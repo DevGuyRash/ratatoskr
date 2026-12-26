@@ -1,18 +1,27 @@
 //! `secret.use{handle, use, parameters}` through the local API (PRD §7.11 "Using a secret",
-//! §10.2, §10.3): one operation of a bound-use adapter, for a caller this daemon mediates (X1) and
-//! a custodian that is separate from it (SC-1 or SC-2). It is how a secret is used where no tool
-//! runs confined: on macOS and Windows, and with a custodian on another machine.
+//! §10.2, §10.3): one use of a secret, for a caller this daemon mediates (X1) and a custodian that
+//! is separate from it (SC-1 or SC-2). It is how a secret is used where no tool runs confined: on
+//! macOS and Windows, and with a custodian on another machine.
 //!
-//! The caller names a use and its typed parameters and reads the adapter's projection; the value
-//! stays with the custodian. The use goes through the same gate path as the daemon's own workers
-//! ([`SecretUse`]). An operation with an external effect is journaled before the custodian is
-//! asked, under the caller's request ID: the same call again reads that effect's outcome and
-//! never causes a second one. Contained and veiled uses run a tool, which `rtk run` does.
+//! The caller names a use of the secret's policy and never gets the value. A bound use takes its
+//! adapter's typed parameters and answers the adapter's projection. A contained use takes one
+//! request, with the secret's ID where the credential goes, which the custodian puts there toward
+//! the pinned origin; the response comes back scrubbed, and the use stays reveal-equivalent. A veiled
+//! use takes nothing: its program runs in the custodian's own cell, where the value goes and no
+//! caller, and one charged symbol comes back. Each is made with the class of its caller, X1 unless
+//! the caller runs confined, and a space that asks for more refuses it
+//! ([`crate::bound_use::require_path`]).
+//!
+//! The use goes through the same gate path as the daemon's own workers ([`SecretUse`]). One with an
+//! external effect is journaled before the custodian is asked, under the caller's request ID: the
+//! same call again reads that effect's outcome and never causes a second one. A provider call
+//! reserves its maximum against the monetary ledger the caller names ([`ProviderBudget`]).
 use crate::{
     Error, Result,
     delegates::Live,
-    notify_worker::{BoundUse, Custody, SecretUse, Used},
+    notify_worker::{BoundUse, Custody as _, SecretUse, Used},
     ops::{DispatchContext, domain},
+    provider_budget::{self, ProviderBudget},
 };
 use rtk_api::{
     OperationId,
@@ -23,12 +32,12 @@ use rtk_sdk::{
     CallResult, EffectOutcome, EffectPermit, EffectRunner, EffectStanding, ExternalDeclaration,
     ExternalResponse, ExternalSystem, LookupAnswer, RequestSpec,
 };
-use rtk_secrets::policy::{Destination, UseClause, UseForm};
+use rtk_secrets::policy::{ContainedForm, Destination, Parameter, UseClause, UseForm};
 use rtk_types::{
     AttemptId, CustodianClass, DurationMs, EffectClass, EnforcementClass, Generation, HasOutcome,
     MraClass, Outcome, SecretUseDeniedReason, UseClass,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -45,9 +54,25 @@ const OPERATION: &str = "secret.use";
 struct Arguments {
     #[serde(default)]
     parameters: BTreeMap<String, Value>,
-    /// The document of an operation that consumes one.
+    /// The document of an operation that consumes one, or the body of `request`.
     #[serde(default)]
     content_base64: Option<String>,
+    /// What a contained use sends.
+    #[serde(default)]
+    request: Option<HttpRequest>,
+    /// The monetary ledger a provider call reserves its maximum against, as `rtk run` takes it.
+    #[serde(default)]
+    budget: Option<rtk_api::dto::Rce<rtk_delivery::BudgetId>>,
+}
+/// The request of a contained use, to the origin its policy pins. The secret's ID, without
+/// `secret:`, stands where the credential goes.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HttpRequest {
+    method: String,
+    path: String,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
 }
 
 fn outside(context: &'static str) -> Error {
@@ -59,11 +84,20 @@ fn outside(context: &'static str) -> Error {
     )
 }
 
+/// What a call gives its use.
+enum Given {
+    /// Typed parameters, and whether there is a document.
+    Typed(BoundUse, bool),
+    /// A request, and its body.
+    Request(HttpRequest, Vec<u8>),
+}
+
 /// What a call names, whatever the secret's policy says of it now.
 struct Named {
-    wanted: BoundUse,
-    document: bool,
-    /// The journaled arguments: the handle, the use and its parameters, a document by digest.
+    given: Given,
+    budget: Option<rtk_delivery::BudgetId>,
+    /// The journaled arguments: the handle, the use and its parameters, a document or a request by
+    /// digest.
     arguments: Vec<u8>,
     /// Which call this is: another one may not take its request.
     intent: [u8; 32],
@@ -81,10 +115,45 @@ impl Named {
             .map(|content| data_encoding::BASE64.decode(content.as_bytes()))
             .transpose()
             .map_err(|_| Error::malformed("secret use content"))?;
-        let document = content.is_some();
-        let wanted = BoundUse::typed(input.use_name.clone(), parameters, content);
-        let arguments = rtk_codec::to_vec(&(input.handle, wanted.name(), wanted.parameters()))
-            .map_err(domain)?;
+        let budget = arguments
+            .budget
+            .map(|ledger| ledger.decode())
+            .transpose()
+            .map_err(|_| Error::malformed("budget ledger"))?;
+        if behalf.is_some() && budget.is_some() {
+            return Err(Error::refused(
+                Outcome::UnsupportedForReachClass,
+                "a delegate spends no budget of its parent",
+            ));
+        }
+        let (given, signed) = match arguments.request {
+            None => {
+                let document = content.is_some();
+                let wanted = BoundUse::typed(input.use_name.clone(), parameters, content);
+                let signed = wanted.parameters().clone();
+                (Given::Typed(wanted, document), signed)
+            }
+            Some(_) if !parameters.is_empty() => {
+                return Err(Error::malformed(
+                    "a use takes typed parameters or a request, not both",
+                ));
+            }
+            Some(request) => {
+                let body = content.unwrap_or_default();
+                let digest = rtk_proto::tagged_digest(
+                    "ratatoskr.daemon.contained-request/1",
+                    &(&request, rtk_crypto::sha256(&body)),
+                )
+                .map_err(domain)?;
+                let digest = Parameter::Text(data_encoding::HEXLOWER.encode(&digest));
+                (
+                    Given::Request(request, body),
+                    BTreeMap::from([("request_sha256".to_owned(), digest)]),
+                )
+            }
+        };
+        let arguments =
+            rtk_codec::to_vec(&(input.handle, &input.use_name, signed)).map_err(domain)?;
         Ok(Self {
             intent: match behalf {
                 None => rtk_proto::tagged_digest(
@@ -97,19 +166,67 @@ impl Named {
                 ),
             }
             .map_err(domain)?,
-            wanted,
-            document,
+            given,
+            budget,
             arguments,
         })
     }
+}
+
+/// The credential-free request of the contained use `clause`, as the custodian takes it.
+#[cfg(feature = "egress-proxy")]
+fn contained(
+    handle: rtk_types::SecretHandleId,
+    clause: &UseClause,
+    request: HttpRequest,
+    body: Vec<u8>,
+) -> Result<BoundUse> {
+    let Destination::Origin { origin, .. } = &clause.destination else {
+        return Err(outside("the use's destination"));
+    };
+    let handle = handle.to_string();
+    let request = rtk_custodian::sidecar::HttpUse {
+        origin: origin.clone(),
+        method: request.method,
+        path: request.path,
+        headers: request
+            .headers
+            .into_iter()
+            .map(|(name, value)| (name.to_ascii_lowercase(), value))
+            .collect(),
+        body,
+        placeholder: handle
+            .split_once(':')
+            .map_or(handle.as_str(), |(_, id)| id)
+            .to_owned(),
+    };
+    let request = request
+        .encode()
+        .map_err(|error| Error::refused(error.outcome, "the contained use's request"))?;
+    Ok(BoundUse::contained(clause.name.clone(), request))
+}
+#[cfg(not(feature = "egress-proxy"))]
+fn contained(
+    _: rtk_types::SecretHandleId,
+    _: &UseClause,
+    _: HttpRequest,
+    _: Vec<u8>,
+) -> Result<BoundUse> {
+    Err(Error::absent(
+        "contained uses are not built into this daemon",
+    ))
 }
 
 /// What a caller asks for, by the secret's own record.
 struct Asked {
     record: crate::secret_state::Usable,
     clause: UseClause,
-    manifest: &'static rtk_custodian::adapter::OperationManifest,
     wanted: BoundUse,
+    /// The operation of a provider call, and the ledger that pays for it.
+    provider: Option<(
+        &'static rtk_custodian::adapter::OperationManifest,
+        rtk_delivery::BudgetId,
+    )>,
     /// How the use is journaled; one without an external effect is not.
     journaled: Option<Call>,
 }
@@ -138,27 +255,70 @@ impl Asked {
             .find(|clause| clause.name == input.use_name)
             .cloned()
             .ok_or_else(|| outside("the secret's policy has no such use"))?;
-        let UseForm::Bound {
-            adapter, operation, ..
-        } = &clause.form
-        else {
-            return Err(Error::absent(
-                "a contained or veiled use runs a tool: use rtk run",
-            ));
+        crate::secret_state::require_bound(
+            context.endpoint()?.enrolls_as(),
+            matches!(clause.form, UseForm::Bound { .. }),
+        )?;
+        let built = match &clause.form {
+            UseForm::Bound {
+                adapter, operation, ..
+            } => Some(
+                rtk_custodian::adapter::built(adapter)
+                    .ok_or_else(|| Error::absent("the bound-use adapter is not built"))?
+                    .operation(operation)
+                    .map_err(domain)?,
+            ),
+            UseForm::Contained {
+                form: ContainedForm::Env | ContainedForm::File | ContainedForm::Stdin,
+                ..
+            } => {
+                return Err(Error::absent(
+                    "a program gets a value only in a veiled use, or its placeholder in rtk run",
+                ));
+            }
+            _ => None,
         };
-        let manifest = rtk_custodian::adapter::built(adapter)
-            .ok_or_else(|| Error::absent("the bound-use adapter is not built"))?
-            .operation(operation)
-            .map_err(domain)?;
         let Named {
-            wanted,
-            document,
+            given,
+            budget,
             arguments,
             intent,
         } = named?;
-        if document != manifest.content_max.is_some() {
-            return Err(outside("the operation's document"));
-        }
+        let wanted = match (given, built) {
+            (Given::Typed(wanted, document), Some(manifest)) => {
+                if document != manifest.content_max.is_some() {
+                    return Err(outside("the operation's document"));
+                }
+                wanted
+            }
+            (Given::Request(request, body), None) if !clause.form.is_veiled() => {
+                contained(input.handle, &clause, request, body)?
+            }
+            (Given::Typed(wanted, false), None)
+                if clause.form.is_veiled() && wanted.parameters().is_empty() =>
+            {
+                BoundUse::veiled(clause.name.clone())
+            }
+            _ if clause.form.is_veiled() => {
+                return Err(outside("a veiled use takes nothing from its caller"));
+            }
+            (_, Some(_)) => return Err(outside("a bound use takes typed parameters")),
+            _ => return Err(outside("a contained use takes a request")),
+        };
+        let provider = match (
+            built.filter(|operation| provider_budget::charges(operation)),
+            budget,
+        ) {
+            (Some(operation), Some(ledger)) => Some((operation, ledger)),
+            (Some(_), None) => {
+                return Err(Error::refused(
+                    Outcome::BudgetDenied,
+                    "a provider call reserves its maximum: name its ledger in `budget`",
+                ));
+            }
+            (None, Some(_)) => return Err(Error::malformed("only a provider call takes a budget")),
+            (None, None) => None,
+        };
         let journaled = if clause.effect == EffectClass::E1 {
             None
         } else {
@@ -174,8 +334,8 @@ impl Asked {
         Ok(Self {
             record,
             clause,
-            manifest,
             wanted,
+            provider,
             journaled,
         })
     }
@@ -187,14 +347,6 @@ pub(crate) async fn use_secret(
     behalf: Option<Arc<Live>>,
 ) -> Result<Value> {
     let endpoint = context.endpoint()?;
-    let ceremony = |proposal, reason| {
-        crate::api::reported(
-            OperationId::SecretUse,
-            Outcome::CeremonyRequired,
-            proposal,
-            Some(reason),
-        )
-    };
     let classes = context.current_classes().await;
     let separate =
         classes.custodian != CustodianClass::Sc3 && classes.enforcement != EnforcementClass::X0;
@@ -234,18 +386,18 @@ pub(crate) async fn use_secret(
     let Asked {
         record,
         clause,
-        manifest,
         wanted,
+        provider,
         journaled,
     } = match asked {
         Err(_) if !separate => return Err(unsupported()),
         asked => asked?,
     };
     let handle = record.policy.handle;
-    // An agent with an identity of its own here has no custodian of its own (§4.9).
-    let custodian = context.custodian.clone().ok_or_else(|| {
-        Error::absent("this agent has no custodian: the daemon's first identity uses secrets")
-    })?;
+    let custodian = context
+        .custodian
+        .clone()
+        .ok_or_else(|| Error::absent("this daemon has no custodian"))?;
     let reveal_equivalent = clause.class == UseClass::Mediated(MraClass::Mra4);
     let answer = |output, attempt| {
         crate::api::completed(
@@ -260,14 +412,15 @@ pub(crate) async fn use_secret(
         )
         .map_err(|_| unknown("the use was performed, and its output does not fit an answer"))
     };
+    let custodian = Arc::new(custodian);
     let custody = SecretUse::within(
         context.clone(),
-        Arc::new(custodian),
+        custodian.clone(),
         context.lifecycle.bound_uses.clone(),
     )
     .on_behalf_of(behalf.clone());
     if begun && let Some(call) = &journaled {
-        let use_ = Journaled::new(&custody, handle, wanted, call);
+        let use_ = Journaled::new(&custody, &custodian, handle, wanted, call);
         let client = endpoint.sequencer().await.map_err(|_| {
             unknown("the use began, and no broker is attached to read how it ended")
         })?;
@@ -282,24 +435,15 @@ pub(crate) async fn use_secret(
         return Err(unsupported());
     }
     if record.payload.is_none() {
-        return ceremony(record.proposal, "secret activation");
-    }
-    if manifest
-        .params
-        .iter()
-        .any(|param| param.name == "reservation_sha256")
-    {
-        return Err(Error::absent(
-            "a provider call reserves against a run's budget ledger: use rtk run",
-        ));
+        return crate::api::reported(
+            OperationId::SecretUse,
+            Outcome::CeremonyRequired,
+            record.proposal,
+            Some("secret activation"),
+        );
     }
     if reveal_equivalent && record.grant(&clause.name).is_none() {
-        return ceremony(record.proposal, "creator pass-through grant");
-    }
-    if record.policy.budget.mode == rtk_secrets::budget::BudgetMode::Sequenced {
-        return Err(Error::absent(
-            "a use of a sequenced budget wins its slot in a run: use rtk run",
-        ));
+        return crate::custody::ungranted(OperationId::SecretUse, record.proposal);
     }
     let now = endpoint.endpoint().now();
     let mut deadline = input.deadline.min(record.policy.expires);
@@ -319,6 +463,13 @@ pub(crate) async fn use_secret(
         .await
         .and_then(|state| state.require())
         .map_err(|error| Error::refused(error.outcome(), "secret use authority"))?;
+    crate::bound_use::require_path(
+        endpoint.endpoint(),
+        record.space,
+        &clause,
+        context.classes.enforcement,
+    )
+    .await?;
     let delegated = match &behalf {
         Some(live) => Some(crate::ops::delegate::using(live, handle, request).await?),
         None => None,
@@ -327,13 +478,11 @@ pub(crate) async fn use_secret(
     let Some(call) = journaled else {
         return match custody.run(handle, wanted, None).await {
             Used::Done(output) => answer(output, None),
-            Used::Refused(outcome) => {
-                Err(Error::refused(outcome, "custodian refused the secret use"))
-            }
+            Used::Refused(outcome) => Err(custodian.refusal(outcome)),
             Used::Unknown => Err(unknown("the custodian's answer was lost")),
         };
     };
-    let use_ = Journaled::new(&custody, handle, wanted, &call);
+    let mut use_ = Journaled::new(&custody, &custodian, handle, wanted, &call);
     let outbox = match earlier {
         Some((outbox, _)) => outbox,
         None => {
@@ -392,15 +541,33 @@ pub(crate) async fn use_secret(
         .wait_accepted(outbox, WAIT)
         .await
         .map_err(|error| Error::refused(error.outcome(), "secret effect request acceptance"))?;
-    // An earlier call may have claimed the request and stopped there.
-    if let Err(error) = runner
-        .claim(&client, record.space, request, Generation(1))
-        .await
-        && earlier.is_none()
-    {
-        return Err(Error::refused(error.outcome(), "secret effect claim"));
+    if let Some((operation, ledger)) = provider {
+        let budget = ProviderBudget::reserve(
+            endpoint.endpoint(),
+            ledger,
+            record.space,
+            request,
+            operation,
+            Some(use_.wanted.parameters()),
+        )
+        .await?;
+        use_.provider = Some((endpoint.endpoint(), budget));
     }
-    let output = outcome(&runner, &client, record.space, request, &use_, false).await?;
+    // An earlier call may have claimed the request and stopped there.
+    let claimed = runner
+        .claim(&client, record.space, request, Generation(1))
+        .await;
+    let output = match claimed {
+        Err(error) if earlier.is_none() => {
+            Err(Error::refused(error.outcome(), "secret effect claim"))
+        }
+        _ => outcome(&runner, &client, record.space, request, &use_, false).await,
+    };
+    // A reservation the call never reached is released; a settled one stays as it is.
+    if let Some((_, ledger)) = provider {
+        provider_budget::cancel_unstarted(endpoint.endpoint(), ledger, request).await;
+    }
+    let output = output?;
     let attempt = *use_.attempt.lock().unwrap_or_else(PoisonError::into_inner);
     answer(output, attempt)
 }
@@ -469,12 +636,11 @@ async fn outcome(
     match ended {
         EffectOutcome::Done { response, .. } => serde_json::from_slice(&response.body)
             .map_err(|_| unknown("the use was performed, and its output cannot be read")),
-        EffectOutcome::FailedDefinite { response, .. } => Err(Error::refused(
+        EffectOutcome::FailedDefinite { response, .. } => Err(system.custodian.refusal(
             std::str::from_utf8(&response.body)
                 .ok()
                 .and_then(|text| text.parse().ok())
                 .unwrap_or(Outcome::Failed),
-            "custodian refused the secret use",
         )),
         EffectOutcome::OutcomeUnknown { reason } => Err(Error::refused(
             Outcome::OutcomeUnknown { reason },
@@ -490,25 +656,31 @@ async fn outcome(
 /// for us or answers a lookup, so every such use is at most once.
 struct Journaled<'a> {
     custody: &'a SecretUse<crate::custody::CustodianPeer>,
+    custodian: &'a crate::custody::CustodianPeer,
     handle: rtk_types::SecretHandleId,
     wanted: BoundUse,
     arguments: Vec<u8>,
     target: String,
+    /// A provider call's reservation, made once its request is sequenced.
+    provider: Option<(&'a rtk_sdk::Endpoint, ProviderBudget)>,
     attempt: Mutex<Option<AttemptId>>,
 }
 impl<'a> Journaled<'a> {
     fn new(
         custody: &'a SecretUse<crate::custody::CustodianPeer>,
+        custodian: &'a crate::custody::CustodianPeer,
         handle: rtk_types::SecretHandleId,
         wanted: BoundUse,
         call: &Call,
     ) -> Self {
         Self {
             custody,
+            custodian,
             handle,
             wanted,
             arguments: call.arguments.clone(),
             target: call.target.clone(),
+            provider: None,
             attempt: Mutex::new(None),
         }
     }
@@ -534,18 +706,44 @@ impl ExternalSystem for Journaled<'_> {
         }
         *self.attempt.lock().unwrap_or_else(PoisonError::into_inner) = Some(permit.attempt);
         let response = |body: Vec<u8>| ExternalResponse { status: None, body };
-        match self
+        let refused =
+            |outcome: Outcome| CallResult::Refused(response(outcome.to_string().into_bytes()));
+        let mut wanted = self.wanted.clone();
+        // The reservation is marked started just before the custodian may call the provider, and
+        // every way out settles it (§14.3).
+        if let Some((endpoint, budget)) = &self.provider {
+            wanted = match budget
+                .bound(permit, wanted.content_digest())
+                .and_then(|reservation| wanted.under(reservation))
+            {
+                Ok(wanted) => wanted,
+                Err(error) => return refused(error.outcome()),
+            };
+            if let Err(error) = endpoint
+                .begin_provider_usage(budget.ledger, permit.request)
+                .await
+            {
+                return refused(error.outcome());
+            }
+        }
+        let performed = self
             .custody
-            .run(self.handle, self.wanted.clone(), Some(permit))
-            .await
-        {
+            .perform(self.handle, wanted, Some(permit))
+            .await;
+        if let Some((endpoint, budget)) = &self.provider {
+            let usage = match &performed.used {
+                Used::Done(output) => provider_budget::usage(output),
+                _ if performed.nothing_sent => Some((0, 0)),
+                _ => None,
+            };
+            provider_budget::settle(endpoint, budget.ledger, permit.request, true, usage).await;
+        }
+        match performed.used {
             Used::Done(output) => {
                 CallResult::Done(response(serde_json::to_vec(&output).unwrap_or_default()))
             }
             Used::Unknown => CallResult::Ambiguous(response(Vec::new())),
-            Used::Refused(outcome) => {
-                CallResult::Refused(response(outcome.to_string().into_bytes()))
-            }
+            Used::Refused(outcome) => refused(outcome),
         }
     }
     async fn lookup(&self, _: &EffectPermit) -> LookupAnswer {

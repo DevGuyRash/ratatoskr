@@ -2,7 +2,7 @@
 //! me", §7.6): the custodian the recipient's key-transparency entry publishes, and the
 //! recipient's own answer to exactly the secret offered.
 mod common;
-use common::{Member, WAIT, eventually, introduce, system_pki};
+use common::{Member, OffClock, WAIT, eventually, introduce, system_pki};
 use rtk_kt::{KtAttribute, KtEntry};
 use rtk_policy::SpaceTemplate;
 use rtk_proto::{PrincipalKind, Signed};
@@ -370,6 +370,31 @@ async fn a_recipients_custodian_comes_from_its_fresh_key_transparency_entry() {
         Err(Outcome::PolicyInputStale),
         "the proof is no longer fresh"
     );
+    creators.close().await;
+    agents.close().await;
+}
+
+/// The answer carries the server's date. An asker whose clock is behind takes it all the same (§3.9).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_counts_at_once_though_the_askers_clock_is_behind() {
+    let mut pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let agent = Member::enroll(&pki, 7291, PrincipalKind::Agent).await;
+    let clock = OffClock::default();
+    pki.clock = std::sync::Arc::new(clock.clone());
+    let creator = Member::enroll(&pki, 7292, PrincipalKind::Human).await;
+    introduce(&creator, &agent).await;
+    let creators = BrokerClient::start(creator.endpoint.clone(), broker.connector());
+    let agents = BrokerClient::start(agent.endpoint.clone(), broker.connector());
+    creators.connected(WAIT).await.unwrap();
+    agents.connected(WAIT).await.unwrap();
+    let space = space_with(&pki, &creator, &creators, &[&agent]).await;
+    for (id, behind) in [(1, 400), (2, 50_000)] {
+        clock.set(-behind);
+        let offered = secret(&creator, id, 1, MraClass::Mra1);
+        let given = ask(&creators, space, &agent, offered, WAIT).await;
+        assert_eq!(given.unwrap().refusal, None, "{behind} ms behind");
+    }
     creators.close().await;
     agents.close().await;
 }

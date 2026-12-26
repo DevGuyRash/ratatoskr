@@ -205,6 +205,19 @@ pub async fn start(
     Counting<SqlitePrimaryStore>,
     Counting<SqliteJournalStore>,
 ) {
+    start_with(env, options, None).await
+}
+
+/// [`start`], for a broker that has partners.
+pub async fn start_with(
+    env: &Env,
+    options: Start,
+    federation: Option<rtk_broker::federation::FederationSettings>,
+) -> (
+    TestBroker,
+    Counting<SqlitePrimaryStore>,
+    Counting<SqliteJournalStore>,
+) {
     let primary = Counting::new(SqlitePrimaryStore::open(env.path("primary.db")).unwrap());
     let authority = Counting::new(SqliteJournalStore::open(env.path("authority.db")).unwrap());
     let evidence = Counting::new(SqliteJournalStore::open(env.path("evidence.db")).unwrap());
@@ -217,7 +230,7 @@ pub async fn start(
             false,
             env.seed,
             "state",
-            None,
+            federation,
         )
         .await
         .unwrap();

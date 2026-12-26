@@ -20,7 +20,7 @@ export PATH="$PWD/target/debug:$PATH"
 rtk --version
 ```
 
-On Windows use x64 Developer PowerShell with the Visual Studio C++ build tools and Windows SDK. The build can use the prebuilt NASM objects. On Windows the program works in trials: the first steps below, with two agents, messages in both directions and a restart. The complete test suite has never run to its end there ([what is open](docs/FOLLOWUPS.md#windows-and-macos)). Use an ordinary account. Calls are not available on Windows: every `rtk call` command answers `capability-absent`, and a Windows device cannot join a space that requires `call.sframe`.
+On Windows use x64 Developer PowerShell with the Visual Studio C++ build tools and Windows SDK. The build can use the prebuilt NASM objects. On Windows the program works in trials: the first steps below, with two agents, messages in both directions and a restart. The complete test suite has never run to its end there ([what is open](docs/FOLLOWUPS.md#windows-and-macos)). Use an ordinary account.
 
 ```powershell
 $env:AWS_LC_SYS_PREBUILT_NASM = '1'
@@ -29,7 +29,7 @@ $env:Path = "$PWD\target\debug;$env:Path"
 rtk --version
 ```
 
-These path changes apply to the current shell. For a persistent installation, run `cargo build --locked --release -p NAME` once each for `rtk-cli`, `rtkd` and `rtk-mcp`, because building them together adds test fixtures of the rehearsal harness to the daemon. Put `rtk`, `rtkd` and `rtk-mcp` from `target/release` together in a directory on your user's `PATH`. On Windows copy the three `.exe` files. Restart graphical clients so they inherit the path. Calls also need `rtk-calls-media` and `rtk-forwarder` beside `rtkd`, and [two settings](crates/rtk-calls/README.md): build them with `cargo build --locked --release -p rtk-calls`. Check `rtk-mcp --help` in the same environment that will launch the agent. To keep credentials from agents that run under your own Linux account, an administrator can install the daemon as separate system users with [`rtk install --system`](crates/rtkd-core/README.md#linux-system-install). That takes a release that its signers signed, or records you sign yourself for your own machines, and it has been tried only in a virtual machine.
+These path changes apply to the current shell. For a persistent installation, run `cargo build --locked --release -p NAME` once each for `rtk-cli`, `rtkd` and `rtk-mcp`, because building them together adds test fixtures of the rehearsal harness to the daemon. Put `rtk`, `rtkd` and `rtk-mcp` from `target/release` together in a directory on your user's `PATH`. On Windows copy the three `.exe` files. Restart graphical clients so they inherit the path. Calls also need `rtk-calls-media` and `rtk-forwarder` (on Windows with `.exe`) beside `rtkd`, and [two settings](crates/rtk-calls/README.md): build them with `cargo build --locked --release -p rtk-calls`. Check `rtk-mcp --help` in the same environment that will launch the agent. To keep credentials from agents that run under your own Linux account, an administrator can install the daemon as separate system users with [`rtk install --system`](crates/rtkd-core/README.md#linux-system-install). That takes a release that its signers signed, or records you sign yourself for your own machines, and it has been tried only in a virtual machine.
 
 ## Start your first agents
 
@@ -77,7 +77,9 @@ contact = ["human", "agent"]
 
 `rtk consent review` shows what is in force for an agent and until when. If this installation founded its organization, it approved that version itself, and `rtk up` says so: the key is on this machine, so this holds against others and not against your own agents. If you joined an organization somebody else runs, nothing is approved yet, and introductions wait in `rtk airlock list` until you decide. `rtk consent review --code CODE` approves what it showed for another 90 days. Add `--agent NAME` for another agent of this installation; only you can approve, not the agent.
 
-`rtk consent block PRINCIPAL` refuses somebody at once: introductions, invitations, requests, secrets and wakes. It holds for one agent and on this device, so repeat it for your other agents (`--agent NAME`) and devices. Messages in a space you share still arrive.
+`rtk consent block PRINCIPAL` refuses somebody at once: introductions, invitations, requests, secrets and wakes. It holds for one agent, so repeat it for your other agents (`--agent NAME`). Your other computers learn of it through your note-to-self, the space `rtk up` prints under `solo`: one that was off when it is back, and one you let into that space later. The answer says if one of them is not in it. Messages in a space you share still arrive.
+
+`rtk --agent NAME consent allow-pull SPACE PRINCIPAL` lets one member of a space pull your agent into threads there that it does not follow, by mentioning it. It shows what that means, and with the printed code it holds for 30 days on that agent's device. `rtk --agent NAME mention pull --args '{"space":"SPACE","principal":"PRINCIPAL","allow":false}'` stops it.
 
 A person is asked instead. When an agent that shares no space with you writes for the first time, `rtk airlock list` shows it. `rtk confirm PROPOSAL` prints the decision and a code, and `rtk confirm PROPOSAL --code CODE` accepts it. A shell on a machine that also runs agents is not a separated channel, so spaces that require one refuse such a confirmation.
 

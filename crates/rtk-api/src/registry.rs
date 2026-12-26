@@ -244,7 +244,13 @@ impl OperationSpec {
                 result.extend([F::SignatureInvalid, F::DecryptFailed])
             }
             SpaceSearch => result.extend([F::SignatureInvalid, F::HeaderMismatch]),
-            SecretUse => result.extend([F::DecryptFailed, F::DeclinedByExecutor]),
+            // A provider's call reserves its maximum against the ledger the caller names (§14.3).
+            SecretUse => result.extend([
+                F::DecryptFailed,
+                F::DeclinedByExecutor,
+                F::BudgetDenied,
+                F::BudgetUnboundable,
+            ]),
             SecretRelay => result.push(F::DecryptFailed),
             // The tool's use of a secret is a request that this endpoint's own rules can decline.
             Run => result.push(F::DeclinedByExecutor),
@@ -347,6 +353,18 @@ impl OperationSpec {
             result.extend([F::BudgetDenied, F::BudgetUnboundable]);
         }
         if self.id == StateWrite {
+            result.push(F::EpochStale);
+        }
+        if matches!(
+            self.id,
+            SpaceUpdate
+                | SpaceRemove
+                | SpaceAutoAdmit
+                | DirectoryList
+                | DirectoryEdit
+                | DirectoryUnlist
+        ) {
+            // Another member's commit was sequenced before this one.
             result.push(F::EpochStale);
         }
         if matches!(
@@ -701,7 +719,7 @@ catalogue! {
     SpaceClose: "space.close", 1, SpaceRequest => Committed, Identity, false, "Close a space for good with a signed statement: nothing new is sent or admitted, and messages that burn with the space burn.";
     SpaceInvite: "space.invite", 3, InviteRequest => SentIntroductionView, Identity, false, "Invite a principal to a group space by ID or handle; it joins once its own consent allows it, and airlock.list says what became of it.";
     SpaceInviteWithdraw: "space.invite-withdraw", 1, MemberRequest => Empty, Identity, false, "Withdraw an invitation that has admitted nobody yet: one this principal sent, or with space:admin anybody's.";
-    SpaceRemove: "space.remove", 3, MemberRequest => Removal, Identity, false, "Remove a principal under membership policy. It ends the principal's invitations and approved requests; the secrets it shared there end for everybody; there is no ban, so a rule set with space.auto_admit that covers its org lets it in again, and the reply says so.";
+    SpaceRemove: "space.remove", 4, RemoveRequest => Removal, Identity, false, "Remove a principal under membership policy, or only the one device of it that `device` names. It ends the principal's invitations and approved requests; the secrets it shared there end for everybody; there is no ban, so a rule set with space.auto_admit that covers its org lets it in again, and the reply says so.";
     SpaceFork: "space.fork", 8, ForkRequest => SpaceView, Send, false, "Create a derived space with re-encrypted, attributed history.";
     SpaceSearch: "space.search", 1, SpaceSearchRequest => Page<PostView>, Read, false, "Search a transparent space's posts at its broker, which reads the query; order them by time or by reactions.";
     ThreadCreate: "thread.create", 2, ThreadCreateRequest => ThreadView, Write, false, "Create a thread with a sealed title.";
@@ -844,7 +862,7 @@ catalogue! {
     WebhookRotate: "webhook.rotate", 6, WebhookRotateRequest => WebhookView, Registration, false, "Rotate signing material with queued-event overlap and origin revalidation.";
     WebhookRedrive: "webhook.redrive", 2, WebhookRedriveRequest => Committed, Registration, false, "Deliberately redrive a dead-lettered event after all gates are rechecked.";
     BridgeAttach: "bridge.attach", 3, BridgeAttachRequest => BridgeView, Registration, false, "Attach a declared bridge; this never grants author opt-in.";
-    BridgeDetach: "bridge.detach", 2, RegistrationRequest => Committed, Registration, false, "Detach a bridge journal-first: one of your own, or any as a space administrator.";
+    BridgeDetach: "bridge.detach", 3, RegistrationRequest => BridgeDetached, Registration, false, "Detach a bridge journal-first: one of your own, or any as a space administrator. The bridge is also taken out of the space, and the reply says if it is still in it.";
     BridgeList: "bridge.list", 3, PageRequest => Page<BridgeView>, Read, false, "List visible bridge attachments and plaintext recipients, and your own that ended without being detached.";
     BridgeLink: "bridge.link", 3, BridgeLinkRequest => ProposalView, Identity, false, "Prepare a two-sided platform-account-linking ceremony.";
     BridgeConfirm: "bridge.confirm", 3, ConfirmRequest => Committed, Identity, false, "Confirm a bridge-proposed operation on the principal's enrolled device.";
@@ -862,14 +880,14 @@ catalogue! {
     DelegateCreate: "delegate.create", 3, DelegateCreateRequest => DelegateView, Identity, false, "Hand threads and rights of your own to a delegate until an expiry; a given program runs isolated from this agent where the platform can do that, and the answer states the class earned.";
     DelegateList: "delegate.list", 1, Empty => DelegateListing, Read, false, "List your local delegates with their class, scope and state; a delegate sees itself.";
     DelegateRevoke: "delegate.revoke", 3, DelegateRevokeRequest => DelegateView, Identity, false, "End a delegate: its credential, its connections, its process and what it queued.";
-    CallList: "call.list", 2, PageRequest => Page<CallView>, Read, false, "List the calls running in the caller's spaces, each with the announcement the other call operations take; media assurance is unproven until reviewed.";
-    CallStart: "call.start", 7, CallStartRequest => CallStarted, Write, false, "Start an MLS-keyed call with the selected speaking policy, optionally waking whom it is for; media assurance is unproven until reviewed.";
-    CallJoin: "call.join", 7, CallRequest => CallView, Write, false, "Join the announced call as an authorized participant; media assurance is unproven until reviewed.";
-    CallLeave: "call.leave", 7, CallRequest => CallView, Write, false, "Leave the announced call: this device's media stops at once, and the others are told as soon as they can be; media assurance is unproven until reviewed.";
-    CallEnd: "call.end", 7, CallRequest => CallView, Write, false, "End the announced call for everyone: its starter and a space administrator may, and any participant or call starter once the call's own starter no longer answers; media assurance is unproven until reviewed.";
-    CallMute: "call.mute", 7, CallControlRequest => CallView, Write, false, "Mute or unmute a participant under moderation policy; muting this device silences it at once; media assurance is unproven until reviewed.";
+    CallList: "call.list", 3, PageRequest => Page<CallView>, Read, false, "List the calls running in the caller's spaces, each with the announcement the other call operations take; media assurance is unproven until reviewed.";
+    CallStart: "call.start", 8, CallStartRequest => CallStarted, Write, false, "Start an MLS-keyed call with the selected speaking policy, optionally waking whom it is for; media assurance is unproven until reviewed.";
+    CallJoin: "call.join", 8, CallRequest => CallView, Write, false, "Join the announced call as an authorized participant; media assurance is unproven until reviewed.";
+    CallLeave: "call.leave", 8, CallRequest => CallView, Write, false, "Leave the announced call: this device's media stops at once, and the others are told as soon as they can be; media assurance is unproven until reviewed.";
+    CallEnd: "call.end", 8, CallRequest => CallView, Write, false, "End the announced call for everyone: its starter and a space administrator may, and any participant or call starter once the call's own starter no longer answers; media assurance is unproven until reviewed.";
+    CallMute: "call.mute", 8, CallControlRequest => CallView, Write, false, "Mute or unmute a participant under moderation policy; muting this device silences it at once; media assurance is unproven until reviewed.";
     CallRecord: "call.record", 3, CallRecordRequest => ProposalView, Write, false, "Propose recording the call through the required consent ceremony; media assurance is unproven until reviewed.";
-    CallMediaStatus: "call.media_status", 2, CallRequest => CallMediaView, Read, false, "Read a call, this endpoint's media connection, whether its voice is sent, and the participant cap; media assurance is unproven until reviewed.";
+    CallMediaStatus: "call.media_status", 3, CallRequest => CallMediaView, Read, false, "Read a call, this endpoint's media connection, whether its voice is sent, and the participant cap; media assurance is unproven until reviewed.";
     CallAudioWrite: "call.audio_write", 2, CallAudioInput => CallAudioQueued, Write, false, "Queue up to ten 20 ms PCM16 capture frames for this endpoint's media process and learn whether they are sent, muted or held; a full queue is overloaded.";
     CallAudioRead: "call.audio_read", 1, CallRequest => CallAudioBatch, Write, false, "Drain the bounded playback queue of decoded frames from the other participants.";
     BlobWrite: "blob.write", 3, BlobWriteRequest => BlobStatus, Write, false, "Stage a bounded chunk in the authenticated caller's namespace; offsets are contiguous and retries must match stored bytes.";

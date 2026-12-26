@@ -491,8 +491,7 @@ pub fn verify_capability(
     {
         return Err(PolicyError::TokenRevoked);
     }
-    let age = now.saturating_since(revocation_as_of);
-    if revocation_as_of > now || age > defaults::REVOCATION_FEED_FRESHNESS {
+    if !revocation_as_of.is_fresh(now, defaults::REVOCATION_FEED_FRESHNESS) {
         return Err(PolicyError::PolicyInputStale);
     }
     let mut params = HashMap::new();

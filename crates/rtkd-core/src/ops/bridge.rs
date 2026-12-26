@@ -69,7 +69,8 @@ pub(super) async fn preflight(
 pub(crate) mod enabled {
     use super::*;
     use rtk_api::dto::{
-        BridgeProposalView, BridgeView, Committed, PageRequest, Platform, ProposalView, Rce,
+        BridgeDetached, BridgeProposalView, BridgeState, BridgeView, Committed, PageRequest,
+        Platform, ProposalView, Rce,
     };
     use rtk_bridges::{
         attach::{self, AttachPlan},
@@ -87,6 +88,9 @@ pub(crate) mod enabled {
     /// the bridge serves its dialogue every few seconds.
     const DIALOGUE_WAIT: Duration = Duration::from_secs(40);
     const POLL: Duration = Duration::from_millis(250);
+    /// How long a detach waits for the bridge to be out of the space. Its service asks to leave
+    /// within a few seconds, and an administrator's device removes it at once.
+    const TAKING_OUT: Duration = Duration::from_secs(10);
 
     /// An attachment this endpoint made, as the daemon keeps it between calls. The codec it is kept in
     /// reads a record only with every field there, so none is ever left out.
@@ -105,17 +109,48 @@ pub(crate) mod enabled {
         /// The announcement, and the message that ends the attachment, as last queued.
         pub(crate) announcing: Option<rtk_sdk::OutboxId>,
         pub(crate) ending: Option<rtk_sdk::OutboxId>,
-        /// The members held it as standing once.
+        /// The members held it as standing once, and the bridge is not known to have stayed away.
         pub(crate) stood: bool,
     }
     impl Record {
         pub(crate) fn id(&self) -> RegistrationId {
             self.attachment.registration
         }
-        fn view(self) -> Result<BridgeView> {
+        /// What its owner's list shows of it. `stands` says whether it stands in its space.
+        async fn view(
+            self,
+            context: &DispatchContext,
+            endpoint: &rtk_sdk::Endpoint,
+            stands: bool,
+        ) -> Result<BridgeView> {
+            let state = if self.withdrawn.is_some() || self.removed {
+                if self.stood {
+                    BridgeState::Ended
+                } else {
+                    BridgeState::NotJoined
+                }
+            } else {
+                let registration = Registration::open(store(context)?, self.id())
+                    .await
+                    .map_err(domain)?;
+                if stands
+                    && attach::has_come(endpoint, &registration)
+                        .await
+                        .map_err(domain)?
+                {
+                    BridgeState::Joined
+                } else if attach::is_let_in(endpoint, &registration)
+                    .await
+                    .map_err(domain)?
+                {
+                    BridgeState::Admitting
+                } else {
+                    BridgeState::Waiting
+                }
+            };
             Ok(BridgeView {
                 withdrawn: self.withdrawn,
-                ..view(self.space, self.attachment)?
+                ..view(self.space, self.attachment, state)?
             })
         }
     }
@@ -156,9 +191,7 @@ pub(crate) mod enabled {
 
     pub(crate) async fn records(context: &DispatchContext) -> Result<Vec<Record>> {
         match tokio::fs::read(context.state_dir.join("bridge/attachments.rce")).await {
-            Ok(bytes) => {
-                rtk_codec::from_slice(&bytes).map_err(|_| Error::malformed("bridge index"))
-            }
+            Ok(bytes) => rtk_codec::from_slice(&bytes).map_err(Error::unreadable("bridge index")),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(error) => Err(error.into()),
         }
@@ -215,7 +248,11 @@ pub(crate) mod enabled {
         serde_json::from_value(Value::String(platform.into()))
             .map_err(|_| Error::malformed("bridge platform"))
     }
-    fn view(space: SpaceId, attachment: rtk_sdk::BridgeAttachment) -> Result<BridgeView> {
+    fn view(
+        space: SpaceId,
+        attachment: rtk_sdk::BridgeAttachment,
+        state: BridgeState,
+    ) -> Result<BridgeView> {
         Ok(BridgeView {
             registration: attachment.registration,
             space,
@@ -224,6 +261,7 @@ pub(crate) mod enabled {
             mode: attachment.mode,
             operator: attachment.operator,
             infrastructure: attachment.infrastructure,
+            state: Some(state),
             withdrawn: None,
         })
     }
@@ -258,7 +296,14 @@ pub(crate) mod enabled {
                 .await
                 .map_err(domain)?
             {
-                views.push(view(space, attachment)?);
+                // Another member's device knows no more than whether the bridge has spoken there.
+                let heard = endpoint.heard_from(space, attachment.bridge).await;
+                let state = if heard.map_err(domain)? > 0 {
+                    BridgeState::Joined
+                } else {
+                    BridgeState::Admitting
+                };
+                views.push(view(space, attachment, state)?);
             }
         }
         Ok(views)
@@ -269,10 +314,10 @@ pub(crate) mod enabled {
         id: RegistrationId,
     ) -> Result<(BridgeView, bool)> {
         let runtime = context.endpoint()?;
-        if let Some(view) = visible(&runtime, None)
+        if let Some(view) = listed(context, &runtime, None)
             .await?
             .into_iter()
-            .find(|view| view.registration == id)
+            .find(|view| view.registration == id && view.withdrawn.is_none())
         {
             return Ok((view, false));
         }
@@ -282,7 +327,7 @@ pub(crate) mod enabled {
             .find(|record| record.owner == runtime.principal() && record.id() == id)
             .filter(|record| record.removed)
             .ok_or_else(|| Error::refused(Outcome::NotFound, "bridge attachment"))?;
-        Ok((record.view()?, true))
+        Ok((record.view(context, runtime.endpoint(), false).await?, true))
     }
 
     pub(super) async fn preflight(
@@ -318,7 +363,7 @@ pub(crate) mod enabled {
         );
         Ok((
             rtk_delivery::BridgeAuthorization {
-                attachment: attach::check(endpoint, &plan, runtime.kt_source().await.as_ref())
+                attachment: attach::check(endpoint, &plan, runtime.kt_reader().await.ok().as_ref())
                     .await
                     .map_err(|error| error.0),
                 // The space's own approval, judged as the commit point would judge it.
@@ -329,7 +374,8 @@ pub(crate) mod enabled {
                         .map_err(|error| error.0),
                     None => Err(Outcome::CeremonyRequired),
                 },
-                operator_declared: !input.operator.trim().is_empty(),
+                // Without an operator it is declared as the host's (PRD §17.6), as the mirror reads it.
+                operator_declared: true,
                 direct_space: direct,
                 secret: false,
                 per_principal_burn: false,
@@ -380,7 +426,8 @@ pub(crate) mod enabled {
     }
 
     /// Attachments change one at a time: two calls must not both consume one approval, and the
-    /// worker that admits and announces them rewrites the same index.
+    /// worker that admits and announces them rewrites the same index. Whoever waits for a detached
+    /// bridge to leave holds it no more: the next detach has to reach the journal meanwhile.
     pub(crate) static CHANGES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     pub(super) async fn dispatch(
@@ -388,12 +435,12 @@ pub(crate) mod enabled {
         request: Request,
         context: Arc<DispatchContext>,
     ) -> Result<Value> {
-        let _changes = CHANGES.lock().await;
+        let changes = CHANGES.lock().await;
         let runtime = context.endpoint()?;
         match request {
             Request::BridgeAttach(input) => attach(operation, input, &context, &runtime).await,
             Request::BridgeDetach(input) => {
-                detach(operation, input.registration, &context, &runtime).await
+                detach(operation, input.registration, &context, &runtime, changes).await
             }
             Request::BridgeList(page) => list(operation, page, &context, &runtime).await,
             Request::BridgeLink(input) => link(operation, input, &runtime).await,
@@ -444,22 +491,22 @@ pub(crate) mod enabled {
         let store = store(context)?;
         let now = rtk_env::SystemClock.now();
         let identity = endpoint.identity().await.map_err(domain)?;
+        // One's own approval of what one attaches never counts, nor an agent's (PRD §17.6).
+        let approvable = endpoint
+            .people_can_approve(input.space, vec![me, input.principal])
+            .await
+            .map_err(domain)?;
+        let unapprovable = || {
+            crate::api::reported(
+                operation,
+                Outcome::PolicyDenied,
+                None,
+                Some(super::NO_PERSON_APPROVES),
+            )
+        };
         let Some(proposal) = input.approval else {
-            // One's own approval of what one attaches never counts (PRD §17.6).
-            if endpoint
-                .approvers(input.space, vec![me, input.principal])
-                .await
-                .map_err(domain)?
-                .is_empty()
-            {
-                return crate::api::reported(
-                    operation,
-                    Outcome::PolicyDenied,
-                    None,
-                    Some(
-                        "another member has to approve this, and nobody else here holds `approval:sign`: grant it to one first",
-                    ),
-                );
+            if !approvable {
+                return unapprovable();
             }
             // The approval is the space's (PRD §6.9): a standing-scope approval that names the
             // platform and states what it keeps, decided in a ceremony on an enrolled device
@@ -473,7 +520,7 @@ pub(crate) mod enabled {
                 &identity,
             );
             // No ceremony is offered for an attachment the guards would refuse.
-            attach::check(endpoint, &plan, runtime.kt_source().await.as_ref())
+            attach::check(endpoint, &plan, runtime.kt_reader().await.ok().as_ref())
                 .await
                 .map_err(domain)?;
             let attachment = plan.attachment(me, endpoint.device()).map_err(domain)?;
@@ -512,13 +559,19 @@ pub(crate) mod enabled {
             attach::keep(&store, proposal, &plan)
                 .await
                 .map_err(domain)?;
+            let words = if by_itself(endpoint, plan.space, plan.bridge)
+                .await
+                .map_err(domain)?
+            {
+                "this platform keeps what it receives. The space's approvers are asked: each finds it in `rtk approval list` and decides it on a device of their own. Then repeat this request with `approval` set to this proposal. The agent is a member of the space already, so it stays one when this attachment ends: take it out then with `rtk space remove` if it should go."
+            } else {
+                "this platform keeps what it receives. The space's approvers are asked: each finds it in `rtk approval list` and decides it on a device of their own. Then repeat this request with `approval` set to this proposal."
+            };
             return crate::api::reported(
                 operation,
                 Outcome::CeremonyRequired,
                 Some(proposal),
-                Some(
-                    "this platform keeps what it receives. The space's approvers are asked: each finds it in `rtk approval list` and decides it on a device of their own. Then repeat this request with `approval` set to this proposal.",
-                ),
+                Some(words),
             );
         };
         let Some(held) = plan_for(context, proposal).await? else {
@@ -544,12 +597,16 @@ pub(crate) mod enabled {
             store.clone(),
             &super::super::notify::milestones()?,
             &held,
-            runtime.kt_source().await.as_ref(),
+            runtime.kt_reader().await.ok().as_ref(),
             now,
         )
         .await
         {
             Ok(registration) => registration,
+            // To repeat this would not help before somebody else may approve.
+            Err(rtk_bridges::Error(
+                Outcome::CeremonyRequired | Outcome::SeparationRequired | Outcome::PolicyDenied,
+            )) if !approvable => return unapprovable(),
             // The space's approvers have not all decided, or not on a separated channel: the
             // same proposal stays open for them.
             Err(error)
@@ -569,32 +626,60 @@ pub(crate) mod enabled {
             }
             Err(error) => return Err(domain(error)),
         };
-        attach::invite(endpoint, &client, &registration)
-            .await
-            .map_err(domain)?;
-        // The approval is spent by the attachment it was asked for. Until here a retry finds the
-        // attachment already made and carries on from where it stopped.
-        attach::forget(&store, proposal).await.map_err(domain)?;
+        // From here on the worker brings the attachment as far as it gets, also when this daemon stops.
+        // The approval is spent by the attachment it was asked for, and a request repeated until then
+        // finds that attachment made.
         let attachment = held.attachment(me, endpoint.device()).map_err(domain)?;
-        let view = view(held.space, attachment.clone())?;
         let mut records = records(context).await?;
-        records.push(Record {
-            owner: me,
-            space: held.space,
-            attachment,
-            removed: false,
-            withdrawn: None,
-            admitted: false,
-            announced: false,
-            announcing: None,
-            ending: None,
-            stood: false,
-        });
-        save(context, &records).await?;
+        if !records
+            .iter()
+            .any(|record| record.id() == held.registration)
+        {
+            records.push(Record {
+                owner: me,
+                space: held.space,
+                attachment,
+                removed: false,
+                withdrawn: None,
+                admitted: false,
+                announced: false,
+                announcing: None,
+                ending: None,
+                stood: false,
+            });
+            save(context, &records).await?;
+        }
+        let kt = runtime.kt_reader().await.ok();
+        match attach::invite(endpoint, &client, kt.as_ref(), &registration).await {
+            Err(error) if rtk_bridges::bridge::transient(&error.0) => {
+                tracing::warn!(outcome = %error.0, "a bridge is not invited yet");
+            }
+            invited => invited.map_err(domain)?,
+        }
+        attach::forget(&store, proposal).await.map_err(domain)?;
         context
             .changes
             .send_modify(|value| *value = value.wrapping_add(1));
-        crate::api::completed(operation, view)
+        let made = records
+            .into_iter()
+            .find(|record| record.id() == held.registration)
+            .ok_or_else(|| Error::refused(Outcome::NotFound, "bridge attachment"))?;
+        let stands = stands(endpoint, &made).await.map_err(domain)?;
+        crate::api::completed(operation, made.view(context, endpoint, stands).await?)
+    }
+
+    /// Whether `agent` is in `space` as far as this device knows for no attachment, so that the end of
+    /// one does not take it out.
+    async fn by_itself(
+        endpoint: &rtk_sdk::Endpoint,
+        space: SpaceId,
+        agent: PrincipalId,
+    ) -> rtk_sdk::Result<bool> {
+        let info = endpoint.space_info(space).await?;
+        let held = endpoint.bridge_attachments(space).await?;
+        Ok(info.members.contains(&agent)
+            && held.iter().all(|row| row.attachment.bridge != agent)
+            && !endpoint.is_departing(space, agent).await?)
     }
 
     async fn detach(
@@ -602,6 +687,7 @@ pub(crate) mod enabled {
         id: RegistrationId,
         context: &DispatchContext,
         runtime: &EndpointRuntime,
+        changes: tokio::sync::MutexGuard<'static, ()>,
     ) -> Result<Value> {
         let mut records = records(context).await?;
         let client = runtime.sequencer().await?;
@@ -609,8 +695,10 @@ pub(crate) mod enabled {
             .iter_mut()
             .find(|record| record.id() == id && record.owner == runtime.principal())
         else {
-            return detach_as_administrator(operation, id, context, runtime, &client).await;
+            return detach_as_administrator(operation, id, context, runtime, &client, changes)
+                .await;
         };
+        let (space, bridge) = (record.space, record.attachment.bridge);
         let registration = Registration::open(store(context)?, id)
             .await
             .map_err(domain)?;
@@ -622,7 +710,7 @@ pub(crate) mod enabled {
         record.removed = true;
         record.withdrawn = None;
         save(context, &records).await?;
-        // The bridge is still a member: the space is told that it speaks for the platform no more.
+        // The space is told that the bridge speaks for the platform no more, and so has to leave.
         // Should this fail or the daemon stop here, the worker says it.
         if let Some(record) = records.iter_mut().find(|record| record.id() == id) {
             match end_in_space(runtime.endpoint(), record).await {
@@ -636,14 +724,18 @@ pub(crate) mod enabled {
                 }
             }
         }
+        let before = attach::found_inside(&registration).await.map_err(domain)?;
+        drop(changes);
+        let still_member = take_out(runtime.endpoint(), &client, space, bridge, before).await;
         context
             .changes
             .send_modify(|value| *value = value.wrapping_add(1));
         crate::api::completed(
             operation,
-            Committed {
+            BridgeDetached {
                 generation: head.generation,
                 seq: rtk_types::Seq(head.position),
+                still_member,
             },
         )
     }
@@ -656,17 +748,19 @@ pub(crate) mod enabled {
         context: &DispatchContext,
         runtime: &EndpointRuntime,
         client: &rtk_sdk::BrokerClient,
+        changes: tokio::sync::MutexGuard<'static, ()>,
     ) -> Result<Value> {
         let endpoint = runtime.endpoint();
         let mut found = None;
         for space in endpoint.spaces().await.map_err(domain)? {
             let held = endpoint.bridge_attachments(space).await.map_err(domain)?;
-            if held.iter().any(|row| row.attachment.registration == id) {
-                found = Some(space);
+            if let Some(row) = held.iter().find(|row| row.attachment.registration == id) {
+                found = Some((space, row.attachment.bridge));
                 break;
             }
         }
-        let space = found.ok_or_else(|| Error::refused(Outcome::NotFound, "bridge attachment"))?;
+        let (space, bridge) =
+            found.ok_or_else(|| Error::refused(Outcome::NotFound, "bridge attachment"))?;
         let head = attach::detach_as_administrator(endpoint, client, space, id)
             .await
             .map_err(domain)?;
@@ -675,16 +769,127 @@ pub(crate) mod enabled {
             .await
             .map_err(domain)?;
         client.flush();
+        drop(changes);
+        let still_member = take_out(endpoint, client, space, bridge, false).await;
         context
             .changes
             .send_modify(|value| *value = value.wrapping_add(1));
         crate::api::completed(
             operation,
-            Committed {
+            BridgeDetached {
                 generation: head.generation,
                 seq: rtk_types::Seq(head.position),
+                still_member,
             },
         )
+    }
+
+    /// Remove the devices of `bridge` that are in `space` for an attachment that ended, where this
+    /// principal administers it. Returns whether there were any.
+    pub(crate) async fn remove_ended(
+        endpoint: &rtk_sdk::Endpoint,
+        client: &rtk_sdk::BrokerClient,
+        space: SpaceId,
+        bridge: PrincipalId,
+    ) -> rtk_sdk::Result<bool> {
+        let ended = endpoint.departures(space).await?;
+        let ended = ended.iter().filter(|departure| {
+            departure.principal == bridge
+                && departure.reason == rtk_sdk::DepartureReason::AttachmentEnded
+        });
+        let mut any = false;
+        for departure in ended {
+            any = true;
+            let commit = endpoint
+                .queue_native_removal(space, departure.device)
+                .await?;
+            endpoint.commit_native_change(client, commit).await?;
+        }
+        Ok(any)
+    }
+    /// Take `bridge`, whose attachment to `space` was just ended, out of the space, as far as that
+    /// goes within [`TAKING_OUT`]: it asks to leave by itself, and this device removes it where it
+    /// may. Returns what is true of it if it is still a member. `before` says that it was one
+    /// before this attachment. The attachment is over either way.
+    async fn take_out(
+        endpoint: &rtk_sdk::Endpoint,
+        client: &rtk_sdk::BrokerClient,
+        space: SpaceId,
+        bridge: PrincipalId,
+        before: bool,
+    ) -> Option<String> {
+        let words = match taken_out(endpoint, client, space, bridge, before).await {
+            Ok(Out::Yes) => return None,
+            Ok(Out::Attached) => {
+                "The bridge is still a member and can read the space, because it is attached there a second time, or because the space has not yet taken note that this attachment ended. `rtk bridge list` shows which.".to_owned()
+            }
+            Ok(Out::Waits) => {
+                format!("The bridge carries nothing any more, but it is still a member and can read the space. It should leave once its service is online, or the device of a space administrator who was there when it came in. If it does not, any administrator takes it out with `rtk space remove {space} {bridge}`.")
+            }
+            Ok(Out::Stays) => {
+                format!("The bridge carries nothing any more. It was a member before this attachment, so it stays a member and can read the space. If it should go, any administrator takes it out with `rtk space remove {space} {bridge}`.")
+            }
+            Ok(Out::Unknown) => {
+                format!("The bridge carries nothing any more, but it is still a member and can read the space. This device does not know whether this attachment let it in. If it did, the bridge should leave once its service is online. If it does not leave and should go, any administrator takes it out with `rtk space remove {space} {bridge}`.")
+            }
+            Err(error) => {
+                tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "whether a detached bridge is out is not known");
+                "The bridge carries nothing any more. This device cannot tell whether it is still a member that can read the space: `rtk space get` lists who has to leave.".to_owned()
+            }
+        };
+        Some(words)
+    }
+    /// Whether a bridge is out of a space.
+    enum Out {
+        Yes,
+        /// An attachment still stands for it.
+        Attached,
+        Waits,
+        /// It was in the space before this attachment, and none that ended is known to have let it in.
+        Stays,
+        /// This device does not know that the attachment let it in: it was a member before, or came
+        /// in before this device did. It was given the time to leave by itself.
+        Unknown,
+    }
+    async fn taken_out(
+        endpoint: &rtk_sdk::Endpoint,
+        client: &rtk_sdk::BrokerClient,
+        space: SpaceId,
+        bridge: PrincipalId,
+        before: bool,
+    ) -> rtk_sdk::Result<Out> {
+        let deadline = tokio::time::Instant::now() + TAKING_OUT;
+        let (mut may_remove, mut known) = (true, true);
+        loop {
+            let info = endpoint.space_info(space).await?;
+            if !info.members.contains(&bridge) {
+                return Ok(Out::Yes);
+            }
+            let held = endpoint.bridge_attachments(space).await?;
+            let stands = held.iter().any(|row| row.attachment.bridge == bridge);
+            if !stands && may_remove {
+                let removal = remove_ended(endpoint, client, space, bridge);
+                match tokio::time::timeout_at(deadline, removal).await {
+                    Ok(Ok(true)) => continue,
+                    Ok(Ok(false)) if before => return Ok(Out::Stays),
+                    Ok(Ok(false)) => known = false,
+                    Ok(Err(error)) => {
+                        known = true;
+                        may_remove =
+                            rtk_types::HasOutcome::outcome(&error) != Outcome::PolicyDenied;
+                    }
+                    Err(_) => {}
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(match (stands, known) {
+                    (true, _) => Out::Attached,
+                    (false, true) => Out::Waits,
+                    (false, false) => Out::Unknown,
+                });
+            }
+            tokio::time::sleep(POLL).await;
+        }
     }
 
     async fn list(
@@ -694,17 +899,38 @@ pub(crate) mod enabled {
         runtime: &EndpointRuntime,
     ) -> Result<Value> {
         super::super::thread::offset(&page)?;
-        let mut items = visible(runtime, page.space).await?;
-        // Whoever attached one that did not last reads why, where they look for it.
+        let items = listed(context, runtime, page.space).await?;
+        crate::api::completed(operation, super::super::thread::page(items, &page)?)
+    }
+    /// What stands in the spaces of this principal, and of what they attached themselves also what
+    /// does not stand yet, or did not last, with the reason.
+    async fn listed(
+        context: &DispatchContext,
+        runtime: &EndpointRuntime,
+        only: Option<SpaceId>,
+    ) -> Result<Vec<BridgeView>> {
+        let mut items = visible(runtime, only).await?;
         for record in records(context).await? {
-            if record.owner == runtime.principal()
-                && record.withdrawn.is_some()
-                && page.space.is_none_or(|space| record.space == space)
+            if record.owner != runtime.principal()
+                || only.is_some_and(|space| record.space != space)
             {
-                items.push(record.view()?);
+                continue;
+            }
+            let id = record.id();
+            let shown = items.iter().position(|view| view.registration == id);
+            let begins = !record.removed && !record.announced;
+            if shown.is_none() && record.withdrawn.is_none() && !begins {
+                continue;
+            }
+            let own = record
+                .view(context, runtime.endpoint(), shown.is_some())
+                .await?;
+            match shown {
+                Some(at) => items[at] = own,
+                None => items.push(own),
             }
         }
-        crate::api::completed(operation, super::super::thread::page(items, &page)?)
+        Ok(items)
     }
 
     /// The attachment `registration` names, among those this endpoint can see.

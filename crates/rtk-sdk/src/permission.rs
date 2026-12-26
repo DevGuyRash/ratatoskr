@@ -407,6 +407,20 @@ pub(crate) fn follow(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
 }
 
 impl crate::Endpoint {
+    /// Whether `invitation` is one of this device's that still lets its invitee in.
+    pub async fn invitation_is_open(&self, invitation: &Signed<Invitation>) -> Result<bool> {
+        let digest = space::invitation_digest(invitation)?;
+        let (space, invitee) = (invitation.statement.space, invitation.statement.invitee);
+        self.run(move |ctx| is_open(ctx, space, invitee, &digest))
+            .await
+    }
+    /// End the one `invitation` of this device. `cas-conflict` while somebody is being admitted by it.
+    pub async fn end_invitation(&self, invitation: &Signed<Invitation>) -> Result<()> {
+        let digest = space::invitation_digest(invitation)?;
+        let (space, invitee) = (invitation.statement.space, invitation.statement.invitee);
+        self.run_changed(move |ctx| end(ctx, space, Which::Invitation(invitee, &digest)))
+            .await
+    }
     /// End every invitation of this device that lets `person` into `space`, and every approval of
     /// what they asked. `cas-conflict` while one of them is being admitted by it.
     pub async fn end_invitations(&self, space: SpaceId, person: PrincipalId) -> Result<()> {

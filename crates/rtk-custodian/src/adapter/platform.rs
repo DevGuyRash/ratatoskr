@@ -2,6 +2,7 @@
 //! public routing, data and credential handles. The existing use path owns policy checks,
 //! journal binding, custody, scrubbing and durable outcomes. Socket sessions own bounded
 //! heartbeat/event tasks; session retirement cancels them.
+pub(super) mod github;
 mod mail;
 mod matrix;
 mod socket;
@@ -33,10 +34,16 @@ pub const MAX_POST: usize = 17 * 256;
 /// endpoint, and `account` the app ID followed by the path of the connector's service URL, for
 /// example `<app id>/teams` for `https://smba.trafficmanager.net/teams/`.
 ///
+/// GitHub: `account` is `owner/repo`, and the credential an access token. For a GitHub App it is
+/// `owner/repo#<the App's client ID>`, and the credential the App's private key.
+///
 /// Matrix: `account` is the bridge account's full user ID. Telegram: it is the bot's username.
 /// Voice: the credential is a Telnyx API key, `account` the Call Control application's ID followed
 /// by the calling number (`<connection id>/+15550100`), and `gateway` the one `wss` origin a call's
 /// audio may be streamed to.
+///
+/// Slack names the host of its socket anew each time, so the `gateway` of its `receive` use may be
+/// [`SLACK_SOCKETS`](super::slack_sockets::SLACK_SOCKETS).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Profile {
     pub platform: String,
@@ -601,6 +608,12 @@ impl Custodian {
         handle: SecretHandleId,
         received: &crate::usepath::Received,
     ) -> Result<Projection> {
+        #[cfg(feature = "adapter-platform-github")]
+        let minted = self
+            .github_token(plan, destination, value, received)
+            .await?;
+        #[cfg(feature = "adapter-platform-github")]
+        let value = minted.as_ref().unwrap_or(value);
         let (status, body) = match &plan.request {
             Request::Notify { target, notice } if plan.platform == "email" => {
                 mail::address(&plan.account)?;

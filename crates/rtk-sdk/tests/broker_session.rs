@@ -20,7 +20,7 @@ use deployment::Deployment;
 use rtk_policy::SpaceTemplate;
 use rtk_proto::{Frame, FrameTransport, PrincipalKind, TransportError};
 use rtk_sdk::{BrokerClient, Connector, OutboxStatus, SpaceKind, WssConnector};
-use rtk_types::{DurationMs, HasOutcome, MessageRef, Outcome, SpaceId};
+use rtk_types::{DurationMs, HasOutcome, MessageRef, Outcome, Seq, SpaceId};
 use sdk::{Member, WAIT, close_broker_client, eventually, introduce};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -155,6 +155,123 @@ async fn a_client_that_starts_sending_works_on_in_the_spaces_it_had() {
     close_broker_client(a).await;
 }
 
+/// Alice asks for something and goes away. Bob refuses it, Carol receives it and leaves the space
+/// after that. Alice hears of all three when she is back (PRD §6.4, §9.2), although neither of the
+/// others is connected then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sender_that_was_away_learns_of_refusals_and_receipts() {
+    let world = Deployment::start().await;
+    let alice = member(&world, 7381).await;
+    let bob = member(&world, 7382).await;
+    let carol = member(&world, 7383).await;
+    for (one, other) in [(&alice, &bob), (&alice, &carol), (&bob, &carol)] {
+        introduce(one, other).await;
+    }
+    let a = world.client(&alice).await;
+    let b = world.client(&bob).await;
+    let c = world.client(&carol).await;
+    let space = world.team((&alice, &a), &[(&bob, &b), (&carol, &c)]).await;
+    close_broker_client(b).await;
+    close_broker_client(c).await;
+    use rtk_proto::{ConsentAction, ConsentDecision, ConsentRule, ConsentScope, ConsentSubject};
+    let from_alice = ConsentRule::new(
+        ConsentSubject::Principal(alice.principal),
+        ConsentAction::Dispatch,
+        ConsentDecision::Deny,
+        None,
+        ConsentScope::Global,
+        None,
+        false,
+        None,
+        None,
+    );
+    let kept = [
+        ConsentAction::Contact,
+        ConsentAction::Admission,
+        ConsentAction::Dispatch,
+        ConsentAction::Wake,
+    ];
+    let narrowed = bob.narrow_consent(&world.pki, vec![from_alice.unwrap()], &kept);
+    narrowed.await;
+
+    let right = rtk_policy::Right::new("send").unwrap();
+    let hour = DurationMs::from_hours(1);
+    let key = alice.endpoint.device_key();
+    let capability = alice
+        .endpoint
+        .grant_capability(space, key, [right].into(), hour);
+    let request = rtk_sdk::RequestSpec {
+        space,
+        thread: alice.endpoint.space_info(space).await.unwrap().main_thread,
+        op: "send".into(),
+        args: Vec::new(),
+        capability: capability.await.unwrap(),
+        deadline: alice.endpoint.now().saturating_add(hour),
+        parent: None,
+        audience: rtk_proto::Audience::ThreadSubscribers,
+        wake: rtk_types::WakeLevel::None,
+        wake_targets: Default::default(),
+    };
+    let (id, _) = alice.endpoint.request(request).await.unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let asked = alice.endpoint.sent_ref(id).await.unwrap();
+    close_broker_client(a).await;
+    assert_eq!(alice.endpoint.denial(asked).await.unwrap(), None);
+
+    let b = BrokerClient::start(bob.endpoint.clone(), world.connector());
+    let c = BrokerClient::start(carol.endpoint.clone(), world.connector());
+    for (member, status) in [
+        (
+            &bob,
+            rtk_sdk::HistoryStatus::Denied(Outcome::DeclinedByExecutor),
+        ),
+        (&carol, rtk_sdk::HistoryStatus::Validated),
+    ] {
+        eventually(&member.endpoint, || async {
+            let entry = member.endpoint.history_entry(asked).await.unwrap();
+            entry.is_some_and(|entry| entry.status == status)
+        })
+        .await;
+        let held = records(member);
+        eventually(&member.endpoint, || async {
+            count(&held, "receipt-out") + count(&held, "denial-out") == 0
+        })
+        .await;
+    }
+    carol.endpoint.request_space_leave(space).await.unwrap();
+    eventually(&carol.endpoint, || async {
+        let info = carol.endpoint.space_info(space).await.unwrap();
+        info.state == rtk_sdk::SpaceState::Removed
+    })
+    .await;
+    let left = carol.endpoint.space_info(space).await.unwrap().removal;
+    let Some(rtk_sdk::Removal::Signed(left)) = left else {
+        panic!("{left:?}");
+    };
+    assert_eq!(left.cause, rtk_sdk::RemovalCause::Left);
+    b.close().await;
+    c.close().await;
+
+    let a = BrokerClient::start(alice.endpoint.clone(), world.connector());
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.denial(asked).await.unwrap() == Some(Outcome::DeclinedByExecutor)
+    })
+    .await;
+    eventually(&alice.endpoint, || async {
+        let receipts = alice.endpoint.receipts(asked).await.unwrap();
+        [bob.device, carol.device].iter().all(|device| {
+            receipts.iter().any(|receipt| {
+                receipt.issuer() == rtk_proto::Issuer::Device(*device)
+                    && receipt.kind() == rtk_proto::ReceiptKind::DeliveredToEndpoint
+            })
+        })
+    })
+    .await;
+    let info = alice.endpoint.space_info(space).await.unwrap();
+    assert!(!info.devices.contains(&carol.device), "she left before");
+    a.close().await;
+}
+
 /// Bob wrote something while he was away, and more happened than one read brings: at the end of it Alice
 /// took his right to write. What he wrote does not leave before he has read that.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -274,6 +391,59 @@ async fn a_request_sent_while_a_device_slept_counts_when_it_wakes() {
     close_broker_client(a).await;
     b.close().await;
     c.close().await;
+}
+
+/// Each device reads the journal of its own principal beside those of its spaces. Two members that
+/// are equally far in all of them take each other's file as current (§5.1). One whose broker showed
+/// it another journal of the space at the same place is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn members_exchange_a_file_and_only_a_forked_journal_is_refused() {
+    let world = Deployment::start().await;
+    let alice = member(&world, 7381).await;
+    let bob = member(&world, 7382).await;
+    introduce(&alice, &bob).await;
+    let a = world.client(&alice).await;
+    let b = world.client(&bob).await;
+    let space = world.team((&alice, &a), &[(&bob, &b)]).await;
+    a.refresh_authority().await.unwrap();
+    b.refresh_authority().await.unwrap();
+    close_broker_client(b).await;
+    let missed = sent(&alice, &a, space).await;
+
+    let file = alice
+        .endpoint
+        .export_bundle(space, Seq(0), rtk_proto::MAX_BUNDLE_LEN, 100_000)
+        .await
+        .unwrap()
+        .remove(0);
+    let read = rtk_proto::UnverifiedBundle::decode(&file)
+        .unwrap()
+        .verify(&alice.endpoint.device_key())
+        .unwrap();
+    let manifest = read.manifest().clone();
+    assert!(manifest.stamp.burn_feed_head.position > 0);
+    let key = rtk_crypto::KeyStore::signing_key(alice.keystore.as_ref(), rtk_sdk::DEVICE_KEY);
+    let key = key.unwrap().unwrap();
+    for burns in [true, false] {
+        let mut stamp = manifest.stamp;
+        let head = if burns {
+            &mut stamp.burn_feed_head
+        } else {
+            &mut stamp.revocation_feed_head
+        };
+        head.hash[0] ^= 1;
+        let items = read.items().to_vec();
+        let forked = rtk_proto::Bundle::seal(&key, alice.device, space, stamp, 1, 1, items);
+        let forked = forked.unwrap().encode().unwrap();
+        let refused = bob.endpoint.import_bundle(forked).await.unwrap_err();
+        assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+        assert!(bob.endpoint.body(missed).await.is_err());
+    }
+
+    let imported = bob.endpoint.import_bundle(file).await.unwrap();
+    assert_eq!(imported.freshness, None);
+    bob.endpoint.body(missed).await.unwrap();
+    close_broker_client(a).await;
 }
 
 /// An agent runs many commands at once, and each reads the feeds. Whichever answer is applied first,
@@ -588,4 +758,132 @@ async fn a_session_works_on_changes_and_once_a_second_and_not_on_every_answer() 
     let left = tokio::time::timeout(Duration::from_secs(15), leaves).await;
     left.expect("a queued message leaves without anyone asking");
     close_broker_client(a).await;
+}
+
+/// Bob's clock runs ahead while he is connected. What the server says is too old for him from the
+/// moment he reads it, and he is told that it is the clock (PRD §3.9, §5.1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn news_too_old_from_the_start_names_the_clocks() {
+    let mut world = Deployment::start().await;
+    let his = sdk::OffClock::default();
+    let right = std::mem::replace(&mut world.pki.clock, std::sync::Arc::new(his.clone()));
+    let bob = member(&world, 7381).await;
+    // A log of one entry would be as long as the one the fixture's first feeds invent.
+    member(&world, 7382).await;
+    let b = world.client(&bob).await;
+    world.pki.clock = right;
+    solo(&world, &bob, &b).await;
+    for minutes in [0, 4] {
+        his.set(minutes * 60_000);
+        let read = b.refresh_authority().await;
+        assert!(read.is_ok(), "{minutes} minutes ahead: {read:?}");
+        bob.endpoint.require_fresh_authority().await.unwrap();
+    }
+    for minutes in [6, 24 * 60] {
+        his.set(minutes * 60_000);
+        let told = b.refresh_authority().await.unwrap_err();
+        assert!(matches!(told, rtk_sdk::SdkError::ClocksApart), "{told}");
+        assert_eq!(told.outcome(), Outcome::PolicyInputStale);
+    }
+    his.set(0);
+    b.refresh_authority().await.unwrap();
+    bob.endpoint.require_fresh_authority().await.unwrap();
+    close_broker_client(b).await;
+}
+
+/// Bob deletes what he just wrote, and it is gone for Alice too, though his clock differs from the
+/// server's by up to a minute (PRD §3.9, §6.10, §8.4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_is_deleted_for_everybody_though_the_clock_of_its_author_is_off() {
+    let mut world = Deployment::start().await;
+    let alice = member(&world, 7391).await;
+    let his = sdk::OffClock::default();
+    let right = std::mem::replace(&mut world.pki.clock, std::sync::Arc::new(his.clone()));
+    let bob = member(&world, 7392).await;
+    let b = world.client(&bob).await;
+    world.pki.clock = right;
+    introduce(&alice, &bob).await;
+    let a = world.client(&alice).await;
+    let template = world.pki.template(SpaceTemplate::Team);
+    let created = alice.endpoint.create_space(template, SpaceKind::Group);
+    let space = created.await.unwrap();
+    world.publish(&alice, &a, space).await;
+    b.flush();
+    world.join(&alice, &a, &bob, space).await;
+    let grown = alice.endpoint.acknowledge_membership(space, None);
+    grown.await.unwrap();
+    for off in [-50_000, -5_000, 5_000, 50_000] {
+        his.set(off);
+        let target = sent(&bob, &b, space).await;
+        eventually(&alice.endpoint, || async {
+            alice.endpoint.body(target).await.is_ok()
+        })
+        .await;
+        let asked = bob.endpoint.request_burn(target).await;
+        let asked = asked.unwrap_or_else(|error| panic!("{off} ms: {error:?}"));
+        let burned = b.burn(asked).await;
+        for member in [&alice, &bob] {
+            let state = member.endpoint.space_info(space).await.unwrap().state;
+            assert_eq!(state, rtk_sdk::SpaceState::Active, "{off} ms");
+        }
+        burned.unwrap_or_else(|error| panic!("{off} ms: {error:?}"));
+        for member in [&alice, &bob] {
+            eventually(&member.endpoint, || async {
+                let gone = member.endpoint.body(target).await;
+                gone.is_err_and(|error| error.outcome() == Outcome::TargetBurned)
+            })
+            .await;
+        }
+    }
+    close_broker_client(a).await;
+    close_broker_client(b).await;
+}
+
+/// A member can put any date on the burn it asks for. One the others would hold against the broker
+/// is refused before anybody hears of it (§8.6), and the space goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_cannot_stop_a_space_with_the_date_of_a_deletion() {
+    let world = Deployment::start().await;
+    let (alice, bob) = (member(&world, 7393).await, member(&world, 7394).await);
+    let carol = member(&world, 7395).await;
+    introduce(&alice, &bob).await;
+    introduce(&alice, &carol).await;
+    introduce(&bob, &carol).await;
+    let (a, b) = (world.client(&alice).await, world.client(&bob).await);
+    let c = world.client(&carol).await;
+    let space = world.team((&alice, &a), &[(&bob, &b), (&carol, &c)]).await;
+    let target = sent(&bob, &b, space).await;
+    let honest = bob.endpoint.request_burn(target).await.unwrap();
+    let key = rtk_crypto::KeyStore::signing_key(&*bob.keystore, rtk_sdk::DEVICE_KEY);
+    let key = key.unwrap().unwrap();
+    let minute = DurationMs::from_mins(1);
+    let at = honest.statement.requested_at;
+    let before = rtk_types::Timestamp::from_millis(at.as_millis() - minute.as_millis());
+    for requested_at in [before, at.saturating_add(minute)] {
+        let request = rtk_proto::BurnRequest {
+            requested_at,
+            ..honest.statement.clone()
+        };
+        let request = rtk_proto::Signed::sign(request, &key).unwrap();
+        let refused = b.burn(request).await.map(drop).unwrap_err();
+        assert_eq!(refused.outcome(), Outcome::PolicyInputStale);
+    }
+    // What the others write and delete afterwards comes after everything the broker took before.
+    let later = sent(&alice, &a, space).await;
+    burn(&alice, &a, later).await;
+    let last = sent(&carol, &c, space).await;
+    for member in [&alice, &carol] {
+        eventually(&member.endpoint, || async {
+            let gone = member.endpoint.body(later).await;
+            gone.is_err_and(|error| error.outcome() == Outcome::TargetBurned)
+                && member.endpoint.body(last).await.is_ok()
+        })
+        .await;
+        assert!(member.endpoint.body(target).await.is_ok());
+        let state = member.endpoint.space_info(space).await.unwrap().state;
+        assert_eq!(state, rtk_sdk::SpaceState::Active);
+    }
+    for client in [a, b, c] {
+        close_broker_client(client).await;
+    }
 }

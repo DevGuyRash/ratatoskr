@@ -36,6 +36,7 @@ mod retry;
 use common::{Member, Pki, WAIT, introduce, join};
 use damage::DamagedBody;
 use rtk_env::failpoints::{self, Action};
+use rtk_env::{Clock, SystemClock};
 use rtk_policy::{CapabilityToken, Right, SpaceTemplate};
 use rtk_proto::{AndonControl, Deliver, DispatchPayload, Payload, PrincipalKind};
 use rtk_sdk::{
@@ -2476,6 +2477,56 @@ async fn unreadable_own_facts_do_not_send_a_restored_endpoint_to_readmission() {
             .unwrap(),
         StartupState::Restored
     );
+}
+
+/// The server dates what it says to a device that starts. That may be up to a minute ahead of the
+/// device's clock, and further apart the refusal names the clocks. The nonce keeps an old answer out,
+/// and which copy is older follows from the generation, whatever the date (§4.6 step 1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_is_compared_with_a_server_whose_clock_is_a_little_ahead() {
+    let start = SystemClock.now();
+    let clock = Arc::new(rtk_env::ManualClock::new(start));
+    let pki = Pki::new(clock);
+    let millisecond = DurationMs::from_millis(1);
+    let ahead = start.saturating_add(DurationMs::from_mins(1));
+    let old = start.checked_sub(DurationMs::from_mins(5)).unwrap();
+    for (seed, newer, state) in [
+        (140, 0, StartupState::Normal),
+        (141, 1, StartupState::Restored),
+    ] {
+        let member = Member::enroll(&pki, seed, PrincipalKind::Human).await;
+        let endpoint = rtk_sdk::Endpoint::open(
+            rtk_store::EndpointStore::open(&member.db).unwrap(),
+            pki.config(member.keystore.clone(), 3900 + seed),
+        )
+        .await
+        .unwrap();
+        let challenge = endpoint.startup_challenge().await.unwrap();
+        let recorded = challenge.local.statement;
+        let compare = |nonce, at| {
+            let evidence = rtk_sdk::StartupEvidence {
+                device: recorded.device,
+                nonce,
+                generation: recorded.generation + newer,
+                at,
+                epochs: Vec::new(),
+            };
+            let evidence = rtk_proto::Signed::sign(evidence, &pki.broker).unwrap();
+            endpoint.synchronize_startup(evidence, Vec::new())
+        };
+        for apart in [
+            ahead.saturating_add(millisecond),
+            old.checked_sub(millisecond).unwrap(),
+        ] {
+            let error = compare(challenge.nonce, apart).await.unwrap_err();
+            assert_eq!(error.outcome(), Outcome::PolicyInputStale);
+            assert!(error.explanation().unwrap().contains("clocks"));
+        }
+        let replayed = compare([0; 32], ahead).await.unwrap_err();
+        assert_eq!(replayed.outcome(), Outcome::PolicyInputStale);
+        assert_eq!(replayed.explanation(), None);
+        assert_eq!(compare(challenge.nonce, ahead).await.unwrap(), state);
+    }
 }
 
 /// This device's own message coming back from the broker completes the outbox entry it belongs

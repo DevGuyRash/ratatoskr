@@ -65,14 +65,15 @@ impl Endpoint {
                 SummaryProducer::MemberAgent,
                 record.policy.policy.confidentiality,
             )?;
-            let (triggers, retention) = rtk_retention::derivatives::inherit(&classes, ctx.now)?;
+            let at = rtk_retention::derivatives::made_at(&classes, ctx.now);
+            let (triggers, retention) = rtk_retention::derivatives::inherit(&classes, at)?;
             lineage.burn = triggers.clone();
             lineage.retention = retention;
             let burn = HeaderBurnClass {
                 triggers,
                 hide_until_floor: false,
             };
-            rtk_retention::policy::check_send(&record.policy.envelope()?, &burn, ctx.now)?;
+            rtk_retention::policy::check_send(&record.policy.envelope()?, &burn, at)?;
             let mut compose = Compose::new(
                 space,
                 thread,

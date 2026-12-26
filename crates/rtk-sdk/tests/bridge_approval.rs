@@ -188,7 +188,7 @@ where
         let text = shown(request.unwrap()).await.unwrap();
         match stay {
             Some(stay) => assert!(text.contains(stay), "{text}"),
-            None => assert!(!text.contains("burn"), "{text}"),
+            None => assert!(!text.contains(" burn"), "{text}"),
         }
     }
     let reviewed = alice

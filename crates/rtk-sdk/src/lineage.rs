@@ -65,12 +65,13 @@ pub(crate) fn compose(
         });
     }
     if !classes.is_empty() {
-        let (inherited, retention) = rtk_retention::derivatives::inherit(&classes, ctx.now)?;
+        let at = rtk_retention::derivatives::made_at(&classes, ctx.now);
+        let (inherited, retention) = rtk_retention::derivatives::inherit(&classes, at)?;
         let mut triggers = burn.triggers.triggers().to_vec();
         triggers.extend_from_slice(inherited.triggers());
         if let Some(ceiling) = retention.ceiling() {
             triggers.push(rtk_types::BurnTrigger::AtTime {
-                at: ctx.now.saturating_add(ceiling),
+                at: at.saturating_add(ceiling),
             });
         }
         burn.triggers = rtk_types::BurnClass::new(triggers);

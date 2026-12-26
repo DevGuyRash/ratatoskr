@@ -74,6 +74,76 @@ async fn daemon_binary() -> PathBuf {
     .unwrap()
 }
 
+/// `rtkd bridge` for the Slack bridge of `state`, by the configuration beside it.
+async fn bridge_command(state: &Path) -> Command {
+    let mut command = Command::new(daemon_binary().await);
+    command
+        .args(["bridge", "slack", "--state-dir"])
+        .arg(state)
+        .arg("--config")
+        .arg(state.join("bridge.toml"));
+    command
+}
+/// What a daemon that must not start says.
+async fn refused_start(mut command: Command) -> String {
+    command
+        .arg("--token-stdin")
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = tokio::process::Command::from(command)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut seed = zeroize::Zeroizing::new([0; 32]);
+    OsRng.fill_bytes(&mut *seed);
+    // It may be gone before it reads this.
+    let _ = tokio::io::AsyncWriteExt::write_all(&mut child.stdin.take().unwrap(), &*seed).await;
+    let output = tokio::time::timeout(Duration::from_secs(180), child.wait_with_output())
+        .await
+        .expect("the daemon ends")
+        .unwrap();
+    assert!(!output.status.success());
+    String::from_utf8(output.stderr).unwrap()
+}
+
+/// Run `named`, a command for the Slack bridge of `state`, in a shell, until that daemon listens.
+async fn starts_as_written(state: &Path, named: &str) {
+    use nix::sys::signal::{Signal, killpg};
+    let program = daemon_binary().await;
+    let config = state.join("bridge.toml");
+    let line = named
+        .replace("rtkd bridge", &format!("{} bridge", program.display()))
+        .replace("PLATFORM", "slack")
+        .replace("DIRECTORY", state.to_str().unwrap())
+        .replace("FILE", config.to_str().unwrap());
+    let mut shell = tokio::process::Command::new("sh")
+        .args(["-c", &line])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let group = nix::unistd::Pid::from_raw(shell.id().unwrap().cast_signed());
+    let socket = state.join("api/rtkd.sock");
+    tokio::time::timeout(Duration::from_secs(180), async {
+        while tokio::net::UnixStream::connect(&socket).await.is_err() {
+            assert_eq!(shell.try_wait().unwrap(), None, "{line}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the bridge listens");
+    killpg(group, Signal::SIGTERM).unwrap();
+    shell.wait().await.unwrap();
+    // The shell may be gone before its bridge is.
+    while killpg(group, None).is_ok() {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 struct Daemon {
     child: Child,
     client: LocalClient,
@@ -88,13 +158,33 @@ impl Daemon {
     }
     /// Start the daemon, expecting a custodian of its own to run, or none (a remote one).
     async fn start_expecting(state: &Path, binary: &Path, local_custodian: bool) -> Self {
+        let mut command = Command::new(binary);
+        command.args(["run", "--state-dir"]).arg(state);
+        Self::spawn(state, command, local_custodian).await
+    }
+    /// The daemon of a person, who founds an installation in `state`.
+    async fn start_person(state: &Path) -> Self {
+        let mut command = Command::new(daemon_binary().await);
+        command.args(["run", "--person", "--state-dir"]).arg(state);
+        Self::spawn(state, command, true).await
+    }
+    /// The Slack bridge of `state`, whose operator provisioned it with `credential`.
+    async fn start_bridge(state: &Path, space: SpaceId, credential: SecretHandleId) -> Self {
+        std::fs::write(
+            state.join("bridge.toml"),
+            format!(
+                "operator = \"Acme Bridges\"\nspaces = [\"{space}\"]\nworkspace = \"team\"\ntarget = \"channel\"\ncredential = \"{credential}\"\n"
+            ),
+        )
+        .unwrap();
+        Self::spawn(state, bridge_command(state).await, true).await
+    }
+    async fn spawn(state: &Path, mut command: Command, local_custodian: bool) -> Self {
         use std::io::Write;
         let mut seed = zeroize::Zeroizing::new([0; 32]);
         OsRng.fill_bytes(&mut *seed);
         let (_, token) = rtkd_core::api::bootstrap_token(seed.clone()).unwrap();
-        let mut child = Command::new(binary)
-            .args(["run", "--state-dir"])
-            .arg(state)
+        let mut child = command
             .arg("--token-stdin")
             .env_clear()
             .stdin(Stdio::piped())
@@ -878,6 +968,321 @@ async fn unusable_secret_forms_and_operations_are_absent_capabilities() {
     daemon.stop().await;
 }
 
+/// A bridge uses its credentials through bound adapters alone (§17.5, "Processes on an endpoint
+/// host"): a use a tool of its own would make, contained or veiled, is refused in a bridge whatever
+/// was confirmed for it, and no secret with such a use is created there. A bound use is the
+/// platform credential's own and stays, also through an adapter no one reviewed (MRA-4).
+#[tokio::test]
+async fn a_bridge_uses_a_secret_through_a_bound_adapter_alone() {
+    let state = tempfile::tempdir().unwrap();
+    // The space and the secret exist before this rule applies to them.
+    let daemon = Daemon::start(state.path()).await;
+    let up = up(&daemon).await;
+    let contained = import_metadata(&up);
+    let mut bound = contained.clone();
+    bound.policy.contained_uses.clear();
+    bound.policy.bound_uses = vec![platform_use()];
+    let mut mixed = contained.clone();
+    mixed.policy.bound_uses = vec![platform_use()];
+    let mut veiled = bound.clone();
+    veiled.policy.bound_uses.clear();
+    veiled.policy.veiled_uses.push(VeiledUseInput {
+        form: VeiledForm::Stdin {},
+        executable_digest: [7; 32],
+        arguments: Vec::new(),
+        alphabet_bits: 2,
+    });
+    let held = upload(&daemon, mixed.clone()).await;
+    let run = |destination: &str| RunRequest {
+        command: vec!["true".into()],
+        secrets: vec![SecretMount {
+            environment_name: "CREDENTIAL".into(),
+            handle: held,
+            destination: destination.into(),
+        }],
+        enforcement: EnforcementClass::X0,
+        budget: None,
+    };
+    // An endpoint that is no bridge is asked for the creator's confirmation, and no more.
+    if cfg!(target_os = "linux") {
+        assert_eq!(
+            reported(
+                daemon
+                    .client
+                    .call::<ops::Run>(&run("https://example.org"), DEADLINE)
+                    .await
+            ),
+            Outcome::CeremonyRequired
+        );
+    }
+    daemon.stop().await;
+
+    becomes_a_service(state.path()).await;
+    let bridge = Daemon::start_bridge(state.path(), up.solo.space, held).await;
+    let outside = Outcome::SecretUseDenied {
+        reason: Some(SecretUseDeniedReason::OutsideAdapter),
+    };
+    if cfg!(target_os = "linux") {
+        for (destination, answer) in [
+            ("https://example.org", &outside),
+            // Neither its form nor its class stops the same secret's bound use.
+            ("bridge-platform", &Outcome::CeremonyRequired),
+        ] {
+            let used = bridge
+                .client
+                .call::<ops::Run>(&run(destination), DEADLINE)
+                .await;
+            assert_eq!(&reported(used), answer, "{destination}");
+        }
+    }
+    // Its delegate gets no further with the secret than the bridge itself (§12.5).
+    #[cfg(target_os = "linux")]
+    {
+        let delegate = delegate_with(&bridge, up.solo.space, held).await;
+        let used = as_delegate(&delegate, "run", &run("https://example.org")).await;
+        let used: Reply<RunResult> = serde_json::from_value(used["reply"].clone()).unwrap();
+        assert!(
+            matches!(&used, Reply::Reported { outcome, .. } if *outcome == outside),
+            "{used:?}"
+        );
+    }
+    for metadata in [contained, veiled, mixed] {
+        let put = SecretPutRequest {
+            source: Default::default(),
+            metadata,
+            generate: None,
+            exchange: None,
+            rotates: None,
+        };
+        // The preflight predicts the refusal the import then makes.
+        let preview = PreflightRequest {
+            action: PreflightAction::Secret(put.clone()),
+            cached_only: true,
+        };
+        let preview = bridge.client.call::<ops::Preflight>(&preview, DEADLINE);
+        let Reply::Completed { result: preview } = preview.await.unwrap().reply else {
+            panic!("a bridge's preflight");
+        };
+        assert!(
+            preview
+                .secrets
+                .iter()
+                .filter(|secret| secret.mode == SecretMode::Contained)
+                .all(|secret| secret.outcome.as_ref() == Some(&outside)),
+            "{:?}",
+            preview.secrets
+        );
+        assert_eq!(
+            reported(bridge.client.call::<ops::SecretPut>(&put, DEADLINE).await),
+            outside
+        );
+    }
+    // A secret with bound uses alone is created.
+    upload(&bridge, bound).await;
+    bridge.stop().await;
+}
+
+/// What a daemon may do with its secrets follows from whom its state belongs to, not from the
+/// command that opens it: `rtk` starts `rtkd run` by itself where no daemon answers.
+#[tokio::test]
+async fn a_bridges_state_is_opened_by_a_bridge_alone() {
+    let [agents, bridges] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    let (space, credential) = (
+        SpaceId::from_bytes([5; 16]),
+        SecretHandleId::from_bytes([7; 16]),
+    );
+    Daemon::start(agents.path()).await.stop().await;
+    let bridge = Daemon::start_bridge(bridges.path(), space, credential).await;
+    bridge.stop().await;
+
+    for person in [false, true] {
+        let mut command = Command::new(daemon_binary().await);
+        command.arg("run").args(person.then_some("--person"));
+        command.arg("--state-dir").arg(bridges.path());
+        let said = refused_start(command).await;
+        assert!(said.contains("belongs to a bridge"), "{said}");
+        // The command it names works as it stands there.
+        let named = said.split('`').find(|named| named.contains("rtkd bridge"));
+        starts_as_written(bridges.path(), named.unwrap()).await;
+    }
+    // Its configuration names somebody else than its spaces were told.
+    let config = bridges.path().join("bridge.toml");
+    let named = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, named.replace("Acme Bridges", "Somebody Else")).unwrap();
+    let said = refused_start(bridge_command(bridges.path()).await).await;
+    assert!(
+        said.contains("operated by `Acme Bridges`") && said.contains("`Somebody Else`"),
+        "{said}"
+    );
+    std::fs::write(&config, named).unwrap();
+    std::fs::copy(
+        bridges.path().join("bridge.toml"),
+        agents.path().join("bridge.toml"),
+    )
+    .unwrap();
+    let said = refused_start(bridge_command(agents.path()).await).await;
+    assert!(
+        said.contains("no bridge") && said.contains("rtk daemon run"),
+        "{said}"
+    );
+    // Neither attempt changed whose it is.
+    Daemon::start(agents.path()).await.stop().await;
+    let bridge = Daemon::start_bridge(bridges.path(), space, credential).await;
+    bridge.stop().await;
+}
+
+/// Certify the principal of the stopped daemon in `state` as a service, which is what a bridge is.
+/// A bridge whose custodian is not separated gets no space of its own (§25 F1), so a test here takes
+/// one that has a space and a secret already.
+async fn becomes_a_service(state: &Path) {
+    let runtime = rtkd_core::endpoint::EndpointRuntime::open(state)
+        .await
+        .unwrap();
+    let mut identity = runtime.endpoint().identity().await.unwrap();
+    drop(runtime);
+    let directory = state.join("endpoint");
+    let machine_key = MachineKey::load_or_create(&directory.join("machine.key")).unwrap();
+    let keys = FileKeyStore::open(
+        &directory.join("keys.rce"),
+        Unlock::MachineKey(&machine_key),
+        &MachineId::detect().unwrap(),
+    )
+    .unwrap();
+    let authority = rtk_crypto::KeyStore::signing_key(&keys, "daemon-identity-authority")
+        .unwrap()
+        .unwrap();
+    drop(keys);
+    let mut credential = identity.credential.statement;
+    credential.kind = rtk_proto::PrincipalKind::Service;
+    credential.issued_at = SystemClock.now();
+    credential.expiry = credential.expiry.saturating_add(DurationMs::from_mins(1));
+    identity.credential = rtk_proto::Signed::sign(credential, &authority).unwrap();
+    let runtime = rtkd_core::endpoint::EndpointRuntime::open(state)
+        .await
+        .unwrap();
+    runtime.endpoint().install_identity(identity).await.unwrap();
+}
+
+/// A local delegate of `daemon`'s endpoint that was handed `secret`, by its credential.
+#[cfg(target_os = "linux")]
+async fn delegate_with(
+    daemon: &Daemon,
+    space: SpaceId,
+    secret: SecretHandleId,
+) -> rtkd_core::delegates::DelegateCredential {
+    let thread = ThreadCreateRequest {
+        space,
+        title: "handed out".into(),
+        retention: None,
+    };
+    let thread = daemon.client.call::<ops::ThreadCreate>(&thread, DEADLINE);
+    let Reply::Completed { result: thread } = thread.await.unwrap().reply else {
+        panic!("a thread for the delegate");
+    };
+    let create = DelegateCreateRequest {
+        principal: None,
+        class: Some(DelegateClass::D2),
+        space,
+        threads: vec![thread.thread],
+        rights: vec![rtk_policy::Right::new("read").unwrap()],
+        secrets: vec![secret],
+        expiry: SystemClock.now().saturating_add(DurationMs::from_mins(10)),
+        program: None,
+        services: Vec::new(),
+        assistant: None,
+    };
+    let created = daemon.client.call::<ops::DelegateCreate>(&create, DEADLINE);
+    let reply = created.await.unwrap().reply;
+    let Reply::Completed { result: view } = reply else {
+        panic!("a delegate: {reply:?}");
+    };
+    rtkd_core::delegates::DelegateCredential::read(view.credential_file.unwrap().as_ref()).unwrap()
+}
+
+/// The answer to `operation` asked with a delegate's credential.
+#[cfg(target_os = "linux")]
+async fn as_delegate(
+    credential: &rtkd_core::delegates::DelegateCredential,
+    operation: &str,
+    input: &impl serde::Serialize,
+) -> serde_json::Value {
+    use http_body_util::{BodyExt, Full};
+    let rtkd_core::delegates::DelegateRoute::Socket(socket) = &credential.route else {
+        panic!("a delegate without a sandbox");
+    };
+    let path = format!("/v1/operations/{operation}");
+    let body = serde_json::to_vec(input).unwrap();
+    let mut request = http::Request::post(&path)
+        .header("host", "localhost")
+        .header("content-type", "application/json")
+        .header("authorization", credential.authorization())
+        .body(Full::new(bytes::Bytes::from(body.clone())))
+        .unwrap();
+    let signer = credential.signer().unwrap();
+    signer.sign(&path, request.headers_mut(), &body).unwrap();
+    let stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+            .await
+            .unwrap();
+    let _driver = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(connection));
+    let response = sender.send_request(request).await.unwrap();
+    let answer = response.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&answer)
+        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&answer)))
+}
+
+/// Humans keep pass-through (§25 D4), beside the rule for bridges: a person's own daemon creates a
+/// secret with a contained use, and a run with it is asked for the confirmation alone. That the
+/// confirmed use then works is `secret_second_device` of `rtk-e2e`.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_person_keeps_the_contained_use_of_their_own_secret() {
+    let state = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start_person(state.path()).await;
+    let up = up(&daemon).await;
+    let request = RunRequest {
+        command: vec!["true".into()],
+        secrets: vec![SecretMount {
+            environment_name: "CREDENTIAL".into(),
+            handle: upload(&daemon, import_metadata(&up)).await,
+            destination: "https://example.org".into(),
+        }],
+        enforcement: EnforcementClass::X0,
+        budget: None,
+    };
+    let asked = daemon.client.call::<ops::Run>(&request, DEADLINE).await;
+    assert_eq!(reported(asked), Outcome::CeremonyRequired);
+    daemon.stop().await;
+}
+
+/// What a bridge's own credential allows: one operation of its platform's adapter.
+fn platform_use() -> BoundUseInput {
+    let pin = |value: &str| serde_json::json!({"kind": "enumeration", "values": [value]});
+    serde_json::from_value(serde_json::json!({
+        "adapter": "bridge-platform",
+        "operation": "send",
+        "parameters": {
+            "platform": pin("slack"),
+            "account": pin("team"),
+            "gateway": pin("https://example.org"),
+            "gateway_pin": pin(&"0".repeat(64)),
+        },
+        "charged": false,
+        "twin": null,
+        "destination": {"kind": "origin", "origin": "https://example.org"},
+        "rate": {"uses": 600, "per": 60_000},
+    }))
+    .unwrap()
+}
+
+fn reported<T: std::fmt::Debug>(answer: Result<Response<T>, rtk_api::ApiError>) -> Outcome {
+    match answer.unwrap().reply {
+        Reply::Reported { outcome, .. } => outcome,
+        reply => panic!("expected a refusal, got {reply:?}"),
+    }
+}
+
 /// `secret.relay` needs `secret:share` (§7.11) under fresh authority before any policy or
 /// recipient check, and the note-to-self space never grants it (§6.11): a relayable secret
 /// there is refused for that right, and an unknown handle is not found.
@@ -1300,7 +1705,6 @@ fn completed<T: std::fmt::Debug>(response: Response<T>) -> T {
 /// can do (ingest, cells) is `capability-absent`. Whoever answers in the
 /// custodian's place without its keys gets no call, and the daemon runs at SC-3.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "switched off (rtkd_core::custody::remote_custodian_offered): this starts a daemon with a [custodian] table"]
 async fn a_configured_remote_custodian_serves_the_daemon_over_its_use_api() {
     use rtk_custodian::remote::serve_remote;
     use rtk_net::tls::{SpkiPin, TlsIdentity, TrustRoots};

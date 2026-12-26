@@ -893,6 +893,9 @@ pub struct SpaceRemoveArgs {
     #[arg(requires = "principal", conflicts_with = "args")]
     pub space: Option<rtk_types::SpaceId>,
     pub principal: Option<rtk_types::PrincipalId>,
+    /// Remove only this device of theirs, and leave the others in.
+    #[arg(long, requires = "principal")]
+    pub device: Option<rtk_types::DeviceId>,
     #[command(flatten)]
     pub json: JsonArgs,
 }
@@ -1120,6 +1123,14 @@ pub enum ConsentCommand {
         #[arg(long)]
         code: Option<String>,
     },
+    /// Let mentions by a member of a space reach your agent (`--agent NAME`) in threads there that it
+    /// does not follow, for 30 days. It shows what that means; repeat it with the printed code.
+    AllowPull {
+        space: rtk_types::SpaceId,
+        principal: rtk_types::PrincipalId,
+        #[arg(long)]
+        code: Option<String>,
+    },
     #[command(flatten)]
     Operation(ConsentOperation),
 }
@@ -1141,7 +1152,7 @@ impl ConsentCommand {
         match self {
             Self::Review { .. } => OperationId::ConsentReplace,
             Self::Block { .. } => OperationId::ConsentNarrow,
-            Self::Widen { .. } => OperationId::ConsentLoosen,
+            Self::Widen { .. } | Self::AllowPull { .. } => OperationId::ConsentLoosen,
             Self::Operation(command) => command.request().0,
         }
     }
@@ -2749,10 +2760,10 @@ fn refused_install(error: &rtkd_core::Error) -> Value {
     reported(OperationId::Install, outcome, Some(&reason))
 }
 
-/// How this account operates a service of the Linux system install (§17.5).
-#[cfg(target_os = "linux")]
+/// How this account operates a service of the system install (§17.5).
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use rtkd_core::service::Access;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 struct Access {
     socket: PathBuf,
     server_uid: u32,
@@ -2760,11 +2771,11 @@ struct Access {
     authorization: Zeroizing<String>,
 }
 fn installed_service(name: &str) -> rtkd_core::Result<Access> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
         Access::load(rtkd_core::service::Service::parse(name)?)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = name;
         Err(rtkd_core::Error::refused(
@@ -2776,15 +2787,21 @@ fn installed_service(name: &str) -> rtkd_core::Result<Access> {
 
 /// The first `rtk install --system` is the native installer in `rtkd`, run here by the same user
 /// with the same options: root installs, anyone else is refused before anything changes.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 async fn install_system(options: &[std::ffi::OsString]) -> Value {
     // This file and the `rtkd` beside it are where the operator's agents may write. Once root has
     // an executable of its own, root runs that one.
     if let Some(own) = rtkd_core::service::own_installer() {
-        let reason = format!(
-            "already installed: upgrade or remove it with `sudo {} install --system …`, which only root can change",
-            own.display()
-        );
+        let own = own.display();
+        let reason = if cfg!(windows) {
+            format!(
+                "already installed: upgrade or remove it in an elevated command prompt with `\"{own}\" install --system …`, which only administrators can change"
+            )
+        } else {
+            format!(
+                "already installed: upgrade or remove it with `sudo {own} install --system …`, which only root can change"
+            )
+        };
         return reported(OperationId::Install, Outcome::PolicyDenied, Some(&reason));
     }
     let run = tokio::process::Command::new(crate::daemon_binary())
@@ -2802,7 +2819,10 @@ async fn install_system(options: &[std::ffi::OsString]) -> Value {
             Some("rtkd is not beside this command"),
         );
     };
+    let diagnostics = String::from_utf8_lossy(&output.stderr);
     if output.status.success() {
+        // What this installation does not keep apart, and why.
+        eprint!("{diagnostics}");
         return ops::Install::response(Reply::Completed { result: Empty {} })
             .ok()
             .and_then(|response| serde_json::to_value(response).ok())
@@ -2815,7 +2835,6 @@ async fn install_system(options: &[std::ffi::OsString]) -> Value {
             });
     }
     // The installer ends with `outcome: reason`; anything a system tool said comes before it.
-    let diagnostics = String::from_utf8_lossy(&output.stderr);
     let last = diagnostics.trim_end().lines().last().unwrap_or_default();
     match last.split_once(": ") {
         Some((outcome, reason)) if outcome.parse::<Outcome>().is_ok() => {
@@ -3403,9 +3422,11 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
                 None => space_invocation(operation, &args.space),
             },
             SpaceCommand::Remove(args) => match (args.space, args.principal) {
-                (Some(space), Some(principal)) => {
-                    plain::<ops::SpaceRemove>(&MemberRequest { space, principal })
-                }
+                (Some(space), Some(principal)) => plain::<ops::SpaceRemove>(&RemoveRequest {
+                    space,
+                    principal,
+                    device: args.device,
+                }),
                 _ => generic(operation, &args.json),
             },
             SpaceCommand::Other(command) => generic(operation, command.request().1),
@@ -3433,6 +3454,18 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
                 rtkd_core::consent::Step::Widen {
                     space,
                     value: to.into(),
+                    code,
+                },
+            ))),
+            ConsentCommand::AllowPull {
+                space,
+                principal,
+                code,
+            } => Ok(Some(consent_step(
+                operation,
+                rtkd_core::consent::Step::AllowPull {
+                    space,
+                    sender: principal,
                     code,
                 },
             ))),
@@ -4057,6 +4090,12 @@ async fn warn_expiring(client: &SurfaceClient) {
             partner.org
         );
     }
+    for code in result.foreign_codes {
+        eprintln!(
+            "The identity journal of {} names a {}. The command that accepts it, only if it is yours: `rtk device accept-alerts --args '{{\"alerts\": [\"{}\"]}}'`, and confirm there what that proposes.",
+            code.principal, code.description, code.alert
+        );
+    }
     let now = rtk_env::SystemClock.now();
     for item in result.expiring {
         let day = rtk_types::DurationMs::from_days(1).as_millis();
@@ -4212,8 +4251,11 @@ async fn stream_secret_plan(
     let trusted_socket = PathBuf::from(&plan.custodian_socket);
     let token_path = trusted_socket.with_extension("token");
     #[cfg(windows)]
-    let file =
-        rtk_crypto::private_fs::open(&token_path).map_err(|_| SurfaceError::Authentication)?;
+    let file = match installed_custodian {
+        Some(custodian) => rtkd_core::service::open_token(&token_path, custodian).ok(),
+        None => rtk_crypto::private_fs::open(&token_path).ok(),
+    }
+    .ok_or(SurfaceError::Authentication)?;
     #[cfg(unix)]
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -4355,15 +4397,6 @@ fn apply_ingest_answer(
                 Some(&format!(
                     "custodian ingestion pending activation: {}",
                     exposure.join("; ")
-                )),
-            );
-        }
-        IngestAnswer::NeedsPolicy { lineage } => {
-            *value = reported(
-                OperationId::SecretPut,
-                Outcome::ImportedPendingActivation,
-                Some(&format!(
-                    "custodian requires a re-signed policy for lineage {lineage}"
                 )),
             );
         }
@@ -4610,7 +4643,7 @@ where
         emit_line(render(&value, cli.json));
         return response_exit_code(&value);
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if let Command::Install(args) = &cli.command
         && args.system
         && args.args.is_none()
@@ -4851,16 +4884,22 @@ where
             }
         };
     }
+    // What this client opens itself it checks against the log its installation trusts, which a
+    // socket names as well as `--state-dir` does.
+    let trusting = cli
+        .state_dir
+        .clone()
+        .or_else(|| daemon_state_for_socket(&socket, None, explicit_socket).ok());
     if let Some(deposit) = invocation.deposit.take()
         && let Err((outcome, reason)) =
-            seal_deposit(&mut invocation, deposit, cli.state_dir.as_deref()).await
+            seal_deposit(&mut invocation, deposit, trusting.as_deref()).await
     {
         let value = reported(operation, outcome, Some(&reason));
         emit_line(render(&value, cli.json));
         return response_exit_code(&value);
     }
     if let Some(native) = invocation.native_open.take() {
-        return match native_open(native, cli.state_dir.as_deref()).await {
+        return match native_open(native, trusting.as_deref()).await {
             Ok(opened) => emit_native_open(operation, opened, cli.json),
             Err((outcome, reason)) => {
                 let value = reported(operation, outcome, Some(&reason));
@@ -5025,6 +5064,8 @@ where
     // A deposit is answered once its receiver took it, which may take most of a minute (§13.5).
     let least = match operation {
         OperationId::LinkPost => 70,
+        // A device whose clock is a little off waits up to a minute for the other's.
+        OperationId::Enroll => ENROLL_PATIENCE,
         OperationId::Up => rtkd_core::supervisor::START_PATIENCE.as_secs(),
         _ => 1,
     };
@@ -5048,12 +5089,26 @@ where
         Some(_) => crate::delegate::Interrupts::listen().ok(),
         None => None,
     };
+    let links_device = operation == OperationId::Enroll
+        && serde_json::from_slice::<EnrollRequest>(&invocation.arguments).is_ok_and(|request| {
+            matches!(
+                request.link,
+                Some(EnrollLink::AdmitDevice { .. } | EnrollLink::Approve { .. })
+            )
+        });
     let begun = std::time::Instant::now();
     let bodies = loop {
         let call = client.call(operation.spec(), &invocation.arguments, call_timeout);
         let call = async {
             match operation {
                 OperationId::Up => crate::patiently("The installation is being set up", call).await,
+                OperationId::Enroll if links_device => {
+                    crate::patiently(
+                        "The server has to record this identity's recovery code before another device is let in; this waits for it",
+                        call,
+                    )
+                    .await
+                }
                 _ => call.await,
             }
         };
@@ -5314,6 +5369,10 @@ where
     exit_code
 }
 
+/// How many seconds a step of an enrollment may take: the way to the organization's authority and
+/// back, and the minute two clocks may differ.
+const ENROLL_PATIENCE: u64 = 180;
+
 /// Send a ticket's claim to the organization's identity authority through the broker this machine
 /// is connected to, so that nobody has to carry it. Where that is not possible now, the answer
 /// keeps the claim and says why.
@@ -5324,12 +5383,14 @@ async fn submit_claim(client: &SurfaceClient, value: &mut Value) {
         "display_name": "",
         "link": { "step": "submit-claim", "claim": claim },
     });
-    let answer = client
-        .call(
-            OperationId::Enroll.spec(),
-            request.to_string().as_bytes(),
-            Duration::from_secs(60),
-        )
+    let body = request.to_string();
+    let asked = client.call(
+        OperationId::Enroll.spec(),
+        body.as_bytes(),
+        Duration::from_secs(ENROLL_PATIENCE),
+    );
+    let what = "waiting for the organization to admit this machine, up to a minute where a clock is a little off";
+    let answer = crate::patiently(what, asked)
         .await
         .ok()
         .and_then(|body| serde_json::from_slice::<Value>(&body).ok());
@@ -5365,6 +5426,10 @@ async fn run_daemon(cli: &Cli) -> i32 {
         .state_dir
         .clone()
         .unwrap_or_else(crate::default_state_dir);
+    let Ok(mut stop) = crate::Stop::listen() else {
+        eprintln!("this system does not tell the daemon when to stop, so it does not start");
+        return 4;
+    };
     let mut lease = match crate::session::connect(
         &state,
         None,
@@ -5394,20 +5459,8 @@ async fn run_daemon(cli: &Cli) -> i32 {
         "the daemon for {} is running; stop it with Ctrl-C",
         state.display()
     );
-    #[cfg(unix)]
-    let terminated = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut signal) => {
-                signal.recv().await;
-            }
-            Err(_) => std::future::pending().await,
-        }
-    };
-    #[cfg(not(unix))]
-    let terminated = std::future::pending::<()>();
     tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        () = terminated => {}
+        () = stop.asked() => {}
         () = lease.ended() => {
             eprintln!("the daemon ended by itself; what it wrote is above. Start it again with `rtk daemon run`");
             return 4;
@@ -5707,23 +5760,6 @@ mod tests {
         .unwrap();
         assert_eq!(value["reply"]["outcome"], "policy-denied");
         assert_eq!(response_exit_code(&value), 3);
-    }
-
-    #[test]
-    fn custodian_lineage_rejoin_requires_a_resigned_policy() {
-        let mut value = serde_json::json!({
-            "reply": {"status": "completed", "result": {}}
-        });
-        apply_ingest_answer(
-            OperationId::SecretPut,
-            &mut value,
-            IngestAnswer::NeedsPolicy {
-                lineage: rtk_types::LineageId::from_bytes([1; 16]),
-            },
-        )
-        .unwrap();
-        assert_eq!(value["reply"]["outcome"], "imported, pending-activation");
-        assert_eq!(response_exit_code(&value), 8);
     }
 
     #[test]

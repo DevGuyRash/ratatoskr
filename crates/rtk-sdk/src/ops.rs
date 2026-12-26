@@ -36,6 +36,20 @@ use crate::store::{Tx, kind, seq_key};
 const CONSENT: &[u8] = b"consent-manifest";
 pub(crate) const AGENT_POLICY: &[u8] = b"agent-consent-policy";
 
+/// The operation of the error-watcher template (PRD §11.8): it reports one [`ObservedError`].
+pub const WATCH_OPERATION: &str = "ratatoskr.error-watcher.watch";
+
+/// The arguments of [`WATCH_OPERATION`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservedError {
+    pub target: String,
+    pub steps: Vec<String>,
+    pub observed: String,
+    pub expected: String,
+    pub severity: rtk_proto::Severity,
+}
+
 /// Queue a fenced result inside the caller's transaction (PRD §6.5, §10.4).
 pub(crate) fn queue_result(
     ctx: &mut Ctx<'_>,
@@ -61,6 +75,7 @@ pub(crate) fn queue_result(
             output,
         }),
     );
+    compose.audience = held.audience();
     crate::derivation::narrow_to_decision(ctx, space, &mut compose.derivative_policy)?;
     compose.request = Some(RequestHeader {
         request_id: RequestId::from_bytes(ctx.random()),
@@ -716,6 +731,13 @@ pub(crate) fn apply_sequenced(
             crate::availability::CONTROL => {
                 if let Err(error) = crate::availability::receive(ctx, record.space, bytes) {
                     return Ok(Some(void(error)?));
+                }
+            }
+            // Also from a stale bundle: the later decision holds, whichever arrives first.
+            crate::blocks::CONTROL if !own => {
+                let heard = crate::blocks::receive(ctx, record, sender, bytes);
+                if let Err(outcome) = receive::verdict(heard)? {
+                    tracing::info!(target: "rtk_sdk", %outcome, "ignored a word on blocks");
                 }
             }
             // A withdrawal's authority is its release signature and it only ever refuses more,
@@ -2506,6 +2528,7 @@ impl Endpoint {
                 thread,
                 Payload::Progress(ProgressPayload { request, note }),
             );
+            compose.audience = held.audience();
             crate::derivation::narrow_to_decision(ctx, space, &mut compose.derivative_policy)?;
             compose.state_change = Some((change, generation));
             compose.request = Some(RequestHeader {
@@ -2848,12 +2871,18 @@ impl Endpoint {
     /// this one included, deletes its copy when it applies the feed.
     pub async fn request_burn(&self, message: MessageRef) -> Result<Signed<BurnRequest>> {
         self.run(move |ctx| {
-            check_burn(ctx, message)?;
+            let sequenced_at = check_burn(ctx, message)?;
+            // Members hold it against the sequencer when a burn was asked for before the message or
+            // after the burn, by the sequencer's own time. Whatever this device's clock says (§3.9),
+            // what it read last in the space came between the two.
+            let cursor = space::load(ctx.tx, message.space)?.cursor;
+            let latest = receive::shown(ctx.tx, message.space, cursor)?
+                .map_or(sequenced_at, |item| item.statement.delivered_at);
             Ok(Signed::sign(
                 BurnRequest {
                     target: message,
                     requester: ctx.inner.device,
-                    requested_at: ctx.now,
+                    requested_at: ctx.now.min(latest).max(sequenced_at),
                 },
                 ctx.inner.keys().signing(),
             )?)
@@ -2915,8 +2944,9 @@ fn owner_role(ctx: &mut Ctx<'_>, record: &space::SpaceRecord) -> Result<BTreeSet
 }
 
 /// Whether this principal may burn `message` now: its own, or any with `burn` in the space, once
-/// the retention floor of the space and of the message has passed (§6.10, §8.3).
-pub(crate) fn check_burn(ctx: &Ctx<'_>, message: MessageRef) -> Result<()> {
+/// the retention floor of the space and of the message has passed (§6.10, §8.3). Returns when the
+/// sequencer took the message; this device's clock may be behind that (§3.9).
+pub(crate) fn check_burn(ctx: &Ctx<'_>, message: MessageRef) -> Result<Timestamp> {
     let record = space::load(ctx.tx, message.space)?;
     let held = receive::message(ctx.tx, message.space, message.seq)?
         .filter(|held| held.reference() == message)
@@ -2930,13 +2960,15 @@ pub(crate) fn check_burn(ctx: &Ctx<'_>, message: MessageRef) -> Result<()> {
     // The notice of a burn takes a position, too.
     crate::contradiction::require_whole(ctx.tx, message.space)?;
     let mut envelope = record.policy.envelope()?;
-    let current_floor = envelope.floor_at(held.annotation.statement.delivered_at)?;
+    let sequenced_at = held.annotation.statement.delivered_at;
+    let now = ctx.now.max(sequenced_at);
+    let current_floor = envelope.floor_at(sequenced_at)?;
     envelope.retention = held.header.statement.retention_class;
-    let message_floor = envelope.floor_at(held.annotation.statement.delivered_at)?;
-    if ctx.now < current_floor.max(message_floor) {
+    let message_floor = envelope.floor_at(sequenced_at)?;
+    if now < current_floor.max(message_floor) {
         return Err(Outcome::BurnConflictsRetentionFloor.into());
     }
-    Ok(())
+    Ok(sequenced_at)
 }
 
 /// A notice as members hold it.

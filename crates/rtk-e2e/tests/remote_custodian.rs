@@ -34,6 +34,9 @@ use rtk_types::{CustodianClass, SecretHandleId};
 use serde_json::{Value, json};
 use support::{Daemon, completed};
 
+/// How the other machine's clock stands to this one's, in milliseconds, while everything is set up.
+const BEHIND: i64 = -400;
+
 /// The classes `device` reports, once its custodian's is `class`.
 async fn reports(device: &Daemon, class: CustodianClass) -> ClassReport {
     eventually("the custodian class", async || {
@@ -79,7 +82,6 @@ async fn signs(laptop: &Daemon, space: rtk_types::SpaceId, handle: SecretHandleI
 /// One on another machine is SC-1 once the person's KT entry carries its statement, and only then
 /// takes the key and signs. What the desk takes back ends there too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "switched off (rtkd_core::custody::remote_custodian_offered): the person's second computer does not get their invitation"]
 async fn a_person_keeps_a_signing_key_on_another_machine() {
     if let Some(reason) = guest::unavailable() {
         assert!(
@@ -90,7 +92,7 @@ async fn a_person_keeps_a_signing_key_on_another_machine() {
         return;
     }
     let canary = Canary::generate(&mut rand_core::OsRng);
-    let mut desk = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    let mut desk = secret::Fixture::of_person(common::Backend::Sqlite, &canary).await;
     let rtkd = desk.binary.clone();
 
     // ---- On the laptop's own machine: every key and statement is right, and it is SC-3 ----
@@ -111,7 +113,7 @@ async fn a_person_keeps_a_signing_key_on_another_machine() {
     drop(serving);
 
     // ---- On another machine ----
-    let machine = tokio::task::block_in_place(|| remote::Machine::start(&rtkd));
+    let machine = tokio::task::block_in_place(|| remote::Machine::start(&rtkd, BEHIND));
     assert_eq!(machine.status["states"], "SC-1", "{}", machine.status);
     let state = rtk_testkit::private_tempdir().unwrap();
     provision(&desk, state.path());
@@ -155,19 +157,35 @@ async fn a_person_keeps_a_signing_key_on_another_machine() {
         "the phone shows the custodian whose machine shows the same key"
     );
     let space = desk.up.solo.space;
-    let used = signs(&laptop, space, handle).await;
-    assert_eq!(used["status"], "completed", "{used}");
-    let token = used["result"]["output"]["token"].as_str().unwrap();
-    let (signed, signature) = token.rsplit_once('.').unwrap();
-    let signature = data_encoding::BASE64URL_NOPAD
-        .decode(signature.as_bytes())
-        .unwrap();
-    key.verifying_key()
-        .verify_strict(
-            signed.as_bytes(),
-            &ed25519_dalek::Signature::from_slice(&signature).unwrap(),
-        )
-        .expect("the key on the other machine signed it");
+    let verifying = key.verifying_key();
+    let signed = async || {
+        let used = signs(&laptop, space, handle).await;
+        assert_eq!(used["status"], "completed", "{used}");
+        let token = used["result"]["output"]["token"].as_str().unwrap();
+        let (signed, signature) = token.rsplit_once('.').unwrap();
+        let signature = data_encoding::BASE64URL_NOPAD
+            .decode(signature.as_bytes())
+            .unwrap();
+        verifying
+            .verify_strict(
+                signed.as_bytes(),
+                &ed25519_dalek::Signature::from_slice(&signature).unwrap(),
+            )
+            .expect("the key on the other machine signed it");
+    };
+    signed().await;
+
+    // ---- The clocks of two machines never agree, and only one far off stops a use ----
+    let set_clock = |ahead| tokio::task::block_in_place(|| machine.set_clock(ahead));
+    set_clock(400);
+    signed().await;
+    set_clock(-120_000);
+    let refused = signs(&laptop, space, handle).await;
+    assert_eq!(refused["outcome"], "policy-input-stale", "{refused}");
+    let reason = refused["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("clocks of this machine"), "{refused}");
+    set_clock(400);
+    signed().await;
 
     // ---- Nothing the laptop keeps holds it ----
     let scanner = CanaryScanner::new([Canary::new(seed.to_vec()).unwrap()]).unwrap();

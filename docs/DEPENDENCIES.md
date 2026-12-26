@@ -17,7 +17,7 @@
 - **Features:** default features disabled; span-locations reports source lines in gate findings. Tooling only.
 The SDK's optional `gateway` feature exposes the existing API, IPC, links, custodian and HTTP-signature implementations to the separately built gateway, together with the contracts already used by the SDK. It adds no external dependency or version. Keeping these service dependencies optional preserves the SDK's default dependency surface; the gateway does not link the daemon.
 
-The SDK's optional `calls` feature links `rtk-calls` so the endpoint can keep sequenced call state and derive per-epoch SFrame keys from the MLS exporter inside its own transaction (§6.14, B4). It adds no external dependency or version beyond those `rtk-calls` already declares (`str0m`, `sframe`, `opus-pure`). The default SDK build, the gateway and `rtkd --no-default-features` do not link it.
+The SDK's optional `calls` feature links `rtk-calls` so the endpoint can keep sequenced call state and derive per-epoch SFrame keys from the MLS exporter inside its own transaction (§6.14, B4). It adds no external dependency or version beyond those `rtk-calls` already declares: `str0m`, `sframe` and `opus-pure`, and `rcgen`, `tokio-rustls` and `data-encoding` for a forwarder that somebody else runs. The default SDK build, the gateway and `rtkd --no-default-features` do not link it.
 
 ### `bech32`
 
@@ -564,7 +564,7 @@ At the upgrade in docs/FOLLOWUPS.md, which removes both versions and with them t
 ### `rcgen`
 
 - **Version · license:** 0.14.10 · `MIT OR Apache-2.0`
-- **Why:** CSR generation for `rtk-net`'s optional ACME renewal owner, X.509 generation for the test CA (`rtk-testkit`), the custodian egress proxy's local CA, and private-CA deployments; `rtk-broker`'s tests issue broker peer certificates valid for both TLS server and client authentication (federation's mutual TLS), which the testkit's server-only CA does not.
+- **Why:** CSR generation for `rtk-net`'s optional ACME renewal owner, X.509 generation for the test CA (`rtk-testkit`), the certificate of a call forwarder that serves others (`rtk-calls`), the custodian egress proxy's local CA, and private-CA deployments; `rtk-broker`'s tests issue broker peer certificates valid for both TLS server and client authentication (federation's mutual TLS), which the testkit's server-only CA does not.
 - **Alternatives considered:** OpenSSL CLI at test time (an external program and files); `x509-cert` builder (lower level).
 - **Attack surface:** privileged position — creates CA keys (in production, the custodian's local CA); unsafe/native — none in its own source (`#![forbid(unsafe_code)]`); its `aws_lc_rs` backend reuses the aws-lc already in the tree (the default `ring` backend is off); reachable code — DER encoding of locally chosen parameters only; publishers — 59 crates beneath it; maintenance — active; ownership — rustls project.
 - **Features:** `default-features = false`; `aws_lc_rs` (the provider `rustls` already uses; implies `crypto`) and `pem`; `rtk-net`'s dev-dependencies add `x509-parser`, to verify and sign the ACME test CSR. The default `ring` is dropped, so `ring` is not in the tree. `rtk-net`'s integration tests use it for a real private CA and matching leaf keys; production has no test bypass and no invalid-certificate switch.
@@ -727,7 +727,7 @@ At the upgrade in docs/FOLLOWUPS.md, which removes both versions and with them t
 ### `data-encoding`
 
 - **Version · license:** 2.11.1 · `MIT`
-- **Why:** base64url, base32 and hex for links, locators, QR payloads and display strings, with strict canonical decoding; `rtk-net`'s ACME test fixture decodes RFC 8555 base64url CSR payloads with it instead of a second base64 implementation.
+- **Why:** base64url, base32 and hex for links, locators, QR payloads, a forwarder's access and display strings, with strict canonical decoding; `rtk-net`'s ACME test fixture decodes RFC 8555 base64url CSR payloads with it instead of a second base64 implementation.
 - **Alternatives considered:** `base64` (base64 only, and its strictness options are easier to get wrong); first-party encoders (few lines each, but non-canonical decodings are a known parser pitfall).
 - **Attack surface:** privileged position — decodes untrusted strings from links and fragments; unsafe/native — 6 `unsafe` sites; reachable code — decoders; publishers — none beneath it; maintenance — maintained, low churn; ownership — Julien Cretin (ia0).
 - **Features:** `default-features = false`; `alloc` (encoding to `String`, decoding to `Vec`).
@@ -991,6 +991,22 @@ The C ABI reuses the workspace's `serde`/`serde_json` for a closed, size-bounded
 - **Alternatives considered:** Host names can change or recur on another device. Invoking a command-line utility introduces output parsing and a child process.
 - **Attack surface:** Read-only registry access to the local installation identifier. A missing identifier prevents enrollment. The identifier is not a credential.
 - **Features:** `std` on Windows. Defaults disabled.
+
+### `windows-service`
+
+- **Version · license:** 0.8.1 · MIT OR Apache-2.0.
+- **Why:** A Windows service has to answer the service manager through callbacks, and the installer registers, starts and stops services with their own virtual accounts (PRD §17.5, Windows system install).
+- **Alternatives considered:** The service manager's functions need unsafe Rust, which the workspace forbids outside `rtk-ffi`. `sc.exe` can register a service and cannot answer as one; it is used for the one setting this crate lacks, the privileges a service keeps.
+- **Attack surface:** Runs elevated in the installer, and in every installed service for its state and its stop. It takes local names and arguments the installer built. Its callback macro expands to one unsafe block that reads the arguments the service manager passes.
+- **Features:** None, on Windows only.
+
+### `windows-dpapi`
+
+- **Version · license:** 0.2.0 · MIT OR Apache-2.0.
+- **Why:** Puts the machine key of an installed custodian under its account's data protection, as the PRD's Windows row asks (§17.5).
+- **Alternatives considered:** The two system functions need unsafe Rust. A key that only file permissions protect opens for whoever gets the disk or a backup.
+- **Attack surface:** Two calls, `CryptProtectData` and `CryptUnprotectData`, with 32 bytes of ours. The whole source was read. It does not erase the copy of the opened key that Windows allocates before freeing it; that copy is in the custodian's own memory, which holds the key anyway.
+- **Features:** Defaults disabled, on Windows only.
 
 ### `rustc-demangle`
 

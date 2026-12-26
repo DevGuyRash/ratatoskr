@@ -1,7 +1,8 @@
 //! Call operations over the sequenced SDK and the separate media components (PRD §6.14,
 //! §25 B4, T40). The daemon keeps only the operations and the MLS-exporter key derivation: the
 //! endpoint media process and the reference forwarder are separate children, reached over
-//! authenticated local IPC, and the forwarder never receives a key.
+//! authenticated local IPC, and the forwarder never receives a key. An operator may name somebody
+//! else's forwarder instead; this daemon then controls its calls there over TLS.
 //!
 //! One actor owns every child, so a media process has exactly one controller, and it never waits
 //! for the sequencer: an operation that needs the sequencer's word leaves the actor with the
@@ -24,13 +25,16 @@ use rtk_calls::{
     driver::Component,
     ipc::{Command, Control, Response},
     machine::{Bandwidth, CallId, SpeakingMode, StreamInstance},
+    service::Access,
     signaling::Sdp,
 };
 use rtk_sdk::{
     OutboxId, OutboxStatus,
     calls::{CallCommand, CallSession, CallStanding},
 };
-use rtk_types::{DeviceId, DurationMs, HasOutcome, MessageRef, Outcome, SpaceId, Timestamp};
+use rtk_types::{
+    DeviceId, DurationMs, HasOutcome, MessageRef, OperatingParty, Outcome, SpaceId, Timestamp,
+};
 use serde_json::Value;
 use std::{collections::BTreeMap, net::IpAddr, path::PathBuf, time::Duration};
 use tokio::{
@@ -300,7 +304,7 @@ impl Tell {
 /// What this daemon runs, and still has to tell, for the current call of one space.
 struct LiveCall {
     call: CallId,
-    /// Only the daemon that started the call runs its forwarder.
+    /// Only the daemon that started the call controls its forwarder.
     forwarder: Option<Component>,
     media: Option<Media>,
     /// Devices whose offer the forwarder has answered.
@@ -400,7 +404,8 @@ impl Worker {
         self.runtime.endpoint()
     }
     async fn component(&self, name: &str) -> Result<Component> {
-        let binary = self.directory.join(name);
+        let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+        let binary = self.directory.join(file);
         if !binary.is_file() {
             return Err(Error::refused(
                 Outcome::TargetUnavailable,
@@ -410,6 +415,36 @@ impl Worker {
         Component::spawn(&binary, &mut rand_core::OsRng)
             .await
             .map_err(domain)
+    }
+    /// A forwarder for one call: somebody else's, if the operator named one, or a process of this
+    /// daemon. With it, the address its socket is to have, and who else runs it.
+    async fn forwarder(&self) -> Result<(Component, IpAddr, Option<OperatingParty>)> {
+        let Some(path) = &self.config.forwarder_access else {
+            let bind_ip = self.bind_ip()?;
+            return Ok((self.component("rtk-forwarder").await?, bind_ip, None));
+        };
+        let file = path.clone();
+        let access = tokio::task::spawn_blocking(move || Access::from_file(&file))
+            .await
+            .map_err(|_| Error::refused(Outcome::Failed, "calls.forwarder_access"))?
+            .map_err(|error| {
+                tracing::warn!(%error, path = %path.display(), "calls.forwarder_access");
+                Error::refused(
+                    Outcome::TargetUnavailable,
+                    "calls.forwarder_access names no file with the access that a forwarder's operator gave out, readable by this user alone",
+                )
+            })?;
+        let forwarder = Component::connect(&access).await.map_err(|error| {
+            let why = match error.outcome() {
+                Outcome::PolicyDenied => {
+                    "the operator of the forwarder accepts this access no longer"
+                }
+                Outcome::Overloaded => "the forwarder has no room for another call",
+                _ => "the forwarder in calls.forwarder_access does not answer",
+            };
+            Error::refused(error.outcome(), why)
+        })?;
+        Ok((forwarder, access.address(), Some(access.operator().clone())))
     }
     /// The operator-measured usable downlink: B4 sets the participant cap from a measurement,
     /// so there is no fabricated default.
@@ -778,7 +813,6 @@ impl Worker {
     /// call once the sequencer accepted it, however long that takes.
     async fn start(&mut self, input: dto::CallStartRequest) -> Result<Turn> {
         let bandwidth = self.bandwidth()?;
-        let bind_ip = self.bind_ip()?;
         if self.starting.contains_key(&input.space) {
             return Err(Error::refused(
                 Outcome::CasConflict,
@@ -790,14 +824,15 @@ impl Worker {
         if let Some(state) = running {
             return Err(self.occupied(&state).await);
         }
-        let mut forwarder = self.component("rtk-forwarder").await?;
+        let (mut forwarder, bind_ip, forwarded_by) = self.forwarder().await?;
         let bound = forwarder
             .control(Control::BindForwarder {
                 bind: (bind_ip, 0).into(),
             })
             .await;
         let queued = match bound {
-            Ok(Response::Ready { local, .. }) => self
+            // Every participant sends to this address: only the agreed one, whoever forwards.
+            Ok(Response::Ready { local, .. }) if local.ip() == bind_ip => self
                 .endpoint()
                 .call_start(
                     input.space,
@@ -805,6 +840,7 @@ impl Worker {
                     CallCommand::Start {
                         id: nonce(),
                         forwarder: local,
+                        forwarded_by,
                         bandwidth,
                         mode: mode(input.hidden_speaking),
                     },
@@ -1167,6 +1203,7 @@ impl Worker {
             announcement: state.announcement,
             thread: state.thread,
             starter: state.call.owner(),
+            forwarded_by: state.forwarded_by.as_ref().map(ToString::to_string),
             participants: state.call.participants().keys().copied().collect(),
             muted: state.muted.iter().copied().collect(),
             recorders: state.recordings.keys().copied().collect(),
@@ -1369,6 +1406,10 @@ impl Worker {
             };
             let status = self.endpoint().outbox_status(id).await;
             if matches!(status, Ok(OutboxStatus::Queued | OutboxStatus::Held(_))) {
+                // Somebody else's forwarder gives up a daemon that says nothing.
+                if let Some(starting) = self.starting.get_mut(&space) {
+                    let _ = starting.forwarder.control(Control::Stats).await;
+                }
                 continue;
             }
             let Some(mut starting) = self.starting.remove(&space) else {
@@ -1386,7 +1427,7 @@ impl Worker {
                     .forwarder
                     .control(Control::StartForwarder {
                         bind: starting.local,
-                        call: state.call.clone(),
+                        call: (&state.call).into(),
                     })
                     .await
                     .map_err(domain)?;
@@ -1493,7 +1534,9 @@ impl Worker {
         } else {
             live.mute = None;
         }
-        if state.call.owner() == own && live.forwarder.is_none() {
+        // A start accepted since this pass asked for it gets its waiting forwarder in the next one.
+        let handed_next = self.starting.contains_key(&state.call.space());
+        if state.call.owner() == own && live.forwarder.is_none() && !handed_next {
             let end = CallCommand::End {
                 announcement: state.announcement,
             };
@@ -1565,7 +1608,7 @@ impl Worker {
             .as_mut()
             .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "forwarder stopped"))?;
         forwarder
-            .control(Control::SyncCall(state.call.clone()))
+            .control(Control::SyncCall((&state.call).into()))
             .await
             .map_err(domain)?;
         let mut held = None;
@@ -1597,7 +1640,7 @@ impl Worker {
             }
             let answered = forwarder
                 .control(Control::Join {
-                    call: state.call.clone(),
+                    call: (&state.call).into(),
                     device: *device,
                     offer: offer.as_str().to_owned(),
                 })

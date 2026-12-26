@@ -322,6 +322,43 @@ fn only_one_store_holds_a_key_file_at_a_time() {
 
 #[cfg(unix)]
 #[test]
+fn a_key_file_is_free_as_soon_as_its_store_is_gone_whatever_programs_start_meanwhile() {
+    // A program started by another thread holds every open file of this process until it execs.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("identity.key");
+    let passphrase = Passphrase::new("nobody else has this file".into());
+    let here = machine("a");
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let held = std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::process::Command::new("true").status().unwrap();
+                }
+            });
+        }
+        // Without a key file an open takes the lock, finds nothing and lets go of the lock.
+        let held = (0..20_000)
+            .filter(
+                |_| match FileKeyStore::open(&path, Unlock::Passphrase(&passphrase), &here) {
+                    Err(KeyStoreError::Io(error)) => {
+                        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+                        false
+                    }
+                    Err(KeyStoreError::InUse) => true,
+                    Err(error) => panic!("{error}"),
+                    Ok(_) => panic!("opened a key file that is not there"),
+                },
+            )
+            .count();
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        held
+    });
+    assert_eq!(held, 0, "times the key file was in use by nobody");
+}
+
+#[cfg(unix)]
+#[test]
 fn the_size_limit_holds_for_writes_as_well_as_reads() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("identity.key");
@@ -540,6 +577,31 @@ fn windows_owner_only_directory_keeps_encrypted_keys_bound_to_the_machine() {
         ),
         Err(KeyStoreError::MachineBindingMismatch)
     ));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_protected_machine_key_opens_again_and_is_never_in_its_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("private");
+    rtk_crypto::private_fs::directory(&root).unwrap();
+    let (wrap_file, key_file) = (root.join("machine.key"), root.join("identity.key"));
+    let machine = machine("first");
+    let wrap = MachineKey::load_or_create_protected(&wrap_file).unwrap();
+    drop(FileKeyStore::create(&key_file, Unlock::MachineKey(&wrap), AT_BOUND, &machine).unwrap());
+    let wrap = MachineKey::load_or_create_protected(&wrap_file).unwrap();
+    drop(FileKeyStore::open(&key_file, Unlock::MachineKey(&wrap), &machine).unwrap());
+    // The plain form of the key is exactly 32 bytes, so nobody can take this file for one.
+    let mut held = fs::read(&wrap_file).unwrap();
+    assert!(held.len() > 32);
+    assert!(matches!(
+        MachineKey::load_or_create(&wrap_file),
+        Err(KeyStoreError::Malformed)
+    ));
+    let last = held.len() - 1;
+    held[last] ^= 1;
+    fs::write(&wrap_file, held).unwrap();
+    assert!(MachineKey::load_or_create_protected(&wrap_file).is_err());
 }
 
 #[cfg(windows)]

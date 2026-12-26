@@ -257,6 +257,19 @@ where
             "{what}: {error:?}"
         );
     }
+    // Each attempt sent its records into the space, and Alice's own copies of them come back to her
+    // and are stored again. The last one has to be in before her records are damaged: a later one
+    // would meet the damage, or undo it.
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "after the attempts".into())
+        .await
+        .unwrap();
+    let last = a.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.space_info(space).await.unwrap().cursor >= last
+    })
+    .await;
     // The same signed baseline is used on resume, before the adapter is called.
     let damage = damage_attempt();
     let error = runner.run(&a, space, request, &system).await.unwrap_err();
@@ -332,20 +345,7 @@ where
         assert!(matches!(error, SdkError::Store(_)), "{what}: {error:?}");
         damage.lift();
     }
-    // Alice's session may have met the damage as well and be connecting again. Without one the
-    // attempt can't be journaled, so none was made, and it is asked for again.
-    let outcome = tokio::time::timeout(WAIT, async {
-        loop {
-            match runner.run(&a, space, request, &system).await {
-                Err(error) if error.outcome() == Outcome::JournalUnavailable => {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                }
-                outcome => break outcome.unwrap(),
-            }
-        }
-    })
-    .await
-    .expect("the session comes back");
+    let outcome = runner.run(&a, space, request, &system).await.unwrap();
     let EffectOutcome::Done { response, .. } = outcome else {
         panic!("preservation should complete")
     };

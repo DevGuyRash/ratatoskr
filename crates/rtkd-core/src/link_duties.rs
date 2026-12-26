@@ -206,6 +206,7 @@ async fn import(
             _ => return Err(Error::malformed("deposit import reply")),
         }
     }
+    rtk_env::failpoint!("secret.deposit.imported").map_err(domain)?;
     client
         .take_secret_deposit(deposit, name, proposal)
         .await

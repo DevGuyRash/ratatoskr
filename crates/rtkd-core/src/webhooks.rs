@@ -249,7 +249,7 @@ pub(crate) fn load(state: &Path, id: RegistrationId) -> Result<Option<Hook>> {
         )
         .map(Some)
         // One from before a change of layout says so: it is to be registered again.
-        .map_err(|error| Error::refused(error.outcome(), "webhook registration record")),
+        .map_err(Error::unreadable("webhook registration record")),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
@@ -1739,7 +1739,7 @@ impl Sink<'_> {
                             max_seq_len: 4 * 1024 * 1024,
                         },
                     )
-                    .map_err(|_| Error::malformed("webhook event record"))?;
+                    .map_err(Error::unreadable("webhook event record"))?;
                 return FrozenEvent::restore(&event, digest).map_err(domain);
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

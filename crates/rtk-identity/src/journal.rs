@@ -542,6 +542,12 @@ pub enum DeviceSetChange {
         /// The approving device's key.
         signer: rtk_crypto::VerifyingKey,
     },
+    /// The first recovery signer, bound by the principal's first device while it was alone (§4.6).
+    /// Its place in the journal says that, never the date its signer chose.
+    RecoveryBound {
+        /// The binding, signed by the first device.
+        binding: Signed<crate::core::RecoveryBinding>,
+    },
 }
 
 impl DeviceSetChange {
@@ -552,6 +558,7 @@ impl DeviceSetChange {
             Self::Removed { removal, .. } => removal.statement.principal,
             Self::KeyRotated { principal, .. } => *principal,
             Self::RecoveryRotated { rotation, .. } => rotation.statement.principal,
+            Self::RecoveryBound { binding } => binding.statement.principal,
         }
     }
 
@@ -1999,7 +2006,9 @@ pub fn void_changes(
                 DeviceSetChange::Admitted { signer, .. }
                 | DeviceSetChange::Removed { signer, .. }
                 | DeviceSetChange::RecoveryRotated { signer, .. } => signer,
-                DeviceSetChange::KeyRotated { .. } => return false,
+                DeviceSetChange::KeyRotated { .. } | DeviceSetChange::RecoveryBound { .. } => {
+                    return false;
+                }
             };
             change.principal() == owner
                 && device_set

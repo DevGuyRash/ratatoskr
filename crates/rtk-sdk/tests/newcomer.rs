@@ -221,6 +221,19 @@ impl Team {
     }
 
     /// Every one of `members` has applied everything sequenced so far.
+    /// Alice tells the space that the org's root changed, and Bob has heard it. The log does not say
+    /// so: her message may not be there yet.
+    async fn rotate_root(&self, statement: rtk_sdk::OrgRootStatement) {
+        let relayed = self.alice.endpoint.relay_org_root(statement).await;
+        assert!(relayed.unwrap());
+        for member in [&self.alice, &self.bob] {
+            eventually(&member.endpoint, || async {
+                let held = member.endpoint.org_root(self.pki.org).await.unwrap();
+                held.generation() == 1
+            })
+            .await;
+        }
+    }
     async fn caught_up(&self, members: &[&Member]) {
         let tip = self
             .broker
@@ -1582,8 +1595,10 @@ async fn an_abandoned_policy_change_keeps_no_newcomer_out() {
     let before = t.broker.log(t.space).await.len();
     let e = BrokerClient::start(deputy.endpoint.clone(), t.broker.connector());
     e.connected(WAIT).await.unwrap();
+    // The change, and then the epoch of its own that the deputy starts in place of the lost commit.
+    // A removal made before that one is sequenced is refused as stale.
     eventually(&deputy.endpoint, || async {
-        t.broker.log(t.space).await.len() > before
+        t.broker.log(t.space).await.len() > before + 1
     })
     .await;
     t.caught_up(&all).await;
@@ -2907,8 +2922,7 @@ async fn a_member_that_cannot_judge_a_posture_blames_nobody() {
     let mut t = team_on(Pki::new(clock.clone()), 10_111).await;
     let (statement, authority, root) = rotated_root(&t.pki, 10_119);
     let before = t.bob.endpoint.posture(t.bob.device).await.unwrap().unwrap();
-    t.alice.endpoint.relay_org_root(statement).await.unwrap();
-    t.caught_up(&[&t.alice, &t.bob]).await;
+    t.rotate_root(statement).await;
     t.pki.root = root;
     t.pki.authority_cert = authority.clone();
     for member in [&mut t.alice, &mut t.bob] {
@@ -3873,14 +3887,13 @@ async fn a_right_its_holder_is_giving_up_admits_nobody() {
     };
     t.away().await;
     let less = write("hire", 1, &["role:edit"], &[t.bob.principal]);
-    t.bob
-        .endpoint
-        .write_role(t.space, less, RoleMutation::Edit)
-        .await
-        .unwrap();
+    let change = t.bob.endpoint.write_role(t.space, less, RoleMutation::Edit);
+    let change = change.await.unwrap();
     let refused = t.bob.endpoint.admit(*offer).await.unwrap_err();
     assert_eq!(refused.outcome(), Outcome::CasConflict);
     t.back().await;
+    let b = t.b.as_ref().unwrap();
+    b.wait_accepted(change, WAIT).await.unwrap();
     t.agree(&[&t.alice, &t.bob]).await;
     let (_dave, d) = t.digests_agree(10_224, &[&t.alice, &t.bob]).await;
     t.close(vec![c, d]).await;
@@ -3924,14 +3937,16 @@ async fn a_grant_its_holder_is_ending_admits_nobody() {
     };
     t.away().await;
     let same = write("editors", 1, &["role:edit"], &[t.bob.principal]);
-    t.bob
+    let change = t
+        .bob
         .endpoint
-        .write_role(t.space, same, RoleMutation::ReplaceAuthority)
-        .await
-        .unwrap();
+        .write_role(t.space, same, RoleMutation::ReplaceAuthority);
+    let change = change.await.unwrap();
     let refused = t.bob.endpoint.admit(*offer).await.unwrap_err();
     assert_eq!(refused.outcome(), Outcome::CasConflict);
     t.back().await;
+    let b = t.b.as_ref().unwrap();
+    b.wait_accepted(change, WAIT).await.unwrap();
     t.agree(&[&t.alice, &t.bob]).await;
     t.close(vec![c]).await;
 }
@@ -4000,8 +4015,7 @@ async fn counts_a_departed_editor(seed: u64, rotated: Option<bool>) {
     let (carol, c) = carol_of(&t, seed + 2).await;
     if rotated.is_some() {
         let (statement, _, root) = rotated_root_since(&t.pki, seed + 9, t.pki.now());
-        t.alice.endpoint.relay_org_root(statement).await.unwrap();
-        t.caught_up(&[&t.alice, &t.bob]).await;
+        t.rotate_root(statement).await;
         let posture = posture_under(&t.alice, &root).await;
         t.alice.endpoint.record_posture(posture).await.unwrap();
     }
@@ -4024,8 +4038,7 @@ async fn a_newcomer_is_told_how_the_org_root_changed() {
     // Dave has met Alice, and nobody has told him of the new root either.
     let (dave, d) = person(&t, 10_244, &[&t.alice]).await;
     let (statement, _, root) = rotated_root(&t.pki, 10_249);
-    t.alice.endpoint.relay_org_root(statement).await.unwrap();
-    t.caught_up(&[&t.alice, &t.bob]).await;
+    t.rotate_root(statement).await;
     let posture = posture_under(&t.alice, &root).await;
     t.alice.endpoint.record_posture(posture).await.unwrap();
     let generation = async |member: &Member| {

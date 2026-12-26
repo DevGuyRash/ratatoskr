@@ -44,7 +44,7 @@ pub(crate) fn cell_init() -> PathBuf {
     Path::new(PREFIX).join(crate::ops::daemon::CELL_INIT)
 }
 /// The veiled programs an administrator put there, one directory per SHA-256 (§7.11).
-#[cfg(feature = "cell-hypervisor")]
+#[cfg(all(target_os = "linux", feature = "cell-hypervisor"))]
 pub(crate) fn veiled_programs() -> PathBuf {
     Path::new(PREFIX).join("veiled")
 }
@@ -124,6 +124,11 @@ pub(super) fn check_path(path: &Path) -> Result<()> {
     for ancestor in path.ancestors() {
         match std::fs::symlink_metadata(ancestor) {
             Ok(m) => {
+                #[cfg(target_os = "macos")]
+                if let Some(target) = super::macos::system_link(ancestor, &m) {
+                    check_path(&target)?;
+                    continue;
+                }
                 let sticky_tmp =
                     ancestor == Path::new("/tmp") && m.uid() == 0 && m.mode() & 0o1000 != 0;
                 if m.file_type().is_symlink()
@@ -215,8 +220,8 @@ fn uid(name: &str) -> Result<u32> {
 
 /// What identifies an unchanged file without reading it again: root alone could change its
 /// contents, and doing so moves its change time.
-type Stamp = (u64, u64, u64, i64, i64);
-fn stamp(m: &Metadata) -> Stamp {
+pub(super) type Stamp = (u64, u64, u64, i64, i64);
+pub(super) fn stamp(m: &Metadata) -> Stamp {
     (m.dev(), m.ino(), m.size(), m.ctime(), m.ctime_nsec())
 }
 
@@ -245,6 +250,8 @@ pub struct Installation {
     build: [u8; 32],
     /// The files whose recorded digest was checked, and what they looked like then.
     checked: Mutex<BTreeMap<PathBuf, Stamp>>,
+    #[cfg(target_os = "macos")]
+    grants: super::macos::Grants,
 }
 impl Installation {
     /// Read the installation this host has, without yet verifying it.
@@ -263,6 +270,8 @@ impl Installation {
             build,
             receipt,
             checked: Mutex::default(),
+            #[cfg(target_os = "macos")]
+            grants: Default::default(),
         })
     }
     /// [`Self::load`] for a service that is about to start. While a run of the installer is not
@@ -301,8 +310,8 @@ impl Installation {
     pub fn operator_uid(&self) -> u32 {
         self.operator
     }
-    pub fn custodian_uid(&self) -> u32 {
-        self.custodian
+    pub fn custodian_uid(&self, _: Service) -> Result<u32> {
+        Ok(self.custodian)
     }
     pub fn service_uid(&self, service: Service) -> Result<u32> {
         if !self.receipt.services.contains(&service.name()) {
@@ -349,12 +358,25 @@ impl Installation {
             }
             checked.insert(path.clone(), now);
         }
+        #[cfg(target_os = "macos")]
+        self.grants.refuse(
+            self.receipt
+                .files
+                .keys()
+                .cloned()
+                .chain([RECEIPT.into(), super::custody_root()])
+                .chain(self.receipt.services()?.into_iter().map(Service::state)),
+        )?;
         Ok(())
     }
 
     /// Whether this process runs exactly the installed executable.
     pub fn verify_self(&self) -> Result<()> {
-        if file_digest(File::open("/proc/self/exe")?)? != self.build {
+        #[cfg(target_os = "linux")]
+        let own = "/proc/self/exe";
+        #[cfg(target_os = "macos")]
+        let own = std::env::current_exe()?;
+        if file_digest(File::open(own)?)? != self.build {
             return Err(Error::absent(
                 "this process is not running the installed executable",
             ));
@@ -398,7 +420,7 @@ impl Access {
         Ok(Self {
             socket: service.api_socket(),
             server_uid,
-            custodian_uid: installation.custodian_uid(),
+            custodian_uid: installation.custodian_uid(service)?,
             authorization,
         })
     }
@@ -432,46 +454,10 @@ pub fn adopt(service: Service, kind: &str, target: &Path) -> Result<()> {
     Ok(())
 }
 
-/// What root pinned for the custodian of `service` to check a named key with (§7.6, §17.5): the root
-/// of its org, from the broker's connection, and the log, each as the installer put it here. `None`
-/// where the installation was given no such connection. One that runs its own broker is its own
-/// authority and log, and has nothing independent to pin.
-pub(crate) fn key_pins(service: Service) -> Result<Option<rtk_custodian::KeyPins>> {
-    let configured = |kind: &str| match read_root_owned(&service.configured(kind, "rce"), MAX_FILE)
-    {
+/// Root's configuration of `kind` for `service`, if there is one.
+pub(super) fn configuration(service: Service, kind: &str) -> Result<Option<Vec<u8>>> {
+    match read_root_owned(&service.configured(kind, "rce"), MAX_FILE) {
         Ok(bytes) => Ok(Some(bytes)),
-        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    };
-    let (Some(broker), Some(log)) = (configured("broker")?, configured("kt-trust")?) else {
-        return Ok(None);
-    };
-    let broker: crate::endpoint::RemoteBrokerProvision =
-        rtk_codec::from_slice(&broker).map_err(|_| Error::malformed("remote broker"))?;
-    let root = broker
-        .anchor
-        .org_root()
-        .map_err(|_| Error::malformed("pinned org root"))?;
-    let log =
-        crate::decode_trust_bundle(&log).map_err(|outcome| Error::refused(outcome, "log trust"))?;
-    Ok(Some(rtk_custodian::KeyPins {
-        root,
-        origin: log.origin,
-        log_key: log.log_key,
-        vrf: log.vrf,
-        witnesses: log.witnesses,
-    }))
-}
-
-/// What the person's recovery code says their backups are sealed to, as root gave it for `service`
-/// (§7.9). Nothing here knows the signer in force: root vouches for it, and the daemon checks it.
-pub(crate) fn backup_key(
-    service: Service,
-) -> Result<Option<rtk_proto::Signed<rtk_identity::BackupKeyBinding>>> {
-    match read_root_owned(&service.configured("backup-key", "rce"), MAX_FILE) {
-        Ok(bytes) => rtk_codec::from_slice(&bytes)
-            .map(Some)
-            .map_err(|_| Error::malformed("backup key")),
         Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
@@ -496,31 +482,16 @@ pub fn administered(state: &Path) -> Result<Option<Service>> {
     Ok(None)
 }
 
-/// One of the seeds systemd hands this service from root's own directory (`LoadCredential=`),
-/// so that no service identity can read another's.
+/// One of the seeds this service is handed from root's own directory, so that no service identity
+/// can read another's: by systemd (`LoadCredential=`), or on macOS by the installer.
 pub fn credential(name: &str) -> Result<Zeroizing<[u8; 32]>> {
     let directory = std::env::var_os("CREDENTIALS_DIRECTORY").ok_or_else(|| {
         Error::refused(
             Outcome::TargetUnavailable,
-            "--service runs only under the installed systemd unit",
+            "--service runs only as the installed service",
         )
     })?;
     let mut seed = Zeroizing::new([0; 32]);
     File::open(Path::new(&directory).join(name))?.read_exact(&mut *seed)?;
     Ok(seed)
-}
-
-/// Tell the service manager this service is serving (`Type=notify`): a unit ordered after it
-/// then starts, and an installer learns that it works. A process nobody waits for says nothing.
-pub fn notify_ready() -> Result<()> {
-    use std::os::{linux::net::SocketAddrExt, unix::ffi::OsStrExt};
-    let Some(socket) = std::env::var_os("NOTIFY_SOCKET") else {
-        return Ok(());
-    };
-    let address = match socket.as_bytes().strip_prefix(b"@") {
-        Some(name) => std::os::unix::net::SocketAddr::from_abstract_name(name)?,
-        None => std::os::unix::net::SocketAddr::from_pathname(&socket)?,
-    };
-    std::os::unix::net::UnixDatagram::unbound()?.send_to_addr(b"READY=1", &address)?;
-    Ok(())
 }

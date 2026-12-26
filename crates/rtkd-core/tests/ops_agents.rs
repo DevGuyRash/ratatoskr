@@ -342,7 +342,11 @@ async fn a_crash_at_any_point_of_a_launch_neither_loses_nor_doubles_the_run() {
         w.daemon.as_mut().unwrap().expect_crash(boundary).await;
         w.restart().await;
         until(async || w.last_run().await.is_some()).await;
-        assert_eq!(w.last_run().await.unwrap().outcome, None, "{boundary}");
+        // A run that may have begun is shown too, whether its keeper stopped it or it finished first:
+        // a dying daemon whose memory is dumped takes seconds to let go of it.
+        let shown = w.last_run().await.unwrap();
+        let earlier = shown.detail.ends_with("; the daemon learned of it later");
+        until(async || w.last_run().await.is_some_and(|run| run.outcome.is_none())).await;
         // The run the crash cut off, if it began at all, ended before the next one began.
         let log = w.read("log");
         let mut lines: Vec<_> = log.lines().collect();
@@ -352,6 +356,8 @@ async fn a_crash_at_any_point_of_a_launch_neither_loses_nor_doubles_the_run() {
         if boundary != "agent.launched" {
             assert!(lines.is_empty(), "{boundary}: nothing had been launched");
         }
+        // The repeated run may have ended before the first look. Only the earlier one can fail.
+        assert!(shown.outcome.is_none() || earlier, "{boundary}: {shown:?}");
         assert!(w.read("briefing").contains("  | work\n"));
         until(async || {
             w.told(message)
@@ -370,6 +376,33 @@ async fn a_crash_at_any_point_of_a_launch_neither_loses_nor_doubles_the_run() {
             "a settled run leaves nothing behind"
         );
     }
+}
+
+/// A daemon whose memory is dumped as it crashes holds on to its agent until the dump is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repeated_run_waits_until_the_agent_of_a_crashed_daemon_is_gone() {
+    let mut w = World::new().await;
+    let config = w.tier_d(
+        "echo begin >> log\ncat > briefing\n\
+         if [ -e first ]; then kill -0 \"$(cat first)\" 2> /dev/null && echo both >> log\n\
+         else echo $$ > first; sleep 60; fi\necho end >> log",
+        "confined = false",
+    );
+    w.start(&config, Some("agent.launched=crash")).await;
+    w.send("work", WakeLevel::Normal).await;
+    w.daemon
+        .as_mut()
+        .unwrap()
+        .expect_crash("agent.launched")
+        .await;
+    w.restart().await;
+    until(async || w.last_run().await.is_some_and(|run| run.outcome.is_none())).await;
+    // Where the crash came before the agent began, its first run is the only one.
+    let log = w.read("log");
+    assert!(
+        ["begin\nbegin\nend\n", "begin\nend\n"].contains(&log.as_str()),
+        "{log}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -922,6 +955,49 @@ async fn unopened_messages_hide_no_wake_and_repeat_no_briefing() {
     assert_eq!(agent.fire("Stop", json!({})), (Some(0), String::new()));
 }
 
+/// PRD §11.5: the broker joins a second wake within two seconds to the first. An agent that has
+/// been given the first by then is woken once more, for everything that came since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_wake_right_after_the_first_reaches_a_running_agent() {
+    let mut w = World::new().await;
+    w.start("[agent]\nwake_tier = \"B\"\nwake = \"normal\"\n", None)
+        .await;
+    let directory = w.file("claude-code");
+    std::fs::create_dir(&directory).unwrap();
+    let installed = w
+        .cli(&[
+            "adapter",
+            "hooks",
+            "install",
+            "claude-code",
+            "--directory",
+            directory.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(installed.status.success(), "{installed:?}");
+    let agent = Harness {
+        world: &w,
+        settings: directory.join("settings.json"),
+    };
+    let reason = || {
+        let (status, output) = agent.fire("Stop", json!({}));
+        assert_eq!(status, Some(0));
+        let answer: Value = serde_json::from_str(&output).expect("the agent is told to go on");
+        answer["reason"].as_str().unwrap().to_owned()
+    };
+    let first = w.send("first", WakeLevel::Normal).await;
+    until(async || !w.not_arrived(first).await).await;
+    assert!(reason().contains("  | first\n"));
+    let second = w.send("second", WakeLevel::Normal).await;
+    let third = w.send("third", WakeLevel::Normal).await;
+    until(async || !w.not_arrived(second).await && !w.not_arrived(third).await).await;
+    let told = reason();
+    assert!(told.contains("  | second\n"), "{told}");
+    assert!(told.contains("  | third\n"), "{told}");
+    assert_eq!(agent.fire("Stop", json!({})), (Some(0), String::new()));
+}
+
 /// A command that never looks at its briefing did not take it: the wake is tried again and its
 /// sender is not told that it reached the agent (PRD §9.2).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1066,7 +1142,7 @@ async fn two_agents_of_one_daemon_share_its_activation_bound() {
     let binary = tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtkd", "rtkd"))
         .await
         .unwrap();
-    let daemon = Daemon::start_binary(state, binary, None).await;
+    let mut daemon = Daemon::start_binary(state, binary, None).await;
     let up = UpRequest {
         broker: Some(fixture.address.clone()),
         display_name: None,
@@ -1142,4 +1218,20 @@ async fn two_agents_of_one_daemon_share_its_activation_bound() {
     );
     assert_eq!(own.agents.len(), 1);
     assert_eq!(own.agents[0].principal, second);
+    // `daemon.toml` names no broker. After a restart the second agent still brings the installation
+    // back to the one it was attached to, and starts none of its own. The folder is always there: it
+    // holds this installation's keys.
+    daemon.restart().await;
+    let again = client
+        .call::<ops::Up>(
+            &UpRequest {
+                broker: None,
+                display_name: None,
+            },
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    assert!(!completed(again).embedded_broker);
+    assert!(!daemon.state.path().join("broker/primary.db").exists());
 }

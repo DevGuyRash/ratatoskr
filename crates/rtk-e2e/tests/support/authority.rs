@@ -38,6 +38,9 @@ pub fn binary() -> PathBuf {
 /// The org: its offline root, its operator and the authority's provisioned state directory.
 pub struct Org {
     pub state: tempfile::TempDir,
+    /// Read by the target in which the org classifies a machine itself.
+    #[allow(dead_code)]
+    pub root: SigningKey,
     pub operator: SigningKey,
     /// A broker key the org lets read its private replication feed.
     pub feed_reader: SigningKey,
@@ -100,6 +103,7 @@ impl Org {
         };
         let org = Self {
             state,
+            root,
             operator,
             feed_reader,
             org,
@@ -1019,15 +1023,72 @@ pub async fn enroll_approver(org: &mut Org, daemon: &Daemon, state: &Path) -> Hu
             .await
             .unwrap(),
     );
+    install_person(org, endpoint.endpoint(), &human, result).await;
+    human
+}
+
+/// Give a device the identity the org's authority enrolled `human` with on it. Like a client that
+/// enrolls its own person, it knows the recovery signer of the code on their paper (§4.6).
+pub async fn install_person(
+    org: &Org,
+    endpoint: &rtk_sdk::Endpoint,
+    human: &Human,
+    result: EnrollmentResult,
+) {
+    let authority = org.configuration.organization.statement.authority.clone();
+    let signer = endpoint.device_key();
+    let recovery = RecoveryCode::from_bytes(&human.recovery_code)
+        .unwrap()
+        .verifying_key();
+    let binding = rtk_identity::RecoveryBinding {
+        principal: human.principal,
+        key: recovery,
+        bound_at: SystemClock.now(),
+    };
     endpoint
-        .endpoint()
-        .install_identity(rtk_sdk::Identity {
-            certificate: result.certificate,
-            credential: result.credential,
-            certificate_signer: endpoint.endpoint().device_key(),
-            authority: org.configuration.organization.statement.authority.clone(),
+        .record_principal(rtk_sdk::PrincipalFacts {
+            credential: result.credential.clone(),
+            authority: authority.clone(),
+            chain: vec![rtk_sdk::ChainEntry {
+                certificate: result.certificate.clone(),
+                signer,
+            }],
+            recovery_key: Some(recovery),
+            recovery_binding: Some(Signed::sign(binding, &human.device_key).unwrap()),
+            recovery_changes: Vec::new(),
+            kt: Vec::new(),
+            removals: Vec::new(),
+            rotations: Vec::new(),
         })
         .await
         .unwrap();
-    human
+    endpoint
+        .install_identity(rtk_sdk::Identity {
+            certificate: result.certificate,
+            credential: result.credential,
+            certificate_signer: signer,
+            authority,
+        })
+        .await
+        .unwrap();
+}
+
+/// Put the controllers of `human` where a daemon that enrolled its own person keeps them (§12.9): in
+/// the key store of the stopped daemon in `state`.
+#[allow(dead_code)]
+pub fn keep_controllers(state: &Path, human: &Human) {
+    use rtk_crypto::{FileKeyStore, KeyStore, MachineId, MachineKey, Unlock};
+    let directory = state.join("endpoint");
+    let machine = MachineId::detect().unwrap();
+    let key = MachineKey::load_or_create(&directory.join("machine.key")).unwrap();
+    let keys = FileKeyStore::open(
+        &directory.join("keys.rce"),
+        Unlock::MachineKey(&key),
+        &machine,
+    )
+    .unwrap();
+    let names = ["daemon-working-controller", "daemon-recovery-controller"];
+    for (name, key) in names.into_iter().zip(&human.controllers) {
+        keys.put_signing_key(name, key).unwrap();
+    }
 }

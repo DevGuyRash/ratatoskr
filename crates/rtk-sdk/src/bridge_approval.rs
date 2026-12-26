@@ -375,6 +375,12 @@ impl StandingApproval {
     pub fn is_empty(&self) -> bool {
         self.approvals.is_empty()
     }
+    fn digests(&self) -> Result<BTreeSet<rtk_proto::ApprovalDigest>> {
+        let approvals = self.approvals.iter();
+        Ok(approvals
+            .map(|carried| carried.approval.digest())
+            .collect::<std::result::Result<_, _>>()?)
+    }
     fn approvers(&self) -> BTreeSet<PrincipalId> {
         self.approvals
             .iter()
@@ -591,9 +597,21 @@ impl Endpoint {
 
     /// The approval request someone sent in `message`, for this member to decide with
     /// [`approve`](Self::approve). Its typed arguments are what is rendered and signed; nothing
-    /// the requester wrote beside them is.
+    /// the requester wrote beside them is. A person decides it, so an agent gets
+    /// `separation-required`. Whoever the space does not name as an approver, and whoever asked for
+    /// it, gets `policy-denied`: their answer would not count.
     pub async fn approval_ask(&self, message: MessageRef) -> Result<ApprovalRequest> {
-        self.run_changed(move |ctx| read_ask(ctx, message)).await
+        self.run_changed(move |ctx| {
+            let ask = read_ask(ctx, message)?;
+            approval::may_decide(ctx, &space::load(ctx.tx, message.space)?)?;
+            let asked = crate::receive::message(ctx.tx, message.space, message.seq)?;
+            let me = ctx.principal()?;
+            if asked.is_none_or(|asked| asked.sender == me) {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            Ok(ask)
+        })
+        .await
     }
 
     async fn standing_request<S: Standing>(
@@ -619,13 +637,13 @@ impl Endpoint {
 
     /// What members have asked this space's approvers to decide and this one has not: bridge
     /// attachments, egress webhooks and every other operation that needs a human's approval
-    /// (§6.9). A member the space's policy does not name as an approver is asked nothing, and an
+    /// (§6.9). An agent, and a member the space's policy does not name as an approver, is asked nothing, and an
     /// attachment that was made, or a request that closed or lapsed, asks for nothing.
     pub async fn approval_asks(&self, space: SpaceId) -> Result<Vec<ApprovalAsk>> {
         self.run_changed(move |ctx| {
             let record = space::load(ctx.tx, space)?;
             let me = ctx.principal()?;
-            if !approval::named_approvers(&record, &[], ctx.now).contains(&me) {
+            if crate::receive::verdict(approval::may_decide(ctx, &record))?.is_err() {
                 return Ok(Vec::new());
             }
             let asks: Vec<(Vec<u8>, Ask)> = ctx.tx.scan(kind::APPROVAL_ASK, space.as_bytes())?;
@@ -732,11 +750,7 @@ impl Endpoint {
         }) {
             return Err(SdkError::Outcome(Outcome::PolicyDenied));
         }
-        let digests = standing
-            .approvals
-            .iter()
-            .map(|carried| carried.approval.digest())
-            .collect::<std::result::Result<BTreeSet<_>, _>>()?;
+        let digests = standing.digests()?;
         self.run_changed(move |ctx| approval::restore_consumption(ctx.tx, &digests, space, request))
             .await
     }
@@ -748,6 +762,23 @@ impl Endpoint {
         self.run(move |ctx| {
             space::load(ctx.tx, space)?;
             standing(ctx, space)
+        })
+        .await
+    }
+
+    /// Whether the members of `space` would hold `attachment` as approved by `standing` if it were
+    /// announced now. An approval counts for minutes, and only from who is still an approver.
+    pub async fn approval_still_counts(
+        &self,
+        space: SpaceId,
+        attachment: BridgeAttachment,
+        standing: StandingApproval,
+    ) -> Result<bool> {
+        self.run(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            let roster = space::roster(ctx, space)?;
+            let judged = judge_in_space(ctx, &record, &roster, &attachment, &standing);
+            Ok(crate::receive::verdict(judged)?.is_ok())
         })
         .await
     }
@@ -900,8 +931,9 @@ pub struct HeldAttachment {
     pub device: DeviceId,
     /// Where its announcement was sequenced.
     pub begun: Seq,
-    /// Where it ended before its expiry. The row stays until then, so that a second copy of the
-    /// announcement does not bring the attachment back.
+    /// Where it ended: before its expiry, or at the first item sequenced after that. The row stays
+    /// part of the state until the expiry, so that a second copy of the announcement does not bring
+    /// the attachment back.
     pub ended: Option<Seq>,
 }
 impl HeldAttachment {
@@ -982,6 +1014,46 @@ pub(crate) fn standing(
     Ok(standing)
 }
 
+/// Whether `principal` is attached as a bridge to any space this device knows.
+pub(crate) fn is_attached(ctx: &crate::endpoint::Ctx<'_>, principal: PrincipalId) -> Result<bool> {
+    let rows = ctx.tx.scan::<HeldAttachment>(ANNOUNCED, &[])?;
+    Ok(rows
+        .iter()
+        .any(|(_, row)| row.attachment.bridge == principal && row.stands(ctx.now)))
+}
+
+/// Whether `member` was let into `space` for an attachment that ended, by whatever ended it, while no
+/// other stands for it (PRD §17.6). One that this endpoint cannot judge now may stand. How a member
+/// came in that this endpoint did not see come is left to those who did ([`crate::let_in`]), and a
+/// person is taken out for no attachment.
+pub(crate) fn ended_for(
+    ctx: &crate::endpoint::Ctx<'_>,
+    space: SpaceId,
+    member: &DeviceCertificate,
+) -> Result<bool> {
+    let let_in = crate::let_in::of(ctx.tx, space, member.device)?;
+    let Some((registration, mut over)) =
+        let_in.and_then(|let_in| Some((let_in.attachment?, let_in.over)))
+    else {
+        return Ok(false);
+    };
+    if crate::let_in::is_person(ctx, member.principal)? != Some(false) {
+        return Ok(false);
+    }
+    let mut rows = ctx.tx.scan::<HeldAttachment>(ANNOUNCED, space.as_bytes())?;
+    rows.extend(ctx.tx.scan(PAST, space.as_bytes())?);
+    for (_, row) in rows {
+        if row.attachment.bridge != member.principal {
+            continue;
+        }
+        if row.stands(ctx.now) && !matches!(row.revoked(ctx)?, Ok(Some(_))) {
+            return Ok(false);
+        }
+        over |= row.attachment.registration == registration;
+    }
+    Ok(over)
+}
+
 /// Check the attachments a newcomer was handed at `commit` as far as it can: whether the space
 /// approved them is what a second holder confirms.
 pub(crate) fn check_held(
@@ -1055,6 +1127,7 @@ pub(crate) fn follow(
             ctx.tx.put(ANNOUNCED, &key, &row)?;
         }
         if at >= row.attachment.expires {
+            row.ended = row.ended.or(Some(seq));
             ctx.tx.delete(ANNOUNCED, &key)?;
             ctx.tx.put(PAST, &key, &row)?;
         }
@@ -1105,6 +1178,14 @@ pub(crate) fn apply_announced(
     }
     let approved = approved.ok_or(Outcome::CeremonyRequired)?;
     judge_in_space(ctx, &record, roster, &row.attachment, &approved.approval)?;
+    // Whether it let its bridge in is no part of the state: a member that does not hold the approvals
+    // themselves, whose place in the log no clock moves, does not know it.
+    let given = approved.approval.digests()?;
+    let request = row.attachment.request_id();
+    if let Some(at) = approval::all_sequenced(ctx.tx, space, request, &given)? {
+        let attachment = (declaration.registration, bridge, declaration.device);
+        crate::let_in::announced(ctx.tx, space, roster, attachment, at)?;
+    }
     ctx.tx.put(ANNOUNCED, &key, &row)
 }
 

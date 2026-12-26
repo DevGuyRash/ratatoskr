@@ -86,7 +86,7 @@ pub(crate) struct Record {
     pub held: bool,
     /// The exchange its activation started, until the secret is installed or the exchange is known
     /// to have created none (§10.6).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exchanging: Option<Exchanging>,
 }
 
@@ -244,7 +244,7 @@ fn load_from<T: Serialize + for<'de> Deserialize<'de>>(
         },
     )
     .map(Some)
-    .map_err(|_| Error::malformed("secret policy authority"))
+    .map_err(Error::unreadable("secret policy authority"))
 }
 pub(crate) fn save(state: &Path, record: &Record) -> Result<()> {
     save_in(state, RECORDS, record.policy.handle, record)
@@ -534,6 +534,25 @@ pub(crate) fn credential(
     now: Timestamp,
 ) -> Result<Vec<u8>> {
     token(&record.policy, &issuer(keys, record)?, holder, now)
+}
+
+/// Refuse a use whose form is not `bound` where `who` is a bridge: a bridge uses its credentials
+/// "through the custodian's bound adapters" (§17.5, "Processes on an endpoint host"), and no
+/// confirmation of another use changes that. The form decides and not the class, since a bound use
+/// through an adapter no one reviewed is MRA-4 as well.
+///
+/// This daemon alone enforces it. Its custodian does not know whom it serves, and would serve such
+/// a use to a bridge that was taken over, so `secret.put` refuses the policy as well.
+pub(crate) fn require_bound(who: &crate::endpoint::EnrollAs, bound: bool) -> Result<()> {
+    if bound || !matches!(who, crate::endpoint::EnrollAs::Bridge(_)) {
+        return Ok(());
+    }
+    Err(Error::refused(
+        Outcome::SecretUseDenied {
+            reason: Some(rtk_types::SecretUseDeniedReason::OutsideAdapter),
+        },
+        "a bridge uses a secret only through a bound adapter",
+    ))
 }
 
 /// A secret this endpoint may use through its custodian: one it created for itself, or one it

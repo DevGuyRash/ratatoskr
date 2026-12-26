@@ -112,6 +112,16 @@ pub(crate) fn confirmed(tx: &crate::store::Tx<'_>, generation: u64) -> Result<()
     }
     Ok(())
 }
+/// Refuse what a server answered to this device's own nonce, dated `at`, where its clock and this
+/// device's are too far apart. The nonce already keeps an old answer out, and which copy is older
+/// is decided by generations and epochs.
+fn require_current(ctx: &Ctx<'_>, at: Timestamp) -> Result<()> {
+    if at.is_fresh(ctx.now, rtk_types::defaults::REVOCATION_FEED_FRESHNESS) {
+        Ok(())
+    } else {
+        Err(SdkError::ClocksApart)
+    }
+}
 
 /// Read generation and epochs under the same endpoint transaction as their comparison
 /// (PRD §4.6). A concurrent normal write must not look like a database restore.
@@ -188,14 +198,10 @@ impl Endpoint {
                 .tx
                 .get(kind::SINGLETON, CHALLENGE)?
                 .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
-            if value.device != ctx.inner.device
-                || value.nonce != nonce
-                || value.at > ctx.now
-                || ctx.now.saturating_since(value.at)
-                    > rtk_types::defaults::REVOCATION_FEED_FRESHNESS
-            {
+            if value.device != ctx.inner.device || value.nonce != nonce {
                 return Err(SdkError::Outcome(Outcome::PolicyInputStale));
             }
+            require_current(ctx, value.at)?;
             let mut peer_generation = None;
             for peer in peers {
                 let p = &peer.statement;
@@ -355,14 +361,10 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             require_ready(ctx)?;
             let value = evidence.verify(&partner.key)?;
-            if value.device != ctx.inner.device
-                || value.nonce != nonce
-                || value.at > ctx.now
-                || ctx.now.saturating_since(value.at)
-                    > rtk_types::defaults::REVOCATION_FEED_FRESHNESS
-            {
+            if value.device != ctx.inner.device || value.nonce != nonce {
                 return Err(Outcome::PolicyInputStale.into());
             }
+            require_current(ctx, value.at)?;
             let local = local_state(ctx, Some(&partner))?;
             let seen = [ANSWERED, partner.org.as_bytes()].concat();
             let answered: u64 = ctx.tx.get(kind::SINGLETON, &seen)?.unwrap_or(0);

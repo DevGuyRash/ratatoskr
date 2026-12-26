@@ -131,10 +131,9 @@ impl SealedBody {
         }
         match rtk_codec::from_slice::<WireBody>(encoded) {
             Ok(wire) => Ok(wire.into_body()),
-            Err(rtk_codec::Error::FieldCount {
-                expected: 11,
-                found: 10,
-            }) => Ok(rtk_codec::from_slice::<WireBodyV1>(encoded)?.into_body()),
+            Err(rtk_codec::Error::MissingField("lineage")) => {
+                Ok(rtk_codec::from_slice::<WireBodyV1>(encoded)?.into_body())
+            }
             Err(error) => Err(error.into()),
         }
     }

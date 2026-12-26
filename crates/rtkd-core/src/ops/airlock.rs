@@ -58,19 +58,45 @@ pub(super) fn sent_view(sent: SentIntroduction) -> SentIntroductionView {
         recipient: sent.recipient,
         until: sent.until,
         accepted: sent.status == IntroductionStatus::Accepted,
+        notice: notice(&sent),
         outcome: match sent.status {
             IntroductionStatus::Ended(outcome) => Some(outcome),
             _ => None,
         },
         ended_by: sent.ended_by,
-        notice: sent.replaces.then(|| REPLACES.to_owned()),
     }
 }
 
-/// What an inviter is told before a member of whom nothing was heard is removed.
-const REPLACES: &str = "This member was added before and nothing was heard of it since. Unless \
-    something arrives while this device catches up, its device is removed now and invited anew. \
-    Until it answers it misses what is written in the space.";
+/// What the sender of an invitation is told of the devices that it added to the space and that are
+/// not known to have joined.
+fn notice(sent: &SentIntroduction) -> Option<String> {
+    let remove = |device| {
+        format!(
+            "`rtk space remove {} {} --device {device}`",
+            sent.space, sent.recipient
+        )
+    };
+    let unheard = sent.unheard.iter().map(|device| {
+        format!(
+            "It is not known whether device {device} of the recipient joined. It was added to the space and is a member there, and nothing was heard from it since: it may be reading along, or it may never have come. Ask the recipient. If the device is not in the space for them, {} takes out this one device and nobody else, and then you can invite them again.",
+            remove(device)
+        )
+    });
+    let refused = sent.refused.iter().map(|device| {
+        format!(
+            "Device {device} of the recipient was added to the space and then refused to join. It is still a member there, and this daemon goes on trying to take it out. {} does the same.",
+            remove(device)
+        )
+    });
+    let mut said: Vec<_> = unheard.chain(refused).collect();
+    if said.is_empty() {
+        return None;
+    }
+    said.push(
+        "If you may not remove members, ask whoever administers the space to do it.".to_owned(),
+    );
+    Some(said.join(" "))
+}
 
 /// Beats an endpoint whose state stands still waits between two looks at the broker.
 const IDLE_BEATS: u32 = 10;
@@ -111,7 +137,11 @@ impl DispatchContext {
                 .ok_or_else(|| Error::refused(Outcome::NotFound, "invitation"))
         };
         self.lifecycle.introductions.notify_one();
-        let local = self.agents.local(peer).await;
+        // An invitation to oneself is for another computer.
+        let local = match peer == endpoint.principal() {
+            true => None,
+            false => self.agents.local(peer).await,
+        };
         let (pause, limit) = match &local {
             Some(_) => (Duration::from_millis(100), Duration::from_secs(20)),
             None => (Duration::from_secs(1), elsewhere),
@@ -123,8 +153,9 @@ impl DispatchContext {
                     Some(local) => local.endpoint().airlock().await.map_err(domain)?,
                     None => Vec::new(),
                 };
-                if sent.replaces
-                    || sent.status != IntroductionStatus::Pending
+                // A device here says within moments whether it joined.
+                let joining = local.is_some() && !sent.unheard.is_empty();
+                if sent.status != IntroductionStatus::Pending && !joining
                     || held.iter().any(|item| item.space == space)
                 {
                     return Ok(sent);
@@ -179,13 +210,14 @@ impl DispatchContext {
             };
             let kt = match runtime.kt_reader().await {
                 Ok(kt) => kt,
-                Err(error) => return Some(error.outcome()),
+                Err(error) => return Some((error.outcome(), None)),
             };
             let endpoint = runtime.endpoint();
             let pass = endpoint.drive_introductions(&client, Some(&kt)).await;
-            let outcome = pass.err()?.outcome();
+            let error = pass.err()?;
+            let outcome = error.outcome();
             tracing::debug!(%outcome, "an introduction waits for the next pass");
-            Some(outcome)
+            Some((outcome, error.explanation()))
         };
         // The broker is asked at every beat only while this endpoint's own state moves, as it
         // does when a controller decides; what another principal did is looked for less often.
@@ -216,7 +248,7 @@ impl DispatchContext {
                     () = stop.cancelled() => return,
                     failed = pass(runtime) => failed,
                 };
-                let Some(outcome) = failed else {
+                let Some((outcome, reason)) = failed else {
                     failing.remove(&device);
                     continue;
                 };
@@ -225,7 +257,7 @@ impl DispatchContext {
                     .or_insert_with(|| Some(std::time::Instant::now()));
                 if since.is_some_and(|since| since.elapsed() > Duration::from_secs(60)) {
                     *since = None;
-                    tracing::warn!(target: "rtk_service", principal = %runtime.principal(), %outcome, "an invitation or introduction makes no progress");
+                    tracing::warn!(target: "rtk_service", principal = %runtime.principal(), %outcome, reason, "an invitation or introduction makes no progress");
                 }
             }
         }

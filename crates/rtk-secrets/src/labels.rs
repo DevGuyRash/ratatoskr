@@ -192,7 +192,7 @@ pub fn handle_panel(
         evidence
             .adapters
             .and_then(|a| a.get(&u.name))
-            .map_or(u.class, |a| a.effective_class(u, p.lineage, p.creator))
+            .map_or(u.class, |a| a.effective_class(u, l.id(), p.creator))
     };
     if l.tier() == crate::ledger::Tier::L {
         labels.push(format!(

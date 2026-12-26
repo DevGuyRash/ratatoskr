@@ -18,7 +18,8 @@ fn domain(error: impl HasOutcome) -> SdkError {
 /// A refusal of what the owner configured, with its reason in the log: the outcome alone does
 /// not say which setting is wrong.
 fn refused(error: rtk_broker::BrokerError) -> SdkError {
-    tracing::error!(%error, "the local broker's configuration is refused");
+    // Shown without `RUST_LOG` too: the caller gets the outcome only.
+    tracing::error!(target: "rtk_service", %error, "the local broker does not start");
     domain(error)
 }
 
@@ -120,7 +121,7 @@ pub fn prepare(directory: &Path, anchor: TrustAnchor, port: u16) -> Result<()> {
     let config = match &parsed.journal.object_store {
         Some(store) => format!(
             "{config}backup_retention_days = {}\n",
-            store.retention_days.saturating_sub(7)
+            store.backup_retention_days()
         ),
         None => config,
     };
@@ -330,6 +331,7 @@ impl Endpoint {
                 })
             })
             .await?;
+        let first = request.policy.generation;
         // A broker cluster electing a leader refuses with `fenced` before it writes anything
         // (§18.3). Creating the same space again is idempotent, so wait for the election.
         let electing = tokio::time::Instant::now() + ELECTION_WAIT;
@@ -349,8 +351,18 @@ impl Endpoint {
                 }
             }
         }
-        self.activate_published_space(space).await?;
-        Ok(())
+        // Whoever is invited before the broker's first notice is here has to learn from the
+        // invitation that this sequencer counts its policies itself: a newcomer who does not goes
+        // on by the sealed policy's number, and is refused for good once that one changes.
+        self.run_changed(move |ctx| {
+            if crate::space::broker_generation(ctx.tx, space)?.is_some() {
+                return Ok(());
+            }
+            let sealed = crate::space::load(ctx.tx, space)?.policy.generation;
+            crate::space::begin_broker_generation(ctx.tx, space, first, sealed)
+        })
+        .await?;
+        self.activate_published_space(space).await
     }
 }
 

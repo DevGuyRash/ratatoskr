@@ -8,6 +8,7 @@
 //! offered a direct space, and keeps to the platform by saying `talk <handle> here`. A pairing code
 //! needs the key exchange this build does not have, so it is refused with its exact outcome.
 use crate::bridge::{Bridge, transient};
+use crate::dialogue::Progress;
 use crate::error::mapped;
 use crate::identity::{Account, StartOffer};
 use crate::outbound::PlatformTransport;
@@ -26,6 +27,27 @@ pub const PAIRING_UNAVAILABLE: &str =
     "Pairing codes are not available in this build. Use a handle: `talk name@org`.";
 /// What a user is told when the person cannot be reached this way, whatever the reason.
 pub const UNREACHABLE: &str = "That person cannot be reached from here.";
+
+/// What a user is told while the bridge does not know yet what the log says of everybody it could
+/// reach, as after it was away. It is the same whoever was asked for, and whether they exist.
+pub const NOT_KNOWN_YET: &str =
+    "The bridge does not know yet who can be reached from here. Try again in a few minutes.";
+
+/// What a user is told beside the opening words while the other person is not in the conversation:
+/// nobody reads there what was said before they came in.
+pub const NOT_IN_YET: &str =
+    "They have to join first. What you write before that does not reach them.";
+
+/// What such a user is told once the other person, by the `{handle}` the user gave, is in.
+pub const HAS_JOINED: &str = "{handle} has joined. What you write now reaches them.";
+
+/// What a user is told who asked for people too often, whoever they ask for now.
+pub const ASKED_TOO_OFTEN: &str = "You have asked for people too often. Try again tomorrow. Conversations you already have go on.";
+
+/// How often one platform user may ask for somebody within [`ASKING`]: each request can look up a name
+/// and put a question before a person (PRD §13.3).
+const MAX_ASKED: usize = 20;
+const ASKING: rtk_types::DurationMs = rtk_types::DurationMs::from_hours(24);
 
 /// Requests kept at once for one attachment; more wait on the platform's own retry.
 const PENDING: usize = 64;
@@ -151,26 +173,44 @@ impl<T: PlatformTransport> Bridge<T> {
             tell(USAGE).await?;
             return Err(Outcome::Malformed.into());
         };
-        let counterpart = match self.counterpart(target, config.space).await {
+        if !self.may_ask(start).await? {
+            tell(ASKED_TOO_OFTEN).await?;
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let counterpart = match self.counterpart(target, config.space).await? {
             Ok(counterpart) => counterpart,
-            Err(error) if transient(&error.0) => return Err(error),
-            Err(error) => {
-                tell(if error.0 == Outcome::CapabilityAbsent {
-                    PAIRING_UNAVAILABLE
-                } else {
-                    UNREACHABLE
-                })
-                .await?;
-                return Err(error);
+            Err((outcome, said)) => {
+                tell(said).await?;
+                return Err(outcome.into());
             }
         };
         // Said first, once: what the bridge would create, before it creates anything.
         let (_, offer, said) = self.start_plan(&start.account, keep).await?;
+        let asks = keep || !matches!(offer, StartOffer::NativeOrBridged { .. });
+        // Nobody is asked again who said no, and the user was told these words then.
+        let progress = self.progress(&start.account, counterpart).await?;
+        if asks && progress == Progress::Declined {
+            tell(UNREACHABLE).await?;
+            return Err(Outcome::NotFound.into());
+        }
+        let waits = progress == Progress::Waits;
+        let said = if asks && waits {
+            format!("{said} {NOT_IN_YET}")
+        } else {
+            said
+        };
+        // Whoever is told that nobody reads them yet is told when that changes. Kept first: the
+        // counterpart may be in before this request is through, and says so only once.
+        if asks && waits {
+            let awaited =
+                crate::dialogue::pair_awaited(config, &start.account.direct_target(), counterpart)?;
+            self.store.put(awaited, target.to_owned()).await?;
+        }
         self.deliver_direct(registration, about, user, Some(said))
             .await?;
         // A configured failpoint stands for the process stopping here: told, and nothing created.
         rtk_env::failpoint!("bridge.start.said").map_err(|_| Error(Outcome::JournalUnavailable))?;
-        if matches!(offer, StartOffer::NativeOrBridged { .. }) && !keep {
+        if !asks {
             return Ok(());
         }
         self.start_talking(
@@ -184,31 +224,62 @@ impl<T: PlatformTransport> Bridge<T> {
         .map(drop)
     }
 
-    /// The principal a start request names: a handle resolved from authenticated, current identity
-    /// facts, who is a member of the attachment's space (the dialogue that reaches them is read
-    /// there). A pairing code is not a handle and this build has no key exchange to check one with.
-    async fn counterpart(&self, target: &str, space: SpaceId) -> Result<PrincipalId> {
+    /// Whether the user of `start` asked for people less than [`MAX_ASKED`] times lately. The same
+    /// request counts once, however often it is tried.
+    async fn may_ask(&self, start: &Start) -> Result<bool> {
+        let now = self.clock.now();
+        let account = &start.account;
+        let asked = key(
+            "start-asked",
+            &(account.platform, &account.workspace, &account.user),
+        )?;
+        let event = start.event.clone();
+        self.store
+            .transaction(move |tx| {
+                let mut all: Vec<(String, rtk_types::Timestamp)> =
+                    get(tx, &asked)?.unwrap_or_default();
+                all.retain(|(_, at)| at.saturating_add(ASKING) > now);
+                if all.iter().any(|(known, _)| *known == event) {
+                    return Ok(true);
+                }
+                if all.len() >= MAX_ASKED {
+                    return Ok(false);
+                }
+                all.push((event, now));
+                put(tx, &asked, &all)?;
+                Ok(true)
+            })
+            .await
+    }
+
+    /// The member of `space` a start request names, by what the log says of the members' handles, or
+    /// what to tell the user instead. Nothing is asked of the log here: it would learn who is asked for,
+    /// and a stranger could make the bridge work. A pairing code is not a handle and this build has no
+    /// key exchange to check one with.
+    async fn counterpart(
+        &self,
+        target: &str,
+        space: SpaceId,
+    ) -> Result<std::result::Result<PrincipalId, (Outcome, &'static str)>> {
         if !target.contains('@') {
-            return Err(Outcome::CapabilityAbsent.into());
+            return Ok(Err((Outcome::CapabilityAbsent, PAIRING_UNAVAILABLE)));
         }
-        // A handle this endpoint cannot resolve from what it holds is one it cannot reach, which
-        // is all the user is told, whether the handle exists or not (§13.9).
-        let principal = self
-            .endpoint
-            .resolve_known_handle(target.to_owned())
-            .await
-            .map_err(|_| Error(Outcome::NotFound))?;
-        let reachable = self
-            .endpoint
-            .space_info(space)
-            .await
-            .map_err(mapped)?
-            .members
-            .contains(&principal);
-        if reachable {
-            Ok(principal)
-        } else {
-            Err(Error(Outcome::NotFound))
+        // Whether a handle exists is not told (§13.9), nor why nobody is reached by it.
+        let unreachable = Ok(Err((Outcome::NotFound, UNREACHABLE)));
+        let named = self.endpoint.members_named(space, target.to_owned()).await;
+        let named = match named.map_err(mapped) {
+            Ok(named) => named,
+            Err(error) if transient(&error.0) => return Err(error),
+            Err(_) => return unreachable,
+        };
+        match named.holders.as_slice() {
+            [] if !named.complete => Ok(Err((Outcome::NotFound, NOT_KNOWN_YET))),
+            [] => unreachable,
+            [one] => Ok(Ok(*one)),
+            several => {
+                tracing::warn!(target: "rtk_service", %space, members = ?several, "somebody on the platform asked for a name that the log gives to more than one member of the space, so nobody was asked. The organization's identity authority has to give the name to one of them");
+                unreachable
+            }
         }
     }
 }

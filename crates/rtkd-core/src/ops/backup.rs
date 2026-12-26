@@ -44,12 +44,12 @@ pub(super) async fn dispatch(
 async fn create(input: BackupCreateRequest, context: &DispatchContext) -> Result<BackupView> {
     // Whoever asks names the passphrase. On a system install that may be an agent of the operator's
     // account, so only the person's recovery code opens a backup of it (§7.9, §17.5).
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let installed = matches!(
         context.custodian,
         Some(crate::custody::CustodianPeer::Service(_))
     );
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let installed = false;
     if installed && input.passphrase.is_some() {
         return Err(Error::absent(
@@ -206,6 +206,11 @@ async fn restore(
         }
     }
     .map_err(domain)?;
+    if opened.metadata.identity.credential.statement.principal_id != endpoint.principal() {
+        return Err(Error::denied(
+            "this backup belongs to another identity, and nothing was taken from it: it goes back only to the one that made it. If the device of that one is lost, bring the identity back first, with `rtk --start-daemon enroll --recover PRINCIPAL` in a new state directory, and restore the backup there",
+        ));
+    }
     let restored = sdk.restore_backup(opened).await.map_err(domain)?;
     context
         .changes

@@ -101,6 +101,7 @@ mod availability;
 pub use availability::{Availability, MemberAvailability, QuietHoursShown};
 mod authority;
 mod backup;
+mod blocks;
 mod bridge_approval;
 mod bridge_support;
 mod budget;
@@ -150,6 +151,7 @@ pub use join_link::{Guest, JoinLinks, MAX_JOIN_USES};
 pub use link_enroll::{EnrollSpec, LinkAnswer, LinkEnrollment};
 pub use link_join::{LinkParty, LinkRedemption, OpenedJoinTicket};
 mod facts;
+mod first_code;
 mod transparency;
 mod transparent;
 pub use consent_review::{ConsentReview, ConsentUnderReview};
@@ -181,8 +183,11 @@ mod introduction;
 mod join;
 mod join_flow;
 mod join_packages;
+mod let_in;
 mod space_archive;
-pub use contact::{IntroductionKey, IntroductionStatus, SentIntroduction, Withdrawn};
+pub use contact::{
+    IntroductionKey, IntroductionStatus, SentIntroduction, WelcomeRefusal, Withdrawn,
+};
 mod join_link;
 pub use introduction::Introduction;
 pub use space_archive::{ArchivedMessage, SpaceArchive};
@@ -236,11 +241,13 @@ pub use recovery_handoff::{BackupRecipient, RECOVERY_CODE_CONTEXT, ReleasedCode}
 mod broker_consent;
 mod reinitialize;
 mod rejoin;
+mod removal;
 mod reporting;
 mod reputation;
 mod request;
 mod request_close;
 mod reshare;
+mod resumption;
 pub use reshare::Provenance;
 mod request_lifecycle;
 mod safety;
@@ -260,6 +267,7 @@ mod secret_standing;
 mod secret_word;
 mod space;
 mod space_close;
+pub use removal::{Removal, RemovalCause, SignedRemoval};
 pub use space_close::SpaceClosure;
 pub mod space_management;
 mod store;
@@ -317,13 +325,14 @@ pub use effect::{
     ExternalSystem, HttpSystem, LookupAnswer, Shown,
 };
 pub use endpoint::{Endpoint, EndpointConfig, Identity, TrustAnchors};
-pub use error::{Result, SdkError, Withheld};
+pub use error::{CLOCKS_APART, DATED_AHEAD, NotifyRefused, Result, SdkError, Withheld};
 pub use evidence::EvidenceHead;
 pub use extension::VerifiedRequest;
 pub use facts::{
     AuthorityFeeds, BurnFeedEntry, ChainEntry, DeviceRemoval, KeyRotationRecord, KtProof, KtTrust,
     PrincipalFacts, RecoveryBinding, RecoveryChange,
 };
+pub use first_code::AcceptedCode;
 #[cfg(feature = "gateway")]
 pub use gateway_read::{GatewayDisclosure, GatewayRecipients, PreparedGatewayRead};
 pub use governance::{
@@ -343,9 +352,9 @@ pub use keys::{DEVICE_KEY, SealedLocal, WRAP_KEY};
 pub use local_delegate::{DelegateEnd, DelegateScope, LocalDelegate, delegate_principal};
 pub use mention::ALL_MEMBERS_ROLE;
 pub use ops::{
-    ApprovalRequest, LocatorResolution, MentionResult, NoticeView, Quoted, RegisterValue,
-    ReplyMeta, ReplyState, RequestSnapshot, RequestSpec, native_locator, parse_locator,
-    web_locator,
+    ApprovalRequest, LocatorResolution, MentionResult, NoticeView, ObservedError, Quoted,
+    RegisterValue, ReplyMeta, ReplyState, RequestSnapshot, RequestSpec, WATCH_OPERATION,
+    native_locator, parse_locator, web_locator,
 };
 pub use outbound::OutboundEvent;
 pub use outbox::{Compose, OutboxId, OutboxStatus, RequestHeader};

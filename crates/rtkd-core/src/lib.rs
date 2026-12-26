@@ -5,6 +5,8 @@
 //! [`supervisor::run_child`] owns role bodies; [`custody::run`] opens custodian state only in
 //! that child. Endpoint enrollment and broker-control assembly remain separate integration seams.
 #![forbid(unsafe_code)]
+// The types of the API's event streams are nested too deeply for the default of 128.
+#![recursion_limit = "256"]
 
 #[cfg(any(unix, windows))]
 pub mod agent;
@@ -67,6 +69,11 @@ pub mod partners;
 mod phone;
 pub mod platform;
 pub mod process;
+#[cfg(any(
+    all(any(unix, windows), feature = "notify"),
+    all(target_os = "linux", feature = "egress-proxy")
+))]
+pub(crate) mod provider_budget;
 #[cfg(any(unix, windows))]
 pub(crate) mod reconciler;
 #[cfg(any(unix, windows))]
@@ -120,7 +127,7 @@ mod label_runtime;
 #[cfg(any(unix, windows))]
 pub use label_runtime::wait_for_label_maintenance_tick;
 
-#[cfg(all(unix, feature = "calls"))]
+#[cfg(all(any(unix, windows), feature = "calls"))]
 pub mod calls;
 /// Read and validate independently installed KT pins (§7.6) for native clients and daemons.
 pub fn read_trust_bundle(

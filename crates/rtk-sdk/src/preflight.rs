@@ -178,11 +178,7 @@ impl Endpoint {
             }
             let ceremony_required = membership_grew && human && record.policy.policy.expansion_hold;
             if let Some(thread) = thread
-                && thread != record.main_thread
-                && !ctx.tx.exists(
-                    crate::store::kind::THREAD,
-                    &crate::space::thread_key(space, thread),
-                )?
+                && !crate::space::knows_thread(ctx.tx, &record, thread)?
             {
                 return Err(Outcome::NotFound.into());
             }
@@ -265,11 +261,7 @@ impl Endpoint {
             let me = ctx.principal()?;
             let info = crate::space::info(ctx, space)?;
             if let Some(thread) = operation.thread
-                && thread != record.main_thread
-                && !ctx.tx.exists(
-                    crate::store::kind::THREAD,
-                    &crate::space::thread_key(space, thread),
-                )?
+                && !crate::space::knows_thread(ctx.tx, &record, thread)?
             {
                 return Err(Outcome::NotFound.into());
             }

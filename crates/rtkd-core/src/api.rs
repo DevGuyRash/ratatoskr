@@ -378,7 +378,7 @@ impl AgentState {
                 }
             }
             Err(error) => {
-                tracing::warn!(directory = %directory.display(), name = name.as_deref().unwrap_or("unknown"), outcome = %error.outcome(), reason = error.context().unwrap_or_default(), "an agent of this installation cannot open and stays off");
+                tracing::warn!(directory = %directory.display(), name = name.as_deref().unwrap_or("unknown"), outcome = %error.outcome(), reason = error.reason().unwrap_or_default(), "an agent of this installation cannot open and stays off");
                 self.closed
                     .push((name, directory.to_owned(), error.outcome()));
             }
@@ -1227,7 +1227,7 @@ impl crate::ops::DispatchContext {
         }
     }
     /// Take a step of the installation's owner about the consent of its own principal or of one of
-    /// its agents (`rtk consent review`, `block`, `widen`). An agent's own token is refused: an
+    /// its agents (`rtk consent review`, `block`, `widen`, `allow-pull`). An agent's own token is refused: an
     /// agent does not extend by itself what its person once allowed.
     pub async fn consent_step(
         &self,
@@ -1283,14 +1283,31 @@ impl crate::ops::DispatchContext {
                     ),
                 }
             }
+            Step::AllowPull {
+                space,
+                sender,
+                code,
+            } => {
+                let operation = rtk_api::OperationId::ConsentLoosen;
+                match crate::consent::allow_pull(&runtime, space, sender, code.as_deref()).await? {
+                    Some((decision, text)) => {
+                        let outcome = Outcome::CeremonyRequired;
+                        reported(operation, outcome, Some(decision), Some(&text))
+                    }
+                    None => {
+                        let said = Some(crate::consent::PULLED);
+                        reported(operation, Outcome::DurablyQueued, None, said)
+                    }
+                }
+            }
             Step::Block { principal } => {
-                crate::consent::block(&runtime, principal).await?;
+                let holds = crate::consent::block(&runtime, principal).await?;
                 let operation = rtk_api::OperationId::ConsentNarrow;
                 let whom = request
                     .agent
                     .map_or_else(|| "you".to_owned(), |name| format!("the agent {name}"));
                 let reason = format!(
-                    "{principal} is blocked from now on, for {whom} ({}) and on this device only. Every other agent of this installation and every other device needs its own block. Messages in a space you share still arrive.",
+                    "{principal} is blocked from now on, for {whom} ({}), {holds}. Every other agent of this installation needs its own block. Messages in a space you share still arrive.",
                     runtime.principal()
                 );
                 reported(operation, Outcome::DurablyQueued, None, Some(&reason))
@@ -1551,7 +1568,7 @@ impl<E: ApiExecutor> LocalApi<E> {
     }
     /// The API of an installed service (§17.5): for `operator`'s account, and for root, whom a
     /// caller is only by an elevation the operator's agents cannot make.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub async fn bind_installed(
         socket: impl AsRef<FsPath>,
         operator: u32,
@@ -1560,7 +1577,7 @@ impl<E: ApiExecutor> LocalApi<E> {
         loopback: &LoopbackConfig,
     ) -> Result<Self> {
         let socket = socket.as_ref();
-        let local = PeerListener::bind_for(socket, &[operator, 0]).await?;
+        let local = PeerListener::bind_for(socket, &[operator, rtk_ipc::ADMINISTRATORS]).await?;
         Self::serving(local, socket, operator, tokens, executor, loopback).await
     }
     async fn serving(
@@ -1640,7 +1657,8 @@ impl<E: ApiExecutor> LocalApi<E> {
                     match accepted {
                         Ok((socket, peer)) => {
                             let mut state = Connection::new(self.shared.clone(), None);
-                            state.administrator = peer.uid == 0 && self.shared.uid != 0;
+                            state.administrator = peer.uid == rtk_ipc::ADMINISTRATORS
+                                && self.shared.uid != rtk_ipc::ADMINISTRATORS;
                             tasks.spawn(connection(socket, state));
                         }
                         Err(rtk_ipc::IpcError::PeerUidMismatch { .. } | rtk_ipc::IpcError::PeerCredentials(_)) => {},
@@ -1915,6 +1933,7 @@ async fn consent_step<E: ApiExecutor>(
         crate::consent::Step::Review { .. } => rtk_api::OperationId::ConsentReplace,
         crate::consent::Step::Block { .. } => rtk_api::OperationId::ConsentNarrow,
         crate::consent::Step::Widen { .. } => rtk_api::OperationId::DerivativeConsentPublish,
+        crate::consent::Step::AllowPull { .. } => rtk_api::OperationId::ConsentLoosen,
     };
     let taken = state.shared.executor.consent_step(caller, request).await;
     shell_response(operation, None, taken)

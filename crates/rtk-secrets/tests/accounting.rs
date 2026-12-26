@@ -320,6 +320,19 @@ fn sliding_rates_and_revocation_freshness() {
         defaults::REVOCATION_FEED_FRESHNESS,
     )
     .unwrap();
+    // The custodian's clock may be a minute behind that of the machine it serves.
+    let dated = |ahead| {
+        check_freshness(
+            Timestamp::from_millis(ahead),
+            Timestamp::UNIX_EPOCH,
+            defaults::REVOCATION_FEED_FRESHNESS,
+        )
+    };
+    dated(60_000).unwrap();
+    assert_eq!(
+        dated(60_001).unwrap_err().outcome(),
+        Outcome::PolicyInputStale
+    );
     assert_eq!(
         check_freshness(
             Timestamp::UNIX_EPOCH,

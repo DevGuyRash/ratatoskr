@@ -112,7 +112,11 @@ pub(super) async fn dispatch(
             if input.system {
                 // Service identities need the administrator's consent, which a running daemon,
                 // under the user's own account, cannot give (§17.5).
-                return Err(if cfg!(target_os = "linux") {
+                return Err(if cfg!(windows) {
+                    Error::denied(
+                        "a system install needs an administrator: run `rtk install --system` with the released `rtkd` in an elevated terminal",
+                    )
+                } else if cfg!(any(target_os = "linux", target_os = "macos")) {
                     Error::denied(
                         "a system install needs root: run `rtk install --system` with the released `rtkd` as root",
                     )
@@ -152,7 +156,7 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
         }
     }
     // An installed custodian is its own service: it runs if it answers its client.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if let Some(peer @ crate::custody::CustodianPeer::Service(_)) = &context.custodian {
         running.retain(|role| *role != rtk_api::dto::DaemonRole::Custodian);
         if peer.describe().await.is_ok() {
@@ -168,12 +172,14 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
     }
     let mut held = None;
     let mut rejoining = Vec::new();
+    let mut removals = Vec::new();
     if let Some(endpoint) = &context.endpoint {
         if !running.contains(&rtk_api::dto::DaemonRole::Broker)
             && endpoint.sequencer().await.is_ok()
         {
             running.push(rtk_api::dto::DaemonRole::Broker);
         }
+        removals = recent_removals(endpoint).await?;
         rejoining = endpoint
             .endpoint()
             .awaited_readmissions()
@@ -231,6 +237,7 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
         .and_then(|endpoint| endpoint.endpoint().clock_difference())
         .map(|(by, ahead)| rtk_api::dto::ClockDifference { by, ahead });
     let mut expiring: Vec<rtk_api::dto::Expiring> = Vec::new();
+    let (mut foreign_codes, mut accepted_codes) = (Vec::new(), Vec::new());
     for agent in context
         .endpoint
         .iter()
@@ -240,6 +247,23 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
         for overdue in crate::renewal::overdue(&agent).await {
             if !expiring.contains(&overdue) {
                 expiring.push(overdue);
+            }
+        }
+        let accepted = agent.endpoint().accepted_first_codes().await;
+        for code in accepted.map_err(domain)? {
+            accepted_codes.push(rtk_api::dto::AcceptedRecoveryCode {
+                principal: agent.principal(),
+                description: code.describe(),
+            });
+        }
+        let watched = agent.endpoint().transparency_status().await;
+        for alert in watched.map_err(domain)?.alerts {
+            if matches!(alert, rtk_kt::MonitorAlert::UnexpectedRecoveryKey { .. }) {
+                foreign_codes.push(rtk_api::dto::ForeignRecoveryCode {
+                    principal: agent.principal(),
+                    alert: rtk_sdk::alert_id(&alert).map_err(domain)?,
+                    description: rtk_sdk::describe_alert(&alert),
+                });
             }
         }
     }
@@ -282,11 +306,39 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
             expiring,
             clock,
             rejoining,
+            removals,
             org_roots,
             partners,
             partners_refused,
+            foreign_codes,
+            accepted_codes,
         },
     )
+}
+
+/// How long the status tells of a removal after this device learned of it.
+const REMOVAL_TOLD: rtk_types::DurationMs = rtk_types::DurationMs::from_days(7);
+
+/// The spaces this device was taken out of that its person may not have heard of yet, and those
+/// whose server alone says so. Whoever left by themself knows.
+async fn recent_removals(endpoint: &EndpointRuntime) -> Result<Vec<rtk_api::dto::RemovedFrom>> {
+    use rtk_sdk::{Removal, RemovalCause};
+    let now = endpoint.endpoint().now();
+    let known = endpoint.endpoint().removals().await.map_err(domain)?;
+    let told = known.into_iter().filter(|(.., removal)| match removal {
+        Removal::Signed(signed) => {
+            signed.cause != RemovalCause::Left
+                && now < signed.learned_at.saturating_add(REMOVAL_TOLD)
+        }
+        Removal::BrokerSays => true,
+    });
+    Ok(told
+        .map(|(space, name, removal)| rtk_api::dto::RemovedFrom {
+            space,
+            name,
+            removal: super::removal_view(&removal),
+        })
+        .collect())
 }
 
 /// The partners the installed list names, or why it does not count (§18.1).

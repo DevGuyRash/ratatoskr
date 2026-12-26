@@ -50,6 +50,23 @@ fn trust() -> ReleaseTrust {
         max_staleness: DurationMs::from_hours(1),
     }
 }
+/// The head of `log` under its key and these witnesses.
+fn witnessed(
+    log: &RecordLog<MemoryStore>,
+    log_key: u8,
+    witnesses: &[u8],
+    at: Timestamp,
+) -> CheckpointNote {
+    let mut checkpoint = log.checkpoint(&note_key(log_key, NoteRole::Log)).unwrap();
+    for seed in witnesses {
+        let key = note_key(*seed, NoteRole::Witness);
+        let sig = Cosignature::sign(&key, &checkpoint, at)
+            .unwrap()
+            .to_note_signature(&key.public_key());
+        checkpoint = checkpoint.with_signature(sig).unwrap();
+    }
+    checkpoint
+}
 fn update(
     log: &mut RecordLog<MemoryStore>,
     version: u64,
@@ -57,6 +74,17 @@ fn update(
     previous: Option<&LogHead>,
     now: Timestamp,
 ) -> ReleaseUpdate {
+    update_in(log, (20, &[1, 2]), version, bytes, previous, now)
+}
+fn update_in(
+    log: &mut RecordLog<MemoryStore>,
+    (log_key, witnesses): (u8, &[u8]),
+    version: u64,
+    bytes: &[u8],
+    previous: Option<&LogHead>,
+    now: Timestamp,
+) -> ReleaseUpdate {
+    let origin = log.head().origin;
     let artifact = ReleaseArtifact {
         version,
         digest: rtk_crypto::sha256(bytes),
@@ -68,31 +96,19 @@ fn update(
     .encode()
     .unwrap();
     let index = log.append(leaf.clone()).unwrap();
-    let mut checkpoint = log.checkpoint(&note_key(20, NoteRole::Log)).unwrap();
-    for seed in [1, 2] {
-        let key = note_key(seed, NoteRole::Witness);
-        let sig = Cosignature::sign(&key, &checkpoint, now)
-            .unwrap()
-            .to_note_signature(&key.public_key());
-        checkpoint = checkpoint.with_signature(sig).unwrap();
-    }
+    let checkpoint = witnessed(log, log_key, witnesses, now);
     ReleaseUpdate {
-        signatures: vec![
-            sign_release(
-                &signer(10, KeyClass::ReleaseSigner),
-                "release.example/log",
-                0,
-                &artifact,
-            )
-            .unwrap(),
-            sign_release(
-                &signer(11, KeyClass::ReleaseSigner),
-                "release.example/log",
-                0,
-                &artifact,
-            )
-            .unwrap(),
-        ],
+        signatures: [10, 11]
+            .map(|seed| {
+                sign_release(
+                    &signer(seed, KeyClass::ReleaseSigner),
+                    &origin,
+                    0,
+                    &artifact,
+                )
+                .unwrap()
+            })
+            .to_vec(),
         artifact,
         log_leaf: leaf,
         log_index: index,
@@ -394,4 +410,224 @@ fn unique_publications_survive_reopen_and_corrupt_record_positions_return_storag
         Err(KtError::Storage)
     );
     assert_eq!(log.head().size, 0);
+}
+
+/// A change of trust, logged as the last entry of `log`.
+fn change(
+    log: &mut RecordLog<MemoryStore>,
+    (log_key, witnesses): (u8, &[u8]),
+    signers: &[u8],
+    (previous, next): (&ReleaseTrust, &ReleaseTrust),
+    at: Timestamp,
+) -> TrustChange {
+    let log_index = log
+        .append(TrustChange::leaf(previous, next).unwrap())
+        .unwrap();
+    TrustChange {
+        signatures: signers
+            .iter()
+            .map(|seed| {
+                sign_trust_change(&signer(*seed, KeyClass::ReleaseSigner), previous, next).unwrap()
+            })
+            .collect(),
+        previous: previous.clone(),
+        next: next.clone(),
+        log_index,
+        inclusion_proof: log.inclusion(log_index).unwrap(),
+        checkpoint: witnessed(log, log_key, witnesses, at),
+    }
+}
+
+/// The trust after a theft of log key 20 and the retirement of witness 2.
+fn after_theft() -> ReleaseTrust {
+    ReleaseTrust {
+        witnesses: WitnessPolicy::new(
+            2,
+            vec![declaration(1), declaration(4)],
+            declaration(3).independence,
+        )
+        .unwrap(),
+        origin: "release.example/second".into(),
+        log_key: note_key(21, NoteRole::Log).public_key(),
+        ..trust()
+    }
+}
+
+/// §7.8 and §25 A2: another log and other witnesses need the threshold of the signers and `k` of
+/// the witnesses that are replaced. No single stolen key brings a trust in.
+#[test]
+fn a_trust_is_replaced_by_its_signers_and_witnesses_and_by_no_single_key() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("release.db");
+    let now = Timestamp::from_millis(1_000_000);
+    let (first, second) = (trust(), after_theft());
+    let mut stolen = RecordLog::open(first.origin.clone(), MemoryStore::new()).unwrap();
+    let mut channel = ReleaseChannel::open(&path, first.clone()).unwrap();
+    let installed = update(&mut stolen, 2, b"version two", None, now);
+    channel.accept(&installed, b"version two", now).unwrap();
+
+    let new_log = || RecordLog::open(second.origin.clone(), MemoryStore::new()).unwrap();
+    let steps = (&first, &second);
+    let attempt = |signers: &[u8], witnesses: &[u8], at| {
+        change(&mut new_log(), (21, witnesses), signers, steps, at)
+    };
+    for (signers, why) in [
+        (&[10][..], "one signer"),
+        (&[10, 10][..], "one signer twice"),
+        (&[10, 12][..], "one signer and a stranger"),
+        (&[][..], "whoever has the log key and the witnesses"),
+    ] {
+        assert_eq!(
+            channel.change_trust(&attempt(signers, &[1, 2], now), now),
+            Err(KtError::ReleaseSignatureInvalid),
+            "{why}"
+        );
+    }
+    for (witnesses, why) in [
+        (&[1][..], "one of the two replaced witnesses"),
+        (&[1, 4][..], "a witness of the next list does not count"),
+        (&[][..], "no witness"),
+    ] {
+        assert_eq!(
+            channel.change_trust(&attempt(&[10, 11], witnesses, now), now),
+            Err(KtError::ReleaseNotLogged),
+            "{why}"
+        );
+    }
+    let later = now.saturating_add(DurationMs::from_hours(1));
+    assert_eq!(
+        channel.change_trust(&attempt(&[10, 11], &[1, 2], later), now),
+        Err(KtError::ReleaseNotLogged),
+        "a time to come"
+    );
+    // The signers' word is about exactly one next trust, and it has to stand in that one's log.
+    let mut turned = attempt(&[10, 11], &[1, 2], now);
+    turned.next.log_key = note_key(22, NoteRole::Log).public_key();
+    assert_eq!(
+        channel.change_trust(&turned, now),
+        Err(KtError::ReleaseSignatureInvalid)
+    );
+    let in_the_stolen_log = change(&mut stolen, (20, &[1, 2]), &[10, 11], steps, now);
+    assert!(channel.change_trust(&in_the_stolen_log, now).is_err());
+    // Another key needs another name, and signers change by a rotation alone.
+    let key = signer(10, KeyClass::ReleaseSigner);
+    let renamed = ReleaseTrust {
+        origin: first.origin.clone(),
+        ..second.clone()
+    };
+    assert!(sign_trust_change(&key, &first, &renamed).is_err());
+    let mut own_signers = second.clone();
+    own_signers.signers = ReleaseSignerSet::new(vec![key.verifying_key()], 1).unwrap();
+    assert!(sign_trust_change(&key, &first, &own_signers).is_err());
+    assert_eq!(channel.trust(), &first);
+    drop(channel);
+    assert!(ReleaseChannel::open(&path, second.clone()).is_err());
+
+    // An installation that was away for a year still follows, once, and stays there.
+    let year = now.saturating_add(DurationMs::from_days(365));
+    let mut log = new_log();
+    let theft = change(&mut log, (21, &[1, 2]), &[10, 11], steps, now);
+    let mut channel = ReleaseChannel::reopen(&path).unwrap().unwrap();
+    assert!(channel.change_trust(&theft, year).unwrap());
+    assert!(!channel.change_trust(&theft, year).unwrap());
+    drop(channel);
+    // The installer's file may name either of the two.
+    ReleaseChannel::open(&path, second.clone()).unwrap();
+    let mut channel = ReleaseChannel::open(&path, first.clone()).unwrap();
+    assert_eq!(channel.trust(), &second);
+    let mut unknown = second.clone();
+    unknown.max_staleness = DurationMs::from_hours(2);
+    assert!(!channel.has_trusted(&unknown).unwrap());
+
+    // The thief's log counts for nothing, though both signers released this in it.
+    let head = installed.checkpoint.head().clone();
+    let old = update(&mut stolen, 3, b"version three", Some(&head), year);
+    assert!(channel.accept(&old, b"version three", year).is_err());
+    // The new log starts empty, and the installation still knows its version.
+    let next_log: (u8, &[u8]) = (21, &[1, 4]);
+    for (version, bytes) in [(1, &b"version one"[..]), (2, &b"another version two"[..])] {
+        let mut scratch = new_log();
+        let older = update_in(&mut scratch, next_log, version, bytes, None, year);
+        assert_eq!(
+            channel.accept(&older, bytes, year),
+            Err(KtError::ReleaseRollbackRefused)
+        );
+    }
+    // The replaced witness no longer confirms anything.
+    let mut scratch = new_log();
+    let retired = update_in(&mut scratch, (21, &[1, 2]), 3, b"version three", None, year);
+    assert_eq!(
+        channel.accept(&retired, b"version three", year),
+        Err(KtError::ReleaseNotLogged)
+    );
+    assert_eq!(channel.log_size().unwrap(), None);
+    let same = update_in(&mut log, next_log, 2, b"version two", None, year);
+    channel.accept(&same, b"version two", year).unwrap();
+    assert_eq!(channel.log_size().unwrap(), Some(2));
+
+    // Nothing leads back to the log that was given up, whoever signs it.
+    let mut reopened = RecordLog::open(first.origin.clone(), MemoryStore::new()).unwrap();
+    let back = change(
+        &mut reopened,
+        (20, &[1, 4]),
+        &[10, 11],
+        (&second, &first),
+        year,
+    );
+    assert_eq!(
+        channel.change_trust(&back, year),
+        Err(KtError::ReleaseRollbackRefused)
+    );
+
+    // A witness is replaced and the log goes on: what was seen of it still binds it.
+    let mut third = second.clone();
+    third.witnesses = WitnessPolicy::new(
+        2,
+        vec![declaration(4), declaration(5)],
+        declaration(3).independence,
+    )
+    .unwrap();
+    let replaced = change(&mut log, next_log, &[10, 11], (&second, &third), year);
+    assert!(channel.change_trust(&replaced, year).unwrap());
+    let seen = same.checkpoint.head().clone();
+    let last_list: (u8, &[u8]) = (21, &[4, 5]);
+    let mut fork = new_log();
+    let forked = update_in(&mut fork, last_list, 3, b"version three", None, year);
+    assert!(channel.accept(&forked, b"version three", year).is_err());
+    let next = update_in(&mut log, last_list, 3, b"version three", Some(&seen), year);
+    channel.accept(&next, b"version three", year).unwrap();
+}
+
+/// §7.8: a signer that was rotated out no longer counts for a change of trust.
+#[test]
+fn a_removed_signer_does_not_change_the_trust() {
+    let directory = tempfile::tempdir().unwrap();
+    let keys = [10, 11, 12].map(|seed| signer(seed, KeyClass::ReleaseSigner));
+    let mut first = trust();
+    first.signers =
+        ReleaseSignerSet::new(keys.iter().map(SigningKey::verifying_key).collect(), 2).unwrap();
+    let second = ReleaseTrust {
+        signers: first.signers.clone(),
+        ..after_theft()
+    };
+    let mut remaining =
+        ReleaseSignerSet::new(keys[1..].iter().map(SigningKey::verifying_key).collect(), 2)
+            .unwrap();
+    remaining.generation = 1;
+    let rotation: Vec<_> = keys[1..]
+        .iter()
+        .map(|key| sign_release_signer_rotation(key, &first.signers, &remaining).unwrap())
+        .collect();
+    let mut channel =
+        ReleaseChannel::open(directory.path().join("release.db"), first.clone()).unwrap();
+    channel.rotate(&remaining, &rotation).unwrap();
+    let now = Timestamp::from_millis(1_000_000);
+    let mut signed_by = |signers: &[u8]| {
+        let mut log = RecordLog::open(second.origin.clone(), MemoryStore::new()).unwrap();
+        let change = change(&mut log, (21, &[1, 2]), signers, (&first, &second), now);
+        channel.change_trust(&change, now)
+    };
+    assert_eq!(signed_by(&[10, 11]), Err(KtError::ReleaseSignatureInvalid));
+    assert_eq!(signed_by(&[11, 12]), Ok(true));
+    assert_eq!(channel.signers().unwrap(), remaining);
 }

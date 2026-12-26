@@ -407,8 +407,11 @@ fn unavailable_reports_name_constructions_failed_layers_and_s2_guidance() {
         let report = classify(&host, ClassContext::default());
         let guidance = report.s2_guidance.unwrap();
         assert!(guidance.contains("rtk install --system"));
-        assert!(guidance.contains("remote custodian (SC-1)"));
-        assert!(guidance.contains("unavailable in this build"));
+        assert!(guidance.contains("rtkd remote-custodian"));
+        assert_eq!(
+            guidance.contains("unavailable in this build"),
+            !matches!(platform, Platform::MacOs | Platform::Windows)
+        );
         assert_eq!(
             report.require_s2().unwrap_err().outcome(),
             Outcome::UnsupportedForRecipient
@@ -469,18 +472,88 @@ fn unavailable_reports_name_constructions_failed_layers_and_s2_guidance() {
     );
 }
 
+/// What launchd is told, read back: every service and every custodian under its own user, with its
+/// own seeds, started again however it ends.
+#[cfg(unix)]
+#[test]
+fn launchd_definitions_give_each_service_and_custodian_its_own_user_and_seeds() {
+    let request = |cells| SystemInstallRequest {
+        executable: "/opt/ratatoskr/rtkd".into(),
+        services: [Service::Endpoint, Service::Bridge(BridgePlatform::Slack)].into(),
+        cells,
+    };
+    assert_eq!(
+        SystemInstall::launchd(&request(true))
+            .unwrap_err()
+            .outcome(),
+        Outcome::CapabilityAbsent
+    );
+    let files: std::collections::BTreeMap<_, _> = SystemInstall::launchd(&request(false))
+        .unwrap()
+        .files
+        .into_iter()
+        .map(|file| (file.relative_path.to_str().unwrap().to_owned(), file.text))
+        .collect();
+    assert_eq!(files.len(), 4);
+    for (label, user, arguments) in [
+        ("rtkd-run", "rtk-endpoint", &["run", "--service"][..]),
+        (
+            "rtkd-custodian",
+            "rtk-custodian",
+            &["custodian", "--service", "endpoint"],
+        ),
+        (
+            "rtkd-bridge-slack",
+            "rtk-bridge-slack",
+            &["bridge", "slack", "--service"],
+        ),
+        (
+            "rtkd-custodian-bridge-slack",
+            "rtk-custodian",
+            &["custodian", "--service", "bridge-slack"],
+        ),
+    ] {
+        let label = format!("org.ratatoskr.{label}");
+        let text = &files[&format!("{label}.plist")];
+        let arguments: String = arguments
+            .iter()
+            .map(|argument| format!("<string>{argument}</string>"))
+            .collect();
+        for expected in [
+            format!("<key>Label</key><string>{label}</string>"),
+            format!("<key>UserName</key><string>{user}</string>"),
+            format!("<key>GroupName</key><string>{user}</string>"),
+            format!("<array><string>/opt/ratatoskr/rtkd</string>{arguments}</array>"),
+            format!(
+                "<key>CREDENTIALS_DIRECTORY</key><string>/etc/ratatoskr/handed/{label}</string>"
+            ),
+            "<key>RunAtLoad</key><true/>".into(),
+            "<key>KeepAlive</key><true/>".into(),
+        ] {
+            assert!(text.contains(&expected), "{expected} in {text}");
+        }
+    }
+}
+
 #[test]
 fn systemd_generation_stages_one_custodian_and_one_user_per_service() {
     let directory = tempfile::tempdir().unwrap();
     let target = directory.path().join("etc");
-    let install = SystemInstall::generate(&SystemInstallRequest {
+    let install = SystemInstall::systemd(&SystemInstallRequest {
         executable: "/usr/bin/true".into(),
         services: [Service::Endpoint, Service::Bridge(BridgePlatform::Email)].into(),
         cells: false,
     })
     .unwrap();
     let files = install.write(&target).unwrap();
-    assert_eq!(files.len(), 6);
+    assert_eq!(files.len(), 7);
+    // The starter is a unit of whoever enables it: it names no account and no service of its own.
+    let starter = std::fs::read_to_string(target.join("systemd/user").join(STARTER_UNIT)).unwrap();
+    assert!(
+        starter.contains("\nExecStart=/usr/bin/true agent-starter\n"),
+        "{starter}"
+    );
+    assert!(!starter.contains("User="), "{starter}");
     let users = std::fs::read_to_string(target.join("sysusers.d/ratatoskr.conf")).unwrap();
     for user in ["rtk-custodian", "rtk-endpoint", "rtk-bridge-email"] {
         assert!(users.contains(&format!("u {user} ")), "{users}");
@@ -557,7 +630,7 @@ fn systemd_generation_stages_one_custodian_and_one_user_per_service() {
         "/usr/bin/%injected",
     ] {
         assert!(
-            SystemInstall::generate(&SystemInstallRequest {
+            SystemInstall::systemd(&SystemInstallRequest {
                 executable: invalid.into(),
                 services: [Service::Endpoint].into(),
                 cells: false,
@@ -566,7 +639,7 @@ fn systemd_generation_stages_one_custodian_and_one_user_per_service() {
         );
     }
     // Telephones need call media, which not every build has (PRD §17.6).
-    let voice = SystemInstall::generate(&SystemInstallRequest {
+    let voice = SystemInstall::systemd(&SystemInstallRequest {
         executable: "/usr/bin/true".into(),
         services: [Service::Endpoint, Service::Bridge(BridgePlatform::Voice)].into(),
         cells: false,
@@ -584,7 +657,7 @@ fn systemd_generation_stages_one_custodian_and_one_user_per_service() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_system_installation_requires_root_before_mutation() {
     let root = tempfile::tempdir().unwrap();

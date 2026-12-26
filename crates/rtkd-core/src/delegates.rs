@@ -22,6 +22,7 @@ pub const CREDENTIAL_ENV: &str = "RTK_CREDENTIAL_FILE";
 /// Live delegates of one agent.
 const MAX_LIVE: usize = 32;
 /// How many finished programs keep their exit code and the end of their output.
+#[cfg(target_os = "linux")]
 const MAX_FINISHED: usize = 32;
 /// Requests a delegate can make within one signature window.
 const REPLAY_ENTRIES: usize = 16 * 1024;
@@ -172,6 +173,8 @@ struct Inner {
     tokens: rtk_ipc::TokenRegistry,
     live: Mutex<BTreeMap<rtk_ipc::TokenId, Arc<Live>>>,
     finished: Mutex<Vec<(PrincipalId, Finished)>>,
+    // Delegates start on Linux only.
+    #[cfg_attr(not(target_os = "linux"), expect(dead_code))]
     doors: tokio::sync::mpsc::Sender<Door>,
     opened: Mutex<Option<tokio::sync::mpsc::Receiver<Door>>>,
     tasks: TaskTracker,

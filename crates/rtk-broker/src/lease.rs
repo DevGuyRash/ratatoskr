@@ -109,6 +109,7 @@ impl Leases {
                     "each Raft member must be a pinned peer".into(),
                 ));
             }
+            federation.set_cluster(members.clone());
             let running = crate::raft::Coordinator::start(
                 self.holder,
                 members.clone(),
@@ -184,6 +185,15 @@ impl Leases {
             backend: Backend::Postgres { pool, ttl, clock },
             held: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    /// Whether a majority of several brokers grants the leases.
+    pub(crate) fn is_cluster(&self) -> bool {
+        #[cfg(feature = "raft")]
+        if let Backend::Raft { .. } = &self.backend {
+            return true;
+        }
+        false
     }
 
     /// This broker's holder ID.

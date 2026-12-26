@@ -102,6 +102,9 @@ pub struct DenialTrace {
     #[schemars(with = "Via<Outcome>")]
     pub outcome: Outcome,
     pub published_reason: Option<String>,
+    /// Who answers for it, where that is not this device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meaning: Option<String>,
 }
 
 /// Reserved and settled budget accounting.

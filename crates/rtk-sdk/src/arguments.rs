@@ -50,6 +50,7 @@ fn codec(op: &str, schema: &str) -> Option<Codec> {
         "declassify" => typed::<crate::ArchivePlan>(),
         crate::BRIDGE_ATTACH_OP => typed::<crate::BridgeAttachment>(),
         crate::REPORT_OPERATION => typed::<crate::ReportPlan>(),
+        crate::WATCH_OPERATION => typed::<crate::ObservedError>(),
         op if op.starts_with("link:create:") => typed::<rtk_links::machine::Declaration>(),
         _ if schema == SCALAR_U64 => typed::<u64>(),
         _ => return None,

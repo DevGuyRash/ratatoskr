@@ -329,9 +329,11 @@ async fn identity_ceremonies_bind_the_operation_and_target_and_never_perform_a_m
             .await,
         Outcome::PolicyDenied,
     );
-    let rotate = proposal(
+    // Nobody here could confirm a change of this device's key, so none is proposed.
+    refuse(
         api.call::<ops::DeviceRotate>(&DeviceRequest { device })
             .await,
+        Outcome::SeparationRequired,
     );
     let recover = proposal(
         api.call::<ops::Recover>(&RecoverRequest {
@@ -340,32 +342,20 @@ async fn identity_ceremonies_bind_the_operation_and_target_and_never_perform_a_m
         })
         .await,
     );
-    assert_ne!(rotate, recover);
-    for (id, expected) in [
-        (
-            rotate,
-            rtk_sdk::identity_ops::IdentityDecision::RotateDevice { device },
-        ),
-        (
-            recover,
-            rtk_sdk::identity_ops::IdentityDecision::Recover {
-                principal,
-                lost_devices: vec![device],
-            },
-        ),
-    ] {
-        let pending = complete(
-            api.call::<ops::ProposalGet>(&ProposalRequest { proposal: id })
-                .await,
-        )
-        .proposal
-        .decode()
-        .unwrap();
-        assert_eq!(
-            rtk_codec::from_slice::<rtk_sdk::TypedDecision>(&pending.decision).unwrap(),
-            rtk_sdk::TypedDecision::Identity(expected)
-        );
-    }
+    let pending = complete(
+        api.call::<ops::ProposalGet>(&ProposalRequest { proposal: recover })
+            .await,
+    )
+    .proposal
+    .decode()
+    .unwrap();
+    assert_eq!(
+        rtk_codec::from_slice::<rtk_sdk::TypedDecision>(&pending.decision).unwrap(),
+        rtk_sdk::TypedDecision::Identity(rtk_sdk::identity_ops::IdentityDecision::Recover {
+            principal,
+            lost_devices: vec![device],
+        })
+    );
     assert_eq!(
         complete(api.call::<ops::DeviceGet>(&DeviceRequest { device }).await)
             .certificate
@@ -667,9 +657,10 @@ async fn two_member_spaces_enforce_administration_invitation_projection_and_thre
         Outcome::PolicyDenied,
     );
     refuse(
-        bob.call::<ops::SpaceRemove>(&MemberRequest {
+        bob.call::<ops::SpaceRemove>(&RemoveRequest {
             space: space.space,
             principal: alice.runtime.principal(),
+            device: None,
         })
         .await,
         Outcome::PolicyDenied,

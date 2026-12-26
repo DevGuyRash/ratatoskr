@@ -25,11 +25,38 @@ use std::time::Duration;
 
 /// How often revocations and burns are carried to the custodian without a change to wake for.
 const ROUND: Duration = Duration::from_secs(30);
+/// How soon an agent made while the daemon runs has its secrets kept too.
+const NEW_AGENTS: Duration = Duration::from_secs(2);
 
 impl DispatchContext {
-    /// Hand every secret sealed to this device's custodian over as it arrives, and end those
-    /// whose handle was revoked or whose message burned.
+    /// Keep the secrets of every agent of this installation, each with its own records, in line
+    /// with the custodian they share.
     pub async fn run_secret_reception(self: Arc<Self>) {
+        let stop = self.lifecycle.shutdown.clone();
+        let mut agents = tokio::task::JoinSet::new();
+        agents.spawn(self.clone().keep_secrets());
+        let mut kept = std::collections::BTreeSet::new();
+        while !stop.is_cancelled() {
+            for (endpoint, state_dir) in self.agents.bindings().await {
+                if kept.insert(endpoint.device()) {
+                    agents.spawn(Arc::new(self.acting_as(endpoint, state_dir)).keep_secrets());
+                }
+            }
+            tokio::select! {
+                () = stop.cancelled() => break,
+                () = tokio::time::sleep(NEW_AGENTS) => {}
+            }
+        }
+        while let Some(ended) = agents.join_next().await {
+            if let Err(error) = ended {
+                tracing::warn!(target: "rtk_service", %error, "an agent's secrets were not kept to the end");
+            }
+        }
+    }
+
+    /// Hand every secret sealed to this endpoint over to the custodian as it arrives, and end those
+    /// whose handle was revoked or whose message burned.
+    async fn keep_secrets(self: Arc<Self>) {
         let stop = self.lifecycle.shutdown.clone();
         let (Some(endpoint), Some(custodian)) = (self.endpoint.clone(), self.custodian.clone())
         else {
@@ -40,15 +67,17 @@ impl DispatchContext {
         let mut refreshed: Option<tokio::time::Instant> = None;
         let mut told = crate::secret_ends::Told::new();
         while !stop.is_cancelled() {
-            if !certified {
-                certified = state_custodian(&endpoint, &custodian).await;
+            // The custodian's key and class can change while it runs.
+            let round = refreshed.is_none_or(|at| at.elapsed() >= ROUND);
+            if !certified || round {
+                certified = state_custodian(&self, &endpoint, &custodian).await;
             }
             if let Err(error) = receive(&self, &endpoint, &custodian).await {
                 tracing::warn!(target: "rtk_service", %error, "received secrets wait");
             }
             // Revocation reaches the custodian on its own within the feed's freshness bound (§3.9),
             // not only when something here is next used.
-            if refreshed.is_none_or(|at| at.elapsed() >= ROUND) {
+            if round {
                 refreshed = Some(tokio::time::Instant::now());
                 if let Err(error) = refresh(&self, &endpoint).await {
                     tracing::info!(target: "rtk_service", %error, "the revocation feed waits");
@@ -74,14 +103,21 @@ impl DispatchContext {
 }
 
 /// Certify a managed or remote custodian for this principal's KT entry, at the class it earns
-/// toward any caller (§4.1, §17.5). An installed one is certified each maintenance round, where
-/// its construction is checked.
-async fn state_custodian(endpoint: &EndpointRuntime, custodian: &CustodianPeer) -> bool {
+/// toward any caller (§4.1, §17.5). An installed one is certified for the installation's own
+/// principal each maintenance round, where its construction is checked, and the class that is then
+/// in force is stated here for its other agents.
+async fn state_custodian(
+    context: &DispatchContext,
+    endpoint: &EndpointRuntime,
+    custodian: &CustodianPeer,
+) -> bool {
     let stated = async {
         let info = custodian.describe().await?;
         // What a remote one earns shows in its answer.
-        let Some(class) = custodian.published_class() else {
-            return Ok(());
+        let class = match custodian.published_class() {
+            Some(class) => class,
+            None if context.agents.installation_of(endpoint).await.is_none() => return Ok(()),
+            None => context.current_classes().await.custodian,
         };
         let statement = &info.conformance.statement;
         endpoint

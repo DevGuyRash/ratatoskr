@@ -2178,7 +2178,13 @@ async fn an_approval_expiring_after_prepare_cannot_reach_the_external_call() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_operation_needing_approval_runs_only_with_a_named_approvers_approval() {
     let _serial = FAILPOINTS.lock().await;
-    let t = team(351, PrincipalKind::Human).await;
+    // Where no person has to decide, an agent's approval counts as anybody's (§6.9).
+    for approver in [PrincipalKind::Human, PrincipalKind::Agent] {
+        approved_operation(approver).await;
+    }
+}
+async fn approved_operation(approver: PrincipalKind) {
+    let t = team(351, approver).await;
     let ca = TestCa::new();
     let fake = ExternalFake::start(
         &ca,
@@ -2241,6 +2247,10 @@ async fn an_operation_needing_approval_runs_only_with_a_named_approvers_approval
         t.bob.endpoint.space_info(t.space).await.unwrap().cursor >= seq
     })
     .await;
+    // The server's clock may be a little ahead of the machine that acts (§3.9).
+    let ahead = t.clock.now().saturating_add(DurationMs::from_secs(50));
+    let news = common::Pki::feeds_at(&t.pki.broker, ahead, 2);
+    t.bob.endpoint.apply_feeds(news).await.unwrap();
     let outcome = runner.run(&t.b, t.space, request, &system).await.unwrap();
     assert!(matches!(outcome, EffectOutcome::Done { .. }), "{outcome:?}");
     assert_eq!(fake.counts().performed, 1);
@@ -4001,6 +4011,7 @@ async fn restored(p: Pair, snapshot: &[u8]) -> Pair {
     p.a.wait_accepted(pending.commit, WAIT).await.unwrap();
     let welcome = p.alice.endpoint.welcome(pending).await.unwrap();
     bob.endpoint.accept_welcome(welcome).await.unwrap();
+    p.broker.read_feeds(&b, &[p.space]).await;
     bob.endpoint.apply_feeds(p.pki.feeds(2)).await.unwrap();
     p.broker.replay_evidence(&bob.endpoint, p.space).await;
     bob.endpoint.complete_resync().await.unwrap();
@@ -4009,11 +4020,21 @@ async fn restored(p: Pair, snapshot: &[u8]) -> Pair {
 
 /// §§4.6, 10.6. The disk goes back to where an attempt was logged and its append not acknowledged.
 /// The device had journaled it and called since. The journal shows the attempt, so the restored
-/// device does not take its old log for one that never got as far as the call.
+/// device does not take its old log for one that never got as far as the call. Nor does it miss what
+/// the journal shows because the broker's clock is a little ahead of its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restored_log_never_repeats_the_call_the_journal_shows() {
     let _serial = FAILPOINTS.lock().await;
-    let mut p = pair(NOTIFY_E3, 4221).await;
+    for (seed, ahead) in [(4221, 0), (4223, 50_000)] {
+        let mut pki = common::system_pki();
+        let right = std::mem::replace(&mut pki.clock, Arc::new(common::OffClock::new(ahead)));
+        let broker = pki.sqlite_broker();
+        pki.clock = right;
+        restored_log(pair_at(pki, broker, NOTIFY_E3, seed).await).await;
+    }
+}
+
+async fn restored_log(mut p: Pair) {
     let ca = TestCa::new();
     let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
     let network = loopback_network(&ca, p.pki.clock.clone(), &[port_of(&fake.effect_url())]);
@@ -4050,6 +4071,73 @@ async fn a_restored_log_never_repeats_the_call_the_journal_shows() {
             .iter()
             .any(|effect| effect.request == p.request)
     );
+    p.a.close().await;
+    p.b.close().await;
+}
+
+/// A sink that is booked in the space when something goes there.
+struct Sink(HttpSystem);
+impl rtk_sdk::ExternalSystem for Sink {
+    fn declaration(&self) -> ExternalDeclaration {
+        self.0.declaration()
+    }
+    fn target(&self) -> &str {
+        self.0.target()
+    }
+    fn disclosure(&self) -> Option<rtk_sdk::Disclosure> {
+        Some(rtk_sdk::Disclosure {
+            object: rtk_proto::DisclosedObject::Space,
+            path: rtk_proto::DisclosurePath::Webhook,
+            recipient_class: rtk_proto::RecipientClass::NamedSink,
+            host_operated: false,
+            expiry: None,
+        })
+    }
+    async fn call(
+        &self,
+        permit: &rtk_sdk::EffectPermit,
+        op: &str,
+        args: &[u8],
+    ) -> rtk_sdk::CallResult {
+        self.0.call(permit, op, args).await
+    }
+    async fn lookup(&self, permit: &rtk_sdk::EffectPermit) -> rtk_sdk::LookupAnswer {
+        self.0.lookup(permit).await
+    }
+}
+
+/// Nobody takes a disclosure dated more than five minutes ahead (§7.10). A device whose clock is that
+/// far ahead makes none: it is refused before the effect and before it writes one down for itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_far_ahead_neither_acts_nor_books_a_disclosure_nobody_takes() {
+    let _serial = FAILPOINTS.lock().await;
+    let mut pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let theirs = common::OffClock::default();
+    pki.clock = Arc::new(theirs.clone());
+    let p = pair_at(pki, broker, NOTIFY_E3, 4225).await;
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    let network = loopback_network(&ca, p.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let system = Sink(HttpSystem::new(
+        network,
+        Limits::default(),
+        e3_target(&fake),
+    ));
+    let runner = EffectRunner::new(p.bob.endpoint.clone());
+    let booked = async || {
+        let books = p.bob.endpoint.disclosures(p.space, None, 10).await;
+        books.unwrap().len()
+    };
+    theirs.set(6 * 60_000);
+    let refused = runner.run(&p.b, p.space, p.request, &system).await;
+    assert_eq!(refused.unwrap_err().outcome(), Outcome::PolicyInputStale);
+    assert_eq!((fake.counts().requests, booked().await), (0, 0));
+
+    theirs.set(0);
+    let done = runner.run(&p.b, p.space, p.request, &system).await;
+    assert!(matches!(done.unwrap(), EffectOutcome::Done { .. }));
+    assert_eq!((fake.counts().requests, booked().await), (1, 1));
     p.a.close().await;
     p.b.close().await;
 }

@@ -204,6 +204,16 @@ pub fn render_statement(statement: &ControllerStatement) -> Result<String, Polic
                 "Take back decision {base} of this principal about its messages in space {space}. What it sends there from now on may {opened}. If anything was decided after decision {base}, this does nothing.\n"
             )
         }
+        ControllerStatementBody::MentionPull {
+            space,
+            sender,
+            device,
+            base: _,
+            expiry,
+        } => format!(
+            "Let mentions by principal {sender} reach this principal, at its device {device}, also in threads of space {space} that it does not follow, until {}. What else is decided about mentions and wakes still holds.\n",
+            expiry.rfc3339()
+        ),
         ControllerStatementBody::BridgeOptIn {
             target,
             space,

@@ -194,6 +194,10 @@ async fn an_endpoint_ahead_of_a_restored_broker_reports_broker_record_regressed(
     .await
     .expect("broker-record-regressed");
     assert!(alice.endpoint.broker_regressed());
+    // It shows nothing of the space, as if she had never been in it. No member signed that.
+    let info = alice.endpoint.space_info(space).await.unwrap();
+    assert_eq!(info.state, SpaceState::Active);
+    assert_eq!(info.removal, Some(rtk_sdk::Removal::BrokerSays));
 
     // No authority action is resent blindly: nothing goes out in that space, and no E2/E3 work
     // starts.
@@ -238,7 +242,9 @@ async fn an_endpoint_ahead_of_a_restored_broker_reports_broker_record_regressed(
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     a.wait_accepted(queued, WAIT).await.unwrap();
     assert!(!alice.endpoint.broker_regressed());
-    let held = alice.endpoint.space_info(space).await.unwrap().cursor;
+    let info = alice.endpoint.space_info(space).await.unwrap();
+    assert_eq!(info.removal, None);
+    let held = info.cursor;
     a.close().await;
 
     // It ends as well when Alice's human takes the loss as it is, and only for that loss.
@@ -518,6 +524,57 @@ async fn a_space_that_refused_to_be_streamed_is_heard_live_later() {
         matches!(b.status().borrow().clone(), ClientStatus::Connected { session: now } if now == session),
         "one session for all of it"
     );
+    a.close().await;
+    b.close().await;
+}
+
+/// A device keeps a receipt until the broker has taken it. While one space can't be reached, those for the
+/// others go out, and a final refusal is the end of a receipt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_receipt_that_is_refused_for_now_is_sent_again() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 7613, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 7614, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let mut spaces = Vec::new();
+    for _ in 0..4 {
+        let template = pki.template(SpaceTemplate::Team);
+        let created = alice.endpoint.create_space(template, SpaceKind::Group);
+        let space = created.await.unwrap();
+        common::join(&pki, &alice, &a, &bob, space).await;
+        spaces.push(space);
+    }
+    b.close().await;
+    let mut said = Vec::new();
+    for space in &spaces {
+        let thread = alice.endpoint.space_info(*space).await.unwrap().main_thread;
+        let id = alice.endpoint.send_text(*space, thread, "read this".into());
+        let id = id.await.unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        said.push(alice.endpoint.sent_ref(id).await.unwrap());
+    }
+    let taken = |at: usize| broker.reported(said[at].space, said[at].seq);
+
+    broker.refuse_reports(spaces[0], 2, Outcome::Overloaded);
+    broker.refuse_reports(spaces[1], u64::MAX, Outcome::TargetUnavailable);
+    broker.refuse_reports(spaces[2], 1, Outcome::NotFound);
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async { taken(0) && taken(3) }).await;
+    assert!(!taken(1), "it could not be reached");
+    // The next session has what the last one could not report.
+    b.close().await;
+    broker.refuse_reports(spaces[1], 0, Outcome::TargetUnavailable);
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async { taken(1) }).await;
+    assert_eq!(broker.reports_to_refuse(spaces[2]), 0);
+    assert!(!taken(2), "a final refusal ends it");
     a.close().await;
     b.close().await;
 }
@@ -1018,9 +1075,10 @@ async fn a_loss_ends_only_when_every_position_is_accounted_for() {
                 assert!(!w.alice.endpoint.broker_regressed());
                 let trouble = w.alice.endpoint.trouble(space).await.unwrap();
                 assert!(trouble.regressions.is_empty());
-                assert_eq!(
+                // The forced update that erases it may be through by now.
+                assert_ne!(
                     w.alice.endpoint.erasure(target).await.unwrap(),
-                    rtk_sdk::Erasure::Burned
+                    rtk_sdk::Erasure::Held
                 );
             }
             LostMessage::LeftOut => {

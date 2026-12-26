@@ -4580,9 +4580,9 @@ dependencies = [
 
 [[package]]
 name = "pageant"
-version = "0.2.4"
+version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f0786409b5aaa884655c9b4065681db0835db0cc185a6fb19fb17a5d38656866"
+checksum = "e0bc922d9aa8cfcf598de27b3c6122cb2eeda9d6fe71527a22ebcb7f633540ff"
 dependencies = [
  "base16ct 1.0.0",
  "byteorder",
@@ -5858,14 +5858,18 @@ dependencies = [
 name = "rtk-calls"
 version = "0.1.0"
 dependencies = [
+ "data-encoding",
  "opus-pure",
  "proptest",
+ "rcgen",
  "rtk-codec",
  "rtk-crypto",
  "rtk-env",
  "rtk-ipc",
  "rtk-mls",
+ "rtk-net",
  "rtk-proto",
+ "rtk-testkit",
  "rtk-types",
  "serde",
  "sframe",
@@ -5873,6 +5877,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "zeroize",
 ]
 
@@ -5968,6 +5973,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "url",
+ "windows-dpapi",
  "windows-permissions",
  "windows-registry",
  "windows-sys 0.61.2",
@@ -6649,6 +6655,7 @@ dependencies = [
  "tokio-util",
  "toml 0.9.12+spec-1.1.0",
  "tracing",
+ "tracing-subscriber",
  "zeroize",
 ]
 
@@ -6951,6 +6958,10 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "windows-permissions",
+ "windows-registry",
+ "windows-service",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
@@ -9394,6 +9405,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "windows-dpapi"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2981752d6f11bdcab4db52be8ad5c0e6a6d4d6d566764b3058cc1ee473e6479e"
+dependencies = [
+ "anyhow",
+ "log",
+ "winapi",
+]
+
+[[package]]
 name = "windows-future"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9470,6 +9492,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7781fa89eaf60850ac3d2da7af8e5242a5ea78d1a11c49bf2910bb5a73853eb5"
 dependencies = [
  "windows-link",
+]
+
+[[package]]
+name = "windows-service"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "857224b3b211c6f3616921f081ee54721ee3ad2ace2fac6a6337e032f7b4dcf2"
+dependencies = [
+ "bitflags 2.13.2",
+ "widestring",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

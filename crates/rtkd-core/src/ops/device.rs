@@ -60,7 +60,7 @@ pub(super) async fn dispatch(
                 );
             }
             runtime.set_display_name(input.display_name)?;
-            let proposal = endpoint.prepare_recovery_handoff().await.map_err(domain)?;
+            let proposal = crate::recovery::prepare_handoff(&runtime).await?;
             let note = match proposal {
                 None => Some(crate::recovery::no_handoff(endpoint).await?),
                 Some(_) => None,
@@ -118,15 +118,25 @@ pub(super) async fn dispatch(
                     Some(left.as_deref().unwrap_or(CONFIRM)),
                 );
             }
-            let committed =
+            let (committed, spaces) =
                 crate::identity_authority::revoke(&runtime, &context.state_dir, input.device)
                     .await?;
-            match left {
-                Some(left) => crate::api::done_but(operation, committed, &left),
-                None => crate::api::completed(operation, committed),
+            let follows = (spaces > 0).then(|| {
+                format!("The device is removed from your identity and can no longer connect. It is still listed in {spaces} of your spaces, and this daemon goes on taking it out there by itself. Until then `rtk space get` names it under `leaving`.")
+            });
+            let left: Vec<_> = follows.into_iter().chain(left).collect();
+            match left.as_slice() {
+                [] => crate::api::completed(operation, committed),
+                left => crate::api::done_but(operation, committed, &left.join(" ")),
             }
         }
         (OperationId::DeviceRotate, Request::DeviceRotate(input)) => {
+            // Another device's key is refused for whose it is, and not for who decides here.
+            if input.device == runtime.device()
+                && let Some(refusal) = super::needs_device(operation, &runtime).await?
+            {
+                return Ok(refusal);
+            }
             prepare(
                 operation,
                 endpoint,
@@ -185,6 +195,9 @@ pub(super) async fn dispatch(
                         .ok_or_else(|| Error::refused(Outcome::NotFound, "identity alert"))
                 })
                 .collect::<Result<Vec<_>>>()?;
+            if let Some(refusal) = super::needs_device(operation, &runtime).await? {
+                return Ok(refusal);
+            }
             prepare(
                 operation,
                 endpoint,

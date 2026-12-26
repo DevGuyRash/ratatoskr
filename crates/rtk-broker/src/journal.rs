@@ -445,6 +445,12 @@ where
         *self.mode.write().unwrap_or_else(|e| e.into_inner()) = mode;
     }
 
+    /// Serve nothing but cursor reads from now on, and refuse the rest with `refusal`.
+    pub(crate) fn close(&self, refusal: Outcome) {
+        *self.refusal.write().unwrap_or_else(|e| e.into_inner()) = Some(refusal);
+        self.set_mode(ServingMode::FailClosed);
+    }
+
     pub(crate) fn restore_refusal(&self) -> Outcome {
         self.refusal
             .read()
@@ -1231,9 +1237,10 @@ where
 
 fn journal_error(error: StoreError) -> BrokerError {
     match error {
-        StoreError::Invalid(_) | StoreError::Forged(_) | StoreError::Backend(_) => {
-            BrokerError::refused(Outcome::JournalUnavailable)
-        }
+        StoreError::Invalid(_)
+        | StoreError::Newer(_)
+        | StoreError::Forged(_)
+        | StoreError::Backend(_) => BrokerError::refused(Outcome::JournalUnavailable),
         other => BrokerError::from(other),
     }
 }

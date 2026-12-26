@@ -232,6 +232,8 @@ impl Daemon {
             .args(["run", "--state-dir"])
             .arg(state)
             .arg("--token-stdin")
+            // As an installed one: a command that names its agent finds the daemon by its state.
+            .arg("--share-token")
             .args(person.then_some("--person"))
             .env_clear();
         if let Some(spec) = failpoints {
@@ -365,13 +367,22 @@ impl Daemon {
         if json {
             command.arg("--json");
         }
-        // `up` binds the folder it runs in to its device (§4.4), so each daemon has its own.
+        let state = self.state.path();
         command
-            .args(args)
-            .current_dir(self.state.path())
             .env_clear()
-            .env("RTK_API_SOCKET", self.state.path().join("api/rtkd.sock"))
-            .env("RTK_API_TOKEN", self.authorization.as_str());
+            .env("RTK_API_SOCKET", state.join("api/rtkd.sock"));
+        // `up` binds the folder it runs in to its device (§4.4), so each daemon has its own, and so
+        // has an agent that the command names. That one's credential comes from the daemon.
+        if let ["--agent", name, ..] = args {
+            let work = state.join("work").join(name);
+            std::fs::create_dir_all(&work).unwrap();
+            command.current_dir(work).arg("--state-dir").arg(state);
+        } else {
+            command
+                .current_dir(state)
+                .env("RTK_API_TOKEN", self.authorization.as_str());
+        }
+        command.args(args);
         let captures = tempfile::tempdir_in(self.state.path().join("captures")).unwrap();
         let mut process = Process::spawn(command, captures.path(), "cli");
         let mut stdin = process.child.stdin.take().unwrap();

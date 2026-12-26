@@ -33,6 +33,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 pub const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
 /// How long after start the first round runs, once the broker session had time to attach.
 const FIRST_MAINTENANCE: Duration = Duration::from_secs(5);
+/// How long a round of maintenance may keep the answer to a decision waiting.
+const AFTER_DECISION: Duration = Duration::from_secs(20);
 
 /// The adopted WebAuthn verifier for the relying party this daemon is configured with (§4.2,
 /// §4.11): a human's first device enrolls only with a passkey assertion it verifies, made with
@@ -95,7 +97,12 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
     }
     let authority = authority_key(runtime)?;
     // A custodian that cannot be described now keeps what KT says of it.
-    #[cfg(any(target_os = "linux", feature = "remote-custodian"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        windows,
+        feature = "remote-custodian"
+    ))]
     let custodian = match runtime.separated_custodian() {
         Some(custodian) => custodian
             .certify(runtime.endpoint())
@@ -117,6 +124,13 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
     if let Err(error) = resume_expulsions(runtime).await {
         tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "cut-off expulsions were not finished");
     }
+    // Before the authority goes through those it certified: whom it enrolled and forgot, because it
+    // was put back from a copy (§19), is one of them again.
+    if authority.is_some()
+        && let Err(error) = meet_logged(runtime, &client).await
+    {
+        tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "members enrolled after the copy was made were not looked for");
+    }
     let published = maintain_with(runtime.endpoint(), &client, authority.as_ref()).await;
     // Where a recovered device removed this one, the broker still says so, and until when this one
     // can object. `rtk daemon status` and every other command then tell the person.
@@ -133,7 +147,12 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
     }
     // The class waits for what KT holds, whoever publishes this principal's entry.
     let mut custodian_published = true;
-    #[cfg(any(target_os = "linux", feature = "remote-custodian"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        windows,
+        feature = "remote-custodian"
+    ))]
     if let Some(custodian) = custodian {
         let current: KtCurrent = client
             .request(
@@ -155,7 +174,8 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
         custodian.publication(carried);
         custodian_published = carried;
     }
-    // An organization's authority that enrolled this device reads no journal: it is told.
+    // An organization's authority that enrolled this device is asked for the declaration at once: it
+    // reads the journal in rounds of its own.
     let certified_by = runtime
         .endpoint()
         .identity()
@@ -174,6 +194,18 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
         register_recovery(runtime).await;
     }
     published
+}
+
+async fn meet_logged(runtime: &EndpointRuntime, client: &BrokerClient) -> Result<()> {
+    let missing = runtime
+        .endpoint()
+        .meet_logged(client, &runtime.kt_reader().await?)
+        .await
+        .map_err(domain)?;
+    if missing > 0 {
+        tracing::info!(target: "rtk_service", missing, "members enrolled after the copy was made did not show themselves yet");
+    }
+    Ok(())
 }
 
 /// Name this device's recovery signer to an authority that is not this daemon, if it has one to
@@ -253,7 +285,19 @@ pub async fn maintain_with(
     client: &BrokerClient,
     authority: Option<&SigningKey>,
 ) -> Result<Option<KtPublished>> {
+    // What people decided about this principal goes first: no space whose broker does not answer
+    // holds it up. The spaces follow whatever became of it, since a journal may stay unreadable.
     let published = publish_with(endpoint, client, authority).await;
+    // A change of a space whose answer never came holds up everything else there, the removals below
+    // among it.
+    if let Err(error) = endpoint.finish_native_changes(client).await {
+        tracing::warn!(target: "rtk_service", outcome = %rtk_types::HasOutcome::outcome(&error), "unanswered changes of spaces were not looked for");
+    }
+    // A member that the journals say was revoked leaves the spaces this device may remove it from
+    // (§4.7). What stops that now is tried again next round.
+    if let Err(error) = endpoint.remove_departed(client).await {
+        tracing::warn!(target: "rtk_service", outcome = %rtk_types::HasOutcome::outcome(&error), "revoked members were not looked for");
+    }
     let _ = endpoint.finish_device_rotation(client).await;
     // A space whose state only one member has vouched for to this device is asked for a second
     // (PRD §7.7), so a holder that was away or is silent does not leave it unconfirmed.
@@ -264,6 +308,8 @@ pub async fn maintain_with(
     let _ = endpoint.publish_quiet_hours(client).await;
     // And what members were shown of them, where that could not change yet (§13.1).
     let _ = endpoint.refresh_availability().await;
+    // A policy that the broker took late, or whose publication was cut off (§12.2).
+    let _ = endpoint.publish_finished_changes(client).await;
     // Rights that a role, a grant or its expiry changed since the sequencer was last told (§11.3).
     for space in endpoint.spaces().await.unwrap_or_default() {
         let _ = endpoint.align_broker_rights(client, space).await;
@@ -299,11 +345,6 @@ async fn publish_with(
         .sync_member_identities(client)
         .await
         .map_err(domain)?;
-    // A member that those journals say was revoked leaves the spaces this device may remove it from
-    // (§4.7). What stops that now is tried again next round.
-    if let Err(error) = endpoint.remove_departed(client).await {
-        tracing::warn!(target: "rtk_service", outcome = %rtk_types::HasOutcome::outcome(&error), "revoked members were not looked for");
-    }
     let Some(authority) = authority else {
         return journaled.map(|()| None);
     };
@@ -344,8 +385,14 @@ async fn publish_own(
         .announce_admitted(client, access, principal)
         .await
         .map_err(domain);
-    if let Err(error) = declare(endpoint, client, authority, principal, true).await {
+    let declared = declare(endpoint, client, authority, principal, true).await;
+    if let Err(error) = &declared {
         tracing::warn!(target: "rtk_service", %error, "this principal's devices have no current declaration");
+    }
+    // The log takes only an entry that reflects the whole journal, and what these wrote there is
+    // read back by nobody before the next round.
+    if !matches!((&announced, &declared), (Ok(false), Ok(false))) {
+        endpoint.sync_identity(client).await.map_err(domain)?;
     }
     let current: KtCurrent = client
         .request(&KtRead { principal }, REQUEST_TIMEOUT)
@@ -612,9 +659,24 @@ pub async fn run_maintenance(
         // Nothing is lost by a failed round: the journal and KT are read afresh next time.
         // The agents journal first: the owner, as their org's authority, publishes what they said.
         for agent in agents.endpoints().await {
-            let _ = maintenance_round(&agent, &runtime, &consent).await;
+            unfinished(
+                &runtime,
+                maintenance_round(&agent, &runtime, &consent).await,
+            );
         }
-        let _ = maintenance_round(&runtime, &runtime, &consent).await;
+        unfinished(
+            &runtime,
+            maintenance_round(&runtime, &runtime, &consent).await,
+        );
+    }
+}
+
+/// Say in an installed service's log why a round stopped: SC-2 waits for one that finishes (§17.5).
+fn unfinished(runtime: &EndpointRuntime, round: Result<()>) {
+    if runtime.is_installed()
+        && let Err(error) = round
+    {
+        tracing::warn!(target: "rtk_service", %error, "identity maintenance; trying again next round");
     }
 }
 
@@ -660,8 +722,9 @@ pub(crate) async fn confirm(
         expel(runtime, &org_authority(runtime).await?, member).await?;
     }
     // Publish the grown or shrunk device set, or the binding, at once; a failed publication is
-    // retried by the next maintenance round, so it does not undo the completed decision.
-    let _ = maintain(runtime).await;
+    // retried by the next maintenance round, so it does not undo the completed decision. A space
+    // whose broker does not answer does not keep whoever decided it waiting either.
+    let _ = tokio::time::timeout(AFTER_DECISION, maintain(runtime)).await;
     match outcome {
         IdentityOutcome::Bound(ControllerWrite::Pending(change)) => reported(
             OperationId::Confirm,
@@ -898,7 +961,7 @@ pub(crate) async fn enroll_agent(
             .map_err(domain)?,
         None => redeem_remotely(owner, &claim).await?,
     };
-    agent.install_link(approval).await.map_err(domain)?;
+    install_link(agent, approval).await?;
     Ok(())
 }
 
@@ -910,7 +973,42 @@ pub(crate) async fn redeem_remotely(
     let step = EnrollLink::RedeemTicket {
         claim: artifact(claim, "ticket claim")?,
     };
-    approved_remotely(runtime, &step).await
+    let begun = tokio::time::Instant::now();
+    let mut told = false;
+    loop {
+        match approved_remotely(runtime, &step).await {
+            // The authority holds nothing meanwhile: the same claim is asked about again.
+            Err(Error::Explained { reason, .. })
+                if reason == rtk_sdk::DATED_AHEAD && begun.elapsed() < CLOCKS_AGREE =>
+            {
+                if !std::mem::replace(&mut told, true) {
+                    eprintln!(
+                        "rtkd: this machine's clock is a little ahead of the organization's; {WAITS}"
+                    );
+                }
+                tokio::time::sleep(ENROLLMENT_POLL).await;
+            }
+            answered => return answered,
+        }
+    }
+}
+
+/// How long a date another machine gave can take to come: the most two clocks may differ, and the
+/// way there and back.
+const CLOCKS_AGREE: Duration = Duration::from_secs(90);
+const WAITS: &str = "this goes on by itself within a minute";
+
+/// Take on the identity `approval` admits the device of `endpoint` to, once its clock has reached
+/// the credential's date.
+pub(crate) async fn install_link(
+    endpoint: &Endpoint,
+    approval: rtk_identity::LinkApproval,
+) -> Result<rtk_sdk::Identity> {
+    let begins = approval.credential.statement.issued_at;
+    if begins > endpoint.now() && !begins.is_ahead_of(endpoint.now()) {
+        eprintln!("rtkd: this machine's clock is a little behind the organization's; {WAITS}");
+    }
+    endpoint.install_link(approval).await.map_err(domain)
 }
 
 /// What a person is told once a recovery is in the journal: only then is the code they typed used up.
@@ -952,6 +1050,12 @@ async fn approved_remotely(
             .as_str()
             .and_then(|outcome| outcome.parse().ok())
             .unwrap_or(Outcome::Failed);
+        if let Some(reason) = about_clocks(reply["reason"].as_str()) {
+            return Err(Error::Explained {
+                outcome,
+                reason: reason.to_owned(),
+            });
+        }
         return Err(Error::refused(
             outcome,
             "the organization's identity authority did not accept this",
@@ -961,6 +1065,14 @@ async fn approved_remotely(
         .ok()
         .and_then(|approval| approval.decode().ok())
         .ok_or_else(|| Error::malformed("identity authority answer"))
+}
+
+/// `reason` where it is one of the two that name the clocks: what an authority may say to a device
+/// that has no identity yet, and what that device believes.
+pub(crate) fn about_clocks(reason: Option<&str>) -> Option<&'static str> {
+    [rtk_sdk::CLOCKS_APART, rtk_sdk::DATED_AHEAD]
+        .into_iter()
+        .find(|known| reason == Some(known))
 }
 
 /// Publish what `owner`'s org certifies of its agent `principal` in KT, when the log does not
@@ -1350,7 +1462,10 @@ async fn answer_enrollment(
         _ => Err(Error::malformed("relayed enrollment request")),
     };
     answer
-        .or_else(|error| reported(OperationId::Enroll, error.outcome(), None, error.context()))
+        .or_else(|error| {
+            let reason = about_clocks(error.reason()).or(error.context());
+            reported(OperationId::Enroll, error.outcome(), None, reason)
+        })
         .unwrap_or(Value::Null)
 }
 
@@ -1424,17 +1539,27 @@ async fn present(
     ticket: rtk_identity::EnrollmentTicket,
     first: FirstDevice,
 ) -> Result<TicketPresented> {
-    // Every member of a bridge's spaces sees who operates it (§17.6), so it takes no ticket that
-    // would make it an ordinary agent, or somebody else's service.
-    if matches!(runtime.enrolls_as(), crate::endpoint::EnrollAs::Bridge(_))
-        && !runtime
-            .enrolls_as()
-            .accepts(rtk_proto::PrincipalKind::Service, &ticket.custody)
-    {
-        return Err(Error::refused(
-            Outcome::NotAdmitted,
-            "a bridge enrolls with a ticket for a service of the operator its configuration names: `rtk enroll --issue-ticket --operated-by OPERATOR`",
-        ));
+    use crate::endpoint::EnrollAs;
+    match runtime.enrolls_as() {
+        // Every member of a bridge's spaces sees who operates it (§17.6), so it takes no ticket that
+        // would make it an ordinary agent, or somebody else's service.
+        bridge @ EnrollAs::Bridge(_) => {
+            if !bridge.accepts(rtk_proto::PrincipalKind::Service, &ticket.custody) {
+                return Err(Error::refused(
+                    Outcome::NotAdmitted,
+                    "a bridge enrolls with a ticket for a service of the operator its configuration names: `rtk enroll --issue-ticket --operated-by OPERATOR`",
+                ));
+            }
+        }
+        // As a service it would not start again: only a bridge's daemon opens such a state.
+        EnrollAs::Agent | EnrollAs::Person => {
+            if ticket.custody != rtk_types::KeyCustody::PrincipalHeld {
+                return Err(Error::refused(
+                    Outcome::NotAdmitted,
+                    "this ticket is for a service, and this daemon is none. Use it with the bridge's own daemon, which `rtk install --system` with `--bridge PLATFORM=FILE` sets up, or with the gateway it is for. For this device ask for a ticket without `--operated-by`",
+                ));
+            }
+        }
     }
     let confirmation = first
         .confirmation
@@ -1551,11 +1676,7 @@ async fn take_on(
     shutdown: &CancellationToken,
     approval: rtk_identity::LinkApproval,
 ) -> Result<Rce<Signed<rtk_proto::PrincipalCredential>>> {
-    let identity = runtime
-        .endpoint()
-        .install_link(approval)
-        .await
-        .map_err(domain)?;
+    let identity = install_link(runtime.endpoint(), approval).await?;
     // `rtk` tells by this record that a workspace belongs to this device, before the next start.
     runtime.save_bootstrap(identity.clone())?;
     // The running daemon was assembled around its first identity; it stops so that its
@@ -1636,7 +1757,6 @@ pub(crate) async fn enroll_link(
             )
         }
         EnrollLink::AskCodeChange => {
-            crate::recovery::require_changeable(runtime).await?;
             let client = runtime.sequencer().await?;
             endpoint.sync_identity(&client).await.map_err(domain)?;
             let request = endpoint.code_change_request().await.map_err(domain)?;
@@ -1654,7 +1774,6 @@ pub(crate) async fn enroll_link(
             let rotation = rotation
                 .decode()
                 .map_err(|_| Error::malformed("change of the recovery code"))?;
-            crate::recovery::require_changeable(runtime).await?;
             let client = runtime.sequencer().await?;
             endpoint.sync_identity(&client).await.map_err(domain)?;
             endpoint
@@ -1706,6 +1825,13 @@ pub(crate) async fn enroll_link(
                 .decode()
                 .map_err(|_| Error::malformed("link invitation"))?;
             let offer = offer.decode().map_err(|_| Error::malformed("link offer"))?;
+            crate::second_device::code_before_device(runtime).await?;
+            let mut compare =
+                "PRD §4.3: compare the device-linking code in a separated ceremony".to_owned();
+            if let Some(code) = endpoint.foreign_first_code().await.map_err(domain)? {
+                compare.push_str(". ");
+                compare.push_str(&crate::recovery::unconfirmed(&code));
+            }
             match endpoint
                 .propose_link(invitation, offer)
                 .await
@@ -1715,7 +1841,7 @@ pub(crate) async fn enroll_link(
                     operation,
                     Outcome::CeremonyRequired,
                     Some(proposal),
-                    Some("PRD §4.3: compare the device-linking code in a separated ceremony"),
+                    Some(&compare),
                 ),
                 LinkProposal::Approved(approval) => completed(
                     operation,
@@ -2267,7 +2393,11 @@ async fn require_objector(runtime: &EndpointRuntime, proposal: ProposalId) -> Re
     if recovery {
         return Err(Error::refused(
             Outcome::SeparationRequired,
-            "root objects to a recovery on a system install: `sudo /opt/ratatoskr/rtkd device object --service NAME --proposal ID`; or your own device does, with `rtkd recovery object`",
+            crate::service::administrator!(
+                " objects to a recovery on a system install: ",
+                "device object --service NAME --proposal ID",
+                "; or your own device does, with `rtkd recovery object`"
+            ),
         ));
     }
     Ok(())

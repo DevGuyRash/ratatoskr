@@ -243,7 +243,10 @@ async fn a_single_use_link_is_held_by_one_redeemer_until_its_creator_decides() {
 /// guest.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_approved_join_survives_a_restart_of_either_side_at_every_step() {
-    let mut world = world().await;
+    let clock = rtk_env::ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
+    let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
+    let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
+    let mut world = connect_world(pki, alice).await;
     let (space, thread, bob, bob_client) = room(&world).await;
     let (mut carol, mut carol_client) = stranger(&world, 333).await;
     let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
@@ -253,7 +256,10 @@ async fn an_approved_join_survives_a_restart_of_either_side_at_every_step() {
     while status(&carol.endpoint, &redemption).await != JoinStatus::Admitted {
         steps += 1;
         assert!(steps < 40, "the join does not end");
-        carol_client.stop().await.ok();
+        // What a restart cut off while it was being sent goes again after five seconds at most, and
+        // the broker takes 30 sessions of a device in a minute.
+        clock.advance(DurationMs::from_secs(5));
+        common::stopped(&carol_client).await;
         carol.reopen(&world.pki).await;
         carol_client = connect(&world, &carol);
         carol_client.connected(WAIT).await.unwrap();
@@ -281,6 +287,39 @@ async fn an_approved_join_survives_a_restart_of_either_side_at_every_step() {
     for client in [bob_client, carol_client] {
         client.stop().await.ok();
     }
+    shutdown(world).await;
+}
+
+/// A device whose sessions come too fast for the broker is told that, and gets the next one once its
+/// minute is over (§15.2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_that_connects_too_often_is_told_so_and_comes_in_later() {
+    let clock = rtk_env::ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
+    let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
+    let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
+    let world = connect_world(pki, alice).await;
+    let carol = Member::enroll(&world.pki, 334, PrincipalKind::Human).await;
+    session(&world, &carol).await.stop().await.ok();
+    let refused = tokio::time::timeout(WAIT, async {
+        loop {
+            let client = connect(&world, &carol);
+            let mut status = client.status();
+            let answered = status.wait_for(|status| {
+                use rtk_sdk::ClientStatus::{Connected, Disconnected};
+                matches!(status, Connected { .. } | Disconnected(Some(_)))
+            });
+            let answered = answered.await.unwrap().clone();
+            if let rtk_sdk::ClientStatus::Disconnected(Some(outcome)) = answered {
+                break (client, outcome);
+            }
+            common::stopped(&client).await;
+        }
+    });
+    let (client, outcome) = refused.await.expect("the broker's limit");
+    assert_eq!(outcome, Outcome::Overloaded);
+    clock.advance(DurationMs::from_mins(1));
+    client.connected(WAIT).await.unwrap();
+    client.stop().await.ok();
     shutdown(world).await;
 }
 
@@ -1189,7 +1228,7 @@ async fn an_enrollment_link_does_not_return_with_its_creators_right() {
     let credential = LinkCredential::parse(&created.credential.unwrap()).unwrap();
     let url = credential.share_url().unwrap().to_string();
 
-    bob_client.stop().await.unwrap();
+    common::stopped(&bob_client).await;
     let mut seq = None;
     for names in [&["read", "send"][..], &made] {
         let rules = rtk_sdk::AuthorityRules {
@@ -1315,5 +1354,75 @@ async fn a_yes_is_taken_back_until_the_guest_is_in() {
         client.stop().await.ok();
     }
     bob_client.stop().await.ok();
+    shutdown(world).await;
+}
+
+/// The clocks of two machines never agree exactly. A ticket carried by hand enrolls the device
+/// whichever of them is a little ahead: one waits until the date the other gave has come (§4.2).
+/// Further apart than a minute it is refused, and both say why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ticket_enrolls_a_machine_whose_clock_is_a_little_off() {
+    let world = world().await;
+    let alice = &world.alice.endpoint;
+    for (seed, off) in [(461, -1_500), (462, 1_500), (463, -120_000), (464, 120_000)] {
+        let device = new_device_at(
+            &world,
+            seed,
+            std::sync::Arc::new(common::OffClock::new(off)),
+        )
+        .await;
+        let recipient =
+            rtk_crypto::X25519Secret::generate(&mut rtk_crypto::SeededRng::from_u64(seed));
+        let grant = alice
+            .issue_enrollment_ticket(
+                recipient.public_key(),
+                PrincipalKind::Agent,
+                rtk_types::KeyCustody::PrincipalHeld,
+                None,
+            )
+            .await
+            .unwrap();
+        let handoff = rtk_sdk::TicketHandoff::open(grant, &recipient).unwrap();
+        let controllers = common::controllers(handoff.ticket.principal.unwrap());
+        let presented = device
+            .present_enrollment_ticket(handoff.ticket, controllers, None, None, None)
+            .await
+            .unwrap();
+        let rtk_sdk::TicketPresented::Presentation(presentation) = presented else {
+            panic!("an agent needs no ceremony of its own")
+        };
+        let claim = handoff.bearer.claim(*presentation).unwrap();
+        let redeemed = async || {
+            let authority = world.pki.authority.clone();
+            alice
+                .redeem_enrollment_ticket(claim.clone(), authority)
+                .await
+        };
+        let apart = |error: rtk_sdk::SdkError| matches!(error, rtk_sdk::SdkError::ClocksApart);
+        let approval = match redeemed().await {
+            Ok(approval) => {
+                assert!(off < 0, "dated ahead by {off} ms");
+                approval
+            }
+            Err(error) if off == 120_000 => {
+                assert!(apart(error));
+                continue;
+            }
+            Err(error) => {
+                assert!(
+                    off > 0 && matches!(error, rtk_sdk::SdkError::DatedAhead),
+                    "{error}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(1_600)).await;
+                redeemed().await.expect("nothing was taken from the ticket")
+            }
+        };
+        let installed = device.install_link(approval.clone()).await;
+        if off == -120_000 {
+            assert!(apart(installed.unwrap_err()));
+            continue;
+        }
+        assert_eq!(installed.unwrap().credential, approval.credential);
+    }
     shutdown(world).await;
 }

@@ -12,13 +12,14 @@
 //! changes the answer.
 use crate::protocol::{CustodianIdentity, GateAnswer, GateCall, MAX_CALL_BYTES};
 use crate::{Custodian, Error, NetworkConfig, Result};
+use rtk_env::Clock;
 use rtk_identity::HostMark;
 use rtk_net::tls::{ClientTls, SpkiPin, SpkiPins, TlsIdentity, TrustRoots};
 use rtk_net::{Destination, Limits, Network, SendProgress};
 use rtk_proto::Signed;
-use rtk_types::{Outcome, PrincipalId};
+use rtk_types::{Outcome, PrincipalId, Timestamp, defaults};
 use serde::{Deserialize, Serialize};
-use std::future::Future;
+use std::{future::Future, sync::Arc};
 use tokio::task::JoinSet;
 
 const DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
@@ -39,6 +40,7 @@ struct Hello {
 struct Greeting {
     statement: Signed<crate::ConformanceStatement>,
     host: HostMark,
+    now: Timestamp,
 }
 #[derive(Serialize, Deserialize)]
 struct Call {
@@ -54,6 +56,13 @@ pub struct Seen {
     /// Whether the custodian's machine is another one: marks that cannot be compared prove
     /// nothing.
     pub separate: bool,
+    /// Whether its clock and this machine's differ by more than what is dated by the one may be
+    /// ahead of the other.
+    pub clocks_apart: bool,
+}
+
+fn apart(one: Timestamp, other: Timestamp) -> bool {
+    one.max(other).saturating_since(one.min(other)) > defaults::CLOCK_LEAD
 }
 
 /// A remote gate client. This object contains only its own TLS key and the custodian's public
@@ -65,6 +74,7 @@ pub struct RemoteClient {
     expected: CustodianIdentity,
     name: PrincipalId,
     host: HostMark,
+    clock: Arc<dyn Clock>,
 }
 impl RemoteClient {
     /// `host` makes the marks of the machine this process runs on under a name.
@@ -88,7 +98,7 @@ impl RemoteClient {
             network.roots,
             Some(server_pins),
             Some(identity),
-            network.clock,
+            network.clock.clone(),
         )?;
         Ok(Self {
             network: Network::new(network.policy, network.dns, tls),
@@ -96,6 +106,7 @@ impl RemoteClient {
             expected,
             host: host(name),
             name,
+            clock: network.clock,
         })
     }
     /// One gate call. `published` is the digest of the custodian's statement in the principal's
@@ -134,8 +145,11 @@ impl RemoteClient {
                 })?;
             rtk_ipc::write_frame(&mut connection, &hello, MAX_HELLO_BYTES).await?;
             let greeting = rtk_ipc::read_frame(&mut connection, MAX_CALL_BYTES).await?;
-            let Greeting { statement, host } =
-                rtk_codec::from_slice_with_limits(&greeting, FRAME_LIMITS)?;
+            let Greeting {
+                statement,
+                host,
+                now,
+            } = rtk_codec::from_slice_with_limits(&greeting, FRAME_LIMITS)?;
             if statement
                 .verify(&self.expected.statement_key)?
                 .custodian_key
@@ -146,6 +160,7 @@ impl RemoteClient {
             let seen = Seen {
                 statement,
                 separate: self.host.same_machine(&host) == Some(false),
+                clocks_apart: apart(now, self.clock.now()),
             };
             rtk_ipc::write_frame(&mut connection, &bytes, MAX_CALL_BYTES).await?;
             let answer = rtk_ipc::read_frame(&mut connection, MAX_CALL_BYTES)
@@ -202,7 +217,7 @@ pub async fn serve_remote(
                         let hello: Hello = rtk_codec::from_slice_with_limits(&frame, FRAME_LIMITS)?;
                         let own = host(hello.name);
                         let separate = own.same_machine(&hello.host) == Some(false);
-                        let greeting = rtk_codec::to_vec(&Greeting { statement, host: own })?;
+                        let greeting = rtk_codec::to_vec(&Greeting { statement, host: own, now: custodian.now() })?;
                         rtk_ipc::write_frame(&mut stream, &greeting, MAX_CALL_BYTES).await?;
                         let frame = rtk_ipc::read_frame(&mut stream, MAX_CALL_BYTES).await?;
                         let Call { published, call } = rtk_codec::from_slice_with_limits(&frame, FRAME_LIMITS)?;

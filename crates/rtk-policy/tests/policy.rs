@@ -611,10 +611,23 @@ fn revocation_ancestor_expiry_and_audience_are_checked_at_use() {
             "endpoint",
             holder,
             &[],
-            now.saturating_add(rtk_types::DurationMs::from_mins(1))
+            now.saturating_add(rtk_types::DurationMs::from_mins(2))
         ),
         Err(PolicyError::PolicyInputStale)
     ));
+    // News of revocations may be dated a minute ahead, and no more (§3.9).
+    verify_capability(
+        &OperationRegistry::core(),
+        &token,
+        issuer.root().unwrap(),
+        now,
+        &OperationRequest::new("send", vec![]),
+        "endpoint",
+        holder,
+        &[],
+        now.saturating_add(rtk_types::defaults::CLOCK_LEAD),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -897,6 +910,25 @@ fn f3_defaults_enforce_admission_secret_dispatch_and_posture_inputs() {
         ),
         ConsentResult::Deny { .. }
     ));
+}
+
+/// A service carries what is sealed to somebody else in a space it shares, and nothing more.
+#[test]
+fn a_service_carries_a_secret_it_cannot_open_and_takes_none() {
+    let decided = |kind, class: &str, shared_space| {
+        let world = ConsentWorld {
+            shared_space,
+            secret_class: Some(class.to_owned()),
+            ..Default::default()
+        };
+        default_consent(ConsentAction::Secrets, kind, &world, None).is_allow()
+    };
+    assert!(decided(PrincipalKind::Service, "S1", true));
+    assert!(!decided(PrincipalKind::Service, "S1", false));
+    for class in ["S2", "S3"] {
+        assert!(!decided(PrincipalKind::Service, class, true), "{class}");
+    }
+    assert!(!decided(PrincipalKind::Human, "S1", true));
 }
 
 #[test]
@@ -2447,6 +2479,44 @@ fn a_policy_names_webhooks_only_where_it_refuses_them() {
     }
 }
 
+/// A decision that the members took counts from then on, though its author's clock was ahead, and for
+/// an hour after its date (PRD §3.9, §12.9). A date that nobody would have taken does not count.
+#[test]
+fn a_decision_dated_ahead_counts_at_once_and_a_later_one_takes_its_place() {
+    let author = rtk_types::PrincipalId::from_bytes([1; 16]);
+    let space = SpaceId::from_bytes([4; 16]);
+    let at = |ms: u64| Timestamp::from_millis(10_000_000 + ms);
+    let hour = rtk_types::DurationMs::from_hours(1);
+    let decision = |cg, value, published_at| ConsentProjection {
+        principal: author,
+        space,
+        cg,
+        published_at,
+        value,
+        bridge_attachments: BTreeSet::new(),
+    };
+    use rtk_proto::DerivativeValue::{Allow, Deny};
+    let mut store = ProjectionStore::default();
+    store.accept(decision(1, Allow, at(240_000))).unwrap();
+    let says = |store: &ProjectionStore, now| {
+        let held = store.fresh(author, space, now, hour);
+        held.map(|decision| decision.value)
+    };
+    // Taken five minutes ahead, and read by a clock a minute behind the one it was taken by.
+    let earliest = Timestamp::from_millis(at(240_000).as_millis() - 360_000);
+    let earlier = Timestamp::from_millis(earliest.as_millis() - 1);
+    assert_eq!(says(&store, earlier), None);
+    assert_eq!(says(&store, earliest), Some(Allow));
+    assert_eq!(says(&store, at(0)), Some(Allow));
+    assert_eq!(says(&store, at(3_840_000)), Some(Allow));
+    assert_eq!(says(&store, at(3_840_001)), None);
+    // A "no" of an earlier date counts at once, and the other does not come back by its date.
+    store.accept(decision(2, Deny, at(0))).unwrap();
+    assert!(store.accept(decision(1, Allow, at(240_000))).is_err());
+    assert_eq!(says(&store, at(0)), Some(Deny));
+    assert_eq!(says(&store, at(240_000)), Some(Deny));
+}
+
 /// Which bridge platforms may have a message is decided apart from who may quote or cross-post it
 /// (PRD §12.9): naming a platform opens the bridge and nothing else.
 #[test]
@@ -2505,4 +2575,21 @@ fn a_platform_a_message_names_opens_that_bridge_and_no_other_way_out() {
             "{kind:?}"
         );
     }
+}
+
+/// PRD §12.9: a person is asked about somebody who writes through a bridge, and an agent refuses them.
+#[test]
+fn contact_through_a_bridge_asks_a_person_and_is_denied_for_an_agent() {
+    let world = ConsentWorld {
+        sender: Some(rtk_types::PrincipalId::from_bytes([7; 16])),
+        sender_kind: Some(PrincipalKind::Service),
+        via_bridge: true,
+        ..Default::default()
+    };
+    let by_default = |kind| default_consent(ConsentAction::Contact, kind, &world, None);
+    assert_eq!(by_default(PrincipalKind::Human), ConsentResult::Ask);
+    assert!(matches!(
+        by_default(PrincipalKind::Agent),
+        ConsentResult::Deny { .. }
+    ));
 }

@@ -132,7 +132,7 @@ mod receipt;
 mod session;
 pub mod sign;
 
-pub use annotation::{DeliveryAnnotation, SignedAnnotation};
+pub use annotation::{DeliveryAnnotation, SignedAnnotation, WAKE_WINDOW};
 pub use approval::{
     Approval, ApprovalDecision, ApprovalDigest, ApprovalScope, args_digest, operation_digest,
 };

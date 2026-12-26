@@ -29,7 +29,7 @@ pub(super) async fn dispatch(
             }
             // Others seal to what KT carries: until it carries the new key, what they seal is
             // refused here and has to be sent again.
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             if runtime.installed_custodian().is_some()
                 && let Err(error) = crate::identity::maintain(&runtime).await
             {
@@ -38,11 +38,11 @@ pub(super) async fn dispatch(
         }
         _ => return Err(Error::malformed("custodian operation mismatch")),
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let published = runtime
         .installed_custodian()
         .map(|custodian| custodian.carries(info.identity.custodian_key));
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let published = None;
     crate::api::completed(
         operation,

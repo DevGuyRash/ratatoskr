@@ -71,6 +71,10 @@ pub mod ops {
     pub const READMITTERS: &str = "space.readmitters-list";
     /// [`SpaceLeave`](super::SpaceLeave).
     pub const LEAVE: &str = "space.leave";
+    /// [`ReportsRead`](super::ReportsRead).
+    pub const REPORTS_READ: &str = "reports.read";
+    /// [`KeptReports`](super::KeptReports).
+    pub const REPORTS_KEPT: &str = "reports.kept";
     /// [`BridgeHandoffSubmit`](super::BridgeHandoffSubmit).
     pub const BRIDGE_HANDOFF: &str = "space.bridge-handoff";
     /// [`BridgeHandoffRead`](super::BridgeHandoffRead).
@@ -221,6 +225,36 @@ pub mod ops {
 
 /// The capability authority submissions travel under.
 pub const AUTHORITY_CAP: &str = "journal.authority.first";
+
+/// Read what recipients reported of the calling device's messages in a space while it was away
+/// (§6.4, §9.2), oldest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportsRead {
+    /// The space.
+    pub space: SpaceId,
+    /// The `through` of the page this device has stored, which the broker then drops; 0 at first.
+    pub taken: u64,
+}
+
+/// What a recipient's device reported of a message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Report {
+    /// Its signed receipt.
+    Receipt(Signed<rtk_proto::Receipt>),
+    /// Its typed denial. It carries no signature: the broker alone answers for it.
+    Denial(rtk_proto::Denial),
+}
+
+/// A page of the reports kept for the calling device; empty when none is left.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptReports {
+    /// The space.
+    pub space: SpaceId,
+    /// The reports, oldest first.
+    pub reports: Vec<Report>,
+    /// The number of the last one, for the next read.
+    pub through: u64,
+}
 
 /// Create a space; the sending device becomes its first member (§6.1). The space ID is the
 /// creator's 128-bit random choice; the policy is the creator's starting policy (Sealed and
@@ -1031,6 +1065,8 @@ macro_rules! frame_body {
     };
 }
 
+frame_body!(ReportsRead, caps::SIGNATURE_BINDING, ops::REPORTS_READ);
+frame_body!(KeptReports, caps::SIGNATURE_BINDING, ops::REPORTS_KEPT);
 frame_body!(SpaceCreate, caps::SIGNATURE_BINDING, ops::SPACE_CREATE);
 frame_body!(SpaceCreated, caps::SIGNATURE_BINDING, ops::SPACE_CREATED);
 frame_body!(MembershipCommit, caps::SIGNATURE_BINDING, ops::COMMIT);
@@ -1056,6 +1092,8 @@ frame_body!(
     ops::JOIN_REQUEST
 );
 frame_body!(Accepted, caps::SIGNATURE_BINDING, ops::ACCEPTED);
+/// How long a bridge's admission handoff waits at the broker, from its invitation on.
+pub const BRIDGE_HANDOFF_KEPT: rtk_types::DurationMs = rtk_types::DurationMs::from_hours(24);
 /// The admission handoff of a bridge attachment (PRD §17.6, §4.3). The bridge endpoint is not
 /// yet a member, so the signed invitation and the bridge's signed offer cross the broker as
 /// opaque bytes: the registrant writes the invitation for the bridge it declared, the bridge
@@ -2521,26 +2559,27 @@ pub struct Departure {
     pub until: Seq,
 }
 
-/// How many departures a space remembers, latest first.
+/// How many departures a roster names, latest first. The others stand in registers of their own.
 const MAX_DEPARTED: usize = 256;
 
+/// Where a space keeps the latest stay of a device that its roster has no more room for.
+pub(crate) fn departure_key(device: DeviceId) -> rtk_proto::DedupKey {
+    state_key("departure", device.as_bytes())
+}
+
 impl Roster {
-    /// The commit at `seq` removes `device`.
-    pub fn remove(&mut self, device: DeviceId, seq: Seq) {
-        let Some(entry) = self.members.remove(&device) else {
-            return;
-        };
+    /// The commit at `seq` removes `device`. Returns the departure the roster has no more room for,
+    /// which its caller stores under [`departure_key`].
+    pub fn remove(&mut self, device: DeviceId, seq: Seq) -> Option<(DeviceId, Departure)> {
+        let entry = self.members.remove(&device)?;
         self.departed
             .insert(device, Departure { entry, until: seq });
-        if self.departed.len() > MAX_DEPARTED
-            && let Some(oldest) = self
-                .departed
-                .iter()
-                .min_by_key(|(_, left)| left.until)
-                .map(|(device, _)| *device)
-        {
-            self.departed.remove(&oldest);
+        if self.departed.len() <= MAX_DEPARTED {
+            return None;
         }
+        let oldest = self.departed.iter().min_by_key(|(_, left)| left.until);
+        let oldest = oldest.map(|(device, _)| *device)?;
+        self.departed.remove(&oldest).map(|left| (oldest, left))
     }
 
     /// The member principals.

@@ -1030,3 +1030,139 @@ async fn a_device_that_missed_a_change_for_good_comes_back_by_itself() {
         close_broker_client(client).await;
     }
 }
+
+/// Holds the client's questions about the authority feeds back while `held`, as a slow line does.
+struct Slow {
+    inner: rtk_sdk::WssConnector,
+    held: tokio::sync::watch::Sender<bool>,
+    waits: Arc<tokio::sync::Notify>,
+}
+struct SlowTransport {
+    inner: rtk_sdk::WssTransport,
+    held: tokio::sync::watch::Receiver<bool>,
+    waits: Arc<tokio::sync::Notify>,
+}
+impl rtk_sdk::Connector for Slow {
+    type Transport = SlowTransport;
+    async fn connect(&mut self) -> rtk_sdk::Result<(Self::Transport, Option<[u8; 32]>)> {
+        let (inner, exporter) = self.inner.connect().await?;
+        let transport = SlowTransport {
+            inner,
+            held: self.held.subscribe(),
+            waits: self.waits.clone(),
+        };
+        Ok((transport, exporter))
+    }
+}
+impl rtk_proto::FrameTransport for SlowTransport {
+    fn max_frame_len(&self) -> usize {
+        self.inner.max_frame_len()
+    }
+    async fn send(&mut self, frame: rtk_proto::Frame) -> Result<(), rtk_proto::TransportError> {
+        let batch = rtk_sdk::SessionBatch::open(&frame);
+        let mut sent = batch.iter().flat_map(|batch| &batch.statement.frames);
+        if *self.held.borrow() && sent.any(|frame| frame.op == "endpoint.feeds") {
+            self.waits.notify_one();
+            self.held.wait_for(|held| !held).await.unwrap();
+        }
+        self.inner.send(frame).await
+    }
+    async fn recv(&mut self) -> Result<rtk_proto::Frame, rtk_proto::TransportError> {
+        self.inner.recv().await
+    }
+}
+
+/// §4.6 step 5: Bob's device asks for the feeds, and before that question reaches the server its space
+/// comes back. The answer is dated after the return and says nothing of the space, so it does not end
+/// the hold. When that ends, the device knows of the burn and the revocation it had forgotten.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hold_ends_only_when_what_ended_before_the_return_is_known() {
+    use rtk_sdk::{SecretEnd, SecretStanding};
+    let world = Deployment::start().await;
+    let alice = member(&world, 7196).await;
+    let mut bob = member(&world, 7197).await;
+    introduce(&alice, &bob).await;
+    let a = world.client(&alice).await;
+    let b = world.client(&bob).await;
+    let space = space(&world, &alice, &a, &[(&bob, &b)], false).await;
+    let hour = DurationMs::from_hours(1);
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let right = Right::new("send").unwrap();
+    let key = alice.endpoint.device_key();
+    let capability = alice
+        .endpoint
+        .grant_capability(space, key, [right].into(), hour);
+    let work = rtk_sdk::RequestSpec {
+        space,
+        thread,
+        op: "send".into(),
+        args: Vec::new(),
+        capability: capability.await.unwrap(),
+        deadline: alice.endpoint.now().saturating_add(hour),
+        parent: None,
+        audience: rtk_proto::Audience::ThreadSubscribers,
+        wake: rtk_types::WakeLevel::None,
+        wake_targets: Default::default(),
+    };
+    let (sent, request) = alice.endpoint.request(work).await.unwrap();
+    a.wait_accepted(sent, WAIT).await.unwrap();
+    let asked = alice.endpoint.sent_ref(sent).await.unwrap();
+    let (_, gift) = gifts::give((&alice, &a), space, 1, 1, &[&bob]).await;
+    gifts::read((&bob, &b), &alice, space).await;
+    let stands = gifts::standing(&bob, gift).await;
+    assert!(
+        matches!(stands, SecretStanding::Stands { .. }),
+        "{stands:?}"
+    );
+
+    let backup = bob.snapshot();
+    let later = bob.endpoint.send_text(space, thread, "later".into());
+    b.wait_accepted(later.await.unwrap(), WAIT).await.unwrap();
+    close_broker_client(b).await;
+    gifts::burn((&alice, &a), asked).await;
+    a.revoke_secret(space, gift.handle, None).await.unwrap();
+    bob.restore(&world.pki, &backup).await;
+    let slow = Slow {
+        inner: world.connector(),
+        held: tokio::sync::watch::channel(false).0,
+        waits: Default::default(),
+    };
+    let (held, waits) = (slow.held.clone(), slow.waits.clone());
+    let b = Arc::new(BrokerClient::start_bootstrap(bob.endpoint.clone(), slow));
+    b.connected(WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        state(&bob, space).await == SpaceState::Rejoining
+    })
+    .await;
+    let rejoin = bob.endpoint.rejoin_request(space, alice.principal).await;
+    let rejoin = rejoin.unwrap();
+    // The broker lets a leaf be replaced while its device asks for it.
+    submit(&b, 1, rejoin.clone()).await.unwrap();
+    let pending = alice.endpoint.readmit(rejoin).await.unwrap();
+    a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let welcome = alice.endpoint.welcome(pending).await.unwrap();
+
+    held.send_replace(true);
+    let refresh = tokio::spawn({
+        let b = b.clone();
+        async move { b.refresh_authority().await }
+    });
+    tokio::time::timeout(WAIT, waits.notified()).await.unwrap();
+    bob.endpoint.accept_welcome(welcome).await.unwrap();
+    held.send_replace(false);
+    refresh.await.unwrap().unwrap();
+
+    assert!(!bob.endpoint.resync_pending().await.unwrap());
+    let begun = bob.endpoint.begin_handling(space, request).await;
+    assert_eq!(
+        begun.map_err(|error| error.outcome()),
+        Err(Outcome::BurnedBeforeDelivery)
+    );
+    let ended = gifts::standing(&bob, gift).await;
+    assert!(
+        matches!(ended, SecretStanding::Ended(SecretEnd::Revoked { .. })),
+        "{ended:?}"
+    );
+    close_broker_client(a).await;
+    close_broker_client(b).await;
+}

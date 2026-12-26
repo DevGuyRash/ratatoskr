@@ -77,9 +77,50 @@ pub enum SdkError {
     /// The high-risk rights of this device are withheld (§4.6): `policy-denied`, and why.
     #[error("policy-denied: {0}")]
     Withheld(Withheld),
+    /// A server dated its own answer further from this device's clock than two clocks may differ:
+    /// `policy-input-stale`, and why.
+    #[error("policy-input-stale: {}", CLOCKS_APART)]
+    ClocksApart,
+    /// What a machine asks for counts but for its dates, which this device's clock reaches within a
+    /// minute: `policy-input-stale`, and why. Asked again then, it is granted.
+    #[error("policy-input-stale: {}", DATED_AHEAD)]
+    DatedAhead,
+    /// No notices of a space may go to a platform (§17.6): `policy-denied`, and which rule says so.
+    #[error("policy-denied: {0}")]
+    NotifyRefused(NotifyRefused),
 }
 
 const MAY_BE_BEHIND: &str = "This device missed something in the space that may have changed what it may do there. It asks the other members for a copy, or to let it in again. Try again when one who read it has been online.";
+/// Which rule keeps notices of a space from a platform (§12.9, §17.6), as the principal whose own
+/// notices they are reads it.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum NotifyRefused {
+    /// The space's policy.
+    #[error("This space allows no notices to other services. Whoever administers it decides that.")]
+    Space,
+    /// The principal lacks `read` there.
+    #[error("You have no right to read this space, so you can get no notices of it.")]
+    Unreadable,
+    /// The principal's own consent does not approve this platform.
+    #[error("Your own consent does not approve {0} as a destination for notices.")]
+    Destination(String),
+    /// The same for an agent, whose operator lists what it approves (§25 F3).
+    #[error(
+        "This agent's consent does not approve {0} as a destination for notices. Its operator adds \"{0}\" to `approved_destinations` under [consent] in the daemon.toml file of the daemon's state directory, and restarts the daemon."
+    )]
+    AgentDestination(String),
+    /// The principal's own consent does not accept the space, whatever the destination.
+    #[error(
+        "Your own consent does not accept this space as it is now, so no notices of it are sent. `rtk consent review` shows your rules."
+    )]
+    Posture,
+}
+
+/// What a person is told for [`SdkError::ClocksApart`].
+pub const CLOCKS_APART: &str =
+    "the clocks of this machine and of the server are more than a minute apart; set both right";
+/// What a person is told for [`SdkError::DatedAhead`].
+pub const DATED_AHEAD: &str = "the clock of the machine that asks is a little ahead of this one's; ask again in a minute at most";
 
 /// Why a device of a recovered principal has no high-risk right now (§4.6), as its person reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -160,6 +201,8 @@ impl HasOutcome for SdkError {
             SdkError::SpaceIsPublic => Outcome::PolicyDenied,
             SdkError::Withheld(_) => Outcome::PolicyDenied,
             SdkError::MayBeBehind => Outcome::PolicyInputStale,
+            SdkError::ClocksApart | SdkError::DatedAhead => Outcome::PolicyInputStale,
+            SdkError::NotifyRefused(_) => Outcome::PolicyDenied,
         }
     }
 
@@ -174,6 +217,11 @@ impl HasOutcome for SdkError {
         match self {
             SdkError::Withheld(why) => Some(why.to_string()),
             SdkError::MayBeBehind => Some(MAY_BE_BEHIND.to_owned()),
+            SdkError::Store(error) => error.explanation(),
+            SdkError::Codec(error) => error.explanation(),
+            SdkError::ClocksApart => Some(CLOCKS_APART.to_owned()),
+            SdkError::DatedAhead => Some(DATED_AHEAD.to_owned()),
+            SdkError::NotifyRefused(why) => Some(why.to_string()),
             _ => None,
         }
     }

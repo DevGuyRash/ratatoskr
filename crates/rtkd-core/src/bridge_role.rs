@@ -38,6 +38,11 @@ use tokio_util::sync::CancellationToken;
 
 /// How often a round runs. A bridge answers an invitation or a post within this long.
 const TICK: Duration = Duration::from_secs(5);
+/// How often the bridge reads again what the log says of a few members of its spaces.
+const LOOKUPS: Duration = Duration::from_secs(10);
+/// The configured name of the app-level token that opens Slack's socket. Slack refuses it for
+/// posting and for files, and refuses the bot token, which does both, for the socket.
+const SLACK_SOCKET: &str = "slack-socket";
 
 /// The operator's provisioning of this bridge. It holds handles and names, never a credential.
 #[derive(Clone, Debug, Deserialize)]
@@ -164,12 +169,30 @@ impl Role {
         if let Some(handle) = self.config.credential {
             return Ok(handle);
         }
-        let config = crate::config::DaemonConfig::from_toml(&context.config.get()?.toml)?;
-        config
-            .credentials()
-            .get(self.platform.as_str())
-            .copied()
+        Self::configured(context, self.platform.as_str())?
             .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "bridge credential handle"))
+    }
+    /// The handle the operator configured under `name`.
+    fn configured(context: &DispatchContext, name: &str) -> Result<Option<SecretHandleId>> {
+        let config = crate::config::DaemonConfig::from_toml(&context.config.get()?.toml)?;
+        Ok(config.credentials().get(name).copied())
+    }
+    /// What the bridge cannot do because a credential was not configured, for its operator.
+    fn lacks(&self, context: &DispatchContext) -> Result<Option<String>> {
+        let name = self.platform.as_str();
+        if self.config.credential.is_none() && Self::configured(context, name)?.is_none() {
+            return Ok(Some(format!(
+                "nothing crosses in either direction: `[credentials]` has no `{name}`"
+            )));
+        }
+        if self.platform == BridgePlatform::Slack
+            && Self::configured(context, SLACK_SOCKET)?.is_none()
+        {
+            return Ok(Some(format!(
+                "the bridge posts, but nothing said on Slack comes in: `[credentials]` has no `{SLACK_SOCKET}`, the app-level token"
+            )));
+        }
+        Ok(None)
     }
     /// The platform this process serves, or the exact refusal for one this build cannot or that its
     /// provisioning does not suffice for.
@@ -262,6 +285,20 @@ impl BridgeServiceWorker {
     }
 }
 
+/// What the operator has to put right, said when it changes and not in every round.
+#[derive(Default)]
+struct Lack(Option<String>);
+impl Lack {
+    fn is(&mut self, lack: Option<String>) {
+        if self.0 != lack {
+            if let Some(lack) = &lack {
+                tracing::warn!(target: "rtk_service", "{lack}");
+            }
+            self.0 = lack;
+        }
+    }
+}
+
 async fn run<G: Gate + 'static>(
     context: Arc<DispatchContext>,
     gate: Arc<G>,
@@ -300,9 +337,14 @@ async fn run<G: Gate + 'static>(
     if platform == rtk_bridges::Platform::Voice {
         return crate::phone::run(context, uses, workers, role, stop).await;
     }
+    let _lookups = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(keep_lookups(
+        context.clone(),
+        role.config.spaces.clone(),
+    )));
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut callback: Option<Callback<G>> = None;
+    let mut lack = Lack::default();
     loop {
         tokio::select! {
             biased;
@@ -321,7 +363,16 @@ async fn run<G: Gate + 'static>(
                 tracing::warn!(%error, "bridge callback certificate not reloaded");
             }
         }
-        if let Err(error) = round(&context, &uses, &workers, &role, callback.as_ref()).await {
+        if let Err(error) = round(
+            &context,
+            &uses,
+            &workers,
+            &role,
+            callback.as_ref(),
+            &mut lack,
+        )
+        .await
+        {
             // No endpoint, broker or credential yet is the normal state of a starting bridge.
             tracing::debug!(outcome = %error.outcome(), "bridge round skipped");
         }
@@ -334,6 +385,29 @@ async fn run<G: Gate + 'static>(
     }
     if let Err(error) = uses.tell_rejections(true).await {
         tracing::warn!(outcome = %error.outcome(), "rejected signatures stay on the custodian's record alone");
+    }
+}
+
+/// Keep what the log says of the members of `spaces` fresh, so that somebody on the platform can ask
+/// for one of them by name (PRD §17.6 "Start talking"). It goes on beside the rounds, so that a slow
+/// log holds up no post.
+async fn keep_lookups(context: Arc<DispatchContext>, spaces: Vec<rtk_types::SpaceId>) {
+    let mut ticker = tokio::time::interval(LOOKUPS);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticker.tick().await;
+        let Ok(runtime) = context.endpoint() else {
+            continue;
+        };
+        let Ok(kt) = runtime.kt_reader().await else {
+            continue;
+        };
+        for space in &spaces {
+            // The bridge is in none of them before somebody attached it there.
+            if let Err(error) = runtime.endpoint().keep_member_lookups(&kt, *space).await {
+                tracing::debug!(%space, outcome = %error.outcome(), "members' names not read again");
+            }
+        }
     }
 }
 
@@ -412,16 +486,7 @@ async fn receiver<G: Gate + 'static>(
         .as_ref()
         .ok_or_else(|| Error::malformed("bridge inbound provisioning"))?;
     outside_broker(runtime, inbound).await?;
-    let verifying = async |handle: SecretHandleId| -> Result<Transport<G>> {
-        let (profile, origin) =
-            profile(&crate::bound_use::usable(context, handle).await?, "verify")?;
-        Ok(rtk_bridges::transport::CustodianPlatform::with_gate(
-            uses.gate.clone(),
-            origin,
-            profile,
-            uses.clone(),
-        ))
-    };
+    let verifying = async |handle| through(context, uses, handle, "verify").await;
     let pool = Arc::new(
         rtk_crypto::ComputePool::new(
             1.try_into()
@@ -562,6 +627,22 @@ fn store(context: &DispatchContext) -> Result<BridgeStore> {
     Ok(store)
 }
 
+/// The platform as the credential `handle` reaches it for `use_name`.
+async fn through<G: Gate + 'static>(
+    context: &DispatchContext,
+    uses: &Arc<SecretUse<G>>,
+    handle: SecretHandleId,
+    use_name: &str,
+) -> Result<Transport<G>> {
+    let (profile, origin) = profile(&crate::bound_use::usable(context, handle).await?, use_name)?;
+    Ok(CustodianPlatform::with_gate(
+        uses.gate.clone(),
+        origin,
+        profile,
+        uses.clone(),
+    ))
+}
+
 /// The bridge as the endpoint, the broker session and the credential's record make it now.
 pub(crate) async fn assemble<G: Gate + 'static>(
     context: &Arc<DispatchContext>,
@@ -573,14 +654,7 @@ pub(crate) async fn assemble<G: Gate + 'static>(
     let runtime = context.endpoint()?;
     let client = runtime.sequencer().await?;
     let handle = role.credential(context)?;
-    let record = crate::bound_use::usable(context, handle).await?;
-    let (profile, origin) = profile(&record, "send")?;
-    let transport = Arc::new(CustodianPlatform::with_gate(
-        uses.gate.clone(),
-        origin,
-        profile,
-        uses.clone(),
-    ));
+    let transport = Arc::new(through(context, uses, handle, "send").await?);
     let store = store(context)?;
     // Twilio takes no files: it fetches them, from the endpoint it calls (PRD §17.6).
     let media = match &role.config.inbound {
@@ -610,7 +684,7 @@ pub(crate) async fn assemble<G: Gate + 'static>(
             runtime.bridge_signer()?,
             crate::ops::notify::milestones()?,
         )
-        .with_kt(runtime.kt_source().await)
+        .with_kt(runtime.kt_reader().await.ok())
         .with_media(media),
     );
     Ok(Assembled {
@@ -633,7 +707,12 @@ async fn round<G: Gate + 'static>(
     workers: &Workers,
     role: &Role,
     callback: Option<&Callback<G>>,
+    lack: &mut Lack,
 ) -> Result<()> {
+    let mut lacks = role.lacks(context)?;
+    if lacks.is_some() {
+        lack.is(lacks.clone());
+    }
     let Assembled {
         runtime,
         bridge,
@@ -665,10 +744,34 @@ async fn round<G: Gate + 'static>(
     };
     let spaces = role.config.spaces.clone();
     let pair_template = runtime.release_template(rtk_policy::SpaceTemplate::Team)?;
-    let report = if role.config.inbound.is_some() {
+    let reads = if role.config.inbound.is_some() {
+        None
+    } else if role.platform == BridgePlatform::Slack {
+        match Role::configured(context, SLACK_SOCKET)? {
+            None => None,
+            Some(socket) => match through(context, uses, socket, "receive").await {
+                Ok(reader) => Some((Arc::new(reader), socket)),
+                Err(error) => {
+                    lacks = Some(format!(
+                        "the bridge posts, but nothing said on Slack comes in: the credential `{SLACK_SOCKET}` cannot be used: {error}"
+                    ));
+                    None
+                }
+            },
+        }
+    } else {
+        Some((transport.clone(), handle))
+    };
+    lack.is(lacks);
+    let report = if let Some((transport, credential)) = reads {
         Service {
             bridge,
-            source: Inbox { store },
+            source: CustodianInbound {
+                transport,
+                credential,
+                store,
+                clock: Arc::new(rtk_env::SystemClock),
+            },
             files,
             spaces,
             pair_template,
@@ -678,12 +781,7 @@ async fn round<G: Gate + 'static>(
     } else {
         Service {
             bridge,
-            source: CustodianInbound {
-                transport: transport.clone(),
-                credential: handle,
-                store,
-                clock: Arc::new(rtk_env::SystemClock),
-            },
+            source: Inbox { store },
             files,
             spaces,
             pair_template,
@@ -726,8 +824,17 @@ async fn round<G: Gate + 'static>(
             }
             Ok(_) => {}
         }
-        if let Err(error) = &attachment.dialogue {
-            tracing::warn!(registration = %attachment.registration, outcome = %error.0, "dialogue pass failed");
+        match &attachment.dialogue {
+            Err(error) => {
+                tracing::warn!(registration = %attachment.registration, outcome = %error.0, "dialogue pass failed");
+            }
+            Ok(dialogue) if dialogue.deferred.is_some() => {
+                tracing::info!(registration = %attachment.registration, outcome = ?dialogue.deferred, "dialogue pass deferred");
+            }
+            Ok(dialogue) if !dialogue.waiting.is_empty() => {
+                tracing::debug!(registration = %attachment.registration, outcomes = ?dialogue.waiting, "consents to bridged pairs wait");
+            }
+            Ok(_) => {}
         }
         if let Err(error) = &attachment.starts {
             tracing::warn!(registration = %attachment.registration, outcome = %error.0, "start pass failed");

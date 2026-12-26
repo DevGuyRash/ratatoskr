@@ -6,6 +6,8 @@
 #![cfg(target_os = "linux")]
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
+#[path = "../../rtk-calls/tests/common/forwarder.rs"]
+mod forwarder;
 #[path = "support/provisioned.rs"]
 mod provisioned;
 mod support;
@@ -59,15 +61,26 @@ async fn pair() -> Pair {
 
 /// [`pair`], with `more` daemons of the same org that are in no space of theirs.
 async fn pair_and(more: usize) -> (Pair, Vec<(Daemon, PrincipalId)>) {
+    paired("", more, true).await
+}
+
+/// [`pair_and`], with these further `calls` settings in every daemon's configuration. Without
+/// `introduced` they know each other by the broker's own log alone, which `rtk connect` gives a
+/// person as well and whoever posts into a link's box needs.
+async fn paired(calls: &str, more: usize, introduced: bool) -> (Pair, Vec<(Daemon, PrincipalId)>) {
     let media = support::binary("rtk-calls", "rtk-calls-media").await;
     support::binary("rtk-calls", "rtk-forwarder").await;
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let config = format!(
-        "[calls]\nbind_ip=\"127.0.0.1\"\nmeasured_downlink_bps=160000\ncomponent_directory={:?}\n",
+        "[calls]\nbind_ip=\"127.0.0.1\"\nmeasured_downlink_bps=160000\ncomponent_directory={:?}\n{calls}",
         media.parent().unwrap()
     );
     let configs = vec![config.as_str(); 2 + more];
-    let (mut daemons, broker, remote) = provisioned::team(&env, &configs).await;
+    let (mut daemons, broker, remote) = if introduced {
+        provisioned::team(&env, &configs).await
+    } else {
+        provisioned::strangers(&env, &configs).await
+    };
     let mut others = Vec::new();
     for other in daemons.split_off(2) {
         let principal = up(&other, &remote).await.principal;
@@ -219,9 +232,10 @@ impl Pair {
         self.alice.call::<ops::RoleCreate>(&role).await;
         self.alice_says(&format!("written in night {night}"), night)
             .await;
-        let gone = MemberRequest {
+        let gone = RemoveRequest {
             space: self.space,
             principal: *principal,
+            device: None,
         };
         completed(self.alice.call::<ops::SpaceRemove>(&gone).await);
     }
@@ -239,6 +253,10 @@ impl Pair {
     }
 
     async fn has(&self, who: &Daemon, text: &str) -> bool {
+        self.message(who, text).await.is_some()
+    }
+
+    async fn message(&self, who: &Daemon, text: &str) -> Option<rtk_types::MessageRef> {
         let search = SearchRequest {
             space: Some(self.space),
             query: text.into(),
@@ -249,7 +267,8 @@ impl Pair {
         };
         let found = completed(who.call::<ops::MessageSearch>(&search).await);
         let mut items = found.items.iter();
-        items.any(|item| item.text.as_deref() == Some(text))
+        let found = items.find(|item| item.text.as_deref() == Some(text));
+        found.map(|item| item.message)
     }
 
     async fn may(&self, who: PrincipalId, operation: &str, daemon: &Daemon) -> bool {
@@ -463,6 +482,82 @@ async fn a_person_admitted_during_a_call_finds_it_and_is_heard_in_it() {
     assert!(pair.may(bob, "send", &pair.bob).await);
 }
 
+/// Somebody who is in no space of theirs forwards the call (PRD §6.14): the operator grants Alice
+/// access with the shipped program, and her daemon starts no forwarder of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_is_forwarded_by_somebody_who_is_not_in_it() {
+    let program = support::binary("rtk-calls", "rtk-forwarder").await;
+    let mut service = forwarder::Service::start(&program, None);
+    let access = service.grant("alice");
+    let (pair, _) = paired(&format!("forwarder_access={access:?}\n"), 0, true).await;
+    let [(alice, alice_device), (bob, bob_device)] = pair.people;
+    pair.bob_joins().await;
+    let role = serde_json::json!({
+        "space": pair.space,
+        "role": "callers",
+        "if_generation": 0,
+        "rights": ["call:start", "call:join"],
+        "constraints": [],
+        "holders": [alice, bob],
+        "parents": [],
+        "expires": null,
+        "reason": "calls for the team",
+    })
+    .to_string();
+    let (status, reply) = pair
+        .alice
+        .cli(&["role", "create", "--args", &role], None)
+        .await;
+    assert_eq!(status.code(), Some(8), "{reply}");
+    for daemon in [&pair.alice, &pair.bob] {
+        until("both may call", || async {
+            pair.may(alice, "call:start", daemon).await && pair.may(bob, "call:join", daemon).await
+        })
+        .await;
+    }
+    let page = PageRequest {
+        space: Some(pair.space),
+        ..Default::default()
+    };
+    let threads = completed(pair.alice.call::<ops::ThreadList>(&page).await);
+    let start = CallStartRequest {
+        space: pair.space,
+        thread: threads.items[0].thread,
+        hidden_speaking: true,
+        wake: Default::default(),
+        wake_targets: vec![],
+    };
+    let started = completed(pair.alice.call::<ops::CallStart>(&start).await).call;
+    let call = CallRequest {
+        announcement: started.announcement,
+    };
+    until("Bob sees the call", || async {
+        let calls = completed(pair.bob.call::<ops::CallList>(&page).await);
+        calls.items.len() == 1
+    })
+    .await;
+    // Before he joins, his inbox tells him who will see him connect.
+    let told = format!("started a call that {} forwards", forwarder::OPERATOR);
+    until("Bob is told who forwards it", || async {
+        let (_, inbox) = pair.bob.cli(&["inbox"], None).await;
+        inbox.to_string().contains(&told)
+    })
+    .await;
+    completed(pair.alice.call::<ops::CallJoin>(&call).await);
+    completed(pair.bob.call::<ops::CallJoin>(&call).await);
+    heard(&pair.alice, alice_device, &pair.bob, &call).await;
+    heard(&pair.bob, bob_device, &pair.alice, &call).await;
+    // Nobody else forwards it: it ends with that program.
+    service.end();
+    for daemon in [&pair.alice, &pair.bob] {
+        until("the call is over", || async {
+            let calls = completed(daemon.call::<ops::CallList>(&page).await);
+            calls.items.is_empty()
+        })
+        .await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn content_waits_for_a_recent_verification_and_leaves_with_it() {
     let mut pair = pair().await;
@@ -639,7 +734,7 @@ async fn custodian_ledger(
 /// is told of the secret in no space, so its custodian does not keep it either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_removed_members_custodian_loses_what_was_deposited_for_it() {
-    let mut pair = pair().await;
+    let (mut pair, _) = paired("", 0, false).await;
     pair.bob_joins().await;
     let (bob, _) = pair.people[1];
     let role = serde_json::json!({
@@ -664,18 +759,19 @@ async fn a_removed_members_custodian_loses_what_was_deposited_for_it() {
         pair.may(bob, "secret:create", &pair.bob)
     })
     .await;
-    // His custodian holds an import for a while before it says so.
+    // His custodian holds an import for a while before his daemon takes it for the space.
     pair.bob
-        .restart_with_failpoints("custodian.ingest.after_register=sleep(20000)")
+        .restart_with_failpoints("secret.deposit.imported=sleep(20000)")
         .await;
     up(&pair.bob, &pair.remote).await;
     let url = secret_box(&pair, &pair.bob, bob).await;
 
-    // As strong as the box declares: a weaker value is refused.
-    let secret = rtk_testkit::canary::Canary::generate(&mut rand_core::OsRng);
-    let secret = secret.value();
-    let args = ["link", "post", &url];
-    let post = pair.alice.cli(&args, Some(secret));
+    // PRD §7.11: as strong as the box declares, or his custodian refuses it for its `Q_L`.
+    let secret = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(b"a credential for Bob"));
+    // The command checks the box itself, against the log its person's installation trusts.
+    let state = pair.alice.state.path().to_str().unwrap();
+    let args = ["--state-dir", state, "link", "post", &url];
+    let post = pair.alice.cli(&args, Some(secret.as_bytes()));
     let removal = async {
         until("Bob's custodian is given the secret", || async {
             !deposited(&pair.bob).is_empty()
@@ -683,9 +779,10 @@ async fn a_removed_members_custodian_loses_what_was_deposited_for_it() {
         .await;
         let handle = deposited(&pair.bob)[0];
         tokio::time::sleep(Duration::from_secs(5)).await;
-        let target = MemberRequest {
+        let target = RemoveRequest {
             space: pair.space,
             principal: bob,
+            device: None,
         };
         completed(pair.alice.call::<ops::SpaceRemove>(&target).await);
         until("Bob's daemon gives the secret up", || async {
@@ -716,6 +813,64 @@ fn copy_state(from: &std::path::Path, to: &std::path::Path) {
             std::fs::copy(entry.path(), target).unwrap();
         }
     }
+}
+
+/// What happened while a daemon was off reaches the person when it is on again: that a message of
+/// theirs arrived (PRD §9.2), and that they were removed from the space, by whom (§4.3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_daemon_that_was_off_tells_what_arrived_and_who_removed_it() {
+    let mut pair = pair().await;
+    pair.bob_joins().await;
+    drop(pair.bob.process.take());
+    pair.alice_says("before Alice goes", 100).await;
+    pair.reads(&pair.alice, "before Alice goes").await;
+    drop(pair.alice.process.take());
+
+    pair.bob.restart().await;
+    up(&pair.bob, &pair.remote).await;
+    pair.bob_reads("before Alice goes").await;
+    // His daemon reports what it read within its next pass. Nobody is there who could show it.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    drop(pair.bob.process.take());
+
+    pair.alice.restart().await;
+    up(&pair.alice, &pair.remote).await;
+    let message = pair
+        .message(&pair.alice, "before Alice goes")
+        .await
+        .unwrap();
+    let ask = ExplainRequest {
+        target: ExplainTarget::Message(message),
+        diagram: false,
+    };
+    until("Alice learns that Bob's device has it", || async {
+        let told = completed(pair.alice.call::<ops::Explain>(&ask).await);
+        told.receipts.iter().any(|receipt| {
+            receipt.kind == "delivered-to-endpoint" && receipt.device == pair.people[1].1
+        })
+    })
+    .await;
+
+    let gone = RemoveRequest {
+        space: pair.space,
+        principal: pair.people[1].0,
+        device: None,
+    };
+    completed(pair.alice.call::<ops::SpaceRemove>(&gone).await);
+    pair.bob.restart().await;
+    up(&pair.bob, &pair.remote).await;
+    until("Bob's daemon tells of the removal", || async {
+        let status = completed(pair.bob.call::<ops::DaemonStatus>(&Empty {}).await);
+        status.removals.iter().any(|removed| {
+            removed.space == pair.space
+                && removed.removal.signed
+                && removed.removal.by == Some(pair.people[0].0)
+        })
+    })
+    .await;
+    let view = pair.view(&pair.bob).await;
+    assert!(view.removed);
+    assert!(view.removal.unwrap().meaning.contains("signed that"));
 }
 
 /// PRD §4.6 step 1: an epoch that commits still waiting for the device explain is no sign of a

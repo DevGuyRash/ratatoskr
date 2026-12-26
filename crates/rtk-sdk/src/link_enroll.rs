@@ -751,19 +751,8 @@ fn ask_enrollment(
     let judged = crate::identity_ticket::enrollable(ctx, claim, now);
     let judged = crate::receive::verdict(judged)?;
     // A machine whose clock is a little ahead dates what it signs in the future. That passes.
-    let presented = &claim.presentation;
-    let confirmed = presented.ceremony.as_ref();
-    let ahead = confirmed
-        .map(|ceremony| ceremony.confirmation.statement.confirmed_at)
-        .into_iter()
-        .chain(
-            presented
-                .recovery
-                .as_ref()
-                .map(|recovery| recovery.bound_at),
-        )
-        .chain([presented.certificate.statement.issued_at])
-        .any(|dated| dated > now && dated <= now.saturating_add(CLOCK_AHEAD));
+    let dated = crate::identity_ticket::dated(&claim.presentation);
+    let ahead = dated > now && dated <= now.saturating_add(CLOCK_AHEAD);
     if ahead && judged.is_err() {
         return Err(Outcome::PolicyInputStale.into());
     }

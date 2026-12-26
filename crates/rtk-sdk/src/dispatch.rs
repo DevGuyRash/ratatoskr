@@ -230,7 +230,9 @@ pub(crate) fn enqueue(
     history_only: bool,
 ) -> Result<()> {
     let header = validated.header().statement.clone();
-    if applied_only(&header.kind) && !announced(&validated.body().payload) {
+    if applied_only(&header.kind) && !announced(&validated.body().payload)
+        || crate::reshare::announces(validated.body())?
+    {
         return Ok(());
     }
     let me = ctx.principal()?;
@@ -284,6 +286,7 @@ pub(crate) fn enqueue(
         .put(kind::COPY, &seq_key(message.space, message.seq), &copy)?;
     if !history_only {
         crate::activation::mark_unread(ctx.tx, message)?;
+        crate::activation::arrived(ctx, &header, &validated.annotation().statement)?;
     }
     store_entry(
         ctx.tx,
@@ -489,14 +492,14 @@ pub(crate) fn content_gone(tx: &Tx<'_>, message: MessageRef) -> Result<bool> {
 /// A held copy that no longer opens is such a fault: this endpoint opened, verified and stored
 /// it, so what fails now is its own storage, not what the sender sent.
 pub(crate) fn revalidated(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
     message: MessageRef,
 ) -> Result<std::result::Result<ValidatedMessage, Outcome>> {
     revalidate_at(ctx, record, message, false)
 }
 pub(crate) fn revalidate_execution(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
     message: MessageRef,
 ) -> Result<std::result::Result<ValidatedMessage, Outcome>> {
@@ -513,7 +516,7 @@ pub(crate) fn revalidate_execution(
     revalidate_at(ctx, record, message, true)
 }
 fn revalidate_at(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
     message: MessageRef,
     executing: bool,
@@ -912,6 +915,11 @@ fn gate(
             consent_ceiling = WakeLevel::None;
         }
     }
+    let joined = if explicit {
+        None
+    } else {
+        crate::activation::joined(ctx.tx, message, handling_retry)?
+    };
     let mut wake = ctx
         .inner
         .wake
@@ -919,6 +927,28 @@ fn gate(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let runtime = &mut *wake;
     let local_ceiling = local_ceiling.min(runtime.ceiling);
+    let asked = if request.wake_targets().contains(&me) {
+        request.wake_requested()
+    } else {
+        WakeLevel::None
+    };
+    let level_under = |granted| {
+        rtk_wake::minimum_dispatch_level(
+            asked,
+            Some(granted),
+            consent_ceiling,
+            local_ceiling,
+            &rights,
+            me,
+            Some(message.seq),
+        )
+    };
+    // A wake above the one that was granted joins nothing: the broker refused it.
+    let joined =
+        joined.filter(|covering| level_under(WakeLevel::Interrupt) <= covering.wake_granted);
+    let granted = joined
+        .as_ref()
+        .map_or(annotation.wake_granted, |covering| covering.wake_granted);
     let cycles = runtime.cycles.entry(message.space).or_default();
     let dispatch = rtk_wake::dispatch_wake(
         &mut runtime.endpoint,
@@ -928,7 +958,7 @@ fn gate(
             target: me,
             sender: entry.sender,
             cycles,
-            broker_grant: Some(annotation.wake_granted),
+            broker_grant: Some(granted),
             consent_ceiling,
             local_policy_ceiling: local_ceiling,
             role_proof: &rights,
@@ -966,19 +996,7 @@ fn gate(
                 && !cycles.is_quarantined(entry.sender)
                 && !cycles.is_quarantined(me) =>
         {
-            rtk_wake::minimum_dispatch_level(
-                if request.wake_targets().contains(&me) {
-                    request.wake_requested()
-                } else {
-                    WakeLevel::None
-                },
-                Some(annotation.wake_granted),
-                consent_ceiling,
-                local_ceiling,
-                &rights,
-                me,
-                Some(message.seq),
-            )
+            level_under(granted)
         }
         DispatchDecision::Duplicate | DispatchDecision::InboxOnly { .. } => WakeLevel::None,
         DispatchDecision::Wake { level, .. } => level,
@@ -1129,7 +1147,10 @@ fn gate(
     if header.kind == Kind::Request && !explicit && !crate::handling::begin(ctx, message)? {
         return Ok(Gate::Settled(InboxState::Pending));
     }
-    let gates = GatesPassed::attest(&validated, level);
+    let gates = match &joined {
+        Some(covering) => GatesPassed::attest_joined(&validated, level, covering),
+        None => GatesPassed::attest(&validated, level),
+    };
     let inherited_constraints = if header.kind == Kind::Request {
         crate::safety::constraints(ctx, message.space, header.request_id)?
     } else {
@@ -1171,13 +1192,6 @@ pub(crate) fn queue_receipt(ctx: &mut Ctx<'_>, receipt: Signed<rtk_proto::Receip
     ctx.tx.put(kind::RECEIPT_OUT, &id, &receipt)
 }
 
-pub(crate) fn take_receipts(
-    tx: &Tx<'_>,
-    limit: usize,
-) -> Result<Vec<(Vec<u8>, Signed<rtk_proto::Receipt>)>> {
-    tx.scan_after(kind::RECEIPT_OUT, &[], None, limit)
-}
-
 /// Whether agent automation in a space is paused: a warning never coexists with unrestricted
 /// automation (§20). The space is contradicted, its membership grew since this device last
 /// acknowledged it (the change is shown first), or this endpoint's KT view is stale.
@@ -1188,7 +1202,7 @@ pub(crate) fn automation_paused(
 ) -> Result<bool> {
     let kt_stale = facts::marks(tx)?
         .kt_at
-        .is_none_or(|at| at > now || now.saturating_since(at) > record.policy.kt_max_staleness);
+        .is_none_or(|at| !at.is_fresh(now, record.policy.kt_max_staleness));
     Ok(record.state == SpaceState::Contradicted
         || crate::contradiction::lost(tx, record.space)?
         || record.membership_generation > record.acknowledged_generation
@@ -1275,11 +1289,13 @@ pub(crate) fn next(
             match result {
                 Gate::Dispatch(dispatched) => {
                     entry.state = InboxState::Dispatched(dispatched.level);
+                    crate::activation::take(ctx)?;
                     store_entry(ctx.tx, &entry)?;
                     return Ok(Pass::Dispatched(dispatched));
                 }
                 Gate::Wake(woken) => {
                     entry.state = InboxState::Dispatched(woken.evidence.level());
+                    crate::activation::take(ctx)?;
                     store_entry(ctx.tx, &entry)?;
                     return Ok(Pass::Woken(woken));
                 }
@@ -1458,15 +1474,18 @@ impl Endpoint {
             let sender = held
                 .sender_certificate
                 .ok_or_else(|| crate::store::undecodable("held message"))?;
-            match receive::authority(
-                ctx,
-                &record,
-                &validated.header().statement,
-                &sender,
-                &op,
-                &args,
-                rtk_policy::Boundary::ToolCall,
-            ) {
+            let sequenced_at = validated.annotation().statement.delivered_at;
+            match receive::no_earlier_than(ctx, sequenced_at, |ctx| {
+                receive::authority(
+                    ctx,
+                    &record,
+                    &validated.header().statement,
+                    &sender,
+                    &op,
+                    &args,
+                    rtk_policy::Boundary::ToolCall,
+                )
+            }) {
                 Ok(()) => {}
                 Err(error) if receive::item_error(&error) => return Ok(Err(error.outcome())),
                 Err(error) => return Err(error),
@@ -1773,9 +1792,48 @@ pub(crate) type PendingReports = (
     Vec<(Vec<u8>, rtk_proto::Denial)>,
 );
 
-/// Receipts and typed denials waiting to be reported to the broker, oldest first. They are
-/// deleted only after the session has sent them.
-pub(crate) fn pending_reports(tx: &Tx<'_>, limit: usize) -> Result<PendingReports> {
-    let denials = tx.scan_after(kind::DENIAL_OUT, &[], None, limit)?;
-    Ok((take_receipts(tx, limit)?, denials))
+/// The space a queued receipt is about.
+pub(crate) fn receipt_space(receipt: &Signed<rtk_proto::Receipt>) -> Option<SpaceId> {
+    match receipt.statement.subject() {
+        rtk_proto::ReceiptSubject::Message(message) => Some(message.space),
+        _ => None,
+    }
+}
+
+/// Up to `limit` receipts and as many typed denials waiting to be reported to the broker, none of them
+/// about a `busy` space.
+pub(crate) fn pending_reports(
+    tx: &Tx<'_>,
+    limit: usize,
+    busy: &std::collections::BTreeSet<Option<SpaceId>>,
+) -> Result<PendingReports> {
+    Ok((
+        queued(tx, kind::RECEIPT_OUT, limit, |receipt| {
+            !busy.contains(&receipt_space(receipt))
+        })?,
+        queued(tx, kind::DENIAL_OUT, limit, |denial: &rtk_proto::Denial| {
+            !busy.contains(&Some(denial.message.space))
+        })?,
+    ))
+}
+
+/// The first `limit` records of `kind` that `wanted` takes, with their keys.
+fn queued<T: serde::Serialize + serde::de::DeserializeOwned>(
+    tx: &Tx<'_>,
+    kind: &str,
+    limit: usize,
+    wanted: impl Fn(&T) -> bool,
+) -> Result<Vec<(Vec<u8>, T)>> {
+    let mut found: Vec<(Vec<u8>, T)> = Vec::new();
+    let mut after: Option<Vec<u8>> = None;
+    loop {
+        let page: Vec<(Vec<u8>, T)> = tx.scan_after(kind, &[], after.as_deref(), limit)?;
+        let whole = page.len() == limit;
+        after = page.last().map(|(key, _)| key.clone());
+        found.extend(page.into_iter().filter(|(_, record)| wanted(record)));
+        if found.len() >= limit || !whole {
+            found.truncate(limit);
+            return Ok(found);
+        }
+    }
 }

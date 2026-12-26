@@ -72,7 +72,7 @@ pub(crate) fn members_changed(
     Ok(())
 }
 
-/// Where `device` came into `space`, if this device was there then.
+/// The position of the commit that added a member device, if this endpoint was a member then.
 pub(crate) fn member_since(tx: &Tx<'_>, space: SpaceId, device: DeviceId) -> Result<Option<Seq>> {
     tx.get(MEMBER_SINCE, &member_key(space, device))
 }
@@ -167,10 +167,7 @@ fn recipients(ctx: &mut Ctx<'_>, held: &MessageRecord) -> Result<BTreeSet<Device
             Audience::ThreadSubscribers => true,
             Audience::Principals(named) => named.contains(&member.principal),
         };
-        let since = ctx
-            .tx
-            .get::<Seq>(MEMBER_SINCE, &member_key(header.space, member.device))?
-            .unwrap_or(Seq(0));
+        let since = member_since(ctx.tx, header.space, member.device)?.unwrap_or(Seq(0));
         if addressed && member.principal != held.sender && since < held.annotation.statement.seq {
             recipients.insert(member.device);
         }

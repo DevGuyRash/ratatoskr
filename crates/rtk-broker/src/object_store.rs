@@ -48,6 +48,20 @@ fn read_credentials(path: &std::path::Path) -> Option<Zeroizing<Vec<u8>>> {
     Some(bytes)
 }
 
+/// The content of a private credentials file that requests can be signed with, for whoever sets a
+/// broker up. The refusal names what is expected and nothing of what was found.
+pub fn object_store_credentials(path: &std::path::Path) -> BrokerResult<Zeroizing<Vec<u8>>> {
+    read_credentials(path)
+        .filter(|value| sigv4::Credentials::parse(value).is_ok())
+        .ok_or_else(|| {
+            BrokerError::Config(
+                "object store: expected a private credentials file holding the access-key ID, the \
+                 secret access key and an optional session token, one per line"
+                    .into(),
+            )
+        })
+}
+
 /// The secret the keys of both journals are derived from: the cluster's key file, or this
 /// broker's seed.
 fn master_key(
@@ -205,15 +219,7 @@ pub(crate) async fn journals(
     )
     .map_err(|error| BrokerError::Config(format!("object store: {error}")))?;
     let credentials = config.state_path(&store.credentials);
-    let usable = read_credentials(&credentials)
-        .is_some_and(|value| sigv4::Credentials::parse(&value).is_ok());
-    if !usable {
-        return Err(BrokerError::Config(
-            "object store: expected a private credentials file holding the access-key ID, the \
-             secret access key and an optional session token, one per line"
-                .into(),
-        ));
-    }
+    object_store_credentials(&credentials)?;
     let client = Arc::new(Client {
         network,
         region: store.region.clone(),

@@ -14,16 +14,20 @@
 //! - secrets are never shared. They are relayed under their own policy (§7.11);
 //! - a message that burns with a request, or hides once everybody acknowledged it, is not shared:
 //!   its copy could not follow it;
-//! - a typed request is not shared either: it is something to execute, not history;
+//! - a typed request is not shared either: it is something to execute, not history. Of the controls,
+//!   only the announcement of a thread is: it holds the thread's title;
 //! - a copy inherits every remaining limit of the original, and burns with it. If the original
 //!   quotes a message, the copy burns with that one too.
 use std::collections::BTreeSet;
 
 use rtk_delivery::{RESHARE_SOURCE, Reshared};
 use rtk_proto::{
-    Audience, DerivativeValue, ExternalPayload, Payload, SealedBody, SignedAnnotation, SignedHeader,
+    Audience, ControlPayload, DerivativeValue, ExternalPayload, Payload, SealedBody,
+    SignedAnnotation, SignedHeader,
 };
-use rtk_types::{Kind, MessageRef, Outcome, PrincipalId, RequestId, SpaceId, Timestamp};
+use rtk_types::{
+    Kind, MessageRef, Outcome, PrincipalId, RequestId, RetentionClass, SpaceId, Timestamp,
+};
 
 use crate::endpoint::{Ctx, Endpoint};
 use crate::outbox::{self, Compose, OutboxId};
@@ -44,6 +48,32 @@ pub struct Provenance {
     /// Whether this endpoint knows the author's device and checked its signature. Otherwise the
     /// sequencer's word and the member who shared it name the author.
     pub author_verified: bool,
+}
+
+/// The thread a message announces with its title and its own retention (§6.1). Sharing that message is how a newcomer
+/// learns the title of a thread older than its admission.
+fn announced(
+    body: &SealedBody,
+) -> Result<Option<(space::ThreadAnnouncement, Option<RetentionClass>)>> {
+    match &body.payload {
+        Payload::Control(ControlPayload::Domain { name, body })
+            if name == space::THREAD_CONTROL || name == space::RETAINED_THREAD_CONTROL =>
+        {
+            space::decode_retained_thread(name, body).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Whether the message is a shared copy of a thread's announcement: state, and nothing to read.
+pub(crate) fn announces(body: &SealedBody) -> Result<bool> {
+    let Some(original) = original(body)? else {
+        return Ok(false);
+    };
+    let inner = original
+        .committed()
+        .map_err(|_| SdkError::Outcome(Outcome::TargetMismatch))?;
+    Ok(announced(&inner)?.is_some())
 }
 
 fn quoted(space: SpaceId, body: &SealedBody) -> Option<MessageRef> {
@@ -74,7 +104,7 @@ fn shareable(
     if header.burn_class.is_per_principal()
         || unfollowed
         || copy
-        || !matches!(
+        || !(matches!(
             header.kind,
             Kind::Text
                 | Kind::Notice
@@ -82,7 +112,7 @@ fn shareable(
                 | Kind::Result
                 | Kind::DefectReport
                 | Kind::External
-        )
+        ) || announced(body)?.is_some())
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -201,6 +231,15 @@ pub(crate) fn record(
             return Err(Outcome::TargetBurned.into());
         }
         crate::derivation::record_copy(ctx, source, copy)?;
+    }
+    if let Some(announcement) = announced(&inner)? {
+        crate::space_management::record_shared_thread(
+            ctx.tx,
+            copy.space,
+            &announcement,
+            source,
+            copy,
+        )?;
     }
     Ok(())
 }

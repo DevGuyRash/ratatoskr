@@ -35,7 +35,7 @@
 //! | sequences (`Vec<T>`, `BTreeSet<T>`) | element count varint, then the elements (a `BTreeSet` in its own order, without duplicates) |
 //! | tuples, tuple structs, `[T; N]` | the elements concatenated (arity comes from the type) |
 //! | maps (`BTreeMap`, `HashMap`) | entry count varint, then `key value` pairs |
-//! | structs | a map keyed by field name; every declared field present, no others |
+//! | structs | a map keyed by field name; every declared field present, no others, except as [below](#a-field-added-later) |
 //! | enums | variant name as a string, then the payload: nothing, the newtype value, the tuple elements, or the struct map |
 //!
 //! Map and struct entries are sorted by the bytewise order of their **encoded keys** and keys are
@@ -47,17 +47,40 @@
 //! (length, then the bytes), and `[u8; N]` is `N` raw bytes.
 //!
 //! Decoding accepts only that form: it rejects non-minimal or overflowing varints, unsorted or
-//! duplicate keys, unknown or missing struct fields, unknown enum variants, invalid UTF-8,
-//! booleans and option tags other than `0`/`1`, trailing bytes, and anything over the limits.
+//! duplicate keys, unknown struct fields, missing ones that the type always writes, unknown enum
+//! variants, invalid UTF-8, booleans and option tags other than `0`/`1`, trailing bytes, and
+//! anything over the limits.
 //! Finally it re-encodes the decoded value and refuses the input with [`Error::NonCanonical`]
 //! unless the two are identical, which catches what a type's own `Deserialize` normalizes (a
 //! `BTreeSet` silently drops duplicate and reorders permuted elements). So decoding and
 //! re-encoding any accepted input reproduces it byte for byte.
 //!
+//! # A field added later
+//!
+//! What a build stored or signed must stay readable, byte for byte, in the builds after it. So a
+//! field that joins a type which already exists is left out of the encoding while it holds its
+//! default:
+//!
+//! ```
+//! # use serde::{Deserialize, Serialize};
+//! #[derive(Serialize, Deserialize)]
+//! struct Record {
+//!     name: String,
+//!     #[serde(default, skip_serializing_if = "Option::is_none")]
+//!     added_later: Option<u64>,
+//! }
+//! ```
+//!
+//! A value from before the field then has one encoding still, the one it was signed or hashed in.
+//! `#[serde(default)]` alone is not enough: the value would encode in a second way, and the old
+//! bytes are refused as [`Error::NonCanonical`]. An older build refuses a value in which the field
+//! is set ([`Error::is_from_newer`]) and never drops it. Whatever else changes an encoding (a field
+//! removed, renamed or of another type, a variant removed, a tuple that grows) needs a type of its
+//! own beside the old one. `cargo xtask layouts` compares every type with the last release.
+//!
 //! Not supported: self-describing input (`deserialize_any`), so untagged, internally or
 //! adjacently tagged enums and `#[serde(flatten)]` fail with [`Error::Unsupported`]; and
 //! `HashSet`, which encodes in its iteration order (use a `BTreeSet`, or a `BTreeMap<K, ()>`).
-//! Do not use `skip_serializing_if` on wire types: every field must be present.
 #![forbid(unsafe_code)]
 
 mod de;
@@ -72,6 +95,9 @@ pub use error::Error;
 pub const RECORD_VERSION: u32 = 0x5254_4b02;
 /// Stable refusal raised by a record deserializer before it reads an unsupported layout.
 pub const UNSUPPORTED_RECORD_VERSION: &str = "unsupported-rce-record-version";
+/// What a store says of a record that [`Error::is_from_newer`] refuses.
+pub const WRITTEN_BY_NEWER: &str =
+    "was written by a newer version of Ratatoskr; install that version or a later one to read it";
 pub use ser::{write_bytes, write_uvarint};
 
 /// Decoding limits applied to untrusted input before and during parsing.

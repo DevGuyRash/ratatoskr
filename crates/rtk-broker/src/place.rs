@@ -17,7 +17,8 @@
 //!
 //! What this cannot tell: a snapshot or an image of a whole system, which carries the machine's ID
 //! with it, wherever it runs; an image or a snapshot of a disk or a file system that was put back into
-//! the same machine; and files written back over the existing ones.
+//! the same machine; and files written back over the existing ones. Where the journals are kept
+//! elsewhere and went on since, `tenure` finds these out.
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{File, OpenOptions},

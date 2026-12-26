@@ -614,8 +614,11 @@ impl Endpoint {
             rtk_policy::validate_narrowing(&old, &manifest)?;
             publish_narrowing(ctx, Some(&old), &manifest)?;
             crate::identity_bindings::retain_manifest(ctx, &old)?;
-            crate::consent_review::denied_here(ctx, Some(&old), &manifest)?;
-            ctx.tx.put(kind::SINGLETON, b"consent-manifest", &manifest)
+            let denied = crate::consent_review::denied_here(ctx, Some(&old), &manifest)?;
+            crate::blocks::decided(ctx, &denied)?;
+            ctx.tx
+                .put(kind::SINGLETON, b"consent-manifest", &manifest)?;
+            crate::blocks::tell(ctx, None)
         })
         .await?;
         self.reconsider_airlock().await;
@@ -901,7 +904,7 @@ pub(crate) fn current_role(
 
 /// How far ahead of the sequencer a signer's clock may run before its statement is refused.
 /// Every member compares the signed time with the sequenced one, never with its own clock.
-pub(crate) const CLOCK_SKEW: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(5);
+pub(crate) const CLOCK_SKEW: rtk_types::DurationMs = rtk_types::defaults::SIGNER_LEAD;
 
 fn validate_role_fields(record: &SpaceRecord, edit: &RoleEdit, now: Timestamp) -> Result<()> {
     let parents = &edit.parents;
@@ -2021,9 +2024,11 @@ pub(crate) fn check_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
         ControllerStatementBody::BridgeOptIn { target, expiry, .. } => {
             crate::consent_review::bounded_opt_in(ctx, target, *expiry)?;
         }
-        // It is decided in the order of its space, not in the identity journal
-        // ([`Endpoint::widen_derivative_consent`]).
-        ControllerStatementBody::DerivativeLoosen { .. } => {
+        // The one is decided in the order of its space, the other at this endpoint alone, and neither
+        // in the identity journal ([`Endpoint::widen_derivative_consent`],
+        // [`Endpoint::accept_mention_pull`]).
+        ControllerStatementBody::DerivativeLoosen { .. }
+        | ControllerStatementBody::MentionPull { .. } => {
             return Err(Outcome::PolicyDenied.into());
         }
         _ => {}
@@ -2097,6 +2102,7 @@ pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
         | ControllerStatementBody::Veto { .. }
         | ControllerStatementBody::AskAnswer { .. }
         | ControllerStatementBody::DerivativeLoosen { .. }
+        | ControllerStatementBody::MentionPull { .. }
         | ControllerStatementBody::Reveal { .. } => {}
     }
     Ok(())

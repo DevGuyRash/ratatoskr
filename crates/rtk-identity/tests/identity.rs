@@ -481,7 +481,11 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
         })
     ));
     let mut future_head = request.clone();
-    future_head.kt.head_at = Timestamp::from_millis(12);
+    future_head.kt.head_at =
+        Timestamp::from_millis(11).saturating_add(rtk_types::defaults::CLOCK_LEAD);
+    validate_add_commit(&future_head, &policy, Timestamp::from_millis(11)).unwrap();
+    future_head.kt.head_at =
+        Timestamp::from_millis(12).saturating_add(rtk_types::defaults::CLOCK_LEAD);
     assert!(matches!(
         validate_add_commit(&future_head, &policy, Timestamp::from_millis(11)),
         Err(IdentityError::AdmissionRejected {
@@ -2548,6 +2552,18 @@ fn attestation_requires_real_signatures_and_role_binding_state_is_monotone() {
         ),
         Ok(BindingState::Revoked)
     );
+    // The log's clock may be a minute ahead, and no more (§3.9).
+    let headed = |head| {
+        binding.state(
+            Timestamp::from_millis(300),
+            DurationMs::from_hours(1),
+            Timestamp::from_millis(300),
+            Timestamp::from_millis(head),
+            DurationMs::from_hours(1),
+        )
+    };
+    assert_eq!(headed(60_300), Ok(BindingState::Revoked));
+    assert_eq!(headed(60_301), Err(IdentityError::PolicyInputStale));
     assert_eq!(
         binding
             .state(

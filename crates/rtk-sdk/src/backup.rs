@@ -649,12 +649,18 @@ fn restore_consent(
     let restored = rtk_policy::restrictions_of(held.as_ref(), &manifest, kind, seen, ctx.now)?;
     if let Some(restored) = restored {
         crate::governance::publish_narrowing(ctx, held.as_ref(), &restored)?;
+        // No device decided these now: what the controllers lifted since stays lifted
+        // ([`crate::blocks`]).
         crate::consent_review::denied_here(ctx, held.as_ref(), &restored)?;
         ctx.tx.put(
             crate::store::kind::SINGLETON,
             b"consent-manifest",
             &restored,
         )?;
+        if let Err(outcome) = crate::receive::verdict(crate::identity_journal::settle(ctx))? {
+            tracing::warn!(target: "rtk_sdk", %outcome, "whether a restored block was lifted is decided later");
+        }
+        crate::blocks::tell(ctx, None)?;
     }
     Ok(true)
 }

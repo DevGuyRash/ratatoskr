@@ -1,7 +1,10 @@
 use std::io::{self, Read};
 
 use proptest::prelude::*;
-use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
+use rand_chacha::{
+    ChaCha20Rng,
+    rand_core::{CryptoRng, RngCore, SeedableRng},
+};
 use rtk_testkit::canary::{Canary, CanaryId, CanaryScanner, Encoding};
 use rtk_types::HasOutcome;
 
@@ -41,6 +44,47 @@ fn scans_stored_bytes_logs_and_outputs_without_disclosing_the_canary() {
             .to_string(),
         "target-unavailable"
     );
+}
+
+/// Draws the bytes it was given, one after another.
+struct Scripted(std::vec::IntoIter<u8>);
+
+impl RngCore for Scripted {
+    fn next_u32(&mut self) -> u32 {
+        rand_chacha::rand_core::impls::next_u32_via_fill(self)
+    }
+    fn next_u64(&mut self) -> u64 {
+        rand_chacha::rand_core::impls::next_u64_via_fill(self)
+    }
+    fn fill_bytes(&mut self, to: &mut [u8]) {
+        to.fill_with(|| self.0.next().unwrap());
+    }
+    fn try_fill_bytes(&mut self, to: &mut [u8]) -> Result<(), rand_chacha::rand_core::Error> {
+        self.fill_bytes(to);
+        Ok(())
+    }
+}
+
+impl CryptoRng for Scripted {}
+
+#[test]
+fn a_value_that_counts_up_or_down_is_drawn_again() {
+    let plain = [0x5a; 32];
+    let with = |run: [u8; 4]| {
+        let mut value = plain;
+        value[7..11].copy_from_slice(&run);
+        value
+    };
+    // `1abcdef1`, `54321` with a zero after it, and one that only comes close.
+    let refused = [
+        with([0x1a, 0xbc, 0xde, 0xf1]),
+        with([0x54, 0x32, 0x10, 0x5a]),
+    ];
+    let close = with([0x1a, 0xbc, 0xde, 0x01]);
+    let drawn = [refused[0], refused[1], close].concat();
+    let canary = Canary::generate(&mut Scripted(drawn.into_iter()));
+    let expected: String = close.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(canary.value(), expected.as_bytes());
 }
 
 #[test]

@@ -36,6 +36,7 @@ pub mod notification;
 pub(crate) mod notify;
 #[cfg(all(feature = "opaque", feature = "notify"))]
 pub(crate) use notify::saved_preferences;
+pub(crate) use recovery::DEVICE_LOSS;
 mod custodian;
 mod org_root;
 mod recovery;
@@ -90,7 +91,7 @@ impl DispatchContext {
     /// The classes in force now. A system install verifies its custodian's construction afresh
     /// (§17.5), so damage, or a repair, shows at the next question.
     pub async fn current_classes(&self) -> rtk_api::dto::ClassReport {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if let Some(CustodianPeer::Service(peer)) = &self.custodian {
             let veiled = self
                 .classes
@@ -131,6 +132,16 @@ impl DispatchContext {
             ..self.clone()
         }
     }
+    /// This context as the installation's other agent `endpoint` acts in it, with its records in
+    /// `state_dir`. All agents of an installation share its custodian, which tells them apart by
+    /// the principal that each call, cell and policy names (§4.9, §7.11).
+    pub(crate) fn acting_as(&self, endpoint: Arc<EndpointRuntime>, state_dir: PathBuf) -> Self {
+        Self {
+            endpoint: Some(endpoint),
+            state_dir,
+            ..self.clone()
+        }
+    }
     pub async fn resume_joins(&self) {
         if let Ok(endpoint) = self.endpoint() {
             self.resume_joins_of(endpoint).await;
@@ -143,6 +154,11 @@ impl DispatchContext {
             return;
         }
         let device = endpoint.device();
+        // Whoever asks, the duties are those of `endpoint`, with its own records.
+        let duties = Arc::new(match self.agents.runtime_of(endpoint.principal()).await {
+            Some((agent, state_dir)) => self.for_owned_task().acting_as(agent, state_dir),
+            None => self.for_owned_task(),
+        });
         let driver = rtk_sdk::JoinDriver::start(endpoint.endpoint().clone(), move || {
             let endpoint = endpoint.clone();
             async move {
@@ -153,11 +169,10 @@ impl DispatchContext {
             }
         });
         let links = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
-            crate::link_duties::run(Arc::new(self.for_owned_task())),
+            crate::link_duties::run(duties.clone()),
         ));
-        let reconciler = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
-            crate::reconciler::run(Arc::new(self.for_owned_task())),
-        ));
+        let reconciler =
+            tokio_util::task::AbortOnDropHandle::new(tokio::spawn(crate::reconciler::run(duties)));
         drivers.insert(
             device,
             Drivers {
@@ -192,12 +207,48 @@ pub fn domain(error: impl HasOutcome) -> Error {
             outcome: error.outcome(),
             reason,
         },
-        (None, None) => Error::refused(error.outcome(), "daemon operation"),
+        (None, None) => {
+            let outcome = error.outcome();
+            let reason = plainly(&outcome);
+            Error::refused(outcome, reason)
+        }
+    }
+}
+
+/// What a person can do about `outcome` where whoever refused said nothing more. It holds for every
+/// operation, so one that knows better says so itself.
+fn plainly(outcome: &Outcome) -> &'static str {
+    match outcome {
+        Outcome::PolicyDenied => {
+            "your rights, or the rules that apply here, do not allow this. In a space its administrators decide both, and `rtk authority get` shows what you may do there"
+        }
+        Outcome::SeparationRequired => {
+            "this takes a device of yours that your agents cannot reach: decide it there with `rtkd device confirm`. To link one, run `rtk enroll --add-device` here and `rtkd device join` on another machine of yours"
+        }
+        Outcome::NotFound => {
+            "nothing was found under what you named. Check the ID, and whether you act as the agent it belongs to (`--agent NAME`)"
+        }
+        Outcome::TargetUnavailable => {
+            "what this needs cannot be reached now. `rtk daemon status` shows whether the server is connected. Repeat this once it is"
+        }
+        Outcome::PolicyInputStale => {
+            "this device has not heard the latest from its server, and decides nothing on what may be out of date. It catches up by itself while it is connected, which `rtk daemon status` shows. Repeat this in a minute"
+        }
+        Outcome::CasConflict => {
+            "this was changed since you read it: read it again, and repeat this with what it says now"
+        }
+        Outcome::TimedOut | Outcome::OutcomeUnknown { .. } => {
+            "no answer came in time, and this may have been carried out all the same: look before you repeat it"
+        }
+        _ => "nothing more is known than this outcome",
     }
 }
 
 /// What a person is told who has no device to decide on.
-pub(crate) const NEEDS_DEVICE: &str = "You decide this on a device of yours that your agents cannot reach, and you have none. Run `rtk enroll --add-device` here and `rtkd device join` on another machine of yours, then repeat this.";
+pub(crate) const NEEDS_DEVICE: &str = "You decide this on a device of yours that your agents cannot reach, and none is known here. If you linked one just now, wait a minute and repeat this. Otherwise run `rtk enroll --add-device` here and `rtkd device join` on another machine of yours, then repeat this.";
+
+/// What whoever asks for an approval is told that too few people could give.
+pub(crate) const NO_PERSON_APPROVES: &str = "a person other than you has to approve this, an agent's approval does not count, and too few people here hold `approval:sign`: grant it to one first";
 
 /// The refusal of a decision this principal has no device to make on (PRD §20.1): it says what they
 /// need, where a proposal's ID would be one they can do nothing with.
@@ -273,12 +324,10 @@ pub async fn dispatch_with_caller(
             activated = Some(run.endpoint.principal());
             scoped.endpoint = Some(run.endpoint);
             scoped.state_dir = run.state_dir;
-            scoped.custodian = None;
             scoped.classes.enforcement = run.class.enforcement;
         } else if let Some((endpoint, state_dir)) = context.agents.endpoint(caller.token).await {
             scoped.endpoint = Some(endpoint);
             scoped.state_dir = state_dir;
-            scoped.custodian = None;
         } else if context.agents.is_managed().await && !context.agents.is_owner(caller.token).await
         {
             return Err(Error::refused(
@@ -414,7 +463,7 @@ pub async fn dispatch_with_caller(
             .map_err(domain)?;
         let decision = rtk_sdk::proposal_decision(&proposal.proposal).map_err(domain)?;
         // Recording a call starts media at this endpoint, so the call driver completes it.
-        #[cfg(all(unix, feature = "calls"))]
+        #[cfg(feature = "calls")]
         if matches!(decision, rtk_sdk::TypedDecision::CallRecording(_)) {
             return apart(move || call::dispatch(operation, request, context)).await;
         }
@@ -723,6 +772,44 @@ fn verification_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceVerificati
     }
 }
 
+/// What a server's word that it knows no such member is worth (PRD §4.6, §7.7).
+pub(crate) const ONLY_THE_SERVER_SAYS: &str = "The server answers that it knows no such space, or not this device in it. Only the server says so: this device has seen no removal that a member signed. Either the server lost its record, or you were removed and it does not show the proof, or it is lying. Ask a member of the space. Until this is settled this device still counts as a member, and nothing you write there goes out.";
+
+/// How this device was taken out of a space, with what of it is certain.
+pub(crate) fn removal_view(removal: &rtk_sdk::Removal) -> rtk_api::dto::SpaceRemoval {
+    use rtk_sdk::RemovalCause as Cause;
+    let rtk_sdk::Removal::Signed(signed) = removal else {
+        return rtk_api::dto::SpaceRemoval {
+            signed: false,
+            by: None,
+            at: None,
+            meaning: ONLY_THE_SERVER_SAYS.into(),
+        };
+    };
+    let what = match signed.cause {
+        Cause::Left => {
+            "You asked to leave this space, and a member's device signed the change that took you out."
+        }
+        Cause::Removed => {
+            "A member removed this device from the space and signed that. This device checked the signature, and that the member was allowed to."
+        }
+        Cause::OwnDevice => {
+            "Another of your devices removed this one from the space and signed that. If that was not you, check your devices."
+        }
+        Cause::Ended => {
+            "The other side left this conversation and signed that, which ends it for both."
+        }
+    };
+    rtk_api::dto::SpaceRemoval {
+        signed: true,
+        by: Some(signed.by),
+        at: Some(signed.at),
+        meaning: format!(
+            "{what} The time is the server's word. What this device received before stays readable here. To come back you need a new invitation."
+        ),
+    }
+}
+
 pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
     rtk_api::dto::SpaceView {
         label_text: info.label_text.clone(),
@@ -746,6 +833,7 @@ pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
         introductions_held: Vec::new(),
         size_buckets: info.size_buckets.clone(),
         removed: info.state == rtk_sdk::SpaceState::Removed,
+        removal: info.removal.as_ref().map(removal_view),
         closed: info.closed.map(|closed| rtk_api::dto::SpaceClosed {
             by: closed.closer,
             at: closed.at,

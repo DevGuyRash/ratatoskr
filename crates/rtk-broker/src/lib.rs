@@ -79,6 +79,7 @@ mod introduction;
 mod journal;
 mod keys;
 mod kt;
+mod lanes;
 mod launch;
 mod lease;
 mod limits;
@@ -105,11 +106,13 @@ mod raft;
 mod raft_store;
 pub mod read_claim;
 pub mod registration;
+mod reports;
 mod router;
 mod server;
 mod session;
 mod sink;
 mod space;
+mod tenure;
 pub mod wire;
 
 pub use broker::{Broker, BrokerBuilder, OperatorInclusion};
@@ -119,13 +122,14 @@ pub use directory::Directory;
 pub use error::{BrokerError, BrokerResult};
 pub use journal::{RestoreReport, ServingMode, WitnessedHeads};
 pub use keys::{BrokerKeys, export_journal_key};
-pub use kt::KtLog;
+pub use kt::{KtLog, logged_principals};
 pub use launch::{
     KT_KEY_NAME, KT_ORIGIN, launch, launch_with_enrollment, launch_with_metadata,
     operator_statement,
 };
 pub use lease::Leases;
 pub use metadata::MetadataExtension;
+pub use object_store::object_store_credentials;
 pub use peer_trust::{LogSource, PeerKt};
 pub use policy::SpacePolicy;
 pub use pool::PoolClass;
@@ -134,8 +138,9 @@ pub use push::{
 };
 pub use router::{
     AddressClass, Authority, AuthorityChange, CommittedAuthority, DeviceCodeReply,
-    DeviceCodeService, FrameService, FrameSink, LinkAnswer, LinkRequest, LinkResponse, LinkService,
-    Listing, Pending, Router, SecretRevocations, ServiceRequest,
+    DeviceCodeService, Expelled, Followed, FrameService, FrameSink, JournalPage, LinkAnswer,
+    LinkRequest, LinkResponse, LinkService, Listing, News, Pending, Router, SecretRevocations,
+    ServiceRequest,
 };
 pub use server::{EXPORTER_LABEL, PROOF_HEADER};
 pub use session::{hold_refusal, refusal, refusal_floor};

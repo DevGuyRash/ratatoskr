@@ -9,6 +9,7 @@ pub mod kt;
 pub mod pg;
 pub mod process;
 pub mod raw;
+pub mod recovery;
 pub mod release;
 
 use std::num::NonZeroUsize;
@@ -342,6 +343,42 @@ impl Pki {
             .record_handle(certificate, handle, self.now())
     }
 
+    /// `handle` is the name of `certificate`'s principal from now on, or with `Retired` no longer. The
+    /// proof shows the principal's own entry, which says so.
+    pub fn kt_named(
+        &self,
+        certificate: rtk_proto::DeviceCertificate,
+        handle: &str,
+        status: rtk_kt::HandleStatus,
+    ) -> rtk_sdk::KtProof {
+        let binding = rtk_kt::HandleBinding {
+            handle: handle.into(),
+            principal: certificate.principal,
+            status,
+            kt_position: 1,
+            forward_until: None,
+        };
+        let named = vec![rtk_kt::KtAttribute::Handle(binding)];
+        self.kt_with_attributes(certificate, named)
+    }
+    /// What this log answers over HTTPS to a request for `path` with `body`, as a broker serves it.
+    pub fn kt_answers(&self) -> impl Fn(&str, &[u8]) -> (u16, Vec<u8>) + Send + Sync + 'static {
+        let (log, clock) = (self.kt_log.clone(), self.clock.clone());
+        move |path, body| {
+            let (log, now) = (log.lock().unwrap(), clock.now());
+            if path != rtk_sdk::KT_LOOKUP_PATH {
+                return (200, log.checkpoint(now).as_bytes().to_vec());
+            }
+            let Ok(rtk_kt::LookupIdentifier::Principal(asked)) = rtk_codec::from_slice(body) else {
+                return (404, Vec::new());
+            };
+            match log.find(asked, now) {
+                Some(proof) => (200, rtk_codec::to_vec(&proof.lookup).unwrap()),
+                None => (404, Vec::new()),
+            }
+        }
+    }
+
     pub fn kt_consistency(&self, old: &rtk_kt::LogHead) -> Vec<u8> {
         self.kt_log.lock().unwrap().consistency(old)
     }
@@ -552,6 +589,70 @@ pub struct Member {
     pub seed: u64,
 }
 
+/// A device that has its keys and belongs to nobody yet.
+pub struct NewDevice {
+    pub endpoint: Endpoint,
+    pub keystore: Arc<MemoryKeyStore>,
+    dir: tempfile::TempDir,
+    db: std::path::PathBuf,
+    seed: u64,
+}
+
+impl NewDevice {
+    pub async fn create(pki: &Pki, seed: u64) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let keystore = Arc::new(MemoryKeyStore::new());
+        let db = dir.path().join("endpoint.db");
+        let store = EndpointStore::open(&db).unwrap();
+        let endpoint = Endpoint::create(store, pki.config(keystore.clone(), seed))
+            .await
+            .unwrap();
+        Self {
+            endpoint,
+            keystore,
+            dir,
+            db,
+            seed,
+        }
+    }
+
+    /// Make it a device of the principal `facts` are of, by the `certificate` that `signer` signed.
+    pub async fn install(
+        self,
+        pki: &Pki,
+        facts: PrincipalFacts,
+        certificate: Signed<rtk_proto::DeviceCertificate>,
+        signer: rtk_crypto::VerifyingKey,
+    ) -> Member {
+        let endpoint = self.endpoint;
+        let principal = certificate.statement.principal;
+        endpoint.record_principal(facts.clone()).await.unwrap();
+        endpoint
+            .install_identity(Identity {
+                certificate,
+                certificate_signer: signer,
+                credential: facts.credential.clone(),
+                authority: pki.authority_cert.clone(),
+            })
+            .await
+            .unwrap();
+        pki.install_posture(&endpoint).await;
+        configure_default_consent(pki, &endpoint, principal).await;
+        endpoint.apply_feeds(pki.feeds(1)).await.unwrap();
+        let device = endpoint.device();
+        Member {
+            endpoint,
+            principal,
+            device,
+            facts,
+            keystore: self.keystore,
+            dir: self.dir,
+            db: self.db,
+            seed: self.seed,
+        }
+    }
+}
+
 impl Member {
     /// Create a device and run the client side of enrollment: the device generates its key,
     /// proves possession for a single-use ticket, self-signs its first-device certificate, and
@@ -733,19 +834,13 @@ impl Member {
     /// the grown facts (`self.facts` afterwards) at every other member.
     pub async fn link_device(&mut self, pki: &Pki, seed: u64) -> Member {
         use rtk_proto::{Admitter, DeviceCertificate};
-        let dir = tempfile::tempdir().unwrap();
-        let keystore = Arc::new(MemoryKeyStore::new());
-        let db = dir.path().join("endpoint.db");
-        let store = EndpointStore::open(&db).unwrap();
-        let endpoint = Endpoint::create(store, pki.config(keystore.clone(), seed))
-            .await
-            .unwrap();
+        let made = NewDevice::create(pki, seed).await;
         let certificate = self
             .endpoint
             .certify_device(DeviceCertificate {
-                device: endpoint.device(),
+                device: made.endpoint.device(),
                 principal: self.principal,
-                device_key: endpoint.device_key(),
+                device_key: made.endpoint.device_key(),
                 client_class: ClientClass::Native,
                 key_custody: KeyCustody::PrincipalHeld,
                 admitted_by: Admitter::Device(self.device),
@@ -759,32 +854,15 @@ impl Member {
             signer: self.endpoint.device_key(),
         });
         facts.kt.push(pki.kt(certificate.statement.clone()));
-        endpoint.record_principal(facts.clone()).await.unwrap();
-        endpoint
-            .install_identity(Identity {
-                certificate,
-                certificate_signer: self.endpoint.device_key(),
-                credential: self.facts.credential.clone(),
-                authority: pki.authority_cert.clone(),
-            })
+        let device = made
+            .install(pki, facts, certificate, self.endpoint.device_key())
+            .await;
+        self.facts = device.facts.clone();
+        self.endpoint
+            .record_principal(self.facts.clone())
             .await
             .unwrap();
-        self.endpoint.record_principal(facts.clone()).await.unwrap();
-        self.facts = facts.clone();
-        pki.install_posture(&endpoint).await;
-        configure_default_consent(pki, &endpoint, self.principal).await;
-        endpoint.apply_feeds(pki.feeds(1)).await.unwrap();
-        let device = endpoint.device();
-        Member {
-            endpoint,
-            principal: self.principal,
-            device,
-            facts,
-            keystore,
-            dir,
-            db,
-            seed,
-        }
+        device
     }
 
     /// Reopen this member's endpoint from its database and key store (a restart). Each run of
@@ -937,7 +1015,7 @@ impl Member {
 
 /// The enrollment consent manifest: everyone is allowed every inbound action for 30 days, and an
 /// agent's operator policy names its own org.
-async fn configure_default_consent(pki: &Pki, endpoint: &Endpoint, principal: PrincipalId) {
+pub async fn configure_default_consent(pki: &Pki, endpoint: &Endpoint, principal: PrincipalId) {
     configure_first_consent(pki, endpoint, principal, None).await;
 }
 
@@ -1199,6 +1277,15 @@ pub fn false_anchor(epoch: u64) -> Vec<u8> {
     .unwrap()
 }
 
+/// Stop `client` and wait until its session has ended. The broker takes two living sessions of one
+/// device for a copied key and ends both, so nobody connects that device again before.
+pub async fn stopped(client: &BrokerClient) {
+    let mut status = client.status();
+    client.stop().await.unwrap();
+    let closed = status.wait_for(|status| matches!(status, rtk_sdk::ClientStatus::Closed));
+    tokio::time::timeout(WAIT, closed).await.unwrap().unwrap();
+}
+
 /// Create a direct space from `a` to `b` through the consent-gated join flow and return it once
 /// `b` has joined.
 pub async fn direct_space(pki: &Pki, a: &Member, a_client: &BrokerClient, b: &Member) -> SpaceId {
@@ -1216,6 +1303,36 @@ pub async fn direct_space(pki: &Pki, a: &Member, a_client: &BrokerClient, b: &Me
 
 /// Admit `b` into `space` (created by `a`).
 pub async fn join(_pki: &Pki, a: &Member, a_client: &BrokerClient, b: &Member, space: SpaceId) {
+    let admit = async |offer| a.endpoint.admit(offer).await.unwrap();
+    join_by(a, a_client, b, space, admit).await;
+}
+
+/// The same while a change of the space by `a` itself may be on its way: until `a` has applied it,
+/// it judges nobody by what the change replaces, and has to be asked again.
+pub async fn join_beside_a_change(a: &Member, a_client: &BrokerClient, b: &Member, space: SpaceId) {
+    let admit = async |offer: rtk_sdk::JoinOffer| {
+        let admitted = async {
+            loop {
+                match a.endpoint.admit(offer.clone()).await {
+                    Err(rtk_sdk::SdkError::Outcome(rtk_types::Outcome::CasConflict)) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                    admitted => break admitted.unwrap(),
+                }
+            }
+        };
+        tokio::time::timeout(WAIT, admitted).await.unwrap()
+    };
+    join_by(a, a_client, b, space, admit).await;
+}
+
+async fn join_by(
+    a: &Member,
+    a_client: &BrokerClient,
+    b: &Member,
+    space: SpaceId,
+    admit: impl AsyncFnOnce(rtk_sdk::JoinOffer) -> rtk_sdk::PendingAdmission,
+) {
     let invitation = a.endpoint.invite(space, b.principal).await.unwrap();
     let offer = match b.endpoint.consider_invitation(invitation).await.unwrap() {
         JoinDecision::Offer(offer) => *offer,
@@ -1227,7 +1344,7 @@ pub async fn join(_pki: &Pki, a: &Member, a_client: &BrokerClient, b: &Member, s
         .prepare_introductions(a_client, None, space, b.principal)
         .await
         .unwrap();
-    let pending = a.endpoint.admit(offer).await.unwrap();
+    let pending = admit(offer).await;
     a_client.wait_accepted(pending.commit, WAIT).await.unwrap();
     let welcome = a.endpoint.welcome(pending).await.unwrap();
     b.endpoint.accept_welcome(welcome).await.unwrap();
@@ -1359,6 +1476,28 @@ pub async fn confirm_airlock(
         &key,
     )
     .unwrap()
+}
+
+/// A clock that runs as the system's does, by so many milliseconds off: what another machine takes the
+/// time to be. Clones run alike.
+#[derive(Clone, Default)]
+pub struct OffClock(Arc<std::sync::atomic::AtomicI64>);
+impl OffClock {
+    pub fn new(ms: i64) -> Self {
+        let clock = Self::default();
+        clock.set(ms);
+        clock
+    }
+    pub fn set(&self, ms: i64) {
+        self.0.store(ms, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+impl Clock for OffClock {
+    fn now(&self) -> Timestamp {
+        let right = rtk_env::SystemClock.now().as_millis();
+        let off = self.0.load(std::sync::atomic::Ordering::SeqCst);
+        Timestamp::from_millis(right.checked_add_signed(off).unwrap())
+    }
 }
 
 /// A system-clock deployment.

@@ -2,7 +2,7 @@
 //! §4.2, §4.4), and the one way work runs: a transaction on the compute pool.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use rtk_crypto::{ComputePool, KeyStore, Rng, SigningKey, VerifyingKey};
 use rtk_env::Clock;
@@ -96,6 +96,21 @@ const CREATING_KEY: &str = "rtk-sdk.creating-device";
 type VerifiedEgressCache =
     BTreeMap<(SpaceId, DeviceId), ([u8; 32], rtk_labels::inventory::SequencedDeclaration)>;
 
+/// Locks by what they guard, each there while somebody holds or awaits it.
+pub(crate) type SharedLocks<K> = Mutex<BTreeMap<K, Weak<tokio::sync::Mutex<()>>>>;
+
+/// The lock of `key`, which everybody who asks for it meanwhile shares.
+pub(crate) fn shared_lock<K: Ord>(locks: &SharedLocks<K>, key: K) -> Arc<tokio::sync::Mutex<()>> {
+    let mut locks = locks.lock().unwrap_or_else(PoisonError::into_inner);
+    locks.retain(|_, lock| lock.strong_count() != 0);
+    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    lock
+}
+
 pub(crate) struct Inner {
     pub db: Db,
     pub keystore: Arc<dyn KeyStore>,
@@ -125,6 +140,8 @@ pub(crate) struct Inner {
     pub effect_locks: crate::effect::EffectLocks,
     /// One complete evidence replay per space, shared by every endpoint client.
     pub evidence_locks: crate::evidence::ReplayLocks,
+    /// One sender at a time for each commit that `commit_native_change` sends.
+    pub commit_locks: SharedLocks<crate::OutboxId>,
     /// Wake state that lasts across dispatches.
     pub wake: Mutex<crate::dispatch::WakeRuntime>,
     /// The spaces whose agent was told that they are public and has not written there since. After
@@ -317,8 +334,7 @@ pub(crate) fn supported() -> BTreeSet<CapabilityId> {
             ids.insert(def.capability_id());
         }
     }
-    // The media processes a call needs exist only on Unix.
-    #[cfg(all(unix, feature = "calls"))]
+    #[cfg(feature = "calls")]
     if let Some(def) = rtk_types::capabilities::lookup("call.sframe") {
         ids.insert(def.capability_id());
     }
@@ -613,6 +629,7 @@ impl Endpoint {
                 duplicate: std::sync::atomic::AtomicBool::new(false),
                 effect_locks: Default::default(),
                 evidence_locks: Default::default(),
+                commit_locks: Default::default(),
                 wake: Mutex::new(crate::dispatch::WakeRuntime::new(config.wake)),
                 told_public: Default::default(),
                 quorum: Default::default(),
@@ -635,7 +652,7 @@ impl Endpoint {
             .clock_ahead
             .load(std::sync::atomic::Ordering::Relaxed);
         let by = DurationMs::from_millis(ahead.unsigned_abs());
-        (by > DurationMs::from_mins(1)).then_some((by, ahead > 0))
+        (by > rtk_types::defaults::CLOCK_LEAD).then_some((by, ahead > 0))
     }
 
     /// Supply the adopted WebAuthn verifier that checks passkey assertions (§4.11). Without
@@ -727,6 +744,24 @@ impl Endpoint {
     /// The decision time now.
     pub fn now(&self) -> Timestamp {
         self.inner.clock.now()
+    }
+
+    /// Wait until this device's clock has reached `date`, from which on something counts that another
+    /// machine signed for this one. The two clocks may differ by a minute; one that is further
+    /// behind is refused, and says so.
+    pub(crate) async fn reach(&self, date: Timestamp) -> Result<()> {
+        loop {
+            let now = self.now();
+            if date <= now {
+                return Ok(());
+            }
+            if date.is_ahead_of(now) {
+                return Err(SdkError::ClocksApart);
+            }
+            // In short steps, so that a clock that is set right meanwhile is noticed.
+            let left = date.saturating_since(now).as_millis().min(500);
+            tokio::time::sleep(std::time::Duration::from_millis(left)).await;
+        }
     }
 
     /// Share the endpoint's injected clock with public service drivers, without retaining
@@ -1026,8 +1061,10 @@ impl Inner {
         crate::ledger_retention::maintain(self, self.clock.now(), &mut **rng)
     }
     pub(crate) fn transact<T>(&self, apply: impl FnOnce(&mut Ctx<'_>) -> Result<T>) -> Result<T> {
-        let now = self.clock.now();
         let mut rng = self.rng.lock().unwrap_or_else(PoisonError::into_inner);
+        // Read only once it is this transaction's turn: what the one before it stored would
+        // otherwise be dated after `now`, and fresh authority would count as stale.
+        let now = self.clock.now();
         let durable_generation = std::cell::Cell::new(None);
         let startup_change = std::cell::Cell::new(None);
         let result = self.db.txn(|tx| {

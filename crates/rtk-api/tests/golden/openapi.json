@@ -50,6 +50,23 @@
         ],
         "type": "object"
       },
+      "AcceptedRecoveryCode": {
+        "description": "A first recovery code that this installation did not make for its identity `principal`, and that\nwas accepted.",
+        "properties": {
+          "description": {
+            "description": "Which one, when, on which device, and what to do if that was somebody else, in words for a\nperson.",
+            "type": "string"
+          },
+          "principal": {
+            "$ref": "#/components/schemas/PrincipalId"
+          }
+        },
+        "required": [
+          "principal",
+          "description"
+        ],
+        "type": "object"
+      },
       "AckRequest": {
         "additionalProperties": false,
         "description": "Record an explicit member acknowledgment, or the claim that the member acted.",
@@ -1917,6 +1934,29 @@
         ],
         "type": "object"
       },
+      "BridgeDetached": {
+        "description": "A bridge attachment ended: the bridge carries nothing any more.",
+        "properties": {
+          "generation": {
+            "$ref": "#/components/schemas/Generation"
+          },
+          "seq": {
+            "$ref": "#/components/schemas/Seq"
+          },
+          "still_member": {
+            "description": "The bridge is still a member of the space and can read along: until when, and how to end that\nby hand. Absent once it is out.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "generation",
+          "seq"
+        ],
+        "type": "object"
+      },
       "BridgeLinkRequest": {
         "additionalProperties": false,
         "description": "Prepare the two-sided platform-account-linking ceremony.",
@@ -2005,6 +2045,36 @@
         ],
         "type": "object"
       },
+      "BridgeState": {
+        "description": "How far an attachment is. Only the list of whoever made it has one that does not stand in its space.",
+        "oneOf": [
+          {
+            "const": "waiting",
+            "description": "The space approved it and the bridge is invited. It has not answered yet.",
+            "type": "string"
+          },
+          {
+            "const": "admitting",
+            "description": "The bridge is being let into the space. Nothing is carried yet.",
+            "type": "string"
+          },
+          {
+            "const": "joined",
+            "description": "The bridge is in the space, and the attachment stands there.",
+            "type": "string"
+          },
+          {
+            "const": "not-joined",
+            "description": "It is over, and the bridge never joined for it.",
+            "type": "string"
+          },
+          {
+            "const": "ended",
+            "description": "It is over although nobody detached it.",
+            "type": "string"
+          }
+        ]
+      },
       "BridgeTarget": {
         "oneOf": [
           {
@@ -2069,8 +2139,19 @@
           "space": {
             "$ref": "#/components/schemas/SpaceId"
           },
+          "state": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BridgeState"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Absent in the answer of a daemon from before this field: then nothing is known of it."
+          },
           "withdrawn": {
-            "description": "Only in the list of whoever attached it: the attachment is over although nobody detached it,\nand why. `bridge.detach` takes it off the list.",
+            "description": "Why the state is `not-joined` or `ended`. `bridge.detach` takes such an attachment off the list.",
             "type": [
               "string",
               "null"
@@ -2973,6 +3054,13 @@
             ],
             "description": "Set while this device has left, muted itself or stopped serving the call and the others\nhave not been told: why not yet. The device's own media has stopped or gone silent already."
           },
+          "forwarded_by": {
+            "description": "Who runs the forwarder if the starter's daemon does not, by the starter's word. They see\nwhich devices join, their network addresses and when they send, and hear nothing.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "hidden_speaking": {
             "type": "boolean"
           },
@@ -3005,7 +3093,7 @@
           },
           "starter": {
             "$ref": "#/components/schemas/DeviceId",
-            "description": "The device that started the call; its daemon runs the forwarder."
+            "description": "The device that started the call. Its daemon runs the forwarder, or names who does."
           },
           "thread": {
             "$ref": "#/components/schemas/ThreadId"
@@ -4988,6 +5076,13 @@
       "DaemonStatus": {
         "description": "Observed role state, without process credentials.",
         "properties": {
+          "accepted_codes": {
+            "description": "Those of them that were accepted since, for good: an agent could have linked a device of its\nown and accepted one there (PRD §20.1). Absent while there are none.",
+            "items": {
+              "$ref": "#/components/schemas/AcceptedRecoveryCode"
+            },
+            "type": "array"
+          },
           "classes": {
             "$ref": "#/components/schemas/ClassReport"
           },
@@ -5006,6 +5101,13 @@
             "description": "What certifies an agent of this installation, should have been renewed by now and was not\n(PRD §4.1, §4.7). Absent while every renewal happens when it is due.",
             "items": {
               "$ref": "#/components/schemas/Expiring"
+            },
+            "type": "array"
+          },
+          "foreign_codes": {
+            "description": "First recovery codes that the identity journal of an agent of this installation names and\nthat were not made here (PRD §4.6, §7.6). `device.alerts` lists them too. Absent while there\nare none.",
+            "items": {
+              "$ref": "#/components/schemas/ForeignRecoveryCode"
             },
             "type": "array"
           },
@@ -5049,6 +5151,13 @@
             "description": "Spaces this device, restored from an older copy, has not been readmitted to yet (PRD §4.6).\nUntil each took it back, no E2/E3 work and no secret use starts in any space. A space where\nnobody readmits it, because it was removed there meanwhile or no member it knew is left, is\ngiven up with `space.leave`; its members may invite the device again.",
             "items": {
               "$ref": "#/components/schemas/SpaceId"
+            },
+            "type": "array"
+          },
+          "removals": {
+            "description": "Spaces that this device was taken out of and learned so within the last week, and those whose\nserver says so without showing a member's signature. Absent while there are none.",
+            "items": {
+              "$ref": "#/components/schemas/RemovedFrom"
             },
             "type": "array"
           },
@@ -5562,6 +5671,13 @@
       "DenialTrace": {
         "description": "Reason is present only when the underlying consent rule permits disclosure.",
         "properties": {
+          "meaning": {
+            "description": "Who answers for it, where that is not this device.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "outcome": {
             "$ref": "#/components/schemas/Outcome"
           },
@@ -8469,6 +8585,28 @@
         "required": [
           "space",
           "action"
+        ],
+        "type": "object"
+      },
+      "ForeignRecoveryCode": {
+        "description": "A first recovery code that this installation did not make for its identity `principal`.",
+        "properties": {
+          "alert": {
+            "description": "The name `device.accept-alerts` approves it by.",
+            "type": "string"
+          },
+          "description": {
+            "description": "What it is and who can do what, in words for a person.",
+            "type": "string"
+          },
+          "principal": {
+            "$ref": "#/components/schemas/PrincipalId"
+          }
+        },
+        "required": [
+          "principal",
+          "alert",
+          "description"
         ],
         "type": "object"
       },
@@ -15682,6 +15820,54 @@
         ],
         "type": "object"
       },
+      "RemoveRequest": {
+        "additionalProperties": false,
+        "description": "Remove a principal from a space, or one of its devices.",
+        "properties": {
+          "device": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeviceId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Remove this device of the principal and leave its others in, as for one that `airlock.list`\nsays is not known to have joined."
+          },
+          "principal": {
+            "$ref": "#/components/schemas/PrincipalId"
+          },
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          }
+        },
+        "required": [
+          "space",
+          "principal"
+        ],
+        "type": "object"
+      },
+      "RemovedFrom": {
+        "description": "A space this device was taken out of, or whose server says so.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "removal": {
+            "$ref": "#/components/schemas/SpaceRemoval"
+          },
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          }
+        },
+        "required": [
+          "space",
+          "name",
+          "removal"
+        ],
+        "type": "object"
+      },
       "ReplyTargetState": {
         "enum": [
           "resolved",
@@ -17098,6 +17284,79 @@
                 "anyOf": [
                   {
                     "$ref": "#/components/schemas/BlobStatus"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Reply_BridgeDetached": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/BridgeDetached"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/BridgeDetached"
                   },
                   {
                     "type": "null"
@@ -26069,6 +26328,13 @@
             },
             "type": "array"
           },
+          "threads": {
+            "description": "Threads of that space whose titles to share: the newcomers see nothing older than\nthemselves, titles included.",
+            "items": {
+              "$ref": "#/components/schemas/ThreadRequest"
+            },
+            "type": "array"
+          },
           "to": {
             "description": "The newcomers, who are members of that space.",
             "items": {
@@ -26459,6 +26725,26 @@
           },
           "reply": {
             "$ref": "#/components/schemas/Reply_BlobStatus"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
+      "Response_BridgeDetached": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_BridgeDetached"
           },
           "schema": {
             "$ref": "#/components/schemas/CapabilityId"
@@ -29063,6 +29349,11 @@
             "const": "expelled",
             "description": "Their organization expelled them.",
             "type": "string"
+          },
+          {
+            "const": "attachment-ended",
+            "description": "It is a bridge whose attachment to the space ended. It carries nothing any more, and can read\nthe space until it is out.",
+            "type": "string"
           }
         ]
       },
@@ -31245,7 +31536,7 @@
             "description": "Who ended it through the space: its administrator, or the sender on another device."
           },
           "notice": {
-            "description": "What happens to the recipient before it is asked, where that is more than the invitation.",
+            "description": "What to know about a device of the recipient that was added to the space: that it is not known\nwhether it joined, or that it refused to, and how it is taken out.",
             "type": [
               "string",
               "null"
@@ -31875,6 +32166,46 @@
         ],
         "type": "object"
       },
+      "SpaceRemoval": {
+        "description": "What this device knows of having been taken out of a space.",
+        "properties": {
+          "at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When, by the server's clock."
+          },
+          "by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PrincipalId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Who removed it, or ended the space by leaving. Nobody is named where only the server speaks."
+          },
+          "meaning": {
+            "description": "What happened, what of it is certain, and what a person can do, in words.",
+            "type": "string"
+          },
+          "signed": {
+            "description": "Whether a member signed it and this device checked that. Otherwise only the server says so,\nand this device still counts as a member.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "signed",
+          "meaning"
+        ],
+        "type": "object"
+      },
       "SpaceRequest": {
         "additionalProperties": false,
         "properties": {
@@ -32151,7 +32482,7 @@
           },
           "leaving": {
             "default": [],
-            "description": "Who was revoked and is still a member (PRD §4.7). A member who may remove them does so by\nitself once its daemon is online. Until then nobody who never met them can join. Empty in\nthe answer to a change of the space.",
+            "description": "Who has to leave and is still a member: whoever was revoked (PRD §4.7), and a bridge whose\nattachment ended (§17.6), if this device was there when that let it in. A member who may\nremove them does so by itself once its daemon is online, and a bridge only where it was there\ntoo. Until then nobody who never met somebody revoked can join. Empty in\nthe answer to a change of the space.",
             "items": {
               "$ref": "#/components/schemas/RevokedMember"
             },
@@ -32162,6 +32493,17 @@
           },
           "policy_generation": {
             "$ref": "#/components/schemas/Generation"
+          },
+          "removal": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SpaceRemoval"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How this device was taken out of the space, or that the server says so."
           },
           "removed": {
             "description": "Whether this member was removed. It sends and receives nothing there any more.",
@@ -32771,6 +33113,7 @@
             "$ref": "#/components/schemas/ThreadId"
           },
           "title": {
+            "description": "Empty for a thread this member knows only by its messages: it was named before the member\njoined, or its title burned.",
             "type": "string"
           }
         },
@@ -38412,7 +38755,7 @@
                 "schema": {
                   "allOf": [
                     {
-                      "$ref": "#/components/schemas/Response_Committed"
+                      "$ref": "#/components/schemas/Response_BridgeDetached"
                     },
                     {
                       "properties": {
@@ -38484,7 +38827,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.bridge.detach/2"
+                          "const": "cli.json.bridge.detach/3"
                         }
                       }
                     }
@@ -38507,9 +38850,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Detach a bridge journal-first: one of your own, or any as a space administrator.",
+        "summary": "Detach a bridge journal-first: one of your own, or any as a space administrator. The bridge is also taken out of the space, and the reply says if it is still in it.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.bridge.detach/2",
+        "x-rtk-json-capability": "cli.json.bridge.detach/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
@@ -40500,7 +40843,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.end/7"
+                          "const": "cli.json.call.end/8"
                         }
                       }
                     }
@@ -40525,7 +40868,7 @@
         },
         "summary": "End the announced call for everyone: its starter and a space administrator may, and any participant or call starter once the call's own starter no longer answers; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.end/7",
+        "x-rtk-json-capability": "cli.json.call.end/8",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -40652,7 +40995,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.join/7"
+                          "const": "cli.json.call.join/8"
                         }
                       }
                     }
@@ -40677,7 +41020,7 @@
         },
         "summary": "Join the announced call as an authorized participant; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.join/7",
+        "x-rtk-json-capability": "cli.json.call.join/8",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -40804,7 +41147,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.leave/7"
+                          "const": "cli.json.call.leave/8"
                         }
                       }
                     }
@@ -40829,7 +41172,7 @@
         },
         "summary": "Leave the announced call: this device's media stops at once, and the others are told as soon as they can be; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.leave/7",
+        "x-rtk-json-capability": "cli.json.call.leave/8",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -40956,7 +41299,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.list/2"
+                          "const": "cli.json.call.list/3"
                         }
                       }
                     }
@@ -40981,7 +41324,7 @@
         },
         "summary": "List the calls running in the caller's spaces, each with the announcement the other call operations take; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.list/2",
+        "x-rtk-json-capability": "cli.json.call.list/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -41100,7 +41443,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.media_status/2"
+                          "const": "cli.json.call.media_status/3"
                         }
                       }
                     }
@@ -41125,7 +41468,7 @@
         },
         "summary": "Read a call, this endpoint's media connection, whether its voice is sent, and the participant cap; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.media_status/2",
+        "x-rtk-json-capability": "cli.json.call.media_status/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -41244,7 +41587,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.mute/7"
+                          "const": "cli.json.call.mute/8"
                         }
                       }
                     }
@@ -41269,7 +41612,7 @@
         },
         "summary": "Mute or unmute a participant under moderation policy; muting this device silences it at once; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.mute/7",
+        "x-rtk-json-capability": "cli.json.call.mute/8",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -41697,7 +42040,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.start/7"
+                          "const": "cli.json.call.start/8"
                         }
                       }
                     }
@@ -41722,7 +42065,7 @@
         },
         "summary": "Start an MLS-keyed call with the selected speaking policy, optionally waking whom it is for; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.start/7",
+        "x-rtk-json-capability": "cli.json.call.start/8",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -48539,6 +48882,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "epoch-stale",
           "failed",
           "fenced",
           "handle-retired",
@@ -48692,6 +49036,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "epoch-stale",
           "failed",
           "fenced",
           "handle-retired",
@@ -48989,6 +49334,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "epoch-stale",
           "failed",
           "fenced",
           "handle-retired",
@@ -69170,6 +69516,8 @@
         "x-rtk-json-capability": "cli.json.secret.use/2",
         "x-rtk-outcome-families": [
           "bound-violated",
+          "budget-denied",
+          "budget-unboundable",
           "capability-absent",
           "capability-withdrawn",
           "cas-conflict",
@@ -69483,6 +69831,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "epoch-stale",
           "failed",
           "fenced",
           "handle-retired",
@@ -71800,7 +72149,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/MemberRequest"
+                "$ref": "#/components/schemas/RemoveRequest"
               }
             }
           },
@@ -71885,7 +72234,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.remove/3"
+                          "const": "cli.json.space.remove/4"
                         }
                       }
                     }
@@ -71908,9 +72257,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Remove a principal under membership policy. It ends the principal's invitations and approved requests; the secrets it shared there end for everybody; there is no ban, so a rule set with space.auto_admit that covers its org lets it in again, and the reply says so.",
+        "summary": "Remove a principal under membership policy, or only the one device of it that `device` names. It ends the principal's invitations and approved requests; the secrets it shared there end for everybody; there is no ban, so a rule set with space.auto_admit that covers its org lets it in again, and the reply says so.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.remove/3",
+        "x-rtk-json-capability": "cli.json.space.remove/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -71920,6 +72269,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "epoch-stale",
           "failed",
           "fenced",
           "handle-retired",
@@ -72219,6 +72569,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "epoch-stale",
           "failed",
           "fenced",
           "handle-retired",

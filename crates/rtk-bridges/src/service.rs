@@ -2,8 +2,9 @@
 //!
 //! Each round serves the admission handoffs of the spaces its operator names, adopts newly
 //! announced attachments, and for each attachment mirrors outbound, takes inbound events and
-//! answers the dialogue of its members and the requests of platform users to start talking. A fault in any one step is recorded in the round's
-//! report and never stops another step, another attachment or the next round.
+//! answers the dialogue of its members and the requests of platform users to start talking. It leaves
+//! the spaces where its attachment ended. A fault in any one step is recorded in the round's report
+//! and never stops another step, another attachment or the next round.
 use crate::Result;
 use crate::bridge::{Adoption, Bridge, Handoffs};
 use crate::dialogue::DialogueReport;
@@ -46,6 +47,8 @@ pub struct Round {
     /// Files kept for a provider to fetch, of which those that ended are dropped.
     pub media: Result<()>,
     pub attachments: Vec<AttachmentRound>,
+    /// The spaces this bridge is leaving because its attachment there ended.
+    pub left: Vec<(SpaceId, Result<bool>)>,
 }
 
 impl<T: PlatformTransport, S: InboundSource, F: AttachmentSource> Service<T, S, F> {
@@ -73,6 +76,7 @@ impl<T: PlatformTransport, S: InboundSource, F: AttachmentSource> Service<T, S, 
             adopted: Ok(Vec::new()),
             media: Ok(()),
             attachments: Vec::new(),
+            left: Vec::new(),
         };
         for space in &self.spaces {
             round
@@ -88,9 +92,13 @@ impl<T: PlatformTransport, S: InboundSource, F: AttachmentSource> Service<T, S, 
         // One platform connection serves every attachment, so one of them reads it for all: the
         // attachment itself while there is one, and otherwise a pair a platform user started.
         let reader = self.reader(&attachments).await;
+        let mut spaces: std::collections::BTreeSet<_> = self.spaces.iter().copied().collect();
         for id in attachments {
             let registration = match self.bridge.registration(id).await {
-                Ok(registration) => registration,
+                Ok(registration) => {
+                    spaces.insert(registration.config().space);
+                    registration
+                }
                 Err(error) => {
                     round.attachments.push(AttachmentRound {
                         registration: id,
@@ -135,6 +143,10 @@ impl<T: PlatformTransport, S: InboundSource, F: AttachmentSource> Service<T, S, 
                 dialogue,
                 starts,
             });
+        }
+        for space in spaces {
+            let left = self.bridge.leave_where_ended(space).await;
+            round.left.push((space, left));
         }
         round
     }

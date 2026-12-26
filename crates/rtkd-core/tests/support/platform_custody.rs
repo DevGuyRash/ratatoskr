@@ -64,6 +64,15 @@ impl Custody {
         ca: &rtk_testkit::TestCa,
         origins: &[String],
     ) -> Self {
+        Self::with_cells(class, ca, origins, CellBackend::Unavailable).await
+    }
+    /// The same, running veiled uses in `cells`.
+    pub async fn with_cells(
+        class: CustodianClass,
+        ca: &rtk_testkit::TestCa,
+        origins: &[String],
+        cells: CellBackend,
+    ) -> Self {
         let dir = rtk_testkit::private_tempdir().unwrap();
         let clock: Arc<dyn rtk_env::Clock> = Arc::new(rtk_env::SystemClock);
         let mut policy = rtk_net::NetworkPolicy::default();
@@ -114,7 +123,7 @@ impl Custody {
                     "linux-system: separate custodian service user".into()
                 }],
             },
-            cells: CellBackend::Unavailable,
+            cells,
             rng: Box::new(OsRng),
             gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
             // A platform credential's adapter is listed as reviewed, so its class is MRA-3. A
@@ -248,6 +257,27 @@ impl Custody {
         value: &[u8],
         clauses: Vec<UseClause>,
     ) -> SecretHandleId {
+        let budget = BudgetPolicy {
+            carry: None,
+            mode: BudgetMode::None,
+            count: None,
+            slices: vec![],
+        };
+        self.budgeted(state, owner, space, kind, value, clauses, budget)
+            .await
+    }
+    /// The same, of which `budget` allows so many uses.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn budgeted(
+        &self,
+        state: &Path,
+        owner: &super::sdk::Member,
+        space: SpaceId,
+        kind: SecretKind,
+        value: &[u8],
+        clauses: Vec<UseClause>,
+        budget: BudgetPolicy,
+    ) -> SecretHandleId {
         let now = rtk_env::Clock::now(&rtk_env::SystemClock);
         let identity = self.custodian.identity();
         let random = || {
@@ -288,12 +318,7 @@ impl Custody {
             uses: clauses,
             relay: None,
             depth: 0,
-            budget: BudgetPolicy {
-                carry: None,
-                mode: BudgetMode::None,
-                count: None,
-                slices: vec![],
-            },
+            budget,
             expires: now.saturating_add(DurationMs::from_hours(12)),
             reveal: Reveal::Never,
             acknowledgments: Acknowledgments {
@@ -530,7 +555,8 @@ fn record(
         revealed: Option<SecretEnvelope>,
         pending_ledger: Option<Signed<rtk_custodian::UseLedgerEntry>>,
         revealed_at: Option<rtk_types::Seq>,
-        // A record is read only as it is written, so every field of it is here, the empty ones too.
+        // A record is read only as it is written: with every field the first release had, the empty
+        // ones too, and without an empty one that is newer.
         signers: Vec<()>,
         recipients: Vec<CustodianRecipient>,
         authority: Option<Signed<rtk_proto::SecretAuthority>>,
@@ -538,7 +564,6 @@ fn record(
         replaced: bool,
         outbox: Option<()>,
         held: bool,
-        exchanging: Option<()>,
     }
     const WRAP: &str = "rtkd.secret-policy-wrap";
     let authority = state.join("secret-authority");
@@ -594,9 +619,8 @@ fn record(
         replaces: None,
         replaced: false,
         outbox: None,
-        // The custodian activated it above.
-        held: true,
-        exchanging: None,
+        // The custodian activated it above and takes it in at its first use.
+        held: false,
     };
     let directory = state.join("secret-policies");
     rtk_ipc::ensure_secure_socket_dir(&directory).unwrap();

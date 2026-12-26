@@ -5,7 +5,7 @@
 //! The endpoint process never loads extension code. It authorizes, declares and records; the
 //! child meters and executes.
 use super::catalog::{Catalog, PinnedPackage, grant_name};
-use super::effect::{Admitted, AdmittedGrant, perform};
+use super::effect::{Admitted, AdmittedGrant, looked_up, perform};
 use crate::{
     Error, Result,
     process::ProcessRole,
@@ -770,9 +770,15 @@ impl Extensions {
             .await
             .map_err(domain)?
             .ok_or_else(|| Error::refused(Outcome::NotAdmitted, "extension request"))?;
-        if current
-            .claim
-            .is_none_or(|claim| claim.0 != endpoint.device())
+        // A request that is invoked again, to finish an effect left open, may find its own claim
+        // lapsed: nothing could be recorded under that one.
+        let lapsed = current
+            .claim_expires_at
+            .is_none_or(|until| until <= endpoint.now());
+        if lapsed
+            || current
+                .claim
+                .is_none_or(|claim| claim.0 != endpoint.device())
         {
             let generation = current
                 .claim
@@ -806,10 +812,7 @@ impl Extensions {
                 operation: operation.clone(),
             },
             message: held.message,
-            class: descriptor.effective_class(),
-            stance: descriptor.effective_stance(),
-            duplicate_tolerant: descriptor.duplicate_tolerant,
-            completion: descriptor.completion.clone(),
+            operation: descriptor,
             grants: grants
                 .iter()
                 .map(|granted| AdmittedGrant {
@@ -1486,6 +1489,25 @@ impl Extensions {
             .await?;
         }
         Ok(unfinished)
+    }
+
+    /// The provisioned operation `name`, if its outcomes can be looked up.
+    pub(crate) fn e2_operation(&self, name: &str) -> Option<&rtk_wasm::OperationDescriptor> {
+        let name: rtk_types::ExtensionKind = name.parse().ok()?;
+        let module = self.catalog.initial(name.namespace())?;
+        let operation = module.package.manifest.operation(&name).ok()?;
+        operation.outcome_lookup.is_some().then_some(operation)
+    }
+
+    /// What the system that `operation` calls shows of the call made under `permit`, asked by its
+    /// key alone. It is the daemon's question about its own attempt: the extension takes no part,
+    /// and needs neither to run nor to be installed any more.
+    pub(crate) async fn looked_up(
+        &self,
+        operation: &rtk_wasm::OperationDescriptor,
+        permit: &rtk_sdk::EffectPermit,
+    ) -> Option<rtk_sdk::Shown> {
+        looked_up(&self.network, operation, permit).await
     }
 
     /// Stop every instance and retire what it declared. A declaration that cannot be retired

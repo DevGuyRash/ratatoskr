@@ -157,6 +157,8 @@ interprocess = { version = "2.4.11", default-features = false, features = ["toki
 windows-registry = { version = "0.6.1", default-features = false, features = ["std"] }
 rustc-demangle = { version = "0.1.28", default-features = false }
 windows-permissions = { version = "0.2.4", default-features = false }
+windows-dpapi = { version = "0.2.0", default-features = false }
+windows-service = { version = "0.8.1", default-features = false }
 windows-sys = { version = "0.61.2", default-features = false, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 widestring = { version = "1.2.1", default-features = false, features = ["alloc"] }
 nix = { version = "0.30", default-features = false, features = ["user", "socket"] }

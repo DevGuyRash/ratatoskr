@@ -169,6 +169,45 @@ impl MachineKey {
             Err(error) => Err(error),
         }
     }
+
+    /// As [`Self::load_or_create`], with the key in the file under this account's own data
+    /// protection (`CryptProtectData`, §17.5): whoever gets the file without being able to act as
+    /// the account cannot open it. For an account that has no password somebody could reset,
+    /// because a reset takes the protection's keys with it.
+    #[cfg(windows)]
+    pub fn load_or_create_protected(path: &Path) -> Result<Self, KeyStoreError> {
+        use windows_dpapi::{Scope, decrypt_data, encrypt_data};
+        const PURPOSE: Option<&[u8]> = Some(b"ratatoskr.machine-key");
+        // More than any protected form of 32 bytes.
+        const LIMIT: u64 = 4096;
+        let refused = |_| {
+            KeyStoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "this account's data protection refused the machine key",
+            ))
+        };
+        private_files_supported(path)?;
+        let mut key = Zeroizing::new([0u8; 32]);
+        match open_private(path) {
+            Ok(file) => {
+                let mut held = Vec::new();
+                file.take(LIMIT).read_to_end(&mut held)?;
+                let opened =
+                    Zeroizing::new(decrypt_data(&held, Scope::User, PURPOSE).map_err(refused)?);
+                if opened.len() != key.len() {
+                    return Err(KeyStoreError::Malformed);
+                }
+                key.copy_from_slice(&opened);
+            }
+            Err(KeyStoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                OsRng.fill_bytes(key.as_mut());
+                let held = encrypt_data(key.as_ref(), Scope::User, PURPOSE).map_err(refused)?;
+                write_atomically(path, &held)?;
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(MachineKey(key))
+    }
 }
 
 /// The secret a key file is wrapped under.
@@ -211,8 +250,19 @@ pub struct FileKeyStore {
     machine_binding: [u8; 32],
     wrap_key: AeadKey,
     state: Mutex<State>,
-    /// The exclusive lock on `<path>.lock`, released when the store is dropped.
-    _lock: File,
+    _lock: StoreLock,
+}
+
+/// The exclusive lock on `<path>.lock`, released when the store is dropped. Closing the file alone
+/// would not do: a program that another thread starts meanwhile has every open file of this
+/// process until it execs, and would hold the lock for nobody.
+struct StoreLock(File);
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        // What fails here leaves the lock to the closing of the file.
+        let _ = self.0.unlock();
+    }
 }
 
 impl FileKeyStore {
@@ -424,7 +474,7 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// Take the exclusive lock on `<path>.lock` for one store's lifetime.
-fn lock_file(path: &Path) -> Result<File, KeyStoreError> {
+fn lock_file(path: &Path) -> Result<StoreLock, KeyStoreError> {
     #[cfg(windows)]
     let file = crate::private_fs::lock_file(sibling(path, LOCK_SUFFIX))?;
     #[cfg(not(windows))]
@@ -436,7 +486,7 @@ fn lock_file(path: &Path) -> Result<File, KeyStoreError> {
     #[cfg(unix)]
     crate::private_fs::check_key(&file)?;
     match file.try_lock() {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(StoreLock(file)),
         Err(TryLockError::WouldBlock) => Err(KeyStoreError::InUse),
         Err(TryLockError::Error(error)) => Err(error.into()),
     }

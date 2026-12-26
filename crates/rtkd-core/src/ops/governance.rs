@@ -13,6 +13,7 @@ fn statement_matches(operation: OperationId, body: &rtk_proto::ControllerStateme
             OperationId::ConsentLoosen,
             ControllerStatementBody::ConsentLoosen(_)
                 | ControllerStatementBody::DerivativeLoosen { .. }
+                | ControllerStatementBody::MentionPull { .. }
         ) | (
             OperationId::ConsentReplace,
             ControllerStatementBody::ConsentReplace(_)
@@ -223,7 +224,7 @@ pub(super) async fn dispatch(
                             operation,
                             outcome,
                             None,
-                            Some(super::request::GAP_DECISION),
+                            Some(super::request::OWN_DEVICE_DECIDES),
                         ),
                         Outcome::PolicyInputStale => Err(Error::refused(
                             Outcome::PolicyInputStale,
@@ -282,11 +283,21 @@ pub(super) async fn dispatch(
             // Codes were compared with a device that redeemed a join link or asked to join: its
             // admission runs in the exchange that opened with it (§13.8, §13.9).
             if let rtk_sdk::TypedDecision::Admission(_) = decision {
-                endpoint
+                let confirmed = endpoint
                     .endpoint()
                     .confirm_redemption(input.proposal, confirmation)
-                    .await
-                    .map_err(domain)?;
+                    .await;
+                if let Err(error) = confirmed {
+                    return match error.outcome() {
+                        outcome @ Outcome::SeparationRequired => crate::api::reported(
+                            operation,
+                            outcome,
+                            None,
+                            Some(super::request::OWN_DEVICE_DECIDES),
+                        ),
+                        _ => Err(domain(error)),
+                    };
+                }
                 context
                     .changes
                     .send_modify(|value| *value = value.wrapping_add(1));
@@ -604,14 +615,9 @@ pub(super) async fn dispatch(
             if !statement_matches(operation, &statement.statement.body) {
                 return crate::api::reported(operation, Outcome::Malformed, None, None);
             }
-            // What others may derive in one space is decided in the order of that space.
-            if matches!(
-                statement.statement.body,
-                rtk_proto::ControllerStatementBody::DerivativeLoosen { .. }
-            ) {
-                crate::consent::publish_widening(&endpoint, statement).await?;
-                let said = Some(crate::consent::WIDENED);
-                return crate::api::reported(operation, Outcome::DurablyQueued, None, said);
+            if crate::consent::decided_here(&statement.statement.body) {
+                let said = crate::consent::loosen(&endpoint, statement).await?;
+                return crate::api::reported(operation, Outcome::DurablyQueued, None, Some(said));
             }
             let sdk = endpoint.endpoint();
             let lifts = sdk.denials_lifted(&statement).await.map_err(domain)?;

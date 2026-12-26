@@ -57,17 +57,63 @@ const ADMISSION: &str = "recovery-admission.rce";
 /// How long a person has to find and type a code.
 pub(crate) const PERSON: Duration = Duration::from_secs(15 * 60);
 
-/// What a person reads where the code of their identity is not kept on this device.
-const CODE_EXISTS: &str = "This identity already has a recovery code: the one that was written down last. It is not kept on this device, so it cannot be shown here.";
 const NO_CODE: &str = "This identity has no recovery code, and none can be made any more. Keep at least one of its devices: if all are lost, only whoever runs its organization can issue it anew.";
+const UNREAD: &str = "This device could not read the journal of this identity from its server, which may be out of reach now. So it cannot tell whether a recovery code was made before, and makes none. Nothing was changed. Check that the server runs and that this computer reaches it, and run this command again.";
+/// The proposal to hand over the recovery code of this device's principal, which is made now where
+/// there is none ([`rtk_sdk::Endpoint::prepare_recovery_handoff`]). The journal is read before one is
+/// made: a device restored from an older backup does not know the code it made since, and a second
+/// one would never count (§4.6).
+pub(crate) async fn prepare_handoff(
+    runtime: &EndpointRuntime,
+) -> Result<Option<rtk_types::ProposalId>> {
+    let endpoint = runtime.endpoint();
+    let facts = endpoint.identity_facts(runtime.principal()).await;
+    let facts = facts.map_err(domain)?;
+    if facts.recovery_key.is_none() && facts.chain.len() == 1 {
+        match runtime.sequencer().await {
+            Ok(client) => {
+                let read = endpoint.sync_identity(&client).await;
+                read.map_err(|error| crate::endpoint::assembly(error, UNREAD))?;
+            }
+            // A device that never read its journal has not been at a server yet, so there is none.
+            Err(_) if endpoint.identity_journal_through().await.map_err(domain)? == 0 => {}
+            Err(error) => return Err(crate::endpoint::assembly(error, UNREAD)),
+        }
+    }
+    let proposal = endpoint.prepare_recovery_handoff().await;
+    proposal.map_err(|error| crate::endpoint::assembly(error, "recovery proposal"))
+}
+/// What a person reads about a first code that counts and that nobody confirmed (§4.6).
+pub(crate) fn unconfirmed(code: &rtk_kt::MonitorAlert) -> String {
+    format!(
+        "The identity journal names a {}.",
+        rtk_sdk::describe_alert(code)
+    )
+}
 /// Why this device has no recovery code to hand over.
 pub(crate) async fn no_handoff(endpoint: &rtk_sdk::Endpoint) -> Result<String> {
-    Ok(if endpoint.is_recoverable().await.map_err(domain)? {
-        CODE_EXISTS
-    } else {
-        NO_CODE
+    if let Some(code) = endpoint.foreign_first_code().await.map_err(domain)? {
+        return Ok(unconfirmed(&code));
     }
-    .to_owned())
+    if !endpoint.is_recoverable().await.map_err(domain)? {
+        return Ok(NO_CODE.to_owned());
+    }
+    let recorded = endpoint.recovery_code_recorded().await.map_err(domain)?;
+    let which = recorded.map_or_else(String::new, |(key, at)| {
+        format!(
+            " The server recorded it at {}. `rtkd device check-code --key {}`, on a computer of your own where no agent runs, says whether the code on your paper is this one.",
+            at.rfc3339(),
+            data_encoding::HEXLOWER.encode(&key.to_bytes())
+        )
+    });
+    let accepted = endpoint.accepted_first_codes().await.map_err(domain)?;
+    let accepted: String = accepted
+        .iter()
+        .map(|code| format!(" {}", code.describe()))
+        .collect();
+    Ok(format!(
+        "This identity already has a recovery code. It is not kept on this device, so it cannot be shown here.{which} If nobody has it on paper, losing every device means a new identity from your organization.{accepted}"
+    ))
 }
 /// Whether the recovery code brings back a lost device that decides for a person (§12.9). Without
 /// it, a recovery brings a device and never a controller.
@@ -268,7 +314,7 @@ pub(crate) fn backup_key_name(key: &X25519Public) -> String {
 }
 
 /// What [`backup_key`] printed, in a file.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) fn printed_backup_key(text: &[u8]) -> Result<Signed<BackupKeyBinding>> {
     printed(text, "recovery_key", "backup key")
 }
@@ -294,7 +340,7 @@ fn said_of_backups(principal: PrincipalId, code: &RecoveryCode) -> Result<serde_
     Ok(serde_json::json!({
         "recovery_key": text(&binding)?,
         "name": backup_key_name(&binding.statement.key),
-        "note": "So that this code opens your backups, give `recovery_key` once to `rtk backup create --recovery-key`. It opens nothing. Whoever installed a service as root gives it this text in a file and compares the name.",
+        "note": "So that this code opens your backups, give `recovery_key` once to `rtk backup create --recovery-key`. It opens nothing. Whoever administers an installed service gives it this text in a file and compares the name.",
     }))
 }
 
@@ -371,6 +417,22 @@ pub async fn open_backup(backup: &Path, key_file: &Path) -> Result<()> {
     }))
 }
 
+/// Say whether the code a person types is the one with `key`, as an alert or a note names it. The
+/// code is kept nowhere.
+pub async fn check_code(key: &str) -> Result<()> {
+    let key = data_encoding::HEXLOWER_PERMISSIVE
+        .decode(key.trim().as_bytes())
+        .ok()
+        .and_then(|bytes| VerifyingKey::from_bytes(&bytes.try_into().ok()?).ok())
+        .ok_or_else(|| Error::malformed("key of a recovery code"))?;
+    eprintln!(
+        "rtkd: type the recovery code from your paper. It stays visible in this terminal: clear it and its scrollback afterwards"
+    );
+    let code = typed_code(&mut DeviceInput::stdin()).await?;
+    let code = RecoveryCode::from_bytes(code.as_ref()).map_err(domain)?;
+    print(&serde_json::json!({ "same_code": code.verifying_key() == key }))
+}
+
 /// The code the person types now.
 pub(crate) async fn typed_code(input: &mut DeviceInput) -> Result<Zeroizing<[u8; CODE_BYTES]>> {
     let line = input.text_within(256, "recovery code", PERSON).await?;
@@ -438,18 +500,6 @@ fn handed_over(
         signature: old.sign(&rotation).map_err(domain)?,
         statement: rotation,
     })
-}
-
-/// Refuse a change of the code where whoever admits a recovered device would not learn of it: the
-/// broker takes the old code no more then, and that authority not the new one.
-pub(crate) async fn require_changeable(runtime: &EndpointRuntime) -> Result<()> {
-    if crate::roles::enrollment::separate_authority(runtime).await? {
-        return Err(Error::refused(
-            Outcome::CapabilityAbsent,
-            "your organization runs its own authority service, which would not learn of a new recovery code: the one you have goes on counting",
-        ));
-    }
-    Ok(())
 }
 
 /// Replace the code while the person still has it and their devices (§4.6, §4.11). The daemon's
@@ -762,10 +812,7 @@ pub async fn finish(state: &Path) -> Result<()> {
     // A run that was cut off after this step finds the identity installed, and goes on.
     let identity = match endpoint.identity().await {
         Ok(identity) if identity.certificate == recovered.approval.certificate => identity,
-        _ => endpoint
-            .install_link(recovered.approval)
-            .await
-            .map_err(domain)?,
+        _ => crate::identity::install_link(endpoint, recovered.approval).await?,
     };
     runtime.save_bootstrap(identity)?;
     endpoint

@@ -3,9 +3,24 @@
 //! for passing the facts on; they prove themselves against the pinned org root and KT log.
 
 mod common;
+#[path = "../../rtk-bridges/tests/support/deployment.rs"]
+mod deployment;
+mod enrollment {
+    //! What the deployment enrolls its members with.
+    use super::common::{Member, Pki};
+    pub async fn enroll_custody(
+        pki: &Pki,
+        seed: u64,
+        kind: rtk_proto::PrincipalKind,
+        custody: rtk_types::KeyCustody,
+    ) -> Member {
+        Member::enroll_with_custody(pki, seed, kind, pki.feeds(1), custody).await
+    }
+}
 #[path = "common/world.rs"]
 mod world;
 
+use common as sdk;
 use common::{Member, WAIT, eventually, introduce, join};
 use rtk_policy::SpaceTemplate;
 use rtk_proto::{Payload, PrincipalKind};
@@ -307,14 +322,14 @@ async fn a_strangers_card_counts_only_with_its_devices_in_the_log() {
 /// never met them from joining, and nobody takes the removed device for one of the fourth's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_member_closes_a_space_to_people_who_never_met_it() {
-    let pki = common::system_pki();
-    let broker = pki.sqlite_broker();
-    let alice = Member::enroll(&pki, 9781, PrincipalKind::Human).await;
-    let bob = Member::enroll(&pki, 9782, PrincipalKind::Human).await;
-    let mut dave = Member::enroll(&pki, 9783, PrincipalKind::Human).await;
-    let carol = Member::enroll(&pki, 9784, PrincipalKind::Human).await;
-    let erin = Member::enroll(&pki, 9785, PrincipalKind::Human).await;
-    let frank = Member::enroll(&pki, 9786, PrincipalKind::Human).await;
+    let world = deployment::Deployment::start().await;
+    let pki = &world.pki;
+    let human = |seed| {
+        let custody = rtk_types::KeyCustody::PrincipalHeld;
+        world.member(seed, PrincipalKind::Human, custody)
+    };
+    let (alice, bob, carol) = (human(9781).await, human(9782).await, human(9784).await);
+    let (mut dave, erin, frank) = (human(9783).await, human(9785).await, human(9786).await);
     let runs_out = pki
         .now()
         .saturating_add(rtk_types::DurationMs::from_secs(20));
@@ -326,11 +341,11 @@ async fn no_member_closes_a_space_to_people_who_never_met_it() {
     introduce(&alice, &erin).await;
     introduce(&alice, &frank).await;
     introduce(&bob, &carol).await;
+    let a = world.client(&alice).await;
     let mut clients = Vec::new();
-    // Whoever joins has to hear the space, or its join never ends.
-    for member in [&alice, &bob, &dave, &carol, &erin, &frank] {
-        let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
-        client.connected(WAIT).await.unwrap();
+    for member in [&bob, &carol, &dave, &erin, &frank] {
+        let client = world.client(member).await;
+        client.flush();
         clients.push(client);
     }
     let space = alice
@@ -338,12 +353,25 @@ async fn no_member_closes_a_space_to_people_who_never_met_it() {
         .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
         .await
         .unwrap();
-    join(&pki, &alice, &clients[0], &bob, space).await;
+    world.publish(&alice, &a, space).await;
+    world.join(&alice, &a, &bob, space).await;
     for member in [&dave, &erin, &frank] {
-        join(&pki, &alice, &clients[0], member, space).await;
+        world.join(&alice, &a, member, space).await;
     }
     eventually(&bob.endpoint, || async {
         bob.endpoint.space_info(space).await.unwrap().members.len() == 5
+    })
+    .await;
+    // Whoever brings somebody in holds `invite` (§4.3); a member of a team does not by itself.
+    let rights = ["read", "send", "invite"].map(|right| rtk_policy::Right::new(right).unwrap());
+    let given = alice
+        .endpoint
+        .extend_authority(&a, space, bob.principal, rights.into())
+        .await
+        .unwrap();
+    let given = a.wait_accepted(given, WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= given
     })
     .await;
 
@@ -428,7 +456,26 @@ async fn no_member_closes_a_space_to_people_who_never_met_it() {
     }
 
     common::confirm_growth(&bob, space).await;
-    join(&pki, &bob, &clients[1], &carol, space).await;
+    // Carol's device publishes how she is reached. She never met Alice, who signed what the space is:
+    // an invitation that goes through the broker brings Alice's card along.
+    let published = carol.endpoint.drive_introductions(&clients[1], None).await;
+    published.unwrap();
+    let invited = bob
+        .endpoint
+        .invite_member(space, carol.principal, None)
+        .await;
+    invited.unwrap();
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while carol.endpoint.create_space_locator(space).await.is_err() {
+        let asked = bob.endpoint.drive_introductions(&clients[0], None).await;
+        let answered = carol.endpoint.drive_introductions(&clients[1], None).await;
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "she is not in: {asked:?}, {answered:?}, {:?}",
+            bob.endpoint.sent_introductions().await
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     for member in [&alice, &dave, &erin, &frank] {
         let known = carol.endpoint.identity_facts(member.principal).await;
         assert_eq!(known.unwrap().chain, member.facts.chain);
@@ -442,8 +489,11 @@ async fn no_member_closes_a_space_to_people_who_never_met_it() {
             .unwrap()
             .is_empty()
     );
-    says(&carol, &clients[3], space, &alice, "from the newcomer").await;
-    says(&alice, &clients[0], space, &carol, "from a member").await;
+    says(&carol, &clients[1], space, &alice, "from the newcomer").await;
+    says(&alice, &a, space, &carol, "from a member").await;
+    for client in clients.into_iter().chain([a]) {
+        common::close_broker_client(client).await;
+    }
 }
 
 /// An agent whose first device was admitted by its human's, and has gone since: its chain replays
@@ -944,4 +994,88 @@ async fn a_stranger_joins_300_members() {
     says(alice, &world.client, space, &carol, "hello, Carol").await;
     client.stop().await.ok();
     shutdown(world).await;
+}
+
+/// An invitation a bridge finds at the broker and its answer say who made them, because the two may
+/// never have met. What is meant for somebody else, or brings more than that, introduces nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_invitation_and_its_answer_introduce_the_two_who_made_them() {
+    use rtk_sdk::{JoinDecision, JoinHandoff};
+    use rtk_types::{HasOutcome, Outcome};
+    let pki = common::system_pki();
+    let alice = Member::enroll(&pki, 9771, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 9772, PrincipalKind::Human).await;
+    let carol = Member::enroll(&pki, 9773, PrincipalKind::Human).await;
+    let create = async || {
+        let team = pki.template(SpaceTemplate::Team);
+        let created = alice.endpoint.create_space(team, SpaceKind::Group).await;
+        created.unwrap()
+    };
+    let (space, elsewhere) = (create().await, create().await);
+    let handoff = alice
+        .endpoint
+        .invite_handoff(None, space, bob.principal)
+        .await
+        .unwrap();
+    let JoinHandoff::Invitation(invitation, cards) = handoff.clone() else {
+        panic!("an invitation");
+    };
+    let many = vec![cards[0].clone(); 4];
+    for (invitee, space, handoff, expected) in [
+        (&carol, space, handoff.clone(), Outcome::NotAdmitted),
+        (&bob, elsewhere, handoff.clone(), Outcome::NotAdmitted),
+        (
+            &bob,
+            space,
+            JoinHandoff::Invitation(invitation.clone(), many),
+            Outcome::Malformed,
+        ),
+        (
+            &bob,
+            space,
+            JoinHandoff::Invitation(invitation, Vec::new()),
+            Outcome::NotAdmitted,
+        ),
+    ] {
+        let considered = invitee.endpoint.consider_handoff(None, space, handoff);
+        assert_eq!(considered.await.unwrap_err().outcome(), expected);
+        let met = invitee.endpoint.identity_facts(alice.principal).await;
+        assert!(met.is_err(), "nobody was introduced");
+    }
+
+    let considered = bob.endpoint.consider_handoff(None, space, handoff).await;
+    let offer = match considered.unwrap() {
+        JoinDecision::Offer(offer) => *offer,
+        _ => common::accept_from_airlock(&bob, space).await,
+    };
+    // What the log said of Bob is old enough to be asked again, and the log does not answer.
+    let mut facts = bob.endpoint.identity_facts(bob.principal).await.unwrap();
+    let certificate = bob.endpoint.identity().await.unwrap().certificate;
+    let entry = rtk_kt::KtEntry {
+        principal: bob.principal,
+        devices: vec![certificate.statement],
+        custodian_keys: Vec::new(),
+        credentials: Vec::new(),
+        controller_set: None,
+        attributes: Vec::new(),
+    };
+    let earlier = rtk_types::Timestamp::from_millis(pki.now().as_millis() - 40 * 60_000);
+    facts.kt = vec![pki.kt_entry_at(entry, earlier)];
+    bob.endpoint.record_principal(facts).await.unwrap();
+    let silent = rtk_sdk::KtSource {
+        network: common::loopback_network(&rtk_testkit::TestCa::new(), pki.clock.clone(), &[1]),
+        broker: "https://127.0.0.1:1".into(),
+    };
+    let card = bob.endpoint.own_card(Some(&silent)).await.unwrap();
+    // It is taken only as the card of whoever was invited.
+    let other = alice.endpoint.meet_invitee(carol.principal, card.clone());
+    assert_eq!(other.await.unwrap_err().outcome(), Outcome::NotAdmitted);
+    let met = alice.endpoint.identity_facts(bob.principal).await;
+    assert!(met.is_err(), "nobody was introduced");
+    alice
+        .endpoint
+        .meet_invitee(bob.principal, card)
+        .await
+        .unwrap();
+    alice.endpoint.admit(offer).await.unwrap();
 }

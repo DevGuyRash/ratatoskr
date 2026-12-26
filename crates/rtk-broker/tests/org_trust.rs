@@ -15,10 +15,11 @@ use rtk_identity::{
     IdentityRecord, OrgRootRotation, OrgRootStatement, OrgSigners, RecoveryAnnouncement,
     RecoveryCode, RecoveryKeyRotation, RootCompromiseStatement, SignedOrgRootRotation, SpentCode,
 };
-use rtk_proto::{Admitter, DeviceCertificate, PrincipalKind, Signed};
+use rtk_proto::{Admitter, AuthorityEvent, DeviceCertificate, PrincipalKind, Signed};
 use rtk_types::{
     ClientClass, DeviceId, DurationMs, KeyCustody, Outcome, PrincipalId, SpaceId, Timestamp,
 };
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -32,6 +33,9 @@ on_both! {
     an_authority_publishes_a_recovered_device_only_once_it_is_announced => published_after;
     a_device_heard_of_through_somebody_else_is_listed => relayed_first;
     a_busy_authority_ends_no_session => busy_authority;
+    who_lost_their_standing_goes_though_a_journal_is_away => standing_apart;
+    the_authority_is_handed_every_change_of_a_journal => handed_over;
+    whoever_the_authority_revoked_is_put_out_once => put_out;
 }
 
 /// The org's signers, two of whom must agree.
@@ -462,6 +466,13 @@ struct Beside {
     lists: Mutex<Option<(rtk_kt::KtEntry, Vec<IdentityRecord>)>>,
     authority: Mutex<Option<IdentityAuthorityKeyCertificate>>,
     busy: AtomicBool,
+    /// Nobody has standing any more, and what takes a journal gets no answer.
+    gone: AtomicBool,
+    stuck: AtomicBool,
+    /// How far it read the journals of the principals it enrolled, and what they held.
+    journals: Mutex<BTreeMap<PrincipalId, (u64, Vec<AuthorityEvent>)>>,
+    /// Whom it revoked, with what it says of them.
+    revoked: Mutex<Option<(rtk_kt::KtEntry, rtk_broker::Expelled)>>,
 }
 impl rtk_broker::DeviceCodeService for Beside {
     fn active(
@@ -475,7 +486,7 @@ impl rtk_broker::DeviceCodeService for Beside {
                     retry_after: DurationMs::from_secs(1),
                 })
             } else {
-                Ok(true)
+                Ok(!self.gone.load(Ordering::SeqCst))
             }
         })
     }
@@ -504,6 +515,53 @@ impl rtk_broker::DeviceCodeService for Beside {
     ) -> rtk_broker::Pending<'_, rtk_broker::BrokerResult<rtk_broker::DeviceCodeReply>> {
         Box::pin(async { Err(rtk_broker::BrokerError::refused(Outcome::TargetUnavailable)) })
     }
+    fn follow(
+        &self,
+        principal: PrincipalId,
+        page: rtk_broker::JournalPage,
+    ) -> rtk_broker::Pending<'_, rtk_broker::BrokerResult<Option<rtk_broker::Followed>>> {
+        let revoked = self.revoked.lock().unwrap().clone();
+        let authority = self.authority.lock().unwrap().clone();
+        let news = revoked
+            .filter(|(entry, _)| entry.principal == principal)
+            .map(|(entry, expelled)| rtk_broker::Followed {
+                through: page.head,
+                news: Some(rtk_broker::News {
+                    authority: authority.unwrap(),
+                    entry,
+                    recoveries: vec![],
+                    declarations: vec![],
+                    expelled: Some(expelled),
+                }),
+            });
+        let followed = news.or_else(|| {
+            let mut journals = self.journals.lock().unwrap();
+            let (read, events) = journals.get_mut(&principal)?;
+            if page.after == *read {
+                *read = page.through;
+                events.extend(page.entries.into_iter().map(|(_, _, event)| event));
+            }
+            Some(rtk_broker::Followed {
+                through: *read,
+                news: None,
+            })
+        });
+        Box::pin(async move { Ok(followed) })
+    }
+    fn revoked(
+        &self,
+        from: u64,
+    ) -> rtk_broker::Pending<'_, rtk_broker::BrokerResult<(u64, Vec<PrincipalId>)>> {
+        if self.stuck.load(Ordering::SeqCst) {
+            return Box::pin(std::future::pending());
+        }
+        let revoked = self.revoked.lock().unwrap();
+        let answer = match &*revoked {
+            Some((entry, _)) if from == 0 => (1, vec![entry.principal]),
+            _ => (from, vec![]),
+        };
+        Box::pin(async move { Ok(answer) })
+    }
 }
 
 /// A broker beside `Beside`: its address, and what stops it.
@@ -514,16 +572,28 @@ async fn with_authority(
     std::pin::Pin<Box<dyn Future<Output = ()>>>,
     Arc<Beside>,
 ) {
+    let beside = Arc::new(Beside::default());
+    *beside.authority.lock().unwrap() = Some(env.org.anchor.authorities[0].clone());
+    let (address, stop) = started_beside(env, &beside).await;
+    (address, stop, beside)
+}
+
+/// The same broker, also after an earlier run of it stopped.
+async fn started_beside(
+    env: &Env,
+    beside: &Arc<Beside>,
+) -> (
+    std::net::SocketAddr,
+    std::pin::Pin<Box<dyn Future<Output = ()>>>,
+) {
     let state = env.path("beside");
     let path = write_config(env, &state, "");
     let config = rtk_broker::BrokerConfig::load(&path).unwrap();
-    let beside = Arc::new(Beside::default());
-    *beside.authority.lock().unwrap() = Some(env.org.anchor.authorities[0].clone());
     let broker = rtk_broker::launch_with_enrollment(&config, false, Some(beside.clone()))
         .await
         .unwrap();
     let address = broker.local_addr;
-    (address, Box::pin(async { broker.shutdown().await }), beside)
+    (address, Box::pin(async { broker.shutdown().await }))
 }
 
 /// The announcements in the journal of `client`'s principal, by device.
@@ -686,5 +756,142 @@ async fn busy_authority(env: Env) {
     beside.busy.store(false, Ordering::SeqCst);
     assert!(kept(&mut client, &env).await.is_empty());
     drop(client);
+    stop.await;
+}
+
+/// Putting out whom the authority revoked takes the journals, which may be somebody else's and away.
+/// Whose standing ended meanwhile is disconnected all the same.
+async fn standing_apart(env: Env) {
+    let (address, stop, beside) = with_authority(&env).await;
+    let alice = env.org.identity();
+    beside.stuck.store(true, Ordering::SeqCst);
+    let mut client = Client::connect(address, &env.ca, &alice).await;
+    // The broker asks every five seconds whom it has to put out.
+    let open = client.ended(std::time::Duration::from_secs(7)).await;
+    assert_eq!(open, None);
+    beside.gone.store(true, Ordering::SeqCst);
+    let ended = client.ended(std::time::Duration::from_secs(10)).await;
+    assert_eq!(ended, Some(Some(Outcome::PolicyDenied)));
+    drop(client);
+    stop.await;
+}
+
+/// What a device states of itself: enough for an entry in its principal's journal.
+fn stated(device: &Identity, host: &[u8]) -> AuthorityEvent {
+    let standing = rtk_identity::DeviceStanding {
+        principal: device.principal,
+        device: device.device,
+        host: rtk_identity::HostMark::new(device.principal, Some(host), None),
+        serves_agents: false,
+        controllers: Vec::new(),
+        classes: None,
+        at: now(),
+    };
+    let standing = Signed::sign(standing, &device.key).unwrap();
+    IdentityEvent::Record(IdentityRecord::DeviceStanding(standing))
+        .to_authority()
+        .unwrap()
+}
+
+/// §4.1, §12.9: what a device journals has reached its org's authority when the broker answers, from
+/// the beginning of the journal and once, also where the authority forgot it.
+async fn handed_over(env: Env) {
+    let (address, stop, beside) = with_authority(&env).await;
+    let alice = env.org.identity();
+    let mut client = Client::connect(address, &env.ca, &alice).await;
+    let events = [stated(&alice, b"one"), stated(&alice, b"two")];
+    let submit = |event: &AuthorityEvent| IdentitySubmit {
+        event: event.clone(),
+        authority: None,
+    };
+    let read = |beside: &Beside| -> Vec<AuthorityEvent> {
+        let journals = beside.journals.lock().unwrap();
+        journals[&alice.principal].1.clone()
+    };
+    // Nothing is handed over of somebody it did not enroll, and their own change stands.
+    let _: IdentityReceipt = open_or_refusal(&client.call(&submit(&events[0])).await).unwrap();
+    beside
+        .journals
+        .lock()
+        .unwrap()
+        .insert(alice.principal, Default::default());
+    let _: IdentityReceipt = open_or_refusal(&client.call(&submit(&events[1])).await).unwrap();
+    assert_eq!(read(&beside), events);
+    let _: IdentityReceipt = open_or_refusal(&client.call(&submit(&events[1])).await).unwrap();
+    assert_eq!(read(&beside), events);
+    // It started again, and remembers nothing.
+    beside
+        .journals
+        .lock()
+        .unwrap()
+        .insert(alice.principal, Default::default());
+    let _: IdentityReceipt = open_or_refusal(&client.call(&submit(&events[0])).await).unwrap();
+    assert_eq!(read(&beside), events);
+    drop(client);
+    stop.await;
+}
+
+/// §4.7: the sessions of somebody the org's authority revoked end, and the word on which the members
+/// of its spaces remove it stands in its journal once, however often the broker starts.
+async fn put_out(env: Env) {
+    let (address, stop, beside) = with_authority(&env).await;
+    let (alice, bob) = (env.org.identity(), env.org.identity());
+    let mut revoked = Client::connect(address, &env.ca, &alice).await;
+    let mut other = Client::connect(address, &env.ca, &bob).await;
+    let expulsion = env.org.sign_as_authority(rtk_identity::Expulsion {
+        principal: alice.principal,
+        org: env.org.id,
+        at: now(),
+    });
+    let record = IdentityRecord::Expulsion {
+        expulsion,
+        authority: env.org.anchor.authorities[0].clone(),
+    };
+    let expected = IdentityEvent::Record(record.clone())
+        .to_authority()
+        .unwrap();
+    let entry = kt_entry_of(alice.principal, &alice.credential, &[]);
+    *beside.revoked.lock().unwrap() = Some((entry.clone(), (alice.credential.clone(), record)));
+    let ended = revoked.ended(std::time::Duration::from_secs(60)).await;
+    assert_eq!(ended, Some(Some(Outcome::PolicyDenied)));
+
+    let words = async |client: &mut Client| {
+        let read = IdentityLogRead {
+            principal: alice.principal,
+            after: 0,
+            authority: Some(env.org.authority_access(alice.principal, now())),
+            space: None,
+            org: None,
+        };
+        let log: IdentityLog = open_or_refusal(&client.call(&read).await).unwrap();
+        log.entries
+            .iter()
+            .filter(|held| held.event == expected)
+            .count()
+    };
+    // The sessions end first, and the word follows.
+    let mut waited = 0;
+    while words(&mut other).await == 0 {
+        assert!(waited < 60, "the word on the revoked member is journaled");
+        waited += 1;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    let read = KtRead {
+        principal: alice.principal,
+    };
+    let listed: KtCurrent = open_or_refusal(&other.call(&read).await).unwrap();
+    assert_eq!(listed.entry, Some(entry));
+    drop(other);
+    stop.await;
+
+    let (address, stop) = started_beside(&env, &beside).await;
+    let refused = Client::establish(address, &env.ca, &alice, Binding::Exporter).await;
+    // The log lists no device of it any more, and is asked first.
+    assert_eq!(refused.err(), Some(Outcome::NotAdmitted));
+    let mut other = Client::connect(address, &env.ca, &bob).await;
+    // Longer than a round in which the broker asks from the beginning.
+    tokio::time::sleep(std::time::Duration::from_secs(7)).await;
+    assert_eq!(words(&mut other).await, 1);
+    drop(other);
     stop.await;
 }

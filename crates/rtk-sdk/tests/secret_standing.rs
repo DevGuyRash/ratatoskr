@@ -35,6 +35,33 @@ fn ended(end: SecretEnd) -> SecretStanding {
     SecretStanding::Ended(end)
 }
 
+/// §3.9: a secret stands for its holder though the server dated what it read last a little ahead of
+/// the holder's clock, and not when that is more than a minute.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_secret_stands_though_its_holders_clock_is_a_little_behind() {
+    let clock = sdk::OffClock::default();
+    let world = Deployment::start_on(std::sync::Arc::new(clock.clone())).await;
+    let creator = member(&world, 7311, PrincipalKind::Human).await;
+    let agent = member(&world, 7312, PrincipalKind::Agent).await;
+    introduce(&creator, &agent).await;
+    let (creators, agents) = (world.client(&creator).await, world.client(&agent).await);
+    let from: (&Member, &BrokerClient) = (&creator, &creators);
+    let space = world.team(from, &[(&agent, &agents)]).await;
+    let (_, gift) = give(from, space, 1, 1, &[&agent]).await;
+    read((&agent, &agents), &creator, space).await;
+    for client in [creators, agents] {
+        close_broker_client(client).await;
+    }
+    clock.set(-40_000);
+    let stands = standing(&agent, gift).await;
+    assert!(
+        matches!(stands, SecretStanding::Stands { .. }),
+        "{stands:?}"
+    );
+    clock.set(-300_000);
+    assert_eq!(standing(&agent, gift).await, SecretStanding::Unknown);
+}
+
 /// SEC-7.11-REVOKE-BURN: a holder was off while its creator burned an unrelated secret, rotated one
 /// without it and burned that message too, and rotated another with it and had the old message
 /// burned. The unrelated burn leaves its gift alone; it learns of the value it was left out of
@@ -208,7 +235,7 @@ async fn a_secret_ends_with_the_stay_of_the_device_that_made_it() {
     let shared = async || {
         owner
             .endpoint
-            .shared_secrets(space, creator.principal, Default::default())
+            .shared_secrets(space, creator.principal, None, Default::default())
             .await
             .unwrap()
     };

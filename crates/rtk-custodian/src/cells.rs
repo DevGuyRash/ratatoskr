@@ -608,3 +608,14 @@ pub(crate) fn channel(
         bucket_width: rtk_types::DurationMs::from_millis(1),
     })
 }
+
+/// The symbol a veiled run released, of the declared alphabet (0 `sealed`, 1 the error symbol). The
+/// one timing bucket of its fixed-length observable carries nothing.
+pub fn released_symbol(observable: &[u8]) -> Result<u64> {
+    observable
+        .get(..8)
+        .and_then(|symbol| symbol.try_into().ok())
+        .map(u64::from_be_bytes)
+        .filter(|_| observable.len() == 16)
+        .ok_or_else(|| Error::malformed("veiled observable"))
+}

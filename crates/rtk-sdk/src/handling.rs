@@ -328,7 +328,7 @@ fn classification(
         clock_skew: DurationMs::from_mins(5),
     }))?)
 }
-fn checks(ctx: &Ctx<'_>, held: &crate::request::RequestRecord) -> Result<DeliveryChecks> {
+fn checks(ctx: &mut Ctx<'_>, held: &crate::request::RequestRecord) -> Result<DeliveryChecks> {
     let record = ctx.tx.require(
         crate::store::kind::SPACE,
         held.space.as_bytes(),
@@ -375,6 +375,13 @@ pub(crate) fn enqueue(ctx: &Ctx<'_>, held: &crate::request::RequestRecord) -> Re
     }
     let message = held.message();
     let mut queue = queue(ctx, message)?;
+    // The row waits by this device's own clock, which may be a little behind the sequencer's.
+    let delivered_at = held.annotation.statement.delivered_at;
+    let due = if delivered_at.is_ahead_of(ctx.clock) {
+        delivered_at
+    } else {
+        delivered_at.min(ctx.clock)
+    };
     if queue.entry(message).is_none() {
         queue.enqueue(
             DeliveryItem {
@@ -383,13 +390,13 @@ pub(crate) fn enqueue(ctx: &Ctx<'_>, held: &crate::request::RequestRecord) -> Re
                 effect: classification(ctx, held)?,
                 deadline: held.deadline,
             },
-            held.annotation.statement.delivered_at,
+            due,
         )?;
         save(ctx, &queue, message)?;
     }
     Ok(())
 }
-pub(crate) fn begin(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
+pub(crate) fn begin(ctx: &mut Ctx<'_>, message: MessageRef) -> Result<bool> {
     if !ready(ctx, message)? {
         return Ok(false);
     }

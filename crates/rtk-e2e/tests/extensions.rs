@@ -28,6 +28,7 @@ fn operation(name: &str, rights: &[&str]) -> OperationDescriptor {
         e3_stance: E3Stance::AtMostOnce,
         duplicate_tolerant: false,
         external_retention: None,
+        outcome_lookup: None,
         approval_required: false,
         human_ceremony: false,
         completion: BTreeSet::new(),
@@ -198,7 +199,7 @@ async fn broker_applies_a_header_policy_to_exactly_the_provisioned_spaces() {
         &daemon,
         policy.clone(),
         &[SpaceId::from_bytes([5; 16])],
-        Budgets::default(),
+        unhurried(),
     );
     completed_status(broker(&daemon, true).await);
     completed(
@@ -280,7 +281,7 @@ async fn a_policy_module_that_asks_for_content_cannot_start_the_broker() {
           (func (export "health_check") (result i32) i32.const 0))"#,
     );
     completed_status(broker(&daemon, false).await);
-    provision_broker_policy(&daemon, nosy, &[up.solo.space], Budgets::default());
+    provision_broker_policy(&daemon, nosy, &[up.solo.space], unhurried());
     let started = broker(&daemon, true).await;
     assert!(
         matches!(started, Reply::Reported { .. }),
@@ -310,7 +311,7 @@ async fn a_policy_that_overruns_its_budget_refuses_that_message_with_the_typed_a
           (func (export "run") (result i32) (loop $forever (br $forever)) i32.const 0)
           (func (export "health_check") (result i32) i32.const 0))"#,
     );
-    let mut budgets = Budgets::default();
+    let mut budgets = unhurried();
     budgets.invocation.fuel = 10_000;
     completed_status(broker(&daemon, false).await);
     provision_broker_policy(&daemon, looping, &[space], budgets);
@@ -397,6 +398,14 @@ fn completed_or_queued(reply: Reply<SendResult>) {
 }
 
 // ---- endpoint extensions ---------------------------------------------------------------
+
+/// The default budgets, with time enough for an invocation on a busy machine: these tests ask what
+/// an extension may do, not how fast. A test of the time limit itself sets its own.
+fn unhurried() -> Budgets {
+    let mut budgets = Budgets::default();
+    budgets.invocation.wall_clock = DurationMs::from_secs(8);
+    budgets
+}
 
 /// Writes the operator's catalog before the daemon starts: the registry is fixed at start.
 fn provision(state: &std::path::Path, packages: Vec<ExtensionPackage>, budgets: Budgets) {
@@ -552,7 +561,7 @@ const ALL_RIGHTS: [&str; 5] = [
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn installing_grants_nothing_and_each_capability_needs_its_own_bound_grant() {
-    let e = endpoint(vec![package(state_and_output(), ECHO)], Budgets::default()).await;
+    let e = endpoint(vec![package(state_and_output(), ECHO)], unhurried()).await;
     e.authorize(&ALL_RIGHTS).await;
     let installation = e.install().await;
     assert!(installation.plaintext_recipient);
@@ -659,7 +668,7 @@ async fn installing_grants_nothing_and_each_capability_needs_its_own_bound_grant
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_grant_needs_the_matching_grant_right_of_its_sender() {
-    let e = endpoint(vec![package(state_and_output(), ECHO)], Budgets::default()).await;
+    let e = endpoint(vec![package(state_and_output(), ECHO)], unhurried()).await;
     // The creator may grant plaintext access and nothing else.
     e.authorize(&["test:run", "ext:install", "ext:grant:plaintext"])
         .await;
@@ -705,7 +714,7 @@ async fn a_provision_that_anyone_else_can_write_is_refused() {
     provision(
         state.path(),
         vec![package(state_and_output(), ECHO)],
-        Budgets::default(),
+        unhurried(),
     );
     let file = state.path().join("extensions.rce");
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();
@@ -784,7 +793,7 @@ impl Endpoint {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_recipient_is_declared_before_use_and_a_restart_keeps_state_but_revives_no_grant() {
     use rtk_labels::inventory::DestinationKind;
-    let mut e = endpoint(vec![package(state_and_output(), ECHO)], Budgets::default()).await;
+    let mut e = endpoint(vec![package(state_and_output(), ECHO)], unhurried()).await;
     e.authorize(&ALL_RIGHTS).await;
     let first = e.install().await;
 
@@ -964,7 +973,7 @@ async fn every_budget_reaches_the_isolated_process_and_a_fault_stops_nothing_els
         ),
     ];
     let healthy = offender("test.ok", &[], "i32.const 5", "");
-    let mut budgets = Budgets::default();
+    let mut budgets = unhurried();
     budgets.invocation.fuel = 200_000;
     budgets.instance.fuel = 100_000_000;
     budgets.invocation.wall_clock = DurationMs::from_millis(300);
@@ -1049,7 +1058,7 @@ fn command_line(pid: u32) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_endpoint_extension_runs_in_a_separate_confined_process_that_dies_with_the_daemon() {
-    let mut e = endpoint(vec![package(state_and_output(), ECHO)], Budgets::default()).await;
+    let mut e = endpoint(vec![package(state_and_output(), ECHO)], unhurried()).await;
     e.authorize(&ALL_RIGHTS).await;
     e.install().await;
     let daemon = e.daemon.process.as_ref().unwrap().child.id();
@@ -1128,7 +1137,7 @@ async fn only_declared_log_destinations_are_published_and_always_sanitized() {
             logger("test.loud", true, r"loud\07\1b[31mred"),
             logger("test.quiet", false, "quiet-secret"),
         ],
-        Budgets::default(),
+        unhurried(),
     )
     .await;
     e.authorize(&["test:run", "ext:install", "ext:grant:log"])
@@ -1234,7 +1243,7 @@ async fn a_swap_migrates_state_ends_every_old_grant_and_rolls_back_under_a_fresh
     let v1 = echo_variant(None, 0, b'1');
     let v2 = echo_variant(Some(Capability::Log), 0, b'2');
     let v3 = echo_variant(Some(Capability::Log), 1, b'3');
-    let mut e = endpoint(vec![v1, v2.clone(), v3.clone()], Budgets::default()).await;
+    let mut e = endpoint(vec![v1, v2.clone(), v3.clone()], unhurried()).await;
     e.authorize(&[
         "test:run",
         "ext:install",
@@ -1466,7 +1475,7 @@ async fn an_extension_reaches_only_its_pinned_origins_through_the_journal_and_th
         &[200],
     );
     let state = tempfile::tempdir().unwrap();
-    let mut budgets = Budgets::default();
+    let mut budgets = unhurried();
     budgets.instance.external_requests = 3;
     provision_with_network(
         state.path(),
@@ -1843,9 +1852,7 @@ impl Networked {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_swap_waits_for_a_call_in_flight_and_reports_the_effects_it_leaves_unknown() {
     use rtk_testkit::Reply as SinkReply;
-    let mut budgets = Budgets::default();
-    budgets.invocation.wall_clock = DurationMs::from_secs(8);
-    let n = networked(budgets).await;
+    let n = networked(unhurried()).await;
 
     // A swap issued while a call is mid-effect waits for it instead of cutting it off: the
     // effect completes and is closed by its sequenced result.
@@ -1932,7 +1939,7 @@ async fn a_swap_waits_for_a_call_in_flight_and_reports_the_effects_it_leaves_unk
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_response_the_operation_contract_does_not_accept_leaves_the_effect_unknown() {
     use rtk_testkit::Reply as SinkReply;
-    let n = networked_with(Budgets::default(), &[]).await;
+    let n = networked_with(unhurried(), &[]).await;
     n.sink.set_reply(SinkReply::Fail(202));
     let (request, grants) = n.call(10).await;
     let unknown = outcome_of(n.e.invoke(request, grants).await);
@@ -1953,7 +1960,7 @@ async fn a_response_the_operation_contract_does_not_accept_leaves_the_effect_unk
     );
 
     // The same response, under an operation whose contract accepts it, is completion.
-    let n = networked_with(Budgets::default(), &[202]).await;
+    let n = networked_with(unhurried(), &[202]).await;
     n.sink.set_reply(SinkReply::Fail(202));
     let (request, grants) = n.call(10).await;
     let invoked = n.e.invoke(request, grants).await;
@@ -1967,9 +1974,8 @@ async fn a_response_the_operation_contract_does_not_accept_leaves_the_effect_unk
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_invocations_beyond_the_instance_budget_are_refused_with_the_concurrency_axis() {
     use rtk_testkit::Reply as SinkReply;
-    let mut budgets = Budgets::default();
+    let mut budgets = unhurried();
     budgets.instance.concurrency = 2;
-    budgets.invocation.wall_clock = DurationMs::from_secs(8);
     let n = networked(budgets).await;
     n.sink
         .set_reply(SinkReply::Delay(std::time::Duration::from_secs(2)));
@@ -1993,7 +1999,7 @@ async fn concurrent_invocations_beyond_the_instance_budget_are_refused_with_the_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_killed_extension_process_stops_nothing_else_and_returns_under_a_fresh_generation() {
-    let mut e = endpoint(vec![package(state_and_output(), ECHO)], Budgets::default()).await;
+    let mut e = endpoint(vec![package(state_and_output(), ECHO)], unhurried()).await;
     e.authorize(&ALL_RIGHTS).await;
     let first = e.install().await;
     let grants = e.generation_grants(&first, first.generation, 10).await;
@@ -2036,7 +2042,7 @@ async fn a_killed_extension_process_stops_nothing_else_and_returns_under_a_fresh
 async fn an_effect_whose_process_was_killed_before_its_record_waits_in_the_reconciliation_inbox() {
     use rtk_labels::TypedAnswer;
     use rtk_testkit::Reply as SinkReply;
-    let mut n = networked(Budgets::default()).await;
+    let mut n = networked(unhurried()).await;
     let inbox = async |daemon: &Daemon| {
         let answer = completed(
             daemon
@@ -2127,7 +2133,7 @@ async fn an_effect_whose_process_was_killed_before_its_record_waits_in_the_recon
 /// that the space no longer counts it among those who receive its content.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_removed_extension_is_stopped_and_no_longer_declared() {
-    let n = networked(Budgets::default()).await;
+    let n = networked(unhurried()).await;
     let declares = async || {
         let declared = n.e.declared().await;
         declared
@@ -2297,7 +2303,7 @@ async fn a_runtime_this_build_lacks_is_capability_absent_not_a_weaker_one() {
         state.path(),
         Runtime::Wasmtime,
         vec![package(state_and_output(), ECHO)],
-        Budgets::default(),
+        unhurried(),
         Default::default(),
     );
     let daemon = Daemon::resume(state).await;
@@ -2322,7 +2328,7 @@ async fn a_runtime_this_build_lacks_is_capability_absent_not_a_weaker_one() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn each_space_gets_its_own_process_and_a_clean_shutdown_retires_the_declaration() {
     use rtk_labels::inventory::DestinationKind;
-    let mut e = endpoint(vec![package(state_and_output(), ECHO)], Budgets::default()).await;
+    let mut e = endpoint(vec![package(state_and_output(), ECHO)], unhurried()).await;
     let first_space = e.space;
     e.authorize(&ALL_RIGHTS).await;
     let first = e.install().await;
@@ -2392,7 +2398,7 @@ async fn each_space_gets_its_own_process_and_a_clean_shutdown_retires_the_declar
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_grant_stops_authorizing_when_it_expires() {
-    let e = endpoint(vec![package(state_and_output(), ECHO)], Budgets::default()).await;
+    let e = endpoint(vec![package(state_and_output(), ECHO)], unhurried()).await;
     e.authorize(&ALL_RIGHTS).await;
     let installation = e.install().await;
     let soon = rtk_env::Clock::now(&rtk_env::SystemClock).saturating_add(DurationMs::from_secs(6));
@@ -2439,9 +2445,8 @@ async fn an_invocation_that_succeeds_beside_a_running_one_still_returns_its_resu
           (func (export "fast") (result i32) i32.const 3)
           (func (export "health_check") (result i32) i32.const 0))"#,
     );
-    let mut budgets = Budgets::default();
+    let mut budgets = unhurried();
     budgets.instance.concurrency = 4;
-    budgets.invocation.wall_clock = DurationMs::from_secs(8);
     let e = endpoint(vec![module], budgets).await;
     e.authorize(&["test:run", "ext:install", "ext:grant:timer"])
         .await;
@@ -2483,7 +2488,7 @@ async fn an_invocation_that_succeeds_beside_a_running_one_still_returns_its_resu
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_remote_that_answers_late_costs_the_invocation_no_more_than_its_wall_clock() {
     use rtk_testkit::Reply as SinkReply;
-    let mut budgets = Budgets::default();
+    let mut budgets = unhurried();
     budgets.invocation.wall_clock = DurationMs::from_millis(600);
     let n = networked(budgets).await;
     n.sink
@@ -2509,7 +2514,7 @@ async fn a_remote_that_answers_late_costs_the_invocation_no_more_than_its_wall_c
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unfinished_effect_stays_reported_by_swaps_through_process_and_daemon_restarts() {
     use rtk_testkit::Reply as SinkReply;
-    let mut budgets = Budgets::default();
+    let mut budgets = unhurried();
     budgets.invocation.wall_clock = DurationMs::from_secs(3);
     let mut n = networked(budgets).await;
 
@@ -2678,7 +2683,7 @@ async fn a_swap_keeps_the_old_declaration_until_the_old_generation_is_done_and_r
     let second = declared_version("test.sw", b'2', false, None, 1, true);
     // Its manifest asks for one more log destination and its code is not a module.
     let broken = declared_version("test.sw", b'3', true, Some("audit-x"), 1, false);
-    let mut budgets = Budgets::default();
+    let mut budgets = unhurried();
     budgets.invocation.wall_clock = DurationMs::from_secs(15);
     let e = endpoint(vec![first, second.clone(), broken.clone()], budgets).await;
     e.authorize(&DECLARATION_RIGHTS).await;
@@ -2776,7 +2781,7 @@ async fn a_swap_retires_a_destination_only_when_no_other_instance_still_uses_it(
     let (b_logs, b_quiet) = versions("test.b", b'3');
     let e = endpoint(
         vec![a_logs, a_quiet.clone(), b_logs, b_quiet.clone()],
-        Budgets::default(),
+        unhurried(),
     )
     .await;
     e.authorize(&DECLARATION_RIGHTS).await;
@@ -2826,7 +2831,7 @@ async fn instances_installed_at_once_each_keep_their_own_declaration() {
     let a = declared_version("test.ca", b'1', true, Some("dest-a"), 1, true);
     let b = declared_version("test.cb", b'2', true, Some("dest-b"), 1, true);
     let c = declared_version("test.cc", b'3', true, Some("dest-c"), 1, true);
-    let e = endpoint(vec![a, b, c], Budgets::default()).await;
+    let e = endpoint(vec![a, b, c], unhurried()).await;
     e.authorize(&DECLARATION_RIGHTS).await;
     // Their declarations are changes to one signed declaration of this device for the space,
     // so none may be lost to another's.
@@ -2839,4 +2844,296 @@ async fn instances_installed_at_once_each_keep_their_own_declaration() {
     for destination in ["dest-a", "dest-b", "dest-c", "tracing"] {
         assert!(names.contains(destination), "{destination} in {names:?}");
     }
+}
+
+/// The one call of [`network_module`] as an E2 operation, whose outcome the operator says is
+/// looked up under `lookup` for `retention` (PRD §10.2, §16.4).
+fn e2_module(url: &str, lookup: &str, retention: DurationMs) -> ExtensionPackage {
+    let plain = network_module(&[("pinned", url, 4096)], &[origin_of(url)], b'e', &[200]);
+    let mut definition = plain.manifest;
+    let operation = &mut definition.operations[0];
+    operation.effect_class = Some(EffectClass::E2);
+    operation.external_retention = Some(retention);
+    operation.outcome_lookup = Some(lookup.into());
+    ExtensionPackage::sign(definition, plain.wasm, &signer()).unwrap()
+}
+/// A running daemon with an E2 extension whose one origin is an external system that keeps keys,
+/// or one that only claims to.
+struct Keyed {
+    e: Endpoint,
+    installation: ExtensionInstallation,
+    fake: rtk_testkit::ExternalFake,
+    origin: String,
+}
+impl Keyed {
+    async fn start(
+        mode: rtk_testkit::ExternalMode,
+        lookup: Option<&str>,
+        mut budgets: Budgets,
+    ) -> Self {
+        // One call can wait for two sends and three lookups.
+        budgets.invocation.wall_clock = DurationMs::from_secs(15);
+        let ca = rtk_testkit::TestCa::new();
+        let fake = rtk_testkit::ExternalFake::start(&ca, mode).await;
+        let url = fake.effect_url();
+        let origin = origin_of(&url);
+        let own = fake.outcome_url("");
+        let module = e2_module(&url, lookup.unwrap_or(&own), DurationMs::from_days(30));
+        let (e, installation) = installed(budgets, vec![module], &ca, &origin).await;
+        Self {
+            e,
+            installation,
+            fake,
+            origin,
+        }
+    }
+    async fn call(&self, tag: u8) -> Reply<ExtensionInvocation> {
+        let (request, grants) = self
+            .e
+            .network_call(&self.installation, &self.origin, tag)
+            .await;
+        self.e.invoke(request, grants).await
+    }
+    async fn unknown(&self) -> rtk_labels::ux::UnknownAnswer {
+        let answer = completed(
+            self.e
+                .daemon
+                .call::<ops::SecurityAnswer>(&SecurityQuestion::OutcomeUnknown { space: None })
+                .await,
+        );
+        let rtk_labels::TypedAnswer::OutcomeUnknown(inbox) = answer.answer() else {
+            panic!("{answer:?}")
+        };
+        inbox.clone()
+    }
+}
+const KEEPS_KEYS: rtk_testkit::ExternalMode = rtk_testkit::ExternalMode::Conforming {
+    retention: std::time::Duration::from_secs(3600),
+};
+
+/// PRD §10.2, §16.4: an extension's E2 effect whose answer was lost is looked up by its key, and
+/// sent again under the same key only when the system says that it never acted on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_e2_effect_whose_answer_was_lost_is_looked_up_and_happens_once() {
+    use rtk_testkit::Disposition;
+    let k = Keyed::start(KEEPS_KEYS, None, Budgets::default()).await;
+
+    // The system acted and answered with an error: the lookup finds it, and nothing is sent again.
+    k.fake.queue(Disposition::FailAfter(503));
+    let found = match k.call(10).await {
+        Reply::Completed { result } => result,
+        Reply::Reported { outcome, .. } => panic!("the lookup shows the effect: {outcome}"),
+    };
+    assert!(found.completion.is_some(), "the request has its result");
+    assert_eq!(found.output[0].bytes, br#"{"outcome":1}"#);
+    let counts = k.fake.counts();
+    assert_eq!((counts.requests, counts.performed), (1, 1));
+    assert_eq!(counts.lookups, 1);
+
+    // The system failed before it acted: the lookup says so, and the second send does it.
+    k.fake.queue(Disposition::FailBefore(503));
+    completed_invocation(k.call(20).await);
+    let counts = k.fake.counts();
+    assert_eq!((counts.requests, counts.performed), (3, 2));
+    assert_eq!((counts.duplicates, counts.replayed), (0, 0));
+    assert!(k.unknown().await.effects.is_empty());
+}
+
+/// PRD §10.2: a second send that the system refuses says nothing about the first, which may still
+/// be on its way. Nobody is told that the effect did not happen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_e2_effect_whose_second_send_is_refused_stays_unknown() {
+    use rtk_testkit::Disposition;
+    let k = Keyed::start(KEEPS_KEYS, None, Budgets::default()).await;
+    k.fake.queue(Disposition::FailBefore(503));
+    k.fake.queue(Disposition::FailBefore(403));
+    let outcome = outcome_of(k.call(10).await);
+    assert!(
+        matches!(outcome, Outcome::OutcomeUnknown { .. }),
+        "{outcome}"
+    );
+    assert_eq!(k.fake.counts().requests, 2);
+    let inbox = k.unknown().await;
+    assert_eq!(inbox.effects.len(), 1, "{inbox:?}");
+
+    // Refused at the first send, it certainly did not happen, and nobody has to look into it.
+    k.fake.queue(Disposition::FailBefore(403));
+    let refused = k.call(20).await;
+    assert!(
+        !matches!(&refused, Reply::Reported { outcome, .. }
+            if matches!(outcome, Outcome::OutcomeUnknown { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(k.fake.counts().requests, 3);
+    assert_eq!(k.unknown().await.effects.len(), 1);
+}
+
+/// PRD §10.2, §16.4: the capability to send ends with the invocation. The same request invoked again
+/// under fresh grants looks first, and then sends under the same key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_e2_effect_left_open_is_finished_by_invoking_its_request_again() {
+    use rtk_testkit::Disposition;
+    let k = Keyed::start(KEEPS_KEYS, None, Budgets::default()).await;
+    for _ in 0..rtk_wasm::E2_SENDS {
+        k.fake.queue(Disposition::FailBefore(503));
+    }
+    let (request, grants) = k.e.network_call(&k.installation, &k.origin, 10).await;
+    let open = outcome_of(k.e.invoke(request, grants.clone()).await);
+    assert!(matches!(open, Outcome::OutcomeUnknown { .. }), "{open}");
+    assert_eq!(k.fake.counts().performed, 0);
+
+    // The grants of the first invocation are spent.
+    assert_eq!(
+        outcome_of(k.e.invoke(request, grants).await),
+        Outcome::PolicyDenied
+    );
+    let sends = u64::from(rtk_wasm::E2_SENDS);
+    assert_eq!(k.fake.counts().requests, sends);
+
+    let fresh =
+        k.e.network_grants(&k.installation, &k.origin, 20, request)
+            .await;
+    completed_invocation(k.e.invoke(request, fresh).await);
+    let counts = k.fake.counts();
+    assert_eq!((counts.requests, counts.performed), (sends + 1, 1));
+    assert!(k.unknown().await.effects.is_empty());
+}
+fn completed_invocation(reply: Reply<ExtensionInvocation>) {
+    match reply {
+        Reply::Completed { .. } => {}
+        Reply::Reported { outcome, .. } => panic!("invocation refused: {outcome}"),
+    }
+}
+
+/// PRD §10.2, §10.6: a daemon that died during an E2 call asks the system what became of it, and
+/// settles the effect without sending it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_e2_effect_cut_off_by_a_crash_is_settled_by_its_key_and_not_sent_again() {
+    use std::time::Duration;
+    let mut k = Keyed::start(KEEPS_KEYS, None, Budgets::default()).await;
+    k.fake
+        .queue(rtk_testkit::Disposition::DelayAfter(Duration::from_secs(
+            25,
+        )));
+    {
+        let call = k.call(10);
+        tokio::pin!(call);
+        tokio::select! {
+            reply = &mut call => panic!("the call was still open: {reply:?}"),
+            () = async {
+                tokio::time::timeout(Duration::from_secs(30), k.fake.wait_for_performed(1))
+                    .await
+                    .expect("the effect happened");
+                let process = k.e.daemon.process.as_ref().unwrap();
+                process.signal(nix::sys::signal::Signal::SIGKILL);
+            } => {}
+        }
+    }
+    assert_eq!(k.fake.counts().lookups, 0);
+    k.e.daemon.restart().await;
+    assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
+
+    tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            let inbox = k.unknown().await;
+            if k.fake.counts().lookups > 0 && inbox.effects.is_empty() && inbox.in_progress == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    })
+    .await
+    .expect("the daemon asks and settles the effect by itself");
+    let counts = k.fake.counts();
+    assert_eq!((counts.requests, counts.performed), (1, 1));
+}
+
+/// PRD §10.2, §10.1: a system that breaks its contract gets a bounded number of sends. "Not found"
+/// settles nothing, so the effect stays open for a person, and the daemon only ever asks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_e2_effect_no_lookup_finds_stays_unknown_and_is_not_sent_without_end() {
+    use rtk_testkit::{Disposition, ExternalMode};
+    use std::time::Duration;
+    let k = Keyed::start(ExternalMode::NonConforming, None, Budgets::default()).await;
+    for _ in 0..8 {
+        k.fake.queue(Disposition::FailAfter(503));
+    }
+    let outcome = outcome_of(k.call(10).await);
+    assert!(
+        matches!(outcome, Outcome::OutcomeUnknown { .. }),
+        "{outcome}"
+    );
+    let sends = u64::from(rtk_wasm::E2_SENDS);
+    let ended = k.fake.counts();
+    assert_eq!((ended.requests, ended.lookups), (sends, sends));
+
+    tokio::time::timeout(Duration::from_secs(120), async {
+        while k.fake.counts().lookups == ended.lookups {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    })
+    .await
+    .expect("the daemon asks once more");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(k.fake.counts().requests, sends, "nothing was sent again");
+    let inbox = k.unknown().await;
+    let [effect] = inbox.effects.as_slice() else {
+        panic!("the one effect waits for a person: {inbox:?}")
+    };
+    assert_eq!(effect.effect_class, Some(EffectClass::E2));
+    assert_eq!(effect.operation, "test.net.pinned");
+}
+
+/// PRD §16.3, §16.4: E2 is no way round the limits. The budget pays for every request one call can
+/// cause before the first leaves, and the system that is asked is the system that is called.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_e2_effect_is_charged_beforehand_and_bound_to_the_origin_of_its_lookup() {
+    let mut budgets = Budgets::default();
+    // One less than two sends, a lookup after each and one before them.
+    budgets.instance.external_requests = 4;
+    let k = Keyed::start(KEEPS_KEYS, None, budgets).await;
+    assert_eq!(
+        outcome_of(k.call(10).await),
+        Outcome::ExtensionBudgetExceeded {
+            axis: rtk_types::MeterAxis::ExternalRequests
+        }
+    );
+    assert_eq!(k.fake.counts(), Default::default());
+
+    let k = Keyed::start(
+        KEEPS_KEYS,
+        Some("https://elsewhere.example/outcome/"),
+        Budgets::default(),
+    )
+    .await;
+    assert_eq!(outcome_of(k.call(10).await), Outcome::PolicyDenied);
+    assert_eq!(k.fake.counts(), Default::default());
+    let inbox = k.unknown().await;
+    assert!(
+        inbox.effects.is_empty() && inbox.in_progress == 0,
+        "nothing was journaled: {inbox:?}"
+    );
+}
+
+/// PRD §10.2: a system that forgets its keys before this endpoint's retries and redrives end is
+/// E3, so an operator cannot provision it as E2.
+#[test]
+fn an_e2_operation_whose_system_forgets_its_keys_too_soon_is_not_provisioned() {
+    let provision = |days| {
+        let state = tempfile::tempdir().unwrap();
+        let module = e2_module(
+            "https://sink.example/effect",
+            "https://sink.example/outcome/",
+            DurationMs::from_days(days),
+        );
+        rtkd_core::extension::provision(state.path(), module.manifest, module.wasm)
+            .map_err(|error| rtk_types::HasOutcome::outcome(&error))
+    };
+    assert_eq!(
+        provision(7).unwrap_err(),
+        Outcome::BoundViolated {
+            parameter: rtk_types::Param::DedupRetention
+        }
+    );
+    provision(30).unwrap();
 }

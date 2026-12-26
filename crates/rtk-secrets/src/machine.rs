@@ -330,9 +330,6 @@ impl UseState {
                 "value comparison outside a reveal-equivalent use",
             ));
         }
-        if ledger.id() != policy.lineage {
-            return Err(Error::denied("wrong value-comparison lineage"));
-        }
         if ledger.tier() != crate::ledger::Tier::L {
             return Ok(());
         }
@@ -472,10 +469,6 @@ impl UseState {
                 "passport and policy verification binding or replay",
             ));
         }
-        if ledger.id() != p.lineage {
-            return Err(Error::denied("wrong lineage ledger"));
-        }
-
         if request.handle != self.handle {
             return Err(Error::denied("passport names another handle"));
         }
@@ -583,7 +576,7 @@ impl UseState {
                         "cryptographic keys require gate-built bound objects",
                     ));
                 }
-                class = a.effective_class(clause, p.lineage, p.creator);
+                class = a.effective_class(clause, ledger.id(), p.creator);
                 if p.high_value && class != UseClass::Mediated(MraClass::Mra1) {
                     if a.safe_idempotent_read
                         && a.issuer_can_mint_twin
@@ -841,7 +834,7 @@ impl UseState {
         self.write_residual |= write_residual;
         Ok(AdmittedUse {
             handle: self.handle,
-            lineage: p.lineage,
+            lineage: ledger.id(),
             policy_digest: p.digest()?,
             class,
             charged,
@@ -888,7 +881,8 @@ impl UseState {
         Ok(())
     }
     /// D4 records reveal at grant time, even if no use is ever performed. The record
-    /// remains until rotation; the pin restricts gate delivery, not this exposure label.
+    /// remains until rotation; the pin restricts gate delivery, not this exposure label. A person
+    /// keeps pass-through, and no reveal to an agent is recorded for it.
     pub fn record_pass_through_grant(
         &mut self,
         verified: &VerifiedPolicy<'_>,
@@ -904,10 +898,7 @@ impl UseState {
         let clause = p.clause(&g.use_name)?;
         if clause.class != UseClass::Mediated(MraClass::Mra4)
             || !p.acknowledgments.reveal_equivalent
-            || !p
-                .recipients
-                .iter()
-                .any(|r| r.principal == g.recipient && r.agent)
+            || !p.recipients.iter().any(|r| r.principal == g.recipient)
             || !grant.permits(
                 ControllerGrantKind::PassThrough,
                 p,
@@ -918,8 +909,13 @@ impl UseState {
         {
             return Err(Outcome::CeremonyRequired.into());
         }
-        self.revealed_agents.insert(g.recipient);
-        self.rotate_at_source = true;
+        if p.recipients
+            .iter()
+            .any(|r| r.principal == g.recipient && r.agent)
+        {
+            self.revealed_agents.insert(g.recipient);
+            self.rotate_at_source = true;
+        }
         Ok(())
     }
     /// Reveal is separate from a use right. It requires a human recipient under S3 or

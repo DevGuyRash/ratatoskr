@@ -5,10 +5,9 @@ use crate::{Error, audio::ReceivedAudio};
 use rtk_types::DeviceId;
 use std::{
     collections::BTreeMap,
-    fs::{File, OpenOptions},
+    fs::File,
     io::Write,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 use zeroize::Zeroizing;
 
@@ -23,11 +22,7 @@ impl Recording {
         if !directory.is_absolute() {
             return Err(Error::Malformed);
         }
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .recursive(true)
-            .create(directory.parent().ok_or(Error::Malformed)?)?;
-        std::fs::DirBuilder::new().mode(0o700).create(&directory)?;
+        create_private(&directory)?;
         Ok(Self {
             directory,
             files: BTreeMap::new(),
@@ -44,11 +39,8 @@ impl Recording {
                 if self.files.len() >= crate::machine::MAX_PARTICIPANTS {
                     return Err(Error::ParticipantCap);
                 }
-                let file = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(self.directory.join(format!("{}.pcm", audio.sender)))?;
+                let file =
+                    rtk_crypto::private_fs::create(self.directory.join(file_name(audio.sender)))?;
                 self.files.insert(audio.sender, file);
             }
             let mut bytes = Zeroizing::new(Vec::with_capacity(8 + audio.pcm.samples().len() * 2));
@@ -74,4 +66,30 @@ impl Recording {
             Ok(self.written)
         }
     }
+}
+
+/// Windows takes no colon in a file name, so a device's recording is `device-….pcm` everywhere.
+fn file_name(sender: DeviceId) -> String {
+    format!("{sender}.pcm").replace(':', "-")
+}
+
+/// Make a new directory that only this user reads, and the one it lies in if that is missing.
+fn create_private(directory: &Path) -> Result<(), Error> {
+    let parent = directory.parent().ok_or(Error::Malformed)?;
+    #[cfg(windows)]
+    {
+        rtk_crypto::private_fs::directory(parent)?;
+        std::fs::create_dir(directory)?;
+        rtk_crypto::private_fs::restrict_empty_directory(directory)?;
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(parent)?;
+        std::fs::DirBuilder::new().mode(0o700).create(directory)?;
+    }
+    Ok(())
 }

@@ -4,7 +4,9 @@
 //! No right is conferred and nobody is a member of anything.
 #![allow(dead_code)]
 use crate::common::{Env, Stores, write_config_for};
-use crate::support::{Daemon, Process, WAIT};
+use crate::support::{Daemon, Process, WAIT, completed};
+use rtk_api::dto::{ProposalRequest, Rce};
+use rtk_api::ops;
 use rtk_crypto::{FileKeyStore, KeyStore, SigningKey};
 use rtk_kt::{KtEntry, LookupIdentifier, TransparencySigningKey};
 use rtk_proto::Signed;
@@ -211,7 +213,8 @@ pub async fn team(env: &Env, configs: &[&str]) -> (Vec<Daemon>, Process, String)
     deployment(env, configs, true, None, &(EnrollAs::Agent, true)).await
 }
 
-/// As [`team`], where the broker's operator names one of them, by index, as its moderator (§13.1).
+/// As [`team`], but of people, whom a transparent space may ask in (Appendix F3). The broker's
+/// operator names one of them, by index, as its moderator (§13.1).
 pub async fn moderated_team(
     env: &Env,
     configs: &[&str],
@@ -222,7 +225,7 @@ pub async fn moderated_team(
         configs,
         true,
         Some(moderator),
-        &(EnrollAs::Agent, true),
+        &(EnrollAs::Person, true),
     )
     .await
 }
@@ -243,6 +246,40 @@ pub async fn device_key(daemon: &mut Daemon) -> SigningKey {
         .unwrap();
     daemon.restart().await;
     key
+}
+
+/// What a human sees of `proposal` at `daemon`, and their confirmation of it, signed elsewhere
+/// with the key of `device`.
+pub async fn confirmed(
+    daemon: &Daemon,
+    key: &SigningKey,
+    device: rtk_types::DeviceId,
+    proposal: rtk_types::ProposalId,
+) -> (
+    rtk_proto::Proposal,
+    String,
+    Rce<Signed<rtk_proto::CeremonyConfirmation>>,
+) {
+    let request = ProposalRequest { proposal };
+    let view = completed(daemon.call::<ops::ProposalGet>(&request).await)
+        .proposal
+        .decode()
+        .unwrap();
+    let rendered = rtk_sdk::render_proposal(&view).unwrap();
+    let confirmation = Signed::sign(
+        rtk_proto::CeremonyConfirmation {
+            proposal,
+            class: view.class,
+            decision: rtk_proto::CeremonyDecision::Confirm,
+            rendered: rendered.digest,
+            channel: rtk_proto::CeremonyChannel::SeparateDevice,
+            device,
+            confirmed_at: rtk_env::Clock::now(&rtk_env::SystemClock),
+        },
+        key,
+    )
+    .unwrap();
+    (view, rendered.text, Rce::new(&confirmation).unwrap())
 }
 
 async fn deployment(

@@ -305,31 +305,39 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
     std::fs::remove_dir_all(&state).unwrap();
     copy_directory(&backup, &state);
 
-    // Without heads kept apart from the broker, nothing shows the journals complete (§19). With
-    // `journal.witnessing` it finds the ones it retained by itself.
-    std::fs::write(&config, &text).unwrap();
-    let unproven = Process::spawn(&config, None, true).await;
-    assert_eq!(unproven.mode, "FailClosed");
-    assert_eq!(
-        Https::new(unproven.addr, &env.ca)
-            .request("GET", "/v1/kt/checkpoint", Vec::new(), &[])
-            .await
-            .status,
-        404,
-        "an older head is not served as the current one"
-    );
-    let said = unproven.lines.clone();
-    unproven.stop().await;
-    assert!(
-        said.lock()
-            .unwrap()
-            .iter()
-            .any(|line| line.starts_with("key-transparency incomplete")),
-        "{said:?}"
-    );
+    // Without heads kept apart from the broker, nothing shows the journals complete (§19), whether
+    // nobody witnessed them or what the witnesses signed was lost with the disk.
+    let aside = independent.path().join("aside.rce");
+    for (what, configuration) in [("no witnesses", &text), ("no heads", &witnessed)] {
+        std::fs::remove_dir_all(&state).unwrap();
+        copy_directory(&backup, &state);
+        std::fs::write(&config, configuration).unwrap();
+        std::fs::rename(&heads, &aside).unwrap();
+        let unproven = Process::spawn(&config, None, true).await;
+        assert_eq!(unproven.mode, "FailClosed", "{what}");
+        assert_eq!(
+            Https::new(unproven.addr, &env.ca)
+                .request("GET", "/v1/kt/checkpoint", Vec::new(), &[])
+                .await
+                .status,
+            404,
+            "an older head is not served as the current one"
+        );
+        let said = unproven.lines.clone();
+        unproven.stop().await;
+        assert!(
+            said.lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.starts_with("key-transparency incomplete")),
+            "{what}: {said:?}"
+        );
+        std::fs::rename(&aside, &heads).unwrap();
+    }
 
     std::fs::remove_dir_all(&state).unwrap();
     copy_directory(&backup, &state);
+    // With `journal.witnessing` it finds the heads it retained by itself, too.
     let with_heads = witnessed.replace(
         "[journal]\n",
         &format!("[journal]\nwitnessed_heads = \"{}\"\n", heads.display()),
@@ -444,9 +452,85 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
     assert_eq!(process.mode, "Serving", "it showed that nothing is missing");
     published_heads(&heads, Some(&before)).await;
 
-    // The whole state directory is lost, and no backup of it is left but the broker's seed.
     let last_seen = cosigned(&env, process.addr, next.size).await;
     process.stop().await;
+
+    // Another server goes on from the backup, while this one runs although it was given up. Both
+    // have the same key, so only the journals tell which of them is the server.
+    let (elsewhere, seen_there) = (
+        env.dir.path().join("elsewhere"),
+        independent.path().join("elsewhere"),
+    );
+    copy_directory(&backup, &elsewhere);
+    std::fs::create_dir(&seen_there).unwrap();
+    for entry in std::fs::read_dir(independent.path()).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            std::fs::copy(entry.path(), seen_there.join(entry.file_name())).unwrap();
+        }
+    }
+    let mut witnessing = witnessing;
+    witnessing.retained_heads = seen_there.join("heads.rce");
+    std::fs::write(
+        seen_there.join("witnessing.json"),
+        serde_json::to_vec(&witnessing).unwrap(),
+    )
+    .unwrap();
+    let there = elsewhere.join("broker.toml");
+    let text_there = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace(state.to_str().unwrap(), elsewhere.to_str().unwrap())
+        .replace(
+            independent.path().to_str().unwrap(),
+            seen_there.to_str().unwrap(),
+        );
+    std::fs::write(&there, text_there).unwrap();
+    let old = Process::spawn(&config, None, false).await;
+    assert_eq!(old.mode, "Serving");
+    let said = |id: &Identity, text: &[u8]| message(id, space, 1, &Spec::text(), text);
+    let mut laptop = Client::connect(old.addr, &env.ca, &laptop_id).await;
+    let before = laptop.call(&said(&laptop_id, b"to the old one")).await;
+    open_or_refusal::<rtk_proto::SendAccepted>(&before).unwrap();
+    laptop.close().await;
+    let new = Process::spawn(&there, None, true).await;
+    assert_eq!(new.mode, "Serving");
+    // It ends the sessions it has, and whoever comes back can read there and send nothing.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let mut laptop = Client::connect(old.addr, &env.ca, &laptop_id).await;
+            let sent = laptop.call(&said(&laptop_id, b"too late")).await;
+            laptop.close().await;
+            match open_or_refusal::<rtk_proto::SendAccepted>(&sent) {
+                Err(outcome) => {
+                    assert_eq!(outcome, Outcome::Fenced);
+                    break;
+                }
+                Ok(_) => tokio::time::sleep(Duration::from_secs(1)).await,
+            }
+        }
+    })
+    .await
+    .expect("the old server learns that another one went on");
+    old.stop().await;
+    let (status, refused) = Process::refused(&config).await;
+    assert!(!status.success());
+    assert!(refused.contains("went on without it"), "{refused}");
+    // The refused start took nothing from the server that goes on.
+    let mut laptop = Client::connect(new.addr, &env.ca, &laptop_id).await;
+    send_text(&mut laptop, space, 1, b"to the new one").await;
+    open_or_refusal::<AuthorityAck>(
+        &laptop
+            .call(&revoke(&env.org.device_of(laptop_id.principal)))
+            .await,
+    )
+    .unwrap();
+    laptop.close().await;
+    new.stop().await;
+    let new = Process::spawn(&there, None, false).await;
+    assert_eq!(new.mode, "Serving", "it is the server now");
+    new.stop().await;
+
+    // The whole state directory is lost, and no backup of it is left but the broker's seed.
     std::fs::remove_dir_all(&state).unwrap();
     configure(&env, &state, &object_store(&endpoint));
     std::fs::write(&config, &with_heads).unwrap();

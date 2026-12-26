@@ -28,14 +28,16 @@ async fn email_notify_is_recipient_owned_policy_checked_declared_and_removed_dur
         credential: Some(rtk_types::SecretHandleId::from_bytes([93; 16])),
         target: "owner@example.test".into(),
     };
+    // The operator of the agent has approved no destination yet, and is told where they do.
     let refused = api.call::<ops::NotifyAdd>(&input).await;
     assert!(
         matches!(
-            refused.reply,
+            &refused.reply,
             Reply::Reported {
                 outcome: Outcome::PolicyDenied,
+                reason: Some(reason),
                 ..
-            }
+            } if reason.contains("adds \"email\" to `approved_destinations` under [consent] in the daemon.toml")
         ),
         "{refused:?}"
     );

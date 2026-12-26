@@ -17,7 +17,8 @@
 //! instead of queueing. The sequencer machine's schedule is the fan-out backlog: when fan-out
 //! falls behind by the configured queue limit, new sends get `overloaded`.
 //!
-//! Failpoints: `broker.before_send_commit`, `broker.after_send_commit`.
+//! Failpoints: `broker.before_send_commit`, `broker.after_send_commit`, and
+//! `broker.before_membership_commit` for a commit of the space's group.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -53,13 +54,14 @@ use crate::closure::Closure;
 use crate::context::{Caller, Shared};
 use crate::error::{BrokerError, BrokerResult};
 use crate::hub::{LiveItem, Subscriber};
+use crate::identity_admission::Vouched;
 use crate::journal::{AuthorityChanges, SpaceState, policy_key, space_state_key};
 use crate::mls::{ContentType, Envelope};
 use crate::policy::{SpacePolicy, authorize, holds, rights, wake_rights};
 use crate::wire::{
     Accepted, AuthorityAck, CommitRecord, LogRecord, MembershipCommit, MessageRecord, Notice,
-    NoticeRecord, PolicyChange, Recipient, Roster, RosterEntry, SpaceCreate, SpaceCreated, classes,
-    decode, encode, frame, notice_dedup_key, send_dedup_key, state_key,
+    NoticeRecord, PolicyChange, Recipient, Report, Roster, RosterEntry, SpaceCreate, SpaceCreated,
+    classes, decode, encode, frame, notice_dedup_key, send_dedup_key, state_key,
 };
 #[path = "retention.rs"]
 mod retention;
@@ -144,17 +146,19 @@ pub(crate) enum Command {
     },
     /// Whether the space exists here (this broker sequences it).
     Exists {
-        reply: oneshot::Sender<bool>,
+        reply: oneshot::Sender<BrokerResult<bool>>,
     },
     Commit {
         caller: Caller,
         commit: MembershipCommit,
         envelope: Envelope,
+        vouched: Vouched,
         reply: oneshot::Sender<BrokerResult<SendAccepted>>,
     },
     IdentityMembership {
         caller: Caller,
         permission: Signed<crate::identity_admission::JournalPermission>,
+        vouched: Vouched,
         reply: oneshot::Sender<BrokerResult<crate::wire::IdentityMembershipAccepted>>,
     },
     Subscribe {
@@ -187,6 +191,17 @@ pub(crate) enum Command {
         caller: Caller,
         receipts: Vec<Signed<Receipt>>,
         reply: oneshot::Sender<BrokerResult<()>>,
+    },
+    Denied {
+        caller: Caller,
+        denial: rtk_proto::Denial,
+        reply: oneshot::Sender<BrokerResult<()>>,
+    },
+    /// What recipients reported of the calling device's messages while it was away.
+    Reports {
+        caller: Caller,
+        taken: u64,
+        reply: oneshot::Sender<BrokerResult<crate::wire::KeptReports>>,
     },
     Policy {
         caller: Caller,
@@ -291,21 +306,36 @@ impl SpaceHandle {
     }
 }
 
-/// Whether this broker sequences `space`.
-pub(crate) async fn exists<P, J>(shared: &Arc<Shared<P, J>>, space: SpaceId) -> bool
+/// Whether this broker sequences `space`; an error when it cannot tell now.
+pub(crate) async fn exists<P, J>(shared: &Arc<Shared<P, J>>, space: SpaceId) -> BrokerResult<bool>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     let (reply, response) = oneshot::channel();
     let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
-    if handle(shared, space)
-        .submit(Command::Exists { reply }, retry)
-        .is_err()
-    {
-        return false;
-    }
-    response.await.unwrap_or(false)
+    handle(shared, space).submit(Command::Exists { reply }, retry)?;
+    response
+        .await
+        .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
+}
+
+/// The entry of `device` of `principal` in the stored roster of `space` at this broker, if it is listed.
+pub(crate) async fn listed<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    (principal, device): (PrincipalId, DeviceId),
+    space: SpaceId,
+) -> BrokerResult<Option<RosterEntry>>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let stored = shared.journals.primary.read_register(space, roster_key());
+    let Some(bytes) = stored.await? else {
+        return Ok(None);
+    };
+    let entry = decode::<Roster>(&bytes)?.members.remove(&device);
+    Ok(entry.filter(|entry| entry.principal == principal))
 }
 
 /// Start (or find) the actor of `space`.
@@ -512,12 +542,15 @@ fn refuse(command: Command, error: BrokerError) {
         Command::Send { reply, .. } | Command::Commit { reply, .. } => drop(reply.send(Err(error))),
         Command::Reading { reply, .. } => drop(reply.send(Err(error))),
         Command::ModeratePost { reply, .. } => drop(reply.send(Err(error))),
-        Command::Exists { reply } => drop(reply.send(false)),
+        Command::Exists { reply } => drop(reply.send(Err(error))),
         Command::Subscribe { reply, .. } => drop(reply.send(Err(error))),
         Command::Member { reply, .. } => drop(reply.send(Err(error))),
         Command::GrantFence { reply, .. } => drop(reply.send(Err(error))),
         Command::Rights { reply, .. } => drop(reply.send(Err(error))),
-        Command::Receipts { reply, .. } => drop(reply.send(Err(error))),
+        Command::Receipts { reply, .. } | Command::Denied { reply, .. } => {
+            drop(reply.send(Err(error)));
+        }
+        Command::Reports { reply, .. } => drop(reply.send(Err(error))),
         Command::Policy { reply, .. }
         | Command::Burn { reply, .. }
         | Command::Authority { reply, .. } => drop(reply.send(Err(error))),
@@ -641,8 +674,6 @@ fn bridge_handoff_key(registration: rtk_types::RegistrationId) -> rtk_proto::Ded
 fn bridge_handoff_index_key() -> rtk_proto::DedupKey {
     state_key("bridge-handoff-index", &[])
 }
-/// A handoff awaits its bridge this long.
-const BRIDGE_HANDOFF_LIFETIME: DurationMs = DurationMs::from_hours(24);
 /// At most this many handoffs wait in one space.
 const BRIDGE_HANDOFF_LIMIT: usize = 16;
 
@@ -1082,6 +1113,8 @@ where
             | Command::GrantFence { caller, .. }
             | Command::Rights { caller, .. }
             | Command::Receipts { caller, .. }
+            | Command::Denied { caller, .. }
+            | Command::Reports { caller, .. }
             | Command::Policy { caller, .. }
             | Command::Burn { caller, .. }
             | Command::ModeratePost { caller, .. }
@@ -1271,23 +1304,27 @@ where
                 let _ = reply.send(self.fenced(result).await);
             }
             Command::Exists { reply } => {
-                let _ = reply.send(self.exists());
+                let _ = reply.send(Ok(self.exists()));
             }
             Command::IdentityMembership {
                 caller,
                 permission,
+                vouched,
                 reply,
             } => {
-                let result = self.upgrade_identity_membership(caller, permission).await;
+                let result = self
+                    .upgrade_identity_membership(caller, permission, vouched)
+                    .await;
                 let _ = reply.send(result);
             }
             Command::Commit {
                 caller,
                 commit,
                 envelope,
+                vouched,
                 reply,
             } => {
-                let result = self.commit(caller, commit, envelope).await;
+                let result = self.commit(caller, commit, envelope, vouched).await;
                 let result = self.fenced(result).await;
                 let _ = reply.send(result);
             }
@@ -1310,7 +1347,7 @@ where
                 after,
                 reply,
             } => {
-                let _ = reply.send(self.reader(&caller, after));
+                let _ = reply.send(self.reader(&caller, after).await);
             }
             Command::GrantFence {
                 caller,
@@ -1348,6 +1385,22 @@ where
                 let result = self.receipts(caller, receipts).await;
                 let result = self.fenced(result).await;
                 let _ = reply.send(result);
+            }
+            Command::Denied {
+                caller,
+                denial,
+                reply,
+            } => {
+                let result = self.denied(caller, denial).await;
+                let _ = reply.send(self.fenced(result).await);
+            }
+            Command::Reports {
+                caller,
+                taken,
+                reply,
+            } => {
+                let result = self.reports(caller, taken).await;
+                let _ = reply.send(self.fenced(result).await);
             }
             Command::Policy {
                 caller,
@@ -1561,7 +1614,7 @@ where
     /// again meanwhile: it cannot follow its new stay before it knows that the old one ended. One
     /// that was readmitted by the very commit that ended its old stay (§4.6 step 4), and asks from
     /// right before that commit, follows the new stay: the commit is all that is left of the old.
-    fn reader(&self, caller: &Caller, after: Seq) -> BrokerResult<Recipient> {
+    async fn reader(&self, caller: &Caller, after: Seq) -> BrokerResult<Recipient> {
         if !self.exists() {
             return Err(BrokerError::not_found());
         }
@@ -1574,10 +1627,22 @@ where
             .members
             .get(&caller.device)
             .filter(|entry| is_caller(entry));
-        let left = self
-            .roster
-            .departed
-            .get(&caller.device)
+        // A member that asks for nothing from before its stay needs no look at an earlier one.
+        let earlier = member.is_none_or(|entry| after.0.saturating_add(1) < entry.joined_at.0);
+        let left = match self.roster.departed.get(&caller.device) {
+            Some(left) => Some(left.clone()),
+            None if earlier => self
+                .shared
+                .journals
+                .primary
+                .read_register(self.space, crate::wire::departure_key(caller.device))
+                .await?
+                .map(|bytes| decode::<crate::wire::Departure>(&bytes))
+                .transpose()?,
+            None => None,
+        };
+        let left = left
+            .as_ref()
             .filter(|left| after < left.until && is_caller(&left.entry))
             .filter(|left| {
                 after.0.saturating_add(1) != left.until.0
@@ -2368,7 +2433,7 @@ where
         let mut member = None;
         if let Some(caller) = caller
             // One that left still catches up to where it left, and searches no more.
-            && let Ok(entry) = self.reader(caller, self.state.next_seq)
+            && let Ok(entry) = self.reader(caller, self.state.next_seq).await
             && holds(&self.rights_of(entry.principal), rights::READ)
             && !self
                 .shared
@@ -2957,12 +3022,14 @@ where
         }
     }
 
-    /// Validate permission through the principal's home before the admission is completed.
+    /// Validate permission before the admission is completed, by what the principal's home answered if
+    /// that is a peer.
     async fn validate_identity_permission(
         &self,
         org: rtk_types::OrgId,
         certificate: Signed<rtk_proto::DeviceCertificate>,
         permission: Signed<crate::identity_admission::JournalPermission>,
+        vouched: &mut Vouched,
     ) -> BrokerResult<Signed<crate::identity_admission::ValidatedAdmission>> {
         if permission.statement.sequencer != self.shared.broker_id() {
             return Err(BrokerError::not_found());
@@ -2970,15 +3037,7 @@ where
         if let Some(federation) = &self.shared.federation
             && federation.home_of(org).is_some()
         {
-            let validated = federation
-                .validate_admission(org, certificate.clone(), permission.clone())
-                .await?;
-            if validated.statement.certificate != certificate
-                || validated.statement.permission != permission
-            {
-                return Err(BrokerError::not_found());
-            }
-            return Ok(validated);
+            return vouched.take(&certificate, &permission, self.retry_after());
         }
         crate::identity_admission::validate(
             &self.shared,
@@ -3061,6 +3120,7 @@ where
     async fn admission_validations(
         &self,
         commit: &MembershipCommit,
+        mut vouched: Vouched,
     ) -> BrokerResult<Vec<Signed<crate::identity_admission::ValidatedAdmission>>> {
         if commit.permissions.is_empty() {
             return Ok(Vec::new());
@@ -3100,8 +3160,13 @@ where
                 || self.shared.kt.entry(value.principal)?.is_some()
             {
                 validations.push(
-                    self.validate_identity_permission(org, certificate.clone(), permission.clone())
-                        .await?,
+                    self.validate_identity_permission(
+                        org,
+                        certificate.clone(),
+                        permission.clone(),
+                        &mut vouched,
+                    )
+                    .await?,
                 );
             }
         }
@@ -3112,6 +3177,7 @@ where
         &mut self,
         caller: Caller,
         permission: Signed<crate::identity_admission::JournalPermission>,
+        mut vouched: Vouched,
     ) -> BrokerResult<crate::wire::IdentityMembershipAccepted> {
         self.member_write(&caller).await?;
         let lease = self.writable().await?;
@@ -3123,7 +3189,12 @@ where
             return Err(BrokerError::not_found());
         }
         let validation = self
-            .validate_identity_permission(caller.org, entry.certificate.clone(), permission)
+            .validate_identity_permission(
+                caller.org,
+                entry.certificate.clone(),
+                permission,
+                &mut vouched,
+            )
             .await?;
         let now = self.now();
         if validation.statement.permission.statement.expires <= now {
@@ -3163,6 +3234,7 @@ where
         caller: Caller,
         commit: MembershipCommit,
         envelope: Envelope,
+        vouched: Vouched,
     ) -> BrokerResult<SendAccepted> {
         self.member_write(&caller).await?;
         let lease = self.writable().await?;
@@ -3357,8 +3429,6 @@ where
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
         }
-        let validations = self.admission_validations(&commit).await?;
-        let now = self.now();
         if !commit.consents.is_empty() {
             let references = crate::mls::welcome_references(&commit.welcome)
                 .map_err(|_| BrokerError::refused(Outcome::Malformed))?;
@@ -3378,8 +3448,11 @@ where
             .iter()
             .any(|permission| permission.statement.expires <= now)
         {
-            return Err(BrokerError::refused(Outcome::NotAdmitted));
+            // As its home answers for one that ran out.
+            return Err(BrokerError::not_found());
         }
+        // After what the commit itself shows, so that one that ran out does not wait for a home for ever.
+        let validations = self.admission_validations(&commit, vouched).await?;
         let request = SendRequest {
             sender_device: caller.device,
             space: self.space,
@@ -3430,8 +3503,9 @@ where
                 // A readmission gives a device a new leaf (§4.6): it never left.
                 if c.adds.iter().any(|cert| cert.statement.device == *device) {
                     roster.members.remove(device);
-                } else {
-                    roster.remove(*device, acceptance.seq);
+                } else if let Some((device, left)) = roster.remove(*device, acceptance.seq) {
+                    let key = crate::wire::departure_key(device);
+                    txn.put(StateTable::Registers, key, encode(&left)?).await?;
                 }
             }
             // Each added device keeps its join-consent, given in the order of the adds.
@@ -3498,6 +3572,8 @@ where
             )
             .await?;
         }
+        rtk_env::failpoint!("broker.before_membership_commit")
+            .map_err(|_| BrokerError::refused(Outcome::Failed))?;
         txn.commit().await?;
         if !removed.is_empty() {
             self.retention_next = Some(now);
@@ -3523,7 +3599,7 @@ where
         after: Seq,
         subscriber: Subscriber,
     ) -> BrokerResult<Subscribed> {
-        let recipient = self.reader(&caller, after)?;
+        let recipient = self.reader(&caller, after).await?;
         self.fanout
             .send(Fanout::Subscribe(recipient, subscriber))
             .await
@@ -3571,7 +3647,14 @@ where
         }
         let mut delivered_through: Option<Seq> = None;
         let mut acknowledged = false;
+        let mut reported: BTreeMap<DeviceId, Vec<Report>> = BTreeMap::new();
         for signed in &receipts {
+            if let ReceiptSubject::Message(reference) = signed.statement.subject()
+                && let Some(sender) = crate::reports::sender(&mut txn, reference).await?
+            {
+                let reports = reported.entry(sender).or_default();
+                reports.push(signed.clone().into());
+            }
             let digest = rtk_proto::tagged_digest("ratatoskr.broker.receipt", signed)?;
             txn.put(
                 StateTable::Receipts,
@@ -3633,41 +3716,60 @@ where
             )
             .await?;
         }
+        for (sender, reports) in &reported {
+            crate::reports::keep(&mut txn, *sender, reports).await?;
+        }
         txn.commit().await?;
         if acknowledged {
             self.retention_next = Some(now);
         }
-        for signed in receipts {
-            let ReceiptSubject::Message(reference) = signed.statement.subject() else {
-                continue;
-            };
-            let Ok(items) = self
-                .shared
-                .journals
-                .primary
-                .read_space_from(self.space, reference.seq, 1)
-                .await
-            else {
-                continue;
-            };
-            let Some(sender) = items
-                .first()
-                .filter(|item| item.seq == reference.seq)
-                .and_then(|item| LogRecord::decode(&item.ciphertext).ok())
-                .and_then(|record| record.sender())
-            else {
-                continue;
-            };
-            if let Ok(frame) = Frame::wrap(
-                0,
-                &Receipts {
-                    receipts: vec![signed],
-                },
-            ) {
-                self.shared.hub.send(sender, &frame);
+        for (sender, reports) in reported {
+            for report in reports {
+                if let Report::Receipt(receipt) = report {
+                    let receipts = vec![receipt];
+                    let frame = Frame::wrap(0, &Receipts { receipts })?;
+                    self.shared.hub.send(sender, &frame);
+                }
             }
         }
         Ok(())
+    }
+
+    /// Record a recipient's typed denial for the message's sender (§6.4) and forward it. A device
+    /// that was removed since still answers for what it read before.
+    async fn denied(&mut self, caller: Caller, denial: rtk_proto::Denial) -> BrokerResult<()> {
+        self.shared.journals.require_not_fail_closed()?;
+        self.reader(&caller, denial.message.seq).await?;
+        let lease = self.writable().await?;
+        let mut txn = self.begin(lease).await?;
+        self.sync(&mut txn).await?;
+        let sender = crate::reports::sender(&mut txn, &denial.message)
+            .await?
+            .ok_or_else(BrokerError::not_found)?;
+        crate::reports::keep(&mut txn, sender, &[denial.clone().into()]).await?;
+        txn.commit().await?;
+        self.shared.hub.send(sender, &Frame::wrap(0, &denial)?);
+        Ok(())
+    }
+
+    /// The reports kept for the calling device, without those up to `taken`, which it has.
+    async fn reports(
+        &mut self,
+        caller: Caller,
+        taken: u64,
+    ) -> BrokerResult<crate::wire::KeptReports> {
+        self.shared.journals.require_not_fail_closed()?;
+        self.member(&caller)?;
+        let lease = self.writable().await?;
+        let mut txn = self.begin(lease).await?;
+        self.sync(&mut txn).await?;
+        let (reports, through) = crate::reports::read(&mut txn, caller.device, taken).await?;
+        txn.commit().await?;
+        Ok(crate::wire::KeptReports {
+            space: self.space,
+            reports,
+            through,
+        })
     }
 
     /// Whether the message at `seq` burned.
@@ -4334,6 +4436,13 @@ where
                 {
                     return Err(BrokerError::refused(Outcome::BurnConflictsRetentionFloor));
                 }
+                if !rtk_retention::integrity::asked_in_time(
+                    &request.statement,
+                    record.accepted_at(),
+                    now,
+                ) {
+                    return Err(BrokerError::refused(Outcome::PolicyInputStale));
+                }
                 let tombstone = Signed::sign(
                     rtk_proto::Tombstone {
                         seq: target.seq,
@@ -4428,9 +4537,27 @@ where
         commit: &MembershipCommit,
         now: Timestamp,
     ) -> BrokerResult<BTreeMap<DeviceId, crate::wire::Guest>> {
+        // Read once for the whole commit: a large one names as many packages as it adds devices.
         #[cfg(feature = "gateway-links")]
-        let packages = crate::mls::welcome_references(&commit.welcome)
-            .map_err(|_| BrokerError::refused(Outcome::Malformed))?;
+        let mut redeemed: Vec<(
+            rtk_links::tickets::PackageUse,
+            rtk_links::machine::LinkRecord,
+        )> = Vec::new();
+        #[cfg(feature = "gateway-links")]
+        for package in crate::mls::welcome_references(&commit.welcome)
+            .map_err(|_| BrokerError::refused(Outcome::Malformed))?
+        {
+            let package = rtk_links::tickets::package_key(package);
+            let Some(held) = txn.get(StateTable::Registers, package).await? else {
+                continue;
+            };
+            let held: rtk_links::tickets::PackageUse = decode(&held)?;
+            let row = txn
+                .get(StateTable::Registers, held.link_row())
+                .await?
+                .ok_or_else(|| BrokerError::refused(Outcome::NotAdmitted))?;
+            redeemed.push((held, decode(&row)?));
+        }
         #[cfg(not(feature = "gateway-links"))]
         let _ = txn;
         let mut guests = BTreeMap::new();
@@ -4443,24 +4570,9 @@ where
                 guests.insert(device, guest.clone());
             }
             #[cfg(feature = "gateway-links")]
-            for package in &packages {
-                let Some(held) = txn
-                    .get(
-                        StateTable::Registers,
-                        rtk_links::tickets::package_key(*package),
-                    )
-                    .await?
-                else {
-                    continue;
-                };
-                let held: rtk_links::tickets::PackageUse = decode(&held)?;
-                let row = txn
-                    .get(StateTable::Registers, held.link_row())
-                    .await?
-                    .ok_or_else(|| BrokerError::refused(Outcome::NotAdmitted))?;
-                let link: rtk_links::machine::LinkRecord = decode(&row)?;
+            for (held, link) in &redeemed {
                 let Some(guest) = held
-                    .admits(principal, device, &link, now)
+                    .admits(principal, device, link, now)
                     .map_err(|e| BrokerError::from_outcome(&e))?
                 else {
                     continue;
@@ -5016,7 +5128,7 @@ where
                     invitation,
                     offer: None,
                     welcome: None,
-                    expires: now.saturating_add(BRIDGE_HANDOFF_LIFETIME),
+                    expires: now.saturating_add(crate::wire::BRIDGE_HANDOFF_KEPT),
                 });
             }
             (None, Some(offer), None) => {
@@ -5073,8 +5185,8 @@ where
         })
     }
 
-    /// What waits for the caller: invitations when it is the bridge, offers when it is the
-    /// registrant. Nothing else about any handoff is visible.
+    /// What waits for the caller: invitations to attachments that stand when it is the bridge,
+    /// offers when it is the registrant. Nothing else about any handoff is visible.
     async fn bridge_handoffs(&self, caller: &Caller) -> BrokerResult<crate::wire::BridgeHandoffs> {
         if !self.exists() {
             return Err(BrokerError::not_found());
@@ -5098,6 +5210,7 @@ where
             return Ok(handoffs);
         };
         let index: BTreeMap<rtk_types::RegistrationId, Timestamp> = decode(&bytes)?;
+        let authority = crate::context::authority(&self.shared);
         for (registration, expires) in index {
             if expires <= now {
                 continue;
@@ -5115,7 +5228,14 @@ where
             if state.expires <= now {
                 continue;
             }
-            if state.bridge == caller.principal && state.offer.is_none() {
+            // An answer for an attachment that was removed would be refused.
+            if state.bridge == caller.principal
+                && state.offer.is_none()
+                && authority
+                    .registration_removed(self.space, registration)
+                    .await?
+                    .is_none()
+            {
                 handoffs
                     .invitations
                     .push((registration, serde_bytes::ByteBuf::from(state.invitation)));

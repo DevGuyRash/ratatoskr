@@ -70,10 +70,13 @@ pub(crate) fn check(
         return Ok(());
     }
     let Some(claim) = &header.budget_claim else {
-        return if record.policy.policy.swarm_budget.is_some() {
-            Err(Outcome::BudgetDenied.into())
-        } else {
+        // The budgets of a `swarm` bound the work members ask of each other (§6.15). A request
+        // whose sender alone is its audience asks nobody: it journals an act of the sender's own,
+        // such as the use of a secret, which its own budget and rate bound.
+        return if record.policy.policy.swarm_budget.is_none() || to_itself(ctx, header)? {
             Ok(())
+        } else {
+            Err(Outcome::BudgetDenied.into())
         };
     };
     // Spending is a high-risk right: withheld while the sender's principal is inside a recovery
@@ -111,4 +114,12 @@ pub(crate) fn check(
         return Err(Outcome::BudgetDenied.into());
     }
     Ok(())
+}
+
+fn to_itself(ctx: &Ctx<'_>, header: &PublicHeader) -> Result<bool> {
+    let rtk_proto::Audience::Principals(audience) = &header.audience else {
+        return Ok(false);
+    };
+    let sender = crate::facts::principal_of(ctx.tx, header.sender_device)?;
+    Ok(audience.len() == 1 && audience.first().copied() == sender)
 }

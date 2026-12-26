@@ -139,13 +139,17 @@ pub(super) async fn dispatch(
             // resumed local sequencer acknowledge the message while it is still running. Whoever
             // asks to wake somebody waits as long for a remote one: only its answer says whether it
             // did (§11.2). A remote one that is reached answers any other message at once, and only
-            // what it did not answer is reported as still to go out.
-            let patience = match context.embedded_broker || input.wake != rtk_types::WakeLevel::None
-            {
+            // what it did not answer is reported as still to go out. One that is known to be away
+            // is not waited for.
+            let must_hear = context.embedded_broker || input.wake != rtk_types::WakeLevel::None;
+            let patience = match must_hear {
                 true => std::time::Duration::from_secs(10),
                 false => std::time::Duration::from_secs(2),
             };
+            let status = endpoint.broker_status().await;
+            let reached = status.is_some_and(|status| status.in_session());
             if let Ok(id) = &queued_send
+                && (must_hear || reached)
                 && let Ok(client) = endpoint.sequencer().await
             {
                 match client.wait_accepted(*id, patience).await {
@@ -354,16 +358,25 @@ pub(super) async fn dispatch(
             crate::api::completed(operation, super::thread::page(items, &page)?)
         }
         (OperationId::ApprovalPropose, Request::ApprovalPropose(input)) => {
-            if let Some(refusal) = super::needs_device(operation, &endpoint).await? {
-                return Ok(refusal);
-            }
             // The request's typed arguments decide what the human is shown; the ask itself may
             // have been written by anyone in the space.
             let ask = endpoint
                 .endpoint()
                 .approval_ask(input.message)
                 .await
-                .map_err(domain)?;
+                .map_err(|error| match error.outcome() {
+                    // A device of the agent's operator would not help either.
+                    outcome @ (Outcome::SeparationRequired | Outcome::PolicyDenied) => {
+                        Error::refused(
+                            outcome,
+                            "a person has to decide this who holds `approval:sign` in this space and did not ask for it",
+                        )
+                    }
+                    _ => domain(error),
+                })?;
+            if let Some(refusal) = super::needs_device(operation, &endpoint).await? {
+                return Ok(refusal);
+            }
             let expiry = rtk_env::Clock::now(&rtk_env::SystemClock)
                 .saturating_add(rtk_types::DurationMs::from_mins(10));
             match endpoint
@@ -540,10 +553,19 @@ async fn reshare(
     context: &DispatchContext,
 ) -> Result<Value> {
     let intent = intent_digest(operation, &input)?;
+    let mut messages = input.messages;
+    for named in input.threads {
+        let announcement = endpoint
+            .endpoint()
+            .thread_announcement(named.space, named.thread)
+            .await
+            .map_err(domain)?;
+        messages.push(announcement);
+    }
     let queued = endpoint
         .endpoint()
         .reshare(
-            input.messages,
+            messages,
             input.to.into_iter().collect(),
             input.idempotency_key,
             intent,
@@ -833,14 +855,16 @@ pub(super) async fn queued_changes(
                     Some("PRD §7.7: queued; it is sent once a comparison verifies the space"),
                 );
             }
-            crate::api::reported(
-                operation,
-                Outcome::DurablyQueued,
-                None,
-                Some(
-                    "saved here, and it goes out by itself: do not send it again. `rtk daemon status` shows whether the broker runs",
-                ),
-            )
+            let reason = match endpoint.loss_holding(id).await.map_err(domain)? {
+                None => {
+                    "saved here, and it goes out by itself: do not send it again. `rtk daemon status` shows whether the broker runs"
+                }
+                Some(rtk_sdk::Regression { space: Some(_), .. }) => {
+                    "saved here, and nobody gets it: the server lost part of its record of this space, so nothing goes out in it. `rtk space recovery SPACE` says how to go on"
+                }
+                Some(_) => super::recovery::DEVICE_LOSS,
+            };
+            crate::api::reported(operation, Outcome::DurablyQueued, None, Some(reason))
         }
         Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => {
             crate::api::reported(operation, Outcome::CeremonyRequired, Some(proposal), None)

@@ -47,7 +47,7 @@ sudo /opt/ratatoskr/rtkd install --system --executable ./rtkd --release release.
 sudo /opt/ratatoskr/rtkd install --system --uninstall
 ```
 
-What may be installed is decided by `release`, the rule every signed update follows (PRD §7.8): the threshold of the pinned signers, a fresh witnessed head of the release log that contains the release, and no older version without a downgrade statement under the same threshold. Only a rotation the signers sign changes them. `release-records` in `rtk-e2e/examples` makes such records for a lab or an operator's own machines.
+What may be installed is decided by `release`, the rule every signed update follows (PRD §7.8): the threshold of the pinned signers, a fresh witnessed head of the release log that contains the release, and no older version without a downgrade statement under the same threshold. Only a rotation the signers sign changes them. The log and its witnesses are replaced only by a release whose signers and former witnesses [changed the trust](../../docs/RELEASING.md#change-the-log-or-the-witnesses): the installer then says which log it trusts now, and refuses a `--release-trust` that no such change leads to. `release-records` in `rtk-e2e/examples` makes such records for a lab or an operator's own machines.
 
 Each service (`endpoint`, and one `bridge-<platform>` per bridge) runs as its own user, `rtk-endpoint` or `rtk-bridge-<platform>`. Each has a custodian of its own, and every custodian runs as `rtk-custodian`, whose state under `/var/lib/rtk-custodian` no other account can list. A custodian's socket admits one client: the user of the service it was installed for, by `SO_PEERCRED`, holding a seed that systemd hands to those two units alone (`LoadCredential=`). The binary is `/opt/ratatoskr/rtkd`; configuration and the receipt are in `/etc/ratatoskr`. All of it is root's. The operator's account, under which their agents also run, reaches a service only through its local API at `/run/rtk-<service>/rtkd.sock`; `rtk --service endpoint …` and `rtkd token --service endpoint` use it with the operator's own credential.
 
@@ -62,7 +62,52 @@ Running the installer again upgrades or repairs. Options left out keep what is i
 
 The operator's token is also what their agents hold, so no local operation may weaken the custodian. An installed custodian seals a backup (`secret.backup`) only to the recovery code that root named to it: put what `rtkd recovery backup-key` prints on a device of your own in a file, run `sudo /opt/ratatoskr/rtkd install --system --backup-key SERVICE=FILE`, and compare the name both show. Do it again when the code is replaced. Until then it answers `capability-absent`. A backup of the endpoint takes no passphrase there, because an agent could name one. An installed custodian refuses `secret.restore`: restore such a backup with a daemon you run yourself. `config.set` refuses the settings that belong to the administrator (custodian, trust, socket, broker and loopback), changes to where webhooks reach and to the passkey relying party, and it never changes the consent lists; the administrator writes those three in the service's own `daemon.toml`. Activating a secret, widening its uses and revealing its value need a confirmation on a device that is separate from the agents' machine, the first such device is admitted by root alone, and once it exists it confirms every other. Nothing is decided in this machine's shell. What the token can still do is stop a service or revoke a secret.
 
-Veiled uses (PRD §7.11 T-CELL) are not proven on an installed service yet, so no release record names a cell init and the service answers `capability-absent` ([what is known](../../docs/FOLLOWUPS.md#linux-system-install)). They need `--cell-init`: the conformance record names the exact `rtk-cell-init` it was proved with, root installs it beside `rtkd`, and the custodians may then open `/dev/kvm` and read the kernel image. The administrator puts each program in `/opt/ratatoskr/veiled/SHA256/`. Without it, or on a host that cannot build the cell, veiled uses answer `capability-absent`.
+Veiled uses (PRD §7.11 T-CELL) need `--cell-init`: the conformance record names the exact `rtk-cell-init` it was proved with, root installs it beside `rtkd`, and the custodians may then open `/dev/kvm` and read the kernel image. The administrator puts each program in `/opt/ratatoskr/veiled/SHA256/`. Without it, or on a host that cannot build the cell, veiled uses answer `capability-absent`.
+
+The service starts nothing in the operator's session, so an agent that a message wakes is started there by `rtkd agent-starter`, which the operator enables as the user unit `rtkd-starter.service` ([how](../rtk-cli/README.md#on-a-linux-system-install)). It connects to `/run/rtk-endpoint/starter.sock`, where the service admits the operator's account with the operator's own credential alone. The service sends the briefing and a credential for one run; the program comes from the operator's `agents.toml` and never from the service.
+
+## macOS system install
+
+**Do not count on it yet.** It is written, and no Mac has run it: its [proof](../rtk-e2e/tests/system_install_macos.rs) has not passed. What follows says how it is built.
+
+`sudo rtk install --system` on a Mac is to make the same installation with the same options, records, paths, upgrade and removal as [on Linux](#linux-system-install), under launchd. Each service and every custodian runs under a role account that nobody can log in as, so that the programs of your account cannot read the keys, trace the custodian or use its socket, also when your account is an administrator's. The conformance record names `macos-system-service-identity`; without one for exactly this build the installation reports SC-3 and says not to count your keys as separated.
+
+**What still reaches the keys**, and only you can prevent:
+
+- **A program with Full Disk Access.** macOS takes snapshots of the disk, and such a program can open one as if every file were its own, without a password. An app you gave this right passes it to everything it starts. Look in System Settings, Privacy & Security, Full Disk Access: neither the terminal nor the editor your agents run in may be on, nor the agent itself.
+- **An administrator's password.** A program of your account can change your shell's start files and wait for you to type it, and is root from then on. The first account of a Mac is an administrator's. It is safer to run agents under a standard account and to install from another. A `sudo` that asks for no password, and one you used in the same terminal a moment ago, open the keys as well.
+- **A backup of the disk.** Time Machine copies the services' files with everything else. Encrypt the backup, and turn FileVault on: without it, whoever has the disk has the keys.
+
+An agent of your account can also do what your own `rtk` can: use a secret as its policy allows, stop a service, revoke a secret. It never gets the value.
+
+What differs from Linux:
+
+- launchd's definitions are `/Library/LaunchDaemons/org.ratatoskr.*.plist`. The services write what they report to `/var/log/ratatoskr`, one file each, which only root and that service can read.
+- Sockets are in `/var/lib/rtk-run`. Each service's seeds are in `/etc/ratatoskr/handed`, in files that it alone can read, because launchd hands over no secrets.
+- An access control list can let an account in where a file's mode does not show it. Any entry that allows something on the installed files, the stores or a directory above them withdraws SC-2, and the reason names the command that removes it.
+- `--root`, veiled cells and `rtk run` answer `capability-absent`. A secret is used with [`rtk secret use`](#secrets-through-the-local-api).
+- The keys are in files. This version uses neither the keychain nor the Secure Enclave, and its programs are not [signed for Apple](../../docs/RELEASING.md#before-the-first-signed-release).
+
+## Windows system install
+
+**Do not count on it yet.** It is written, and its [proof](../rtk-e2e/tests/system_install_windows.rs) has not passed on Windows. What follows says how it is built.
+
+An administrator installs the services with the same options in an elevated terminal (PRD §17.5):
+
+```powershell
+rtk install --system --operator alice --release-trust release-trust.rce --executable rtkd.exe --release release.rce --conformance conformance.rce
+& "$env:ProgramFiles\Ratatoskr\rtkd.exe" install --system --uninstall
+```
+
+`rtk --service endpoint …` works as on Linux, and so does what is said there about releases, upgrades and what the operator's token can ask. The differences:
+
+- Every service and every custodian is a Windows service with a virtual account of its own, such as `NT SERVICE\rtk-endpoint` and `NT SERVICE\rtk-custodian-endpoint`. Nobody can log on with one. The program is in `%ProgramFiles%\Ratatoskr`; the receipt, the configuration and the services' directories are in `%ProgramData%\Ratatoskr`. A service writes what it has to say to `service.log` in its directory, which administrators can read.
+- A custodian's keys are in a directory that only its account opens, under that account's data protection (DPAPI). Its pipe admits only the account of the service it was installed for.
+- **The operator must not administer the computer.** Programs of an administrator's account can make themselves elevated without a question, so nothing is out of their reach. The installer accepts such an account, says that the keys are not separated, and every status reports SC-3 with that reason. Members of Server Operators, Backup Operators and Hyper-V Administrators count too. The built-in administrator is refused.
+- `rtk run` confines nothing on Windows, so secrets are used through the custodian's bound adapters only. Veiled uses, `--cell-init` and `--root` are refused.
+- While an upgrade can still go back, the program it replaced lies beside the new one as `rtkd.replaced.exe`. If the new one does not start, run that with `install --system`.
+
+SC-2 needs the release signers' record for `windows-virtual-service-account` and this exact build. Without it the installation works and reports SC-3.
 
 ## Second device
 
@@ -71,7 +116,7 @@ A principal whose controller keys are where its agents run (CC-3) is refused the
 1. `rtk enroll --add-device` prints an invitation.
 2. `rtkd device join --state-dir DIR` on the other machine reads it, makes a device key and two controller keys there, and prints an answer and a code.
 3. `rtk enroll --admit-device ANSWER --code CODE` links the device, changes the controller set to its keys and destroys the ones on this machine.
-4. `rtkd device finish --state-dir DIR` on the other machine takes the result in. It shows your recovery code: write it down with the principal it names, and type `CONFIRM` and the code under it. It then prints a `recovery_key`: give that once to `rtk backup create --recovery-key`, and the code opens your backups. The daemon had made a recovery code of its own, which any program of your account could have read; that one is destroyed in step 3.
+4. `rtkd device finish --state-dir DIR` on the other machine takes the result in. It shows your recovery code: write it down with the principal it names, and type `CONFIRM` and the code under it. It then prints a `recovery_key`: give that once to `rtk backup create --recovery-key`, and the code opens your backups. The daemon had made a recovery code of its own, which any program of your account could have read; that one is destroyed in step 3. Where `rtk device alerts` names a recovery code that counts and that this machine did not make, as after you put it back from an older copy, steps 3 and 4 make and show none: they say what is known of that code, and you accept it with `rtk device accept-alerts` and `rtkd device confirm`, or do not. `rtkd device check-code --key KEY` on the other machine takes the code from your paper and says whether it is that one.
 
 The texts of these steps pass through a clipboard, a file or a terminal that an agent may control. The code covers every byte of the answer, which carries the invitation as the daemon signed it, and the daemon signs what goes back. If something changed or lost the result on its way back, repeat step 3 with the same answer and code: it finishes what is missing and prints the result again. `rtkd device join` prints that answer and code again, whatever it is given, and never replaces them; `rtkd device finish` can be repeated too. Only while nothing was admitted can you start over from step 1, with a new `--state-dir`.
 
@@ -107,7 +152,7 @@ Do this when somebody may have seen the code, while you still have it and your d
 3. On the daemon's machine, run `rtk enroll --changed-code <handover>` with what it printed. If it was cut off, the same command goes on.
 4. Once that says that the new code counts, make a new backup with it, and only then destroy the old code and the old backups. The old code still opens the backups made with it, and the new one does not.
 
-It takes effect at once and nobody has to wait, because it needs the old code and a device of yours together. If a recovery with the old code was announced before, that one counts and this is refused: object to it. A member of an organization with an authority service of its own cannot change the code yet, because that service would go on asking for the old one.
+It takes effect at once and nobody has to wait, because it needs the old code and a device of yours together. If a recovery with the old code was announced before, that one counts and this is refused: object to it.
 
 ## Keeping your recovery code under a security key
 
@@ -151,7 +196,7 @@ What somebody else can do with a part of this:
 - **Your code and your daemon's machine together** are enough for everything.
 
 
-Members of an organization that runs the separate authority service cannot save a code yet, because that service does not learn of their second devices (`docs/FOLLOWUPS.md`).
+This holds as well in an organization that runs the separate authority service: it reads which devices you linked and which code counts.
 
 ## Changing an org's root
 
@@ -163,10 +208,10 @@ The root key and the keys of the signers who must agree to change it stay offlin
 
 1. On the authority's host, run `rtkd authority-key --state-dir DIR --namespace org.example`. It prints the authority's public keys.
 2. On an offline machine, run `rtkd org-root create --key-dir ROOT`. Each signer runs `rtkd org-root create --key-dir SIGNER --signer` on their own machine. Both print the public `key`.
-3. Run `rtkd org-root certify --key-dir ROOT` and give it one line of JSON with `authority` (what step 1 printed), `namespace`, `operators`, `org_recovery_controller`, `reidentification_threshold`, `signers` (the keys of step 2) and `signer_threshold`. `feed_readers` and `security_owners` are optional. It prints `trust`, which is public, and `rotate_before`. **Keep the `trust` line: every later step needs the newest one.**
+3. Run `rtkd org-root certify --key-dir ROOT` and give it one line of JSON with `authority` (what step 1 printed), `namespace`, `operators`, `org_recovery_controller`, `reidentification_threshold`, `signers` (the keys of step 2) and `signer_threshold`. `feed_readers` and `security_owners` are optional. It prints `trust`, which is public, and `renew_before`. **Keep the `trust` line: every later step needs the newest one.**
 4. On the authority's host, run `rtkd org-root install --state-dir DIR --anchor ANCHOR` with the `trust` line, where `ANCHOR` is the file the broker's configuration names under `[trust] anchors`. Start both.
 
-The authority's certificate lasts a year. **On the date `rotate_before`, nobody in the org can connect any more unless the root was rotated before.** The authority warns in its log from 60 days before. Members' own credentials last 30 days at most from their first renewal, and never longer than that certificate. Each member's daemon asks the authority for a new one from 10 days before, and gets it unless the member was revoked.
+The authority's certificate lasts a year. **On the date `renew_before`, nobody in the org can connect any more unless the authority was certified again before.** The authority warns in its log from 60 days before. To certify it for another year, run `rtkd org-root renew --key-dir ROOT` on the offline machine with the newest `trust` line, then repeat step 4 with what it prints and restart the authority and its broker. A broker elsewhere takes the `pin` line with `rtkd org-root install --anchor ANCHOR`. The root stays, so members do nothing. It also works after the date has passed. A rotation of the root certifies the authority for another year as well. Members' own credentials last 30 days at most from their first renewal, and never longer than that certificate. Each member's daemon asks the authority for a new one from 10 days before, and gets it unless the member was revoked.
 
 ### Rotating the root
 
@@ -197,7 +242,7 @@ The root and the key that signs memberships are in one key store, so a thief who
 3. **Start the daemon.** It takes the new keys into use. Every member is cut off until they have done step 5.
 4. **Tell every member.** Send them the line with `pin` by any channel. Give them the `fingerprint` in person or by phone.
 5. **Each member** stops their daemon, runs `rtkd org-root repin --state-dir DIR --fingerprint FINGERPRINT` with that line on its input, and starts it again. A broker you run elsewhere needs `rtkd org-root install --anchor ANCHOR` with the same line. A member's service installed with `rtk install --system` cannot take the new credential from its administrator's file: enroll it again.
-6. **Replace what else the machine held.** Run `rtk device rotate` and `rtk custodian rotate` on the operator's daemon, move the controllers to a [second device](#second-device) if they were still here, and replace every credential for another service.
+6. **Replace what else the machine held.** If the controllers were still here, first link a [second device](#second-device), which moves them there: a new key for this device is confirmed on that one, and `rtk device rotate` refuses while there is none. Then run `rtk device rotate --args '{"device":"DEVICE"}'` with the ID of the operator's device on the operator's daemon and confirm on the second device what it proposes. Run `rtk custodian rotate` on that daemon too, and replace every credential for another service. Do this at once: until the device has its new key, whoever has the old one can sign as this device, and until the controllers have moved they can also decide in the operator's name and link a device of their own. So look through `rtk device list PRINCIPAL` afterwards and remove every device that is not yours.
 
 A space in which somebody you left out changed the state may refuse people who join later, because nobody vouches for that signature any more. Open a new space if that happens.
 
@@ -227,7 +272,7 @@ Running `rtk install` again changes nothing that is in place and still is the ac
 | macOS | a launchd agent, `~/Library/LaunchAgents/org.ratatoskr.ratatoskr-<id>.plist` | launchd restarts it |
 | Windows | the user's `Run` registry key | nothing restarts it before the next logon |
 
-`<id>` comes from the state directory, so one user can have a service for each. Windows runs a real service only when an administrator registers it, which is a system install and is not built. A Linux service ends with the user's last session unless the user enables lingering (`loginctl enable-linger`). A host without a service manager for the user answers `capability-absent`, with the executable installed.
+`<id>` comes from the state directory, so one user can have a service for each. Windows runs a real service only when an administrator registers it, which is the [system install](#windows-system-install). A Linux service ends with the user's last session unless the user enables lingering (`loginctl enable-linger`). A host without a service manager for the user answers `capability-absent`, with the executable installed.
 
 The service shares its token with its user's commands as `rtk daemon run` does, so `rtk`, `rtk --agent NAME` and `rtk-mcp --start-daemon` use the running service. The token comes from a seed in `<state>/service/token`, which only that user can read, and `rtkd token --state-dir` uses it when no other credential is given. An agent that must not have the bootstrap credential needs a token of its own from `rtkd token`, and confinement if it runs as the same user.
 
@@ -236,8 +281,6 @@ The service shares its token with its user's commands as `rtk daemon run` does, 
 The Linux behavior is proved end to end [with the shipped commands](../rtk-e2e/tests/support/user_service.rs) under a systemd user manager of its own. The macOS and Windows registrations have been compiled and their definitions tested as text; neither has run on its platform.
 
 ## Custodian on another machine
-
-**This version does not offer it.** `rtkd remote-custodian` and a `[custodian]` table in `daemon.toml` answer `capability-absent`, because the test from beginning to end has not passed ([what is open](../../docs/FOLLOWUPS.md#rtk-secrets)). The rest of this section is for a version that does.
 
 A custodian that runs on another machine is SC-1 (`custody::remote_host`, PRD §17.5, §7.11). It is the custody §25 F2 requires for a signing or decryption key unless its creator accepts custody on the same host, and on macOS and Windows the only one that may hold an S2 secret. It serves one daemon.
 
@@ -266,6 +309,8 @@ After every update of `rtkd` on the custodian's machine, give it the record of t
 - The release signers' [conformance record](../../docs/RELEASING.md#release-a-version) covers the custodian's build. If you build it yourself, [you sign the record](../rtk-e2e/README.md#proofs-in-a-guest) after your own proof.
 - Both sides find that they run on different machines. A virtual machine or container host that the daemon's machine controls passes this check and separates nothing, so do not use one.
 - The daemon has read the digest of the custodian's statement in its principal's KT entry, which takes a minute or two after the start.
+
+Keep the clocks of both machines right. The custodian counts what the daemon knows of revocations for five minutes by its own clock, and refuses it when it is dated more than a minute ahead. If the clocks are further apart than that, a use can answer `policy-input-stale`, and its reason then names the clocks.
 
 ### Put a secret into it
 
@@ -312,7 +357,20 @@ The same holds on a machine that is still yours: every program of the daemon's a
 
 ## Secrets through the local API
 
-`secret.use` performs one operation of a bound-use adapter for the caller: `{space, request, handle, use_name, args: {parameters, content_base64?}, deadline}` (`secret_use`, PRD §7.11). It needs an activated secret and SC-2 or SC-1 custody, which the [Linux system install](#linux-system-install) or a [custodian on another machine](#custodian-on-another-machine) can have. An operation with an external effect is journaled under `request` before the custodian is asked, so the same call again reads its outcome, whatever changed since, and never causes a second effect. Once the use began, an error is `outcome-unknown` and never a refusal. Contained and veiled uses, and provider calls that reserve against a budget ledger, run through `rtk run`.
+`secret.use` performs one use of a secret for the caller: `{space, request, handle, use_name, args, deadline}` (`secret_use`, PRD §7.11). It needs an activated secret and SC-2 or SC-1 custody, which the [Linux system install](#linux-system-install) or a [custodian on another machine](#custodian-on-another-machine) can have. An operation with an external effect is journaled under `request` before the custodian is asked, so the same call again reads its outcome, whatever changed since, and never causes a second effect. Once the use began, an error is `outcome-unknown` and never a refusal.
+
+What goes into `args`, and what comes back in `output`, depends on the use:
+
+| Use | `args` | `output` |
+|---|---|---|
+| Bound (`bound:<adapter>:<operation>`) | `{parameters, content_base64?}`, the adapter's typed parameters and the document of an operation that takes one | The fields the adapter lets through |
+| Call to a language model (`openai`, `anthropic`) | The same, and `budget`: the ledger that pays, as `rtk run --budget` takes it. The highest possible price is reserved before the call and settled on the usage the provider reports. Without a ledger the answer is `budget-denied` | The text and the tokens |
+| Contained (`contained-0`) | `{request: {method, path, headers}, content_base64?}`. The secret's ID without `secret:` stands where the credential goes, for example `Authorization: Bearer <id>` | `{status, headers, body_base64}`, with the value removed. The service can still give it away in another form, so the use is marked `reveal_equivalent` |
+| Veiled | Nothing. The program and its arguments are in the secret's policy, and it runs in the custodian's cell | `{symbol}`, one number, always after the same time |
+
+A use whose count is shared between devices takes its place in the space's order first, as with `rtk run`. A delegate names no budget.
+
+**In a space that takes secrets for X2 members only,** as the `swarm` template does, everything here and `rtk run` answer `unsupported-for-recipient`, and `rtk secret put` refuses the secret before it is stored. A device declares X1, because its agents reach more than this daemon's gate. Whoever creates the space can leave the minimum out of its policy (`min_s2_enforcement`). A contained use then still answers `policy-denied` until the member's authority names it in `contained_secret_uses`.
 
 ## Local API and supervised roles
 
@@ -328,7 +386,7 @@ The same holds on a machine that is still yours: every program of the daemon's a
 
 `CustodianPeer::http_creator` provides a distinct expiring creator credential and Unix HTTP socket in the custodian process. `POST /v1/imports` accepts the metadata-only `ingest_http::HttpImport` (creator context and canonical ingest request); `PUT /v1/imports/{request}` streams the exact declared bytes to that custodian. Plans are one-use and bounded, every request checks the creator token and kernel UID, and creator credentials grant no gate access. Imported values still need the custodian's separate activation ceremony. The end-to-end tests in [boundaries.rs](../rtk-e2e/tests/boundaries.rs) exercise ingestion and activation across real process boundaries.
 
-`calls::CallDriver` (feature `calls`, started with the daemon so that a call it left behind is settled) is the one actor that owns the media and forwarder processes of this endpoint and reconciles the sequenced call with them; see `rtk-calls`' README for provisioning (`[calls]` in `daemon.toml`), recording and failure behavior. A build without the feature answers every call operation `capability-absent`.
+`calls::CallDriver` (feature `calls`, started with the daemon so that a call it left behind is settled) is the one actor that owns the media and forwarder processes of this endpoint, or its connection to a forwarder that somebody else runs, and reconciles the sequenced call with them; see `rtk-calls`' README for provisioning (`[calls]` in `daemon.toml`), recording and failure behavior. A build without the feature answers every call operation `capability-absent`.
 
 ## Webhooks
 
@@ -388,7 +446,20 @@ Each verdict on a shared secret is recorded in the secret's space. Anyone who kn
 
 `rtkd bridge PLATFORM` serves one platform through its custodian. Its `bridge.toml` names the operator, the spaces it answers in, the platform workspace and conversation, and the credential's handle. GitHub, SMS, voice and Teams call the bridge, so they also need an `[inbound]` section with the exact `url` configured at the platform and an `[inbound.listener]`, under a name that is not the broker's. GitHub adds `signing_secret`, the handle of the webhook's secret. Telnyx adds `public_key`. Teams adds `app_id`. Twilio needs nothing more, since its auth token signs; it fetches the files of mirrored messages from the same listener, under `<url>/media/`. Email, Slack, Discord, Matrix and Telegram take no such section.
 
-The credential's creator fixes where it may be used: the API origin and certificate pin, the `account` and the `gateway`. For GitHub the account is `owner/repository`. For Telnyx it is the sending number and the gateway is the media origin. For Twilio it is the account SID and the gateway is the sending number, except that the `verify` use has the callback URL there. For Teams it is the app ID followed by the connector's service path, and the gateway is the tenant's token endpoint. For Matrix it is the bridge account's full user ID, and for Telegram the bot's username; both have the API origin as their gateway.
+Slack takes two tokens and refuses each where the other belongs, so its bridge has two credentials. Name their handles under `[credentials]` with `rtk --service bridge-slack config set`:
+
+| Entry | Token | Rights at Slack | Uses in its policy | `gateway` |
+|---|---|---|---|---|
+| `slack` | The bot token | `chat:write`, `files:write`, `files:read`, and `channels:history`, `groups:history` and `im:history` for the events | `send`, `upload`, `download` | `https://files.slack.com` |
+| `slack-socket` | The app-level token | `connections:write` | `receive` | `wss://*.slack.com`, with `gateway_pin` `public` |
+
+Turn on Socket Mode and subscribe the bot to `message.channels`, `message.groups` and `message.im`. Without `slack-socket` the bridge posts and hears nothing. Without `slack` it does neither, because an attachment posts with that credential. The service's log names the entry that is missing.
+
+Slack names the host of the socket anew each time and publishes no list. `wss://*.slack.com` therefore stands for any one host directly below `slack.com`, and the activation you confirm says so. Only this use may have it, and the token does not go to that host, but what that host sends counts as coming from Slack. Everywhere else the address is exact.
+
+A custodian with a network file reaches only the origins written out in it and trusts only the authority named in it, also under the pin `public`. `wss://*.slack.com` then allows no more than the hosts the file lists.
+
+The credential's creator fixes where it may be used: the API origin and certificate pin, the `account` and the `gateway`. The pin `public` (64 zeros) accepts any certificate that a public authority issued for that name, so the platform can change its certificate. Any other pin is the SHA-256 of one public key. For GitHub the account is `owner/repository`. To act as a GitHub App, it is `owner/repository#CLIENT_ID`, and the credential is the App's private key file as GitHub gave it, stored with the kind `signing-key`. Such a key asks for a custodian on another machine; one on this host needs the policy's `acknowledged: same-host-custody`, and refuses with `unsupported-for-recipient` an App that may write more than issues, pull requests and contents. The custodian signs with the key for tokens of an hour that reach that one repository, and the App has to be installed there. For Telnyx it is the sending number and the gateway is the media origin. For Twilio it is the account SID and the gateway is the sending number, except that the `verify` use has the callback URL there. For Teams it is the app ID followed by the connector's service path, and the gateway is the tenant's token endpoint. For Matrix it is the bridge account's full user ID, and for Telegram the bot's username; both have the API origin as their gateway.
 
 A command typed on a platform runs nothing. `bridge.proposals` lists what waits for the caller: what their own linked account typed or a mail they signed, and, where its sender is linked to nobody who could confirm it, what the space's policy routes to its approvers, the members who hold `approval:sign`. A mail that no member signed is asked of them too, and is shown as a claim. Three operations of one account and 16 of all such senders of an attachment may wait at once; what goes past that lapses, and the bridge's log counts it. `bridge.confirm` runs an operation as whoever confirms it first.
 
@@ -406,11 +477,11 @@ When a platform user starts a conversation with one member, the invitation says 
 
 ### Telephone calls
 
-**An ordinary build does not offer them:** the feature `voice` is off, because one of its four tests failed ([what is open](../../docs/FOLLOWUPS.md#rtk-calls)). Every way in answers `capability-absent`.
+**They have met no real provider,** and nobody has run them on a system install ([what is open](../../docs/FOLLOWUPS.md#rtk-calls)). In a build without the feature `voice` every way in answers `capability-absent`.
 
 `rtkd bridge voice` lets the person who holds one telephone take part in one space's calls (feature `voice`); `spaces` names that space alone. The bridge's device joins the call like any member's device, through its own media process, so the forwarder and the broker hold no key. The provider is Telnyx, the reference provider of PRD §25 E3. It signs its reports and the connection that carries the audio with one public key, so no shared secret is needed to judge either, and its audio stream needs no media server.
 
-1. The person dials the bridge's number. Caller ID proves nothing, so that call is turned away. If the space has a call and the bridge holds `call:join`, the bridge rings the number its attachment names: whoever answers holds that telephone. Anybody can claim the number and so make it ring: after three times in a row in which nobody pressed the key, it is left alone for ten minutes.
+1. The person dials the bridge's number. Caller ID proves nothing, so that call is turned away. If the space has a call and the bridge holds `call:join`, the bridge rings the number its attachment names: whoever answers holds that telephone. Whoever dials while the bridge is still ending the previous call is only turned away and has to dial again. Anybody can claim the number and so make it ring: after three times in a row in which nobody pressed the key, it is left alone for ten minutes.
 2. They are told that the bridge's operator, Telnyx and the carriers hear everything, and press 1 to join. A voicemail box does not. Until then nothing crosses in either direction.
 3. The bridge joins and tells the space whose voice it carries. `call.media_status` lists the telephone under `phones` with who hears the call on the way, and the space's declared destinations have named them since the attachment.
 4. The telephone plays only the members whose own consent names this attachment, or this platform and operator. The person is told how many they cannot hear, and that the call is recorded. From the moment the bridge learns of a recording, nothing the person says goes into the call until the provider has reported that this sentence was spoken to its end; when that takes longer than 45 seconds, for whatever reason, they are let go. What was already on its way when the recording began can still be in it, as with every participant.

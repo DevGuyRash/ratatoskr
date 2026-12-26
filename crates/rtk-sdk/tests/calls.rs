@@ -1,7 +1,7 @@
 //! Sequenced calls through the endpoint public API (PRD §6.14, §25 B4, Appendix A).
-#![cfg(all(unix, feature = "calls"))]
+#![cfg(feature = "calls")]
 mod common;
-use common::{Member, WAIT, eventually};
+use common::{Member, WAIT, eventually, join_beside_a_change};
 #[path = "common/calls.rs"]
 mod fixture;
 use fixture::{Team, start_command};
@@ -21,6 +21,7 @@ async fn raw_start_needs_the_sequenced_right_and_reused_nonces_cannot_reuse_call
         CallCommand::Start {
             id: CallId([7; 16]),
             forwarder: "127.0.0.1:41001".parse().unwrap(),
+            forwarded_by: None,
             bandwidth: Bandwidth {
                 downlink_bps: 160_000,
                 stream_bps: 80_000,
@@ -40,6 +41,7 @@ async fn raw_start_needs_the_sequenced_right_and_reused_nonces_cannot_reuse_call
                 CallCommand::Start {
                     id: CallId([7; 16]),
                     forwarder: "127.0.0.1:41001".parse().unwrap(),
+                    forwarded_by: None,
                     bandwidth: Bandwidth {
                         downlink_bps: 160_000,
                         stream_bps: 80_000,
@@ -59,6 +61,7 @@ async fn raw_start_needs_the_sequenced_right_and_reused_nonces_cannot_reuse_call
         CallCommand::Start {
             id: CallId([7; 16]),
             forwarder: "127.0.0.1:41001".parse().unwrap(),
+            forwarded_by: None,
             bandwidth: Bandwidth {
                 downlink_bps: 160000,
                 stream_bps: 80000,
@@ -118,6 +121,7 @@ async fn a_start_must_name_a_concrete_unicast_forwarder() {
     let start = |forwarder: &str| CallCommand::Start {
         id: CallId([6; 16]),
         forwarder: forwarder.parse().unwrap(),
+        forwarded_by: None,
         bandwidth: Bandwidth {
             downlink_bps: 160_000,
             stream_bps: 80_000,
@@ -433,6 +437,7 @@ async fn the_speaking_policy_needs_space_admin_even_with_no_call_running() {
         CallCommand::Start {
             id: CallId([8; 16]),
             forwarder: "127.0.0.1:41001".parse().unwrap(),
+            forwarded_by: None,
             bandwidth: Bandwidth {
                 downlink_bps: 160_000,
                 stream_bps: 80_000,
@@ -1132,6 +1137,7 @@ async fn a_device_admitted_during_a_call_takes_the_call_and_the_policy_as_they_s
     let start = CallCommand::Start {
         id: CallId([8; 16]),
         forwarder: "127.0.0.1:41001".parse().unwrap(),
+        forwarded_by: None,
         bandwidth: Bandwidth {
             downlink_bps: 160_000,
             stream_bps: 80_000,
@@ -1470,7 +1476,11 @@ async fn honest_controls_racing_admissions_contradict_nobody() {
     let (hearing, earlier) = ([&t.a], [&c]);
     let (_, d) = tokio::join!(
         t.rights_heard_by(t.b.principal, false, false, &hearing),
-        t.admit_unconfirmed(15004, &earlier)
+        async {
+            let d = t.enroll(15004, &earlier).await;
+            join_beside_a_change(&t.a, &t.ac, &d.member, t.space).await;
+            d
+        }
     );
     let tip = t.tip().await;
     for member in [&t.a, &t.b, &c.member, &d.member] {
@@ -1724,6 +1734,7 @@ async fn a_control_that_skips_part_of_the_roster_is_void_for_every_receiver() {
             body: rtk_codec::to_vec(&CallCommand::Start {
                 id: CallId([5; 16]),
                 forwarder: "127.0.0.1:41001".parse().unwrap(),
+                forwarded_by: None,
                 bandwidth: Bandwidth {
                     downlink_bps: 160_000,
                     stream_bps: 80_000,
@@ -1836,7 +1847,8 @@ async fn a_start_given_up_on_rings_nowhere_later() {
     let Ok(away) = std::sync::Arc::try_unwrap(away) else {
         panic!("nobody else holds B's client");
     };
-    away.stop().await.unwrap();
+    // Its driver has to be gone, or it can still hand the start to the sequencer.
+    away.close().await;
     let start = t.b.endpoint.call_command(space, thread, start_command());
     let start = start.await.unwrap();
     assert!(t.b.endpoint.withdraw_call_start(start).await.unwrap());

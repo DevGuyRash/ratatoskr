@@ -3,7 +3,7 @@
 //! broker, the space or a pending confirmation is doing; their voice goes no further than a
 //! message of theirs would; they learn of a call without being handed a reference; and nobody is
 //! left in, or told they are connected to, a call whose starter is gone.
-#![cfg(all(unix, feature = "calls"))]
+#![cfg(feature = "calls")]
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod common;
 #[path = "../../rtk-sdk/tests/common/calls.rs"]
@@ -490,7 +490,8 @@ async fn an_address_that_cannot_carry_the_call_is_refused_with_its_reason() {
             } => reason,
             reply => panic!("{reply:?}"),
         };
-    assert!(reason(&unset).await.contains("configure calls.bind_ip"));
+    let said = reason(&unset).await;
+    assert!(said.contains("configure calls.bind_ip"), "{said}");
     unset.close().await;
     let elsewhere = Socket::provisioned(&t.b, t.bc.clone(), &t.pki, |components| {
         format!(

@@ -780,6 +780,7 @@ async fn explain_endpoint(
                 rtk_explain::explain::Denial::Outcome(outcome) => rtk_api::dto::DenialTrace {
                     outcome: outcome.clone(),
                     published_reason: None,
+                    meaning: None,
                 },
                 rtk_explain::explain::Denial::Recipient {
                     outcome,
@@ -789,6 +790,7 @@ async fn explain_endpoint(
                     published_reason: revealed_rule
                         .as_ref()
                         .map(|rule| format!("{} ({:?})", rule.subject, rule.action)),
+                    meaning: None,
                 },
             })
             .collect();
@@ -931,15 +933,29 @@ async fn explain_endpoint(
         HistoryStatus::Denied(outcome) => denials.push(rtk_api::dto::DenialTrace {
             outcome: outcome.clone(),
             published_reason: None,
+            meaning: None,
         }),
         HistoryStatus::Burned => denials.push(rtk_api::dto::DenialTrace {
             outcome: Outcome::TargetBurned,
             published_reason: None,
+            meaning: None,
         }),
         HistoryStatus::Commit
         | HistoryStatus::HistoryOnly
         | HistoryStatus::NotAddressed
         | HistoryStatus::Withheld => {}
+    }
+    if entry.status == HistoryStatus::Own
+        && let Some(outcome) = endpoint.denial(message).await.map_err(domain)?
+    {
+        denials.push(rtk_api::dto::DenialTrace {
+            outcome,
+            published_reason: None,
+            meaning: Some(
+                "The server says that a recipient's device refused this message. A refusal carries no signature, so only the server answers for it. A receipt is signed by the device it names."
+                    .into(),
+            ),
+        });
     }
     let receipts = endpoint.receipts(message).await.map_err(domain)?;
     for receipt in &receipts {
@@ -990,6 +1006,7 @@ async fn explain_endpoint(
                         reason: Some(rtk_types::UnknownReason::EvidenceGap),
                     },
                     published_reason: None,
+                    meaning: None,
                 });
             }
         }
@@ -1695,6 +1712,10 @@ async fn preflight_other(
         }
         PreflightAction::Secret(secret) => {
             let metadata = &secret.metadata;
+            // What `secret.put` refuses a bridge.
+            let unbound = crate::secret_state::require_bound(runtime.enrolls_as(), false)
+                .err()
+                .map(|error| error.outcome());
             let mut channels = Vec::new();
             if !metadata.policy.bound_uses.is_empty() {
                 let peer = context
@@ -1731,7 +1752,7 @@ async fn preflight_other(
                 channels.push((
                     SecretMode::Contained,
                     Some(rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4)),
-                    None,
+                    unbound.clone(),
                 ));
             }
             if !metadata.policy.veiled_uses.is_empty() {
@@ -1744,8 +1765,10 @@ async fn preflight_other(
                 channels.push((
                     SecretMode::Contained,
                     Some(rtk_types::UseClass::Veiled),
-                    matches!(t_cell, rtk_custodian::TCellStatus::Unavailable { .. })
-                        .then_some(Outcome::CapabilityAbsent),
+                    unbound.or(
+                        matches!(t_cell, rtk_custodian::TCellStatus::Unavailable { .. })
+                            .then_some(Outcome::CapabilityAbsent),
+                    ),
                 ));
             }
             if channels.is_empty() {
@@ -1801,12 +1824,9 @@ async fn preflight_other(
                         use_class: *class,
                         reveal_equivalent: *class
                             == Some(rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4)),
-                        // An absent capability is refused before anything about who would
-                        // receive it, as the import refuses it.
-                        outcome: match grammar {
-                            Some(Outcome::CapabilityAbsent) => grammar.clone(),
-                            _ => result.err().or_else(|| grammar.clone()),
-                        },
+                        // A use that can be nobody's here is refused before anything about who
+                        // would receive it, as the import refuses it.
+                        outcome: grammar.clone().or(result.err()),
                     });
                 }
             }
@@ -1830,27 +1850,27 @@ async fn preflight_other(
                 .iter()
                 .find(|clause| clause.name == secret.use_name)
                 .ok_or_else(|| Error::refused(Outcome::PolicyDenied, "secret use policy"))?;
-            let values = secret
-                .args
-                .as_object()
-                .ok_or_else(|| Error::malformed("secret use parameters"))?;
-            let mut parameters = std::collections::BTreeMap::new();
-            for (name, value) in values {
-                let parameter = if let Some(value) = value.as_i64() {
-                    rtk_secrets::policy::Parameter::Integer(value)
-                } else if let Some(value) = value.as_str() {
-                    rtk_secrets::policy::Parameter::Text(value.into())
-                } else if let Some(value) = value.as_bool() {
-                    rtk_secrets::policy::Parameter::Boolean(value)
-                } else {
-                    return Err(Error::refused(
-                        Outcome::SecretUseDenied {
-                            reason: Some(rtk_types::SecretUseDeniedReason::OutsideAdapter),
-                        },
-                        "secret use grammar",
-                    ));
-                };
-                parameters.insert(name.clone(), parameter);
+            // What the use signs beside its typed parameters: a document or a request by digest, and
+            // a provider call's reservation.
+            let mut parameters = match secret.args.get("parameters") {
+                None => Default::default(),
+                Some(given) => rtk_custodian::adapter::typed_parameters(
+                    serde_json::from_value(given.clone())
+                        .map_err(|_| Error::malformed("secret use parameters"))?,
+                )
+                .map_err(domain)?,
+            };
+            for (given, signed) in [
+                ("content_base64", "content_sha256"),
+                ("request", "content_sha256"),
+                ("budget", "reservation_sha256"),
+            ] {
+                if secret.args.get(given).is_some() {
+                    parameters.insert(
+                        signed.into(),
+                        rtk_secrets::policy::Parameter::Text("0".repeat(64)),
+                    );
+                }
             }
             clause.validate_parameters(&parameters).map_err(domain)?;
             secrets.push(SecretPrediction {

@@ -236,7 +236,7 @@ pub(crate) fn read_through(ctx: &Ctx<'_>, space: SpaceId, at: Timestamp, head: S
 
 /// Whether `at` is no older than a revocation may be when it is acted on (§3.9).
 fn recent(ctx: &Ctx<'_>, at: Timestamp) -> bool {
-    at <= ctx.now && ctx.now.saturating_since(at) <= defaults::REVOCATION_FEED_FRESHNESS
+    at.is_fresh(ctx.now, defaults::REVOCATION_FEED_FRESHNESS)
 }
 
 /// Whether this device has read the feed and the log of `record`'s space lately.
@@ -304,12 +304,14 @@ pub(crate) fn end(
     gift: &SecretGift,
     given: &[GivenSecret],
 ) -> Result<Option<SecretEnd>> {
+    // Burning a later generation burns the ones before it as well: what a holder that missed the
+    // rotation still has goes with them.
     let mut gone = false;
-    for same in given
+    for since in given
         .iter()
-        .filter(|other| other.gift.generation == gift.generation)
+        .filter(|other| other.gift.generation >= gift.generation)
     {
-        gone |= burned(ctx, same.message)?;
+        gone |= burned(ctx, since.message)?;
     }
     let revocation = revocation_key(gift.space, gift.handle, gift.creator);
     let through: Option<Option<Generation>> = ctx.tx.get(REVOKED, &revocation)?;
@@ -452,6 +454,13 @@ fn current(ctx: &Ctx<'_>, space: SpaceId, creator: PrincipalId) -> Result<Vec<Gi
 }
 
 impl Endpoint {
+    /// Whether this device lately read the log of `space` to where the broker said it ended (§3.9,
+    /// §8.5). Until it has, what it does not find there may only not have arrived yet.
+    pub async fn has_read_lately(&self, space: SpaceId) -> Result<bool> {
+        self.run(move |ctx| read_lately(ctx, &crate::space::load(ctx.tx, space)?))
+            .await
+    }
+
     /// Whether the secret `gift` names still stands, by everything this device knows.
     pub async fn secret_standing(&self, gift: SecretGift) -> Result<SecretStanding> {
         self.run(move |ctx| standing(ctx, &gift)).await
@@ -543,15 +552,18 @@ impl Endpoint {
     }
 
     /// How many secrets of `creator`'s went to somebody else in `space` and are not over, and those
-    /// of `ending` that did: what ends for everybody when its creator is no longer there.
+    /// of `ending` that did: what ends for everybody when its creator is no longer there, or `device`
+    /// of the creator's, where it names one.
     pub async fn shared_secrets(
         &self,
         space: SpaceId,
         creator: PrincipalId,
+        device: Option<DeviceId>,
         ending: BTreeSet<SecretHandleId>,
     ) -> Result<u32> {
         self.run(move |ctx| {
             let mut given = current(ctx, space, creator)?;
+            given.retain(|given| device.is_none_or(|device| given.gift.device == device));
             for handle in ending {
                 if given.iter().all(|given| given.gift.handle != handle) {
                     given.extend(gifts(ctx, space, handle)?.pop());

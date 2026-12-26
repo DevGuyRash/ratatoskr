@@ -371,6 +371,26 @@ impl GatesPassed {
         }
     }
 
+    /// Like [`attest`](Self::attest), for a message whose wake joined the one granted by
+    /// `covering` (§11.5): that grant caps the level. Where `covering` does not
+    /// [cover](crate::DeliveryAnnotation::covers) the message, its own grant does.
+    pub fn attest_joined(
+        message: &ValidatedMessage,
+        level: WakeLevel,
+        covering: &crate::DeliveryAnnotation,
+    ) -> Self {
+        let own = &message.annotation.statement;
+        if !covering.covers(own) {
+            return Self::attest(message, level);
+        }
+        GatesPassed {
+            digest: message.digest,
+            level: level
+                .min(message.header.statement.wake_requested)
+                .min(covering.wake_granted),
+        }
+    }
+
     /// The dispatched level; `none` means an inbox entry and flags only, no model run.
     pub fn level(&self) -> WakeLevel {
         self.level

@@ -67,6 +67,14 @@ pub(crate) async fn adopt(runtime: &EndpointRuntime) -> Result<()> {
     if state.join("remote-broker.rce").try_exists()? {
         return Ok(());
     }
+    // An installation's further agents are in the org of its first one, which alone holds the root.
+    let root = runtime
+        .identity_keys()?
+        .signing_key(crate::endpoint::ROOT_KEY)
+        .map_err(domain)?;
+    if root.is_none() {
+        return Ok(());
+    }
     open(runtime, &state).await.map(|_| ())
 }
 
@@ -537,12 +545,12 @@ async fn unless_refused<T>(
 /// Remove `device` from this principal everywhere: its revocation at the broker, which ends its
 /// sessions, the signed removal in the principal's journal, on which every member puts it out, and
 /// its place in this device's own spaces. What is cut off in between goes on in
-/// [`resume_removals`]; what is refused does not.
+/// [`resume_removals`]; what is refused does not. The answer counts the spaces it is in still.
 pub(crate) async fn revoke(
     runtime: &EndpointRuntime,
     state_dir: &Path,
     device: rtk_types::DeviceId,
-) -> Result<rtk_api::dto::Committed> {
+) -> Result<(rtk_api::dto::Committed, usize)> {
     // A command and the maintenance round may be at the same removal.
     let _one = runtime.removals.lock().await;
     let signed = runtime.endpoint().sign_device_removal(device).await;
@@ -627,24 +635,11 @@ pub(crate) async fn revoke(
         .submit_device_set_changes(&client)
         .await
         .map_err(domain)?;
-    let mut seq = rtk_types::Seq(position);
-    for space in spaces {
-        let removed = async {
-            let endpoint = runtime.endpoint();
-            let outbox = endpoint.queue_native_removal(space, device).await?;
-            endpoint.commit_native_change(&client, outbox).await
-        };
-        match removed.await {
-            Ok(at) => seq = at,
-            // The revocation stands. Another member knows of it by now and may have committed
-            // first, and what is left is removed by the next round of maintenance (§4.7).
-            Err(error) => {
-                tracing::info!(target: "rtk_service", %space, %device, outcome = %rtk_types::HasOutcome::outcome(&error), "a revoked device was not removed now");
-            }
-        }
-    }
-    Ok(rtk_api::dto::Committed {
+    let leaving = spaces.into_iter().map(|space| (space, device));
+    let taken = runtime.endpoint().take_out_revoked(&client, leaving).await;
+    let committed = rtk_api::dto::Committed {
         generation: Generation(1),
-        seq,
-    })
+        seq: taken.at.unwrap_or(rtk_types::Seq(position)),
+    };
+    Ok((committed, taken.left))
 }
