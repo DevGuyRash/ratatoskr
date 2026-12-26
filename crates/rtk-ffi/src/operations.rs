@@ -348,6 +348,7 @@ fn render_body(body: SealedBodyView) -> Result<Value, SdkError> {
     };
     Ok(object! {
         "payload" => payload,
+        "burn_label" => body.burn_label,
         "attachments" => body.attachments,
         "reply_to" => body.reply_to,
         "reply" => reply,
