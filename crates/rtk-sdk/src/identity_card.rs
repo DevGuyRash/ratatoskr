@@ -49,6 +49,7 @@ const EXCHANGE: DurationMs = DurationMs::from_days(14);
 const KEPT: DurationMs = DurationMs::from_days(28);
 const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// The cards left at the broker for the newcomers of a space.
+const SNAPSHOT: &str = "introduction-card-snapshot";
 const STORED: &str = "stored-introductions";
 /// The members a Welcome introduces, by its commit.
 const FOR_WELCOME: &str = "welcome-introductions";
@@ -366,7 +367,9 @@ pub(crate) fn introductions(
         .tx
         .get(STORED, space.as_bytes())?
         .ok_or(Outcome::CasConflict)?;
-    if stored.until < ctx.now.saturating_add(EXCHANGE) {
+    if stored.until < ctx.now.saturating_add(EXCHANGE)
+        || !ctx.tx.exists(SNAPSHOT, &stored.place.hash)?
+    {
         return Err(Outcome::CasConflict.into());
     }
     // A newcomer learns who the members are, and not who left.
@@ -388,6 +391,29 @@ pub(crate) fn introductions(
         cards: rest,
         stored: Some(stored.place),
     })
+}
+
+/// For an offline recipient, include the same snapshot the online Welcome points at.
+/// Later arrivals are not disclosed and updated inline cards supersede the snapshot.
+pub(crate) fn portable(ctx: &Ctx<'_>, mut welcome: crate::Welcome) -> Result<crate::Welcome> {
+    if let Some(place) = welcome.stored.take() {
+        let bytes: serde_bytes::ByteBuf = ctx
+            .tx
+            .get(SNAPSHOT, &place.hash)?
+            .ok_or(Outcome::PolicyInputStale)?;
+        let cards: Vec<IdentityCard> = crate::store::decode(&bytes)?;
+        let inline: BTreeSet<_> = welcome
+            .introductions
+            .iter()
+            .map(IdentityCard::principal)
+            .collect();
+        welcome.introductions.extend(
+            cards
+                .into_iter()
+                .filter(|card| !inline.contains(&card.principal())),
+        );
+    }
+    Ok(welcome)
 }
 
 /// The members `welcome` introduces: in it, and at the broker as [`Endpoint::meet_members`] read them.
@@ -667,7 +693,7 @@ impl Endpoint {
         let blob = self
             .prepare_attachment(
                 space,
-                std::io::Cursor::new(cards),
+                std::io::Cursor::new(cards.clone()),
                 "introductions".into(),
                 "application/octet-stream".into(),
                 MAX_STORED,
@@ -693,6 +719,8 @@ impl Endpoint {
             tracing::debug!(outcome = %error.outcome(), "stored introductions have no expiry at the broker");
         }
         self.run(move |ctx| {
+            ctx.tx
+                .put(SNAPSHOT, &place.hash, serde_bytes::Bytes::new(&cards))?;
             if let Some(older) = ctx.tx.get::<Stored>(STORED, space.as_bytes())? {
                 // A Welcome that names it may still be on its way.
                 let replaced = [space.as_bytes().as_slice(), &older.place.hash].concat();
@@ -740,7 +768,18 @@ impl Endpoint {
                 failure.get_or_insert(error);
                 continue;
             }
-            self.run(move |ctx| ctx.tx.delete(STORED, &key)).await?;
+            self.run(move |ctx| {
+                ctx.tx.delete(SNAPSHOT, &hash)?;
+                if ctx
+                    .tx
+                    .get::<Stored>(STORED, &key)?
+                    .is_some_and(|current| current.place.hash == hash)
+                {
+                    ctx.tx.delete(STORED, &key)?;
+                }
+                Ok(())
+            })
+            .await?;
         }
         failure.map_or(Ok(()), Err)
     }
