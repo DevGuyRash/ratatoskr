@@ -785,3 +785,79 @@ async fn a_former_member_answers_only_for_what_was_sent_before_it_left() {
     assert!(!acted(after).await);
     t.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_urgent_grant_overtakes_ordinary_work_without_losing_it() {
+    let t = Pair::new(9291).await;
+    let sdk = &t.alice.endpoint;
+    let mut rights = sdk
+        .authority_view(t.space, t.alice.principal)
+        .await
+        .unwrap()
+        .rights;
+    rights.insert(rtk_policy::Right::new("wake:urgent").unwrap());
+    let id = sdk
+        .publish_authority(
+            t.space,
+            t.alice.principal,
+            rtk_sdk::AuthorityRules {
+                rights: Some(rights),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    t.a.wait_accepted(id, WAIT).await.unwrap();
+    let ordinary = t.wakes("ordinary").await;
+    let bob = &t.bob.endpoint;
+    assert!(!bob.priority_waiting().await.unwrap());
+    let urgent = t.sends(t.text("urgent", WakeLevel::Urgent)).await;
+    assert!(bob.priority_waiting().await.unwrap());
+    let (run, wakes) = bob.prepare_activation(1).await.unwrap().unwrap();
+    assert_eq!(messages(&wakes), [urgent]);
+    assert_eq!(wakes[0].evidence.level(), WakeLevel::Urgent);
+    bob.start_activation(run, vec![]).await.unwrap();
+    bob.finish_activation(run, ActivationEnd::Completed)
+        .await
+        .unwrap();
+    assert!(!bob.priority_waiting().await.unwrap());
+    assert_eq!(messages(&bob.take_wakes(1).await.unwrap()), [ordinary]);
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn incoming_pings_spend_local_fetch_budget_even_when_a_read_fails() {
+    use rtk_sdk::{PingDecision, WakeLimits};
+    let mut t = Pair::new(9293).await;
+    t.b.close().await;
+    let window = DurationMs::from_secs(60);
+    t.bob
+        .reopen_with_wake(
+            &t.pki,
+            WakeLimits {
+                per_sender: 1,
+                per_recipient: 1,
+                window,
+            },
+        )
+        .await;
+    t.b = BrokerClient::start(t.bob.endpoint.clone(), t.broker.connector());
+    t.b.connected(WAIT).await.unwrap();
+    let message = t.wakes("still pending").await;
+    t.broker.refuse_reads(t.space, 1);
+    assert_eq!(
+        t.b.receive_push_ping(WAIT).await.unwrap_err().outcome(),
+        Outcome::TargetUnavailable
+    );
+    assert_eq!(
+        t.b.receive_push_ping(WAIT).await.unwrap(),
+        PingDecision::RateLimited
+    );
+    t.clock.advance(window);
+    assert_eq!(
+        t.b.receive_push_ping(WAIT).await.unwrap(),
+        PingDecision::Fetch
+    );
+    assert_eq!(t.state(message).await, InboxState::Pending);
+    t.close().await;
+}

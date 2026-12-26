@@ -2,12 +2,13 @@
 //! "you have something on broker X" through APNs or FCM and fetches everything itself. The app
 //! hands over the token its platform issued; the broker keeps it only while it runs, so every
 //! session presents it again.
-use crate::client::Session;
+use crate::client::{BrokerClient, Session};
 use crate::store::{Tx, kind};
 use crate::{Endpoint, Result};
 use rtk_broker::wire::PushRegister;
 use rtk_proto::{Frame, FrameTransport};
 use rtk_types::Outcome;
+pub use rtk_wake::PingDecision;
 use serde::{Deserialize, Serialize};
 
 pub use rtk_broker::wire::PushPlatform;
@@ -41,6 +42,33 @@ pub enum PushStatus {
 
 fn load(tx: &Tx<'_>) -> Result<Option<Record>> {
     tx.get(kind::SINGLETON, KEY)
+}
+
+impl BrokerClient {
+    /// Receive a content-free ping for this broker (§11.4). Only an admitted
+    /// ping reads the device's cursors. No ping can dispatch a message.
+    pub async fn receive_push_ping(&self, timeout: std::time::Duration) -> Result<PingDecision> {
+        let decision = self
+            .endpoint
+            .inner
+            .wake
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .endpoint
+            .pings
+            .admit(self.endpoint.now());
+        if decision == PingDecision::RateLimited {
+            return Ok(decision);
+        }
+        tokio::time::timeout(timeout, async {
+            for space in self.endpoint.spaces().await? {
+                self.read_through(space, timeout).await?;
+            }
+            Ok(decision)
+        })
+        .await
+        .map_err(|_| crate::SdkError::Outcome(Outcome::TimedOut))?
+    }
 }
 
 impl Endpoint {
