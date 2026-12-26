@@ -513,17 +513,22 @@ impl<T: PlatformTransport> Bridge<T> {
             self.pair_unreachable(pair).await?;
             return Err(Outcome::TargetUnavailable.into());
         }
-        send(
+        // Each pair has one admission. A lost answer or a stop before the
+        // marker below must find the original outbox entry on the next pass.
+        let outbox = queue(
             endpoint,
-            client,
             via.config().space,
             &Dialogue::PairWelcome {
                 registration: pair,
                 space: admission.space,
                 welcome,
             },
+            Some(RequestId::from_bytes(*pair.as_bytes())),
         )
         .await?;
+        client.wait_accepted(outbox, WAIT).await.map_err(mapped)?;
+        rtk_env::failpoint!("bridge.pair.welcomed")
+            .map_err(|_| Error(Outcome::JournalUnavailable))?;
         self.store.put(key("pair-admitted", &pair)?, true).await?;
         done().await
     }
@@ -642,6 +647,8 @@ impl<T: PlatformTransport> Bridge<T> {
         if !info.members.contains(&record.sender) {
             return Err(Outcome::NotAdmitted.into());
         }
+        // Only the counterpart can say its device has consumed the Welcome.
+        self.store.put(key("pair-joined", &pair)?, true).await?;
         let config = held.config();
         let awaited = pair_awaited(config, &config.target, record.sender)?;
         let Some(asked) = self.store.get::<String>(awaited).await? else {
@@ -1096,10 +1103,10 @@ impl<T: PlatformTransport> Bridge<T> {
             } else {
                 Progress::Waits
             }
-        } else if self.is_inside(space).await {
+        } else if self.is("pair-joined", pair).await? && self.is_inside(space).await {
             Progress::In
         } else {
-            // That conversation is over, and a new one is made.
+            // The counterpart has yet to join, or the conversation is over.
             Progress::Waits
         })
     }
