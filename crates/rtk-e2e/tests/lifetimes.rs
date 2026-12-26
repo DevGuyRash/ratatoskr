@@ -80,18 +80,22 @@ impl Machine {
     fn rtk(&self, agent: Option<&str>, args: &[&str]) -> (Value, String) {
         let output = self.command(agent, args).output().unwrap();
         let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        // The arguments and output may include a pairing code or a handover.
         let mut value: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
-            panic!(
-                "{args:?} printed no response: {}{said}",
-                String::from_utf8_lossy(&output.stdout)
-            )
+            panic!("{:?} printed no response ({})", args.first(), output.status)
         });
         (value["reply"].take(), said)
     }
 
     fn done(&self, agent: Option<&str>, args: &[&str]) -> Value {
-        let (mut reply, said) = self.rtk(agent, args);
-        assert_eq!(reply["status"], "completed", "{args:?}: {reply} {said}");
+        let (mut reply, _) = self.rtk(agent, args);
+        assert_eq!(
+            reply["status"],
+            "completed",
+            "{:?} returned {}",
+            args.first(),
+            reply["outcome"]
+        );
         reply["result"].take()
     }
 
@@ -728,7 +732,20 @@ impl Person {
             home.start(); // renew the 30-day credential and its authority certificate
             home.clock.pass_days(10);
         }
-        let admitted = home.done(None, &admit);
+        // After a restart the daemon can answer status before its broker is back.
+        // Repeat only the identical admission while the broker is unavailable.
+        let admitted = home.eventually("the linked device is admitted", || {
+            let (mut reply, _) = home.rtk(None, &admit);
+            if reply["outcome"] == "target-unavailable" {
+                return None;
+            }
+            assert_eq!(
+                reply["status"], "completed",
+                "admission returned {}",
+                reply["outcome"]
+            );
+            Some(reply["result"].take())
+        });
         let handover = text(&admitted, "handover");
         if matches!(case, Link::LongJournal) {
             assert!(handover.len() > 512 * 1024);
