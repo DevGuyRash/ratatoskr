@@ -1302,6 +1302,8 @@ impl Outbox {
         check_cursor(cursor.after)?;
         let lagged = Arc::new(AtomicBool::new(true));
         let (reply, response) = oneshot::channel();
+        rtk_env::failpoint!("broker.before_subscribe")
+            .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
         handle(shared, cursor.space).submit(
             Command::Subscribe {
                 caller: session.caller.clone(),
@@ -2216,8 +2218,8 @@ where
             if spaces.len() != resume.cursors.len() {
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
-            // A space that can't be resumed does not keep the session from the others: one whose
-            // sequencer is away, and one this broker does not know the caller in, as after a restore
+            // A remote sequencer that is away does not keep the session from the other spaces,
+            // nor does a space this broker does not know the caller in, as after a restore
             // from before it joined. A read of that space is what tells the caller. They are asked for
             // side by side, so that the time does not add up what each one takes (§13.9).
             let corr = frame.corr;
@@ -3210,6 +3212,11 @@ where
         let mut outbox = session.outbox.lock().await;
         outbox.subscribe(shared, session, cursor).await
     };
+    // A mixed success would leave the device reading history without live
+    // delivery. Refuse the frame so it retries each local subscription.
+    if let Err(error @ BrokerError::Refused(Outcome::TargetUnavailable)) = result {
+        return Err(error);
+    }
     if matches!(reach, Reach::Here) {
         result = unless_elsewhere(shared, caller, space, result).await;
     }
