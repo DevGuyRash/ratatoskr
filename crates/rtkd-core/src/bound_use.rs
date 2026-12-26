@@ -311,6 +311,8 @@ mod tests {
         let expires = now.saturating_add(DurationMs::from_hours(1));
         let seed = zeroize::Zeroizing::new([2; 32]);
         secret_state::Received {
+            sources: vec![],
+            disclosure: Default::default(),
             gift: rtk_sdk::SecretGift {
                 space,
                 handle,

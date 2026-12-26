@@ -480,7 +480,7 @@ async fn a_late_envelope_changes_only_its_seal_and_missing_custody_is_final() {
     let user = member(&world, 7362, PrincipalKind::Human).await;
     introduce(&maker, &user).await;
     let (makers, users) = (world.client(&maker).await, world.client(&user).await);
-    let from = (&maker, &makers);
+    let from: (&Member, &BrokerClient) = (&maker, &makers);
     let space = world.team(from, &[(&user, &users)]).await;
     for n in [1, 2] {
         let (mut payload, gift) = sealed(&maker, space, n, 1, &[&user]).await;

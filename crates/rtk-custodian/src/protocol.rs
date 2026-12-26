@@ -780,6 +780,7 @@ impl GateCall {
 
 /// Answers on the use socket.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)] // one answer per frame; boxing would buy nothing
 pub enum GateAnswer {
     Redelivered(rtk_proto::SecretEnvelope),
     /// Private spend-register progress, and this passport's won slot once proven.
