@@ -1790,7 +1790,11 @@ async fn two_silent_partners(env: Env) {
     wait_peered(&broker, b.id).await;
     let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
     let mut reader = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
-    let (home, added) = space_with(&mut owner, &mut [&mut reader]).await;
+    // Only the reader follows now. The mixed resume below must actually
+    // start a subscription for the owner, even when its other cursor fails.
+    let home = create_space(&mut owner).await;
+    let added = add_members(&mut owner, home, 0, &[&reader.id]).await;
+    resume(&mut reader, home, added).await;
     let seen_a = tokio::sync::watch::Sender::new(0);
     let seen_b = tokio::sync::watch::Sender::new(0);
     async fn hold(peer: &mut FakePeer, prefix: u8, seen: &tokio::sync::watch::Sender<usize>) {
@@ -1864,13 +1868,14 @@ async fn two_silent_partners(env: Env) {
                 Start::default().limits.retry_after_ms
             );
         }
-        resume(&mut owner, home, added + 1).await;
         let next = send_text(&mut reader, home, 1, b"still subscribed").await;
         let got = items_through(&mut owner, added + 2, WAIT).await;
+        assert_seqs(&got, &broker.key, &[added + 2]);
         assert_eq!(
             got.last().unwrap().annotation().statement.message_ref(),
             next.annotation.statement.message_ref()
         );
+        resume(&mut owner, home, added + 2).await;
         assert_eq!((*seen_a.borrow(), *seen_b.borrow()), (48, 32));
     };
     tokio::select! {
