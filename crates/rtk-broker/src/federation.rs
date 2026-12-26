@@ -77,6 +77,7 @@ use rustls::pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_util::sync::CancellationToken;
 
 use crate::context::Shared;
 use crate::error::{BrokerError, BrokerResult};
@@ -89,7 +90,7 @@ pub const MAX_HOPS: u8 = 4;
 /// The longest path a route header may carry.
 const MAX_PATH: usize = 8;
 /// How long a forwarded request or query waits for its answer.
-const ANSWER_WAIT: Duration = Duration::from_secs(30);
+pub(crate) const ANSWER_WAIT: Duration = Duration::from_secs(30);
 /// How long a locate query waits for each peer.
 pub(crate) const LOCATE_WAIT: Duration = Duration::from_secs(5);
 /// A link with nothing to say sends a ping this often; one silent for four times as long ends.
@@ -113,8 +114,10 @@ const AGREEMENT: usize = 64;
 /// They may take as long as [`ANSWER_WAIT`]. The rest is for the question where a space is: without its
 /// answer nobody hears that a space does not exist.
 const OTHERS: usize = 192;
-/// Home sessions of a peer's device that this broker knows apart, by the order in which they began.
-const HOME_SESSIONS: usize = 4;
+/// Questions about additions, of those [`OTHERS`], that this broker has open at one peer.
+const ADDITIONS: usize = 32;
+/// Earlier home sessions of a peer's device that are remembered.
+const EARLIER: usize = 8;
 
 /// The statement class of a peer hello, signed with the broker key.
 pub const PEER_HELLO: StatementClass =
@@ -453,6 +456,40 @@ impl LinkReady {
     }
 }
 
+/// The home sessions of one device that a peer spoke of.
+struct Homes {
+    latest: SessionId,
+    /// Cancelled when `latest` ends or another follows it.
+    over: CancellationToken,
+    /// Those before it, or that ended before a request of theirs came: at most [`EARLIER`], the last first.
+    earlier: VecDeque<SessionId>,
+}
+
+impl Homes {
+    fn new(latest: SessionId) -> Self {
+        Self {
+            latest,
+            over: CancellationToken::new(),
+            earlier: VecDeque::new(),
+        }
+    }
+
+    fn remember(&mut self, home: SessionId) {
+        if !self.earlier.contains(&home) {
+            self.earlier.push_front(home);
+            self.earlier.truncate(EARLIER);
+        }
+    }
+}
+
+/// Whether one more device can be remembered. At [`RELAYS`] those whose last session ended are forgotten.
+fn has_room(homes: &mut HashMap<DeviceId, Homes>) -> bool {
+    if homes.len() >= RELAYS {
+        homes.retain(|_, known| !known.over.is_cancelled());
+    }
+    homes.len() < RELAYS
+}
+
 /// A proxied session here and the device's home session it serves.
 #[derive(Clone)]
 struct Proxied {
@@ -526,8 +563,8 @@ pub(crate) struct Federation {
     relayed: Mutex<HashMap<(BrokerId, DeviceId), Relay>>,
     /// Proxied sessions of peer-homed devices, by peer and device.
     proxied: Mutex<HashMap<(BrokerId, DeviceId), Proxied>>,
-    /// The home sessions of peers' devices, the latest first.
-    homes: Mutex<HashMap<(BrokerId, DeviceId), VecDeque<SessionId>>>,
+    /// The home sessions of peers' devices, for as long as the link is up. At most [`RELAYS`] devices of each peer.
+    homes: Mutex<HashMap<BrokerId, HashMap<DeviceId, Homes>>>,
     /// Serializes proxied-session creation.
     creating: tokio::sync::Mutex<()>,
     /// The peers each homed device's session forwarded to, with that session.
@@ -681,6 +718,7 @@ impl Federation {
             let room = Room {
                 all: Semaphore::new(IN_FLIGHT),
                 others: Semaphore::new(OTHERS),
+                additions: Semaphore::new(ADDITIONS),
             };
             (*peer, room)
         };
@@ -851,6 +889,10 @@ impl Federation {
         let until = tokio::time::Instant::now() + ANSWER_WAIT;
         let room = self.rooms.get(&peer).ok_or(Silence::NotAsked)?;
         let found = tokio::time::timeout_at(until, async {
+            let addition = match question {
+                PeerMessage::ValidateAdmission { .. } => Some(room.additions.acquire().await),
+                _ => None,
+            };
             let other = match question {
                 // The own cluster's agreement waits behind nothing that its devices ask for.
                 #[cfg(feature = "raft")]
@@ -858,7 +900,7 @@ impl Federation {
                 PeerMessage::Locate { .. } => None,
                 _ => Some(room.others.acquire().await),
             };
-            Some((other, room.all.acquire().await))
+            Some((addition, other, room.all.acquire().await))
         });
         let _room = found.await.map_err(|_| Silence::NotAsked)?;
         let (reply, answer) = oneshot::channel();
@@ -1051,37 +1093,57 @@ impl Federation {
         }
     }
 
-    /// A request of `device`'s home session `home` arrived from `peer`. One that was not heard of before
-    /// is the device's latest.
-    fn arrived(&self, peer: BrokerId, device: DeviceId, home: SessionId) {
+    /// A request of `device`'s home session `home` came from `peer`. What is cancelled once nothing more
+    /// is to be done for that session: at once if it ended, or if a later one is known. With it, the
+    /// session that this one follows, if that was still there. `None` when there is no room to remember
+    /// the device.
+    ///
+    /// A home broker lets a device have one session at a time and sends the requests of each before those
+    /// of the next, so the last one to appear is the living one.
+    fn arrived(
+        &self,
+        peer: BrokerId,
+        device: DeviceId,
+        home: SessionId,
+    ) -> Option<(CancellationToken, Option<SessionId>)> {
         let mut homes = self.homes.lock().unwrap_or_else(|e| e.into_inner());
-        if homes.len() >= RELAYS && !homes.contains_key(&(peer, device)) {
-            homes.clear();
+        let homes = homes.entry(peer).or_default();
+        if let Some(known) = homes.get_mut(&device) {
+            if known.latest == home {
+                return Some((known.over.clone(), None));
+            }
+            if known.earlier.contains(&home) {
+                let over = CancellationToken::new();
+                over.cancel();
+                return Some((over, None));
+            }
+            let followed = (!known.over.is_cancelled()).then_some(known.latest);
+            known.over.cancel();
+            known.remember(known.latest);
+            (known.latest, known.over) = (home, CancellationToken::new());
+            return Some((known.over.clone(), followed));
         }
-        let known = homes.entry((peer, device)).or_default();
-        if !known.contains(&home) {
-            known.push_front(home);
-            known.truncate(HOME_SESSIONS);
+        if !has_room(homes) {
+            return None;
         }
+        let known = homes.entry(device).or_insert(Homes::new(home));
+        Some((known.over.clone(), None))
     }
 
-    /// Whether a later home session of `device` than `home` is known.
-    fn is_past(&self, peer: BrokerId, device: DeviceId, home: SessionId) -> bool {
-        let homes = self.homes.lock().unwrap_or_else(|e| e.into_inner());
-        let latest = homes.get(&(peer, device)).and_then(VecDeque::front);
-        latest.is_some_and(|latest| *latest != home)
-    }
-
-    /// `device`'s home session `home` ended. If it was the latest, one before it may still be there.
+    /// `peer` says that `device`'s home session `home` ended. That stays known, for a request of it may
+    /// still be on its way.
     fn left(&self, peer: BrokerId, device: DeviceId, home: SessionId) {
         let mut homes = self.homes.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(known) = homes.get_mut(&(peer, device))
-            && known.front() == Some(&home)
-        {
-            known.pop_front();
-            if known.is_empty() {
-                homes.remove(&(peer, device));
+        let homes = homes.entry(peer).or_default();
+        if let Some(known) = homes.get_mut(&device) {
+            match known.latest == home {
+                true => known.over.cancel(),
+                false => known.remember(home),
             }
+        } else if has_room(homes) {
+            let known = Homes::new(home);
+            known.over.cancel();
+            homes.insert(device, known);
         }
     }
 
@@ -1239,7 +1301,8 @@ impl Federation {
         permission: rtk_proto::Signed<crate::identity_admission::JournalPermission>,
     ) -> BrokerResult<rtk_proto::Signed<crate::identity_admission::ValidatedAdmission>> {
         let peer = self.home_of(org).ok_or_else(BrokerError::not_found)?;
-        self.require_trust(peer)?;
+        let unavailable = || BrokerError::refused(Outcome::TargetUnavailable);
+        self.require_trust(peer).map_err(|_| unavailable())?;
         match self
             .ask(peer, |id| PeerMessage::ValidateAdmission {
                 id,
@@ -1257,7 +1320,9 @@ impl Federation {
                 validation.verify(&self.peers[&peer].key)?;
                 Ok(*validation)
             }
-            _ => Err(BrokerError::not_found()),
+            Ok(_) => Err(BrokerError::not_found()),
+            // Nobody decided anything, so the device may ask again.
+            Err(_) => Err(unavailable()),
         }
     }
 
@@ -1313,6 +1378,8 @@ struct Room {
     all: Semaphore,
     /// All but [`PeerMessage::Locate`] ([`OTHERS`]).
     others: Semaphore,
+    /// Of those, [`PeerMessage::ValidateAdmission`] ([`ADDITIONS`]).
+    additions: Semaphore,
 }
 
 /// Why a peer's answer to a question is missing.
@@ -2021,6 +2088,14 @@ where
                 .retain(|_, (asked, _)| *asked != peer);
         }
     }
+    let homes = federation
+        .homes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&peer);
+    for known in homes.into_iter().flatten() {
+        known.1.over.cancel();
+    }
     let ended: Vec<Proxied> = {
         let mut proxied = federation.proxied.lock().unwrap_or_else(|e| e.into_inner());
         let keys: Vec<_> = proxied
@@ -2269,7 +2344,16 @@ where
                 });
                 return true;
             }
-            let Ok(permit) = budget.clone().try_acquire_owned() else {
+            // Here, where requests come in their order. What serves them runs side by side.
+            let device = origin.certificate.statement.device;
+            let known = federation.arrived(peer, device, session);
+            if let Some((_, Some(followed))) = known {
+                for other in federation.end_relays(peer, device, followed) {
+                    let session = followed;
+                    federation.notify(other, PeerMessage::Ended { device, session });
+                }
+            }
+            let (Some((over, _)), Ok(permit)) = (known, budget.clone().try_acquire_owned()) else {
                 let mut refusal = crate::session::refusal(&BrokerError::Overloaded {
                     retry_after: DurationMs::from_millis(shared.limits.retry_after_ms),
                 });
@@ -2288,8 +2372,6 @@ where
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .check(route.message);
-            // Here, where requests come in their order. What serves them runs side by side.
-            federation.arrived(peer, origin.certificate.statement.device, session);
             let shared = shared.clone();
             let federation = federation.clone();
             shared.clone().tracker.spawn(async move {
@@ -2309,6 +2391,7 @@ where
                                 peer,
                                 space,
                                 session,
+                                &over,
                                 &origin,
                                 frame,
                             )
@@ -2321,6 +2404,7 @@ where
                                 &route,
                                 space,
                                 session,
+                                &over,
                                 origin,
                                 frame,
                             )
@@ -2486,10 +2570,20 @@ where
             shared.clone().tracker.spawn(async move {
                 let validation =
                     crate::identity_admission::validate(&shared, peer, *certificate, *permission)
-                        .await
-                        .ok()
-                        .map(Box::new);
-                federation.notify(peer, PeerMessage::AdmissionValidated { id, validation });
+                        .await;
+                let validation = match validation {
+                    Ok(validation) => Some(Some(Box::new(validation))),
+                    Err(error) => match rtk_types::HasOutcome::outcome(&error) {
+                        Outcome::NotFound | Outcome::SignatureInvalid | Outcome::Malformed => {
+                            Some(None)
+                        }
+                        // Trouble of its own is no word about the device, so nothing is said.
+                        _ => None,
+                    },
+                };
+                if let Some(validation) = validation {
+                    federation.notify(peer, PeerMessage::AdmissionValidated { id, validation });
+                }
                 drop(permit);
             });
         }
@@ -2549,7 +2643,8 @@ where
 /// toward its sequencer, which must not be on the request's route, with the route extended and
 /// a hop spent; the answer that comes back. The sender must be pinned to speak for the device's
 /// org. The relay is remembered, so the sequencer's deliveries and pairing ends come back
-/// through it.
+/// through it. Once the home session is `over`, nothing more of it is passed on: the next broker must see
+/// the device's sessions in their order.
 #[allow(clippy::too_many_arguments)]
 async fn relay_request<P, J>(
     shared: &Arc<Shared<P, J>>,
@@ -2558,6 +2653,7 @@ async fn relay_request<P, J>(
     route: &Route,
     space: SpaceId,
     home: SessionId,
+    over: &CancellationToken,
     origin: Box<Origin>,
     frame: Frame,
 ) -> Vec<Frame>
@@ -2579,11 +2675,21 @@ where
     if route.hops_left <= 1 {
         return refused(BrokerError::refused(Outcome::TargetUnavailable));
     }
-    let next = match federation.locate_from(space, &route.path).await.0 {
+    let located = tokio::select! {
+        biased;
+        () = over.cancelled() => return refused(BrokerError::refused(Outcome::TargetUnavailable)),
+        located = federation.locate_from(space, &route.path) => located.0,
+    };
+    let next = match located {
         Some((next, relays)) if u16::from(relays) + 2 <= u16::from(route.hops_left) => next,
         _ => return refused(BrokerError::refused(Outcome::TargetUnavailable)),
     };
     {
+        // The session ends under this lock, so no relay is kept for one that is over.
+        let _homes = federation.homes.lock().unwrap_or_else(|e| e.into_inner());
+        if over.is_cancelled() {
+            return refused(BrokerError::refused(Outcome::TargetUnavailable));
+        }
         let mut relayed = federation.relayed.lock().unwrap_or_else(|e| e.into_inner());
         if !relayed.contains_key(&(next, device)) && relayed.len() >= RELAYS {
             return refused(BrokerError::Overloaded {
@@ -2600,17 +2706,20 @@ where
         hops_left: route.hops_left - 1,
     };
     let sequenced = crate::session::is_sequenced(frame.cap.as_str(), &frame.op);
-    match federation
-        .ask(next, |id| PeerMessage::Request {
-            id,
-            route: onward,
-            space,
-            session: home,
-            origin,
-            frame,
-        })
-        .await
-    {
+    let asked = federation.ask(next, |id| PeerMessage::Request {
+        id,
+        route: onward,
+        space,
+        session: home,
+        origin,
+        frame,
+    });
+    let answer = tokio::select! {
+        biased;
+        () = over.cancelled() => return refused(unanswered(Some(Silence::NoAnswer), sequenced)),
+        answer = asked => answer,
+    };
+    match answer {
         Ok(PeerMessage::Response { frames, .. }) => {
             if frames.iter().any(out_of_reach) {
                 federation.forget_route(space, next);
@@ -2655,12 +2764,14 @@ where
 
 /// Run a peer-homed device's request about `space`, if it is about one, in its proxied session here
 /// (created on first use).
+#[allow(clippy::too_many_arguments)]
 async fn serve_request<P, J>(
     shared: &Arc<Shared<P, J>>,
     federation: &Arc<Federation>,
     peer: BrokerId,
     space: Option<SpaceId>,
     home: SessionId,
+    over: &CancellationToken,
     origin: &Origin,
     frame: Frame,
 ) -> Vec<Frame>
@@ -2669,7 +2780,7 @@ where
     J: JournalStore + Clone + 'static,
 {
     let corr = frame.corr;
-    let session = match proxied_session(shared, federation, peer, home, origin).await {
+    let session = match proxied_session(shared, federation, peer, home, over, origin).await {
         Ok(session) => session,
         Err(error) => {
             // Nothing began. What is only for now is no word about the request (§10.1).
@@ -2707,13 +2818,14 @@ where
 /// by it), creating it on first use: its credential must chain to a pinned org root, its org
 /// must be one `peer` is pinned to speak for, its certificate must verify, and it must not be
 /// revoked. A proxied session of an earlier home session of the device ends; the new one starts
-/// from the cursors the device resumes with. A request of an earlier one may arrive late. It does not
-/// end what serves the later one.
+/// from the cursors the device resumes with. A request of a home session that is `over` may arrive late.
+/// It gets none, and does not end what serves the later one.
 async fn proxied_session<P, J>(
     shared: &Arc<Shared<P, J>>,
     federation: &Arc<Federation>,
     peer: BrokerId,
     home: SessionId,
+    over: &CancellationToken,
     origin: &Origin,
 ) -> BrokerResult<Arc<Session>>
 where
@@ -2722,7 +2834,7 @@ where
 {
     let device = origin.certificate.statement.device;
     let _creating = federation.creating.lock().await;
-    if federation.is_past(peer, device, home) {
+    if over.is_cancelled() {
         return Err(BrokerError::refused(Outcome::TargetUnavailable));
     }
     let existing = federation
@@ -2783,6 +2895,11 @@ where
         home,
         session.clone(),
     ));
+    // Its end may have come meanwhile, when there was nothing here to close.
+    if over.is_cancelled() {
+        session.closer.close(Outcome::TargetUnavailable);
+        return Err(BrokerError::refused(Outcome::TargetUnavailable));
+    }
     Ok(session)
 }
 

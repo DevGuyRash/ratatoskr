@@ -157,6 +157,36 @@ pub(crate) fn is_read(cap: &str, op: &str) -> bool {
         )
 }
 
+/// Whether `(cap, op)` only asks for something, so that its answer can be dropped and the same request sent
+/// again. [`is_read`] is about something else: what a fail-closed broker still answers.
+pub(crate) fn only_asks(cap: &str, op: &str) -> bool {
+    match cap {
+        caps::SIGNATURE_BINDING => matches!(
+            op,
+            core_ops::CURSOR_READ
+                | wire::ops::BLOB_GET
+                | wire::ops::SPACE_SEARCH
+                | wire::ops::JOIN_CARD
+                | wire::ops::READMITTERS_READ
+                | wire::ops::BRIDGE_HANDOFF_READ
+                | "endpoint.feeds"
+                | "endpoint.evidence"
+                | "burn.sync"
+        ),
+        caps::EVIDENCE_JOURNAL => op == wire::ops::APPROVAL_CONSUMPTION,
+        AUTHORITY_CAP => matches!(
+            op,
+            wire::ops::IDENTITY_LOG
+                | wire::ops::AUTHORITY_HEADS
+                | wire::ops::LINK_DIAGNOSTIC
+                | wire::ops::NOTIFY_GET
+                | wire::ops::WEBHOOK_GET
+                | wire::ops::BRIDGE_GET
+        ),
+        _ => false,
+    }
+}
+
 /// The capabilities this broker offers: every active mandatory-security capability, plus the
 /// optional ones it implements: PostgreSQL fencing on that backend, and the capabilities its
 /// registered services handle (each one registered and active, checked at registration).
@@ -232,6 +262,8 @@ pub(crate) struct Session {
     nonces: Mutex<NonceWindow>,
     /// The subscriptions and the frames ready to send.
     pub(crate) outbox: tokio::sync::Mutex<Outbox>,
+    /// Places for questions to the homes of devices that this session adds.
+    pub(crate) questions: tokio::sync::Semaphore,
     /// The session's bounded live channel. Whoever pumps deliveries holds this lock while it
     /// waits; subscribing needs only the outbox, so a waiting pump never blocks a resume.
     pub(crate) live: tokio::sync::Mutex<mpsc::Receiver<Live>>,
@@ -491,6 +523,7 @@ impl Sessions {
             batch: AtomicU64::new(0),
             nonces: Mutex::new((BTreeSet::new(), HashSet::new())),
             outbox: tokio::sync::Mutex::new(Outbox::new(tx.clone())),
+            questions: tokio::sync::Semaphore::new(crate::identity_admission::QUESTIONS),
             live: tokio::sync::Mutex::new(rx),
             delivery_changed: tokio::sync::watch::channel(()).0,
             subscribed: Mutex::new(BTreeSet::new()),
@@ -636,6 +669,7 @@ impl Sessions {
             batch: AtomicU64::new(0),
             nonces: Mutex::new((BTreeSet::new(), HashSet::new())),
             outbox: tokio::sync::Mutex::new(Outbox::new(tx.clone())),
+            questions: tokio::sync::Semaphore::new(crate::identity_admission::QUESTIONS),
             live: tokio::sync::Mutex::new(rx),
             delivery_changed: tokio::sync::watch::channel(()).0,
             subscribed: Mutex::new(BTreeSet::new()),
@@ -2084,16 +2118,19 @@ where
             // waits for nobody. A stranger's commit asks nobody: the actor refuses it.
             let id = commit.header.statement.space;
             let from = (caller.principal, caller.device);
-            let vouched = match crate::space::listed(shared, from, id).await {
-                Ok(Some(_)) => {
+            let mut permissions = commit.permissions.iter();
+            let abroad =
+                permissions.any(|permission| Vouched::abroad(shared, permission.statement.org));
+            let vouched =
+                if abroad && matches!(crate::space::listed(shared, from, id).await, Ok(Some(_))) {
                     let adds = commit.adds.iter().zip(&commit.permissions);
                     let adds = adds.map(|(added, permission)| {
                         (permission.statement.org, added.clone(), permission.clone())
                     });
-                    Vouched::by_homes(shared, adds.collect()).await
-                }
-                _ => Vouched::default(),
-            };
+                    Vouched::by_homes(shared, session, adds.collect()).await
+                } else {
+                    Vouched::default()
+                };
             let accepted = sequence(session, retry, handle(shared, id), |reply| {
                 Command::Commit {
                     caller,
@@ -2939,12 +2976,19 @@ where
             let upgrade: wire::IdentityMembership = frame.open()?;
             let space = upgrade.permission.statement.space;
             let from = (caller.principal, caller.device);
-            let vouched = match crate::space::listed(shared, from, space).await {
-                Ok(Some(entry)) => {
+            let entry = match Vouched::abroad(shared, caller.org) {
+                true => crate::space::listed(shared, from, space)
+                    .await
+                    .ok()
+                    .flatten(),
+                false => None,
+            };
+            let vouched = match entry {
+                Some(entry) => {
                     let asked = (caller.org, entry.certificate, upgrade.permission.clone());
-                    Vouched::by_homes(shared, vec![asked]).await
+                    Vouched::by_homes(shared, session, vec![asked]).await
                 }
-                _ => Vouched::default(),
+                None => Vouched::default(),
             };
             let ack = ask_session(session, retry, handle(shared, space), |reply| {
                 Command::IdentityMembership {

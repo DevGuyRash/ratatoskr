@@ -80,6 +80,13 @@ on_both! {
     answers_that_wait_for_a_device_are_bounded => answers_bounded;
     a_partner_in_doubt_says_so_of_a_listed_space => doubt_about_listed;
     a_late_request_of_an_earlier_session_ends_no_later_one => late_request;
+    a_late_request_of_an_ended_session_shuts_no_later_one_out => late_after_the_end;
+    a_broker_in_the_middle_passes_nothing_on_for_an_ended_session => ended_in_the_middle;
+    additions_leave_room_for_other_requests_at_a_partner => room_beside_additions;
+    an_addition_waits_for_a_partner_that_does_not_answer => addition_without_an_answer;
+    an_addition_is_made_when_the_partner_is_back => addition_when_back;
+    a_broker_in_trouble_does_not_deny_a_device => trouble_is_no_denial;
+    an_upgraded_membership_is_judged_when_the_partner_has_answered => upgrade_after_the_answer;
     the_time_of_a_resume_tells_no_space_at_a_peer => resumes_distance;
     the_time_tells_no_space_while_a_peer_says_nothing => silences_distance;
     a_partner_in_doubt_about_somebody_tells_them_of_no_private_space => partner_in_doubt;
@@ -1141,11 +1148,15 @@ async fn receipts_beside_a_refusal(env: Env) {
     let (home, _) = space_with(&mut carol, &mut [&mut bob]).await;
     // One that comes before the other space, and one after it.
     let mut refusing = Vec::new();
-    for first in [0, 255] {
-        let mut space = random16();
-        space[0] = first;
+    for before in [true, false] {
+        let space = loop {
+            let space = SpaceId::from_bytes(random16());
+            if (space < home) == before {
+                break space;
+            }
+        };
         let create = rtk_broker::wire::SpaceCreate {
-            space: SpaceId::from_bytes(space),
+            space,
             epoch: 0,
             policy: rtk_broker::policy::SpacePolicy::new_private(alice.id.principal),
         };
@@ -1322,22 +1333,38 @@ async fn answers_bounded(env: Env) {
     let (_, a, mut fake) = with_fake_peer(&env, &f_org, None).await;
     let mut bob = Client::connect(a.addr, &env.ca, &env.org.identity()).await;
     let seen = tokio::sync::watch::Sender::new(0);
+    let blob = |space| rtk_broker::blob::BlobGet {
+        space,
+        blob: [7; 32],
+        index: 0,
+    };
     let story = async {
-        let (mut whole, mut later) = (0, 0);
-        let asked = ask_about(&mut bob, 64).await;
-        // The device takes nothing until all are there.
-        reaches(&seen, 64).await;
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        for corr in asked {
-            match bob.response(corr).await.unwrap().is::<Overloaded>() {
-                true => later += 1,
-                false => whole += 1,
+        for (round, blobs) in (1..).zip([false, true]) {
+            let (mut whole, mut later) = (0, 0);
+            let mut frames = Vec::new();
+            for _ in 0..64 {
+                let space = SpaceId::from_bytes(random16());
+                let asks = match blobs {
+                    true => Frame::wrap(0, &blob(space)),
+                    false => Frame::wrap(0, &read(space)),
+                };
+                frames.push(bob.corr_frame(asks.unwrap()));
             }
+            let asked = bob.send_frames(frames).await;
+            // The device takes nothing until all are there.
+            reaches(&seen, 64 * round).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            for corr in asked {
+                match bob.response(corr).await.unwrap().is::<Overloaded>() {
+                    true => later += 1,
+                    false => whole += 1,
+                }
+            }
+            assert!(
+                whole >= 4 && later > 0,
+                "blobs: {blobs}, {whole} answers, {later} for later"
+            );
         }
-        assert!(
-            whole >= 4 && later > 0,
-            "{whole} answers, {later} for later"
-        );
     };
     let answers = async {
         let mut asked = Vec::new();
@@ -1660,6 +1687,488 @@ async fn silent_home(env: Env) {
     tokio::select! {
         () = story => {}
         () = answer_no_request(&mut fake, other, &seen) => {}
+    }
+    alice.close().await;
+    drop(fake);
+    a.stop().await;
+}
+
+/// Whether the peer delivers the message `sent` to it, among what comes promptly.
+async fn delivers(fake: &mut FakePeer, sent: &SendAccepted) -> bool {
+    let deadline = tokio::time::Instant::now() + PROMPT;
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match fake.recv(left).await {
+            Some(PeerMessage::Deliver { frame, .. })
+                if Item::from_frame(&frame).is_some_and(|item| {
+                    item.annotation().statement.seq == sent.annotation.statement.seq
+                }) =>
+            {
+                return true;
+            }
+            Some(_) => {}
+            None => return false,
+        }
+    }
+}
+
+/// A device connects anew and its earlier session ends. Whatever still arrives of that one, in whatever
+/// order, the later session goes on being served.
+async fn late_after_the_end(env: Env) {
+    let f_org = Org::new(false);
+    let (_, a, mut fake) = with_fake_peer(&env, &f_org, None).await;
+    let bob = f_org.identity();
+    let mut alice = Client::connect(a.addr, &env.ca, &env.org.identity()).await;
+    let space = create_space(&mut alice).await;
+    add_members(&mut alice, space, 0, &[&bob]).await;
+    let [silent, earlier, later] = [(); 3].map(|()| SessionId::from_bytes(random16()));
+    let cursors = vec![Cursor {
+        space,
+        after: Seq(0),
+    }];
+    let resume = Frame::wrap(7, &SessionResume { cursors }).unwrap();
+    let reads = Frame::wrap(7, &read(space)).unwrap();
+    // The end of a session, or a request of one and whether it is served.
+    let steps = [
+        (silent, None),
+        (silent, Some((&reads, false))),
+        (earlier, Some((&reads, true))),
+        (earlier, None),
+        (later, Some((&resume, true))),
+        (earlier, Some((&reads, false))),
+        (silent, Some((&reads, false))),
+        (earlier, None),
+        (later, Some((&reads, true))),
+    ];
+    for (id, (home, step)) in (1..).zip(steps) {
+        let Some((frame, served)) = step else {
+            let device = bob.device;
+            let session = home;
+            fake.send(&PeerMessage::Ended { device, session }).await;
+            continue;
+        };
+        let route = route(fake.id, id);
+        let request = forwarded(id.into(), route, space, home, &bob, frame.clone());
+        fake.send(&request).await;
+        let answer = response(&mut fake, id.into()).await;
+        let refusal = answer[0].is::<Refused>().then(|| refused(&answer[0]));
+        let expected = (!served).then_some(Outcome::TargetUnavailable);
+        assert_eq!(refusal, expected, "step {id}");
+    }
+    let sent = send_text(&mut alice, space, 1, b"to the new session").await;
+    assert!(delivers(&mut fake, &sent).await, "the message is delivered");
+    alice.close().await;
+    drop(fake);
+    a.stop().await;
+}
+
+/// A broker in the middle looks for the space before it passes a request on. When the session of that
+/// request ends meanwhile, or a later one follows it, the sequencer hears of the later one alone.
+async fn ended_in_the_middle(env: Env) {
+    let ca = PeerCa::new();
+    let site = Site::main(&env, &ca, "r.peers.test", env.org.id, "r.example");
+    let (h_org, q_org) = (Org::new(false), Org::new(false));
+    let (h_key, q_key) = (
+        FakePeer::key_below(site.id()),
+        FakePeer::key_below(site.id()),
+    );
+    let (h_cert, q_cert) = (ca.issue("h.peers.test"), ca.issue("q.peers.test"));
+    let pin = |key: &SigningKey, name: &str, org: OrgId| Peer {
+        key: key.verifying_key(),
+        name: name.into(),
+        address: ([127, 0, 0, 1], rtk_testkit::free_port()).into(),
+        roots: vec![ca.root()],
+        orgs: [org].into(),
+        kt: peer_kt([org]),
+        handle_domains: BTreeSet::new(),
+    };
+    let peers = vec![
+        pin(&h_key, "h.peers.test", h_org.id),
+        pin(&q_key, "q.peers.test", q_org.id),
+    ];
+    let trust = [&env.org, &h_org, &q_org].map(|org| org.anchor.clone());
+    let options = Start {
+        trust: Some(trust.into()),
+        ..Start::default()
+    };
+    let r = site.start(&env, peers, options).await;
+    let mut h = FakePeer::connect(&site, &ca, &h_cert, h_key, None).await;
+    let mut q = FakePeer::connect(&site, &ca, &q_cert, q_key, None).await;
+    wait_peered(&r, h.id).await;
+    wait_peered(&r, q.id).await;
+    let mut id = 0;
+    for ends in [true, false] {
+        let bob = h_org.identity();
+        let [earlier, later] = [(); 2].map(|()| SessionId::from_bytes(random16()));
+        let [sought, known] = [(); 2].map(|()| SpaceId::from_bytes(random16()));
+        let first = id + 1;
+        let request = |id: u8, space, home| {
+            let frame = Frame::wrap(7, &read(space)).unwrap();
+            forwarded(id.into(), route(h.id, id), space, home, &bob, frame)
+        };
+        let (late, next) = (
+            request(first, sought, earlier),
+            request(first + 1, known, later),
+        );
+        id += 2;
+        h.send(&late).await;
+        let question = loop {
+            if let Some(PeerMessage::Locate { id, space, .. }) = q.recv(WAIT).await {
+                assert_eq!(space, sought);
+                break id;
+            }
+        };
+        let (device, session) = (bob.device, earlier);
+        if ends {
+            h.send(&PeerMessage::Ended { device, session }).await;
+        }
+        h.send(&next).await;
+        // The answer about the first space comes when the later session is already served.
+        let mut homes = Vec::new();
+        let deadline = tokio::time::Instant::now() + PROMPT;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match q.recv(left).await {
+                Some(PeerMessage::Locate { id, space, .. }) => {
+                    assert_eq!(space, known);
+                    let relays = Some(0);
+                    q.send(&PeerMessage::Located { id, relays }).await;
+                }
+                Some(PeerMessage::Request {
+                    id, session, frame, ..
+                }) => {
+                    homes.push(session);
+                    let outcome = Outcome::NotFound;
+                    let frames = vec![Frame::wrap(frame.corr, &Refused { outcome }).unwrap()];
+                    q.send(&PeerMessage::Response { id, frames }).await;
+                    if homes.len() == 1 {
+                        let (id, relays) = (question, Some(0));
+                        q.send(&PeerMessage::Located { id, relays }).await;
+                    }
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        assert_eq!(homes, [later], "ends: {ends}");
+        // The later session still ends for the device when it ends at the sequencer.
+        let session = later;
+        q.send(&PeerMessage::Ended { device, session }).await;
+        loop {
+            if let PeerMessage::Ended { device, session } = h.recv(WAIT).await.expect("the end") {
+                assert_eq!((device, session), (bob.device, later));
+                break;
+            }
+        }
+    }
+    drop((h, q));
+    r.stop().await;
+}
+
+/// A partner that is slow to vouch for devices is asked about few at a time, so somebody else's request
+/// reaches it. The commits here are refused in the end, which nobody knows before the partner answered.
+async fn room_beside_additions(env: Env) {
+    let f_org = Org::new(false);
+    let (site, a, mut fake) = with_fake_peer(&env, &f_org, None).await;
+    let alice_id = env.org.identity();
+    let mut alice = Client::connect(a.addr, &env.ca, &alice_id).await;
+    let mut dave = Client::connect(a.addr, &env.ca, &env.org.identity()).await;
+    let added: Vec<Identity> = (0..16).map(|_| f_org.identity()).collect();
+    let added: Vec<&Identity> = added.iter().collect();
+    let mut commits = Vec::new();
+    for _ in 0..14 {
+        let space = create_space(&mut alice).await;
+        let mut adding = commit(&alice_id, space, 5, Generation(1), &added, &[]);
+        permit(&mut adding, &added, space, site.id());
+        commits.push(alice.corr_frame(Frame::wrap(0, &adding).unwrap()));
+    }
+    let seen = tokio::sync::watch::Sender::new(0);
+    let story = async {
+        alice.send_frames(commits).await;
+        reaches(&seen, 1).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let began = std::time::Instant::now();
+        let elsewhere = read(SpaceId::from_bytes(random16()));
+        assert_eq!(refused(&dave.call(&elsewhere).await), Outcome::NotFound);
+        assert!(began.elapsed() < PROMPT, "{:?}", began.elapsed());
+    };
+    let answers = async {
+        loop {
+            match fake.recv(WAIT).await {
+                Some(PeerMessage::Locate { id, .. }) => {
+                    let relays = Some(0);
+                    fake.send(&PeerMessage::Located { id, relays }).await;
+                }
+                Some(PeerMessage::Request { id, frame, .. }) => {
+                    let outcome = Outcome::NotFound;
+                    let frames = vec![Frame::wrap(frame.corr, &Refused { outcome }).unwrap()];
+                    fake.send(&PeerMessage::Response { id, frames }).await;
+                }
+                Some(PeerMessage::ValidateAdmission { .. }) => seen.send_modify(|seen| *seen += 1),
+                _ => {}
+            }
+        }
+    };
+    tokio::select! {
+        () = story => {}
+        () = answers => {}
+    }
+    alice.close().await;
+    dave.close().await;
+    drop(fake);
+    a.stop().await;
+}
+
+/// The commit of `alice` that adds `eve` to a new space, with a permission that lasts for `lasts`.
+async fn brief_addition(
+    alice: &mut Client,
+    eve: &Identity,
+    sequencer: BrokerId,
+    lasts: rtk_types::DurationMs,
+) -> rtk_broker::wire::MembershipCommit {
+    let space = create_space(alice).await;
+    let mut adding = commit(&alice.id, space, 0, Generation(1), &[eve], &[]);
+    permit(&mut adding, &[eve], space, sequencer);
+    let mut permission = adding.permissions.remove(0).statement;
+    permission.expires = now().saturating_add(lasts);
+    adding
+        .permissions
+        .push(Signed::sign(permission, &eve.key).unwrap());
+    adding
+}
+
+/// Nobody has decided about a device while its home says nothing or can't be reached, so the committer
+/// is to ask again. That ends when the permission does.
+async fn addition_without_an_answer(env: Env) {
+    let f_org = Org::new(false);
+    let (site, a, mut fake) = with_fake_peer(&env, &f_org, None).await;
+    let eve = f_org.identity();
+    let mut alice = Client::connect(a.addr, &env.ca, &env.org.identity()).await;
+    let hour = rtk_types::DurationMs::from_hours(1);
+    let adding = brief_addition(&mut alice, &eve, site.id(), hour).await;
+    let brief = rtk_types::DurationMs::from_secs(40);
+    let running_out = brief_addition(&mut alice, &eve, site.id(), brief).await;
+    let runs_out = tokio::time::Instant::now() + Duration::from_secs(40);
+
+    // Asked, and silent.
+    let frame = alice.corr_frame(Frame::wrap(0, &adding).unwrap());
+    let sent = alice.send_frames(vec![frame]).await;
+    asked_about_an_addition(&mut fake).await;
+    let wait = Duration::from_secs(35);
+    let answer = alice.response_within(sent[0], wait).await.unwrap();
+    assert_eq!(refused(&answer), Outcome::TargetUnavailable);
+    // Asked, and gone before it answered.
+    let frame = alice.corr_frame(Frame::wrap(0, &adding).unwrap());
+    let sent = alice.send_frames(vec![frame]).await;
+    asked_about_an_addition(&mut fake).await;
+    drop(fake);
+    let answer = alice.response(sent[0]).await.unwrap();
+    assert_eq!(refused(&answer), Outcome::TargetUnavailable);
+    // Not to be reached.
+    for adding in [&adding, &running_out] {
+        let answer = alice.call(adding).await;
+        assert_eq!(refused(&answer), Outcome::TargetUnavailable);
+    }
+    tokio::time::sleep_until(runs_out + Duration::from_millis(200)).await;
+    let answer = alice.call(&running_out).await;
+    assert_eq!(refused(&answer), Outcome::NotFound);
+    alice.close().await;
+    a.stop().await;
+}
+
+/// A colleague at a partner is added although the partner's server restarts meanwhile: the same commit is
+/// taken when it is back. A device that the partner does not know is refused for good.
+async fn addition_when_back(env: Env) {
+    let pair = Pair::new(&env).await;
+    let (alice_id, bob_id) = (env.org.identity(), pair.b_org.identity());
+    let mut alice = Client::connect(pair.a.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(pair.b.addr, &env.ca, &bob_id).await;
+    let entry = kt_entry_of(bob_id.principal, &bob_id.credential, &[&bob_id.certificate]);
+    let publication = pair.b_org.sign_kt(KtPublication {
+        org: pair.b_org.id,
+        entry,
+        previous: None,
+        journal: 0,
+        issued_at: now(),
+    });
+    let published = bob.call(&KtPublish { publication }).await;
+    open_or_refusal::<KtPublished>(&published).unwrap();
+    let space = create_space(&mut alice).await;
+    let unknown = pair.b_org.identity();
+    let of_nobody = permitted_commit(&alice_id, &unknown, space, 0, pair.a_site.id());
+    let answer = alice.call(&of_nobody).await;
+    assert_eq!(refused(&answer), Outcome::NotFound);
+
+    let adding = permitted_commit(&alice_id, &bob_id, space, 0, pair.a_site.id());
+    pair.b.stop().await;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while pair.a.running.peered(pair.b_site.id()) {
+        assert!(tokio::time::Instant::now() < deadline, "the link went down");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let answer = alice.call(&adding).await;
+    assert_eq!(refused(&answer), Outcome::TargetUnavailable);
+    let peers = vec![pair.a_site.as_peer(&pair.ca)];
+    let options = Pair::options(&env, &pair.b_org);
+    let b = pair.b_site.start(&env, peers, options).await;
+    wait_peered(&pair.a, pair.b_site.id()).await;
+    wait_peered(&b, pair.a_site.id()).await;
+    open_or_refusal::<SendAccepted>(&alice.call(&adding).await).unwrap();
+    alice.close().await;
+    pair.a.stop().await;
+    b.stop().await;
+}
+
+/// A broker that can't say whether it knows a device, here because it stopped after a restore, says
+/// nothing. An empty answer would tell the asker that it does not know it.
+async fn trouble_is_no_denial(env: Env) {
+    let f_org = Org::new(false);
+    let options = Start {
+        witnessed: Some(missing_revocation(env.org.identity().principal)),
+        ..Start::default()
+    };
+    let (_, a, mut fake) = with_fake_peer_options(&env, &f_org, None, options).await;
+    assert_eq!(a.mode, rtk_broker::ServingMode::FailClosed);
+    let bob = env.org.identity();
+    let space = SpaceId::from_bytes(random16());
+    let commit = permitted_commit(&f_org.identity(), &bob, space, 0, fake.id);
+    fake.send(&PeerMessage::ValidateAdmission {
+        id: 1,
+        certificate: Box::new(bob.certificate.clone()),
+        permission: Box::new(commit.permissions[0].clone()),
+    })
+    .await;
+    let deadline = tokio::time::Instant::now() + PROMPT;
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match fake.recv(left).await {
+            Some(PeerMessage::AdmissionValidated { validation, .. }) => {
+                panic!("answered with {validation:?}")
+            }
+            Some(_) => {}
+            None => break,
+        }
+    }
+    drop(fake);
+    a.stop().await;
+}
+
+/// A member's device asks for proof of its membership. What that rests on may end while its home is
+/// asked, so it is judged with what holds afterwards.
+async fn upgrade_after_the_answer(env: Env) {
+    let f_org = Org::new(false);
+    let (site, a, mut fake) = with_fake_peer(&env, &f_org, None).await;
+    let key = fake.key.clone();
+    let mut alice = Client::connect(a.addr, &env.ca, &env.org.identity()).await;
+    for (id, meanwhile) in (1..).zip(["nothing", "removed", "ran out"]) {
+        let bob = f_org.identity();
+        let space = create_space(&mut alice).await;
+        add_members(&mut alice, space, 0, &[&bob]).await;
+        let lasts = match meanwhile {
+            "ran out" => rtk_types::DurationMs::from_millis(700),
+            _ => rtk_types::DurationMs::from_hours(1),
+        };
+        let permission = rtk_broker::identity_admission::JournalPermission {
+            principal: bob.principal,
+            org: f_org.id,
+            device: bob.device,
+            space,
+            sequencer: site.id(),
+            expires: now().saturating_add(lasts),
+            consent: None,
+        };
+        let permission = Signed::sign(permission, &bob.key).unwrap();
+        let upgrade = rtk_broker::wire::IdentityMembership { permission };
+        let home = SessionId::from_bytes(random16());
+        let frame = Frame::wrap(7, &upgrade).unwrap();
+        let request = forwarded(id.into(), route(fake.id, id), space, home, &bob, frame);
+        fake.send(&request).await;
+        let question = asked_about_an_addition(&mut fake).await;
+        match meanwhile {
+            "removed" => {
+                let gone = commit(&alice.id, space, 1, Generation(1), &[], &[bob.device]);
+                open_or_refusal::<SendAccepted>(&alice.call(&gone).await).unwrap();
+            }
+            "ran out" => tokio::time::sleep(Duration::from_millis(900)).await,
+            _ => {}
+        }
+        fake.send(&vouched(&key, question)).await;
+        let answer = response(&mut fake, id.into()).await;
+        let answer =
+            open_or_refusal::<rtk_broker::wire::IdentityMembershipAccepted>(&answer[0]).map(|_| ());
+        let expected = match meanwhile {
+            "nothing" => Ok(()),
+            _ => Err(Outcome::NotFound),
+        };
+        assert_eq!(answer, expected, "{meanwhile}");
+    }
+    alice.close().await;
+    drop(fake);
+    a.stop().await;
+}
+
+/// While the store fails, nobody can say who is in the space. A partner's device hears that, and not that
+/// there is no such space, which its member would believe.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_store_that_fails_denies_no_member_the_space() {
+    let Some(env) = Env::new(Backend::Sqlite).await else {
+        return;
+    };
+    let f_org = Org::new(false);
+    let ca = PeerCa::new();
+    let site = Site::main(&env, &ca, "a.peers.test", env.org.id, "a.example");
+    let key = FakePeer::key_below(site.id());
+    let cert = ca.issue("f.peers.test");
+    let settings = rtk_broker::federation::FederationSettings {
+        listen: site.address(),
+        identity: site.cert.identity(),
+        peers: vec![Peer {
+            key: key.verifying_key(),
+            name: "f.peers.test".into(),
+            address: ([127, 0, 0, 1], rtk_testkit::free_port()).into(),
+            roots: vec![ca.root()],
+            orgs: [f_org.id].into(),
+            kt: peer_kt([f_org.id]),
+            handle_domains: BTreeSet::new(),
+        }],
+    };
+    let options = Start {
+        trust: Some(vec![env.org.anchor.clone(), f_org.anchor.clone()]),
+        ..Start::default()
+    };
+    let (a, primary, _) = counting::start_with(&env, options, Some(settings)).await;
+    let mut fake = FakePeer::connect(&site, &ca, &cert, key, None).await;
+    wait_peered(&a, fake.id).await;
+    // The root of the partner's org is in doubt, so a device of it is refused, and the refusal goes by
+    // whether it is in the space.
+    let declared = rtk_identity::RootCompromiseStatement {
+        org: f_org.id,
+        root: f_org.root.verifying_key(),
+        compromised_since: rtk_types::Timestamp::UNIX_EPOCH,
+    };
+    let declared = Signed::sign(declared, &f_org.root).unwrap();
+    let statement = rtk_identity::OrgRootStatement::Compromise(declared);
+    let mut alice = Client::connect(a.addr, &env.ca, &env.org.identity()).await;
+    let told = alice.call(&OrgRootSubmit { statement }).await;
+    let _: AuthorityAck = open_or_refusal(&told).unwrap();
+    let (bob, stranger) = (f_org.identity(), f_org.identity());
+    let space = create_space(&mut alice).await;
+    add_members(&mut alice, space, 0, &[&bob]).await;
+    let cases = [
+        (&bob, true, Outcome::TargetUnavailable),
+        (&stranger, true, Outcome::TargetUnavailable),
+        (&stranger, false, Outcome::NotFound),
+    ];
+    for (id, (who, fails, expected)) in (1..).zip(cases) {
+        if fails {
+            primary.fail_next_register_read(space);
+        }
+        let home = SessionId::from_bytes(random16());
+        let frame = Frame::wrap(7, &read(space)).unwrap();
+        let request = forwarded(id.into(), route(fake.id, id), space, home, who, frame);
+        fake.send(&request).await;
+        let answer = response(&mut fake, id.into()).await;
+        assert_eq!(refused(&answer[0]), expected, "request {id}");
     }
     alice.close().await;
     drop(fake);

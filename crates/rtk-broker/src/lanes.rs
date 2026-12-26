@@ -17,7 +17,7 @@ use tokio::task::JoinSet;
 use crate::config::Limits;
 use crate::error::{BrokerError, BrokerResult};
 use crate::server::Server;
-use crate::session::{Session, dispatch, is_read, member_of, refusal, spaces_of};
+use crate::session::{Session, dispatch, member_of, only_asks, refusal, spaces_of};
 use crate::wire;
 
 /// Lanes a connection may have at once.
@@ -147,11 +147,11 @@ impl Lanes {
                 router,
                 ..
             } = &*server;
-            let (corr, read) = (frame.corr, is_read(frame.cap.as_str(), &frame.op));
+            let (corr, asks) = (frame.corr, only_asks(frame.cap.as_str(), &frame.op));
             let mut answers = dispatch(shared, sessions, router, &session, frame).await;
             let before = answered.fetch_add(bytes(&answers), Ordering::Relaxed);
             let most = shared.limits.max_body_bytes.saturating_mul(ANSWERED);
-            if read && before > 0 && before.saturating_add(bytes(&answers)) > most {
+            if asks && before > 0 && before.saturating_add(bytes(&answers)) > most {
                 let instead = vec![later(&shared.limits, corr)];
                 answered.fetch_add(bytes(&instead), Ordering::Relaxed);
                 answered.fetch_sub(bytes(&answers), Ordering::Relaxed);
