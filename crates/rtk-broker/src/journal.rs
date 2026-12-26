@@ -854,6 +854,33 @@ where
         Ok(outcome)
     }
 
+    /// §10.6. A duplicate starter is a previously authorized call, never
+    /// permission for a second HTTP send under the same attempt number.
+    pub(crate) async fn commit_ping(
+        &self, lease: SequencerLease, signed: rtk_proto::Signed<crate::ping_hook::Evidence>,
+        pending: Option<Vec<u8>>,
+    ) -> BrokerResult<()> {
+        self.require_serving()?;
+        let scope = Scope::Space(signed.statement.space);
+        self.ensure_registered(JournalKind::Evidence, scope).await?;
+        let key = crate::ping_hook::key(signed.statement.registration);
+        let outcome = rtk_store::commit_journal_first(
+            &self.primary, &self.evidence, JournalKind::Evidence, lease,
+            (scope, signed.statement.dedup()?, encode(&signed)?),
+            move |tx| Box::pin(async move {
+                if let Some(expected) = pending
+                    && tx.get_sequenced(StateTable::Registers, key).await? != Some(expected) {
+                    return Err(StoreError::Fenced);
+                }
+                Ok(())
+            }), &apply_evidence::<P::ApplyTxn>,
+        ).await.map_err(journal_error)?;
+        if matches!(outcome, AppendOutcome::Deduplicated(_)) {
+            return Err(BrokerError::refused(Outcome::CasConflict));
+        }
+        Ok(())
+    }
+
     /// Commit an execution-evidence event journal-first (§10.3): the attempt is committed when
     /// its append is durable, and only then acknowledged. New attempts are refused unless the
     /// broker is fully serving.
@@ -1739,6 +1766,9 @@ fn apply_evidence<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> Ap
     Box::pin(async move {
         if let Ok(envelope) = decode::<crate::e1::Envelope>(entry.body()) {
             return crate::e1::apply(tx, envelope.e1).await;
+        }
+        if let Some(report) = crate::ping_hook::Evidence::from_entry(entry).map_err(store_invalid)? {
+            return tx.put(crate::ping_hook::report_key(report.registration), store_encode(&report)?).await;
         }
         let event = EvidenceEvent::from_body(entry.body()).map_err(store_invalid)?;
         match &event {

@@ -216,6 +216,10 @@ impl BrokerKeys {
         Ok(key)
     }
     /// The broker's own side of the secrets it shares for `registration`.
+    pub(crate) fn ping_effect_key(&self) -> BrokerResult<rtk_crypto::EffectKey> {
+        Ok(rtk_crypto::EffectKey::from_bytes(*derive(&self.webhook, b"ping-effect")?))
+    }
+
     pub(crate) fn webhook_macs(&self, registration: rtk_types::RegistrationId) -> WebhookMacs<'_> {
         WebhookMacs {
             keys: self,
