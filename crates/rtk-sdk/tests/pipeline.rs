@@ -292,6 +292,64 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
         Some(bob.principal)
     );
 
+    // A timed opening with the right deadline can still prove a kind lie.
+    // The quarantined opening must have no retrievable timed file key.
+    let request = RequestId::from_bytes([98; 16]);
+    let header = PublicHeader {
+        request_id: request,
+        ancestry_digest: AncestryDigest::root(&space, &request),
+        idempotency_key: IdempotencyKey([98; 16]),
+        retention_class: header_template
+            .retention_class
+            .with_attachment_deadline(timed.attachment_deadline()),
+        ..header_template.clone()
+    };
+    let original = std::mem::replace(
+        &mut timed.payload,
+        Payload::Request(RequestPayload {
+            independently_reproducible_evidence: false,
+            op: "send".into(),
+            args: Vec::new(),
+            deadline: pki.now().saturating_add(DurationMs::from_hours(1)),
+        }),
+    );
+    let send = raw.seal(&pki, space, header, &timed);
+    timed.payload = original;
+    let accepted: rtk_proto::SendAccepted =
+        broker.sequence_raw(raw.device, send).await.open().unwrap();
+    let mismatch = accepted.annotation.statement.message_ref();
+    eventually(&alice.endpoint, || async {
+        alice
+            .endpoint
+            .history_entry(mismatch)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    assert_eq!(
+        alice.endpoint.preservable(mismatch).await.unwrap(),
+        Some(bob.principal)
+    );
+    let index = [space.as_bytes().as_slice(), &mismatch.seq.0.to_be_bytes()].concat();
+    let proof: zeroize::Zeroizing<Vec<u8>> = zeroize::Zeroizing::new(
+        rusqlite::Connection::open(&alice.db)
+            .unwrap()
+            .query_row(
+                "SELECT secret FROM sdk_records WHERE kind='header-mismatch-evidence' AND key=?1",
+                [index],
+                |row| row.get(0),
+            )
+            .unwrap(),
+    );
+    let file_key = timed.attachments[0].sealed.key.expose_secret();
+    assert!(!proof.windows(32).any(|bytes| bytes == file_key));
+    assert!(
+        proof
+            .windows(32)
+            .any(|bytes| bytes == rtk_crypto::sha256(file_key))
+    );
+
     // Sender-authenticated source lineage may lower trust or tighten read limits,
     // never erase inherited sources or raise their provenance (§14.8, §8.8).
     let mut compose = Compose::new(

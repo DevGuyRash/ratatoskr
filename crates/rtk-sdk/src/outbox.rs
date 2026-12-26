@@ -1717,6 +1717,13 @@ fn prepare_in_order(
     }
     let plaintext = pending_body(ctx.tx, &entry)?;
     let mut body = crate::store::stored_body(&plaintext)?;
+    // An unsent draft whose key has been erased cannot be newly franked.
+    // Resolve the entry so it cannot hold up the sender chain.
+    if body.attachments.iter().any(rtk_proto::Attachment::erased) {
+        entry.state = EntryState::Failed(Outcome::TargetBurned);
+        store(ctx.tx, &entry)?;
+        return Ok(true);
+    }
     if let Payload::Control(rtk_proto::ControlPayload::Domain { name, body: bytes }) =
         &mut body.payload
     {
@@ -1741,7 +1748,7 @@ fn prepare_in_order(
         }
     }
     let (bucket, padded) = body.to_plaintext(record.policy.padding())?;
-    let encoded = body.encode()?;
+    let encoded = body.franking_bytes()?;
     let meta = &entry.meta;
     let mut header = PublicHeader {
         space,

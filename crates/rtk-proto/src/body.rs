@@ -112,8 +112,49 @@ impl SealedBody {
         }
     }
 
-    /// The canonical RCE encoding of the body, unpadded, in a zeroizing buffer. The franking
-    /// commitment covers these bytes (§9.4).
+    /// SHA-256 commitments to the random timed keys in attachment order (§7.9, §9.4).
+    /// A holder can keep these when it destroys the keys.
+    pub fn timed_key_hashes(&self) -> Vec<[u8; 32]> {
+        self.attachments
+            .iter()
+            .filter(|a| a.expires_at.is_some())
+            .map(|a| rtk_crypto::sha256(a.sealed.key.expose_secret()))
+            .collect()
+    }
+
+    /// The exact unpadded franking input. Timed key slots carry the hash of
+    /// the key instead of usable key material. The MLS plaintext still carries
+    /// the actual keys. Ordinary messages keep their original encoding.
+    pub fn franking_bytes(&self) -> Result<Zeroizing<Vec<u8>>, ProtoError> {
+        self.franking_after_erasure(&[])
+    }
+
+    /// Reconstruct the signed input from an already verified local copy.
+    /// Use saved hashes only for erased keys. Recheck every surviving key.
+    pub fn franking_after_erasure(
+        &self,
+        saved: &[[u8; 32]],
+    ) -> Result<Zeroizing<Vec<u8>>, ProtoError> {
+        let mut hashes = self.timed_key_hashes();
+        let mut wire = WireBodyRef::of(self);
+        for (index, (a, hash)) in wire
+            .attachments
+            .iter_mut()
+            .filter(|a| a.expires_at.is_some())
+            .zip(hashes.iter_mut())
+            .enumerate()
+        {
+            if a.key.0 == &[0; 32] {
+                *hash = *saved
+                    .get(index)
+                    .ok_or(ProtoError::Invalid("missing timed key commitment"))?;
+            }
+            a.key = KeyRef(hash);
+        }
+        Ok(Zeroizing::new(rtk_codec::to_vec(&wire)?))
+    }
+
+    /// The canonical RCE encoding of the body, unpadded, in a zeroizing buffer.
     pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, ProtoError> {
         Ok(Zeroizing::new(rtk_codec::to_vec(&WireBodyRef::of(self))?))
     }

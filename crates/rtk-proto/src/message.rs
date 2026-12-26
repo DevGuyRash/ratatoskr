@@ -153,11 +153,20 @@ impl UnvalidatedMessage {
             }
             Some(_) => {}
             None => {
+                // A header omitting the deadline still has to reach the
+                // honesty check. It cannot authorize a timed disclosure.
+                let projected;
+                let input = if header.retention_class.attachment_deadline().is_some() {
+                    projected = body.franking_bytes()?;
+                    projected.as_slice()
+                } else {
+                    rtk_codec::read_bytes(&mut &plaintext[..])?
+                };
                 rtk_crypto::verify_opening(
                     &header.content_commitment,
                     &body.franking_key,
                     &header.commitment_input()?,
-                    rtk_codec::read_bytes(&mut &plaintext[..])?,
+                    input,
                 )
                 .map_err(|_| ProtoError::HeaderMismatch("content_commitment"))?;
             }

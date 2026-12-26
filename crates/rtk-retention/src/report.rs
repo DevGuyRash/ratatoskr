@@ -75,7 +75,12 @@ impl FrankedReport {
         header: SignedHeader,
         annotation: SignedAnnotation,
     ) -> Result<Self, Error> {
-        Self::from_parts(body.encode()?, body.franking_key, header, annotation)
+        Self::from_parts(
+            body.franking_bytes()?,
+            body.franking_key,
+            header,
+            annotation,
+        )
     }
     /// Incoming moderator transport supplies bounded plaintext and the opening explicitly.
     /// This path also permits reporting malformed messages and dishonest headers.
@@ -141,6 +146,7 @@ impl FrankedReport {
         );
         Self::from_parts(Zeroizing::new(plaintext.to_vec()), key, header, annotation)
     }
+    /// For timed files the key slot is a digest. It cannot open the file.
     pub fn plaintext(&self) -> &[u8] {
         &self.plaintext
     }

@@ -12,8 +12,11 @@ use rtk_sdk::{
 use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, WakeLevel};
 use std::collections::BTreeSet;
 
-async fn reporting<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
-where
+async fn reporting<P, J>(
+    pki: &Pki,
+    broker: &common::TestBroker<P, J>,
+    timed: Option<(&rtk_env::ManualClock, bool)>,
+) where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
     J: rtk_store::JournalStore + Send + Sync + 'static,
 {
@@ -121,17 +124,69 @@ where
         bob.endpoint.space_info(space).await.unwrap().cursor >= grant_seq
     })
     .await;
-    let id = bob
-        .endpoint
-        .send_text(space, thread, "verifiable reported content".into())
-        .await
-        .unwrap();
+    let mut compose = rtk_sdk::Compose::new(
+        space,
+        thread,
+        Payload::Text(rtk_proto::TextPayload {
+            text: "verifiable reported content".into(),
+            supersedes: None,
+        }),
+    );
+    if timed.is_some() {
+        let file = bob
+            .endpoint
+            .prepare_attachment(
+                space,
+                std::io::Cursor::new(b"brief".to_vec()),
+                "brief.txt".into(),
+                "text/plain".into(),
+                5,
+                &b,
+            )
+            .await
+            .unwrap();
+        compose.attachments.push(
+            file.expire_at(pki.now().saturating_add(DurationMs::from_secs(5)), &b)
+                .await
+                .unwrap(),
+        );
+    }
+    let id = bob.endpoint.send(compose).await.unwrap();
     let seq = b.wait_accepted(id, WAIT).await.unwrap();
     let source = bob.endpoint.sent_ref(id).await.unwrap();
     eventually(&alice.endpoint, || async {
         alice.endpoint.space_info(space).await.unwrap().cursor >= seq
     })
     .await;
+    let mut file_key = None;
+    if let Some((clock, expire_first)) = timed {
+        assert_eq!(
+            alice.endpoint.preservable(source).await.unwrap(),
+            Some(bob.principal)
+        );
+        let bytes: zeroize::Zeroizing<Vec<u8>> = zeroize::Zeroizing::new(
+            rusqlite::Connection::open(&alice.db)
+                .unwrap()
+                .query_row(
+                    "SELECT secret FROM sdk_records WHERE kind='message' AND key=?1",
+                    [DamagedBody::message_key(source)],
+                    |row| row.get(0),
+                )
+                .unwrap(),
+        );
+        let body = rtk_proto::SealedBody::from_plaintext(&bytes).unwrap();
+        file_key = Some(zeroize::Zeroizing::new(
+            *body.attachments[0].sealed.key.expose_secret(),
+        ));
+        if expire_first {
+            clock.advance(DurationMs::from_secs(5));
+            assert!(alice.endpoint.body(source).await.unwrap().attachments[0].erased);
+            assert_eq!(
+                alice.endpoint.preservable(source).await.unwrap(),
+                Some(bob.principal)
+            );
+        }
+    }
     let plan = ReportPlan {
         source,
         preserve: true,
@@ -356,6 +411,10 @@ where
             .windows(b"verifiable reported content".len())
             .any(|b| b == b"verifiable reported content")
     );
+    if let Some((clock, false)) = timed {
+        clock.advance(DurationMs::from_secs(5));
+        assert!(alice.endpoint.body(source).await.unwrap().attachments[0].erased);
+    }
     alice.endpoint.burn_local(source).await.unwrap();
     assert_eq!(
         alice.endpoint.body(source).await.unwrap_err().outcome(),
@@ -401,6 +460,22 @@ where
     })
     .await;
     let report = bob.endpoint.open_report(packet).await.unwrap();
+    if let Some(key) = file_key {
+        assert!(
+            !report
+                .encode()
+                .unwrap()
+                .windows(32)
+                .any(|v| v == key.as_slice())
+        );
+        let mut frame = zeroize::Zeroizing::new(Vec::new());
+        rtk_codec::write_bytes(&mut frame, report.plaintext());
+        let projected = rtk_proto::SealedBody::from_plaintext(&frame).unwrap();
+        assert!(
+            projected.attachments[0].sealed.key.expose_secret()
+                == &rtk_crypto::sha256(key.as_slice())
+        );
+    }
     let roster = [(
         bob.device,
         rtk_retention::integrity::DeviceAuthority {
@@ -435,7 +510,7 @@ where
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reporting_on_sqlite() {
     let pki = common::system_pki();
-    reporting(&pki, &pki.sqlite_broker()).await;
+    reporting(&pki, &pki.sqlite_broker(), None).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reporting_on_postgresql() {
@@ -443,5 +518,15 @@ async fn reporting_on_postgresql() {
     let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
         return;
     };
-    reporting(&pki, &broker).await;
+    reporting(&pki, &broker, None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn timed_file_never_enters_the_report_before_or_after_erasure() {
+    use rtk_env::Clock;
+    for expire_first in [false, true] {
+        let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::SystemClock.now()));
+        let pki = Pki::new(clock.clone());
+        reporting(&pki, &pki.sqlite_broker(), Some((&clock, expire_first))).await;
+    }
 }

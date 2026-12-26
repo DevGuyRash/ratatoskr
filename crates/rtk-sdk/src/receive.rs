@@ -199,15 +199,7 @@ pub(crate) fn held_opened(
     tx: &Tx<'_>,
     held: &MessageRecord,
 ) -> Result<(Zeroizing<Vec<u8>>, SealedBody)> {
-    check_opening(tx, held, held_plaintext(tx, held)?)
-}
-
-/// Only the reporting path may supply quarantined evidence instead of a held body.
-pub(crate) fn check_opening(
-    tx: &Tx<'_>,
-    held: &MessageRecord,
-    bytes: Zeroizing<Vec<u8>>,
-) -> Result<(Zeroizing<Vec<u8>>, SealedBody)> {
+    let bytes = held_plaintext(tx, held)?;
     if crate::burn::redacted(tx, held.reference())?
         || tx.exists(
             crate::attachment::ERASED,
@@ -217,6 +209,14 @@ pub(crate) fn check_opening(
         return Err(Outcome::TargetBurned.into());
     }
     let body = crate::store::stored_body(&bytes)?;
+    let opening = body
+        .franking_bytes()
+        .map_err(|_| crate::store::corrupt("message body"))?;
+    verify_held(held, &body, &opening)?;
+    Ok((bytes, body))
+}
+
+pub(crate) fn verify_held(held: &MessageRecord, body: &SealedBody, opening: &[u8]) -> Result<()> {
     let header = &held.header.statement;
     fn damaged<E>(_: E) -> SdkError {
         crate::store::corrupt("message body")
@@ -225,10 +225,9 @@ pub(crate) fn check_opening(
         &header.content_commitment,
         &body.franking_key,
         &header.commitment_input().map_err(damaged)?,
-        &body.encode().map_err(damaged)?,
+        opening,
     )
-    .map_err(damaged)?;
-    Ok((bytes, body))
+    .map_err(damaged)
 }
 
 pub(crate) fn device_receipt(
@@ -2814,8 +2813,13 @@ fn foreign_delivery(
     let waiting_control = matches!(&opened.body().payload,
         Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
             if name == space::ADMISSION_CONTROL);
-    // A mismatched header cannot tell us whether the opening contains a timed key.
-    let timed = opened.body().has_timed_attachments();
+    // Only a header announcing timed files selected the key-free franking form.
+    let reportable = !opened.body().has_timed_attachments()
+        || header
+            .statement
+            .retention_class
+            .attachment_deadline()
+            .is_some();
     let at = annotation.statement.delivered_at;
     let judged = at_time(ctx, at, |ctx| {
         let retention = header.statement.retention_class;
@@ -2873,7 +2877,7 @@ fn foreign_delivery(
             // Step 1 already verified the opening. Keep evidence away from all normal
             // body readers, including those that read the raw message column.
             if step == 3
-                && !timed
+                && reportable
                 && matches!(
                     outcome,
                     Outcome::HeaderMismatch
@@ -2884,11 +2888,13 @@ fn foreign_delivery(
                 && !matches!(record.policy.reporting(), crate::Reporting::Off)
             {
                 let body = crate::store::stored_body(&plaintext)?;
+                let mut evidence = Zeroizing::new(Vec::with_capacity(plaintext.len()));
+                rtk_codec::write_bytes(&mut evidence, &body.franking_bytes()?);
                 ctx.tx.put_with_secret(
                     crate::reporting::EVIDENCE,
                     &seq_key(message.space, message.seq),
                     &body.reply_to,
-                    Some(&plaintext),
+                    Some(&evidence),
                 )?;
                 crate::burn::track_quote(ctx.tx, message, &body)?;
             }

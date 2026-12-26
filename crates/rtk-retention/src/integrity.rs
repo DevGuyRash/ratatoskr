@@ -898,7 +898,7 @@ pub(crate) fn verify_body(
         &header.content_commitment,
         &body.franking_key,
         &header.commitment_input()?,
-        &body.encode()?,
+        &body.franking_bytes()?,
     )?;
     Ok(())
 }

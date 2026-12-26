@@ -231,7 +231,6 @@ pub(crate) fn expire(tx: &Tx<'_>, now: Timestamp) -> Result<()> {
                     if held.reference() == message {
                         let bytes = erase(tx, copy, &bytes, now)?;
                         tx.put_with_secret(kind::MESSAGE, &key, &held, Some(&bytes))?;
-                        tx.put(ERASED, &key, &())?;
                     }
                 }
             }
@@ -255,6 +254,12 @@ pub(crate) fn expire(tx: &Tx<'_>, now: Timestamp) -> Result<()> {
 
 fn erase(tx: &Tx<'_>, copy: CopyOf, bytes: &[u8], now: Timestamp) -> Result<Zeroizing<Vec<u8>>> {
     let mut body = crate::store::stored_body(bytes)?;
+    if let CopyOf::History(message) = copy {
+        let key = seq_key(message.space, message.seq);
+        if !tx.exists(ERASED, &key)? {
+            tx.put(ERASED, &key, &body.timed_key_hashes())?;
+        }
+    }
     for (index, a) in body.attachments.iter_mut().enumerate() {
         if a.expires_at.is_some_and(|at| at <= now) {
             a.sealed.key = rtk_crypto::AttachmentKey::from_bytes([0; 32]);
@@ -884,7 +889,11 @@ pub(crate) fn record(
     // A prepared draft can lose its local key while its immutable ciphertext awaits
     // acceptance. Its history copy is already redacted when it gets a sequence number.
     if body.attachments.iter().any(|a| a.erased()) {
-        tx.put(ERASED, &seq_key(message.space, message.seq), &())?;
+        tx.put(
+            ERASED,
+            &seq_key(message.space, message.seq),
+            &Vec::<[u8; 32]>::new(),
+        )?;
     }
     schedule(tx, CopyOf::History(message), body)?;
     // Late arrivals must lose the key in the transaction that receives them.

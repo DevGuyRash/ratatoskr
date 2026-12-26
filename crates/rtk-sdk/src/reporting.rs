@@ -503,7 +503,14 @@ pub(crate) fn verify(ctx: &Ctx<'_>, packet: &EncryptedReport) -> Result<Verified
         },
         body: rtk_proto::SealedBody::from_plaintext(&plaintext)
             .ok()
-            .map(|body| SealedBodyView::of(&body, None, None)),
+            .map(|body| {
+                let mut view = SealedBodyView::of(&body, None, None);
+                for file in &mut view.attachments {
+                    // A proof carries a digest, never an available timed key.
+                    file.erased |= file.expires_at.is_some();
+                }
+                view
+            }),
     })
 }
 
@@ -810,19 +817,31 @@ impl ExternalSystem for ReportSystem {
                 // was made: a record that is gone now is a fault of its storage.
                 let held = crate::receive::held(ctx.tx, plan.source)?;
                 crate::dispatch::report_gate(ctx, plan.source)?.map_err(SdkError::Outcome)?;
-                let (_, body) = if held.has_content() {
-                    crate::receive::held_opened(ctx.tx, &held)?
+                if crate::burn::redacted(ctx.tx, plan.source)? {
+                    return Err(Outcome::TargetBurned.into());
+                }
+                let key = crate::store::seq_key(plan.source.space, plan.source.seq);
+                let (body, opening) = if held.has_content() {
+                    let body = crate::receive::held_body(ctx.tx, &held)?;
+                    let hashes = ctx
+                        .tx
+                        .get::<Vec<[u8; 32]>>(crate::attachment::ERASED, &key)?
+                        .unwrap_or_default();
+                    let opening = body
+                        .franking_after_erasure(&hashes)
+                        .map_err(|_| crate::store::corrupt("timed attachment commitment"))?;
+                    (body, opening)
                 } else {
-                    let key = crate::store::seq_key(plan.source.space, plan.source.seq);
+                    // Quarantine holds the projected bytes already, never a timed key.
                     let bytes = ctx
                         .tx
                         .get_secret(EVIDENCE, &key)?
                         .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-                    crate::receive::check_opening(ctx.tx, &held, bytes)?
+                    let body = crate::store::stored_body(&bytes)?;
+                    let opening = body.encode()?;
+                    (body, opening)
                 };
-                if body.has_timed_attachments() {
-                    return Err(Outcome::PolicyDenied.into());
-                }
+                crate::receive::verify_held(&held, &body, &opening)?;
                 let recipient = &recipient.statement;
                 let policy = ReportPolicy {
                     enabled: true,
@@ -842,7 +861,12 @@ impl ExternalSystem for ReportSystem {
                 } else {
                     reportability.authorize(&policy, Some(&intent), &roster)?;
                 }
-                let report = FrankedReport::from_body(body, held.header, held.annotation)?;
+                let report = FrankedReport::from_parts(
+                    opening,
+                    body.franking_key,
+                    held.header,
+                    held.annotation,
+                )?;
                 let expires = ctx
                     .now
                     .saturating_add(recipient.retention)
