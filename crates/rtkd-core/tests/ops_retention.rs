@@ -117,7 +117,7 @@ async fn native_attachment_retention_and_burn_survive_restart() {
     completed(
         daemon
             .call::<ops::Result>(&ResultRequest {
- reply_to: None,
+                reply_to: None,
                 space,
                 generation: claim.generation,
                 result: ResultInput {
@@ -483,7 +483,7 @@ async fn native_reproducible_contract_survives_restart_and_checks_each_citation(
     completed(
         daemon
             .call::<ops::Result>(&ResultRequest {
- reply_to: None,
+                reply_to: None,
                 space,
                 generation: claim.generation,
                 result: ResultInput {

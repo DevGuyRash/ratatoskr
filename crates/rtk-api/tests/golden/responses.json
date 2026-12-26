@@ -8159,7 +8159,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.join/4"
+    "schema": "cli.json.join/5"
   },
   "join.approve": {
     "operation": "join.approve",
@@ -8721,7 +8721,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.message.send/7"
+    "schema": "cli.json.message.send/8"
   },
   "notice.cancel": {
     "operation": "notice.cancel",

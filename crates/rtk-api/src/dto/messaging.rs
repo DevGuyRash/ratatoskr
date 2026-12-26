@@ -560,6 +560,10 @@ pub enum BrokerQuietHours {
 /// Sequenced message and the separately reported wake result.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SendResult {
+    /// Keep this key with the original arguments for message.send retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<RequestId>>")]
+    pub idempotency_key: Option<RequestId>,
     #[schemars(with = "Via<MessageRef>")]
     pub message: MessageRef,
     #[schemars(with = "Via<WakeLevel>")]

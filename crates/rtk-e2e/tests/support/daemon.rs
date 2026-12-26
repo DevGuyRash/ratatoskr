@@ -541,7 +541,7 @@ async fn request_lifecycle(
     let result = completed(
         daemon
             .call::<ops::Result>(&ResultRequest {
- reply_to: None,
+                reply_to: None,
                 space,
                 generation: claim.generation,
                 result: ResultInput {

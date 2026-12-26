@@ -213,7 +213,8 @@ fn never_wakes(kind: &Kind) -> bool {
 /// This ledger belongs to the endpoint, independent of wakes and model runs.
 fn reply_flag(ctx: &Ctx<'_>, sender: PrincipalId, target: MessageRef) -> Result<bool> {
     const FLAGS: &str = "reply-flags";
-    let mut recent: Vec<(rtk_types::Timestamp, MessageRef)> = ctx.tx.get(FLAGS, sender.as_bytes())?.unwrap_or_default();
+    let mut recent: Vec<(rtk_types::Timestamp, MessageRef)> =
+        ctx.tx.get(FLAGS, sender.as_bytes())?.unwrap_or_default();
     recent.retain(|(at, _)| ctx.now.saturating_since(*at) < rtk_types::DurationMs::from_mins(1));
     if recent.len() >= 8 || recent.iter().any(|(_, seen)| *seen == target) {
         return Ok(false);
@@ -271,7 +272,8 @@ pub(crate) fn enqueue(
                     sender,
                     Some(header.thread),
                 )?
-                .is_allow() && reply_flag(ctx, sender, target)?;
+                .is_allow()
+                && reply_flag(ctx, sender, target)?;
             if consented {
                 ctx.tx.put(
                     kind::REPLIED_TO,

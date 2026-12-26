@@ -275,6 +275,7 @@ async fn act(live: &Arc<Live>, request: Request) -> Result<Value> {
             crate::api::completed(
                 operation,
                 dto::SendResult {
+                    idempotency_key: Some(input.idempotency_key),
                     message: sdk.sent_ref(id).await.map_err(domain)?,
                     requested: WakeLevel::None,
                     granted: WakeLevel::None,
@@ -331,7 +332,7 @@ async fn act(live: &Arc<Live>, request: Request) -> Result<Value> {
             crate::api::completed(
                 operation,
                 dto::RequestDetail {
- claim: super::request::claim_view(&snapshot),
+                    claim: super::request::claim_view(&snapshot),
                     status: super::request::view(snapshot),
                     request,
                     result,
@@ -342,7 +343,9 @@ async fn act(live: &Arc<Live>, request: Request) -> Result<Value> {
             space(input.space)?;
             let thread = request_thread(live, input.request).await?;
             let snapshot = snapshot(live, input.request).await?;
-            let generation = input.generation.or_else(|| snapshot.last_generation.next())
+            let generation = input
+                .generation
+                .or_else(|| snapshot.last_generation.next())
                 .ok_or_else(|| Error::refused(Outcome::Fenced, super::request::FENCED))?;
             let id = acting(live, input.request)
                 .await?
@@ -404,6 +407,7 @@ async fn act(live: &Arc<Live>, request: Request) -> Result<Value> {
             crate::api::completed(
                 operation,
                 dto::SendResult {
+                    idempotency_key: None,
                     message: sdk.sent_ref(id).await.map_err(domain)?,
                     requested: WakeLevel::None,
                     granted: WakeLevel::None,
@@ -418,10 +422,32 @@ async fn act(live: &Arc<Live>, request: Request) -> Result<Value> {
             if held_generation(live, request, None).await? != input.generation {
                 return Err(Error::refused(Outcome::Fenced, super::request::FENCED));
             }
+            if let Some(target) = input.reply_to {
+                space(target.space)?;
+                if sdk
+                    .history_entry(target)
+                    .await
+                    .map_err(domain)?
+                    .is_none_or(|entry| !scope.threads.contains(&entry.thread))
+                {
+                    return Err(Error::refused(Outcome::NotFound, "reply target"));
+                }
+            }
             let output = rtk_sdk::encode_json(&input.result.output).map_err(domain)?;
             let id = acting(live, request)
                 .await?
-                .result_at(input.space, thread, rtk_proto::ResultPayload { request: input.result.request, status: input.result.status, output, possible_duplicates: 0 }, input.generation, input.reply_to)
+                .result_at(
+                    input.space,
+                    thread,
+                    rtk_proto::ResultPayload {
+                        request: input.result.request,
+                        status: input.result.status,
+                        output,
+                        possible_duplicates: 0,
+                    },
+                    input.generation,
+                    input.reply_to,
+                )
                 .await
                 .map_err(domain)?;
             accepted(live, id).await?;

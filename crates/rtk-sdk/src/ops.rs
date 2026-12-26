@@ -63,7 +63,9 @@ pub(crate) fn queue_result(
     let held = crate::request::require(ctx.tx, space, request)?;
     let claim = held
         .claim
-        .filter(|claim| claim.device == ctx.inner.device && expected.is_none_or(|g| claim.generation == g))
+        .filter(|claim| {
+            claim.device == ctx.inner.device && expected.is_none_or(|g| claim.generation == g)
+        })
         .ok_or(SdkError::Outcome(Outcome::Fenced))?;
     let mut compose = Compose::new(space, thread, Payload::Result(result));
     compose.reply_to = reply_to;
@@ -1416,11 +1418,11 @@ fn replies_automatically(ctx: &mut Ctx<'_>, author: PrincipalId) -> Result<bool>
             .is_none_or(|facts| facts.credential.statement.kind != Human))
 }
 
-pub(crate) const REPLY_REVIEW: &str = "controller-reply-review";
+pub(crate) const REPLY_REVIEW: &[u8] = b"controller-reply-review";
 
 fn directed(ctx: &Ctx<'_>, target: MessageRef) -> Result<()> {
-    if ctx.tx.get::<MessageRef>(kind::SINGLETON, REPLY_REVIEW.as_bytes())? == Some(target) {
-        ctx.tx.delete(kind::SINGLETON, REPLY_REVIEW.as_bytes())?;
+    if ctx.tx.get::<MessageRef>(kind::SINGLETON, REPLY_REVIEW)? == Some(target) {
+        ctx.tx.delete(kind::SINGLETON, REPLY_REVIEW)?;
     }
     Ok(())
 }
@@ -1457,7 +1459,8 @@ fn automatic_reply(
 impl Endpoint {
     /// Latest automatic reply awaiting the local controller's direction (§6.7).
     pub async fn reply_review(&self) -> Result<Option<MessageRef>> {
-        self.run(|ctx| ctx.tx.get(kind::SINGLETON, REPLY_REVIEW.as_bytes())).await
+        self.run(|ctx| ctx.tx.get(kind::SINGLETON, REPLY_REVIEW))
+            .await
     }
 
     /// Configure this principal's consent manifest and operator allow-lists (§12.9, F3). A
@@ -1984,17 +1987,37 @@ impl Endpoint {
         status: ResultStatus,
         output: Vec<u8>,
     ) -> Result<OutboxId> {
-        self.run_changed(move |ctx| queue_result(ctx, space, thread, ResultPayload { request, status, output, possible_duplicates: 0 }, None, None))
-            .await
+        self.run_changed(move |ctx| {
+            queue_result(
+                ctx,
+                space,
+                thread,
+                ResultPayload {
+                    request,
+                    status,
+                    output,
+                    possible_duplicates: 0,
+                },
+                None,
+                None,
+            )
+        })
+        .await
     }
 
     /// Complete the named generation, optionally replying to an independent message (§6.7).
     pub async fn result_at(
-        &self, space: SpaceId, thread: ThreadId, result: ResultPayload,
-        generation: Generation, reply_to: Option<MessageRef>,
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        result: ResultPayload,
+        generation: Generation,
+        reply_to: Option<MessageRef>,
     ) -> Result<OutboxId> {
-        self.run_changed(move |ctx| queue_result(ctx, space, thread, result, Some(generation), reply_to))
-            .await
+        self.run_changed(move |ctx| {
+            queue_result(ctx, space, thread, result, Some(generation), reply_to)
+        })
+        .await
     }
 
     /// The result a held request received, if any.
@@ -2026,10 +2049,15 @@ impl Endpoint {
             // Until somebody takes the request, an executor's refusal is what became of it.
             let open = record.claim.is_none() && record.result.is_none();
             let last_generation = record.last_generation(ctx.tx)?;
-            let declined = match open && record.requester == ctx.principal()? {
-                true => crate::client::denial(ctx.tx, record.message())?,
-                false => None,
-            };
+            let mut outcome = lifecycle.outcome_at(ctx.now);
+            if open && outcome == Some(Outcome::DurablyQueued) {
+                if last_generation != Generation(0) {
+                    outcome = Some(Outcome::DeclinedByExecutor);
+                }
+                if record.requester == ctx.principal()? {
+                    outcome = crate::client::denial(ctx.tx, record.message())?.or(outcome);
+                }
+            }
             Ok(Some(RequestSnapshot {
                 space: record.space,
                 message: record.message(),
@@ -2039,9 +2067,7 @@ impl Endpoint {
                 state: lifecycle.state(),
                 accepted: lifecycle.accepted(),
                 last_generation,
-                outcome: if open && last_generation != Generation(0) && lifecycle.outcome_at(ctx.now) == Some(Outcome::DurablyQueued) {
-                    Some(Outcome::DeclinedByExecutor)
-                } else { declined.or(lifecycle.outcome_at(ctx.now)) },
+                outcome,
                 result: record.result,
                 claim_expires_at: record.claim.map(|claim| claim.expires()),
                 claim: record

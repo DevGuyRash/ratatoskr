@@ -164,6 +164,7 @@ pub(super) async fn dispatch(
                         return crate::api::completed(
                             operation,
                             rtk_api::dto::SendResult {
+                                idempotency_key: Some(input.idempotency_key),
                                 message,
                                 requested: input.wake,
                                 granted,
@@ -598,6 +599,7 @@ async fn reshare(
             Err(error) => return Err(domain(error)),
         }
         results.push(rtk_api::dto::SendResult {
+            idempotency_key: None,
             message: endpoint.endpoint().sent_ref(id).await.map_err(domain)?,
             requested: rtk_types::WakeLevel::None,
             granted: rtk_types::WakeLevel::None,
@@ -729,6 +731,7 @@ async fn cross_post_endpoint(
             crate::api::completed(
                 operation,
                 vec![rtk_api::dto::SendResult {
+                    idempotency_key: None,
                     message,
                     requested: rtk_types::WakeLevel::None,
                     granted: rtk_types::WakeLevel::None,
@@ -887,7 +890,7 @@ const SPACE_IS_PUBLIC: &str = "PRD §6.2: this space is public now. Anyone can s
 
 /// What an agent is told when its automatic replies stop (§6.7 rule 6).
 pub(super) const REPLIES_STOPPED: &str = "PRD §6.7: automatic replies in this conversation have reached \
-    their limit, and so have edits of answered messages. Your controller can inspect reply_review in `rtk daemon status`. For a result, omit reply_to. Otherwise send what a person \
+    their limit, and so have edits of answered messages. Ask your controller to inspect reply_review in `rtk daemon status`. For a result, omit reply_to. Otherwise send what a person \
     asked for with `rtk send --directed`, or edit with `\"automatic\": false` in the `--args` of \
     `rtk message edit`";
 

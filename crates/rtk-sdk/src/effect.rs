@@ -3067,7 +3067,12 @@ impl<S: ExternalSystem> Run<'_, S> {
                             ctx,
                             log.space,
                             log.thread,
-                            rtk_proto::ResultPayload { request: log.request, status, output: posted.body, possible_duplicates: log.duplicates },
+                            rtk_proto::ResultPayload {
+                                request: log.request,
+                                status,
+                                output: posted.body,
+                                possible_duplicates: log.duplicates,
+                            },
                             Some(log.claim_generation),
                             None,
                         )?;

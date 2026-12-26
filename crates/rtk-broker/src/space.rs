@@ -2043,9 +2043,14 @@ where
             self.check_request(&mut txn, &caller, &header, &role_rights, now, proven_parent)
                 .await?;
         }
-        let report = if let Some(change) = header.claimed_state_change && !closing {
-            self.apply_claim(&mut txn, &caller, &header, change, now).await?
-        } else { None };
+        let report = if let Some(change) = header.claimed_state_change
+            && !closing
+        {
+            self.apply_claim(&mut txn, &caller, &header, change, now)
+                .await?
+        } else {
+            None
+        };
         if self
             .track_request(&mut txn, &caller, &header, digest, now)
             .await?
@@ -2095,15 +2100,32 @@ where
         }
         if header.kind == Kind::Request {
             // The audience is fixed when sequenced. A later joiner cannot take old work.
-            let eligible: BTreeSet<DeviceId> = self.roster.members.iter().filter_map(|(device, member)| {
-                let addressed = match &header.audience {
-                    rtk_proto::Audience::Principals(targets) => targets.contains(&member.principal),
-                    rtk_proto::Audience::ThreadSubscribers => true,
-                };
-                (addressed && self.can_claim(member.principal, now)).then_some(*device)
-            }).collect();
-            let reference = MessageRef { space: self.space, seq: acceptance.seq, header_digest: digest };
-            txn.put(StateTable::Registers, pool_key(header.request_id), encode(&(reference, eligible))?).await?;
+            let eligible: BTreeSet<DeviceId> = self
+                .roster
+                .members
+                .iter()
+                .filter_map(|(device, member)| {
+                    let addressed = match &header.audience {
+                        rtk_proto::Audience::Principals(targets) => {
+                            targets.contains(&member.principal)
+                        }
+                        rtk_proto::Audience::ThreadSubscribers => true,
+                    };
+                    (addressed && self.authorize_claim(member.principal, now).is_ok())
+                        .then_some(*device)
+                })
+                .collect();
+            let reference = MessageRef {
+                space: self.space,
+                seq: acceptance.seq,
+                header_digest: digest,
+            };
+            txn.put(
+                StateTable::Registers,
+                pool_key(header.request_id),
+                encode(&(reference, eligible))?,
+            )
+            .await?;
         }
         if let Some(body) = &body {
             let message = crate::posts::Sequenced {
@@ -2633,8 +2655,16 @@ where
                 .is_some())
     }
 
-    fn can_claim(&self, principal: PrincipalId, now: Timestamp) -> bool {
-        authorize(&self.shared.registry, principal, &self.rights_of(principal), rights::CLAIM, self.space, None, now).is_ok()
+    fn authorize_claim(&self, principal: PrincipalId, now: Timestamp) -> BrokerResult<()> {
+        authorize(
+            &self.shared.registry,
+            principal,
+            &self.rights_of(principal),
+            rights::CLAIM,
+            self.space,
+            None,
+            now,
+        )
     }
 
     /// Apply a claimed state change under the fence (§14.2), mirroring the claim into the
@@ -2676,8 +2706,11 @@ where
                 record.claim = None;
             }
         }
-        let pool = txn.get(StateTable::Registers, pool_key(request)).await?
-            .map(|bytes| decode::<(MessageRef, BTreeSet<DeviceId>)>(&bytes)).transpose()?;
+        let pool = txn
+            .get(StateTable::Registers, pool_key(request))
+            .await?
+            .map(|bytes| decode::<(MessageRef, BTreeSet<DeviceId>)>(&bytes))
+            .transpose()?;
         let mut eligible = BTreeSet::new();
         if let Some((_, devices)) = &pool {
             if change.is_claim() && !devices.contains(&caller.device) {
@@ -2688,13 +2721,19 @@ where
                 // Retain past declines for the coordinator, but do not wait for a device
                 // that can no longer take this work.
                 for device in devices.difference(&record.declined) {
-                    if *device == caller.device { continue; }
+                    if *device == caller.device {
+                        continue;
+                    }
                     let active = match self.roster.members.get(device) {
-                        Some(entry) => self.can_claim(entry.principal, now)
-                            && !self.shared.is_revoked(entry.principal, *device).await?,
+                        Some(entry) => {
+                            self.authorize_claim(entry.principal, now).is_ok()
+                                && !self.shared.is_revoked(entry.principal, *device).await?
+                        }
                         None => false,
                     };
-                    if !active { eligible.remove(device); }
+                    if !active {
+                        eligible.remove(device);
+                    }
                 }
             }
         }
@@ -2718,16 +2757,7 @@ where
                     // Exactly one claim generation is valid at a time: a contender loses.
                     return Err(BrokerError::refused(Outcome::Fenced));
                 }
-                let role_rights = self.rights_of(caller.principal);
-                authorize(
-                    &self.shared.registry,
-                    caller.principal,
-                    &role_rights,
-                    rights::CLAIM,
-                    self.space,
-                    None,
-                    now,
-                )?;
+                self.authorize_claim(caller.principal, now)?;
                 let claim = coordinator.acquire(caller.device, now, lease)?;
                 if claim.claim_generation != header.claim_generation {
                     return Err(BrokerError::refused(Outcome::Fenced));
@@ -2780,10 +2810,15 @@ where
             record.declined.insert(caller.device);
         }
         let mut report = None;
-        if change == StateChange::Decline && coordinator.exhausted()
-            && let Some((message, _)) = pool {
+        if change == StateChange::Decline
+            && coordinator.exhausted()
+            && let Some((message, _)) = pool
+        {
             closed = true;
-            let denial = rtk_proto::Denial { message, outcome: Outcome::NoWillingExecutor };
+            let denial = rtk_proto::Denial {
+                message,
+                outcome: Outcome::NoWillingExecutor,
+            };
             crate::reports::keep(txn, request_record.requester, &[denial.clone().into()]).await?;
             report = Some((request_record.requester, denial));
         }

@@ -155,7 +155,7 @@ pub(super) async fn dispatch(
             crate::api::completed(
                 operation,
                 rtk_api::dto::RequestDetail {
- claim: claim_view(&snapshot),
+                    claim: claim_view(&snapshot),
                     status: view(snapshot),
                     request,
                     result,
@@ -211,11 +211,16 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?
                 .ok_or_else(|| Error::refused(Outcome::NotFound, "request"))?;
-            let generation = input.generation.or_else(|| {
-                if operation == OperationId::ClaimRenew {
-                    snapshot.claim.map(|claim| claim.1)
-                } else { snapshot.last_generation.next() }
-            }).ok_or_else(|| Error::refused(Outcome::Fenced, FENCED))?;
+            let generation = input
+                .generation
+                .or_else(|| {
+                    if operation == OperationId::ClaimRenew {
+                        snapshot.claim.map(|claim| claim.1)
+                    } else {
+                        snapshot.last_generation.next()
+                    }
+                })
+                .ok_or_else(|| Error::refused(Outcome::Fenced, FENCED))?;
             let client = endpoint.sequencer().await?;
             if operation == OperationId::Claim {
                 EffectRunner::new(endpoint.endpoint().clone())
@@ -302,12 +307,30 @@ pub(super) async fn dispatch(
             let output = rtk_sdk::encode_json(&input.result.output).map_err(domain)?;
             let outbox = match endpoint
                 .endpoint()
-                .result_at(input.space, snapshot.thread, rtk_proto::ResultPayload { request: input.result.request, status: input.result.status, output, possible_duplicates: 0 }, input.generation, input.reply_to)
+                .result_at(
+                    input.space,
+                    snapshot.thread,
+                    rtk_proto::ResultPayload {
+                        request: input.result.request,
+                        status: input.result.status,
+                        output,
+                        possible_duplicates: 0,
+                    },
+                    input.generation,
+                    input.reply_to,
+                )
                 .await
-                {
-                    Err(rtk_sdk::SdkError::ReplyStopped(_)) => return crate::api::reported(operation,Outcome::PolicyDenied,None,Some(super::message::REPLIES_STOPPED)),
-                    result => result.map_err(domain)?,
-                };
+            {
+                Err(rtk_sdk::SdkError::ReplyStopped(_)) => {
+                    return crate::api::reported(
+                        operation,
+                        Outcome::PolicyDenied,
+                        None,
+                        Some(super::message::REPLIES_STOPPED),
+                    );
+                }
+                result => result.map_err(domain)?,
+            };
             let client = endpoint.sequencer().await?;
             client
                 .wait_accepted(outbox, BROKER_WAIT)
@@ -904,9 +927,15 @@ async fn readable(
 }
 
 pub(super) fn claim_view(snapshot: &RequestSnapshot) -> Option<rtk_api::dto::ClaimView> {
-    if snapshot.state != rtk_delivery::RequestState::Submitted { return None; }
+    if snapshot.state != rtk_delivery::RequestState::Submitted {
+        return None;
+    }
     let (device, generation, _) = snapshot.claim?;
-    Some(rtk_api::dto::ClaimView { device, generation, expires: snapshot.claim_expires_at? })
+    Some(rtk_api::dto::ClaimView {
+        device,
+        generation,
+        expires: snapshot.claim_expires_at?,
+    })
 }
 
 pub(super) fn view(snapshot: RequestSnapshot) -> rtk_api::dto::RequestView {

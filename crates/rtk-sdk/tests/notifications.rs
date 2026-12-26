@@ -589,7 +589,8 @@ async fn a_wake_for_somebody_outside_the_space_is_refused() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn repeated_and_over_budget_replies_stay_visible_without_another_badge() {
-    let t = Team::new(Arc::new(SystemClock), 447).await;
+    let clock = ManualClock::new(SystemClock.now());
+    let t = Team::new(Arc::new(clock.clone()), 447).await;
     for n in 0..9 {
         let original = t.alice_sends(text(t.space, t.thread, "status?")).await;
         for repeat in 0..=usize::from(n == 0) {
@@ -601,5 +602,11 @@ async fn repeated_and_over_budget_replies_stay_visible_without_another_badge() {
         }
         assert_eq!(t.alice.endpoint.replied_to(original).await.unwrap(), n < 8);
     }
+    clock.advance(DurationMs::from_secs(61));
+    let original = t.alice_sends(text(t.space, t.thread, "again?")).await;
+    let mut answer = text(t.space, t.thread, "yes");
+    answer.reply_to = Some(original);
+    t.bob_sends(answer).await;
+    assert!(t.alice.endpoint.replied_to(original).await.unwrap());
     t.close().await;
 }
