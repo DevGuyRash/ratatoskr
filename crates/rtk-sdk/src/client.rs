@@ -1545,9 +1545,9 @@ struct Inflight {
     subscribed: BTreeMap<SpaceId, Seq>,
     /// The spaces each resume under way is about.
     resumes: BTreeMap<u64, Vec<SpaceId>>,
-    /// Spaces the broker refused to stream, as while they are busy: when to resume them again, and
-    /// the delays between the tries. Each is then asked for by itself, so that none keeps another.
-    resume_later: BTreeMap<SpaceId, (tokio::time::Instant, Backoff)>,
+    /// Start and length of the pause before each individual retry. Keeping them
+    /// separate avoids overflowing an instant with a broker-supplied delay.
+    resume_later: BTreeMap<SpaceId, (tokio::time::Instant, Duration, Backoff)>,
     /// Spaces already present before this connection's handshake. New locally-created native
     /// spaces wait for their publication acknowledgment before either resume or outbox send.
     initial_spaces: BTreeSet<SpaceId>,
@@ -1591,16 +1591,23 @@ impl Inflight {
         *due = tokio::time::Instant::now() + delays.wait(draw);
     }
 
-    /// The broker did not take the resume of `spaces`, so nothing that happens there comes by itself. It
-    /// may answer a read of them all the same.
-    fn not_resumed(&mut self, spaces: Vec<SpaceId>, draw: Option<u64>) {
+    fn resume_waiting(&self, space: &SpaceId) -> bool {
+        self.resume_later
+            .get(space)
+            .is_some_and(|(start, wait, _)| start.elapsed() < *wait)
+    }
+
+    /// A partial refusal leaves each space due for an individual retry (§15.2).
+    fn not_resumed(&mut self, spaces: Vec<SpaceId>, draw: Option<u64>, minimum: Duration) {
+        let now = tokio::time::Instant::now();
         for space in spaces {
             self.subscribed.remove(&space);
-            let (due, delays) = self
+            let (start, wait, delays) = self
                 .resume_later
                 .entry(space)
-                .or_insert_with(|| (tokio::time::Instant::now(), Backoff::new()));
-            *due = tokio::time::Instant::now() + delays.wait(draw);
+                .or_insert_with(|| (now, Duration::ZERO, Backoff::new()));
+            *start = now;
+            *wait = delays.wait(draw).max(minimum);
         }
     }
 
@@ -1810,7 +1817,8 @@ async fn run_session<T: FrameTransport>(
                 break;
             };
             // What refused the read refused to stream the space, too, whoever asked for the reads.
-            if inflight.resubscribe.remove(&space) {
+            // Retry the read independently of a pause on the subscription.
+            if inflight.resubscribe.remove(&space) && !inflight.resume_waiting(&space) {
                 let cursors = vec![Cursor { space, after }];
                 let corr = session.corr();
                 inflight.resumes.insert(corr, vec![space]);
@@ -1989,13 +1997,12 @@ async fn resume<T: FrameTransport>(
     native: bool,
 ) -> Result<()> {
     let subscribed = inflight.subscribed.clone();
-    let now = tokio::time::Instant::now();
-    let later = inflight.resume_later.iter();
-    let later: BTreeSet<SpaceId> = later
-        .filter(|(_, (due, _))| *due > now)
-        .map(|(space, _)| *space)
-        .collect();
     let again: BTreeSet<SpaceId> = inflight.resume_later.keys().copied().collect();
+    let later: BTreeSet<SpaceId> = again
+        .iter()
+        .copied()
+        .filter(|space| inflight.resume_waiting(space))
+        .collect();
     let initial_spaces = inflight.initial_spaces.clone();
     let mut cursors = endpoint
         .run(move |ctx| {
@@ -2489,7 +2496,12 @@ async fn handle_frame(
             if outcome != Outcome::NotFound && !spaces.is_empty() {
                 tracing::info!(target: "rtk_sdk", spaces = spaces.len(), %outcome, "spaces are resumed again later");
                 let draw = jitter(endpoint).await;
-                inflight.not_resumed(spaces, draw);
+                let minimum = if frame.is::<Overloaded>() {
+                    Duration::from_millis(frame.open::<Overloaded>()?.retry_after.as_millis())
+                } else {
+                    Duration::ZERO
+                };
+                inflight.not_resumed(spaces, draw, minimum);
             }
         } else if let Some(space) = inflight.reads.remove(&frame.corr) {
             if outcome != Outcome::NotFound {

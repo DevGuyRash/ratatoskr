@@ -466,6 +466,46 @@ async fn clients_that_lose_their_broker_together_do_not_reconnect_in_step() {
     }
 }
 
+/// A refused read can be retried independently, but it cannot carry an
+/// early subscription past the delay on the original group (§15.2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn overloaded_resume_waits_for_the_broker_before_each_individual_retry() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 7611, PrincipalKind::Human).await;
+    let mut spaces = BTreeSet::new();
+    for _ in 0..2 {
+        let space = member
+            .endpoint
+            .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+            .await
+            .unwrap();
+        spaces.insert(space);
+    }
+    broker.refuse_reads(*spaces.first().unwrap(), 1);
+    let mut attempts = broker.overload_resume(DurationMs::from_millis(3_123));
+    let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    tokio::time::timeout(WAIT, async {
+        let (first, group) = attempts.recv().await.unwrap();
+        let named: BTreeSet<_> = group.cursors.iter().map(|cursor| cursor.space).collect();
+        assert_eq!(named, spaces);
+        for _ in 0..2 {
+            let (at, retry) = attempts.recv().await.unwrap();
+            let elapsed = at.duration_since(first);
+            assert!(
+                elapsed >= Duration::from_millis(3_123),
+                "retried after {elapsed:?}"
+            );
+            assert_eq!(retry.cursors.len(), 1);
+            assert!(spaces.remove(&retry.cursors[0].space));
+        }
+    })
+    .await
+    .expect("each space resumes separately");
+    client.close().await;
+}
+
 /// A busy space refuses to be streamed and answers the read all the same. The device looks caught up
 /// then, so it has to ask for the stream again by itself: what is said later reaches it in the
 /// same session, in that space and in the one it named beside it.
