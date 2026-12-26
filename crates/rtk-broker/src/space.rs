@@ -4484,14 +4484,15 @@ where
         let current = self.policy.clone();
         let policy = change.policy;
         policy.validate(self.space)?;
+        let at = self.state.last_at.map_or(now, |last| last.max(now));
         policy.check_change(
             &current,
             caller.principal,
+            at,
             floor_update.as_ref().map(|(action, _)| action),
         )?;
         // Retention comes with every published policy; only an administrator's sets it.
-        let retention =
-            retention.filter(|_| holds(&current.rights_of(caller.principal), rights::ADMIN));
+        let retention = retention.filter(|_| current.administers(caller.principal, at));
         if retention.is_some()
             && self.state.pending_retention.is_some_and(|pending| {
                 policy

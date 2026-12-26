@@ -433,6 +433,19 @@ async fn ends(env: Env) {
         .statement
         .message_ref();
     clock.set(end);
+    let mut replacement = rtk_broker::SpacePolicy::new_private(id.principal);
+    replacement.generation = Generation(2);
+    assert_eq!(
+        refused(
+            &owner
+                .call(&rtk_broker::wire::PolicyChange {
+                    space,
+                    policy: replacement
+                })
+                .await
+        ),
+        Outcome::PolicyDenied
+    );
     let request = Signed::sign(
         rtk_proto::BurnRequest {
             target,

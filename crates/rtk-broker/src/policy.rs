@@ -415,18 +415,21 @@ impl SpacePolicy {
             .is_none_or(|end| at < *end)
     }
 
+    /// An expired administrator may not publish a policy that erases the deadline.
+    pub(crate) fn administers(&self, principal: PrincipalId, at: Timestamp) -> bool {
+        holds(&self.rights_of(principal), rights::ADMIN)
+            && self.unexpired(principal, rights::ADMIN, at)
+    }
+
     /// Whether `principal` may close the space (§8.4): an administrator of a general space, and
     /// either party of a direct or bridged one, which has no administrator (§6.11).
     pub(crate) fn may_close(&self, principal: PrincipalId, at: Timestamp) -> bool {
-        let held = self.rights_of(principal);
         match self.lock {
-            MembershipLock::None => {
-                holds(&held, rights::ADMIN) && self.unexpired(principal, rights::ADMIN, at)
-            }
+            MembershipLock::None => self.administers(principal, at),
             MembershipLock::Solo(_) => false,
             _ => {
                 self.lock_permits(principal)
-                    && holds(&held, rights::SEND)
+                    && holds(&self.rights_of(principal), rights::SEND)
                     && self.unexpired(principal, rights::SEND, at)
             }
         }
@@ -482,6 +485,7 @@ impl SpacePolicy {
         &self,
         current: &SpacePolicy,
         principal: PrincipalId,
+        at: Timestamp,
         floor_action: Option<&rtk_delivery::FloorAction>,
     ) -> BrokerResult<()> {
         if current.generation.next() != Some(self.generation) {
@@ -496,7 +500,7 @@ impl SpacePolicy {
         // change nothing else.
         let realigns = holds(&held, rights::ROLE_EDIT) && self.realigns(current, &held);
         let lists = holds(&held, rights::LIST) && self.only_lists(current);
-        if !holds(&held, rights::ADMIN) && !realigns && !lists {
+        if !current.administers(principal, at) && !realigns && !lists {
             // Request/yield may update only the separately authenticated floor state,
             // never a role, budget, lock or other administrator-owned policy field.
             let mut expected = current.clone();
