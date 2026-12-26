@@ -581,9 +581,9 @@ impl AgentDirectory {
             }
         }
     }
-    pub async fn stop_monitoring(&self) {
+    pub async fn shutdown(&self) {
         for agent in self.endpoints().await {
-            agent.stop_monitoring().await;
+            agent.shutdown().await;
         }
     }
     pub(crate) async fn endpoints(&self) -> Vec<Arc<crate::endpoint::EndpointRuntime>> {

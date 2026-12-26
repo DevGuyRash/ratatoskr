@@ -2134,19 +2134,23 @@ where
     }
     // A request for a space a peer sequences goes toward that peer (§18.1, §18.7); a proxied
     // session's requests are never forwarded again (forwarding brokers relay below sessions).
-    let asker = caller.clone();
-    match remote_target(shared, session, &frame, &mut held.abroad).await? {
+    let local = match remote_target(shared, session, &frame, &mut held.abroad).await? {
         Some((Reach::Peer(peer), space)) => {
-            forward(shared, peer, space, session, frame, caller.probationary).await
+            return forward(shared, peer, space, session, frame, caller.probationary).await;
         }
-        Some((Reach::Here, space)) => {
-            let result =
-                dispatch_here(shared, sessions, router, session, caller, frame, held).await;
-            unless_elsewhere(shared, &asker, space, result).await
-        }
-        Some((Reach::Nowhere, _)) | None => {
-            dispatch_here(shared, sessions, router, session, caller, frame, held).await
-        }
+        Some((Reach::Here, space)) => Some((caller.clone(), space)),
+        Some((Reach::Nowhere, _)) | None => None,
+    };
+    // Keep the two large dispatch tables out of the per-connection future. Only the
+    // selected table is allocated, and its poll frame excludes the other table.
+    let result = if frame.cap.as_str() == AUTHORITY_CAP {
+        Box::pin(dispatch_authority(shared, sessions, session, caller, frame)).await
+    } else {
+        Box::pin(dispatch_here(shared, sessions, router, session, caller, frame, held)).await
+    };
+    match local {
+        Some((asker, space)) => unless_elsewhere(shared, &asker, space, result).await,
+        None => result,
     }
 }
 
@@ -2746,7 +2750,68 @@ where
                 &wire::ApprovalConsumptionStatus { consumed },
             )?])
         }
-        (AUTHORITY_CAP, wire::ops::GRANT_FENCE) => {
+        _ if is_core(&cap, &op) => Err(BrokerError::refused(Outcome::Malformed)),
+        _ => {
+            let selected = rtk_types::capabilities::lookup(&cap)
+                .is_some_and(|def| def.kind() == rtk_types::CapabilityKind::MandatorySecurity)
+                || session.selection.contains(&frame.cap);
+            let service = router.route(&frame.cap, &op);
+            match service {
+                Some(service) if selected => {
+                    let mut selection = session.selection.clone();
+                    if selection
+                        .ids
+                        .iter()
+                        .any(|id| id.as_str() == rtk_types::capabilities::STORE_E1)
+                        && !shared
+                            .journals
+                            .primary
+                            .primary_durability()
+                            .await?
+                            .supports_e1()
+                    {
+                        selection
+                            .ids
+                            .retain(|id| id.as_str() != rtk_types::capabilities::STORE_E1);
+                        if frame.cap.as_str() == rtk_types::capabilities::STORE_E1 {
+                            return Err(BrokerError::refused(Outcome::CapabilityAbsent));
+                        }
+                    }
+                    let handled = service.handle(ServiceRequest {
+                        caller,
+                        selection,
+                        frame,
+                        authority: crate::context::authority(shared),
+                    });
+                    // A service never holds a request past shutdown.
+                    tokio::select! {
+                        frames = handled => Ok(frames),
+                        () = shared.cancel.cancelled() => {
+                            Err(BrokerError::refused(Outcome::TargetUnavailable))
+                        }
+                    }
+                }
+                _ => Err(BrokerError::refused(Outcome::CapabilityAbsent)),
+            }
+        }
+    }
+}
+
+async fn dispatch_authority<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    sessions: &Sessions,
+    session: &Arc<Session>,
+    caller: Caller,
+    frame: Frame,
+) -> BrokerResult<Vec<Frame>>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
+    let op = frame.op.clone();
+    match op.as_str() {
+        wire::ops::GRANT_FENCE => {
             let query: wire::GrantFence = frame.open()?;
             ask_session(session, retry, handle(shared, query.space), |reply| {
                 Command::GrantFence {
@@ -2764,7 +2829,7 @@ where
                 },
             )?])
         }
-        (AUTHORITY_CAP, wire::ops::MEMBER_HOOK) => {
+        wire::ops::MEMBER_HOOK => {
             let input: wire::MemberHook = frame.open()?;
             let rights = member_of(shared, &caller, input.space).await?;
             if !crate::policy::holds(&rights, crate::policy::rights::READ)
@@ -2776,7 +2841,7 @@ where
             let status = crate::member_hook::request(shared, &caller, input).await?;
             Ok(vec![Frame::wrap(0, &status)?])
         }
-        (AUTHORITY_CAP, wire::ops::PING_HOOK) => {
+        wire::ops::PING_HOOK => {
             let input: wire::PingHook = frame.open()?;
             member_of(shared, &caller, input.space).await?;
             if session.origin.is_some() || caller.probationary {
@@ -2785,7 +2850,7 @@ where
             let status = crate::ping_hook::request(shared, &caller, input).await?;
             Ok(vec![Frame::wrap(0, &status)?])
         }
-        (AUTHORITY_CAP, wire::ops::INGEST_HOOK) => {
+        wire::ops::INGEST_HOOK => {
             let input: wire::IngestHook = frame.open()?;
             member_of(shared, &caller, input.space).await?;
             if session.origin.is_some() || caller.probationary {
@@ -2794,7 +2859,7 @@ where
             let status = crate::ingest_hook::request(shared, &caller, input).await?;
             Ok(vec![Frame::wrap(0, &status)?])
         }
-        (AUTHORITY_CAP, wire::ops::WEBHOOK_DECLARE) => {
+        wire::ops::WEBHOOK_DECLARE => {
             let input: wire::WebhookDeclare = frame.open()?;
             let rights = member_of(shared, &caller, input.space).await?;
             let right = if input.ingest {
@@ -2824,7 +2889,7 @@ where
                 .await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::NOTIFY_DECLARE) => {
+        wire::ops::NOTIFY_DECLARE => {
             let input: wire::NotifyDeclare = frame.open()?;
             // This mutating RPC reaches only an applied, writable authority scope. Current
             // session identity and membership are checked here, rather than accepting a
@@ -2851,7 +2916,7 @@ where
                 .await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::AUTHORITY_HEADS) => {
+        wire::ops::AUTHORITY_HEADS => {
             let input: wire::AuthorityHeadsRead = frame.open()?;
             let rights = member_of(shared, &caller, input.space).await?;
             if !crate::policy::holds(&rights, crate::policy::rights::READ) {
@@ -2862,7 +2927,7 @@ where
                 .await?;
             Ok(vec![Frame::wrap(0, &authority_diagnostics(entries))?])
         }
-        (AUTHORITY_CAP, wire::ops::PRINCIPAL_AUTHORITY_HEADS) => {
+        wire::ops::PRINCIPAL_AUTHORITY_HEADS => {
             let input: wire::PrincipalAuthorityHeadsRead = frame.open()?;
             if input.principal != caller.principal {
                 return Err(BrokerError::not_found());
@@ -2877,7 +2942,7 @@ where
             Ok(vec![Frame::wrap(0, &authority_diagnostics(entries))?])
         }
         #[cfg(feature = "gateway-links")]
-        (AUTHORITY_CAP, wire::ops::LINK_DIAGNOSTIC) => {
+        wire::ops::LINK_DIAGNOSTIC => {
             let input: wire::LinkDiagnosticRead = frame.open()?;
             let rights = member_of(shared, &caller, input.space).await?;
             if !crate::policy::holds(&rights, crate::policy::rights::READ) {
@@ -2886,7 +2951,7 @@ where
             let value = crate::gateway::diagnostic(shared, input.space, input.link).await?;
             Ok(vec![Frame::wrap(0, &value)?])
         }
-        (AUTHORITY_CAP, wire::ops::NOTIFY_REMOVE | wire::ops::WEBHOOK_REMOVE) => {
+        wire::ops::NOTIFY_REMOVE | wire::ops::WEBHOOK_REMOVE => {
             use rtk_proto::RegistrationKind;
             let (space, registration, kind) = if op == wire::ops::WEBHOOK_REMOVE {
                 let input: wire::WebhookRemove = frame.open()?;
@@ -2927,7 +2992,7 @@ where
                 Frame::wrap(0, &wire::NotifyRemoved { head })?
             }])
         }
-        (AUTHORITY_CAP, wire::ops::NOTIFY_GET | wire::ops::WEBHOOK_GET) => {
+        wire::ops::NOTIFY_GET | wire::ops::WEBHOOK_GET => {
             use rtk_proto::RegistrationKind;
             let (input, kind, after) = if op == wire::ops::WEBHOOK_GET {
                 let wire::WebhookGet {
@@ -2969,7 +3034,7 @@ where
                 },
             )?])
         }
-        (AUTHORITY_CAP, wire::ops::BRIDGE_DECLARE) => {
+        wire::ops::BRIDGE_DECLARE => {
             let input: wire::BridgeDeclare = frame.open()?;
             // Attaching a bridge needs the named right (PRD §17.6) and nothing more: a delegate
             // who holds `bridge:attach` need not administer the space, and an administrator
@@ -2999,7 +3064,7 @@ where
                 .await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::BRIDGE_REMOVE) => {
+        wire::ops::BRIDGE_REMOVE => {
             let input: wire::BridgeRemove = frame.open()?;
             let rights = member_of(shared, &caller, input.space).await?;
             let authority = crate::context::authority(shared);
@@ -3034,7 +3099,7 @@ where
                 .head;
             Ok(vec![Frame::wrap(0, &wire::BridgeRemoved { head })?])
         }
-        (AUTHORITY_CAP, wire::ops::BRIDGE_GET) => {
+        wire::ops::BRIDGE_GET => {
             let input: wire::BridgeGet = frame.open()?;
             // Every member may read an attachment's state: the bridge endpoint itself must
             // learn of its removal without holding any administrative right.
@@ -3068,7 +3133,7 @@ where
                 },
             )?])
         }
-        (AUTHORITY_CAP, wire::ops::BURN) => {
+        wire::ops::BURN => {
             let burn: wire::BurnSubmit = frame.open()?;
             let space = handle(shared, burn.request.statement.target.space);
             let ack = ask_session(session, retry, space, |reply| Command::Burn {
@@ -3079,7 +3144,7 @@ where
             .await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::REVOKE) => {
+        wire::ops::REVOKE => {
             let revoke: wire::RevokeSubmit = frame.open()?;
             if let rtk_proto::RevocationTarget::Secret { space, .. }
             | rtk_proto::RevocationTarget::SecretThrough { space, .. } = &revoke.target
@@ -3125,62 +3190,62 @@ where
             crate::identity::followed(shared, caller.principal).await;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::REMOVE_DECIDED) => {
+        wire::ops::REMOVE_DECIDED => {
             let ack = crate::authority::revoke(shared, sessions, &caller, frame.open()?).await?;
             crate::identity::followed(shared, caller.principal).await;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::REVOKE_MEMBER) => {
+        wire::ops::REVOKE_MEMBER => {
             let ack = crate::authority::revoke_member(shared, sessions, frame.open()?).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::PRINCIPAL_STATUS) => {
+        wire::ops::PRINCIPAL_STATUS => {
             let submit: wire::PrincipalStatusSubmit = frame.open()?;
             let ack = crate::authority::principal_status(shared, sessions, submit).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::ORG_ROOT_SUBMIT) => {
+        wire::ops::ORG_ROOT_SUBMIT => {
             let ack = crate::org_root::submit(shared, frame.open()?).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::ORG_ROOT_READ) => {
+        wire::ops::ORG_ROOT_READ => {
             let read: wire::OrgRootRead = frame.open()?;
             Ok(vec![Frame::wrap(
                 0,
                 &crate::org_root::read(shared, read.org).await?,
             )?])
         }
-        (AUTHORITY_CAP, wire::ops::CARD_PUBLISH) => {
+        wire::ops::CARD_PUBLISH => {
             let publish: wire::CardPublish = frame.open()?;
             let ack = crate::authority::publish_card(shared, &caller, publish.card, true).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::CARD_EDIT) => {
+        wire::ops::CARD_EDIT => {
             let edit: wire::CardEdit = frame.open()?;
             let ack = crate::authority::publish_card(shared, &caller, edit.card, false).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::CARD_READ) => {
+        wire::ops::CARD_READ => {
             let _: wire::CardRead = frame.open()?;
             let state = crate::authority::card_state(shared, &caller).await?;
             Ok(vec![Frame::wrap(0, &state)?])
         }
-        (AUTHORITY_CAP, wire::ops::CARD_UNLIST) => {
+        wire::ops::CARD_UNLIST => {
             let unlist: wire::CardUnlist = frame.open()?;
             let ack = crate::authority::unlist(shared, &caller, unlist).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::CONSENT_FILTER) => {
+        wire::ops::CONSENT_FILTER => {
             let filter: wire::ConsentFilterSubmit = frame.open()?;
             let ack = crate::authority::consent_filter(shared, &caller, filter).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::QUIET_HOURS) => {
+        wire::ops::QUIET_HOURS => {
             let submit: wire::QuietHoursSubmit = frame.open()?;
             let ack = crate::authority::quiet_hours(shared, &caller, submit).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::QUIET_HOURS_READ) => {
+        wire::ops::QUIET_HOURS_READ => {
             let wire::QuietHoursRead {} = frame.open()?;
             let choice = shared
                 .journals
@@ -3189,13 +3254,13 @@ where
                 .map(|(at, hours)| wire::QuietHoursChoice { at, hours });
             Ok(vec![Frame::wrap(0, &wire::QuietHoursCurrent { choice })?])
         }
-        (AUTHORITY_CAP, wire::ops::IDENTITY_SUBMIT) => {
+        wire::ops::IDENTITY_SUBMIT => {
             let submit: wire::IdentitySubmit = frame.open()?;
             let receipt = crate::identity::submit(shared, &caller, submit).await?;
             crate::identity::followed(shared, receipt.receipt.statement.principal).await;
             Ok(vec![Frame::wrap(0, &receipt)?])
         }
-        (AUTHORITY_CAP, wire::ops::IDENTITY_MEMBERSHIP) => {
+        wire::ops::IDENTITY_MEMBERSHIP => {
             let upgrade: wire::IdentityMembership = frame.open()?;
             let space = upgrade.permission.statement.space;
             let from = (caller.principal, caller.device);
@@ -3224,7 +3289,7 @@ where
             .await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::IDENTITY_LOG) => {
+        wire::ops::IDENTITY_LOG => {
             let read: wire::IdentityLogRead = frame.open()?;
             // A journal can need a partner even when its authorizing space is local.
             let _place = read
@@ -3236,7 +3301,7 @@ where
             let log = crate::identity::log(shared, &caller, read).await?;
             Ok(vec![Frame::wrap(0, &log)?])
         }
-        (AUTHORITY_CAP, wire::ops::PEER_DIRECTORY) => {
+        wire::ops::PEER_DIRECTORY => {
             let _: wire::PeerDirectoryRead = frame.open()?;
             let directory = shared
                 .federation
@@ -3249,7 +3314,7 @@ where
                 &wire::PeerDirectoryResult { directory },
             )?])
         }
-        (AUTHORITY_CAP, wire::ops::KT_READ) => {
+        wire::ops::KT_READ => {
             let read: wire::KtRead = frame.open()?;
             let kt = shared.kt.clone();
             let (entry, size) = run_compute(shared, move || {
@@ -3259,7 +3324,7 @@ where
             .await?;
             Ok(vec![Frame::wrap(0, &wire::KtCurrent { entry, size })?])
         }
-        (AUTHORITY_CAP, wire::ops::ENROLLMENT_EXCHANGE) => {
+        wire::ops::ENROLLMENT_EXCHANGE => {
             let exchange: wire::EnrollmentExchange = frame.open()?;
             crate::identity::authority_access(shared, &exchange.access, caller.principal).await?;
             let requests = shared
@@ -3267,55 +3332,12 @@ where
                 .exchange(exchange.access.authority.org, exchange.answers)?;
             Ok(vec![Frame::wrap(0, &wire::EnrollmentPage { requests })?])
         }
-        (AUTHORITY_CAP, wire::ops::KT_PUBLISH) => {
+        wire::ops::KT_PUBLISH => {
             let publish: wire::KtPublish = frame.open()?;
             let published = crate::identity::publish_kt(shared, publish).await?;
             Ok(vec![Frame::wrap(0, &published)?])
         }
-        _ if is_core(&cap, &op) => Err(BrokerError::refused(Outcome::Malformed)),
-        _ => {
-            let selected = rtk_types::capabilities::lookup(&cap)
-                .is_some_and(|def| def.kind() == rtk_types::CapabilityKind::MandatorySecurity)
-                || session.selection.contains(&frame.cap);
-            let service = router.route(&frame.cap, &op);
-            match service {
-                Some(service) if selected => {
-                    let mut selection = session.selection.clone();
-                    if selection
-                        .ids
-                        .iter()
-                        .any(|id| id.as_str() == rtk_types::capabilities::STORE_E1)
-                        && !shared
-                            .journals
-                            .primary
-                            .primary_durability()
-                            .await?
-                            .supports_e1()
-                    {
-                        selection
-                            .ids
-                            .retain(|id| id.as_str() != rtk_types::capabilities::STORE_E1);
-                        if frame.cap.as_str() == rtk_types::capabilities::STORE_E1 {
-                            return Err(BrokerError::refused(Outcome::CapabilityAbsent));
-                        }
-                    }
-                    let handled = service.handle(ServiceRequest {
-                        caller,
-                        selection,
-                        frame,
-                        authority: crate::context::authority(shared),
-                    });
-                    // A service never holds a request past shutdown.
-                    tokio::select! {
-                        frames = handled => Ok(frames),
-                        () = shared.cancel.cancelled() => {
-                            Err(BrokerError::refused(Outcome::TargetUnavailable))
-                        }
-                    }
-                }
-                _ => Err(BrokerError::refused(Outcome::CapabilityAbsent)),
-            }
-        }
+        _ => Err(BrokerError::refused(Outcome::Malformed)),
     }
 }
 
