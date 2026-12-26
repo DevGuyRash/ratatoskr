@@ -886,7 +886,8 @@ async fn what_a_device_gave_before_its_restore_is_over_for_everybody_else() {
     let a = world.client(&alice).await;
     let b = world.client(&bob).await;
     let c = world.client(&carol).await;
-    let space = space(&world, &alice, &a, &[(&bob, &b), (&carol, &c)], true).await;
+    // Alice alone may readmit him, so he does not wait for Carol, who is away.
+    let space = space(&world, &alice, &a, &[(&bob, &b), (&carol, &c)], false).await;
     let (_, given) = gifts::give((&bob, &b), space, 1, 1, &[&carol]).await;
     let backup = bob.snapshot();
     let (_, forgotten) = gifts::give((&bob, &b), space, 3, 1, &[&carol]).await;
