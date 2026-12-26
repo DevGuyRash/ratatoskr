@@ -122,12 +122,9 @@ fn a_forged_or_misplaced_annotation_is_rejected() {
 #[test]
 fn only_a_signed_join_stands_in_for_a_missing_grant() {
     let keys = keys();
-    let sent = send(
-        &keys,
-        header(Kind::Text, OpClass::Inform),
-        &text_body("x"),
-        &[],
-    );
+    let mut request = header(Kind::Text, OpClass::Inform);
+    request.wake_requested = WakeLevel::Urgent;
+    let sent = send(&keys, request, &text_body("x"), &[]);
     let mut deliver = sent.deliver.clone();
     deliver.annotation.statement.wake_granted = WakeLevel::None;
     deliver.annotation = Signed::sign(deliver.annotation.statement, &keys.broker).unwrap();
@@ -154,11 +151,14 @@ fn only_a_signed_join_stands_in_for_a_missing_grant() {
     let mut decision = WakeJoin {
         message: own.message_ref(),
         recipient: other_principal(),
-        level: WakeLevel::Urgent,
+        level: WakeLevel::Interrupt,
     };
+    let proof = Signed::sign(decision.clone(), &keys.broker).unwrap();
+    assert_eq!(level(&proof), WakeLevel::Urgent, "capped at the request");
+    decision.level = WakeLevel::Normal;
     let mut proof = Signed::sign(decision.clone(), &keys.broker).unwrap();
-    assert_eq!(level(&proof), WakeLevel::Normal, "capped at the request");
-    proof.statement.level = WakeLevel::Normal;
+    assert_eq!(level(&proof), WakeLevel::Normal, "capped at the signed join");
+    proof.statement.level = WakeLevel::Urgent;
     assert_eq!(level(&proof), WakeLevel::None, "altered decision");
     decision.recipient = principal();
     assert_eq!(
