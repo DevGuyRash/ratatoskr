@@ -286,6 +286,7 @@ async fn run_owned(
         let peer = pool
             .submit(move || crate::CustodianClient::remote(&remote))?
             .await??;
+        installation.state_gate(&client).await?;
         peer.refresh(&endpoint, &client).await?;
         (None, peer)
     } else {
@@ -527,6 +528,10 @@ async fn upkeep(gateway: Arc<Gateway>, handoffs: PathBuf, stop: CancellationToke
                     "revocations and burns were not refreshed",
                     gateway.broker.refresh_authority().await.map_err(Error::from),
                 );
+                if let Some(identity) = gateway.custodian.identity() {
+                    note("gateway ledger publication failed",rtk_sdk::secret_driver::drain_uses(&gateway.endpoint,&gateway.custodian,gateway.principal,identity.statement_key).await.map_err(Error::from));
+                    note("gateway secret reception failed", gateway.endpoint.receive_gateway_secrets(&gateway.custodian, identity, &gateway.observer).await.map_err(Error::from));
+                }
                 let placement = gateway.declaration.placement();
                 note(
                     "spaces were not reviewed",

@@ -152,6 +152,11 @@ impl Gateway {
         delegate: DelegateRegistration,
         token: rtk_sdk::services::policy::CapabilityToken,
     ) -> Result<()> {
+        if !delegate.gifts.is_empty()
+            && self.custodian.class() == rtk_sdk::services::types::CustodianClass::Sc3
+        {
+            return Err(Outcome::UnsupportedForReachClass.into());
+        }
         let mut queued = self.declarations.lock().await;
         let mut registrations = self.auth.registrations().await?;
         registrations.push(delegate.clone());

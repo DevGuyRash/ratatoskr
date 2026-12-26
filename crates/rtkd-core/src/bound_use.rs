@@ -8,15 +8,15 @@ use rand_core::OsRng;
 use rtk_crypto::{KeyClass, SigningKey};
 use rtk_custodian::{
     CellKind,
-    protocol::{GateAnswer, GateCall, GateFacts, UseCall},
+    protocol::{GateAnswer, GateCall, UseCall},
 };
-use rtk_proto::{Signed, UseEffect, UseRequest};
+use rtk_proto::{UseEffect, UseRequest};
 use rtk_secrets::policy::UseClause;
 use rtk_types::{DurationMs, HasOutcome, Outcome, SecretHandleId, Timestamp};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A cell attestation lasts this long and is renewed a minute before it lapses.
-const CELL_LIFETIME: DurationMs = DurationMs::from_mins(15);
+use rtk_sdk::secret_driver::bound::CELL_LIFETIME;
 
 /// The custodian as a use reaches it: the daemon's custodian peer, or a platform transport's
 /// gate.
@@ -237,23 +237,19 @@ impl BoundUses {
             rand_core::RngCore::fill_bytes(&mut OsRng, &mut id);
             (record.space, rtk_types::RequestId::from_bytes(id))
         });
-        let passport = Signed::sign(
-            UseRequest {
-                handle,
-                use_name: clause.name.clone(),
-                parameters,
-                space,
-                request_id,
-                effect,
-                clause: clause.name.clone(),
-                nonce,
-                cell_key: key.verifying_key(),
-                attestation,
-                on_behalf_of: behalf,
-            },
-            &key,
-        )
-        .map_err(|error| Error::refused(error.outcome(), "credential passport"))?;
+        let request = UseRequest {
+            handle,
+            use_name: clause.name.clone(),
+            parameters,
+            space,
+            request_id,
+            effect,
+            clause: clause.name.clone(),
+            nonce,
+            cell_key: key.verifying_key(),
+            attestation,
+            on_behalf_of: behalf,
+        };
         let revoked = runtime.revoked_among(record.sources.clone()).await?;
         let token = record.credential(
             runtime.policy_keys(false).await?.as_ref(),
@@ -261,23 +257,17 @@ impl BoundUses {
             key.verifying_key().to_bytes(),
             now,
         )?;
-        let call = UseCall {
-            passport,
+        let call = rtk_sdk::secret_driver::bound::signed_call(
+            &key,
+            request,
+            state,
+            context.classes.enforcement,
+            revoked,
+            record.grant(&clause.name).cloned(),
             token,
-            facts: GateFacts {
-                model_reservation: None,
-                caller_is_agent: state.caller_is_agent,
-                enforcement: context.classes.enforcement,
-                authority_allowed: state.authority_allowed,
-                approvals_satisfied: state.approvals_satisfied,
-                andon_clear: state.andon_clear,
-                revoked: [state.revoked, revoked].concat(),
-                revocation_as_of: state.revocation_as_of,
-                grant: record.grant(&clause.name).cloned(),
-            },
-            content: content.map(Into::into),
-            register: None,
-        };
+            content,
+        )
+        .map_err(crate::ops::domain)?;
         Ok((call, record))
     }
 }

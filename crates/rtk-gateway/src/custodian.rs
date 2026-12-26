@@ -28,12 +28,13 @@ enum Peer {
     Remote(Arc<Remote>),
 }
 
+type Publication = Option<([u8; 32], custodian::protocol::CustodianIdentity)>;
 struct Remote {
     client: custodian::remote::RemoteClient,
-    published: std::sync::Mutex<Option<[u8; 32]>>,
+    published: std::sync::Mutex<Publication>,
 }
 impl Remote {
-    fn standing(&self) -> std::sync::MutexGuard<'_, Option<[u8; 32]>> {
+    fn standing(&self) -> std::sync::MutexGuard<'_, Publication> {
         self.published
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -47,6 +48,16 @@ impl CustodianClient {
             client,
             published: Default::default(),
         }))))
+    }
+
+    pub(crate) fn identity(&self) -> Option<custodian::protocol::CustodianIdentity> {
+        match &self.0 {
+            Peer::Remote(remote) => remote
+                .standing()
+                .as_ref()
+                .map(|(_, identity)| identity.clone()),
+            _ => None,
+        }
     }
 
     /// The class the member inventory may state. A configured machine alone earns nothing.
@@ -96,7 +107,7 @@ impl CustodianClient {
             .await?;
         endpoint.state_custodian(broker).await?;
         if endpoint.custodian_in_log(broker).await? {
-            *remote.standing() = accepted;
+            *remote.standing() = accepted.map(|digest| (digest, seen.identity));
         }
         Ok(())
     }
@@ -114,7 +125,7 @@ impl CustodianClient {
             .map_err(|_| Error::from(Outcome::TargetUnavailable))?
             .map_err(|e| Error::from(e.outcome())),
             Peer::Remote(remote) => {
-                let digest = *remote.standing();
+                let digest = remote.standing().as_ref().map(|(digest, _)| *digest);
                 if call.needs_class() && digest.is_none() {
                     return Err(Outcome::UnsupportedForRecipient.into());
                 }
@@ -435,4 +446,13 @@ async fn parent_closed() {
     };
     let mut byte = [0u8; 1];
     let _ = pipe.read(&mut byte).await;
+}
+
+impl rtk_sdk::secret_driver::Gate for CustodianClient {
+    async fn ask(
+        &self,
+        call: custodian::protocol::GateCall,
+    ) -> rtk_sdk::Result<custodian::protocol::GateAnswer> {
+        self.call(&call).await.map_err(|error| error.outcome.into())
+    }
 }

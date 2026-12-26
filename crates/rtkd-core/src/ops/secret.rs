@@ -2313,39 +2313,7 @@ pub(crate) fn pass_through_grantees(
         .collect()
 }
 
-/// A creator controller's grant whose separate-device ceremony this endpoint checked against the
-/// creator's identity (§25 D4).
-pub(crate) fn confirmed_grant(
-    grant: &rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>,
-    key: rtk_crypto::VerifyingKey,
-) -> rtk_custodian::protocol::GrantFacts {
-    grant_facts(grant, key, true, rtk_types::ControllerSeparation::Cc1)
-}
-
-/// The identity facts a controller grant earned, taken from what verified it. A grant inside
-/// the digest a separate, active device of this principal signed was decided by a human on a
-/// channel the agent cannot drive, in a completed ceremony (the CC-1 condition, §20.1). Any
-/// other grant has only this host's reported controller class, and rtk-secrets refuses a CC-3
-/// one as `ceremony-required`: a reachable controller key alone is not a separated decision.
-fn grant_facts(
-    grant: &rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>,
-    key: rtk_crypto::VerifyingKey,
-    separated: bool,
-    host: rtk_types::ControllerSeparation,
-) -> rtk_custodian::protocol::GrantFacts {
-    rtk_custodian::protocol::GrantFacts {
-        grant: grant.clone(),
-        key,
-        human: separated,
-        separation: if separated {
-            rtk_types::ControllerSeparation::Cc1
-        } else {
-            host
-        },
-        user_verified: separated,
-        ceremony_completed: separated,
-    }
-}
+use rtk_sdk::secret_driver::grant_facts;
 
 /// Revoke a secret this principal created, from any of its devices. This device stops first: from
 /// then on it performs no use of the handle, and nothing that waits for its activation can be
@@ -2947,26 +2915,9 @@ pub(crate) async fn queue_ledger(
     space: rtk_types::SpaceId,
     ledger: &rtk_proto::Signed<rtk_custodian::UseLedgerEntry>,
 ) -> Result<rtk_sdk::OutboxId> {
-    if ledger.statement.event == rtk_custodian::LedgerEvent::Use {
-        rtk_env::failpoint!("secret.use.before_queue")
-            .map_err(|_| Error::refused(Outcome::Failed, "use ledger queue"))?;
-    }
-    let body = rtk_codec::to_vec(ledger).map_err(domain)?;
-    if ledger
-        .statement
-        .scope
-        .is_some_and(|scope| scope.space != space)
-    {
-        return Err(Error::refused(Outcome::PolicyDenied, "use ledger space"));
-    }
-    queue_record(
-        endpoint,
-        space,
-        &ledger.statement.readers,
-        "rtk.secret.use-ledger/1",
-        body,
-    )
-    .await
+    rtk_sdk::secret_driver::queue_ledger(endpoint, space, ledger)
+        .await
+        .map_err(domain)
 }
 /// The same for a summary of uses that judged a signature and refused it.
 #[cfg(all(any(unix, windows), feature = "notify"))]
@@ -2977,41 +2928,13 @@ pub(crate) async fn queue_rejections(
     uses: &impl serde::Serialize,
 ) -> Result<rtk_sdk::OutboxId> {
     let body = rtk_codec::to_vec(uses).map_err(domain)?;
-    queue_record(endpoint, space, readers, "rtk.secret.uses-rejected/1", body).await
-}
-async fn queue_record(
-    endpoint: &rtk_sdk::Endpoint,
-    space: rtk_types::SpaceId,
-    readers: &std::collections::BTreeSet<rtk_types::PrincipalId>,
-    name: &str,
-    body: Vec<u8>,
-) -> Result<rtk_sdk::OutboxId> {
-    if readers.is_empty() {
-        return Err(Error::refused(
-            Outcome::PolicyDenied,
-            "missing use ledger audience",
-        ));
-    }
-    let position = endpoint.space_position(space).await.map_err(domain)?;
-    let intent =
-        rtk_proto::tagged_digest("ratatoskr.secret.use-ledger-post", &(space, readers, &body))
-            .map_err(domain)?;
-    let key = rtk_types::RequestId::from_bytes(
-        intent[..16]
-            .try_into()
-            .map_err(|_| Error::malformed("use-ledger post key"))?,
-    );
-    let mut compose = rtk_sdk::Compose::new(
+    rtk_sdk::secret_driver::queue_record(
+        endpoint,
         space,
-        position.main_thread,
-        rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
-            name: name.into(),
-            body,
-        }),
-    );
-    compose.audience = rtk_proto::Audience::Principals(readers.clone());
-    endpoint
-        .send_idempotent(compose, key, intent)
-        .await
-        .map_err(domain)
+        readers,
+        "rtk.secret.uses-rejected/1",
+        body,
+    )
+    .await
+    .map_err(domain)
 }

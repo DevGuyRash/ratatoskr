@@ -161,6 +161,7 @@ async fn demotion_requires_a_new_verified_pass_and_a_new_credential() {
         .unwrap();
     let principal = PrincipalId::from_bytes([97; 16]);
     let registration = DelegateRegistration {
+        gifts: Vec::new(),
         principal,
         holder: member.endpoint.device_key(),
         signature_key: None,
@@ -267,6 +268,7 @@ async fn demotion_requires_a_new_verified_pass_and_a_new_credential() {
 
     let operator_revoked = PrincipalId::from_bytes([98; 16]);
     let operator_registration = DelegateRegistration {
+        gifts: Vec::new(),
         principal: operator_revoked,
         holder: member.endpoint.device_key(),
         signature_key: None,
@@ -351,6 +353,7 @@ async fn demotion_requires_a_new_verified_pass_and_a_new_credential() {
     assert_eq!(
         auth.register(
             DelegateRegistration {
+                gifts: Vec::new(),
                 principal: operator_revoked,
                 holder: member.endpoint.device_key(),
                 signature_key: None,

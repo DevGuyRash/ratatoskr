@@ -76,6 +76,7 @@ pub mod services {
     pub use rtk_policy as policy;
     pub use rtk_proto as proto;
     pub use rtk_retention as retention;
+    pub use rtk_secrets as secrets;
     pub use rtk_secrets::custody;
     pub use rtk_store as store;
     pub use rtk_types as types;
@@ -264,6 +265,8 @@ mod transmission;
 pub use summary::{CONTROL as SUMMARY_CONTROL, SummaryContent};
 mod secret_carry;
 mod secret_consent;
+#[cfg(feature = "secret-driver")]
+pub mod secret_driver;
 pub mod secret_gate;
 mod secret_standing;
 mod secret_word;
