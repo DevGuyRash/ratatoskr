@@ -547,6 +547,9 @@ where
             let binding = server.binding(browser, exporter);
             session_prove(server, request, ip, binding).await
         }
+        (Method::POST, "/v1/frames") if rtk_env::failpoint!("broker.block_frames").is_err() => {
+            not_found()
+        }
         (Method::POST, "/v1/frames") => frames(server, request).await,
         (Method::GET, "/v1/poll") => poll(server, request).await,
         (Method::GET, "/v1/events") => events(server, request).await,

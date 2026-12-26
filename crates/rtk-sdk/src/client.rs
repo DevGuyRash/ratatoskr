@@ -1483,7 +1483,8 @@ async fn handshake<T: FrameTransport>(
     crate::https::prove(
         endpoint,
         &key,
-        statement.session,
+        &statement,
+        proof.statement.expires,
         &mut transport,
         Frame::wrap(
             0,
