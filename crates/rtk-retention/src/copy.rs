@@ -32,7 +32,7 @@ pub struct RecipientCopy {
 }
 
 #[must_use = "commit the burn effects and sender outcome before performing the allowed action"]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CopyDecision {
     pub state: CopyState,
     pub burn: BurnDecision,

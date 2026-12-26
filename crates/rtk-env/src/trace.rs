@@ -125,12 +125,24 @@ impl JsonLinesSink {
         if ends_mid_line(&mut file)? {
             file.write_all(b"\n")?;
         }
-        Ok(Self {
+        Ok(Self::from_file(file))
+    }
+
+    /// A new private file or a file already positioned for append.
+    pub fn from_file(file: File) -> Self {
+        Self {
             state: Mutex::new(FileState {
                 file,
                 first_error: None,
             }),
-        })
+        }
+    }
+
+    /// The daemon and its local broker opt in separately at startup (§15.4).
+    pub const DECISION_TRACE: &'static str = "RTK_DECISION_TRACE";
+
+    pub fn requested() -> bool {
+        std::env::var_os(Self::DECISION_TRACE).is_some_and(|value| value == "1")
     }
 
     /// The write error that stopped the sink, if any. No record is written after it, since

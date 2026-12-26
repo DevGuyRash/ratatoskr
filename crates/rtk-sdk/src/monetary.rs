@@ -247,13 +247,28 @@ impl Endpoint {
                     let effect = crate::outbound::effect_id(ctx.tx, space, request)?;
                     let reservation = maximum
                         .map(|maximum| {
-                            ledger.reserve(
-                                AttemptId::from_bytes(*request.as_bytes()),
-                                effect,
-                                maximum,
-                                Ok(()),
-                                ctx.now,
-                            )
+                            let attempt = AttemptId::from_bytes(*request.as_bytes());
+                            let trace = ctx.inner.trace.get().map(|sink| {
+                                (
+                                    sink,
+                                    rtk_delivery::trace::Input::Reserve {
+                                        ledger: ledger.clone(),
+                                        attempt,
+                                        effect,
+                                        maximum,
+                                    },
+                                )
+                            });
+                            let result = ledger.reserve(attempt, effect, maximum, Ok(()), ctx.now);
+                            if let Some((sink, input)) = trace {
+                                sink.record(rtk_env::TraceRecord::new(
+                                    input.machine(),
+                                    rtk_codec::to_vec(&input).unwrap_or_default(),
+                                    rtk_delivery::trace::encode(&result).unwrap_or_default(),
+                                    ctx.now,
+                                ));
+                            }
+                            result
                         })
                         .transpose()?;
                     if reservation.is_some() {

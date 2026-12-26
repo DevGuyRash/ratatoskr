@@ -364,7 +364,23 @@ pub(crate) fn current_register(
     let key = register_key(space, register);
     loop {
         let log = register_log(ctx.tx, &key)?;
-        let Some(current) = register_state(&log, register).current().cloned() else {
+        let current = register_state(&log, register).current().cloned();
+        if let Some(sink) = ctx.inner.trace.get() {
+            let input = rtk_delivery::trace::Input::Register(
+                log.writes
+                    .iter()
+                    .map(|(seq, _, burned)| (*seq, *burned))
+                    .collect(),
+            );
+            sink.record(rtk_env::TraceRecord::new(
+                input.machine(),
+                rtk_codec::to_vec(&input).unwrap_or_default(),
+                rtk_delivery::trace::encode(&Ok(current.as_ref().map(|v| v.seq)))
+                    .unwrap_or_default(),
+                ctx.now,
+            ));
+        }
+        let Some(current) = current else {
             return Ok(Ok(None));
         };
         let decision = match receive::message(ctx.tx, space, current.seq)? {

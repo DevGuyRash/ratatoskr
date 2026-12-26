@@ -397,7 +397,7 @@ impl TriggerFacts {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum BurnDecision {
     Keep,
     Hide {

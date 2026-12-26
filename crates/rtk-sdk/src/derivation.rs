@@ -1634,13 +1634,8 @@ impl Endpoint {
                         )?
                         .unwrap_or((0, ctx.now, ctx.now, reason.clone()));
                     let attempts = attempts.saturating_add(1);
-                    let retry = rtk_delivery::retry_after(
-                        crate::handling::policy(ctx)?,
-                        attempts,
-                        ctx.now,
-                        started,
-                        ctx.rng,
-                    )?;
+                    let retry =
+                        ctx.retry_after(crate::handling::policy(ctx)?, attempts, started)?;
                     match retry {
                         rtk_delivery::RetryDecision::RetryAt(due) => ctx.tx.put(
                             "fork-copy-retry",
