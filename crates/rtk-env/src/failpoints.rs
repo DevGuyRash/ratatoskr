@@ -23,7 +23,7 @@ use rtk_types::{HasOutcome, Outcome};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Once, RwLock};
+use std::sync::{Arc, Mutex, Once, RwLock, mpsc};
 use std::time::Duration;
 
 /// The environment variable holding the failpoint configuration.
@@ -96,6 +96,59 @@ macro_rules! failpoint {
 static ENV_LOADED: Once = Once::new();
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static TABLE: RwLock<BTreeMap<String, Action>> = RwLock::new(BTreeMap::new());
+
+/// A one-shot pause for a real runtime test. Drop it to release the thread
+/// stopped at the named persistence boundary, including on test failure.
+pub struct Pause {
+    name: &'static str,
+    entered: Arc<AtomicBool>,
+    _release: mpsc::Sender<()>,
+}
+
+struct Stop {
+    entered: Arc<AtomicBool>,
+    wait: mpsc::Receiver<()>,
+}
+
+static PAUSES: Mutex<BTreeMap<&'static str, Stop>> = Mutex::new(BTreeMap::new());
+
+/// Pause the next visit to this name before evaluating any configured action.
+pub fn pause(name: &'static str) -> Pause {
+    let (release, wait) = mpsc::channel();
+    let entered = Arc::new(AtomicBool::new(false));
+    PAUSES.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        name,
+        Stop {
+            entered: entered.clone(),
+            wait,
+        },
+    );
+    ACTIVE.store(true, Ordering::Release);
+    Pause {
+        name,
+        entered,
+        _release: release,
+    }
+}
+
+impl Pause {
+    /// Whether the calling thread reached this pause.
+    pub fn entered(&self) -> bool {
+        self.entered.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for Pause {
+    fn drop(&mut self) {
+        let mut pauses = PAUSES.lock().unwrap_or_else(|e| e.into_inner());
+        if pauses
+            .get(self.name)
+            .is_some_and(|p| Arc::ptr_eq(&p.entered, &self.entered))
+        {
+            pauses.remove(self.name);
+        }
+    }
+}
 
 /// Parses a configuration string into `(name, action)` entries. An empty string is an empty
 /// configuration.
@@ -193,6 +246,14 @@ pub fn eval(name: &str) -> Result<(), FailpointError> {
     ENV_LOADED.call_once(load_env);
     if !ACTIVE.load(Ordering::Acquire) {
         return Ok(());
+    }
+    let stop = PAUSES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(name);
+    if let Some(stop) = stop {
+        stop.entered.store(true, Ordering::Release);
+        let _ = stop.wait.recv();
     }
     let action = {
         let table = TABLE
