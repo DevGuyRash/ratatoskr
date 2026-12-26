@@ -177,6 +177,7 @@ pub const REVIEW_GATED: &[&str] = &[
     "identity.device-code",
     "consent.manifest",
     "consent.bridge-opt-in",
+    rtk_types::capabilities::SPACE_CONTROLS,
     "space.direct",
     "space.bridged-pair",
     "space.transparent",

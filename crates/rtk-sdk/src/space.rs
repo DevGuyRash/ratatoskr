@@ -65,6 +65,12 @@ pub enum SpaceKind {
     },
 }
 
+pub(crate) fn control_requirement() -> Result<rtk_types::CapabilityId> {
+    rtk_types::capabilities::SPACE_CONTROLS
+        .parse()
+        .map_err(|_| SdkError::Invalid("capability id"))
+}
+
 impl SpaceKind {
     /// Derive MLS membership, mandatory capabilities and initial principals from the
     /// authenticated space kind (§6.11). Space options may add more capabilities.
@@ -73,7 +79,7 @@ impl SpaceKind {
         me: PrincipalId,
         history_none: bool,
     ) -> Result<(GroupPolicy, Vec<PrincipalId>)> {
-        let (membership, required, principals) = match self.clone() {
+        let (membership, mut required, principals) = match self.clone() {
             SpaceKind::Group => (MembershipLock::Unlocked, BTreeSet::new(), vec![me]),
             SpaceKind::Direct { peer } => {
                 let direct = "space.direct"
@@ -121,6 +127,7 @@ impl SpaceKind {
                 )
             }
         };
+        required.insert(control_requirement()?);
         let group = GroupPolicy {
             required,
             membership,
@@ -139,6 +146,10 @@ impl SpaceKind {
     /// Check the invitation's membership and mandatory capabilities before
     /// using its group policy to select contact or admission consent.
     pub fn verify_membership(&self, creator: PrincipalId, group: &GroupPolicy) -> Result<()> {
+        let controls = control_requirement()?;
+        if !group.required.contains(&controls) {
+            return Err(Outcome::UnsupportedRequirement { id: controls }.into());
+        }
         let (expected, _) = self.initial_group(creator, false)?;
         if group.membership != expected.membership || !expected.required.is_subset(&group.required)
         {
@@ -3270,6 +3281,9 @@ fn verify_invitation_signature(
         &statement.policy,
         &statement.policy_statement,
     )?;
+    // Name the peer's missing requirement before checking for omissions from
+    // our own minimum. Check before answering the invitation or accepting a Welcome.
+    rtk_proto::check_requirements(&ctx.inner.supported, &statement.group.required)?;
     statement
         .policy
         .kind
