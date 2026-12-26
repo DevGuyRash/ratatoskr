@@ -378,7 +378,7 @@ async fn asks_to_join(org: &Org, space: SpaceId) -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_organization_that_is_not_listed_stays_a_stranger() {
-    let (alice, bob) = orgs().await;
+    let (alice, mut bob) = orgs().await;
     let space = open_space(&alice).await;
     let refused = asks_to_join(&bob, space).await;
     assert_eq!(refused["outcome"], "not-admitted", "{refused}");
@@ -398,7 +398,11 @@ async fn an_organization_that_is_not_listed_stays_a_stranger() {
     let asked = completed(alice.daemon.call::<ops::JoinList>(&page).await);
     assert!(asked.items.is_empty(), "{asked:?}");
 
-    // Alice cannot reach Bob either, and is told that instead of being left to wait for him.
+    // Bob's operator has now agreed. Alice's has not. A live broker
+    // link and the other side's consent cannot take its place.
+    bob.trusts(&[&alice.connection_file()]).await;
+    let status = bob.done(&["daemon", "status"]).await;
+    assert_eq!(status["partners"][0]["org"], alice.org.as_str(), "{status}");
     let refused = alice.reply(&["dm", &bob.principal]).await;
     assert_eq!(refused["outcome"], "not-found", "{refused}");
     let reason = refused["reason"].as_str().unwrap();
