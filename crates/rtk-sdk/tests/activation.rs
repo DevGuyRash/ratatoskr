@@ -861,3 +861,69 @@ async fn incoming_pings_spend_local_fetch_budget_even_when_a_read_fails() {
     assert_eq!(t.state(message).await, InboxState::Pending);
     t.close().await;
 }
+
+/// A delayed copy of the first dispatch arrives after the second one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_receipt_does_not_replace_a_newer_attempt() {
+    let t = Pair::new(9230).await;
+    let alice = &t.alice.endpoint;
+    let message = t.sends(t.text("twice", WakeLevel::None)).await;
+    let key = rtk_crypto::KeyStore::signing_key(&*t.bob.keystore, rtk_sdk::DEVICE_KEY);
+    let key = key.unwrap().unwrap();
+    let signed = |kind, at, tier| {
+        let receipt = Receipt::new(
+            kind,
+            ReceiptSubject::Message(message),
+            Issuer::Device(t.bob.device),
+            at,
+        )
+        .unwrap();
+        let receipt = match tier {
+            Some(tier) => receipt.delivered_by(tier).unwrap(),
+            None => receipt,
+        };
+        Signed::sign(receipt, &key).unwrap()
+    };
+    let first = t.clock.now();
+    t.clock.advance(DurationMs::from_secs(61));
+    let last = t.clock.now();
+    let dispatch = ReceiptKind::DispatchAttempted;
+    let earlier = signed(dispatch, first, Some(WakeTier::B));
+    let receipts = vec![
+        earlier.clone(),
+        signed(dispatch, last, Some(WakeTier::D)),
+        signed(dispatch, last, Some(WakeTier::B)),
+        earlier,
+        // A different kind at the end confirms the entire batch has been processed.
+        signed(ReceiptKind::ActedUpon, last, None),
+    ];
+    t.broker.hand_receipts(t.alice.device, receipts).await;
+    eventually(alice, || async {
+        alice
+            .receipts(message)
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.kind() == ReceiptKind::ActedUpon)
+    })
+    .await;
+    let attempts: Vec<_> = alice
+        .receipts(message)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.kind() == dispatch)
+        .map(|r| (r.observed_at(), r.tier()))
+        .collect();
+    assert_eq!(attempts, [(last, Some(WakeTier::D))]);
+    let report = alice.explain_message(message, false, None).await.unwrap();
+    let times: Vec<_> = report
+        .trace()
+        .lifecycle
+        .iter()
+        .filter(|event| event.stage == rtk_explain::explain::Stage::Dispatched)
+        .map(|event| event.at)
+        .collect();
+    assert_eq!(times, [last]);
+    t.close().await;
+}

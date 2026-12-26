@@ -1496,11 +1496,11 @@ pub(crate) struct AttemptSummary {
     pub(crate) effect_class: rtk_types::EffectClass,
 }
 
-fn store_invalid(error: impl std::fmt::Display) -> StoreError {
+pub(crate) fn store_invalid(error: impl std::fmt::Display) -> StoreError {
     StoreError::Invalid(error.to_string())
 }
 
-fn store_encode<T: Serialize>(value: &T) -> Result<Vec<u8>, StoreError> {
+pub(crate) fn store_encode<T: Serialize>(value: &T) -> Result<Vec<u8>, StoreError> {
     rtk_codec::to_vec(value).map_err(store_invalid)
 }
 
@@ -1553,6 +1553,9 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                 store_encode(&delivery)?,
             )
             .await?;
+            if let Some((sender, receipt)) = &delivery.claim {
+                crate::reports::keep_burn(tx, *sender, receipt).await?;
+            }
             if delivery.burned {
                 // The journaled history now owns these decisions, including on restore.
                 // Reclaim the per-recipient rows and candidate list atomically with it.
@@ -1573,6 +1576,11 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                 }
                 tx.delete_sequenced(StateTable::Registers, candidates_key)
                     .await?;
+                tx.delete_sequenced(
+                    StateTable::Registers,
+                    crate::delivery_outcome::audience_key(delivery.target.seq),
+                )
+                .await?;
                 tx.delete_sequenced(
                     StateTable::Registers,
                     crate::quorum::message_key(delivery.target.seq),

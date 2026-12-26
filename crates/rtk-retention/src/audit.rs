@@ -32,9 +32,10 @@ pub enum AuditKind {
     SpaceListed,
     SpaceUnlisted,
     JoinRequestDecided,
+    PolicyChanged,
 }
 impl AuditKind {
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 23] = [
         Self::Sent,
         Self::Delivered,
         Self::Burned,
@@ -57,6 +58,7 @@ impl AuditKind {
         Self::SpaceListed,
         Self::SpaceUnlisted,
         Self::JoinRequestDecided,
+        Self::PolicyChanged,
     ];
 }
 

@@ -337,12 +337,19 @@ pub(crate) fn dispatch_receipt(
     Ok(Signed::sign(receipt, ctx.inner.keys().signing())?)
 }
 
-fn receipt_key(message: MessageRef, receipt: &Receipt) -> Result<Vec<u8>> {
+/// Local and forwarded receipts share one row per message, issuer and kind.
+/// Use the signed observation time. On a tie keep the first verified observation,
+/// since a replay carries no evidence of which attempt came later.
+fn newer_receipt_key(
+    tx: &Tx<'_>,
+    message: MessageRef,
+    receipt: &Receipt,
+) -> Result<Option<Vec<u8>>> {
     let mut key = seq_key(message.space, message.seq);
-    let rtk_proto::Issuer::Device(device) = receipt.issuer() else {
-        return Err(Outcome::Malformed.into());
-    };
-    key.extend_from_slice(device.as_bytes());
+    match receipt.issuer() {
+        rtk_proto::Issuer::Device(device) => key.extend_from_slice(device.as_bytes()),
+        rtk_proto::Issuer::Broker(broker) => key.extend_from_slice(broker.as_bytes()),
+    }
     key.push(
         ReceiptKind::ALL
             .iter()
@@ -350,18 +357,18 @@ fn receipt_key(message: MessageRef, receipt: &Receipt) -> Result<Vec<u8>> {
             .and_then(|index| u8::try_from(index).ok())
             .ok_or(SdkError::Outcome(Outcome::Malformed))?,
     );
-    Ok(key)
+    let held: Option<Signed<Receipt>> = tx.get(RECEIPT_SEEN, &key)?;
+    Ok(held
+        .is_none_or(|held| held.statement.observed_at() < receipt.observed_at())
+        .then_some(key))
 }
 
-/// Keep a receipt for `explain`. The latest of one kind from one device stands: a message
-/// dispatched again after a failed run reports the last attempt.
+/// Keep a locally issued receipt for `explain`.
 pub(crate) fn keep_receipt(tx: &Tx<'_>, receipt: &Signed<Receipt>) -> Result<()> {
-    if let ReceiptSubject::Message(message) = receipt.statement.subject() {
-        tx.put(
-            RECEIPT_SEEN,
-            &receipt_key(*message, &receipt.statement)?,
-            receipt,
-        )?;
+    if let ReceiptSubject::Message(message) = receipt.statement.subject()
+        && let Some(key) = newer_receipt_key(tx, *message, &receipt.statement)?
+    {
+        tx.put(RECEIPT_SEEN, &key, receipt)?;
     }
     Ok(())
 }
@@ -372,31 +379,43 @@ pub(crate) fn receive_receipts(ctx: &mut Ctx<'_>, receipts: Vec<Signed<Receipt>>
     // Reading a roster loads the space's MLS group, and a page of reports is about one space.
     let mut rosters = BTreeMap::new();
     for receipt in receipts {
-        let rtk_proto::Issuer::Device(device) = receipt.statement.issuer() else {
-            continue;
-        };
         let ReceiptSubject::Message(message) = receipt.statement.subject() else {
             continue;
         };
         let own = receive::message(ctx.tx, message.space, message.seq)?.is_some_and(|held| {
-            held.reference() == *message && held.status == receive::MessageStatus::Own
+            held.reference() == *message
+                && held.header.statement.sender_device == ctx.inner.device
+                && matches!(
+                    held.status,
+                    receive::MessageStatus::Own | receive::MessageStatus::Burned
+                )
         });
         if !own {
             continue;
         }
-        // One that came while this device was connected comes once more when it is back.
-        let key = receipt_key(*message, &receipt.statement)?;
-        let held: Option<Signed<Receipt>> = ctx.tx.get(RECEIPT_SEEN, &key)?;
-        if held.as_ref() == Some(&receipt) {
+        let Some(row) = newer_receipt_key(ctx.tx, *message, &receipt.statement)? else {
             continue;
-        }
+        };
+        let device = match receipt.statement.issuer() {
+            rtk_proto::Issuer::Broker(id) => {
+                let key = crate::sequencer::key(ctx, message.space)?;
+                if receipt.statement.kind() == ReceiptKind::Burned
+                    && id == rtk_proto::BrokerId::from_key(&key)
+                    && receipt.verify(&key).is_ok()
+                {
+                    ctx.tx.put(RECEIPT_SEEN, &row, &receipt)?;
+                }
+                continue;
+            }
+            rtk_proto::Issuer::Device(device) => device,
+        };
         let roster = match rosters.entry(message.space) {
             Entry::Occupied(held) => held.into_mut(),
             Entry::Vacant(open) => open.insert(space::roster(ctx, message.space)?),
         };
         let member = roster.iter().find(|member| member.device == device);
         if issued_by_member(ctx, *message, device, member, &receipt)? {
-            keep_receipt(ctx.tx, &receipt)?;
+            ctx.tx.put(RECEIPT_SEEN, &row, &receipt)?;
             crate::contact::heard(ctx, message.space, device, message.seq)?;
         } else {
             tracing::warn!(target: "rtk_sdk", "dropped a receipt no member of its space signed");
@@ -874,15 +893,26 @@ impl Endpoint {
     /// The receipts known here for a message: the ones this device issued when it dispatched it,
     /// or, for a message of its own, the ones recipients returned (§9.2).
     pub async fn receipts(&self, message: MessageRef) -> Result<Vec<Receipt>> {
+        Ok(self
+            .signed_receipts(message)
+            .await?
+            .into_iter()
+            .map(|receipt| receipt.statement)
+            .collect())
+    }
+
+    /// Export signed observations, including the broker's per-principal expiry outcomes.
+    pub async fn signed_receipts(&self, message: MessageRef) -> Result<Vec<Signed<Receipt>>> {
         self.run(move |ctx| {
-            let mut receipts: Vec<Receipt> = ctx
+            let mut receipts: Vec<Signed<Receipt>> = ctx
                 .tx
                 .scan::<Signed<Receipt>>(RECEIPT_SEEN, &seq_key(message.space, message.seq))?
                 .into_iter()
-                .map(|(_, receipt)| receipt.statement)
-                .filter(|receipt| *receipt.subject() == ReceiptSubject::Message(message))
+                .map(|(_, receipt)| receipt)
+                .filter(|receipt| *receipt.statement.subject() == ReceiptSubject::Message(message))
                 .collect();
-            receipts.sort_by_key(|receipt| (receipt.observed_at(), receipt.kind()));
+            receipts
+                .sort_by_key(|receipt| (receipt.statement.observed_at(), receipt.statement.kind()));
             Ok(receipts)
         })
         .await

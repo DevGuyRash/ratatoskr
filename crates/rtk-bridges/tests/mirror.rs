@@ -51,6 +51,32 @@ async fn an_opted_in_authors_message_is_posted_once_with_its_disclosure_journale
         }
     );
     assert_eq!(s.texts(), ["release notes are ready"]);
+    let disclosures = s
+        .member
+        .endpoint
+        .disclosures(s.carrier, None, 128)
+        .await
+        .unwrap();
+    let post = disclosures
+        .iter()
+        .find(|entry| {
+            matches!(
+                entry.intent.statement.path,
+                rtk_proto::DisclosurePath::Bridge(_)
+            )
+        })
+        .unwrap();
+    let claims = s
+        .member
+        .endpoint
+        .effect_receipts(s.carrier, post.intent.statement.attempt_id)
+        .await
+        .unwrap();
+    assert_eq!(claims.len(), 1);
+    assert_eq!(
+        claims[0].statement.kind(),
+        rtk_proto::ReceiptKind::BridgePosted
+    );
     // The pass is resumable and exactly-once: nothing is posted twice.
     let again = s.bridge.mirror_pass(&registration).await.unwrap();
     assert_eq!(again, MirrorReport::default());

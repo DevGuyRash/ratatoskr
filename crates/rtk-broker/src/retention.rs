@@ -521,7 +521,37 @@ where
                 )?;
                 let event = rtk_proto::AuthorityEvent::Burn(tombstone.statement.notice()?);
                 let mut tx = self.begin(lease).await?;
-                let (inputs, history) = crate::delivery_outcome::for_burn(&mut tx, target).await?;
+                let (inputs, mut history) =
+                    crate::delivery_outcome::for_burn(&mut tx, target).await?;
+                let ceiling = if matches!(
+                    tombstone.statement.burn_authorization,
+                    BurnAuthorization::Ceiling { .. }
+                ) {
+                    let deadline = envelope
+                        .ceiling_at(record.accepted_at())
+                        .map_err(|e| BrokerError::from_outcome(&e))?
+                        .ok_or_else(|| BrokerError::refused(Outcome::Malformed))?;
+                    let audience = match tx
+                        .get(
+                            StateTable::Registers,
+                            crate::delivery_outcome::audience_key(item.seq),
+                        )
+                        .await?
+                    {
+                        Some(bytes) => decode(&bytes)?,
+                        // Older messages have only the current membership and join positions.
+                        None => crate::acknowledgment::principals(
+                            &self.roster,
+                            &crate::acknowledgment::audience(&record, item.seq, &self.roster),
+                            header.sender_device,
+                        ),
+                    };
+                    Some((deadline, audience))
+                } else {
+                    None
+                };
+                history.wake_denied = record.wake_denied();
+                history.sign_burn(header.sender_device, now, shared.keys.signing(), ceiling)?;
                 drop(tx);
                 shared
                     .journals

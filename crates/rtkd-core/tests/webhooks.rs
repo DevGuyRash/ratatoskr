@@ -861,6 +861,28 @@ async fn ping() {
         header(&seen[1], "webhook-id")
     );
     assert_eq!(seen[0].body, seen[1].body);
+    awaited("signed ping acceptance", || async {
+        r.view(view.registration).await.last_ping_delivery.is_some()
+    })
+    .await;
+    let claim = r
+        .view(view.registration)
+        .await
+        .last_ping_delivery
+        .unwrap()
+        .decode()
+        .unwrap();
+    let receipt = claim
+        .verify(&r.base.world.pki.broker.verifying_key())
+        .unwrap();
+    assert_eq!(receipt.kind(), rtk_proto::ReceiptKind::WebhookDelivered);
+    assert_eq!(
+        receipt.subject(),
+        &rtk_proto::ReceiptSubject::Ping {
+            registration: view.registration,
+            event: header(&seen[1], "webhook-id").to_owned()
+        }
+    );
     r.says("the launch code is swordfish", |_| {}).await;
     let seen = r.sink.wait_for(3, PATIENCE).await;
     for delivery in &seen {

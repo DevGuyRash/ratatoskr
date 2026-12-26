@@ -44,6 +44,15 @@ pub(crate) fn recipients(record: &LogRecord, seq: Seq, roster: &Roster) -> BTree
     {
         return BTreeSet::new();
     }
+    audience(record, seq, roster)
+}
+
+/// The same audience applies to ceiling reports, including messages without AfterAck.
+pub(crate) fn audience(record: &LogRecord, seq: Seq, roster: &Roster) -> BTreeSet<DeviceId> {
+    let LogRecord::Message(message) = record else {
+        return BTreeSet::new();
+    };
+    let header = &message.header.statement;
     let sender = roster
         .members
         .get(&header.sender_device)
@@ -69,5 +78,19 @@ pub(crate) fn recipients(record: &LogRecord, seq: Seq, roster: &Roster) -> BTree
                 )
         })
         .map(|(device, _)| *device)
+        .collect()
+}
+
+/// A sender's other devices do not owe a delivery or acknowledgment.
+pub(crate) fn principals<'a>(
+    roster: &Roster,
+    recipients: impl IntoIterator<Item = &'a DeviceId>,
+    sender: DeviceId,
+) -> BTreeSet<rtk_types::PrincipalId> {
+    let author = roster.members.get(&sender).map(|member| member.principal);
+    recipients
+        .into_iter()
+        .filter_map(|id| roster.members.get(id).map(|member| member.principal))
+        .filter(|principal| Some(*principal) != author)
         .collect()
 }

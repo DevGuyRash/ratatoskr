@@ -61,6 +61,8 @@ struct Hook {
     cursor: Seq,
     pending: Option<Ping>,
     dead: Vec<DeadLettered>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_delivery: Option<rtk_proto::Signed<rtk_proto::Receipt>>,
     /// What the registrant added to a ping (§17.3), which its sink then holds.
     kind: bool,
     wake_granted: bool,
@@ -170,6 +172,7 @@ impl Hook {
             secret: None,
             retrying: self.pending.as_ref().map_or(0, |ping| ping.failures),
             dead: self.dead.clone(),
+            last_delivery: self.last_delivery.clone(),
         })
     }
 }
@@ -282,6 +285,7 @@ where
                 cursor: head,
                 pending: None,
                 dead: Vec::new(),
+                last_delivery: None,
                 kind,
                 wake_granted,
             };
@@ -578,7 +582,16 @@ where
         .is_ok_and(|status| (200..300).contains(status))
     {
         // §7.10: broker-observed. A 2xx says the sink took it, and nothing follows from that.
-        tracing::debug!(registration = %id, "webhook-delivered");
+        let receipt = rtk_proto::Receipt::new(
+            rtk_proto::ReceiptKind::WebhookDelivered,
+            rtk_proto::ReceiptSubject::Ping {
+                registration: id,
+                event: event.id().as_str().to_owned(),
+            },
+            rtk_proto::Issuer::Broker(shared.broker_id()),
+            now,
+        )?;
+        hook.last_delivery = Some(rtk_proto::Signed::sign(receipt, shared.keys.signing())?);
         hook.cursor = through;
         hook.pending = None;
     } else {

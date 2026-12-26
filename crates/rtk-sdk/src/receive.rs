@@ -2684,6 +2684,10 @@ pub(crate) fn burn_copy_only(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<
         ctx.tx.clear_secret(kind::MESSAGE, &key)?;
         crate::burn::derived(ctx.tx, &original, body.as_ref())?;
         crate::burn::redact_quotes_of(ctx.tx, record.reference())?;
+        if original.has_content() && original.header.statement.sender_device != ctx.inner.device {
+            let claim = device_receipt(ctx, ReceiptKind::Burned, record.reference())?;
+            crate::dispatch::queue_receipt(ctx, claim)?;
+        }
         // A burn is rollback-sensitive: a snapshot from before it is detected at startup.
         ctx.next_generation()?;
         // One update ends the epoch for every member (§8.1, §8.5). For a global burn,

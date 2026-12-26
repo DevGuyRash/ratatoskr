@@ -141,13 +141,7 @@ impl RecipientCopy {
                 self.pending = Some(cause);
                 self.global_burn |= cause.scope() == policy::BurnScope::Global;
                 if cause == BurnCause::Ceiling && !deleted {
-                    sender_outcome = if !self.delivered {
-                        Some(Outcome::ExpiredUndelivered)
-                    } else if !self.acknowledged {
-                        Some(Outcome::ExpiredUnacknowledged)
-                    } else {
-                        None
-                    };
+                    sender_outcome = expiry_outcome(self.delivered, self.acknowledged);
                 }
                 self.state = if deleted {
                     self.state
@@ -491,4 +485,16 @@ fn recipient_receipt(
         return Err(Error::Refused(Outcome::PolicyDenied));
     }
     Ok(device)
+}
+
+/// What the sender learns at a recipient's ceiling (§8.3). Acknowledgment settles
+/// the obligation even when the separate delivery report has yet to arrive.
+pub fn expiry_outcome(delivered: bool, acknowledged: bool) -> Option<Outcome> {
+    if acknowledged {
+        None
+    } else if delivered {
+        Some(Outcome::ExpiredUnacknowledged)
+    } else {
+        Some(Outcome::ExpiredUndelivered)
+    }
 }

@@ -557,6 +557,25 @@ async fn principal_probation(env: Env) {
             reason: Some(rtk_types::WakeReason::NoRight)
         })
     );
+    use rtk_retention::audit::{AuditKind, AuditSubject};
+    let events = pair.a.audited(space).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| event.kind == AuditKind::WakeDenied
+                && event.subject
+                    == AuditSubject::Message(accepted.annotation.statement.message_ref()))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event.kind == AuditKind::PolicyChanged)
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.kind == AuditKind::RoleChanged)
+    );
     bob.close().await;
     alice.close().await;
     issuer.close().await;

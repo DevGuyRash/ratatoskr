@@ -950,3 +950,44 @@ async fn a_member_cannot_stop_a_space_with_the_date_of_a_deletion() {
         close_broker_client(client).await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sender_can_export_both_signed_deletion_claims_after_a_live_burn() {
+    let world = Deployment::start().await;
+    let alice = member(&world, 7391).await;
+    let bob = member(&world, 7392).await;
+    introduce(&alice, &bob).await;
+    let a = world.client(&alice).await;
+    let b = world.client(&bob).await;
+    let space = world.team((&alice, &a), &[(&bob, &b)]).await;
+    let target = sent(&alice, &a, space).await;
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.body(target).await.is_ok()
+    })
+    .await;
+    burn(&alice, &a, target).await;
+    eventually(&alice.endpoint, || async {
+        let claims = alice.endpoint.signed_receipts(target).await.unwrap();
+        let mut broker = false;
+        let mut recipient = false;
+        for claim in claims {
+            if claim.statement.kind() != rtk_proto::ReceiptKind::Burned {
+                continue;
+            }
+            assert!(claim.statement.expiry().is_empty());
+            match claim.statement.issuer() {
+                rtk_proto::Issuer::Broker(_) => {
+                    broker = claim.verify(&world.pki.broker.verifying_key()).is_ok()
+                }
+                rtk_proto::Issuer::Device(id) if id == bob.device => {
+                    recipient = claim.verify(&bob.endpoint.device_key()).is_ok()
+                }
+                _ => panic!("unexpected issuer"),
+            }
+        }
+        broker && recipient
+    })
+    .await;
+    close_broker_client(a).await;
+    close_broker_client(b).await;
+}

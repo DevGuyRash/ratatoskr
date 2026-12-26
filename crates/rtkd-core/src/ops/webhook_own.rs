@@ -145,6 +145,12 @@ pub(super) async fn fill(
         {
             let client = runtime.sequencer().await?;
             let status = ping(&client, entry.view.space, PingHookAction::Inspect(id)).await?;
+            entry.view.last_ping_delivery = status
+                .last_delivery
+                .as_ref()
+                .map(rtk_api::dto::Rce::new)
+                .transpose()
+                .map_err(domain)?;
             described(&mut entry.view, status);
         }
         None => {}

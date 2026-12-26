@@ -15,6 +15,7 @@ use rtk_proto::{BurnRequest, Cursor, Frame, SendAccepted, SessionResume, Signed}
 use rtk_types::{DurationMs, Generation, MessageRef, Outcome, Seq};
 
 on_both! {
+    ceiling_reports_survive_restart_and_distinguish_signed_observations => expiry_reports;
     member_transport_recovers_the_cursor_and_preserves_burn_and_epoch_order => member_transport;
     legacy_burn_pages_redact_delivery_history_without_rewriting_the_journal => legacy_burn_page;
     legal_holds_supersede_old_ceilings_and_replay_before_expiry => hold_before_automatic_expiry;
@@ -198,6 +199,15 @@ async fn reports_while_away(env: Env) {
     let broker = env.start(Start::default()).await;
     let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
     let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    use rtk_retention::audit::{AuditKind, AuditSubject};
+    let events = broker.audited(space).await;
+    let deliveries: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == AuditKind::Delivered)
+        .collect();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].actor, Some(bob_id.device));
+    assert_eq!(deliveries[0].subject, AuditSubject::Message(message(&read)));
     let kept = [Report::Receipt(delivered), Report::Denial(denial)];
     let mut through = 0;
     for _ in 0..2 {
@@ -3441,5 +3451,123 @@ async fn member_transport(env: Env) {
         Outcome::PolicyDenied
     );
     bob.close().await;
+    broker.stop().await;
+}
+
+async fn expiry_reports(env: Env) {
+    use rtk_broker::wire::{KeptReports, Report, ReportsRead};
+    use rtk_proto::{Issuer, Receipt, ReceiptKind, ReceiptSubject, Receipts};
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let options = || Start {
+        clock: Some(clock.clone()),
+        ..Start::default()
+    };
+    let broker = env.start(options()).await;
+    let (author, reader) = (env.org.identity(), env.org.identity());
+    let mut alice = Client::connect(broker.addr, &env.ca, &author).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &reader).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let mut messages = Vec::new();
+    for body in [b"one", b"two", b"six"] {
+        let header = altered_header(&author, space, &Spec::text(), body, |h| {
+            h.retention_class =
+                rtk_types::RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_secs(5)))
+                    .unwrap();
+        });
+        let accepted: SendAccepted =
+            open_or_refusal(&alice.call(&message_with(header, space, 1, body)).await).unwrap();
+        messages.push(accepted.annotation.statement.message_ref());
+    }
+    alice.close().await;
+    // All three reached the transport. Only the last two have endpoint evidence.
+    let _ = items_through(&mut bob, messages[2].seq.0, WAIT).await;
+    let signed = |index: usize, kind| {
+        Signed::sign(
+            Receipt::new(
+                kind,
+                ReceiptSubject::Message(messages[index]),
+                Issuer::Device(reader.device),
+                clock.now(),
+            )
+            .unwrap(),
+            &reader.key,
+        )
+        .unwrap()
+    };
+    let reports = Receipts {
+        receipts: vec![
+            signed(1, ReceiptKind::DeliveredToEndpoint),
+            signed(2, ReceiptKind::DeliveredToEndpoint),
+            signed(2, ReceiptKind::AcknowledgedByAgent),
+        ],
+    };
+    open_or_refusal::<Accepted>(&bob.call(&reports).await).unwrap();
+    clock.advance(DurationMs::from_secs(6));
+    let _ = bob
+        .call(&rtk_proto::CursorRead {
+            space,
+            after: Seq(0),
+            max: 10,
+        })
+        .await;
+    open_or_refusal::<Accepted>(
+        &bob.call(&Receipts {
+            receipts: vec![signed(1, ReceiptKind::Burned)],
+        })
+        .await,
+    )
+    .unwrap();
+    bob.close().await;
+    broker.stop().await;
+    let broker = env.start(options()).await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &author).await;
+    let page: KeptReports =
+        open_or_refusal(&alice.call(&ReportsRead { space, taken: 0 }).await).unwrap();
+    let mut claims = BTreeMap::new();
+    let mut recipient = false;
+    for report in page.reports {
+        let Report::Receipt(claim) = report else {
+            panic!("unexpected denial")
+        };
+        if claim.statement.kind() != ReceiptKind::Burned {
+            continue;
+        }
+        let ReceiptSubject::Message(target) = claim.statement.subject() else {
+            panic!("wrong subject")
+        };
+        match claim.statement.issuer() {
+            Issuer::Broker(id) => {
+                assert_eq!(id, rtk_proto::BrokerId::from_key(&broker.key));
+                let receipt = claim.verify(&broker.key).unwrap();
+                assert!(
+                    claims
+                        .insert(target.seq, receipt.expiry().to_vec())
+                        .is_none()
+                );
+            }
+            Issuer::Device(id) => {
+                assert_eq!(id, reader.device);
+                claim.verify(&reader.key.verifying_key()).unwrap();
+                assert_eq!(*target, messages[1]);
+                recipient = true;
+            }
+        }
+    }
+    assert!(recipient);
+    assert_eq!(
+        claims,
+        BTreeMap::from([
+            (
+                messages[0].seq,
+                vec![(reader.principal, Outcome::ExpiredUndelivered)]
+            ),
+            (
+                messages[1].seq,
+                vec![(reader.principal, Outcome::ExpiredUnacknowledged)]
+            ),
+            (messages[2].seq, vec![]),
+        ])
+    );
+    alice.close().await;
     broker.stop().await;
 }

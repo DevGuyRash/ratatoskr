@@ -726,6 +726,22 @@ pub struct TestBroker {
 }
 
 impl TestBroker {
+    /// Verify each record from genesis before checking its metadata (§9.3).
+    pub async fn audited(
+        &self,
+        space: rtk_types::SpaceId,
+    ) -> Vec<rtk_retention::audit::AuditEvent> {
+        let scope = rtk_proto::Scope::Space(space);
+        let mut chain = rtk_retention::audit::AuditLog::new(scope);
+        self.running
+            .audit_records(scope)
+            .await
+            .unwrap()
+            .iter()
+            .map(|record| chain.apply(record, &self.key).unwrap())
+            .collect()
+    }
+
     /// Shut down and check every broker task ended.
     pub async fn stop(self) {
         self.running.stop().await;
