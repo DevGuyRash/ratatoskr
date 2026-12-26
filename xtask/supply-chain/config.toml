@@ -1713,7 +1713,7 @@ version = "0.14.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.pageant]]
-version = "0.2.4"
+version = "0.2.5"
 criteria = "safe-to-deploy"
 
 [[exemptions.parking_lot]]
