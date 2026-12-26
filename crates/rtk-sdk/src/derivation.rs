@@ -661,6 +661,12 @@ struct Relaxation {
     decision: SignedControllerStatement,
 }
 
+// Sort newest first within a target. An exclusive scan after a reply's
+// key then starts at the last decision strictly before the reply (§12.9).
+fn relaxation_key(prefix: &[u8], seq: rtk_types::Seq) -> Vec<u8> {
+    [prefix, &(!seq.0).to_be_bytes()].concat()
+}
+
 pub(crate) fn receive_relaxation(
     ctx: &Ctx<'_>,
     message: MessageRef,
@@ -687,10 +693,17 @@ pub(crate) fn receive_relaxation(
     }
     // Only its author can publish this, and a receiver checks its authority
     // at use, including any veto read since it arrived.
-    let key = rtk_proto::tagged_digest("ratatoskr.derivative-relax", &target)?;
+    let prefix = rtk_proto::tagged_digest("ratatoskr.derivative-relax", &target)?;
+    // Older stores have one row at the bare digest. Move it atomically
+    // with the first subsequent publication for this message.
+    if let Some(old) = ctx.tx.get::<Relaxation>(RELAXED, &prefix)? {
+        ctx.tx
+            .put(RELAXED, &relaxation_key(&prefix, old.publication.seq), &old)?;
+        ctx.tx.delete(RELAXED, &prefix)?;
+    }
     ctx.tx.put(
         RELAXED,
-        &key,
+        &relaxation_key(&prefix, message.seq),
         &Relaxation {
             publication: message,
             at,
@@ -705,10 +718,37 @@ pub(crate) fn relaxed(
     author: PrincipalId,
     before: Option<rtk_types::Seq>,
 ) -> Result<Option<DerivativePolicy>> {
-    let key = rtk_proto::tagged_digest("ratatoskr.derivative-relax", &reference)?;
-    let Some(held) = ctx.tx.get::<Relaxation>(RELAXED, &key)? else {
-        return Ok(None);
-    };
+    let prefix = rtk_proto::tagged_digest("ratatoskr.derivative-relax", &reference)?;
+    let mut after = before.map(|seq| relaxation_key(&prefix, seq));
+    // Until the first write after upgrade the bare digest is the sole row.
+    if before.is_some()
+        && let Some(old) = ctx.tx.get::<Relaxation>(RELAXED, &prefix)?
+    {
+        return applicable(ctx, &old, reference, author, before);
+    }
+    loop {
+        let rows = ctx
+            .tx
+            .scan_after::<Relaxation>(RELAXED, &prefix, after.as_deref(), 8)?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        for (key, held) in rows {
+            if let Some(policy) = applicable(ctx, &held, reference, author, before)? {
+                return Ok(Some(policy));
+            }
+            after = Some(key);
+        }
+    }
+}
+
+fn applicable(
+    ctx: &Ctx<'_>,
+    held: &Relaxation,
+    reference: MessageRef,
+    author: PrincipalId,
+    before: Option<rtk_types::Seq>,
+) -> Result<Option<DerivativePolicy>> {
     if before.is_some_and(|seq| seq <= held.publication.seq)
         || held.decision.statement.principal != author
     {

@@ -1260,3 +1260,205 @@ async fn a_member_verifies_a_widening_by_an_external_controller_from_the_authors
     a.close().await;
     b.close().await;
 }
+
+/// A later relaxation cannot authorize an earlier reply, or hide one
+/// already permitted by its predecessor (§6.7, §12.9).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quote_authority_is_the_decision_before_the_reply_even_after_restart() {
+    use rtk_env::{Clock, ManualClock, SystemClock};
+    use rtk_proto::{
+        ControllerStatementBody, DerivativePolicy, Excerpt, Payload, Quote, SealedBody, TextPayload,
+    };
+    use rtk_sdk::{Compose, Quoted, ReplyState};
+    use rtk_types::{Outcome, RequestId};
+
+    // Equal timestamps make sequence the only way to distinguish the decisions.
+    let pki = common::Pki::new(std::sync::Arc::new(ManualClock::new(SystemClock.now())));
+    let broker = pki.sqlite_broker();
+    broker.serve_journal_pages(common::broker::JournalPage::Kept);
+    let mut author = Member::enroll(&pki, 5111, PrincipalKind::Human).await;
+    let mut peer = common::raw::RawDevice::new(&pki, 5112);
+    author
+        .endpoint
+        .record_principal(peer.facts.clone())
+        .await
+        .unwrap();
+    peer.know(&author.facts);
+    broker.register_device(peer.device, peer.signer.verifying_key().unwrap());
+    let client = common::consent::online(&broker, &author).await;
+    let space = author
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    let invitation = author.endpoint.invite(space, peer.principal).await.unwrap();
+    let pending = author
+        .endpoint
+        .admit(peer.offer(&pki, invitation))
+        .await
+        .unwrap();
+    client.wait_accepted(pending.commit, WAIT).await.unwrap();
+    peer.join(&pki, &author.endpoint.welcome(pending).await.unwrap());
+    accepts_everybody(&author, space).await;
+
+    let thread = author.endpoint.space_info(space).await.unwrap().main_thread;
+    let text = |words: &str| {
+        Payload::Text(TextPayload {
+            text: words.into(),
+            supersedes: None,
+        })
+    };
+    let mut source = Compose::new(space, thread, text("original"));
+    source.derivative_policy.quote = DerivativeValue::Deny;
+    let id = author.endpoint.send(source).await.unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
+    let target = author.endpoint.sent_ref(id).await.unwrap();
+    let template = broker
+        .log(space)
+        .await
+        .into_iter()
+        .find(|item| item.annotation.statement.seq == target.seq)
+        .unwrap()
+        .header
+        .statement;
+
+    // The ordinary SDK would stop the first quote at send time. Exercise
+    // the recipient independently with real MLS messages from the peer.
+    let mut quote = async |n: u8| {
+        let mut header = template.clone();
+        header.sender_device = peer.device;
+        header.request_id = RequestId::from_bytes([n; 16]);
+        header.ancestry_digest = rtk_proto::AncestryDigest::root(&space, &header.request_id);
+        header.idempotency_key = rtk_proto::IdempotencyKey([n; 16]);
+        let mut body = SealedBody::new(text("reply"), peer.franking());
+        body.reply_to = Some(target);
+        body.reply_depth = 1;
+        let excerpt = Excerpt::Text("original".into());
+        body.quote = Some(Quote {
+            excerpt_digest: rtk_sdk::excerpt_digest(&excerpt).unwrap(),
+            excerpt,
+        });
+        let send = peer.seal(&pki, space, header, &body);
+        let accepted: rtk_proto::SendAccepted =
+            broker.sequence_raw(peer.device, send).await.open().unwrap();
+        let reply = accepted.annotation.statement.message_ref();
+        eventually(&author.endpoint, || async {
+            author
+                .endpoint
+                .history_entry(reply)
+                .await
+                .unwrap()
+                .is_some()
+        })
+        .await;
+        author
+            .endpoint
+            .apply_burn_feed(space, vec![], pki.burn_head(space, reply.seq))
+            .await
+            .unwrap();
+        reply
+    };
+    let relax = async |value| {
+        let policy = DerivativePolicy {
+            quote: value,
+            ..Default::default()
+        };
+        let decision = common::consent::decided(
+            &author,
+            ControllerStatementBody::DerivativeRelax { target, policy },
+        );
+        common::consent::submits(&author, &client, decision).await;
+        assert!(
+            author
+                .endpoint
+                .publish_derivative_decisions()
+                .await
+                .unwrap()
+        );
+        let barrier = author
+            .endpoint
+            .send_text(space, thread, "after decision".into())
+            .await
+            .unwrap();
+        client.wait_accepted(barrier, WAIT).await.unwrap();
+    };
+    let hidden = ReplyState::Resolved(Some(Quoted::Hidden(Outcome::QuoteDeniedByAuthor)));
+    let visible = ReplyState::Resolved(Some(Quoted::Verified("original".into())));
+    let early = quote(11).await;
+    assert_eq!(author.endpoint.reply_state(early).await.unwrap(), hidden);
+    relax(DerivativeValue::WithinSpace).await;
+    let allowed = quote(12).await;
+    assert_eq!(author.endpoint.reply_state(allowed).await.unwrap(), visible);
+    relax(DerivativeValue::Allow).await;
+    assert_eq!(author.endpoint.reply_state(allowed).await.unwrap(), visible);
+    assert_eq!(author.endpoint.reply_state(early).await.unwrap(), hidden);
+
+    // A device can relay a proposal even after its controller window
+    // was vetoed. It must not displace the preceding valid decision.
+    let body = ControllerStatementBody::DerivativeRelax {
+        target,
+        policy: DerivativePolicy {
+            quote: DerivativeValue::Deny,
+            ..Default::default()
+        },
+    };
+    let opposed = rtk_proto::SignedControllerStatement::sign_ed25519(
+        rtk_proto::ControllerStatement {
+            principal: author.principal,
+            signed_at: pki.now(),
+            body: body.sealed(&mut rtk_crypto::OsRng).unwrap(),
+        },
+        &[&common::controller_key(author.principal)],
+    )
+    .unwrap();
+    let proposal = rtk_sdk::proposal_id(&opposed.digest().unwrap());
+    let write = author
+        .endpoint
+        .submit_controller_statement(&client, opposed.clone())
+        .await
+        .unwrap();
+    assert!(matches!(write, rtk_sdk::ControllerWrite::Pending(_)));
+    author
+        .endpoint
+        .veto_as_device(&client, proposal)
+        .await
+        .unwrap();
+    let control = Payload::Control(rtk_proto::ControlPayload::Domain {
+        name: "rtk-sdk.derivative-relax".into(),
+        body: rtk_codec::to_vec(&opposed).unwrap(),
+    });
+    let id = author
+        .endpoint
+        .send(Compose::new(space, thread, control))
+        .await
+        .unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
+    let after_veto = quote(13).await;
+    assert_eq!(
+        author.endpoint.reply_state(after_veto).await.unwrap(),
+        visible
+    );
+
+    // A valid withdrawal applies to later quotes only.
+    relax(DerivativeValue::Deny).await;
+    let after_withdrawal = quote(14).await;
+    assert_eq!(
+        author.endpoint.reply_state(after_withdrawal).await.unwrap(),
+        hidden
+    );
+    client.close().await;
+    author.reopen(&pki).await;
+    assert_eq!(
+        author.endpoint.reply_state(after_veto).await.unwrap(),
+        visible
+    );
+    assert_eq!(
+        author.endpoint.reply_state(after_withdrawal).await.unwrap(),
+        hidden
+    );
+    assert_eq!(author.endpoint.reply_state(allowed).await.unwrap(), visible);
+    assert_eq!(author.endpoint.reply_state(early).await.unwrap(), hidden);
+}
