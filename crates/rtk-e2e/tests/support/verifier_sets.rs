@@ -15,7 +15,7 @@ fn facts(name: &str) -> Value {
 }
 fn run(bin: &Path, state: &Path, action: &str, input: &Value, cut: &str) -> Result<Value, String> {
     let mut child = Command::new(bin)
-        .arg(action)
+        .args(action.split_ascii_whitespace())
         .arg("--state-dir")
         .arg(state)
         .env("RTK_FAILPOINTS", cut)
@@ -131,7 +131,10 @@ impl Deployment {
             std::fs::write(&private, tls.key_pem()).unwrap();
             std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o600)).unwrap();
             let spec = json!({"plan":plan,"previous":previous,"custodian":key,"listener":{"listen":party.listen,"certificate":certificate,"key":private}});
-            run(&self.bin, &party.state, "verifier-install", &spec, "").unwrap();
+            let installed = run(&self.bin, &party.state, "verifier-install", &spec, "").unwrap();
+            let definition = std::fs::read_to_string(installed["unit"].as_str().unwrap()).unwrap();
+            assert!(definition.contains(" verifier --state-dir "));
+            assert!(definition.contains(party.state.to_str().unwrap()));
             party.start(&self.bin, "verifier");
         }
     }
@@ -160,8 +163,168 @@ async fn installed_quorum_controls_a_real_use() {
     parties[1].process.take();
     assert!(!ran(&use_once(&fixture, handle).await));
     assert_eq!(fixture.api.authorized(), 0);
-    parties[1].start(bin, "verifier");
+    parties[0].start(bin, "verifier");
     assert!(ran(&use_once(&fixture, handle).await));
     assert_eq!(fixture.api.authorized(), 1);
     fixture.stop().await;
+}
+
+fn witnesses(deployment: &Deployment, state: &Path, plan: &mut Value) -> Vec<Party> {
+    use rtkd_core::roles::{WitnessLogRegistration, configure_witness};
+    let origin = "custody.example/transition";
+    let log = run(
+        &deployment.bin,
+        state,
+        "verifier-log-key",
+        &json!({"origin":origin}),
+        "",
+    )
+    .unwrap();
+    plan["configuration"]["release_log"] = log.clone();
+    plan["configuration"]["release_witness_quorum"] = 2.into();
+    let mut parties = Vec::new();
+    for name in ["observer-a", "observer-b"] {
+        let mut party = Party::new(deployment.room.path(), name);
+        let cert = deployment.ca.issue_localhost();
+        let url = format!("https://{}", party.listen);
+        plan["network"]["internal_destinations"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!([url, ["127.0.0.1"]]));
+        let record=configure_witness(&party.state,serde_json::from_value(json!({
+            "name":name,"operator":name,"infrastructure":name,"endpoint":format!("{url}/witness"),"independence":facts(name)
+        })).unwrap(),vec![WitnessLogRegistration{origin:origin.into(),key:serde_json::from_value(log.clone()).unwrap()}],party.listen,cert.chain().into_iter().map(|der|der.to_vec()).collect()).unwrap();
+        let key = party.state.join("witness/tls-key.der");
+        std::fs::write(&key, cert.key_der().secret_der()).unwrap();
+        std::fs::set_permissions(key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        plan["configuration"]["witnesses"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(record));
+        party.start(&deployment.bin, "witness");
+        parties.push(party);
+    }
+    parties
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn witnessed_change_recovers_without_a_second_live_set() {
+    let d = Deployment::new().await;
+    let bin = &d.bin;
+    let state = tempfile::tempdir().unwrap();
+    let (mut old, mut first) = d.plan("old", 0);
+    let mut witnesses = witnesses(&d, state.path(), &mut first);
+    let mut shared = first.clone();
+    shared["configuration"]["host"] = facts("observer-a");
+    assert!(run(bin, state.path(), "verifier-init", &shared, "").is_err());
+    let initial = run(bin, state.path(), "verifier-init", &first, "").unwrap();
+    d.install(&mut old, &first, &Value::Null, &initial["custodian"]);
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::with_verifiers(state, &canary).await;
+    let (handle, proposal) = fixture.import(&canary).await;
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    drop(fixture.daemon.process.take());
+    let dir = fixture.daemon.state.path();
+    let (mut new, next) = d.plan("new", 1);
+    d.install(&mut new, &next, &first, &initial["custodian"]);
+    let change = |plan: &Value, cut: &str| run(bin, dir, "verifier-change", plan, cut);
+    old[2].process.take();
+    assert!(
+        change(&next, "verifier.before_archive=crash")
+            .unwrap_err()
+            .contains("rtk failpoint verifier.before_archive: crash")
+    );
+    old[0].process.take();
+    old[0].start(bin, "verifier");
+    witnesses[1].process.take();
+    assert!(change(&next, "").is_err(), "a witness is missing");
+    old[2].start(bin, "verifier");
+    assert!(
+        run(bin, dir, "verifier-check", &Value::Null, "").is_err(),
+        "a straggling old V cannot commit"
+    );
+    let mut different = next.clone();
+    different["configuration"]["quorum"] = 3.into();
+    assert!(change(&different, "").is_err());
+    witnesses[1].start(bin, "witness");
+    new[2].process.take();
+    assert!(
+        change(&next, "verifier.witnessed=crash")
+            .unwrap_err()
+            .contains("rtk failpoint verifier.witnessed: crash")
+    );
+    old[0].process.take();
+    old[1].process.take();
+    assert!(
+        change(&next, "verifier.adopted=crash")
+            .unwrap_err()
+            .contains("rtk failpoint verifier.adopted: crash")
+    );
+    let changed = change(&next, "").unwrap();
+    assert_ne!(initial["config"], changed["config"]);
+    assert_eq!(changed["generation"], 1);
+    assert_eq!(changed["counter"], 0);
+    assert_eq!(changed["checked_witnesses"], 2);
+    assert_eq!(changed["checked_signatures"], 2);
+    assert!(run(bin, dir, "verifier-init", &first, "").is_err());
+    new[0].process.take();
+    assert!(
+        run(bin, dir, "verifier-check", &Value::Null, "").is_err(),
+        "one new and one old cannot form a quorum"
+    );
+    let mut stale_endpoint = next.clone();
+    stale_endpoint["urls"][0] = first["urls"][2].clone();
+    stale_endpoint["network"]["internal_destinations"][0] =
+        first["network"]["internal_destinations"][2].clone();
+    assert!(
+        change(&stale_endpoint, "").is_err(),
+        "a reachable old service cannot replace a missing member"
+    );
+    new[2].start(bin, "verifier");
+    assert_eq!(change(&next, "").unwrap()["config"], changed["config"]);
+    fixture.restart(None).await;
+    let result = use_once(&fixture, handle).await;
+    assert!(ran(&result), "{result}");
+    assert_eq!(fixture.api.authorized(), 1);
+    fixture.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gateway_child_reopens_the_pinned_custodian_and_refuses_missing_pins() {
+    let d = Deployment::new().await;
+    let state = tempfile::tempdir().unwrap();
+    let (mut parties, plan) = d.plan("gateway", 0);
+    let init = run(&d.bin, state.path(), "verifier-init --gateway", &plan, "").unwrap();
+    d.install(&mut parties, &plan, &Value::Null, &init["custodian"]);
+    let check = run(
+        &d.bin,
+        state.path(),
+        "verifier-check --gateway",
+        &Value::Null,
+        "",
+    )
+    .unwrap();
+    assert_eq!(check["checked_signatures"], 3);
+    let binary = super::support::binary("rtk-gateway", "rtk-gateway").await;
+    let spawn = || {
+        rtk_gateway::CustodianProcess::spawn(
+            &binary,
+            state.path(),
+            rtk_types::PrincipalId::from_bytes([17; 16]),
+        )
+    };
+    let child = spawn().await.unwrap();
+    let statement = child.client().conformance().await.unwrap();
+    statement
+        .verify(&serde_json::from_value(init["custodian"].clone()).unwrap())
+        .unwrap();
+    child.shutdown().await;
+    std::fs::remove_file(
+        state
+            .path()
+            .join(rtk_custodian::verifier::Installation::FILE),
+    )
+    .unwrap();
+    assert!(spawn().await.is_err());
 }

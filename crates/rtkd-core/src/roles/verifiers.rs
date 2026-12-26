@@ -29,7 +29,10 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub(super) const VIEW: &str = "V sees identifiers, epochs, commitments and signatures, never values, policies or destinations. Availability: ";
+pub(super) const VIEW: &str = "V sees identifiers, epochs, commitments and signatures, never values, policies or destinations. Availability commitment is ";
+mod handover;
+pub use handover::{change, log_key};
+
 fn domain(e: impl HasOutcome) -> Error {
     Error::refused(e.outcome(), "verifier set")
 }
@@ -54,6 +57,13 @@ impl Plan {
     fn pins(&self) -> Result<Installation> {
         let c = &self.configuration;
         c.validate().map_err(domain)?;
+        if c.release_log.is_some() || !c.witnesses.is_empty() || c.release_witness_quorum != 0 {
+            let (policy, _) = rtk_authority::transition_witness_policy(c, c).map_err(domain)?;
+            policy.validate_pins().map_err(domain)?;
+            if usize::from(policy.k) <= c.witnesses.len() / 2 {
+                return Err(Error::denied("release witness quorums must intersect"));
+            }
+        }
         if c.members.iter().any(|m| {
             m.statement
                 .availability_commitment
@@ -61,7 +71,18 @@ impl Plan {
                 .is_none_or(|s| s.trim().is_empty())
         }) || c.bootstrap
             || c.trusted_clock
-            || self.urls.iter().any(|url| !url.ends_with("/v"))
+            || self
+                .urls
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != self.urls.len()
+            || self.urls.iter().any(|url| {
+                rtk_net::Destination::parse(url).ok().is_none_or(|d| {
+                    d.protocol() != rtk_net::Protocol::Https
+                        || *url != format!("{}/v", d.origin().as_str())
+                })
+            })
         {
             return Err(Error::denied(
                 "independent V set requires epoch time and /v endpoints",
@@ -172,8 +193,15 @@ pub async fn check(state: &Path, gateway: bool) -> Result<Value> {
     let pins = Installation::read(&directory(state, gateway))
         .map_err(domain)?
         .ok_or_else(stale)?;
+    let plan: Plan = rtk_codec::from_slice(&pins.manifest).map_err(domain)?;
+    if plan.pins()?.set().map_err(domain)? != pins.set().map_err(domain)? {
+        return Err(stale());
+    }
     let c = open(state, gateway, &pins).await?;
-    report(&c, &pins, c.check_verifiers().await.map_err(domain)?)
+    let (epoch, checked) = c.check_verifiers().await.map_err(domain)?;
+    let mut value = report(&c, &pins, checked)?;
+    value["counter"] = epoch.counter.into();
+    Ok(value)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -206,11 +234,17 @@ impl Service {
             .ok_or_else(|| Error::denied("V is outside this set"))?;
         let url = rtk_net::Destination::parse(&pins.urls[index]).map_err(domain)?;
         if url.port() != self.listener.listen.port()
-            || url.url() != format!("{}/v", url.origin().as_str())
-            || pins.generation != 0
-            || self.previous.is_some()
+            || !self.listener.certificate.is_absolute()
+            || !self.listener.key.is_absolute()
         {
-            return Err(Error::denied("V endpoint or generation"));
+            return Err(Error::denied("V endpoint"));
+        }
+        match &self.previous {
+            None if pins.generation == 0 => {}
+            Some(previous) => {
+                handover::policy(previous, &self.plan)?;
+            }
+            _ => return Err(stale()),
         }
         Ok(pins)
     }
@@ -219,12 +253,58 @@ impl Service {
 struct Progress {
     counter: u64,
     head: Option<AnchoredHead>,
+    frozen: Option<[u8; 32]>,
+    accepted: Option<[u8; 32]>,
+    activated: bool,
+    halted: bool,
+}
+impl Progress {
+    fn live(&self, service: &Service) -> bool {
+        !self.halted && self.frozen.is_none() && (service.previous.is_none() || self.activated)
+    }
+    fn load<'a>(
+        db: &'a mut Connection,
+        keys: &FileKeyStore,
+    ) -> Result<(rusqlite::Transaction<'a>, Self)> {
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let bytes: Vec<u8> = tx
+            .query_row("SELECT progress FROM service", [], |r| r.get(0))
+            .map_err(storage)?;
+        let progress: Progress = rtk_codec::from_slice(&bytes).map_err(domain)?;
+        if keys.state_counter() > progress.counter {
+            return Err(stale());
+        }
+        Ok((tx, progress))
+    }
+    fn commit(
+        mut self,
+        tx: rusqlite::Transaction<'_>,
+        keys: &FileKeyStore,
+        changed: bool,
+    ) -> Result<()> {
+        if changed {
+            self.counter = self.counter.checked_add(1).ok_or_else(stale)?;
+            tx.execute(
+                "UPDATE service SET progress=?1",
+                [rtk_codec::to_vec(&self).map_err(domain)?],
+            )
+            .map_err(storage)?;
+        }
+        tx.commit().map_err(storage)?;
+        while keys.state_counter() < self.counter {
+            keys.advance_state_counter().map_err(domain)?;
+        }
+        Ok(())
+    }
 }
 fn database(state: &Path) -> Result<Connection> {
     let db = Connection::open(state.join("authority/verifier/service.db")).map_err(storage)?;
     db.execute_batch("PRAGMA synchronous=FULL;
+        CREATE TABLE IF NOT EXISTS transitions (phase BLOB PRIMARY KEY, evidence BLOB NOT NULL);
         CREATE TABLE IF NOT EXISTS service (id INTEGER PRIMARY KEY CHECK(id=1), config BLOB NOT NULL, progress BLOB NOT NULL);
-        CREATE TABLE IF NOT EXISTS releases (id BLOB PRIMARY KEY, commitment BLOB NOT NULL);").map_err(storage)?;
+        CREATE TABLE IF NOT EXISTS releases (id BLOB PRIMARY KEY, commitment BLOB NOT NULL, redeemed INTEGER NOT NULL);").map_err(storage)?;
     Ok(db)
 }
 pub fn install(state: &Path, input: Vec<u8>) -> Result<Value> {
@@ -252,7 +332,13 @@ pub fn install(state: &Path, input: Vec<u8>) -> Result<Value> {
     if installed != config {
         return Err(stale());
     }
-    Ok(json!({"config":pins.set().map_err(domain)?.id,"key":key,"independence":"declared"}))
+    #[cfg(target_os = "linux")]
+    let unit = Some(crate::user_service::verifier_unit(state, key)?);
+    #[cfg(not(target_os = "linux"))]
+    let unit: Option<PathBuf> = None;
+    Ok(
+        json!({"config":pins.set().map_err(domain)?.id,"key":key,"independence":"declared","unit":unit}),
+    )
 }
 
 struct Member {
@@ -303,15 +389,8 @@ impl Member {
         if request.epoch != self.epoch {
             return Err(stale());
         }
-        let tx = self
-            .db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(storage)?;
-        let bytes: Vec<u8> = tx
-            .query_row("SELECT progress FROM service", [], |r| r.get(0))
-            .map_err(storage)?;
-        let mut progress: Progress = rtk_codec::from_slice(&bytes).map_err(domain)?;
-        if self.keys.state_counter() > progress.counter {
+        let (tx, mut progress) = Progress::load(&mut self.db, &self.keys)?;
+        if !progress.live(&self.service) {
             return Err(stale());
         }
         let mut changed = false;
@@ -343,39 +422,28 @@ impl Member {
             }
         }
         if let Some(release) = request.release {
-            let existing: Option<Vec<u8>> = tx
+            let existing: Option<(Vec<u8>, bool)> = tx
                 .query_row(
-                    "SELECT commitment FROM releases WHERE id=?1",
+                    "SELECT commitment,redeemed FROM releases WHERE id=?1",
                     [release.0.as_slice()],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()
                 .map_err(storage)?;
-            if let Some(existing) = existing {
-                if existing != request.command {
+            if let Some((existing, redeemed)) = existing {
+                if redeemed || existing != request.command {
                     return Err(Error::refused(Outcome::CasConflict, "logical release"));
                 }
             } else {
                 tx.execute(
-                    "INSERT INTO releases VALUES(?1,?2)",
+                    "INSERT INTO releases VALUES(?1,?2,0)",
                     [release.0.as_slice(), request.command.as_slice()],
                 )
                 .map_err(storage)?;
                 changed = true;
             }
         }
-        if changed {
-            progress.counter = progress.counter.checked_add(1).ok_or_else(stale)?;
-            tx.execute(
-                "UPDATE service SET progress=?1",
-                [rtk_codec::to_vec(&progress).map_err(domain)?],
-            )
-            .map_err(storage)?;
-        }
-        tx.commit().map_err(storage)?;
-        while self.keys.state_counter() < progress.counter {
-            self.keys.advance_state_counter().map_err(domain)?;
-        }
+        progress.commit(tx, &self.keys, changed)?;
         let vote = Signed::sign(
             AuthorizeVote {
                 verifier: principal(&self.signer.verifying_key()),
@@ -456,8 +524,11 @@ pub async fn serve(state: &Path) -> Result<()> {
         compute: custody::pool()?,
     };
     let router = Router::new()
-        .route("/v", post(post_vote))
-        .layer(DefaultBodyLimit::max(65536))
+        .route("/v", post(post_vote).layer(DefaultBodyLimit::max(65536)))
+        .route(
+            "/v/change",
+            post(handover::post_change).layer(DefaultBodyLimit::max(handover::LIMIT)),
+        )
         .with_state(server);
     crate::inbound_https::serve(
         listener,

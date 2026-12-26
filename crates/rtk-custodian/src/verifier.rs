@@ -1,5 +1,5 @@
-//! Authenticated V client (§7.11 E-INV). rtk-authority implements the matching verifier
-//! service. This client checks signed replies on ComputePool and supplies only verified
+//! Authenticated V client (§7.11 E-INV). The dedicated HTTPS role in rtkd-core uses
+//! rtk-authority membership and witness policy. This client checks signed replies on ComputePool and supplies only verified
 //! quorum evidence to rtk-secrets; it does not duplicate epoch, quorum or redemption decisions.
 //! CustodianConfig selects a pinned V-set at first open. Every state commit and protected
 //! transition obtains its online proof before the anchored write. With no selection the
@@ -385,7 +385,7 @@ impl Installation {
 
 impl crate::Custodian {
     /// Fresh, non-redeemable online probe. Never persists a test authorization.
-    pub async fn check_verifiers(&self) -> Result<usize> {
+    pub async fn check_verifiers(&self) -> Result<(Epoch, usize)> {
         let durable = self.inner.durable.lock().await;
         if let Some(outcome) = &durable.halted {
             return Err(outcome.clone().into());
@@ -393,7 +393,10 @@ impl crate::Custodian {
         if self.inner.verifier.is_none() {
             return Err(Outcome::EpochStale.into());
         }
-        self.probe(&durable.verifier).await
+        Ok((
+            durable.verifier.epoch(),
+            self.probe(&durable.verifier).await?,
+        ))
     }
     pub(crate) async fn probe(&self, verifier: &VerifierState) -> Result<usize> {
         let mut state = verifier.clone();
@@ -403,3 +406,6 @@ impl crate::Custodian {
         Ok(proof.signers.len())
     }
 }
+
+mod handover;
+pub use handover::{Ballot, Barrier, Phase};

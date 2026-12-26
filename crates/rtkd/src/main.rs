@@ -706,6 +706,12 @@ enum Command {
     /// Pin a signed initial V set from stdin before custody first starts.
     #[cfg(any(unix, windows))]
     VerifierInit(VerifierArgs),
+    /// Print the public key for a single-transition log. Supply its origin on stdin.
+    #[cfg(any(unix, windows))]
+    VerifierLogKey(VerifierArgs),
+    /// Freeze, witness and adopt the successor plan from stdin, or resume that handover.
+    #[cfg(any(unix, windows))]
+    VerifierChange(VerifierArgs),
     /// Check the active V set with a fresh signed challenge.
     #[cfg(any(unix, windows))]
     VerifierCheck(VerifierArgs),
@@ -1251,6 +1257,20 @@ fn execute(cli: Cli) -> Result<()> {
             ))
             .and_then(verifier_output),
         #[cfg(any(unix, windows))]
+        Command::VerifierLogKey(args) => verifier_output(rtkd_core::roles::verifiers::log_key(
+            &args.state_dir,
+            args.gateway,
+            verifier_input()?,
+        )?),
+        #[cfg(any(unix, windows))]
+        Command::VerifierChange(args) => runtime()?
+            .block_on(rtkd_core::roles::verifiers::change(
+                &args.state_dir,
+                args.gateway,
+                verifier_input()?,
+            ))
+            .and_then(verifier_output),
+        #[cfg(any(unix, windows))]
         Command::VerifierCheck(args) => runtime()?
             .block_on(rtkd_core::roles::verifiers::check(
                 &args.state_dir,
@@ -1680,6 +1700,24 @@ fn execute(cli: Cli) -> Result<()> {
         )),
     }
 }
+#[cfg(any(unix, windows))]
+fn verifier_input() -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take(1_048_577)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > 1_048_576 {
+        return Err(Error::refused(Outcome::Overloaded, "verifier installation"));
+    }
+    Ok(bytes)
+}
+#[cfg(any(unix, windows))]
+fn verifier_output(report: serde_json::Value) -> Result<()> {
+    serde_json::to_writer(std::io::stdout().lock(), &report)
+        .map_err(|_| Error::refused(Outcome::Failed, "verifier report"))
+}
+
 fn daemon_config(state_dir: &std::path::Path) -> Result<rtkd_core::config::DaemonConfig> {
     let path = state_dir.join("daemon.toml");
     if path.try_exists()? {
@@ -2561,22 +2599,4 @@ mod tests {
     fn every_command_names_arguments_that_exist_here() {
         super::Cli::command().debug_assert();
     }
-}
-
-#[cfg(any(unix, windows))]
-fn verifier_input() -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    std::io::stdin()
-        .lock()
-        .take(1_048_577)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > 1_048_576 {
-        return Err(Error::refused(Outcome::Overloaded, "verifier installation"));
-    }
-    Ok(bytes)
-}
-#[cfg(any(unix, windows))]
-fn verifier_output(report: serde_json::Value) -> Result<()> {
-    serde_json::to_writer(std::io::stdout().lock(), &report)
-        .map_err(|_| Error::refused(Outcome::Failed, "verifier report"))
 }
