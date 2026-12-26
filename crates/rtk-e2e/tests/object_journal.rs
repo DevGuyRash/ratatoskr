@@ -5,8 +5,6 @@
 #![cfg(unix)]
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
-#[path = "support/witness.rs"]
-mod support;
 use common::*;
 use rtk_broker::wire::{AuthorityAck, KtPublication, KtPublish, KtPublished, RevokeSubmit};
 use rtk_proto::{AttemptAck, RevocationId, RevocationTarget};
@@ -20,10 +18,7 @@ use journals::{copy_directory, credentials, object_store, write_credentials};
 /// The broker's configuration over `store`, with `journal` as its journal section.
 fn configure(env: &Env, state: &Path, journal: &str) -> PathBuf {
     let path = write_config(env, state, "");
-    let text = std::fs::read_to_string(&path).unwrap();
-    let (before, rest) = text.split_once("[journal.authority]").unwrap();
-    let (_, after) = rest.split_once("[trust]").unwrap();
-    std::fs::write(&path, format!("{before}{journal}\n[trust]{after}")).unwrap();
+    journals::configure(&path, journal);
     path
 }
 

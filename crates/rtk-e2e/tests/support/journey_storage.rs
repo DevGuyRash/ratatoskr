@@ -4,13 +4,11 @@ use super::*;
 use std::{fs, path::PathBuf};
 #[path = "object_journals.rs"]
 mod objects;
-#[path = "witness.rs"]
-mod support;
 
 const STATE: &str = "provisioned-broker";
 
 pub struct Journals {
-    pub config: String,
+    config: String,
     heads: PathBuf,
     store: rtk_testkit::s3::FakeStore,
     _witnesses: objects::Witnesses,
@@ -24,6 +22,9 @@ impl Drop for Journals {
 }
 
 impl Journals {
+    pub fn configure(&self, path: &Path) {
+        objects::configure(path, &self.config);
+    }
     pub async fn start(env: &Env) -> Self {
         let state = env.path(STATE);
         common::broker_directory(&state);

@@ -311,7 +311,10 @@ pub async fn restricted_team(
 
 /// PRD §21.3: the same two agents with an independent journal and a second trusted
 /// organization whose operator can revoke a device while both agents are off.
-pub async fn journal_team(env: &Env, journal: &str) -> (Vec<Daemon>, Process, String) {
+pub async fn journal_team(
+    env: &Env,
+    configure: &(dyn Fn(&Path) + Sync),
+) -> (Vec<Daemon>, Process, String) {
     deployment_with_faults(
         env,
         &["", ""],
@@ -319,7 +322,7 @@ pub async fn journal_team(env: &Env, journal: &str) -> (Vec<Daemon>, Process, St
         None,
         &(EnrollAs::Agent, true),
         None,
-        Some(journal),
+        Some(configure),
     )
     .await
 }
@@ -331,7 +334,7 @@ async fn deployment_with_faults(
     moderator: Option<usize>,
     (who, separated): &(EnrollAs, bool),
     faults: Option<&str>,
-    journal: Option<&str>,
+    journal: Option<&(dyn Fn(&Path) + Sync)>,
 ) -> (Vec<Daemon>, Process, String) {
     let mut states: Vec<tempfile::TempDir> = Vec::new();
     let mut identities = Vec::new();
@@ -385,11 +388,8 @@ async fn deployment_with_faults(
         anchors.push(&env.org.anchor);
     }
     let broker_config = write_config_for(env, &broker_state, &Stores::main(env), &anchors, "");
-    if let Some(journal) = journal {
-        let text = std::fs::read_to_string(&broker_config).unwrap();
-        let (before, rest) = text.split_once("[journal.authority]").unwrap();
-        let (_, after) = rest.split_once("[trust]").unwrap();
-        std::fs::write(&broker_config, format!("{before}{journal}\n[trust]{after}")).unwrap();
+    if let Some(configure) = journal {
+        configure(&broker_config);
     }
     if let Some(index) = moderator {
         let who = identities[index].credential.statement.principal_id;

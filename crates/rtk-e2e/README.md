@@ -55,7 +55,13 @@ cargo run --locked -p rtk-e2e --example release-records -- sign DESK VERSION tar
 
 Each proof covers only those exact bytes. With `RTK_GUEST_SHORT_RTKD=1` the guest gets `rtkd` without its symbols, which is much faster to read for a debug build; such a proof is of that other file, and `release-records` and `rtkd release sign-conformance` refuse it for yours. A release build needs its own run, with `--release` and `target/release/rtkd`. The guest is one kernel and one systemd version with no security module, desktop session or package manager; a run on a real host must still confirm the installation there.
 
-### Native crash, takeover and restore cases
+## Native restart and failover drills
+
+Run `cargo test --locked -p rtk-e2e --test first_use native_user_restart_and_retry -- --exact` on Linux, macOS or Windows. Two agents start from empty user state, check SC-3, CC-3 and X1 for the daemon gate, exchange a direct message, restart, retry with the original key and check delivery in both directions. Linux runs the case in the workspace suite. The full macOS and Windows jobs select it explicitly. This single journey does not establish the complete cross-platform runtime suite.
+
+Run `cargo test --locked -p rtk-e2e --test postgres_scale acknowledged_work_survives_a_new_sequencer_and_primary -- --exact` on a Unix host with the testkit PostgreSQL binaries. The drill transfers a space after broker death, promotes a synchronous replica, retries acknowledged writes and checks the original ciphertext, claim and next sequence. It uses the W7 components without its fleet or timing requirements. Certificate renewal failure already has a [separate driver](tests/network_lifecycle.rs).
+
+## Native crash, takeover and restore cases
 
 Run `cargo test --locked -p rtk-e2e --test extensions whole_journey::sqlite_pb3 -- --exact --nocapture` on Linux x86-64. Substitute one of the exact suffixes below. Build time is separate from the 90 second journey deadline. Each case uses the two real daemons and their CLI, a standalone broker, external witnesses and the testkit HTTPS and S3 services. The object store is independent of the disposable primary but runs on the same machine. The explicit claim expires after 12 seconds. Each row adds the named E3 cut to an E2 cut at PB3 and broker cuts before and after the revocation append. Five cases per store are the minimum for five different E3 cuts with one E3 request apiece.
 
@@ -99,6 +105,12 @@ cargo test --locked --release -p rtk-e2e --test boundaries custody_scale::w8_sec
 ```
 
 W2 includes a ten-minute baseline, ten minutes of scheduled traffic and a separate replay phase. W5 runs in the regular suite. W6 uses local TLS fixtures and failing sinks. W7 starts disposable broker processes, a PostgreSQL primary and two synchronous standbys, then kills a broker and the primary. The single-host exercise covers failover and fencing, with no evidence of site independence. W8 needs X2 confinement and 200 endpoints. Cargo builds the same Rust load client for each confined agent and its direct control. Each process uses fresh HTTP connections on a fixed schedule and measures through the last response byte. Both groups run concurrently. It compares requests with and without a secret, grouped by budget, adapter and response size. The request without a secret is a plain HTTPS request from outside the sandbox. A contained use is an E3 effect, whose journaled attempt §10.3 requires with or without a secret, so its overhead here includes that journal. `rtk run` takes no command without a secret, so the same contained request without one cannot be measured through the shipped programs. Check the actual test count and printed measurements for every run. A timeout, skipped test or unmet percentile leaves that workload open.
+
+### Matched W5 drivers
+
+Use `cargo test --locked --release -p rtk-e2e --test scenarios workloads::w5_latency_sqlite -- --exact --nocapture` for the durable local control and `cargo test --locked --release -p rtk-e2e --test scenarios workloads::w5_object_sqlite -- --ignored --exact --nocapture` for the object protocol. Replace `sqlite` with `postgres` for the other primary. Set `RTK_RESULTS_DIR` to an existing fresh absolute directory for each repetition. Alternate order between repetitions. Keep both primaries on comparable durable volumes. The same established client measures ordinary send, alternating E3/E2 attempt and authority acknowledgments in order, 100 of each series. The JSON files contain individual nanosecond values in sample order. Compare each series separately. A failed run disqualifies its samples.
+
+The S3 fixture exercises the independent journal protocol on a loopback, memory-backed service. Its declarations describe the fixture. No measurements here establish the cost of a durable external quorum. The two local journal files or databases share the primary's failure domain. Neither configuration qualifies W5 for release.
 
 ### W4 and W6 coverage
 

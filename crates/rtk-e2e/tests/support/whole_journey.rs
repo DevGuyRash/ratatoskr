@@ -53,7 +53,8 @@ async fn journey(backend: Backend, pb: u8) {
         .await
         .expect("PostgreSQL required for this case");
     let journals = storage::Journals::start(&env).await;
-    let (mut agents, broker, remote) = provisioned::journal_team(&env, &journals.config).await;
+    let (mut agents, broker, remote) =
+        provisioned::journal_team(&env, &|path| journals.configure(path)).await;
     let address: SocketAddr = remote
         .strip_prefix("wss://")
         .unwrap()

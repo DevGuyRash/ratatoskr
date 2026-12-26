@@ -1,6 +1,8 @@
 //! Independent journals and external witnesses for the PRD §19 restore drills.
-use super::support::witness;
+#[path = "witness.rs"]
+mod external;
 use crate::common::{Env, broker_directory, private_file, random16};
+use external::witness;
 use std::path::Path;
 
 pub fn object_store(endpoint: &str) -> String {
@@ -94,4 +96,11 @@ pub async fn witnesses(
     };
 
     (witnessing, [(s1, one), (s2, two)])
+}
+
+pub fn configure(path: &Path, journal: &str) {
+    let text = std::fs::read_to_string(path).unwrap();
+    let (before, rest) = text.split_once("[journal.authority]").unwrap();
+    let (_, after) = rest.split_once("[trust]").unwrap();
+    std::fs::write(path, format!("{before}{journal}\n[trust]{after}")).unwrap();
 }
