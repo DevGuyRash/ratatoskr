@@ -240,7 +240,7 @@ fn staged_transfers_and_exports_are_bounded_and_path_free() {
     check("bundle.import", json!({"uploads":[id]}));
     check(
         "bundle.export",
-        json!({"spaces":[],"after":null,"include_outbox":false,"qr":false}),
+        json!({"spaces":[],"after":null,"include_outbox":false,"qr":false,"qr_sequence":0}),
     );
     for length in [0, rtk_api::dto::MAX_BINARY_BYTES + 1] {
         assert!(
@@ -260,7 +260,7 @@ fn bundle_exports_preserve_numbering_and_qr_imports_are_bounded() {
     let export = operation("bundle.export").unwrap();
     check(
         "bundle.export",
-        json!({"spaces":[],"after":null,"include_outbox":false,"qr":true}),
+        json!({"spaces":[],"after":null,"include_outbox":false,"qr":true,"qr_sequence":1}),
     );
     let response = json!({"operation":export.id,"schema":export.schema_id(),"reply":{"status":"completed","result":[
         {"upload":"01".repeat(16),"size":100,"complete":true},

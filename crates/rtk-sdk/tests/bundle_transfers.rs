@@ -22,6 +22,14 @@ where
         .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
         .await
         .unwrap();
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let before = alice
+        .endpoint
+        .send_text(space, thread, "before admission".into())
+        .await
+        .unwrap();
+    a.wait_accepted(before, WAIT).await.unwrap();
+    let earlier = alice.endpoint.sent_ref(before).await.unwrap();
     let invitation = alice.endpoint.invite(space, bob.principal).await.unwrap();
     let JoinDecision::Offer(offer) = bob.endpoint.consider_invitation(invitation).await.unwrap()
     else {
@@ -36,6 +44,27 @@ where
         .export_welcome_bundle(welcome.clone(), bob.device)
         .await
         .unwrap();
+    let sent = alice
+        .endpoint
+        .send_text(space, thread, "after admission".into())
+        .await
+        .unwrap();
+    a.wait_accepted(sent, WAIT).await.unwrap();
+    let later = alice.endpoint.sent_ref(sent).await.unwrap();
+    let messages = alice
+        .endpoint
+        .export_bundle(space, rtk_types::Seq(0), 4 * 1024 * 1024, 128)
+        .await
+        .unwrap();
+    for bytes in &messages {
+        let denied = bob.endpoint.import_bundle(bytes.clone()).await.unwrap();
+        assert!(
+            denied
+                .items
+                .iter()
+                .any(|item| item.outcome == Some(Outcome::NotAdmitted))
+        );
+    }
     let missing = bob.endpoint.import_bundle(file.clone()).await.unwrap();
     assert_eq!(missing.items[0].outcome, Some(Outcome::PolicyInputStale));
     assert!(bob.endpoint.space_info(space).await.is_err());
@@ -52,6 +81,17 @@ where
         .await
         .unwrap();
     assert_eq!(repeat.items[0].outcome, None);
+    for _ in 0..2 {
+        for bytes in &messages {
+            bob.endpoint.import_bundle(bytes.clone()).await.unwrap();
+        }
+        assert_eq!(
+            bob.endpoint.space_info(space).await.unwrap().cursor,
+            later.seq
+        );
+        assert!(bob.endpoint.body(earlier).await.is_err());
+        assert!(bob.endpoint.body(later).await.is_ok());
+    }
     let key = rtk_crypto::X25519Secret::generate(&mut rtk_crypto::SeededRng::from_u64(6603));
     let envelope =
         rtk_crypto::hpke_seal(&key.public_key(), b"custody", b"", b"opaque custody input").unwrap();
@@ -64,7 +104,6 @@ where
         pki.now().saturating_add(DurationMs::from_days(1)),
         Vec::new(),
     );
-    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
     let id = alice
         .endpoint
         .send(Compose::new(

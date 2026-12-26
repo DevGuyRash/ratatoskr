@@ -140,6 +140,7 @@ async fn bundle_export_and_import_use_staged_caller_owned_transfers() {
                 spaces: vec![up.solo.space],
                 after: None,
                 include_outbox: true,
+                qr_sequence: 0,
                 qr: false,
             })
             .await,
@@ -166,6 +167,7 @@ async fn qr_bundle_parts_reassemble_before_import() {
                 spaces: vec![up.solo.space],
                 after: None,
                 include_outbox: false,
+                qr_sequence: 0,
                 qr: true,
             })
             .await,

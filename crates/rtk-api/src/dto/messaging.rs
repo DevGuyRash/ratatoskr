@@ -1176,6 +1176,9 @@ pub struct BundleExportRequest {
     /// Stage encoded QR parts instead of bundle files. Each part retains its sequence metadata.
     #[serde(default)]
     pub qr: bool,
+    /// Zero-based QR sequence. Release its parts before requesting the next. An empty page ends the export.
+    #[serde(default)]
+    pub qr_sequence: u32,
 }
 
 /// Import ordered bundle files or the encoded parts of one QR sequence, never caller-reassembled bytes.

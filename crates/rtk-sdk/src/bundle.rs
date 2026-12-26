@@ -106,6 +106,11 @@ impl Progress {
     /// A gap can mean a buffered delivery or one that was too far ahead to keep.
     /// Check old rows too: earlier imports recorded both as dependency-missing.
     fn retained(&mut self, ctx: &Ctx<'_>, item: &BundleItem) -> Result<bool> {
+        // A separately carried Welcome can arrive later. Retry through the
+        // ordinary receive path, whose cursor excludes pre-admission history.
+        if matches!(item, BundleItem::Sequenced(_)) && self.outcome == Some(Outcome::NotAdmitted) {
+            return Ok(false);
+        }
         if let BundleItem::Sequenced(delivery) = item
             && self.outcome == Some(Outcome::DependencyMissing)
         {

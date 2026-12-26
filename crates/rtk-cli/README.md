@@ -238,7 +238,7 @@ Use `rtk bundle export --space "$space" --output-dir trip` to write the signed b
 
 For a newcomer, export on the device that admitted them after they answered the invitation and the sequencer accepted the Add. Omit `--after` or choose a position before the Add. The export includes the outstanding encrypted Welcome before the messages that depend on it. No separate invitation file is needed.
 
-Run `rtk bundle export --space "$space" --qr` to print numbered codes directly in a wide Unicode terminal with ANSI colors. If lines wrap, reduce the font size or use `--output-dir trip` and print the SVGs with their white borders intact. Both forms work without extra software. With `--json` and no output directory, the command returns staged transfers.
+Run `rtk bundle export --space "$space" --qr` to print numbered codes directly in a wide Unicode terminal with ANSI colors. If lines wrap, reduce the font size or use `--output-dir trip` and print the SVGs with their white borders intact. Both forms work without extra software. The CLI releases each sequence before fetching the next. With `--json` and no output directory, the command returns staged transfers for one sequence. Use `--args` to set `qr_sequence` starting at zero, read and remove the transfers, then increment it until the list is empty.
 
 Each QR sequence carries one signed bundle. For example, `sequence-000001-part-001-of-003.svg` starts the first sequence of three parts. The terminal shows the same name above each code. Save each scan with that name and the extension `.txt`, keeping the `RTK1:` prefix in the text. Import one complete sequence at a time (up to 256 parts) in sequence order. For two sequences run
 
