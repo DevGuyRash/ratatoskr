@@ -1378,6 +1378,9 @@ pub enum PingHookAction {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PingHookStatus {
+    /// Last sink acceptance, retained with the ping cursor (§9.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_delivery: Option<Signed<Receipt>>,
     pub registration: rtk_types::RegistrationId,
     pub sink_url: String,
     pub generation: rtk_types::Generation,

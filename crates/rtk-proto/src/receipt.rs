@@ -143,6 +143,13 @@ pub enum ReceiptSubject {
         /// The destination it was used at.
         destination: String,
     },
+    /// A broker activity ping, identified by the same webhook-id used across retries.
+    Ping {
+        /// The registration that owns the sink.
+        registration: rtk_types::RegistrationId,
+        /// The opaque CloudEvents identifier.
+        event: String,
+    },
     /// A link redemption, from a stated IP class.
     Link {
         /// The link.

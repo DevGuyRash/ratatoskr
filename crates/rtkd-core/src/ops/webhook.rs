@@ -153,6 +153,7 @@ async fn declarations(
             }
         };
         let view = WebhookView {
+            last_ping_delivery: None,
             challenge: None,
             internal_exception: declaration.internal_exception,
             registration: config.id,
@@ -312,6 +313,7 @@ fn transport(space: SpaceId, status: MemberHookStatus) -> Result<Observed> {
         None => None,
     };
     let view = WebhookView {
+        last_ping_delivery: None,
         registration: id,
         space,
         kind: WebhookKind::MemberDelivery,
