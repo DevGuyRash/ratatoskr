@@ -92,7 +92,7 @@ pub(crate) struct Watch {
 /// yet, and the conditions that do.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Presence {
-    pub arrived: BTreeSet<PrincipalId>,
+    arrived: BTreeSet<PrincipalId>,
     pub watches: BTreeMap<RequestId, Watch>,
 }
 
@@ -106,15 +106,15 @@ impl Presence {
         new
     }
 
-    /// Fired watches leave a compact receipt when they give back their slot. Recreating
-    /// one from today's arrivals would always expire it. An unmet watch stays unmet.
-    pub fn retire(&mut self, now: Timestamp) -> impl Iterator<Item = Watch> + '_ {
+    /// Retire the full condition but preserve the decision and the members counted at it.
+    pub fn retire(&mut self, now: Timestamp) -> impl Iterator<Item = (Watch, QuorumDecision)> + '_ {
         self.watches
             .extract_if(.., move |_, watch| {
                 now >= watch.asked.deadline.saturating_add(KEPT)
             })
-            .filter_map(move |(_, mut watch)| {
-                (watch.condition.evaluate(now) == QuorumDecision::Fired).then_some(watch)
+            .map(move |(_, mut watch)| {
+                let decision = watch.condition.evaluate(now);
+                (watch, decision)
             })
     }
 

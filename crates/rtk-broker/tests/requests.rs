@@ -1418,6 +1418,10 @@ async fn quorums(env: Env) {
         QuorumDecision::Fired
     );
 
+    let met = state(&mut second, &claimed).await.unwrap();
+    let unmet = state(&mut second, &unclaimed).await.unwrap();
+    assert_eq!(unmet.arrived, [ids[2].principal].into());
+
     // One member's conditions leave room for the others', and decided ones make room in time.
     let later = rtk_env::Clock::now(&*clock).saturating_add(DurationMs::from_hours(1));
     let more = |id| QuorumWatch {
@@ -1445,13 +1449,8 @@ async fn quorums(env: Env) {
     state(&mut second, &after).await.unwrap();
 
     // Registering another watch reclaimed the old slots while the watcher was away.
-    let late = state(&mut second, &claimed).await.unwrap();
-    assert_eq!(late.decision, QuorumDecision::Fired);
-    assert_eq!(late.arrived, [ids[2].principal].into());
-    assert_eq!(
-        state(&mut second, &unclaimed).await.unwrap().decision,
-        QuorumDecision::ExpiredUnmet
-    );
+    assert_eq!(state(&mut second, &claimed).await.unwrap(), met);
+    assert_eq!(state(&mut second, &unclaimed).await.unwrap(), unmet);
     let another = QuorumWatch {
         deadline: after.deadline,
         ..watch(19, QuorumTarget::Message(message), 1)

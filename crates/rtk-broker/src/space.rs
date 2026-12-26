@@ -4043,21 +4043,24 @@ where
         // Bind the saved result to the owner and every field of the original question.
         // Store only positions in its ordered participant set. A burn removes the presence
         // row, so the saved positions can no longer answer a question about that message.
-        let fired_key = |owner: PrincipalId, watch: &crate::quorum::QuorumWatch| {
-            encode(&(owner, watch)).map(|bytes| state_key("quorum-fired", &bytes))
+        let decision_key = |owner: PrincipalId, watch: &crate::quorum::QuorumWatch| {
+            encode(&(owner, watch)).map(|bytes| state_key("quorum-decision", &bytes))
         };
         if now >= asked.deadline
             && !presence.watches.contains_key(&asked.id)
-            && !presence.arrived.is_empty()
+            && !presence.watches.is_empty()
             && let Some(bytes) = txn
-                .get(StateTable::Registers, fired_key(caller.principal, &asked)?)
+                .get(
+                    StateTable::Registers,
+                    decision_key(caller.principal, &asked)?,
+                )
                 .await?
         {
-            let counted: Vec<bool> = decode(&bytes)?;
+            let (decision, counted): (_, Vec<bool>) = decode(&bytes)?;
             return Ok(crate::quorum::QuorumState {
                 space: self.space,
                 id: asked.id,
-                decision: crate::quorum::QuorumDecision::Fired,
+                decision,
                 arrived: asked
                     .participants
                     .iter()
@@ -4076,7 +4079,7 @@ where
             {
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
-            for watch in presence.retire(now) {
+            for (watch, decision) in presence.retire(now) {
                 let counted: Vec<_> = watch
                     .asked
                     .participants
@@ -4085,8 +4088,8 @@ where
                     .collect();
                 txn.put(
                     StateTable::Registers,
-                    fired_key(watch.owner, &watch.asked)?,
-                    encode(&counted)?,
+                    decision_key(watch.owner, &watch.asked)?,
+                    encode(&(decision, counted))?,
                 )
                 .await?;
             }
@@ -4120,6 +4123,16 @@ where
                 return Err(BrokerError::not_found());
             }
             presence.watch(caller.principal, asked.clone(), now)?;
+            // A new question already past its deadline has no history to preserve.
+            // Do not let backdated registrations generate unlimited retired records.
+            if now >= asked.deadline {
+                return Ok(crate::quorum::QuorumState {
+                    space: self.space,
+                    id: asked.id,
+                    decision: crate::quorum::QuorumDecision::ExpiredUnmet,
+                    arrived: BTreeSet::new(),
+                });
+            }
         }
         let watch = presence
             .watches
