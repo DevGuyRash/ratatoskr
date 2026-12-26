@@ -42,6 +42,7 @@ fn hold_scope(
 }
 
 struct PageStall {
+    before: bool,
     space: SpaceId,
     from: Seq,
     observed: tokio::sync::oneshot::Sender<()>,
@@ -146,12 +147,19 @@ impl<S> Counting<S> {
         let (observed, seen) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel();
         *self.page_stall.lock().unwrap() = Some(PageStall {
+            before: false,
             from,
             space,
             observed,
             released,
         });
         (seen, release)
+    }
+
+    pub fn hold_before_page(&self, space: SpaceId, from: Seq) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+        let pair = self.hold_page(space, from);
+        self.page_stall.lock().unwrap().as_mut().unwrap().before = true;
+        pair
     }
 
     pub fn hold_next_register_read(
@@ -296,12 +304,18 @@ impl<S: PrimaryStore> PrimaryStore for Counting<S> {
             .lock()
             .unwrap()
             .push((Scope::Space(space), from.0));
+        let before = self.page_stall.lock().unwrap()
+            .take_if(|s| s.before && s.space == space && s.from == from);
+        if let Some(stall) = before {
+            let _ = stall.observed.send(());
+            let _ = stall.released.await;
+        }
         let page = self.inner.read_space_from(space, from, max).await?;
         let stall = self
             .page_stall
             .lock()
             .unwrap()
-            .take_if(|s| s.space == space && s.from == from);
+            .take_if(|s| !s.before && s.space == space && s.from == from);
         if let Some(stall) = stall {
             let _ = stall.observed.send(());
             let _ = stall.released.await;

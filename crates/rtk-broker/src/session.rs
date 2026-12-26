@@ -4266,16 +4266,27 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
-    let check = ask(retry, handle(shared, space), |reply| Command::Member {
-        caller: caller.clone(),
-        after,
-        reply,
-    });
+    let check = membership_at(shared, caller, space, after);
     match tokio::time::timeout_at(deadline, check).await {
         Err(_) | Ok(Err(BrokerError::Overloaded { .. })) => Err(BrokerError::not_found()),
         Ok(result) => result,
     }
+}
+
+fn membership_at<P, J>(
+    shared: &Arc<Shared<P, J>>, caller: &Caller, space: SpaceId, after: Seq,
+) -> impl Future<Output = BrokerResult<Recipient>> + use<P, J>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let caller = caller.clone();
+    let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
+    ask(retry, handle(shared, space), move |reply| Command::Member {
+        caller,
+        after,
+        reply,
+    })
 }
 
 /// Read a space by cursor (§5): allowed even when the broker is fail-closed (§19).
@@ -4308,7 +4319,6 @@ where
         .ok_or_else(BrokerError::not_found)?;
     let state: crate::journal::SpaceState = wire::decode(&state)?;
     let end = Seq(state.next_seq.0.saturating_sub(1));
-    let end = recipient.until.map_or(end, |until| until.min(end));
     // A zero-item read asks only for the authorized high-water mark (§21.5).
     // It must never send a delivery into the caller's ordinary receive loop.
     let items = if read.max == 0 {
@@ -4320,6 +4330,15 @@ where
             .read_space_from(read.space, from, max)
             .await?
     };
+    // Authorize the actual snapshot, including a head-only read. A
+    // removal can commit between the initial lookup and either query.
+    // A later removal can only follow every row now in hand.
+    let current = membership_at(shared, caller, read.space, read.after).await?;
+    if current.joined_at != recipient.joined_at {
+        return Err(BrokerError::refused(Outcome::TargetUnavailable));
+    }
+    let recipient = current;
+    let end = recipient.until.map_or(end, |until| until.min(end));
     // Fewer than it asked for: there is nothing more to read.
     let mut whole = items.len() < max;
     let recovery_burns = if shared.journals.mode() == crate::journal::ServingMode::FailClosed
