@@ -206,6 +206,11 @@ pub trait ExternalSystem: Send + Sync {
     fn disclosure(&self) -> Option<Disclosure> {
         None
     }
+    /// Signed lookup prefix for a public extension result that the daemon must finish
+    /// even after the invocation ends (§16.4). Other adapters own their own completion.
+    fn extension_lookup(&self) -> Option<&str> {
+        None
+    }
     /// Whether what a call returns is for its caller alone, as what a credential reads is (§7.11
     /// steps 7-8). The response then stays in this device's attempt log, where the same request
     /// reads it again. The space is told how the call ended and nothing derived from the response:
@@ -254,6 +259,15 @@ impl HttpSystem {
             target,
         }
     }
+    /// The bounded lookup reply for adapters whose contract distinguishes different
+    /// responses with the same HTTP status.
+    pub async fn lookup_response(&self, permit: &EffectPermit) -> Option<rtk_net::HttpResponse> {
+        let prefix = self.target.lookup_url.as_deref()?;
+        let destination = Destination::parse(&format!("{prefix}{}", hex(&permit.ext_key.0))).ok()?;
+        let request = HttpRequest::new(http::Method::GET, destination, Zeroizing::new(Vec::new()));
+        self.network.send(request, self.limits, SendProgress::default()).await.ok()
+    }
+
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -312,24 +326,12 @@ impl ExternalSystem for HttpSystem {
     }
 
     async fn lookup(&self, permit: &EffectPermit) -> LookupAnswer {
-        let Some(prefix) = &self.target.lookup_url else {
-            return LookupAnswer::Unknown;
-        };
-        let Ok(destination) = Destination::parse(&format!("{prefix}{}", hex(&permit.ext_key.0)))
-        else {
-            return LookupAnswer::Unknown;
-        };
-        let request = HttpRequest::new(http::Method::GET, destination, Zeroizing::new(Vec::new()));
-        match self
-            .network
-            .send(request, self.limits, SendProgress::default())
-            .await
-        {
-            Ok(response) if response.status.is_success() => LookupAnswer::Found(ExternalResponse {
+        match self.lookup_response(permit).await {
+            Some(response) if response.status.is_success() => LookupAnswer::Found(ExternalResponse {
                 status: Some(response.status.as_u16()),
                 body: response.body.to_vec(),
             }),
-            Ok(response) if response.status == http::StatusCode::NOT_FOUND => {
+            Some(response) if response.status == http::StatusCode::NOT_FOUND => {
                 LookupAnswer::NotFound
             }
             _ => LookupAnswer::Unknown,
@@ -425,6 +427,10 @@ struct AttemptLog {
     outcome_acked: bool,
     /// The observed external response.
     response: Option<ExternalResponse>,
+    /// The original extension contract survives a catalog replacement. Never send a
+    /// past attempt's key to a new lookup service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extension: Option<settlement::ExtensionLookup>,
     /// The result message.
     result: Option<OutboxId>,
     /// Possible and reported duplicates (§10.2 duplicate accounting).
@@ -924,6 +930,7 @@ impl EffectRunner {
                         outcome: None,
                         outcome_acked: false,
                         response: None,
+                        extension: None,
                         result: None,
                         duplicates: 0,
                         evidence_gap: false,
@@ -2388,6 +2395,7 @@ fn journaled_elsewhere(
         .filter(|outcome| outcome.statement.status != OutcomeStatus::Unknown);
     log.outcome_acked = log.outcome.is_some();
     log.response = None;
+    log.extension = None;
     if !log.attempts.contains(&attempt) {
         log.attempts.push(attempt);
     }
@@ -2669,6 +2677,11 @@ impl<S: ExternalSystem> Run<'_, S> {
             // increment the durable total (§10.2).
             log.duplicates = log.duplicates.saturating_add(1);
         }
+        log.extension = self.system.extension_lookup().map(|prefix| settlement::ExtensionLookup {
+            prefix: prefix.to_owned(),
+            retention: self.system.declaration().external_retention,
+            shown: None,
+        });
         log.record = Some(signed);
         log.disclosure = disclosure;
         log.approvals = approvals;
@@ -3135,7 +3148,7 @@ impl<S: ExternalSystem> Run<'_, S> {
     }
 
     /// PB5: send the request's result, fenced by the claim, and wait for the broker to accept it.
-    async fn finish(&mut self, mut log: AttemptLog, status: ResultStatus) -> Result<RunStep> {
+    async fn finish(&mut self, log: AttemptLog, status: ResultStatus) -> Result<RunStep> {
         let receipt = log.response.clone().unwrap_or_else(ExternalResponse::none);
         let response = if let Some(response) = self.artifact.take() {
             response
@@ -3160,31 +3173,8 @@ impl<S: ExternalSystem> Run<'_, S> {
         } else {
             receipt.clone()
         };
-        let id = match log.result {
-            Some(id) => id,
-            None => {
-                let status = status.clone();
-                let posted = self.posted_response(&receipt);
-                // Commit the log before a transport can prepare this result. Its signed
-                // send generation must include the final rollback-sensitive write (§4.6).
-                self.endpoint()
-                    .run_changed(move |ctx| {
-                        let id = crate::ops::queue_result(
-                            ctx,
-                            log.space,
-                            log.thread,
-                            log.request,
-                            status,
-                            posted.body,
-                            log.duplicates,
-                        )?;
-                        log.result = Some(id);
-                        persist_log(ctx, &mut log)?;
-                        Ok(id)
-                    })
-                    .await?
-            }
-        };
+        let posted = self.posted_response(&receipt);
+        let id = self.runner.queue_completion(log, status.clone(), posted.body).await?;
         rtk_env::failpoint!("executor.pb5")?;
         self.client.wait_accepted(id, WAIT).await?;
         let result = self.endpoint().sent_ref(id).await?;

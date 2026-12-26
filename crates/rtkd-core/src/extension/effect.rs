@@ -98,18 +98,30 @@ fn http(
     )
 }
 
-/// The answer to a lookup. Only 200 says that the key was acted on; any other success says
-/// something else.
-async fn asked(http: &HttpSystem, permit: &EffectPermit) -> LookupAnswer {
-    match http.lookup(permit).await {
-        LookupAnswer::Found(response) if response.status != Some(200) => LookupAnswer::Unknown,
-        answer => answer,
+/// A missing key can still be in flight. Only an explicit final negative
+/// promises that the sink also fences any delayed delivery of this key.
+async fn asked(http: &HttpSystem, permit: &EffectPermit) -> Option<Shown> {
+    let reply = http.lookup_response(permit).await?;
+    match reply.status.as_u16() {
+        200 => Some(Shown {
+            resolution: Resolution::ConfirmedDone,
+            response: Some(ExternalResponse { status: Some(200), body: reply.body.to_vec() }),
+            note: "the system the extension called shows that it acted on this call's key".into(),
+        }),
+        404 if reply.body.as_slice() == b"confirmed-not-done" => Some(absent()),
+        _ => None,
     }
 }
 
-/// What the system an E2 operation calls shows of the call made under `permit` (§10.2: after a
-/// crash the outcome is looked up). The question carries the key and nothing of the request.
-/// "Not acted on" shows nothing, because the call may still be on its way.
+fn absent() -> Shown {
+    Shown {
+        resolution: Resolution::ConfirmedNotDone,
+        response: None,
+        note: "the extension's call did not take effect".into(),
+    }
+}
+
+/// Only the key leaves the endpoint after the invocation has ended (§16.4).
 pub(crate) async fn looked_up(
     network: &rtk_net::Network,
     operation: &OperationDescriptor,
@@ -117,16 +129,7 @@ pub(crate) async fn looked_up(
 ) -> Option<Shown> {
     let prefix = operation.outcome_lookup.as_deref()?;
     let limit = rtk_types::defaults::RESPONSE_BODY_READ_MAX as usize;
-    let LookupAnswer::Found(response) =
-        asked(&http(network, operation, prefix, 0, limit), permit).await
-    else {
-        return None;
-    };
-    Some(Shown {
-        resolution: Resolution::ConfirmedDone,
-        response: Some(response),
-        note: "the system the extension called shows that it acted on this call's key".into(),
-    })
+    asked(&http(network, operation, prefix, 0, limit), permit).await
 }
 
 struct NetworkSystem<'a> {
@@ -146,6 +149,9 @@ struct NetworkSystem<'a> {
 impl ExternalSystem for NetworkSystem<'_> {
     fn declaration(&self) -> ExternalDeclaration {
         declaration(&self.admitted.operation)
+    }
+    fn extension_lookup(&self) -> Option<&str> {
+        self.admitted.operation.outcome_lookup.as_deref()
     }
     fn target(&self) -> &str {
         &self.target
@@ -196,11 +202,15 @@ impl ExternalSystem for NetworkSystem<'_> {
         }
     }
     async fn lookup(&self, permit: &EffectPermit) -> LookupAnswer {
-        match asked(&self.http, permit).await {
+        let Some(reply) = self.http.lookup_response(permit).await else {
+            return LookupAnswer::Unknown;
+        };
+        match reply.status.as_u16() {
+            200 => LookupAnswer::Found(ExternalResponse { status: Some(200), body: reply.body.to_vec() }),
             // "Not acted on" is what permits another send. Where none is left, or the invocation
             // lost its authority to send meanwhile, the outcome stays open: for the reconciler,
             // for the request to be invoked again, or for a person.
-            LookupAnswer::NotFound => {
+            404 if reply.body.as_slice() != b"confirmed-not-done" => {
                 self.earlier_open.store(true, Ordering::Relaxed);
                 if self.sends.load(Ordering::Relaxed) == 0
                     || authorized(self.endpoint, self.admitted, &self.origin)
@@ -212,7 +222,7 @@ impl ExternalSystem for NetworkSystem<'_> {
                     LookupAnswer::NotFound
                 }
             }
-            answer => answer,
+            _ => LookupAnswer::Unknown,
         }
     }
 }

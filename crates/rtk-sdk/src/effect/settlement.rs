@@ -8,6 +8,13 @@
 //! not settle (§20.1) stays open for a person.
 use super::*;
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct ExtensionLookup {
+    pub prefix: String,
+    pub retention: DurationMs,
+    pub shown: Option<Resolution>,
+}
+
 /// What showed how an attempt ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shown {
@@ -53,9 +60,25 @@ impl EffectRunner {
         if !same {
             return Ok(false);
         }
-        if let Some(response) = shown.response {
+        let mut log = self.log(space, request).await?;
+        if let Some(contract) = &mut log.extension {
+            if shown.resolution == Resolution::ConfirmedNotDone {
+                // A forgotten key cannot prove absence. Count from the first attempt,
+                // including earlier sends and other holders, never the last retry.
+                let records = self.attempt_copies(log.effect, true).await?;
+                let now = self.endpoint.now();
+                if !records.iter().any(|r| r.statement.attempt_id == asked.attempt)
+                    || records.iter().any(|r| now < r.statement.time ||
+                        now.saturating_since(r.statement.time) >= contract.retention)
+                {
+                    return Ok(false);
+                }
+            }
+            contract.shown = Some(shown.resolution);
+            log.response = shown.response;
+            self.save(&mut log).await?;
+        } else if let Some(response) = shown.response {
             // First, so that whoever reads the effect as done finds what it returned.
-            let mut log = self.log(space, request).await?;
             log.response = Some(response);
             self.save(&mut log).await?;
         }
@@ -185,4 +208,116 @@ impl EffectRunner {
         let ext_key = ExtKey(rtk_crypto::ext_key(&key, &log.effect, epoch));
         permit_of(log, ext_key).map(Some)
     }
+}
+
+impl EffectRunner {
+    /// Check the provisioned service against the one this invocation was allowed to
+    /// contact before handing it the lookup key (§16.4).
+    pub async fn extension_lookup_matches(&self, permit: &EffectPermit, prefix: &str) -> Result<bool> {
+        let log = self.log(permit.space, permit.request).await?;
+        Ok(log.record.is_some_and(|r| r.statement.attempt_id == permit.attempt)
+            && log.extension.is_some_and(|contract| contract.prefix == prefix))
+    }
+
+    /// PB5 has its own recovery pass. A settled effect has already disappeared from
+    /// the unknown inbox, even if the process died before it queued the result.
+    pub async fn pending_extension_results(&self) -> Result<Vec<(SpaceId, RequestId)>> {
+        self.endpoint.run(|ctx| {
+            let mut pending = Vec::new();
+            for (_, log) in ctx.tx.scan::<AttemptLog>(kind::ATTEMPT, &[])? {
+                if log.extension.is_none() || !log.record_acked || log.evidence_gap
+                    || !log.record.as_ref().is_some_and(|r| r.statement.executor == ctx.inner.device)
+                    || !crate::request::load(ctx.tx, log.space, log.request)?
+                        .is_some_and(|held| held.result.is_none() && !held.history_only)
+                {
+                    continue;
+                }
+                if let Some(id) = log.result
+                    && !crate::outbox::load(ctx.tx, id)?.is_some_and(|entry|
+                        matches!(entry.status(), crate::outbox::OutboxStatus::Failed(Outcome::Fenced)))
+                {
+                    continue;
+                }
+                if extension_status(ctx, &log)?.is_some() {
+                    pending.push((log.space, log.request));
+                }
+            }
+            Ok(pending)
+        }).await
+    }
+
+    /// Finish an extension result without invoking the guest or taking a call permit.
+    /// A new claim only fences the result. Never replace an uncertain outbox send.
+    pub async fn finish_extension_result(&self, client: &BrokerClient, space: SpaceId, request: RequestId) -> Result<()> {
+        let held = self.request_record(space, request).await?;
+        let Some(claim) = held.claim.filter(|claim| claim.device == self.endpoint.device()) else {
+            return Err(Outcome::Fenced.into());
+        };
+        if held.result.is_some() || held.history_only {
+            return Ok(());
+        }
+        if claim.expires() <= self.endpoint.now() {
+            self.claim(client, space, request, claim.generation.next().ok_or(Outcome::Fenced)?).await?;
+        }
+        let _guard = self.lock(space, request).await;
+        let mut log = self.log(space, request).await?;
+        let Some(record) = &log.record else { return Ok(()) };
+        if record.statement.executor != self.endpoint.device() || !log.record_acked || log.evidence_gap
+            || self.latest_attempt(space, request).await? != Some(record.statement.attempt_id) {
+            return Ok(());
+        }
+        if let Some(id) = log.result {
+            if !matches!(self.endpoint.outbox_status(id).await?, crate::outbox::OutboxStatus::Failed(Outcome::Fenced)) {
+                return Ok(());
+            }
+            log.result = None;
+        }
+        let Some(status) = self.endpoint.run({
+            let log = log.clone();
+            move |ctx| extension_status(ctx, &log)
+        }).await? else { return Ok(()) };
+        let body = log.response.as_ref().map(|response| response.body.clone()).unwrap_or_default();
+        self.queue_completion(log, status, body).await?;
+        Ok(())
+    }
+
+    pub(super) async fn queue_completion(&self, mut log: AttemptLog, status: ResultStatus, body: Vec<u8>) -> Result<OutboxId> {
+        if let Some(id) = log.result {
+            return Ok(id);
+        }
+        // The outbox entry and its identity in the log commit together, before
+        // transport can prepare the result and sign its send generation (§4.6).
+        self.endpoint.run_changed(move |ctx| {
+            let id = crate::ops::queue_result(ctx, log.space, log.thread, log.request, status, body, log.duplicates)?;
+            log.result = Some(id);
+            persist_log(ctx, &mut log)?;
+            Ok(id)
+        }).await
+    }
+}
+
+fn extension_status(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<Option<ResultStatus>> {
+    let (Some(contract), Some(record)) = (&log.extension, &log.record) else { return Ok(None) };
+    if let Some(shown) = contract.shown {
+        // A saved lookup reply alone does not prove the resolution was journaled.
+        let decision = resolutions(ctx, log.space, log.request)?.into_iter()
+            .filter(|r| r.attempt_id == record.statement.attempt_id)
+            .max_by_key(|r| r.time);
+        if !decision.is_some_and(|r| r.reconciler == ctx.inner.device && r.resolution == shown) {
+            return Ok(None);
+        }
+        return Ok(match shown {
+            Resolution::ConfirmedDone => Some(ResultStatus::Completed),
+            Resolution::ConfirmedNotDone => Some(ResultStatus::Failed(Outcome::Failed)),
+            Resolution::Abandoned => None,
+        });
+    }
+    Ok(match &log.outcome {
+        Some(outcome) if log.outcome_acked && outcome.statement.attempt_id == record.statement.attempt_id => match outcome.statement.status {
+            OutcomeStatus::Done => Some(ResultStatus::Completed),
+            OutcomeStatus::FailedDefinite => Some(ResultStatus::Failed(Outcome::Failed)),
+            OutcomeStatus::Unknown => None,
+        },
+        _ => None,
+    })
 }

@@ -82,7 +82,7 @@ impl Waits {
                 .saturating_mul(2u32.saturating_pow(wait.passes))
                 .min(LONGEST_WAIT);
         wait.passes = wait.passes.saturating_add(1);
-        wait.asked += u32::from(asked);
+        wait.asked = wait.asked.saturating_add(u32::from(asked));
     }
 }
 
@@ -239,6 +239,7 @@ async fn extension_calls(
     endpoint: &EndpointRuntime,
     waits: &mut Waits,
 ) -> Result<()> {
+    let runner = EffectRunner::new(endpoint.endpoint().clone());
     let Ok(extensions) = endpoint.extensions() else {
         return Ok(());
     };
@@ -256,12 +257,10 @@ async fn extension_calls(
             || effect.evidence_gap
             || !effect.may_reconcile
             || !waits.due(effect.request)
-            || !waits.may_ask(effect.request)
         {
             continue;
         }
         let settled = async {
-            let runner = EffectRunner::new(endpoint.endpoint().clone());
             let client = endpoint.sequencer().await?;
             let Some(permit) = runner
                 .open_question(&client, effect.space, effect.request)
@@ -270,6 +269,12 @@ async fn extension_calls(
             else {
                 return Ok(Pass::Open);
             };
+            let Some(prefix) = operation.outcome_lookup.as_deref() else {
+                return Ok(Pass::Open);
+            };
+            if !runner.extension_lookup_matches(&permit, prefix).await.map_err(domain)? {
+                return Ok(Pass::Open);
+            }
             let Some(shown) = extensions.looked_up(operation, &permit).await else {
                 return Ok(Pass::Unanswered);
             };
@@ -281,6 +286,14 @@ async fn extension_calls(
         }
         .await;
         note(context, waits, effect.request, settled);
+    }
+    // Independent of the unknown inbox: the resolution can survive a crash
+    // before the original request's fenced result reaches the outbox.
+    for (space, request) in runner.pending_extension_results().await.map_err(domain)? {
+        let client = endpoint.sequencer().await?;
+        if let Err(error) = runner.finish_extension_result(&client, space, request).await {
+            tracing::debug!(%request, outcome = %error.outcome(), "extension result deferred");
+        }
     }
     Ok(())
 }
