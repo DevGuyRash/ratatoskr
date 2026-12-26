@@ -812,6 +812,15 @@ impl Env {
         rtk_net::tls::server_config(&identity, None, Arc::new(rtk_env::SystemClock)).unwrap()
     }
 
+    /// With the unwitnessed broker stopped, model a crash before the first
+    /// collection. Keep both primary and journals, start with a legacy empty cursor.
+    pub fn before_first_audit(&self) {
+        rusqlite::Connection::open(self.path("state/audit.db")).unwrap().execute_batch(
+            "BEGIN; DELETE FROM audit_heads; DELETE FROM audit_records; DROP TABLE audit_collection;
+             CREATE TABLE audit_collection(scope BLOB PRIMARY KEY, authority INTEGER NOT NULL DEFAULT 1, messages INTEGER NOT NULL DEFAULT 1); COMMIT;"
+        ).unwrap();
+    }
+
     /// Start a broker in this process over this world's stores.
     pub async fn start(&self, options: Start) -> TestBroker {
         let stores = Stores::main(self);

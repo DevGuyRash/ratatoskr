@@ -512,8 +512,27 @@ async fn lifecycle(env: Env) {
     .unwrap();
     client.close().await;
     broker.stop().await;
+    env.before_first_audit();
 
     let broker = env.start(Start::default()).await;
+    let replay = broker.audited(space).await;
+    for made in [&repeatable, &once, &live] {
+        for kind in [AuditKind::LinkCreated, AuditKind::Declassified] {
+            let matching: Vec<_> = replay
+                .iter()
+                .filter(|event| {
+                    event.kind == kind && event.subject == AuditSubject::Link(made.declaration.link)
+                })
+                .collect();
+            assert_eq!(matching.len(), 1);
+            assert_eq!(matching[0].actor, Some(identity.device));
+        }
+    }
+    assert!(
+        !replay
+            .iter()
+            .any(|e| e.subject == AuditSubject::Link(unjournaled.declaration.link))
+    );
     let https = Https::new(broker.addr, &env.ca);
     let served = https
         .request("GET", &url(live.declaration.link), Vec::new(), &[])
