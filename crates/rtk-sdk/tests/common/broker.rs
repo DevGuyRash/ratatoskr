@@ -91,9 +91,11 @@ struct Told {
     resumes: usize,
     omit_report: Option<Seq>,
     kept_reads: Vec<u64>,
+    kept_probe: Option<OverloadProbe<u64>>,
     silent_kept: bool,
     kept_denial: Option<Denial>,
     silent_reads: bool,
+    report_probe: Option<(DeviceId, Seq, OverloadProbe<()>)>,
     read_probe: Option<OverloadProbe<rtk_proto::CursorRead>>,
     omit_next_read: bool,
     readers: BTreeSet<u64>,
@@ -893,6 +895,24 @@ where
         rx
     }
 
+    /// Refuse the first frame reporting this message, and timestamp each attempt.
+    pub fn overload_report(
+        &self,
+        device: DeviceId,
+        message: MessageRef,
+        delay: DurationMs,
+    ) -> mpsc::Receiver<(std::time::Instant, ())> {
+        let (probe, rx) = OverloadProbe::new(delay);
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(message.space)
+            .or_default()
+            .report_probe = Some((device, message.seq, probe));
+        rx
+    }
+
     /// Overload one space's first cursor read and observe its retries.
     pub fn overload_read(
         &self,
@@ -1025,6 +1045,22 @@ where
             .unwrap()
             .get(&space)
             .is_some_and(|t| t.omit_report.is_none())
+    }
+
+    pub fn overload_kept(
+        &self,
+        space: SpaceId,
+        delay: DurationMs,
+    ) -> mpsc::Receiver<(std::time::Instant, u64)> {
+        let (probe, rx) = OverloadProbe::new(delay);
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(space)
+            .or_default()
+            .kept_probe = Some(probe);
+        rx
     }
 
     pub fn silence_kept(&self, space: SpaceId) {
@@ -1823,6 +1859,13 @@ where
             let mut told = self.inner.told.lock().unwrap();
             let state = told.entry(space).or_default();
             state.kept_reads.push(taken);
+            if let Some(overload) = state
+                .kept_probe
+                .as_mut()
+                .and_then(|probe| probe.observe(taken))
+            {
+                return Some(vec![Frame::wrap(frame.corr, &overload).ok()?]);
+            }
             if state.silent_kept {
                 return None;
             }
@@ -2163,6 +2206,21 @@ where
                     }
                 });
                 let about: Vec<_> = about.collect();
+                // Several receipts for the same message in one frame are one attempt.
+                if let Some((space, _)) = about.first()
+                    && let Some((who, target, probe)) = self
+                        .inner
+                        .told
+                        .lock()
+                        .unwrap()
+                        .get_mut(space)
+                        .and_then(|info| info.report_probe.as_mut())
+                    && *who == device
+                    && about.iter().any(|(_, reported)| *reported == *target)
+                    && let Some(overload) = probe.observe(())
+                {
+                    return Some(vec![Frame::wrap(frame.corr, &overload).ok()?]);
+                }
                 if about.iter().any(|(space, seq)| {
                     self.inner
                         .told

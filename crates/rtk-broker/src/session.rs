@@ -2749,10 +2749,8 @@ where
             held.batches = taken.len().div_ceil(RESUMES).max(1) as u32;
             let mut taken = futures::stream::iter(taken).buffered(RESUMES);
             while let Some(result) = taken.next().await {
-                if let Err(error) = result
-                    && refused.as_ref().is_none_or(|refused| !passes(refused))
-                {
-                    refused = Some(error);
+                if let Err(error) = result {
+                    group_failure(&mut refused, error, |prior| !passes(prior));
                 }
             }
             if let Some(error) = refused {
@@ -2838,21 +2836,9 @@ where
                         // A retry delay takes precedence over other failures.
                         // Never let a later miss erase a transient failure.
                         held.refused |= refusal_floor(&error, NOT_FOUND_FLOOR).is_some();
-                        // The group must honor every partner's minimum (§15.2).
-                        if let (
-                            Some(BrokerError::Overloaded { retry_after }),
-                            BrokerError::Overloaded { retry_after: other },
-                        ) = (&mut failure, &error)
-                        {
-                            *retry_after = (*retry_after).max(*other);
-                        } else if matches!(error, BrokerError::Overloaded { .. })
-                            || matches!(
-                                failure,
-                                None | Some(BrokerError::Refused(Outcome::NotFound))
-                            )
-                        {
-                            failure = Some(error);
-                        }
+                        group_failure(&mut failure, error, |prior| {
+                            matches!(prior, BrokerError::Refused(Outcome::NotFound))
+                        });
                     }
                 }
             }
@@ -3860,12 +3846,50 @@ where
     Ok(frames)
 }
 
+/// Honor the longest partner delay (§15.2) ahead of either operation's other refusals.
+fn group_failure(
+    failure: &mut Option<BrokerError>,
+    error: BrokerError,
+    replace: impl FnOnce(&BrokerError) -> bool,
+) {
+    if let (
+        Some(BrokerError::Overloaded { retry_after }),
+        BrokerError::Overloaded { retry_after: other },
+    ) = (&mut *failure, &error)
+    {
+        *retry_after = (*retry_after).max(*other);
+    } else if matches!(error, BrokerError::Overloaded { .. })
+        || failure.as_ref().is_none_or(replace)
+    {
+        *failure = Some(error);
+    }
+}
+
 /// Whether what `error` refused may be taken later.
 fn passes(error: &BrokerError) -> bool {
     matches!(
         error.outcome(),
         Outcome::Overloaded | Outcome::TargetUnavailable | Outcome::JournalUnavailable
     )
+}
+
+/// A receipt group or subscription needs one unambiguous answer from its sequencer.
+fn confirmation(answers: &[Frame], corr: u64) -> BrokerResult<()> {
+    let [answer] = answers else {
+        return Err(BrokerError::refused(Outcome::TargetUnavailable));
+    };
+    if answer.corr == corr {
+        if answer.open::<wire::Accepted>().is_ok() {
+            return Ok(());
+        }
+        if let Ok(Overloaded { retry_after }) = answer.open() {
+            return Err(BrokerError::Overloaded { retry_after });
+        }
+        if let Ok(Refused { outcome }) = answer.open() {
+            return Err(BrokerError::refused(outcome));
+        }
+    }
+    Err(BrokerError::refused(Outcome::TargetUnavailable))
 }
 
 /// Take the receipts for `space`, here or through the peer toward its sequencer.
@@ -3885,15 +3909,7 @@ where
     if let Reach::Peer(peer) = reach {
         let frame = Frame::wrap(corr, &Receipts { receipts })?;
         let answers = forward(shared, peer, space, session, frame, caller.probationary).await?;
-        for answer in &answers {
-            if let Ok(Overloaded { retry_after }) = answer.open() {
-                return Err(BrokerError::Overloaded { retry_after });
-            }
-            if let Ok(Refused { outcome }) = answer.open() {
-                return Err(BrokerError::refused(outcome));
-            }
-        }
-        return Ok(());
+        return confirmation(&answers, corr);
     }
     let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
     let result = ask_session(session, retry, handle(shared, space), |reply| {
@@ -3936,22 +3952,7 @@ where
         let cursors = vec![cursor];
         let frame = Frame::wrap(corr, &SessionResume { cursors })?;
         let answers = forward(shared, peer, space, session, frame, caller.probationary).await?;
-        // A missing or unrelated peer reply cannot attest to a subscription.
-        let [answer] = answers.as_slice() else {
-            return Err(BrokerError::refused(Outcome::TargetUnavailable));
-        };
-        if answer.corr == corr {
-            if answer.open::<wire::Accepted>().is_ok() {
-                return Ok(());
-            }
-            if let Ok(Overloaded { retry_after }) = answer.open() {
-                return Err(BrokerError::Overloaded { retry_after });
-            }
-            if let Ok(Refused { outcome }) = answer.open() {
-                return Err(BrokerError::refused(outcome));
-            }
-        }
-        return Err(BrokerError::refused(Outcome::TargetUnavailable));
+        return confirmation(&answers, corr);
     }
     // Decide a miss before submitting the subscription, which may outlive
     // its waiter. Subscribe itself checks again under actor serialization.

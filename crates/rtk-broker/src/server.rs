@@ -1965,10 +1965,38 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let bytes = frame.encode()?;
+    if frame.op == core_ops::SESSION_READY {
+        rtk_env::failpoint!("broker.write_session_ready")
+            .map_err(|_| BrokerError::Failed("websocket write"))?;
+    }
     tokio::time::timeout(timeout, ws.send(Message::Binary(bytes.into())))
         .await
         .map_err(|_| BrokerError::Failed("slow client"))?
         .map_err(|_| BrokerError::Failed("websocket write"))
+}
+
+/// Publication precedes the ready write. Its deadline, cancellation or a write
+/// failure must release the same registration as a connection that reached service.
+struct WssRegistration<'a, P, J>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    server: &'a Server<P, J>,
+    session: Arc<Session>,
+}
+
+impl<P, J> Drop for WssRegistration<'_, P, J>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    fn drop(&mut self) {
+        // An actor may still own the session after its request lane has gone away.
+        self.session.closer.close(Outcome::Failed);
+        self.server.sessions.end(&self.server.shared, &self.session);
+        tracing::trace!(name: "broker.wss_ended", "WSS session deregistered");
+    }
 }
 
 /// One WSS session: establishment frames, then signed batches in and deliveries out.
@@ -2026,10 +2054,14 @@ where
                     };
                     match proved {
                         Ok(session) => {
-                            let mut ready = ready_frame(&session)?;
+                            let registered = WssRegistration {
+                                server: &server,
+                                session,
+                            };
+                            let mut ready = ready_frame(&registered.session)?;
                             ready.corr = frame.corr;
                             ws_send(&mut ws, &ready, write_timeout).await?;
-                            return Ok(session);
+                            return Ok(registered);
                         }
                         Err(error) => {
                             let mut refused = refusal(&error);
@@ -2043,15 +2075,16 @@ where
             }
         }
     });
-    let session = tokio::select! {
+    let registered = tokio::select! {
         session = establish => session
             .map_err(|_| BrokerError::Failed("session establishment deadline"))??,
         () = shared.cancel.cancelled() => return Ok(()),
     };
     drop(probes);
-    let result = ws_serve(&server, &mut ws, &session, &mut probe_rx).await;
-    server.sessions.end(&shared, &session);
-    if let Some(reason) = session.closer.reason()
+    let result = ws_serve(&server, &mut ws, &registered.session, &mut probe_rx).await;
+    let reason = registered.session.closer.reason();
+    drop(registered);
+    if let Some(reason) = reason
         && let Some(frame) = close_frame(reason)
     {
         let _ = ws_send(&mut ws, &frame, write_timeout).await;

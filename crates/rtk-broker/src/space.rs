@@ -2382,6 +2382,7 @@ where
         let mut retry = false;
         let (txn, state, prior, now) = loop {
             let session = self.command_session.clone();
+            tracing::trace!(name: "broker.send_fence", space = %self.space);
             let mut tx = self.begin(lease).await?;
             let state = self.sync(&mut tx).await?;
             self.member(caller)?;
@@ -2389,6 +2390,7 @@ where
                 self.recheck_acceptance(&mut tx, caller, lease).await?;
             }
             let now = self.now();
+            tracing::trace!(name: "broker.checking_send_session", space = %self.space);
             if let Some((closer, expires)) = &session
                 && let Some(reason) = crate::session::ended(closer, *expires, now)
             {
@@ -2579,6 +2581,7 @@ where
             // the guest. The commit pass repeats all checks under the fence.
             return Ok(None);
         };
+        tracing::trace!(name: "broker.send_admitted", space = %self.space);
         // All checks, leases, wake decisions and the signed annotation use this cut.
         let before_send = state;
         let now = state.stamp(now);

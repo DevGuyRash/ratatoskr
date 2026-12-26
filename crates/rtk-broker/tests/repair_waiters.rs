@@ -361,3 +361,195 @@ async fn card_wait<J: JournalStore>(env: &Env, broker: TestBroker, journal: Coun
     .unwrap();
     broker.stop().await;
 }
+
+on_both! {
+    a_first_proxy_repair_leaves_other_partners_running => proxy_repair;
+}
+
+async fn proxy_repair(env: Env) {
+    let _guard = SERIAL.lock().await;
+    match env.backend {
+        Backend::Sqlite => {
+            Box::pin(proxies(
+                &env,
+                rtk_store::SqlitePrimaryStore::open(env.path("primary.db")).unwrap(),
+                rtk_store::SqliteJournalStore::open(env.path("authority.db")).unwrap(),
+                rtk_store::SqliteJournalStore::open(env.path("evidence.db")).unwrap(),
+            ))
+            .await
+        }
+        Backend::Postgres => {
+            let pg = env.pg.as_ref().unwrap();
+            let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pg.pool(&pg.primary, 16))
+                .await
+                .unwrap();
+            let authority =
+                rtk_store_pg::PostgresJournalStore::from_pool(pg.pool(&pg.authority, 8), &primary)
+                    .await
+                    .unwrap();
+            let evidence =
+                rtk_store_pg::PostgresJournalStore::from_pool(pg.pool(&pg.evidence, 8), &primary)
+                    .await
+                    .unwrap();
+            Box::pin(proxies(&env, primary, authority, evidence)).await;
+        }
+    }
+}
+
+async fn proxies<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static>(
+    env: &Env,
+    primary: P,
+    authority: J,
+    evidence: J,
+) {
+    use common::peers::{FakePeer, PeerCa, Site, wait_peered};
+    use rtk_broker::federation::{FederationSettings, MAX_HOPS, Origin, PeerMessage, Route};
+    use rtk_broker::wire::{QuietHoursCurrent, QuietHoursRead};
+    use rtk_proto::SessionId;
+
+    async fn reply(peer: &mut FakePeer, id: u64) -> Frame {
+        loop {
+            if let PeerMessage::Response {
+                id: answered,
+                mut frames,
+            } = peer.recv(WAIT).await.unwrap()
+                && answered == id
+            {
+                assert_eq!(frames.len(), 1);
+                return frames.pop().unwrap();
+            }
+        }
+    }
+
+    let ca = PeerCa::new();
+    let site = Site::main(env, &ca, "r.peers.test", env.org.id, "r.example");
+    let left = Org::new(false);
+    let right = Org::new(false);
+    let pin = |name, org, domain| {
+        let remote = Site::main(env, &ca, name, org, domain);
+        let mut peer = remote.as_peer(&ca);
+        let key = FakePeer::key_below(site.id());
+        peer.key = key.verifying_key();
+        (peer, remote.cert, key)
+    };
+    let (a, cert_a, key_a) = pin("a.peers.test", left.id, "a.example");
+    let (b, cert_b, key_b) = pin("b.peers.test", right.id, "b.example");
+    let settings = FederationSettings {
+        listen: site.address(),
+        identity: site.cert.identity(),
+        peers: vec![a, b],
+    };
+    let trust = [&env.org, &left, &right].map(|org| org.anchor.clone());
+    let journal = Counting::new(authority);
+    let broker = env
+        .run(
+            primary.clone(),
+            journal.clone(),
+            Counting::new(evidence),
+            Start {
+                trust: Some(trust.into()),
+                ..Start::default()
+            },
+            matches!(env.backend, Backend::Postgres),
+            env.seed,
+            "state",
+            Some(settings),
+        )
+        .await
+        .unwrap();
+    let mut a = FakePeer::connect(&site, &ca, &cert_a, key_a, None).await;
+    let mut b = FakePeer::connect(&site, &ca, &cert_b, key_b, None).await;
+    wait_peered(&broker, a.id).await;
+    wait_peered(&broker, b.id).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let space = create_space(&mut owner).await;
+    let request = |peer, n: u8, who: &Identity, session, frame| PeerMessage::Request {
+        id: n.into(),
+        space,
+        session,
+        frame,
+        route: Route {
+            message: [n; 32],
+            path: vec![peer],
+            hops_left: MAX_HOPS,
+        },
+        origin: Box::new(Origin {
+            certificate: who.certificate.clone(),
+            credential: who.credential.clone(),
+            probationary: false,
+            authorities: Vec::new(),
+        }),
+    };
+    let read = Frame::wrap(1, &QuietHoursRead {}).unwrap();
+    let other = right.identity();
+    let home = SessionId::from_bytes(random16());
+    b.send(&request(b.id, 1, &other, home, read.clone())).await;
+    assert!(
+        reply(&mut b, 1)
+            .await
+            .open::<QuietHoursCurrent>()
+            .unwrap()
+            .choice
+            .is_none()
+    );
+
+    // Leave a durable but unapplied choice. A different device of this principal
+    // has never had a proxy. Its first standing check must replay the suffix.
+    let writer = left.identity();
+    let first = left.device_of(writer.principal);
+    let choice = QuietHoursSubmit {
+        at: now(),
+        hours: None,
+        tighten: false,
+    };
+    let write = Frame::wrap(2, &choice).unwrap();
+    failpoints::set("journal.after_domain_write", Action::Error);
+    a.send(&request(
+        a.id,
+        2,
+        &writer,
+        SessionId::from_bytes(random16()),
+        write,
+    ))
+    .await;
+    let refused_write = reply(&mut a, 2).await;
+    failpoints::remove("journal.after_domain_write");
+    assert_eq!(refused(&refused_write), Outcome::JournalUnavailable);
+    let scope = Scope::Principal(first.principal);
+    let committed = journal.head(scope).await.unwrap();
+    assert_eq!(
+        committed.position,
+        primary
+            .applied_head(JournalKind::Authority, scope)
+            .await
+            .unwrap()
+            .position
+            + 1
+    );
+    let (entered, release) = journal.hold_head(scope);
+    a.send(&request(
+        a.id,
+        3,
+        &first,
+        SessionId::from_bytes(random16()),
+        read.clone(),
+    ))
+    .await;
+    tokio::time::timeout(WAIT, entered).await.unwrap().unwrap();
+    b.send(&request(b.id, 4, &other, home, read)).await;
+    let answer = tokio::time::timeout(Duration::from_secs(5), reply(&mut b, 4)).await;
+    release.send(()).unwrap();
+    assert!(
+        answer
+            .expect("the established proxy answers during repair")
+            .open::<QuietHoursCurrent>()
+            .unwrap()
+            .choice
+            .is_none()
+    );
+    let repaired = reply(&mut a, 3).await.open::<QuietHoursCurrent>().unwrap();
+    assert_eq!(repaired.choice.unwrap().at, choice.at);
+    owner.close().await;
+    drop((a, b));
+    broker.stop().await;
+}
