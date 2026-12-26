@@ -10163,7 +10163,7 @@
               "$ref": "#/$defs/MessageRef"
             },
             "preserve_for_report": {
-              "description": "Keep a moderator-only report before an acknowledgment that may burn this message (§9.4).",
+              "description": "Keep a moderator-only copy of each reportable message this acknowledgment may burn, including the displaced register value (§9.4).",
               "type": [
                 "boolean",
                 "null"
@@ -10223,7 +10223,7 @@
           "$ref": "#/$defs/MessageRef"
         },
         "preserve_for_report": {
-          "description": "Keep a moderator-only report before an acknowledgment that may burn this message (§9.4).",
+          "description": "Keep a moderator-only copy of each reportable message this acknowledgment may burn, including the displaced register value (§9.4).",
           "type": [
             "boolean",
             "null"
