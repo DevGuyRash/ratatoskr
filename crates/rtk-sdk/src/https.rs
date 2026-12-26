@@ -310,6 +310,7 @@ impl Live {
             }
             // A proxy may refuse long polls while accepting streaming GETs.
             let request = auth.request(&previous.base, Method::GET, "/v1/events", vec![])?;
+            let limits = limits.event_stream();
             let connection = network
                 .connect_https(request.destination.clone(), limits, SendProgress::default())
                 .await?;

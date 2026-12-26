@@ -99,8 +99,9 @@ impl WssConnector {
         Ok(Destination::parse(&format!("https://{authority}/"))?)
     }
 
-    /// A connector to `destination` (a `wss://` URL) through `network`. Each operation on the
-    /// connection, including waiting for the next frame, is bounded by `limits.absolute`.
+    /// A connector to `destination` (a `wss://` URL) through `network`. WebSocket operations
+    /// and ordinary HTTPS requests use `limits.absolute`. SSE uses [`Limits::event_stream`]
+    /// and a separate idle deadline between chunks, including keep-alives.
     pub fn new(network: Network, destination: Destination, limits: Limits) -> Self {
         WssConnector {
             previous: None,
