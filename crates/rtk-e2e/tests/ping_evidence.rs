@@ -6,7 +6,9 @@ mod common;
 mod hooks;
 
 use common::*;
-use rtk_broker::wire::{PingHook, PingHookAction, PingHookStatus, SpaceCreate, SpaceCreated};
+use rtk_broker::wire::{
+    AuthorityAck, BurnSubmit, PingHook, PingHookAction, PingHookStatus, SpaceCreate, SpaceCreated,
+};
 use rtk_env::failpoints::{self, Action};
 use rtk_types::{DurationMs, RegistrationId, SpaceId};
 use std::{sync::Arc, time::Duration};
@@ -138,12 +140,50 @@ async fn a_ping_waits_for_evidence_and_journals_each_retry() {
         client.close().await;
         broker.stop().await;
         failpoints::remove("broker.after_ping_evidence");
-        let broker = env.start(options).await;
+        let broker = env.start(options.clone()).await;
         assert_eq!(broker.mode, rtk_broker::ServingMode::Serving);
         let mut client = Client::connect(broker.addr, &env.ca, &owner).await;
         wait_for_receipt(&mut client, &broker, &inspect, &expected).await;
         assert_eq!(origin.sink.deliveries().len(), 3);
         assert_eq!(position().await, before + 6);
+
+        // The first POST reached the sink but the worker stopped before recording
+        // its outcome or incrementing the registration's failure count.
+        failpoints::set("broker.after_ping_send", Action::Error);
+        origin.sink.queue_reply(rtk_testkit::Reply::Fail(503));
+        let sent = send_text(&mut client, space, 0, b"temporary activity").await;
+        let interrupted = origin.sink.wait_for(4, WAIT).await;
+        let burned_id = &interrupted[3].headers["webhook-id"];
+        let request = rtk_proto::Signed::sign(
+            rtk_proto::BurnRequest {
+                target: sent.annotation.statement.message_ref(),
+                requester: owner.device,
+                requested_at: now(),
+            },
+            &owner.key,
+        )
+        .unwrap();
+        open_or_refusal::<AuthorityAck>(&client.call(&BurnSubmit { request }).await).unwrap();
+        client.close().await;
+        broker.stop().await;
+        failpoints::remove("broker.after_ping_send");
+        assert_eq!(position().await, before + 7, "only Started survived");
+
+        // A new delivery proves the worker resumed. It cannot justify sending
+        // the old event, even when it is visible on the same log page.
+        let broker = env.start(options).await;
+        let mut client = Client::connect(broker.addr, &env.ca, &owner).await;
+        send_text(&mut client, space, 0, b"later activity").await;
+        let resumed = origin.sink.wait_for(5, WAIT).await;
+        let next_id = &resumed[4].headers["webhook-id"];
+        assert_ne!(next_id, burned_id);
+        let next = rtk_proto::ReceiptSubject::Ping {
+            registration,
+            event: next_id.to_str().unwrap().into(),
+        };
+        wait_for_receipt(&mut client, &broker, &inspect, &next).await;
+        assert_eq!(position().await, before + 9, "no retry of the burned ping");
+        assert_eq!(origin.sink.deliveries().len(), 5);
         client.close().await;
         broker.stop().await;
     }
