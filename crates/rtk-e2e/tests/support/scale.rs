@@ -319,14 +319,24 @@ async fn w2_hot_space() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "PRD §15.3 W4 requires 500 live recipient sessions"]
 async fn w4_wake_storm() {
+    wake_grants(10, 50, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn w4_budget_smoke() {
+    wake_grants(1, 3, false).await;
+}
+
+async fn wake_grants(groups: usize, budget: usize, reference: bool) {
+    let first = budget - 1;
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let (_process, address) =
-        broker(&env, "wake_window_ms = 60000\nwake_sender_budget = 50\nwake_recipient_budget = 1\nidle_timeout_ms = 1800000\n").await;
+        broker(&env, &format!("wake_window_ms = 60000\nwake_sender_budget = {budget}\nwake_recipient_budget = 1\nidle_timeout_ms = 1800000\n")).await;
     let mut bursts = Vec::new();
     let mut receivers = Vec::new();
-    for _ in 0..10 {
+    for _ in 0..groups {
         let mut owner = Client::connect(address, &env.ca, &env.org.identity()).await;
-        let ids: Vec<_> = (0..51).map(|_| env.org.identity()).collect();
+        let ids: Vec<_> = (0..=budget).map(|_| env.org.identity()).collect();
         let space = create_space(&mut owner).await;
         let added = add_members(&mut owner, space, 0, &ids.iter().collect::<Vec<_>>()).await;
         for (index, mut client) in connect(&env, address, &ids).await.into_iter().enumerate() {
@@ -337,16 +347,16 @@ async fn w4_wake_storm() {
     }
     let start = Instant::now();
     let send =
-        stream::iter(bursts).for_each_concurrent(10, |(mut sender, space, ids)| async move {
+        stream::iter(bursts).for_each_concurrent(groups, |(mut sender, space, ids)| async move {
             // The second burst coalesces. Raising the level bypasses that
             // window but exhausts the first recipient's single grant. The last
             // two fresh targets straddle the sender's remaining grant.
             for (index, (targets, level, reduced)) in [
-                (0..49, WakeLevel::Normal, false),
-                (0..49, WakeLevel::Normal, true),
+                (0..first, WakeLevel::Normal, false),
+                (0..first, WakeLevel::Normal, true),
                 (0..1, WakeLevel::Urgent, true),
-                (49..50, WakeLevel::Normal, false),
-                (50..51, WakeLevel::Normal, true),
+                (first..budget, WakeLevel::Normal, false),
+                (budget..budget + 1, WakeLevel::Normal, true),
             ]
             .into_iter()
             .enumerate()
@@ -371,7 +381,7 @@ async fn w4_wake_storm() {
                 let item = &received[0];
                 assert_eq!(item.space(), space);
                 assert_eq!(item.body().unwrap(), [n as u8]);
-                let wakes = (index < 49 && n == 0) || (index == 49 && n == 3);
+                let wakes = (index < first && n == 0) || (index == first && n == 3);
                 assert_eq!(
                     item.annotation().statement.wake_granted,
                     if wakes {
@@ -387,14 +397,17 @@ async fn w4_wake_storm() {
             client.abort();
             latency
         })
-        .buffer_unordered(510)
+        .buffer_unordered(groups * (budget + 1))
         .collect::<Vec<_>>();
     let ((), grants) = tokio::join!(send, receive);
     let mut wakes: Vec<_> = grants.into_iter().flatten().collect();
-    assert_eq!(wakes.len(), 500);
+    assert_eq!(wakes.len(), groups * budget);
+    if !reference {
+        return;
+    }
     measure("W4 wake", &mut wakes);
     assert!(
-        wakes[499] < Duration::from_secs(1),
+        wakes[wakes.len() - 1] < Duration::from_secs(1),
         "wake storm exceeded one second"
     );
 }
