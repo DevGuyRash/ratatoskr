@@ -108,16 +108,11 @@ async fn a_ping_waits_for_evidence_and_journals_each_retry() {
             space,
             action: PingHookAction::Inspect(registration),
         };
-        let first: PingHookStatus = open_or_refusal(&client.call(&inspect).await).unwrap();
-        let first = first.last_delivery.unwrap();
-        let first = first.verify(&broker.key).unwrap();
-        assert_eq!(
-            first.subject(),
-            &rtk_proto::ReceiptSubject::Ping {
-                registration,
-                event: posts[1].headers["webhook-id"].to_str().unwrap().into()
-            }
-        );
+        let first = rtk_proto::ReceiptSubject::Ping {
+            registration,
+            event: posts[1].headers["webhook-id"].to_str().unwrap().into(),
+        };
+        wait_for_receipt(&mut client, &broker, &inspect, &first).await;
 
         // Stop after the successful outcome, before advancing the registration.
         failpoints::set("broker.after_ping_evidence", Action::Error);
@@ -127,7 +122,7 @@ async fn a_ping_waits_for_evidence_and_journals_each_retry() {
             registration,
             event: all[2].headers["webhook-id"].to_str().unwrap().into(),
         };
-        assert_ne!(first.subject(), &expected);
+        assert_ne!(&first, &expected);
         tokio::time::timeout(WAIT, async {
             while position().await < before + 6 {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -138,24 +133,42 @@ async fn a_ping_waits_for_evidence_and_journals_each_retry() {
         let interrupted: PingHookStatus = open_or_refusal(&client.call(&inspect).await).unwrap();
         assert_eq!(
             interrupted.last_delivery.unwrap().statement.subject(),
-            first.subject()
+            &first
         );
         client.close().await;
         broker.stop().await;
         failpoints::remove("broker.after_ping_evidence");
         let broker = env.start(options).await;
         assert_eq!(broker.mode, rtk_broker::ServingMode::Serving);
-        tokio::time::sleep(Duration::from_secs(6)).await;
         let mut client = Client::connect(broker.addr, &env.ca, &owner).await;
-        let recovered: PingHookStatus = open_or_refusal(&client.call(&inspect).await).unwrap();
-        let signed = recovered.last_delivery.unwrap();
-        let receipt = signed.verify(&broker.key).unwrap();
-        assert_eq!(receipt.kind(), rtk_proto::ReceiptKind::WebhookDelivered);
-        assert_eq!(receipt.issuer(), rtk_proto::Issuer::Broker(broker.id));
-        assert_eq!(receipt.subject(), &expected);
+        wait_for_receipt(&mut client, &broker, &inspect, &expected).await;
         assert_eq!(origin.sink.deliveries().len(), 3);
         assert_eq!(position().await, before + 6);
         client.close().await;
         broker.stop().await;
     }
+}
+
+async fn wait_for_receipt(
+    client: &mut Client,
+    broker: &TestBroker,
+    inspect: &PingHook,
+    expected: &rtk_proto::ReceiptSubject,
+) {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let status: PingHookStatus = open_or_refusal(&client.call(inspect).await).unwrap();
+            if let Some(signed) = status.last_delivery {
+                let receipt = signed.verify(&broker.key).unwrap();
+                assert_eq!(receipt.kind(), rtk_proto::ReceiptKind::WebhookDelivered);
+                assert_eq!(receipt.issuer(), rtk_proto::Issuer::Broker(broker.id));
+                if receipt.subject() == expected {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("signed receipt for the delivered event");
 }
