@@ -127,6 +127,11 @@ fn delivery_frame(
 
 type BlobChunkKey = (SpaceId, [u8; 32], u32);
 
+struct ResumeProbe {
+    retry_after: Option<DurationMs>,
+    attempts: mpsc::Sender<(std::time::Instant, SessionResume)>,
+}
+
 struct Inner<P, J> {
     blobs: StdMutex<BTreeMap<BlobChunkKey, Vec<u8>>>,
     burn_pages:
@@ -183,6 +188,7 @@ struct Inner<P, J> {
     unreadable: StdMutex<BTreeMap<SpaceId, u64>>,
     /// How many more resumes of a space are refused, with everything else they name.
     busy: StdMutex<BTreeMap<SpaceId, u64>>,
+    resume_probe: StdMutex<Option<ResumeProbe>>,
     /// Reports to refuse, by the space they are about.
     unreported: StdMutex<BTreeMap<SpaceId, (u64, Outcome)>>,
     denial_refusals: StdMutex<BTreeMap<MessageRef, u64>>,
@@ -305,6 +311,7 @@ where
                 told: StdMutex::default(),
                 unreadable: StdMutex::default(),
                 busy: StdMutex::default(),
+                resume_probe: StdMutex::default(),
                 unreported: StdMutex::default(),
                 denial_refusals: StdMutex::default(),
                 reported: StdMutex::default(),
@@ -842,6 +849,19 @@ where
     /// Refuse the next `count` cursor reads of `space`, as while its sequencer is away.
     pub fn refuse_reads(&self, space: SpaceId, count: u64) {
         self.inner.unreadable.lock().unwrap().insert(space, count);
+    }
+
+    /// Overload the first nonempty resume and observe it and the individual retries.
+    pub fn overload_resume(
+        &self,
+        delay: DurationMs,
+    ) -> mpsc::Receiver<(std::time::Instant, SessionResume)> {
+        let (attempts, rx) = mpsc::channel(SESSION_QUEUE);
+        *self.inner.resume_probe.lock().unwrap() = Some(ResumeProbe {
+            retry_after: Some(delay),
+            attempts,
+        });
+        rx
     }
 
     /// Refuse the next `count` resumes that name `space`, as a busy one does. Its reads are answered.
@@ -1622,6 +1642,19 @@ where
         }
         if frame.is::<SessionResume>() {
             let resume: SessionResume = frame.open().ok()?;
+            if !resume.cursors.is_empty()
+                && let Some(probe) = self.inner.resume_probe.lock().unwrap().as_mut()
+            {
+                probe
+                    .attempts
+                    .try_send((std::time::Instant::now(), resume.clone()))
+                    .unwrap();
+                if let Some(retry_after) = probe.retry_after.take() {
+                    return Some(vec![
+                        Frame::wrap(frame.corr, &Overloaded { retry_after }).ok()?,
+                    ]);
+                }
+            }
             let refused = resume.cursors.iter().any(|cursor| {
                 let mut busy = self.inner.busy.lock().unwrap();
                 let left = busy.entry(cursor.space).or_default();
