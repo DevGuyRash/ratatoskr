@@ -420,6 +420,28 @@ fn send(ctx: &mut Ctx<'_>, id: [u8; 32], taking: &Taking) -> Result<Option<crate
     Ok(Some(outbox))
 }
 
+/// A repeated acceptance returns the *original* link receipt. Redemption
+/// can precede sequencing across a transfer. Unlike the annotation, this
+/// receipt has no position. Require the named issuer, its time and link.
+fn check_redemption(ctx: &Ctx<'_>, space: SpaceId, link: LinkId, signed: &deposits::SignedReceipt) -> Result<()> {
+    use rtk_proto::{BrokerId, Issuer, ReceiptKind, ReceiptSubject};
+    let issuer = signed.statement.issuer();
+    let mut key = crate::sequencer::key(ctx, space)?;
+    if issuer != Issuer::Broker(BrokerId::from_key(&key)) {
+        let history = crate::succession::moves(ctx.tx, space)?;
+        key = history.iter().find(|term| {
+            issuer == Issuer::Broker(BrokerId::from_key(&term.previous))
+                && signed.statement.observed_at() <= term.installed.statement.1
+        }).ok_or(Outcome::TargetMismatch)?.previous;
+    }
+    let receipt = signed.verify(&key)?;
+    if receipt.kind() != ReceiptKind::LinkRedeemed ||
+        !matches!(receipt.subject(), ReceiptSubject::Link { link: found, .. } if *found == link) {
+        return Err(Outcome::TargetMismatch.into());
+    }
+    Ok(())
+}
+
 impl BrokerClient {
     /// One pass over the deposits waiting on this endpoint's plain drop boxes, and over those of
     /// either kind that it is taking. A fault in one deposit never stops the pass.
@@ -682,6 +704,7 @@ impl BrokerClient {
                 },
             )
             .await?;
+        rtk_env::failpoint!("dropbox.after_redemption")?;
         let result: DepositResult = rtk_codec::from_slice(&frame.body)?;
         self.endpoint
             .run(move |ctx| {
@@ -696,13 +719,7 @@ impl BrokerClient {
                 let DepositResult::Redeemed { receipt, .. } = result else {
                     return give_up(ctx, id, &taking).map(|()| None);
                 };
-                let receipt = receipt.verify(&crate::sequencer::key(ctx, taking.space)?)?;
-                if !matches!(
-                    receipt.subject(),
-                    rtk_proto::ReceiptSubject::Link { link, .. } if *link == taking.link
-                ) {
-                    return Err(Outcome::TargetMismatch.into());
-                }
+                check_redemption(ctx, taking.space, taking.link, &receipt)?;
                 send(ctx, id, &taking)
             })
             .await
@@ -748,6 +765,7 @@ impl BrokerClient {
             Some(crate::outbox::EntryState::Accepted {
                 header, annotation, ..
             }) => {
+                rtk_env::failpoint!("dropbox.before_landing")?;
                 let reported = self
                     .domain_request(
                         capability(taking.level)?,
@@ -1108,14 +1126,9 @@ impl Endpoint {
         // The broker says that it is there. An answer that does not prove it is no refusal.
         self.run(move |ctx| {
             let committed: deposits::DepositCommitted = rtk_codec::from_slice(&answer.body)?;
-            let annotation = committed.annotation.verify(&ctx.inner.trust.broker)?;
-            let receipt = committed.receipt.verify(&ctx.inner.trust.broker)?;
-            if annotation.seq.0 == 0
-                || !matches!(
-                    receipt.subject(),
-                    rtk_proto::ReceiptSubject::Link { link: found, .. } if *found == link
-                )
-            {
+            let annotation = crate::sequencer::verify_item(ctx, &committed.annotation)?;
+            check_redemption(ctx, annotation.space, link, &committed.receipt)?;
+            if annotation.seq.0 == 0 {
                 return Err(Outcome::TargetMismatch.into());
             }
             Ok(committed.annotation)

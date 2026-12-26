@@ -38,6 +38,8 @@ pub struct AuditStore {
 /// Immutable audit prefixes pinned by the sequenced transfer, one per former writer.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Tenure {
+    /// Last message position under this key in the appointed space.
+    pub through: rtk_types::Seq,
     pub key: rtk_crypto::VerifyingKey,
     pub heads: Vec<JournalHead>,
 }

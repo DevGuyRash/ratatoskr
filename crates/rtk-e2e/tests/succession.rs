@@ -188,6 +188,7 @@ impl Seat {
 }
 
 struct World<P, J> {
+    listen: SocketAddr,
     env: Env,
     pki: sdk::Pki,
     clock: sdk::OffClock,
@@ -216,6 +217,7 @@ impl<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static> Wor
         let mut pki = sdk::Pki::new(Arc::new(clock.clone()));
         pki.broker = signer(&env.seed);
         Self {
+            listen: "127.0.0.1:0".parse().unwrap(),
             primary,
             authority,
             evidence,
@@ -241,7 +243,7 @@ impl<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static> Wor
             leases,
             self.pki.clock.clone(),
             self.env.tls(),
-            "127.0.0.1:0".parse().unwrap(),
+            self.listen,
             rtk_broker::operator_statement(&common::operator()),
             if seed == SECOND {
                 self.push.clone()
@@ -319,6 +321,7 @@ const THIRD: [u8; 32] = [92; 32];
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_both_members_can_move_the_intact_direct_space() {
     journey(World::new().await, false).await;
+    interrupted_posts().await;
     for expire_before_transfer in [true, false] {
         temporary_administrator(expire_before_transfer).await;
     }
@@ -326,6 +329,107 @@ async fn only_both_members_can_move_the_intact_direct_space() {
     for lose_quorum in [false, true] {
         postgres_journey(lose_quorum).await;
     }
+}
+
+async fn name_successor(a: &Seat, space: SpaceId) {
+    let owner = &a.member.endpoint;
+    let successor = BrokerKeys::from_seed(&SECOND, "rtk.broker.kt").unwrap().broker_id();
+    let (id, _) = owner.change_space_policy(space, owner.space_info(space).await.unwrap().policy_generation,
+        rtk_sdk::space_management::PolicyChange { successors: Some([successor].into()), ..Default::default() }).await.unwrap();
+    let seq = a.client.wait_accepted(id, sdk::WAIT).await.unwrap();
+    sdk::eventually(owner, || async {
+        owner.space_info(space).await.unwrap().cursor >= seq
+    }).await;
+    owner.publish_managed_policy(&a.client, space).await.unwrap();
+}
+
+/// The first post lost its landing report, the second its redemption
+/// answer. A poster repeating the same ciphertext must learn one landing
+/// for each, even when its receipt and annotation have different signers.
+async fn interrupted_posts() {
+    use rtk_sdk::links::{DropSpec, LinkCreate, LinkCredential};
+    let mut world = World::new().await;
+    let first = world.start(world.env.seed, None).await.unwrap();
+    world.listen = first.local_addr();
+    let mut a = Seat::new(&world.env, &world.pki, &first, 9251).await;
+    let e = a.member.endpoint.clone();
+    let space = e.create_space(world.pki.template(rtk_policy::SpaceTemplate::Team), SpaceKind::Group).await.unwrap();
+    e.publish_space(&a.client, space).await.unwrap();
+    a.client.register_endpoint_state().await.unwrap();
+    name_successor(&a, space).await;
+    let network = sdk::loopback_network(&world.env.ca, world.pki.clock.clone(), &[world.listen.port()]);
+    let origin = format!("https://{}", world.listen);
+    let input = LinkCreate {
+        space,
+        level: rtk_types::LinkLevel::L1,
+        verb: rtk_links::LinkVerb::Post,
+        mode: rtk_links::RetrievalMode::Repeatable,
+        messages: Vec::new(),
+        expiry: e.now().saturating_add(rtk_types::DurationMs::from_hours(2)),
+        rights: Default::default(),
+        paste: false,
+        drop: Some(DropSpec {uses: 5, secret_receiver: None}),
+        shortener: None,
+        join: None,
+        enroll: None,
+    };
+    let link = e.prepare_link(input, origin.clone(), None).await.unwrap().link;
+    let created = a.client.create_link(link).await.unwrap();
+    let url = LinkCredential::parse(created.credential.as_ref().unwrap()).unwrap().share_url().unwrap().to_string();
+    let descriptor = e.open_drop_box(&url, None, &network).await.unwrap();
+    let receiver: age::x25519::Recipient = descriptor.receiver.age_recipient.parse().unwrap();
+    let bodies = [b"landed before".as_slice(), b"accepted before", b"new post"].map(|bytes| age::encrypt(&receiver, bytes).unwrap());
+    failpoints::set("dropbox.before_landing", Action::Error);
+    for (n, bytes) in bodies[..2].iter().enumerate() {
+        if n == 1 {
+            failpoints::set("dropbox.after_redemption", Action::Error);
+        }
+        let reached = async {
+            loop {
+                a.client.drive_deposits().await.unwrap();
+                if a.client.link_get(space, link, origin.clone()).await.unwrap().redemptions == n as u32 + 1 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+        tokio::select! {
+            result = e.post_deposit(link, bytes.clone(), &network) => panic!("premature answer {result:?}"),
+            waited = tokio::time::timeout(sdk::WAIT, reached) => waited.unwrap(),
+        }
+    }
+    failpoints::remove("dropbox.before_landing");
+    failpoints::remove("dropbox.after_redemption");
+    let external = |items: Vec<rtk_sdk::HistoryEntry>| items.into_iter().filter(|item| item.kind == rtk_types::Kind::External).map(|item| item.message).collect::<Vec<_>>();
+    let original = external(e.history(space).await.unwrap());
+    assert_eq!(original.len(), 1);
+    a.client.stop().await.unwrap();
+    first.shutdown().await;
+    let proposal = world.propose(space, SECOND).await.unwrap();
+    let vote = a.vote(&proposal).await;
+    let decision = Appointment { statement: vote.statement.statement.clone(), votes: vec![vote] };
+    let second = world.start(SECOND, Some(decision.clone())).await.unwrap();
+    e.adopt_succession(proposal, decision, second.installed(space).await.unwrap()).await.unwrap();
+    a.connect(&world, space, second.local_addr()).await;
+    let mut landed = Vec::new();
+    for bytes in bodies {
+        let drive = async {
+            loop {
+                a.client.drive_deposits().await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+        let annotation = tokio::select! {
+            result = e.post_deposit(link, bytes, &network) => result.unwrap(),
+            () = drive => unreachable!(),
+        };
+        landed.push(annotation.statement.message_ref());
+    }
+    assert_eq!(landed[0], original[0]);
+    assert_eq!(landed, external(e.history(space).await.unwrap()));
+    assert_eq!(a.client.link_get(space, link, origin).await.unwrap().redemptions, 3);
+    a.client.stop().await.unwrap();
+    second.shutdown().await;
 }
 
 /// §18.4 counts administrators at the fenced decision. Expiry on
@@ -355,12 +459,7 @@ async fn temporary_administrator(expire_before_transfer: bool) {
     let id = owner.write_role(space, role, rtk_sdk::RoleMutation::Create).await.unwrap();
     let seq = a.client.wait_accepted(id, sdk::WAIT).await.unwrap();
     a.sees(space, seq, &[]).await;
-    let successor = BrokerKeys::from_seed(&SECOND, "rtk.broker.kt").unwrap().broker_id();
-    let (id, _) = owner.change_space_policy(space, owner.space_info(space).await.unwrap().policy_generation,
-        rtk_sdk::space_management::PolicyChange { successors: Some([successor].into()), ..Default::default() }).await.unwrap();
-    let seq = a.client.wait_accepted(id, sdk::WAIT).await.unwrap();
-    a.sees(space, seq, &[]).await;
-    owner.publish_managed_policy(&a.client, space).await.unwrap();
+    name_successor(&a, space).await;
     let tip = a.say(space, "before the deadline").await;
     b.sees(space, tip, &["before the deadline"]).await;
     a.client.stop().await.unwrap();
@@ -421,6 +520,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     lose_quorum: bool,
 ) {
     let World {
+        listen: _,
         push,
         clock,
         env,

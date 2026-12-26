@@ -794,6 +794,7 @@ where
     if !resuming {
         check_files(journals, space, &source, &history, audit, blobs).await?;
         history.past.push(crate::audit::Tenure {
+            through: decision.statement.anchor.seq,
             key: history
                 .current
                 .unwrap_or(source.policy.succession.as_ref().ok_or_else(denied)?.origin),
