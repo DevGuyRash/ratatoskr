@@ -838,11 +838,33 @@ where
         notice: Notice,
         proof: Option<(Signed<rtk_proto::Tombstone>, rtk_proto::SignedAnnotation)>,
     ) -> Seq {
+        let digest = notice.digest().unwrap();
+        let at = |seq| self.notice_at(space, seq, notice, proof);
+        self.sequence_own(space, digest, at).await
+    }
+
+    /// Sequence `header` in `space` as if a member had sent it, with none of the checks an honest
+    /// broker makes: who signed it, and whether its request ID is taken.
+    pub async fn sequence_header(&self, space: SpaceId, header: rtk_proto::SignedHeader) -> Seq {
+        let digest = header.digest().unwrap();
+        let at = |seq| Deliver {
+            annotation: self.annotated(space, seq, digest),
+            header,
+            mls: Vec::new(),
+        };
+        self.sequence_own(space, digest, at).await
+    }
+
+    async fn sequence_own<T: rtk_proto::FrameBody>(
+        &self,
+        space: SpaceId,
+        digest: rtk_types::HeaderDigest,
+        at: impl FnOnce(Seq) -> T,
+    ) -> Seq {
         let mut state = self.inner.state.lock().await;
         self.ensure_space(&mut state, space).await.unwrap();
         let log = state.spaces.get_mut(&space).unwrap();
         let now = self.inner.clock.now();
-        let digest = notice.digest().unwrap();
         let request = SendRequest {
             sender_device: log.sequencer.holder(),
             space,
@@ -854,11 +876,11 @@ where
         };
         let decision = log.sequencer.accept(now, request.clone()).unwrap();
         let SequencerDecision::Accepted(acceptance) = &decision else {
-            panic!("a new notice");
+            panic!("a new item");
         };
         let seq = acceptance.seq;
         log.last_at = log.last_at.max(now);
-        let delivered = self.notice_at(space, seq, notice, proof);
+        let delivered = at(seq);
         let primary = &self.inner.primary;
         let mut txn = primary.sequenced(space, self.lease()).await.unwrap();
         let dedup = DedupKey(rtk_crypto::sha256(
