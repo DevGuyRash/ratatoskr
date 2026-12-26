@@ -439,6 +439,39 @@ async fn sender_position(env: Env) {
     alice.close().await;
     broker.stop().await;
 }
+/// An authorization captured before the storage read cannot grant
+/// access to the next stay's rows, even to their high-water mark.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removal_during_a_cursor_read_limits_the_page_and_its_head() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (broker, primary, _) = counting::start(&env, Start::default()).await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let bob_id = env.org.identity();
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (space, added) = space_with(&mut alice, &mut [&mut bob]).await;
+    bob.close().await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (entered, release) = primary.hold_before_page(space, Seq(added + 1));
+    let read = bob.frame(&rtk_proto::CursorRead {
+        space,
+        after: Seq(added),
+        max: 16,
+    });
+    let corr = bob.send_frames(vec![read]).await[0];
+    tokio::time::timeout(WAIT, entered).await.unwrap().unwrap();
+    let remove = commit(&alice.id, space, 1, Generation(1), &[], &[bob_id.device]);
+    let removed: SendAccepted = open_or_refusal(&alice.call(&remove).await).unwrap();
+    let until = removed.annotation.statement.seq;
+    send_text(&mut alice, space, 2, b"after the removal").await;
+    release.send(()).unwrap();
+    let item = bob.response(corr).await.unwrap();
+    assert_eq!(Item::from_frame(&item).unwrap().seq(), until.0);
+    let end: rtk_proto::CursorEnd = bob.response(corr).await.unwrap().open().unwrap();
+    assert_eq!(end.through, until);
+    bob.close().await;
+    alice.close().await;
+    broker.stop().await;
+}
 
 /// Bob is removed while he is away, and added again before he is back. He reads what was said up to
 /// his removal and learns of it, and nothing from between his stays; then the same session reads

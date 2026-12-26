@@ -247,42 +247,54 @@ async fn a_host_confidential_space_holds_content_until_a_fresh_comparison() {
     t.close().await;
 }
 
-/// Sealing is not sending. A message sealed while the space was verified, which had to wait for its
-/// turn to leave, waits on once the verification ran out. What maintains the space passes it, the
-/// members can still follow Alice's chain, and the next comparison releases it.
+/// Once a courier has the signed bytes, a later verification expiry
+/// cannot give maintenance the same position on the sender chain.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn content_sealed_in_time_does_not_leave_after_the_verification_ran_out() {
+async fn a_courier_can_deliver_the_original_link_after_verification_expires() {
     let mut t = Team::new(10_106, true).await;
     t.verified(&t.alice).await;
     t.verified(&t.bob).await;
-    // A connection that sends nothing until it is told to.
     let holding = BrokerClient::start_bootstrap(t.alice.endpoint.clone(), t.broker.connector());
     std::mem::replace(&mut t.a, holding).close().await;
     t.away().await;
 
     let sealed = t.say(&t.alice, "sealed in time").await;
-    let batch = t.alice.endpoint.outbox_batch(16).await.unwrap();
-    assert!(batch.iter().any(|(id, _)| *id == sealed), "it was ready");
+    let (_, original) = t
+        .alice
+        .endpoint
+        .outbox_batch(16)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|(id, _)| *id == sealed)
+        .unwrap();
     t.clock.advance(DurationMs::from_mins(61));
     t.witness(true, true).await;
-    assert_eq!(
-        t.alice.endpoint.outbox_status(sealed).await.unwrap(),
-        OutboxStatus::Held(Outcome::VerificationStale)
-    );
+    let change = t.require(VerifiedWithin::Within(HOUR)).await;
     let batch = t.alice.endpoint.outbox_batch(16).await.unwrap();
-    assert!(batch.iter().all(|(id, _)| *id != sealed), "too late");
-
+    assert!(
+        batch
+            .iter()
+            .any(|(id, send)| *id == sealed && send.header == original.header)
+    );
+    assert!(!batch.iter().any(|(id, _)| *id == change));
+    let accepted = t
+        .broker
+        .sequence_raw(t.alice.device, original)
+        .await
+        .open::<rtk_proto::SendAccepted>()
+        .unwrap();
     let sending = BrokerClient::start(t.alice.endpoint.clone(), t.broker.connector());
     std::mem::replace(&mut t.a, sending).close().await;
     t.a.connected(WAIT).await.unwrap();
-    // Alice can still administer the space, ahead of her message.
-    let change = t.require(VerifiedWithin::Within(HOUR)).await;
-    t.a.wait_accepted(change, WAIT).await.unwrap();
-    t.held(sealed).await;
-    assert_eq!(t.texts(&t.alice).await, 0);
-
+    let seq = t.a.wait_accepted(change, WAIT).await.unwrap();
+    assert!(seq > accepted.annotation.statement.seq);
+    assert_eq!(
+        t.a.wait_accepted(sealed, WAIT).await.unwrap(),
+        accepted.annotation.statement.seq
+    );
+    assert_eq!(t.texts(&t.alice).await, 1);
     t.back().await;
-    let seq = t.a.wait_accepted(sealed, WAIT).await.unwrap();
     eventually(&t.bob.endpoint, || async {
         t.info(&t.bob).await.cursor >= seq
     })

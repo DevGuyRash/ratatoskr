@@ -88,6 +88,9 @@ struct State {
 #[derive(Default)]
 struct Told {
     silent_reads: bool,
+    omit_next_read: bool,
+    readers: BTreeSet<u64>,
+    departed: Option<(DeviceId, Seq)>,
     unrelated_end: bool,
     after_page: Option<Notice>,
     /// Its record ends here.
@@ -919,18 +922,58 @@ where
 
     /// Serve one session on `transport`.
     pub fn serve<T: FrameTransport + 'static>(&self, transport: T, exporter: Option<[u8; 32]>) {
+        self.serve_route(transport, exporter, None);
+    }
+
+    fn serve_route<T: FrameTransport + 'static>(
+        &self,
+        transport: T,
+        exporter: Option<[u8; 32]>,
+        except: Option<SpaceId>,
+    ) {
         let broker = self.clone();
         let mut tasks = self.inner.tasks.lock().unwrap();
         tasks.spawn(async move {
-            let _ = broker.session(transport, exporter).await;
+            let _ = broker.session(transport, exporter, except).await;
         });
     }
 
     /// A connector over in-memory transports.
     pub fn connector(&self) -> MemoryConnector<P, J> {
         MemoryConnector {
+            except: None,
             broker: self.clone(),
         }
+    }
+
+    pub fn omit_next_read(&self, space: SpaceId) {
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(space)
+            .or_default()
+            .omit_next_read = true;
+    }
+
+    pub fn readers(&self, space: SpaceId) -> usize {
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .get(&space)
+            .map_or(0, |t| t.readers.len())
+    }
+
+    // Former members can read through their removal, never beyond it.
+    pub fn departed_at(&self, space: SpaceId, device: DeviceId, until: Seq) {
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(space)
+            .or_default()
+            .departed = Some((device, until));
     }
 
     pub fn append_after_page(&self, space: SpaceId, notice: Notice) {
@@ -1343,6 +1386,7 @@ where
         &self,
         mut transport: T,
         exporter: Option<[u8; 32]>,
+        except: Option<SpaceId>,
     ) -> Result<(), TransportError> {
         // Proof-of-possession handshake (§4.9).
         let hello: ClientHello = transport.recv().await?.open()?;
@@ -1451,7 +1495,7 @@ where
                     let FrameBatch { frames, .. } = statement.clone();
                     let mut end = false;
                     for inner in frames {
-                        if let Some(reply) = self.handle(number, device, inner, &mut end).await {
+                        if let Some(reply) = self.handle(number, device, inner, &mut end, except).await {
                             for frame in reply {
                                 transport.send(frame).await?;
                             }
@@ -1476,6 +1520,7 @@ where
         device: DeviceId,
         frame: Frame,
         end: &mut bool,
+        except: Option<SpaceId>,
     ) -> Option<Vec<Frame>> {
         if let Some(answer) = self.inner.answers.lock().unwrap().get(frame.op.as_str()) {
             let key = *self.inner.keys.lock().unwrap().get(&device)?;
@@ -1558,12 +1603,31 @@ where
         }
         if frame.is::<rtk_proto::CursorRead>() {
             let read: rtk_proto::CursorRead = frame.open().ok()?;
+            if except == Some(read.space) {
+                return Some(vec![
+                    Frame::wrap(
+                        frame.corr,
+                        &Refused {
+                            outcome: Outcome::TargetUnavailable,
+                        },
+                    )
+                    .ok()?,
+                ]);
+            }
             let (principal, selected_e1) = {
                 let mut state = self.inner.state.lock().await;
                 let handle = state.sessions.get_mut(&session)?;
                 handle.cursor_reads.insert(read.space);
                 (handle.principal, handle.selected_e1)
             };
+            self.inner
+                .told
+                .lock()
+                .unwrap()
+                .entry(read.space)
+                .or_default()
+                .readers
+                .insert(session);
             if self
                 .inner
                 .told
@@ -1573,6 +1637,23 @@ where
                 .is_some_and(|told| told.silent_reads)
             {
                 return Some(Vec::new());
+            }
+            if self.inner.told.lock().unwrap()
+                .get_mut(&read.space)
+                .is_some_and(|t| std::mem::take(&mut t.omit_next_read))
+            {
+                return None;
+            }
+            let departed = self
+                .inner
+                .told
+                .lock()
+                .unwrap()
+                .get(&read.space)
+                .and_then(|t| t.departed);
+            if departed.is_some_and(|(who, until)| who == device && read.after >= until) {
+                let outcome = Outcome::NotFound;
+                return Some(vec![Frame::wrap(frame.corr, &Refused { outcome }).ok()?]);
             }
             let max = usize::try_from(read.max).ok()?;
             let refused = {
@@ -1671,7 +1752,7 @@ where
                     unreadable.get(&cursor.space).is_some_and(|left| *left > 0)
                 };
                 // As the product's broker: a space it can't read now it does not stream either.
-                if unreadable {
+                if unreadable || except == Some(cursor.space) {
                     continue;
                 }
                 {
@@ -1736,6 +1817,11 @@ where
         }
         if frame.is::<SendMessage>() {
             let send: SendMessage = frame.open().ok()?;
+            assert_ne!(
+                except,
+                Some(send.header.statement.space),
+                "send on the wrong route"
+            );
             self.inner.send_attempts.fetch_add(1, Ordering::SeqCst);
             if self
                 .inner
@@ -2592,6 +2678,14 @@ fn rand_bytes(seed: u64) -> [u8; 16] {
 /// A connector that opens in-memory sessions with the test broker.
 pub struct MemoryConnector<P, J> {
     broker: TestBroker<P, J>,
+    except: Option<SpaceId>,
+}
+
+impl<P, J> MemoryConnector<P, J> {
+    pub fn except(mut self, space: SpaceId) -> Self {
+        self.except = Some(space);
+        self
+    }
 }
 
 impl<P, J> Connector for MemoryConnector<P, J>
@@ -2603,7 +2697,7 @@ where
 
     async fn connect(&mut self) -> rtk_sdk::Result<(MemoryTransport, Option<[u8; 32]>)> {
         let (client, server) = MemoryTransport::pair(SESSION_QUEUE, MAX_FRAME_LEN);
-        self.broker.serve(server, None);
+        self.broker.serve_route(server, None, self.except);
         Ok((client, None))
     }
 }

@@ -68,10 +68,11 @@ use tokio::task::JoinSet;
 
 use crate::endpoint::Endpoint;
 use crate::error::{Result, SdkError};
-use crate::outbox::{self, EntryState, OutboxId, OutboxStatus};
+use crate::outbox::{self, OutboxId, OutboxStatus};
 use crate::receive;
 use crate::space::{self, SpaceState};
 use crate::store::kind;
+use crate::transmission::{Admission, RESPONSE_LIMIT};
 
 /// The operation of a session-key-signed frame batch carried as one frame.
 pub const SESSION_BATCH_OP: &str = "session.batch";
@@ -1056,12 +1057,11 @@ impl SendAttempts {
     }
 
     /// Recording the broker's refusal of the message failed with `error`, which ends the session:
-    /// the message stays queued, goes again with the next session, and is refused again. Until the
-    /// bound is spent, then the client holds.
+    /// the next session retries local settlement of a persisted answer until the bound is spent.
     fn unsettled(&mut self, id: OutboxId, error: SdkError) -> Result<Option<SessionEnd>> {
         let attempts = count(&mut self.settle, id);
         if !spent(attempts, &error) {
-            tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), attempts, "a refusal was not recorded; ending the session to send the message again");
+            tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), attempts, "ending the session to retry refusal settlement");
             return Err(error);
         }
         tracing::error!(target: "rtk_sdk", outcome = %error.outcome(), attempts, "a refusal cannot be recorded; holding the client with the message still queued");
@@ -1590,9 +1590,46 @@ struct ControlReply {
     reply: oneshot::Sender<Result<Frame>>,
 }
 
+// Each session owns its evidence. Losing or restarting one route
+// neither certifies nor invalidates reads belonging to another route.
+type Readers = BTreeMap<SpaceId, Vec<(std::sync::Weak<()>, Seq)>>;
+
+#[derive(Default)]
+pub(crate) struct AppliedReads(std::sync::Mutex<Readers>);
+
+impl AppliedReads {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Readers> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn update(&self, session: &Arc<()>, space: SpaceId, joined: Option<Seq>) {
+        let mut reads = self.lock();
+        let owners = reads.entry(space).or_default();
+        let owner = Arc::downgrade(session);
+        owners.retain(|(live, _)| live.strong_count() != 0 && !live.ptr_eq(&owner));
+        if let Some(joined) = joined {
+            owners.push((owner, joined));
+        }
+        if owners.is_empty() {
+            reads.remove(&space);
+        }
+    }
+
+    pub fn contains(&self, space: &SpaceId, joined: Option<Seq>) -> bool {
+        self.lock().get(space).is_some_and(|owners| {
+            owners.iter().any(|(live, at)| {
+                live.strong_count() != 0 && joined.is_none_or(|start| start == *at)
+            })
+        })
+    }
+}
+
 #[derive(Default)]
 struct Inflight {
-    sends: BTreeMap<u64, OutboxId>,
+    reader: Arc<()>,
+    sends: BTreeMap<u64, Admission>,
     ids: BTreeSet<OutboxId>,
     evidence: BTreeMap<u64, oneshot::Sender<Result<AttemptAck>>>,
     // A cursor query receives a page of deliveries before its answer.
@@ -1605,10 +1642,10 @@ struct Inflight {
     retry: BTreeSet<OutboxId>,
     /// Spaces whose catch-up has not ended yet, and how far this device had read each.
     catching_up: BTreeMap<SpaceId, Seq>,
-    /// No send in this space since its last completed, applied read.
-    fresh: BTreeSet<SpaceId>,
+    /// Last durable admission when this session began reading each space.
+    before_read: BTreeMap<SpaceId, u64>,
     /// The space each cursor read under way is about.
-    reads: BTreeMap<u64, SpaceId>,
+    reads: BTreeMap<u64, (SpaceId, rtk_types::Timestamp)>,
     /// Spaces this session resumed, and where the stay in each began: one that was left and joined again is resumed anew.
     subscribed: BTreeMap<SpaceId, Seq>,
     /// The spaces each resume under way is about.
@@ -1649,6 +1686,15 @@ struct Inflight {
 }
 
 impl Inflight {
+    // A repair can find an acceptance. It does not renew the budget
+    // of a send admitted on this session, even if it finds nothing.
+    fn repair(&mut self, endpoint: &Endpoint, space: SpaceId, after: Seq) {
+        self.catching_up.entry(space).or_insert(after);
+        endpoint.inner.read_to_end.update(&self.reader, space, None);
+        self.read_after.insert(space, after);
+        self.read_next.insert(space, after);
+    }
+
     /// The broker could not read `space`. Only that read is tried again, each time later: the
     /// session goes on for the others.
     fn unread(&mut self, space: SpaceId, draw: Option<u64>) {
@@ -1703,7 +1749,7 @@ impl Inflight {
         let now = tokio::time::Instant::now();
         for (space, (due, _)) in &self.read_later {
             if *due <= now
-                && !self.reads.values().any(|asked| asked == space)
+                && !self.reads.values().any(|(asked, _)| asked == space)
                 && let Some(after) = self.read_after.get(space)
             {
                 self.read_next.entry(*space).or_insert(*after);
@@ -1801,11 +1847,30 @@ async fn run_session<T: FrameTransport>(
         Vec::new()
     };
     // A space whose record is still short is reported once this session has read it.
-    // Whoever sees the session must not take what the last one read for what this one has.
-    endpoint.read_to_end().clear();
+    endpoint.inner.read_to_end.lock().retain(|_, owners| {
+        owners.retain(|(live, _)| live.strong_count() != 0);
+        !owners.is_empty()
+    });
     status.send_replace(ClientStatus::Connected {
         session: session.session,
     });
+    // A previous process may have stopped after persisting a refusal.
+    // Retry only its local settlement, with the same failure bound.
+    for id in endpoint
+        .run(|ctx| crate::transmission::unsettled(ctx.tx))
+        .await?
+    {
+        if let Err(error) = endpoint
+            .run_changed(move |ctx| crate::transmission::settle_answer(ctx, id))
+            .await
+        {
+            if let Some(end) = sends.unsettled(id, error)? {
+                return Ok(end);
+            }
+        } else {
+            sends.settled(id);
+        }
+    }
     let mut inflight = Inflight {
         initial_spaces,
         ..Default::default()
@@ -1850,10 +1915,7 @@ async fn run_session<T: FrameTransport>(
             inflight.push.present(endpoint, &mut session).await?;
             // Items past a long wait were dropped, and nobody sends them again unasked.
             for (space, after) in endpoint.run(|ctx| receive::short(ctx)).await? {
-                inflight.catching_up.entry(space).or_insert(after);
-                endpoint.read_to_end().remove(&space);
-                inflight.read_after.insert(space, after);
-                inflight.read_next.insert(space, after);
+                inflight.repair(endpoint, space, after);
             }
             // Spaces joined since the session started are resumed from their cursors too.
             if *sending {
@@ -1895,8 +1957,10 @@ async fn run_session<T: FrameTransport>(
             let corr = session.corr();
             // A fresh resume or a dropped-item repair supersedes any
             // outstanding read of the earlier prefix.
-            inflight.reads.retain(|_, asked| *asked != space);
-            inflight.reads.insert(corr, space);
+            inflight.reads.retain(|_, (asked, _)| *asked != space);
+            inflight
+                .reads
+                .insert(corr, (space, endpoint.now().saturating_add(RESPONSE_LIMIT)));
             reads.push(Frame::wrap(
                 corr,
                 &CursorRead {
@@ -2020,6 +2084,16 @@ async fn run_session<T: FrameTransport>(
             _ = &mut maintenance_timer => {
                 maintenance_timer = Box::pin(tokio::time::sleep(MAINTENANCE_TICK));
                 endpoint.run(receive::retry_early).await?;
+                let now = endpoint.now();
+                let mut expired = Vec::new();
+                inflight.reads.retain(|_, (space, until)| {
+                    if *until <= now { expired.push(*space); }
+                    *until > now
+                });
+                for space in expired {
+                    inflight.resubscribe.insert(space);
+                    inflight.unread(space, jitter(endpoint).await);
+                }
                 inflight.read_again();
                 let now = tokio::time::Instant::now();
                 let kept = &mut inflight.kept;
@@ -2113,7 +2187,11 @@ async fn resume<T: FrameTransport>(
                         space: record.space,
                         after,
                     },
-                    (record.cursor, record.joined_at),
+                    (
+                        record.cursor,
+                        record.joined_at,
+                        crate::transmission::generation(ctx.tx, record.space)?,
+                    ),
                     alone,
                 ));
             }
@@ -2131,8 +2209,12 @@ async fn resume<T: FrameTransport>(
     }
     // The first one says that this session listens, also when it names nothing.
     let first = !std::mem::replace(&mut inflight.resumed, true);
-    for (cursor, (held, joined_at), _) in &cursors {
-        endpoint.read_to_end().remove(&cursor.space);
+    for (cursor, (held, joined_at, generation), _) in &cursors {
+        inflight.before_read.insert(cursor.space, *generation);
+        endpoint
+            .inner
+            .read_to_end
+            .update(&inflight.reader, cursor.space, None);
         inflight.catching_up.insert(cursor.space, *held);
         inflight.subscribed.insert(cursor.space, *joined_at);
         inflight.read_after.insert(cursor.space, cursor.after);
@@ -2180,7 +2262,7 @@ async fn flush<T: FrameTransport>(
     native: bool,
     sends: &mut SendAttempts,
 ) -> Result<Option<SessionEnd>> {
-    let (redrives, ready, unqueued) = match endpoint
+    let (retired, ready, unqueued) = match endpoint
         .prepare_sends(
             SEND_WINDOW * 2,
             SEND_WINDOW,
@@ -2192,7 +2274,7 @@ async fn flush<T: FrameTransport>(
                     .filter(|(space, _)| !inflight.catching_up.contains_key(*space))
                     .map(|(space, joined)| (*space, *joined))
                     .collect(),
-                fresh: inflight.fresh.clone(),
+                before_read: inflight.before_read.clone(),
                 reserved: inflight.ids.clone(),
             },
         )
@@ -2201,14 +2283,18 @@ async fn flush<T: FrameTransport>(
         Ok(prepared) => prepared,
         Err(fault) => return sends.failed((fault.space, fault.entry), fault.error),
     };
-    for id in redrives {
-        inflight.sends.retain(|_, pending| *pending != id);
+    for (space, after) in retired.reread {
+        inflight.repair(endpoint, space, after);
+    }
+    for id in retired.ids {
+        inflight.sends.retain(|_, pending| pending.id != id);
         inflight.ids.remove(&id);
         inflight.retry.remove(&id);
     }
     let mut frames = Vec::new();
     let admitted: Vec<_> = ready.iter().map(|(id, _)| *id).collect();
-    for (id, message) in ready {
+    for (admission, message) in ready {
+        let id = admission.id;
         let space = message.header.statement.space;
         let corr = session.corr();
         match send_frame(endpoint, id, message, corr, native).await {
@@ -2216,8 +2302,10 @@ async fn flush<T: FrameTransport>(
             Err(error) => {
                 if let Err(fault) = endpoint
                     .run(move |ctx| {
-                        for id in admitted {
-                            crate::transmission::unadmit(ctx.tx, id, ctx.now)?;
+                        for attempt in admitted {
+                            if attempt.latest(ctx.tx)? {
+                                crate::transmission::unadmit(ctx.tx, attempt.id, ctx.now)?;
+                            }
                         }
                         Ok(())
                     })
@@ -2228,8 +2316,7 @@ async fn flush<T: FrameTransport>(
                 return sends.failed((Some(space), Some(id)), error);
             }
         }
-        inflight.fresh.remove(&space);
-        inflight.sends.insert(corr, id);
+        inflight.sends.insert(corr, admission);
         inflight.ids.insert(id);
     }
     session.send(frames).await?;
@@ -2502,7 +2589,8 @@ async fn handle_frame(
         }
     } else if frame.is::<SendAccepted>() {
         let accepted: SendAccepted = frame.open()?;
-        if let Some(id) = inflight.sends.remove(&frame.corr) {
+        if let Some(admission) = inflight.sends.remove(&frame.corr) {
+            let id = admission.id;
             let space = accepted.annotation.statement.space;
             let broker = endpoint
                 .run(move |ctx| crate::sequencer::key(ctx, space))
@@ -2540,13 +2628,14 @@ async fn handle_frame(
         } else {
             frame.open::<Refused>()?.outcome
         };
-        if let Some(id) = inflight.sends.remove(&frame.corr) {
+        if let Some(admission) = inflight.sends.remove(&frame.corr) {
+            let id = admission.id;
             let wait = if frame.is::<Overloaded>() {
                 frame.open::<Overloaded>()?.retry_after
             } else {
                 DurationMs::ZERO
             };
-            match refuse(endpoint, id, outcome, wait).await {
+            match refuse(endpoint, admission, outcome, wait).await {
                 Ok(true) => {
                     inflight.ids.remove(&id);
                     sends.settled(id);
@@ -2572,7 +2661,7 @@ async fn handle_frame(
                 };
                 inflight.not_resumed(spaces, draw, minimum);
             }
-        } else if let Some(space) = inflight.reads.remove(&frame.corr) {
+        } else if let Some((space, _)) = inflight.reads.remove(&frame.corr) {
             if outcome != Outcome::NotFound {
                 tracing::info!(target: "rtk_sdk", %space, %outcome, "a space can't be read now");
                 let draw = jitter(endpoint).await;
@@ -2580,13 +2669,29 @@ async fn handle_frame(
                 inflight.unread(space, draw);
                 return Ok(None);
             }
+            // The last authorized page can end with our own removal.
+            // A continuation past that point is not authorized. Ask from
+            // the applied prefix while the admission ahead of it waits.
+            let record = endpoint.run(move |ctx| space::find(ctx.tx, space)).await?;
+            let departed = record
+                .as_ref()
+                .is_none_or(|r| matches!(r.state, SpaceState::Removed | SpaceState::Rejoining));
+            if !departed
+                && let Some(record) = record
+                && inflight
+                    .read_after
+                    .get(&space)
+                    .is_some_and(|after| *after > record.cursor)
+            {
+                inflight.read_after.insert(space, record.cursor);
+                inflight.unread(space, jitter(endpoint).await);
+                return Ok(None);
+            }
             inflight.read_later.remove(&space);
-            // A broker that knows nothing of the space, or not of this device in it, was restored
-            // from before.
             let held = inflight.catching_up.remove(&space);
             inflight.read_after.remove(&space);
             inflight.again.remove(&space);
-            if let Some(held) = held {
+            if !departed && let Some(held) = held {
                 report_regression(endpoint, status, space, held, Seq(0)).await?;
             }
         } else if let Some((space, keys)) = inflight.reports.remove(&frame.corr) {
@@ -2627,7 +2732,7 @@ async fn handle_frame(
         let space = end.space;
         // An unrelated (or already timed-out) caller can also read this
         // space. Its last page says nothing about the session's own read.
-        let Some(asked) = inflight.reads.remove(&frame.corr) else {
+        let Some((asked, _)) = inflight.reads.remove(&frame.corr) else {
             return Ok(None);
         };
         if asked != space {
@@ -2705,8 +2810,11 @@ async fn handle_frame(
             // As long as before, and not whole: the loss stands as it was found.
             report_regression(endpoint, status, space, held, Seq(broker)).await?;
         } else {
-            inflight.fresh.insert(space);
-            endpoint.read_to_end().insert(space);
+            endpoint.inner.read_to_end.update(
+                &inflight.reader,
+                space,
+                inflight.subscribed.get(&space).copied(),
+            );
         }
     } else if frame.is::<Receipts>() {
         let receipts: Receipts = frame.open()?;
@@ -2824,76 +2932,19 @@ async fn report_regression(
 /// failed, or gone, and will not be sent again. A message that goes again was not settled.
 async fn refuse(
     endpoint: &Endpoint,
-    id: OutboxId,
+    admission: Admission,
     outcome: Outcome,
     wait: DurationMs,
 ) -> Result<bool> {
-    // Record the network answer even when the local write that closes the
-    // entry fails. Such a fault spends the client's settlement budget alone.
-    let reason = outcome.clone();
+    let id = admission.id;
     let retry = endpoint
-        .run(move |ctx| {
-            let outcome = reason;
-            let Some(entry) = outbox::load(ctx.tx, id)?.filter(outbox::OutboxEntry::waits) else {
-                return Ok(false);
-            };
-            if matches!(outcome, Outcome::OutcomeUnknown { reason: None }) {
-                // Keep the original bytes, idempotency key and unanswered-attempt count.
-                return Ok(true);
-            }
-            // A later routing failure says nothing about an earlier unanswered
-            // attempt. Overload spends time but no ambiguous-attempt allowance.
-            let retry = match outcome {
-                Outcome::TargetUnavailable => {
-                    let retry = crate::transmission::retry_unavailable(ctx, id)?;
-                    if !retry && crate::transmission::unanswered_before(ctx, id)? {
-                        crate::transmission::hold(ctx, id)?;
-                        return Ok(true);
-                    }
-                    retry
-                }
-                Outcome::Overloaded => true,
-                // A claim transition is fenced for good. Other sends wait for a leader.
-                Outcome::Fenced => matches!(&entry.state, EntryState::Prepared { header, .. }
-                if header.statement.claimed_state_change.is_none()),
-                Outcome::Failed
-                | Outcome::TimedOut
-                | Outcome::JournalUnavailable
-                | Outcome::OutcomeUnknown {
-                    reason: Some(rtk_types::UnknownReason::EvidenceGap),
-                } => crate::transmission::unanswered_before(ctx, id)?,
-                _ => false,
-            };
-            crate::transmission::definite_refusal(ctx, id, &outcome, wait)?;
-            Ok(retry)
-        })
+        .run(move |ctx| crate::transmission::answer(ctx, admission, outcome, wait))
         .await?;
     if retry {
         return Ok(false);
     }
     endpoint
-        .run_changed(move |ctx| {
-            let Some(entry) = outbox::load(ctx.tx, id)?.filter(outbox::OutboxEntry::waits) else {
-                return Ok(true);
-            };
-            if outcome == Outcome::TargetUnavailable && crate::transmission::may_have_left(ctx, id)?
-            {
-                crate::transmission::hold(ctx, id)?;
-                return Ok(false);
-            }
-            if outcome == Outcome::EpochStale && !matches!(entry.kind, outbox::EntryKind::Commit(_))
-            {
-                return outbox::mark_stale(ctx, entry);
-            }
-            if outcome == Outcome::PolicyInputStale
-                && (outbox::signed_before_change(ctx, &entry)?
-                    || outbox::may_hear_of_change(ctx, &entry)?)
-            {
-                return Ok(false);
-            }
-            outbox::fail_refused(ctx, entry, outcome)?;
-            Ok(true)
-        })
+        .run_changed(move |ctx| crate::transmission::settle_answer(ctx, id))
         .await
 }
 
@@ -2902,15 +2953,6 @@ impl Endpoint {
         self.inner
             .regressed
             .store(regressed, std::sync::atomic::Ordering::Release);
-    }
-
-    /// The spaces that the session under way has read to where they stood when it resumed them:
-    /// what was written there while this device was away is here.
-    pub(crate) fn read_to_end(&self) -> std::sync::MutexGuard<'_, BTreeSet<SpaceId>> {
-        self.inner
-            .read_to_end
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Whether a broker this endpoint talks to was found regressed (`broker-record-regressed`).

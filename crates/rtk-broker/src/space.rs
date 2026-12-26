@@ -1450,7 +1450,10 @@ where
                     Ok(seq)
                 }
                 .await;
-                let _ = reply.send(self.fenced(result).await);
+                let result = self.fenced(result).await;
+                if rtk_env::failpoint!("broker.before_member_transport_reply").is_ok() {
+                    let _ = reply.send(result);
+                }
             }
             Command::ReadClaim {
                 caller,
@@ -1459,7 +1462,10 @@ where
                 reply,
             } => {
                 let result = self.read_claim(&caller, message, request).await;
-                let _ = reply.send(self.fenced(result).await);
+                let result = self.fenced(result).await;
+                if rtk_env::failpoint!("broker.before_read_claim_reply").is_ok() {
+                    let _ = reply.send(result);
+                }
             }
             Command::DeliveryState {
                 target,

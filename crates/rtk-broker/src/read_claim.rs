@@ -192,19 +192,17 @@ where
     J: JournalStore + Clone + 'static,
 {
     let (message, request) = verify(caller, frame)?;
-    let (reply, answer) = tokio::sync::oneshot::channel();
-    crate::space::handle(shared, message.space).submit(
-        crate::space::Command::ReadClaim {
+    let granted = crate::session::ask(
+        rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms),
+        crate::space::handle(shared, message.space),
+        |reply| crate::space::Command::ReadClaim {
             caller: caller.clone(),
             message,
             request,
             reply,
         },
-        rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms),
-    )?;
-    let granted = answer
-        .await
-        .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))??;
+    )
+    .await?;
     let grant = Signed::sign(granted, shared.keys.signing())?;
     Ok(Frame {
         body: rtk_codec::to_vec(&grant)?,
