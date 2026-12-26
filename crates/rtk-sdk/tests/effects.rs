@@ -160,8 +160,9 @@ async fn preparing_a_result_at_its_first_notification_includes_the_final_effect_
     let (entered, lookup_entered) = tokio::sync::oneshot::channel();
     let (release_lookup, release) = tokio::sync::oneshot::channel();
     *system.lookup.lock().unwrap() = Some((entered, release));
+    let running = system.clone();
     let task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-        let result = runner.run(&b, space, request, &*system).await;
+        let result = runner.run(&b, space, request, &*running).await;
         b.close().await;
         result
     }));
@@ -197,7 +198,20 @@ async fn preparing_a_result_at_its_first_notification_includes_the_final_effect_
         })
         .expect("the public transport sees the final result");
     let registered_generation = send.device_generation;
+    // Stop after the final effect write, before processing the delivery can advance
+    // the generation again for unrelated outbound messages.
+    failpoints::set("executor.pb5", Action::Error);
     release.try_send(()).unwrap();
+    let stopped = tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
+    failpoints::remove("executor.pb5");
+    assert!(stopped.is_err());
+    let committed_generation = bob
+        .endpoint
+        .device_state()
+        .await
+        .unwrap()
+        .statement
+        .generation;
     let accepted: rtk_proto::SendAccepted = broker
         .sequence_raw(bob.device, send.clone())
         .await
@@ -211,24 +225,19 @@ async fn preparing_a_result_at_its_first_notification_includes_the_final_effect_
         })
         .await
         .unwrap();
-    let result = tokio::time::timeout(WAIT, task)
+    let b = BrokerClient::start_bootstrap(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    let result = EffectRunner::new(bob.endpoint.clone())
+        .run(&b, space, request, &*system)
         .await
-        .unwrap()
-        .unwrap()
         .unwrap();
+    b.close().await;
     assert!(matches!(result, rtk_sdk::EffectOutcome::Done { .. }));
     assert_eq!(
         fake.counts().requests,
         1,
         "resuming never repeats the effect"
     );
-    let committed_generation = bob
-        .endpoint
-        .device_state()
-        .await
-        .unwrap()
-        .statement
-        .generation;
     a.close().await;
     drop(broker);
     assert_eq!(
