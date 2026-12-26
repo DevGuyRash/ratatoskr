@@ -109,6 +109,7 @@ impl Leases {
                     "each Raft member must be a pinned peer".into(),
                 ));
             }
+            federation.set_cluster(members.clone());
             let running = crate::raft::Coordinator::start(
                 self.holder,
                 members.clone(),

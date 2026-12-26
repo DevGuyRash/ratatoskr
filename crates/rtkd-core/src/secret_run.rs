@@ -370,9 +370,9 @@ mod implementation {
             LookupAnswer::Unknown
         }
     }
-    /// What the journal, and with it every member of the space, gets of the custodian's answer: how
+    /// What is posted of the custodian's answer, for the other devices of whoever ran the tool: how
     /// the use ended. What it returned goes to the tool alone (§7.11 steps 7-8), and nothing
-    /// derived from it here.
+    /// derived from it here. The other members read the use ledger.
     fn receipt(answer: &UseAnswer) -> Vec<u8> {
         let mut receipt = answer.clone();
         if let UseResult::Done { output, .. } = &mut receipt.result {
@@ -574,10 +574,9 @@ mod implementation {
     ) -> Result<()> {
         let decided = AtomicBool::new(false);
         let result = async {
-            client
-                .refresh_use_authority()
-                .await
-                .map_err(|error| Error::refused(error.outcome(), "secret use authority refresh"))?;
+            client.refresh_use_authority().await.map_err(|error| {
+                crate::endpoint::assembly(error, "secret use authority refresh")
+            })?;
             let call = binding
                 .call(
                     random_id(),
@@ -641,7 +640,7 @@ mod implementation {
         client
             .refresh_use_authority()
             .await
-            .map_err(|error| Error::refused(error.outcome(), "secret effect authority refresh"))?;
+            .map_err(|error| crate::endpoint::assembly(error, "secret effect authority refresh"))?;
         binding
             .endpoint
             .secret_gate_state(binding.record.space, "secret:use".into())

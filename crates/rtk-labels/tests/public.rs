@@ -300,7 +300,8 @@ fn host_confidentiality_regains_after_non_roster_cause_clears_in_same_epoch() {
             now,
         )
         .unwrap();
-    input.kt.head_at = Some(now);
+    // The log's clock may be a minute ahead (§3.9).
+    input.kt.head_at = Some(now.saturating_add(rtk_types::defaults::CLOCK_LEAD));
     history
         .advance(
             Position {

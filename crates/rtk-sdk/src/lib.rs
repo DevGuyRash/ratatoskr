@@ -183,6 +183,7 @@ mod introduction;
 mod join;
 mod join_flow;
 mod join_packages;
+mod let_in;
 mod space_archive;
 pub use contact::{
     IntroductionKey, IntroductionStatus, SentIntroduction, WelcomeRefusal, Withdrawn,

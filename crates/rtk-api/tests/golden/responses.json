@@ -262,6 +262,7 @@
     "reply": {
       "result": {
         "infrastructure": "test",
+        "state": "joined",
         "mode": "notify",
         "operator": "example",
         "platform": "slack",
@@ -289,11 +290,12 @@
     "reply": {
       "result": {
         "generation": 3,
-        "seq": 7
+        "seq": 7,
+        "still_member": "example"
       },
       "status": "completed"
     },
-    "schema": "cli.json.bridge.detach/2"
+    "schema": "cli.json.bridge.detach/3"
   },
   "bridge.link": {
     "operation": "bridge.link",
@@ -312,6 +314,7 @@
         "items": [
           {
             "infrastructure": "test",
+            "state": "joined",
             "mode": "notify",
             "operator": "example",
             "platform": "slack",

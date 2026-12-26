@@ -54,6 +54,7 @@ use crate::closure::Closure;
 use crate::context::{Caller, Shared};
 use crate::error::{BrokerError, BrokerResult};
 use crate::hub::{LiveItem, Subscriber};
+use crate::identity_admission::Vouched;
 use crate::journal::{AuthorityChanges, SpaceState, policy_key, space_state_key};
 use crate::mls::{ContentType, Envelope};
 use crate::policy::{SpacePolicy, authorize, holds, rights, wake_rights};
@@ -145,17 +146,19 @@ pub(crate) enum Command {
     },
     /// Whether the space exists here (this broker sequences it).
     Exists {
-        reply: oneshot::Sender<bool>,
+        reply: oneshot::Sender<BrokerResult<bool>>,
     },
     Commit {
         caller: Caller,
         commit: MembershipCommit,
         envelope: Envelope,
+        vouched: Vouched,
         reply: oneshot::Sender<BrokerResult<SendAccepted>>,
     },
     IdentityMembership {
         caller: Caller,
         permission: Signed<crate::identity_admission::JournalPermission>,
+        vouched: Vouched,
         reply: oneshot::Sender<BrokerResult<crate::wire::IdentityMembershipAccepted>>,
     },
     Subscribe {
@@ -303,21 +306,36 @@ impl SpaceHandle {
     }
 }
 
-/// Whether this broker sequences `space`.
-pub(crate) async fn exists<P, J>(shared: &Arc<Shared<P, J>>, space: SpaceId) -> bool
+/// Whether this broker sequences `space`; an error when it cannot tell now.
+pub(crate) async fn exists<P, J>(shared: &Arc<Shared<P, J>>, space: SpaceId) -> BrokerResult<bool>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     let (reply, response) = oneshot::channel();
     let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
-    if handle(shared, space)
-        .submit(Command::Exists { reply }, retry)
-        .is_err()
-    {
-        return false;
-    }
-    response.await.unwrap_or(false)
+    handle(shared, space).submit(Command::Exists { reply }, retry)?;
+    response
+        .await
+        .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
+}
+
+/// The entry of `device` of `principal` in the stored roster of `space` at this broker, if it is listed.
+pub(crate) async fn listed<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    (principal, device): (PrincipalId, DeviceId),
+    space: SpaceId,
+) -> BrokerResult<Option<RosterEntry>>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let stored = shared.journals.primary.read_register(space, roster_key());
+    let Some(bytes) = stored.await? else {
+        return Ok(None);
+    };
+    let entry = decode::<Roster>(&bytes)?.members.remove(&device);
+    Ok(entry.filter(|entry| entry.principal == principal))
 }
 
 /// Start (or find) the actor of `space`.
@@ -524,7 +542,7 @@ fn refuse(command: Command, error: BrokerError) {
         Command::Send { reply, .. } | Command::Commit { reply, .. } => drop(reply.send(Err(error))),
         Command::Reading { reply, .. } => drop(reply.send(Err(error))),
         Command::ModeratePost { reply, .. } => drop(reply.send(Err(error))),
-        Command::Exists { reply } => drop(reply.send(false)),
+        Command::Exists { reply } => drop(reply.send(Err(error))),
         Command::Subscribe { reply, .. } => drop(reply.send(Err(error))),
         Command::Member { reply, .. } => drop(reply.send(Err(error))),
         Command::GrantFence { reply, .. } => drop(reply.send(Err(error))),
@@ -656,8 +674,6 @@ fn bridge_handoff_key(registration: rtk_types::RegistrationId) -> rtk_proto::Ded
 fn bridge_handoff_index_key() -> rtk_proto::DedupKey {
     state_key("bridge-handoff-index", &[])
 }
-/// A handoff awaits its bridge this long.
-const BRIDGE_HANDOFF_LIFETIME: DurationMs = DurationMs::from_hours(24);
 /// At most this many handoffs wait in one space.
 const BRIDGE_HANDOFF_LIMIT: usize = 16;
 
@@ -1288,23 +1304,27 @@ where
                 let _ = reply.send(self.fenced(result).await);
             }
             Command::Exists { reply } => {
-                let _ = reply.send(self.exists());
+                let _ = reply.send(Ok(self.exists()));
             }
             Command::IdentityMembership {
                 caller,
                 permission,
+                vouched,
                 reply,
             } => {
-                let result = self.upgrade_identity_membership(caller, permission).await;
+                let result = self
+                    .upgrade_identity_membership(caller, permission, vouched)
+                    .await;
                 let _ = reply.send(result);
             }
             Command::Commit {
                 caller,
                 commit,
                 envelope,
+                vouched,
                 reply,
             } => {
-                let result = self.commit(caller, commit, envelope).await;
+                let result = self.commit(caller, commit, envelope, vouched).await;
                 let result = self.fenced(result).await;
                 let _ = reply.send(result);
             }
@@ -3002,12 +3022,14 @@ where
         }
     }
 
-    /// Validate permission through the principal's home before the admission is completed.
+    /// Validate permission before the admission is completed, by what the principal's home answered if
+    /// that is a peer.
     async fn validate_identity_permission(
         &self,
         org: rtk_types::OrgId,
         certificate: Signed<rtk_proto::DeviceCertificate>,
         permission: Signed<crate::identity_admission::JournalPermission>,
+        vouched: &mut Vouched,
     ) -> BrokerResult<Signed<crate::identity_admission::ValidatedAdmission>> {
         if permission.statement.sequencer != self.shared.broker_id() {
             return Err(BrokerError::not_found());
@@ -3015,15 +3037,7 @@ where
         if let Some(federation) = &self.shared.federation
             && federation.home_of(org).is_some()
         {
-            let validated = federation
-                .validate_admission(org, certificate.clone(), permission.clone())
-                .await?;
-            if validated.statement.certificate != certificate
-                || validated.statement.permission != permission
-            {
-                return Err(BrokerError::not_found());
-            }
-            return Ok(validated);
+            return vouched.take(&certificate, &permission, self.retry_after());
         }
         crate::identity_admission::validate(
             &self.shared,
@@ -3106,6 +3120,7 @@ where
     async fn admission_validations(
         &self,
         commit: &MembershipCommit,
+        mut vouched: Vouched,
     ) -> BrokerResult<Vec<Signed<crate::identity_admission::ValidatedAdmission>>> {
         if commit.permissions.is_empty() {
             return Ok(Vec::new());
@@ -3145,8 +3160,13 @@ where
                 || self.shared.kt.entry(value.principal)?.is_some()
             {
                 validations.push(
-                    self.validate_identity_permission(org, certificate.clone(), permission.clone())
-                        .await?,
+                    self.validate_identity_permission(
+                        org,
+                        certificate.clone(),
+                        permission.clone(),
+                        &mut vouched,
+                    )
+                    .await?,
                 );
             }
         }
@@ -3157,6 +3177,7 @@ where
         &mut self,
         caller: Caller,
         permission: Signed<crate::identity_admission::JournalPermission>,
+        mut vouched: Vouched,
     ) -> BrokerResult<crate::wire::IdentityMembershipAccepted> {
         self.member_write(&caller).await?;
         let lease = self.writable().await?;
@@ -3168,7 +3189,12 @@ where
             return Err(BrokerError::not_found());
         }
         let validation = self
-            .validate_identity_permission(caller.org, entry.certificate.clone(), permission)
+            .validate_identity_permission(
+                caller.org,
+                entry.certificate.clone(),
+                permission,
+                &mut vouched,
+            )
             .await?;
         let now = self.now();
         if validation.statement.permission.statement.expires <= now {
@@ -3208,6 +3234,7 @@ where
         caller: Caller,
         commit: MembershipCommit,
         envelope: Envelope,
+        vouched: Vouched,
     ) -> BrokerResult<SendAccepted> {
         self.member_write(&caller).await?;
         let lease = self.writable().await?;
@@ -3402,8 +3429,6 @@ where
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
         }
-        let validations = self.admission_validations(&commit).await?;
-        let now = self.now();
         if !commit.consents.is_empty() {
             let references = crate::mls::welcome_references(&commit.welcome)
                 .map_err(|_| BrokerError::refused(Outcome::Malformed))?;
@@ -3423,8 +3448,11 @@ where
             .iter()
             .any(|permission| permission.statement.expires <= now)
         {
-            return Err(BrokerError::refused(Outcome::NotAdmitted));
+            // As its home answers for one that ran out.
+            return Err(BrokerError::not_found());
         }
+        // After what the commit itself shows, so that one that ran out does not wait for a home for ever.
+        let validations = self.admission_validations(&commit, vouched).await?;
         let request = SendRequest {
             sender_device: caller.device,
             space: self.space,
@@ -5100,7 +5128,7 @@ where
                     invitation,
                     offer: None,
                     welcome: None,
-                    expires: now.saturating_add(BRIDGE_HANDOFF_LIFETIME),
+                    expires: now.saturating_add(crate::wire::BRIDGE_HANDOFF_KEPT),
                 });
             }
             (None, Some(offer), None) => {

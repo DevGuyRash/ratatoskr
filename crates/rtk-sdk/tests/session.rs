@@ -528,6 +528,57 @@ async fn a_space_that_refused_to_be_streamed_is_heard_live_later() {
     b.close().await;
 }
 
+/// A device keeps a receipt until the broker has taken it. While one space can't be reached, those for the
+/// others go out, and a final refusal is the end of a receipt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_receipt_that_is_refused_for_now_is_sent_again() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 7613, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 7614, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let mut spaces = Vec::new();
+    for _ in 0..4 {
+        let template = pki.template(SpaceTemplate::Team);
+        let created = alice.endpoint.create_space(template, SpaceKind::Group);
+        let space = created.await.unwrap();
+        common::join(&pki, &alice, &a, &bob, space).await;
+        spaces.push(space);
+    }
+    b.close().await;
+    let mut said = Vec::new();
+    for space in &spaces {
+        let thread = alice.endpoint.space_info(*space).await.unwrap().main_thread;
+        let id = alice.endpoint.send_text(*space, thread, "read this".into());
+        let id = id.await.unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        said.push(alice.endpoint.sent_ref(id).await.unwrap());
+    }
+    let taken = |at: usize| broker.reported(said[at].space, said[at].seq);
+
+    broker.refuse_reports(spaces[0], 2, Outcome::Overloaded);
+    broker.refuse_reports(spaces[1], u64::MAX, Outcome::TargetUnavailable);
+    broker.refuse_reports(spaces[2], 1, Outcome::NotFound);
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async { taken(0) && taken(3) }).await;
+    assert!(!taken(1), "it could not be reached");
+    // The next session has what the last one could not report.
+    b.close().await;
+    broker.refuse_reports(spaces[1], 0, Outcome::TargetUnavailable);
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async { taken(1) }).await;
+    assert_eq!(broker.reports_to_refuse(spaces[2]), 0);
+    assert!(!taken(2), "a final refusal ends it");
+    a.close().await;
+    b.close().await;
+}
+
 /// While one space can't be read, as when its sequencer is another broker that is away, the session
 /// goes on for the others. Only that read is tried again, until it is answered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -454,6 +454,11 @@ pub async fn journey(report: &mut Report) {
     let answer: Vec<&str> = answer.iter().map(String::as_str).collect();
     friend.device.finish(&rtkd, &result(friend.ask(&answer)));
 
+    // The organization's operator gives the friend a name (§13.9).
+    let named = json!({ "principal": their["principal"], "handle": "friend@example.org" });
+    let named = named.to_string();
+    result(server.operator(&["handle", "issue", "--args", &named]));
+
     // ---- A space they share ----
     let endpoint = Someone::service(Service::Endpoint);
     let bridge = Someone::service(slack);
@@ -656,6 +661,44 @@ pub async fn journey(report: &mut Report) {
     platform.fake.slack_says("U0ANN", next, false);
     hears(next);
     report.step("what somebody writes in the channel reaches the space as what its bridge asserts of them, once the operator configured the token that Slack's socket needs");
+
+    // ---- Somebody at the platform starts a conversation ----
+    // The installed bridge finds the name in the log by itself. Until it has, it says so.
+    let told = |text: &str| {
+        let posts = platform.fake.posts().into_iter();
+        let mut direct = posts.filter(|post| post.to != known::SLACK_CHANNEL && post.to != "C-ops");
+        direct.any(|post| post.text.contains(text))
+    };
+    let mut asks = 0;
+    eventually("the bridge says what it is about to create", || {
+        asks += 1;
+        let ask = format!("talk friend@example.org{}", " ".repeat(asks));
+        platform.fake.slack_says("U0ANN", &ask, true);
+        std::thread::sleep(Duration::from_secs(15));
+        told("Bridged conversation")
+            .then_some(())
+            .ok_or_else(|| format!("{:?}", platform.fake.posts()))
+    });
+    let asked = eventually("the friend is asked about the conversation", || {
+        let list = friend.ask(&["airlock", "list"]);
+        let held = list["reply"]["result"]["held"].as_array();
+        held.and_then(|held| held.iter().find(|held| held["proposal"] != invited))
+            .map(|invitation| invitation["proposal"].clone())
+            .filter(Value::is_string)
+            .ok_or_else(|| list.to_string())
+    });
+    let read = friend.decide(&asked);
+    assert!(read.contains("U0ANN"), "{read}");
+    eventually("the one who asked hears that the friend came", || {
+        told("friend@example.org has joined")
+            .then_some(())
+            .ok_or_else(|| format!("{:?}", platform.fake.posts()))
+    });
+    platform
+        .fake
+        .slack_says("U0ANN", "is this the friend?", true);
+    hears("is this the friend?");
+    report.step("somebody at the platform asks the installed bridge for a member by the name the organization gave them; the member is asked first, and then hears them in a conversation of their own");
 
     // ---- Only root says which spaces the bridge serves ----
     let list = slack.configured("bridge", "toml");

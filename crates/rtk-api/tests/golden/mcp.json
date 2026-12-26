@@ -27013,7 +27013,7 @@
   },
   {
     "name": "bridge_detach",
-    "description": "Detach a bridge journal-first: one of your own, or any as a space administrator.",
+    "description": "Detach a bridge journal-first: one of your own, or any as a space administrator. The bridge is also taken out of the space, and the reply says if it is still in it.",
     "inputSchema": {
       "$defs": {
         "RegistrationId": {
@@ -27033,7 +27033,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.bridge.detach/2:request",
+      "$id": "urn:ratatoskr:cli.json.bridge.detach/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {

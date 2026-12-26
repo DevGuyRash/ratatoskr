@@ -435,20 +435,39 @@ impl<T: PlatformTransport> Bridge<T> {
                 .await
                 .map(|_| ())
                 .map_err(|error| error.outcome()),
-            authority: self
+            authority: match self
                 .endpoint
                 .require_fresh_authority()
                 .await
-                .map_err(|error| error.outcome()),
+                .map_err(mapped)
+            {
+                // The bridge itself is not up to date. It starts no post about a message then, and
+                // a placeholder is one (PRD §8.5, synchronization rule): the message waits.
+                Err(Error(Outcome::PolicyInputStale)) => {
+                    return Err(Error(Outcome::PolicyInputStale));
+                }
+                known => known.map_err(|error| error.0),
+            },
             network: Ok(()),
             relay_header_protection: matches!(config.mode, Mode::RelaySealed)
                 && cfg!(feature = "openpgp"),
         };
+        // An opt-in counts for an hour and is renewed in the log. One that ran out while the bridge
+        // was away may be renewed in what it has not read yet, and a placeholder would be for good.
+        let read = self.endpoint.has_read_lately(config.space);
+        let read = read.await.map_err(mapped)?;
         let projections = self
             .endpoint
             .consent_projections(config.space, [row.author].into())
             .await
             .map_err(mapped)?;
+        let freshness = rtk_types::defaults::CONSENT_FRESHNESS;
+        let counts = projections.fresh(row.author, config.space, self.clock.now(), freshness);
+        let ran_out =
+            counts.is_none() && projections.highest_cg(row.author, config.space).is_some();
+        if ran_out && !read && !secret && !row.view_limited {
+            return Err(Outcome::PolicyInputStale.into());
+        }
         match Delivery::mirror(
             registration,
             MirrorInput {

@@ -247,6 +247,9 @@ fn plainly(outcome: &Outcome) -> &'static str {
 /// What a person is told who has no device to decide on.
 pub(crate) const NEEDS_DEVICE: &str = "You decide this on a device of yours that your agents cannot reach, and none is known here. If you linked one just now, wait a minute and repeat this. Otherwise run `rtk enroll --add-device` here and `rtkd device join` on another machine of yours, then repeat this.";
 
+/// What whoever asks for an approval is told that too few people could give.
+pub(crate) const NO_PERSON_APPROVES: &str = "a person other than you has to approve this, an agent's approval does not count, and too few people here hold `approval:sign`: grant it to one first";
+
 /// The refusal of a decision this principal has no device to make on (PRD §20.1): it says what they
 /// need, where a proposal's ID would be one they can do nothing with.
 pub(crate) async fn needs_device(

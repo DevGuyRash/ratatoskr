@@ -157,6 +157,36 @@ async fn an_attachment_waits_for_as_many_distinct_approvers_as_the_policy_names(
     begin(&b, &plan).await.unwrap();
 }
 
+/// A service is held to a bridge's limit before it is attached anywhere, and an agent once it is attached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_service_or_an_attached_agent_does_not_fill_a_persons_airlock_with_groups() {
+    let _serial = SERIAL.lock().await;
+    let b = Base::build(Arc::new(rtk_env::SystemClock)).await;
+    let (agent, _client) = b.admits_agent(9401).await;
+    let pki = &b.world.pki;
+    world::is_asked(&b.carol, pki).await;
+    sdk::introduce(&b.member, &b.carol).await;
+    let held = async |host, count| world::group_invitations_held(host, &b.carol, pki, count).await;
+    assert_eq!(held(&b.member, 17).await, 16);
+    assert_eq!(held(&agent, 17).await, 17, "it is no bridge yet");
+    let plan = AttachPlan {
+        bridge: agent.principal,
+        ..b.plan(id(63), 4)
+    };
+    let attachment = b.ask(&plan).await;
+    b.decide(&b.bob, &attachment).await;
+    b.approved(&plan).await;
+    let (registration, _dir) = begin(&b, &plan).await.unwrap();
+    let said = attach::announce(&b.alice.endpoint, &registration).await;
+    b.a.wait_accepted(said.unwrap(), sdk::WAIT).await.unwrap();
+    sdk::eventually(&b.carol.endpoint, || async {
+        let held = b.carol.endpoint.bridge_attachments(b.space).await;
+        held.unwrap().len() == 1
+    })
+    .await;
+    assert_eq!(held(&agent, 1).await, 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_bridge_judges_every_approval_the_policy_requires_before_it_carries_anything() {
     let _serial = SERIAL.lock().await;
@@ -707,6 +737,12 @@ async fn a_revoked_attachers_bridge_vouches_for_nothing_new() {
             world::vouched_as(reader, space, "in time", &bridges).await;
             let standing = reader.endpoint.bridge_attachments(space).await.unwrap();
             assert!(standing.is_empty());
+            // It was let in for that alone, so it has to leave as Alice has.
+            let leaving = reader.endpoint.departures(space).await.unwrap();
+            assert!(leaving.iter().any(|departure| {
+                departure.device == s.member.device
+                    && departure.reason == rtk_sdk::DepartureReason::AttachmentEnded
+            }));
         }
     }
 }

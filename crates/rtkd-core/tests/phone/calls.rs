@@ -744,7 +744,7 @@ async fn withdrawn() {
     rtk_env::failpoints::set("calls.voice", slow);
     line.talks(&telephone).await;
     rtk_env::failpoints::remove("calls.voice");
-    let _: Committed = completed(
+    let _: BridgeDetached = completed(
         line.r
             .alice
             .call::<ops::BridgeDetach>(&RegistrationRequest {

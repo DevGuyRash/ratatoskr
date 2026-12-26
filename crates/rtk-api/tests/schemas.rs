@@ -30,6 +30,27 @@ fn openapi_and_mcp_golden() {
     assert_eq!(mcp_tools(), mcp_tools());
 }
 
+/// A daemon from before the bridge's state was listed still answers a newer `rtk`.
+#[test]
+fn a_bridge_answer_without_a_state_is_read() {
+    let responses = corpus::responses();
+    for (id, at) in [
+        ("bridge.list", "/reply/result/items/0"),
+        ("bridge.attach", "/reply/result"),
+    ] {
+        let mut answer = responses[id].clone();
+        let view = answer.pointer_mut(at).unwrap().as_object_mut().unwrap();
+        assert!(view.remove("state").is_some(), "{id}");
+        let spec = rtk_api::operation(id).unwrap();
+        let bytes = serde_json::to_vec(&answer).unwrap();
+        assert!(spec.validate_response(&bytes).is_ok(), "{id}");
+        let view: BridgeView = serde_json::from_value(answer.pointer(at).unwrap().clone()).unwrap();
+        assert_eq!(view.state, None);
+        let shown = serde_json::to_value(&view).unwrap();
+        assert!(shown.get("state").is_none(), "nothing is guessed");
+    }
+}
+
 #[test]
 fn managed_derivatives_and_reservations_keep_source_refusals_typed() {
     // PRD §6.6, §8.8 and §14.3: a source read/burn refusal must survive API encoding.

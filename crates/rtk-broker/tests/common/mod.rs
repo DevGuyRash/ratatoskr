@@ -1751,11 +1751,16 @@ impl Client {
     /// The response with `corr`, keeping other frames for later; `None` if the connection
     /// ends first.
     pub async fn response(&mut self, corr: u64) -> Option<Frame> {
+        self.response_within(corr, WAIT).await
+    }
+
+    /// The same for an answer that takes longer than usual.
+    pub async fn response_within(&mut self, corr: u64, wait: Duration) -> Option<Frame> {
         if let Some(i) = self.inbox.iter().position(|frame| frame.corr == corr) {
             return self.inbox.remove(i);
         }
         loop {
-            let frame = tokio::time::timeout(WAIT, self.incoming.recv())
+            let frame = tokio::time::timeout(wait, self.incoming.recv())
                 .await
                 .expect("a response within the wait")?;
             if frame.corr == corr {
