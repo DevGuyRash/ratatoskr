@@ -625,7 +625,7 @@ fn record(
     let directory = state.join("secret-policies");
     rtk_ipc::ensure_secure_socket_dir(&directory).unwrap();
     std::fs::write(
-        directory.join(format!("{}.rce", policy.handle)),
+        directory.join(format!("{}.rce", policy.handle.to_bare_string())),
         rtk_codec::to_vec(&record).unwrap(),
     )
     .unwrap();

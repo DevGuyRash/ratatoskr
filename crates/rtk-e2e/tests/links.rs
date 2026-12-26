@@ -580,6 +580,11 @@ async fn secrets_wait_for_a_custodian_that_cannot_take_them() {
     // Time for several passes of the daemon over them.
     tokio::time::sleep(std::time::Duration::from_secs(10)).await;
     assert_eq!(records(&fixture), 3, "{}", diagnostics_of(&fixture.daemon));
+    let intake = format!("drop-boxes/{}.json", ended.link.to_bare_string());
+    let intake = fixture.daemon.state.path().join(intake);
+    assert!(intake.exists());
+    let names = rtk_testkit::unportable_names(fixture.daemon.state.path()).unwrap();
+    assert!(names.is_empty(), "{names:?}");
     let args = format!(r#"{{"link":"{}"}}"#, ended.link);
     let (status, revoked) = fixture
         .daemon
@@ -601,8 +606,7 @@ async fn secrets_wait_for_a_custodian_that_cannot_take_them() {
     .await
     .unwrap_or_else(|_| panic!("the ended box's deposit is gone"));
     // Nor is what the daemon kept to receive for it.
-    let intakes = fixture.daemon.state.path().join("drop-boxes");
-    assert!(!intakes.join(format!("{}.json", ended.link)).exists());
+    assert!(!intake.exists());
     fixture.stop().await;
 }
 
