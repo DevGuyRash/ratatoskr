@@ -2538,7 +2538,6 @@ where
             }
             return self.accepted(prior.seq, true).await.map(Some);
         }
-        let mut retention_next = self.retention_deadline(&header, now)?;
         let Some(policy_decision) = decision else {
             // Release both the actor and its writer while the caller runs
             // the guest. The commit pass repeats all checks under the fence.
