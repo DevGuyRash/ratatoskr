@@ -303,7 +303,7 @@ async fn missing_change(is_stop: bool) {
 
     // Reconnect the only holder. The daemon asks for the body itself.
     let provision: rtkd_core::endpoint::RemoteBrokerProvision = rtk_codec::from_slice(
-        &std::fs::read(w._sender_state.path().join("remote-broker.rce")).unwrap(),
+        &std::fs::read(w.sender_state.path().join("remote-broker.rce")).unwrap(),
     )
     .unwrap();
     let connector = rtkd_core::endpoint::remote_connector(
