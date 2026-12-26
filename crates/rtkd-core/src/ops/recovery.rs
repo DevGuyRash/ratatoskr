@@ -43,6 +43,13 @@ pub(super) async fn dispatch(
 ) -> Result<Value> {
     let endpoint = context.endpoint()?;
     match (operation, request) {
+        (OperationId::SpaceSuccession, Request::SpaceSuccession(input)) => {
+            let result = succession(operation, &endpoint, input).await;
+            context
+                .changes
+                .send_modify(|value| *value = value.wrapping_add(1));
+            result
+        }
         (OperationId::SpaceRecovery, Request::SpaceRecovery(input)) => {
             crate::api::completed(operation, status(endpoint.endpoint(), input.space).await?)
         }
@@ -328,6 +335,25 @@ pub(super) async fn confirm(
         TypedDecision::AcknowledgeEvidenceGap(decision) => Some(decision.space),
         TypedDecision::AcknowledgeRegression(decision) => decision.space,
         TypedDecision::Reinitialize(decision) => Some(decision.plan.source),
+        TypedDecision::Succession { statement, .. } => {
+            endpoint.confirm_succession(proposal.id,confirmation.clone()).await.map_err(|error|{
+                let reason=match error.outcome(){
+                    Outcome::SeparationRequired=>"Use rtkd device confirm on your own separate device and give its answer to rtk confirm --args @FILE. A shared shell cannot approve a takeover.",
+                    Outcome::DeclinedByRecipientPolicy=>"You declined the takeover. Your vote was not issued.",
+                    _=>"The checkpoint or this device changed. Ask the operator for a current offer and review it again on a separate device.",
+                };
+                Error::refused(error.outcome(),reason)
+            })?;
+            let info = endpoint.space_info(statement.space).await.map_err(domain)?;
+            return crate::api::completed(
+                operation,
+                rtk_api::dto::Committed {
+                    generation: info.policy_generation,
+                    seq: info.cursor,
+                },
+            )
+            .map(Some);
+        }
         _ => return Ok(None),
     };
     let held = endpoint.broker_regressed();
@@ -360,4 +386,249 @@ pub(super) async fn confirm(
         },
     )
     .map(Some)
+}
+
+fn why(error: Outcome) -> &'static str {
+    match error {
+        Outcome::PolicyStaleSyncRequired => {
+            "Ask this server's operator for a new inspection. Its signed check must be within five minutes of this device's clock."
+        }
+        Outcome::DependencyMissing | Outcome::HeaderMismatch | Outcome::Fenced => {
+            "This device and the server do not hold the same complete history and generation. Ask the operator to restore every position. Discarding a tail is unavailable."
+        }
+        Outcome::CasConflict => {
+            "This device already voted for another server at this generation. Ask the operator for the original offer."
+        }
+        Outcome::SignatureInvalid => {
+            "Ask the replacement operator for an offer signed by the named server."
+        }
+        Outcome::NotAdmitted => {
+            "Each person needs their original voting device and its current membership."
+        }
+        Outcome::PolicyInputStale => {
+            "The sealed and published policies must agree. Ask the creator to finish publication and let both devices catch up."
+        }
+        _ => {
+            "The creator must have named this replacement in advance. Both people need their one original voting device."
+        }
+    }
+}
+
+async fn succession(
+    operation: OperationId,
+    runtime: &EndpointRuntime,
+    input: rtk_api::dto::SuccessionRequest,
+) -> Result<Value> {
+    use data_encoding::HEXLOWER;
+    use rtk_api::dto::{SuccessionView, SuccessorView};
+    use rtk_broker::succession::Offer;
+    use rtk_proto::{BrokerId, Signed};
+    let space = input.space;
+    let endpoint = runtime.endpoint();
+    let info = endpoint.space_info(space).await.map_err(domain)?;
+    match info.kind {
+        rtk_sdk::SpaceKind::Direct { .. } => {}
+        rtk_sdk::SpaceKind::BridgedPair { .. } => {
+            return Err(Error::absent(
+                "Bridged succession needs votes from the counterpart and any linked person. A bridge cannot vote.",
+            ));
+        }
+        rtk_sdk::SpaceKind::Group => {
+            return Err(Error::absent(
+                "Group succession needs a verified administrator quorum. Only a direct pair can move here.",
+            ));
+        }
+        _ => {
+            return Err(Error::absent(
+                "A private notebook has no second voter. Choose a direct conversation.",
+            ));
+        }
+    }
+    if info.state == rtk_sdk::SpaceState::Contradicted {
+        return Err(Error::absent(
+            "Conflicting histories require a checkpoint before the fork and a new group. Keep the evidence and stop here.",
+        ));
+    }
+    if input.name.is_some() || input.approve || !input.offers.is_empty() {
+        runtime.require_succession_route()?;
+    }
+    if !input.votes.is_empty() && input.offers.is_empty() {
+        return Err(Error::malformed(
+            "Give the signed offer from the operator with the votes so this device can check what both people approved.",
+        ));
+    }
+    if input.offers.len() > 8 || input.votes.len() > 2 || (input.approve && input.offers.len() != 1)
+    {
+        return Err(Error::malformed(
+            "Supply one signed offer to approve, at most eight to inspect, and at most two votes.",
+        ));
+    }
+    if let Some(names) = input.name {
+        if input.approve || !input.offers.is_empty() || !input.votes.is_empty() || names.len() > 8 {
+            return Err(Error::malformed(
+                "Name up to eight replacement servers in a separate step.",
+            ));
+        }
+        if endpoint
+            .managed_policy(space)
+            .await
+            .map_err(domain)?
+            .creator
+            != runtime.principal()
+        {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "Ask the creator of this direct conversation to name its replacements.",
+            ));
+        }
+        let ids = names
+            .iter()
+            .map(|name| {
+                let bytes = HEXLOWER
+                    .decode(name.as_bytes())
+                    .ok()
+                    .and_then(|bytes| bytes.try_into().ok())
+                    .ok_or_else(|| {
+                        Error::malformed(
+                            "Ask the operator for the server's 64-digit lowercase broker ID.",
+                        )
+                    })?;
+                Ok(BrokerId::from_bytes(bytes))
+            })
+            .collect::<Result<std::collections::BTreeSet<_>>>()?;
+        if ids.len() != names.len()
+            || ids.contains(&BrokerId::from_key(
+                &endpoint.sequencer_key(space).await.map_err(domain)?,
+            ))
+        {
+            return Err(Error::malformed(
+                "Give each new server once and omit the current one.",
+            ));
+        }
+        super::space::apply_policy(
+            space,
+            info.policy_generation,
+            rtk_sdk::space_management::PolicyChange {
+                successors: Some(ids),
+                ..Default::default()
+            },
+            runtime,
+        )
+        .await?;
+    }
+    let policy = endpoint.managed_policy(space).await.map_err(domain)?;
+    let ids = policy
+        .succession
+        .map(|plan| plan.brokers)
+        .unwrap_or_default();
+    let mut offers = std::collections::BTreeMap::new();
+    for raw in input.offers {
+        let offer: Signed<Offer> = parse(
+            &raw,
+            "Ask the replacement operator for a complete signed offer.",
+        )?;
+        let id = BrokerId::from_key(&offer.statement.proposal.successor);
+        if offer.statement.proposal.space != space
+            || !ids.contains(&id)
+            || offers.insert(id, offer).is_some()
+        {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "The offer must name this space and one of its prearranged servers. Ask the creator for the list.",
+            ));
+        }
+    }
+    let mut votes = input
+        .votes
+        .iter()
+        .map(|v| parse::<rtk_delivery::SuccessionVote>(v, "Ask each person for their signed vote."))
+        .collect::<Result<Vec<_>>>()?;
+    let own = endpoint.succession_vote(space).await.map_err(domain)?;
+    if let Some(vote) = &own
+        && !votes.iter().any(|v| v.device == vote.device)
+    {
+        votes.push(vote.clone())
+    }
+    let current = BrokerId::from_key(&endpoint.sequencer_key(space).await.map_err(domain)?);
+    let mut successors = Vec::new();
+    for id in ids {
+        let mut view = SuccessorView {
+            broker: HEXLOWER.encode(id.as_bytes()),
+            ready_for_approval: false,
+            can_take_over: false,
+            reason: "Ask this server's operator for a signed offer from the surviving storage."
+                .into(),
+        };
+        if id == current {
+            view.reason = "This server now sequences the conversation.".into();
+        }
+        if let Some(offer) = offers.remove(&id) {
+            match endpoint.inspect_succession(offer.clone()).await {
+                Err(error) if input.approve => {
+                    return Err(Error::refused(error.outcome(), why(error.outcome())));
+                }
+                Err(error) => view.reason = why(error.outcome()).into(),
+                Ok(statement) => {
+                    if input.approve {
+                        match endpoint
+                            .approve_succession(offer.statement.proposal.clone(), None)
+                            .await
+                        {
+                            Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => {
+                                return crate::api::reported(
+                                    operation,
+                                    Outcome::CeremonyRequired,
+                                    Some(proposal),
+                                    Some(
+                                        "Read the proposed replacement with rtk confirm. Take rtk --json proposal get to rtkd device confirm on a separate device and return its answer with rtk confirm --args @FILE. Give the operator your vote from rtk --json space successors.",
+                                    ),
+                                );
+                            }
+                            Err(e) => return Err(Error::refused(e.outcome(), why(e.outcome()))),
+                            Ok(_) => {}
+                        }
+                    }
+                    view.ready_for_approval = true;
+                    view.can_take_over = endpoint
+                        .check_succession_votes(offer.statement.proposal, votes.clone())
+                        .await
+                        .is_ok();
+                    view.reason = if view.can_take_over {
+                        format!(
+                            "Both people approved the complete history through {}. The operator must recheck the live stores at installation.",
+                            statement.anchor.seq.0
+                        )
+                    } else {
+                        format!(
+                            "History agrees through {}. Both people must supply distinct valid votes for this offer.",
+                            statement.anchor.seq.0
+                        )
+                    };
+                }
+            }
+        }
+        successors.push(view);
+    }
+    let guidance = if successors.is_empty() {
+        "The creator must name replacements before the original server is lost."
+    } else if own
+        .as_ref()
+        .is_some_and(|vote| vote.statement.statement.new_broker == current)
+    {
+        "This device has verified the installation. The former server can never take this conversation back."
+    } else if own.is_some() {
+        "Give your signed vote to the operator. The daemon checks both votes and follows the installed replacement automatically."
+    } else {
+        "Check each signed offer and approve one server. Installation permanently retires the old server for this conversation."
+    };
+    crate::api::completed(
+        operation,
+        SuccessionView {
+            space,
+            current: HEXLOWER.encode(current.as_bytes()),
+            successors,
+            vote: own.as_ref().map(text).transpose()?,
+            guidance: guidance.into(),
+        },
+    )
 }

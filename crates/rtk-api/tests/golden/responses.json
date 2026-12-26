@@ -10301,6 +10301,20 @@
     },
     "schema": "cli.json.space.remove/4"
   },
+  "space.succession": {
+    "operation": "space.succession",
+    "reply": {
+      "result": {
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "current": "0000000000000000000000000000000000000000000000000000000000000000",
+        "successors": [],
+        "vote": null,
+        "guidance": "Ask the creator to name a replacement."
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.space.succession/1"
+  },
   "space.update": {
     "operation": "space.update",
     "reply": {

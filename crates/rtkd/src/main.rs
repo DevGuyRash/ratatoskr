@@ -2252,6 +2252,10 @@ async fn run(
         };
         #[cfg(not(feature = "notify"))]
         drop(custodian_peer);
+        let successors = context.endpoint.clone().map(|runtime| {
+            let stop = context.lifecycle.shutdown.clone();
+            tokio::spawn(async move { runtime.follow_successors(stop).await })
+        });
         let reattach = config
             .broker_endpoint()
             .filter(|_| !attached)
@@ -2473,7 +2477,7 @@ async fn run(
         if let Some(maintenance) = maintenance {
             let _ = maintenance.await;
         }
-        for task in [reattach, enrollment, resuming].into_iter().flatten() {
+        for task in [reattach, enrollment, resuming, successors].into_iter().flatten() {
             let _ = task.await;
         }
         context.gateway.shutdown().await;

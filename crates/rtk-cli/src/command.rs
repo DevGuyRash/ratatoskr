@@ -878,6 +878,27 @@ pub struct DmArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum SpaceCommand {
+    /// List eligible replacements or name them before loss. Add signed offers to check readiness.
+    Successors {
+        space: rtk_types::SpaceId,
+        /// Replace the entire list with these broker IDs. Repeat for each.
+        #[arg(long, conflicts_with_all=["clear","offer","vote"])]
+        name: Vec<String>,
+        #[arg(long, conflicts_with_all=["offer","vote"])]
+        clear: bool,
+        /// JSON file from rtk operator succession --space.
+        #[arg(long)]
+        offer: Vec<PathBuf>,
+        /// JSON file from a voter after confirmation.
+        #[arg(long)]
+        vote: Vec<PathBuf>,
+    },
+    /// Ask to appoint the replacement in this signed offer. Review with rtk confirm.
+    ApproveSuccessor {
+        space: rtk_types::SpaceId,
+        #[arg(long)]
+        offer: PathBuf,
+    },
     #[command(about = OperationId::SpaceCreate.spec().description)]
     Create(SpaceCreateArgs),
     /// Remove somebody from a space: what is written from then on is not encrypted for them.
@@ -1361,6 +1382,15 @@ simple_group!(ExtOperation { Authorize => ExtAuthorize, Install => ExtInstall, G
 
 #[derive(Subcommand, Debug)]
 pub enum OperatorCommand {
+    /// Print the replacement ID. With --space inspect an intact tip. With two --vote files install it.
+    Succession {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, conflicts_with = "vote")]
+        space: Option<rtk_types::SpaceId>,
+        #[arg(long)]
+        vote: Vec<PathBuf>,
+    },
     /// Print a file as JSON: its `value`, in which a byte string is `base64:…`, and the `digest`
     /// of the file it was read from.
     Show(OperatorFileArgs),
@@ -1398,6 +1428,32 @@ pub enum OperatorFileKind {
     JournalWitnessing,
 }
 
+fn carried_files(paths: &[PathBuf], field: &str) -> Result<Vec<String>, SurfaceError> {
+    if paths.len() > 8 {
+        return Err(SurfaceError::Malformed);
+    }
+    paths
+        .iter()
+        .map(|path| {
+            let mut bytes = Vec::new();
+            std::fs::File::open(path)
+                .and_then(|file| file.take(1024 * 1024 + 1).read_to_end(&mut bytes))
+                .map_err(|_| SurfaceError::Malformed)?;
+            if bytes.len() > 1024 * 1024 {
+                return Err(SurfaceError::Malformed);
+            }
+            let json: Value =
+                serde_json::from_slice(&bytes).map_err(|_| SurfaceError::Malformed)?;
+            json.pointer("/reply/result")
+                .unwrap_or(&json)
+                .get(field)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or(SurfaceError::Malformed)
+        })
+        .collect()
+}
+
 /// Why an act on this machine's own files was refused.
 struct LocalRefusal(Outcome, Option<&'static str>);
 impl From<Outcome> for LocalRefusal {
@@ -1414,7 +1470,9 @@ impl From<rtkd_core::Error> for LocalRefusal {
 /// `rtk operator`: an operator's act on this machine's own files, never an API operation.
 fn operator_file(command: &OperatorCommand, state: &Path) -> Result<Value, LocalRefusal> {
     use rtkd_core::operator_files::OperatorFile;
-    let (OperatorCommand::Show(target) | OperatorCommand::Write { target, .. }) = command;
+    let (OperatorCommand::Show(target) | OperatorCommand::Write { target, .. }) = command else {
+        return Err(Outcome::Malformed.into());
+    };
     let file = match target.kind {
         OperatorFileKind::KtTrust => OperatorFile::KtTrust,
         OperatorFileKind::Monitoring => OperatorFile::Monitoring,
@@ -3416,6 +3474,33 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Availability { command } => generic(operation, command.request().1).map(Some),
         Command::Directory { command } => generic(operation, command.request().1).map(Some),
         Command::Space { command } => match command {
+            SpaceCommand::Successors {
+                space,
+                name,
+                clear,
+                offer,
+                vote,
+            } => {
+                let offers = carried_files(&offer, "offer").map_err(|e| (operation, e))?;
+                let votes = carried_files(&vote, "vote").map_err(|e| (operation, e))?;
+                plain::<ops::SpaceSuccession>(&SuccessionRequest {
+                    space,
+                    name: (clear || !name.is_empty()).then_some(name),
+                    offers,
+                    votes,
+                    approve: false,
+                })
+            }
+            SpaceCommand::ApproveSuccessor { space, offer } => {
+                let offers = carried_files(&[offer], "offer").map_err(|e| (operation, e))?;
+                plain::<ops::SpaceSuccession>(&SuccessionRequest {
+                    space,
+                    name: None,
+                    offers,
+                    votes: Vec::new(),
+                    approve: true,
+                })
+            }
             SpaceCommand::Create(args) => space_create_invocation(&args),
             SpaceCommand::Get(args) | SpaceCommand::Recovery(args) => {
                 space_invocation(operation, &args)
@@ -3678,6 +3763,9 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Availability { command } => command.request().0,
         Command::Directory { command } => command.request().0,
         Command::Space { command } => match command {
+            SpaceCommand::Successors { .. } | SpaceCommand::ApproveSuccessor { .. } => {
+                OperationId::SpaceSuccession
+            }
             SpaceCommand::Create(_) => OperationId::SpaceCreate,
             SpaceCommand::Remove(_) => OperationId::SpaceRemove,
             SpaceCommand::Get(_) => OperationId::SpaceGet,
@@ -4127,6 +4215,9 @@ fn emit_line(value: impl AsRef<str>) {
 
 /// What `--args` of an operation takes, for somebody whose arguments the daemon refused.
 fn expected_arguments(operation: OperationId) -> String {
+    if operation == OperationId::SpaceSuccession {
+        return "Give the conversation ID. For --offer ask the operator for a file from rtk operator succession --space. For --vote ask each person for their JSON from rtk space successors.".into();
+    }
     let schema = operation.spec().request_schema();
     let required: Vec<&str> = schema["required"]
         .as_array()
@@ -4574,6 +4665,27 @@ where
             let state = cli.state_dir.clone();
             let state = state.unwrap_or_else(crate::default_state_dir);
             Some((provision_extension(args, &state), "extension provisioning"))
+        }
+        Command::Operator {
+            command:
+                OperatorCommand::Succession {
+                    config,
+                    space,
+                    vote,
+                },
+        } => {
+            let result = match carried_files(vote, "vote") {
+                Ok(votes) => rtkd_core::succession::operator(config, *space, &votes)
+                    .await
+                    .map_err(LocalRefusal::from),
+                Err(_) => Err(LocalRefusal(
+                    Outcome::Malformed,
+                    Some(
+                        "Ask each person for their JSON file from rtk space successors after confirming.",
+                    ),
+                )),
+            };
+            Some((result, "succession"))
         }
         Command::Operator { command } => {
             let state = cli.state_dir.clone();

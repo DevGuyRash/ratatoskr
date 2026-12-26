@@ -65,6 +65,9 @@ pub struct EndpointRuntime {
     /// The org's root and authority key, where they replaced those it was founded with (§18.6).
     replaced: Option<Arc<crate::org_root::Reissue>>,
     broker: Arc<Mutex<Option<BrokerSession>>>,
+    /// Only a voted successor can be contacted, at the provisioned address.
+    successors:
+        Arc<Mutex<std::collections::BTreeMap<rtk_types::SpaceId, Arc<rtk_sdk::BrokerClient>>>>,
     monitor: Arc<Mutex<Option<crate::monitoring::Monitor>>>,
     /// The source of [`kt_reader`](Self::kt_reader), and the route it was made for.
     kt_reader: Arc<Mutex<Option<(RemoteRoute, rtk_sdk::KtSource)>>>,
@@ -741,6 +744,7 @@ impl EndpointRuntime {
             partners: None,
             replaced: None,
             broker: Arc::new(Mutex::new(session)),
+            successors: Default::default(),
             keystore: None,
             extensions: None,
             #[cfg(feature = "calls")]
@@ -1287,6 +1291,78 @@ impl EndpointRuntime {
             Arc::new(rtk_net::SystemDns::new().map_err(domain)?),
             tls,
         ))
+    }
+
+    /// A ballot is useful only where this daemon can reach the new server
+    /// after losing the old one. The address and TLS roots stay provisioned.
+    pub(crate) fn require_succession_route(&self) -> Result<()> {
+        if load_remote_provision(&self.state_dir)?.is_none() {
+            return Err(Error::absent(
+                "An embedded broker cannot be replaced here. Ask the operator to provision a standalone server and its TLS route before naming a successor.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The transport for this conversation. A scoped session cannot answer
+    /// home requests or make another space use a replacement key.
+    pub(crate) async fn sequencer_for(
+        &self,
+        space: rtk_types::SpaceId,
+    ) -> Result<Arc<rtk_sdk::BrokerClient>> {
+        if self.endpoint.has_successor(space).await.map_err(domain)? {
+            let clients = self.successors.lock().await;
+            return clients.get(&space).cloned().ok_or_else(|| {
+                Error::refused(Outcome::TargetUnavailable,"The replacement has not connected yet. Ask the operator to start it at the original address.")
+            });
+        }
+        self.sequencer().await
+    }
+
+    /// Follow a confirmed vote independently of a home connection. A closed
+    /// daemon recovers the same work from its database at startup (§18.4).
+    pub async fn follow_successors(&self, stop: tokio_util::sync::CancellationToken) {
+        let mut changes = self.endpoint.changes();
+        loop {
+            if let Ok(spaces) = self.endpoint.succession_routes().await {
+                for space in spaces {
+                    if self.successors.lock().await.contains_key(&space) {
+                        continue;
+                    }
+                    let connect = async {
+                        let Some(config) = load_remote_provision(&self.state_dir)? else {
+                            return Ok(());
+                        };
+                        let route = provisioned_route(config, None).await?;
+                        let connector = routed_connector(&route)?;
+                        let client = rtk_sdk::BrokerClient::start_successor(
+                            self.endpoint.clone(),
+                            connector,
+                            space,
+                        );
+                        self.successors.lock().await.insert(space, Arc::new(client));
+                        Ok::<(), Error>(())
+                    };
+                    if let Err(error) = connect.await {
+                        tracing::warn!(%space,outcome=%error.outcome(),"could not open the appointed route");
+                    }
+                }
+            }
+            tokio::select! {
+                ()=stop.cancelled()=>break,
+                _=changes.changed()=>{},
+                ()=tokio::time::sleep(std::time::Duration::from_secs(30))=>{},
+            }
+        }
+        let clients = std::mem::take(&mut *self.successors.lock().await);
+        for client in clients.into_values() {
+            match Arc::try_unwrap(client) {
+                Ok(owned) => owned.close().await,
+                Err(shared) => {
+                    let _ = shared.stop().await;
+                }
+            }
+        }
     }
 
     /// The live authenticated sequencer for domain dispatch and the EffectRunner. Callers
@@ -1934,6 +2010,9 @@ impl EndpointRuntime {
 
     async fn publish_broker_spaces(&self, client: &rtk_sdk::BrokerClient) -> Result<()> {
         for space in self.endpoint.spaces().await.map_err(domain)? {
+            if self.endpoint.has_successor(space).await.map_err(domain)? {
+                continue;
+            }
             match self.endpoint.publish_space(client, space).await {
                 // The space exists there, and this device is no member of it any more: it was
                 // removed while it was away. That holds up no other space.

@@ -637,7 +637,7 @@ async fn dispatch_scoped(
         }
         Report | ReportOffer | ReportDeclare | ReportRecipients | ReportPreserve | ReportList
         | ReportRead => apart(move || reports::dispatch(operation, request, context)),
-        SpaceRecovery | SpaceRecover => {
+        SpaceSuccession | SpaceRecovery | SpaceRecover => {
             apart(move || recovery::dispatch(operation, request, context))
         }
         NoticePost | NoticeCancel | NoticeList | DefectReport | MentionResults | MentionPull

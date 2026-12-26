@@ -1,0 +1,274 @@
+//! People move a direct conversation after losing their broker (PRD §18.4, §19, C3).
+#![cfg(target_os = "linux")]
+#[path = "../../rtk-broker/tests/common/mod.rs"]
+mod common;
+#[path = "support/provisioned.rs"]
+mod provisioned;
+mod support;
+
+use common::{Backend, Env};
+use rtk_api::{
+    dto::{ConfirmRequest, UpRequest, UpResult},
+    ops,
+};
+use serde_json::Value;
+use std::{fs, time::Duration};
+use support::{Daemon, Process, completed};
+
+async fn until(what: &str, mut check: impl AsyncFnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        while !check().await {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}
+
+async fn up(person: &Daemon, remote: &str) -> UpResult {
+    completed(
+        person
+            .call::<ops::Up>(&UpRequest {
+                broker: Some(remote.into()),
+                display_name: None,
+            })
+            .await,
+    )
+}
+
+async fn done(person: &Daemon, args: &[&str]) -> Value {
+    let (_, response) = person.cli(args, None).await;
+    assert_eq!(response["reply"]["status"], "completed", "{response}");
+    response["reply"]["result"].clone()
+}
+
+async fn receives(person: &Daemon, text: &str) {
+    until(text, async || {
+        let (_, reply) = person.cli(&["inbox"], None).await;
+        reply["reply"]["result"]["messages"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["text"] == text))
+    })
+    .await;
+}
+
+async fn approve(
+    person: &Daemon,
+    key: &rtk_crypto::SigningKey,
+    device: rtk_types::DeviceId,
+    space: &str,
+    file: &str,
+    offer: &Value,
+) -> Value {
+    let checked = done(person, &["space", "successors", space, "--offer", file]).await;
+    let candidate = &checked["successors"][0];
+    assert_eq!(candidate["ready_for_approval"], true, "{checked}");
+    assert_eq!(candidate["can_take_over"], false);
+    let (_, asked) = person
+        .cli(
+            &["space", "approve-successor", space, "--offer", file],
+            None,
+        )
+        .await;
+    assert_eq!(asked["reply"]["outcome"], "ceremony-required", "{asked}");
+    let proposal = asked["reply"]["proposal_id"].as_str().unwrap();
+    let (_, shown) = person.cli(&["confirm", proposal], None).await;
+    let words = shown["reply"]["reason"].as_str().unwrap();
+    for id in [&checked["current"], &offer["broker"]] {
+        assert!(words.contains(id.as_str().unwrap()), "{words}");
+    }
+    assert!(words.contains(&format!("through {}", offer["through"])));
+    assert!(words.contains("both journals"));
+    assert!(words.contains("can never take this space back"));
+    let (_, code) = words.rsplit_once("Code: ").unwrap();
+    let (_, shared) = person
+        .cli(&["confirm", proposal, "--code", code], None)
+        .await;
+    assert_eq!(
+        shared["reply"]["outcome"], "separation-required",
+        "{shared}"
+    );
+    assert!(done(person, &["space", "successors", space]).await["vote"].is_null());
+    let proposal = proposal.parse().unwrap();
+    let (_, rendered, yes) = provisioned::confirmed(person, key, device, proposal).await;
+    assert!(words.contains(rendered.trim()));
+    let args = serde_json::to_string(&ConfirmRequest {
+        proposal,
+        confirmation: Some(yes),
+        secret_grants: vec![],
+    })
+    .unwrap();
+    done(person, &["confirm", "--args", &args]).await;
+    let ballot = done(person, &["space", "successors", space]).await;
+    assert!(ballot["vote"].is_string());
+    ballot
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_people_replace_a_dead_server_and_a_closed_daemon_catches_up() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (mut people, mut old, remote) = provisioned::moderated_team(&env, &["", ""], 0).await;
+    let mut b = people.pop().unwrap();
+    let mut a = people.pop().unwrap();
+    let ka = provisioned::device_key(&mut a).await;
+    let kb = provisioned::device_key(&mut b).await;
+    let (owner, other) = (up(&a, &remote).await, up(&b, &remote).await);
+    let (_, unsupported) = a
+        .cli(
+            &["space", "successors", &owner.solo.space.to_string()],
+            None,
+        )
+        .await;
+    assert_eq!(unsupported["reply"]["outcome"], "capability-absent");
+    assert!(
+        unsupported["reply"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("private notebook")
+    );
+    let chat = done(&a, &["dm", &other.principal.to_string()]).await;
+    let space = chat["space"].as_str().unwrap();
+    let list = ["space", "successors", space];
+    until("the peer joined the direct conversation", async || {
+        b.cli(&list, None).await.1["reply"]["result"]["space"] == space
+    })
+    .await;
+    let state = env.path("provisioned-broker");
+    let replacement = state.join("replacement.toml");
+    let address = remote
+        .strip_prefix("wss://")
+        .unwrap()
+        .strip_suffix("/v1/ws")
+        .unwrap();
+    let text = fs::read_to_string(state.join("broker.toml"))
+        .unwrap()
+        .replace("127.0.0.1:0", address)
+        .replace("[state]\n", "[state]\nsuccessor = 2\n");
+    fs::write(
+        &replacement,
+        text.lines()
+            .filter(|line| !line.starts_with("bootstrap_kt"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    let config = replacement.to_str().unwrap();
+    let operator = ["operator", "succession", "--config", config];
+    let (_, key) = a.cli(&operator, None).await;
+    let id = key["broker"].as_str().unwrap();
+    let name = ["space", "successors", space, "--name", id];
+    assert_eq!(
+        b.cli(&name, None).await.1["reply"]["outcome"],
+        "policy-denied"
+    );
+    let named = done(&a, &name).await;
+    assert_eq!(named["successors"][0]["broker"], id);
+    assert_eq!(named["successors"][0]["can_take_over"], false);
+    until("the peer holds the sealed plan", async || {
+        b.cli(&list, None).await.1["reply"]["result"]["successors"][0]["broker"] == id
+    })
+    .await;
+    done(&a, &["send", "--space", space, "--text", "before"]).await;
+    receives(&b, "before").await;
+    done(&b, &["send", "--space", space, "--text", "agreed"]).await;
+    receives(&a, "agreed").await;
+    // Wait for the signed collector, then lose the process and its signing key.
+    let scope = rtk_codec::to_vec(&rtk_proto::Scope::Space(space.parse().unwrap())).unwrap();
+    until("signed audit prefix", async || {
+        let db = rusqlite::Connection::open_with_flags(
+            state.join("audit.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM audit_records WHERE scope=?1)",
+            [&scope],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap()
+    })
+    .await;
+    old.signal(nix::sys::signal::Signal::SIGKILL);
+    assert!(!old.wait().await.success());
+    drop(old);
+    fs::remove_file(state.join("broker.seed")).unwrap();
+    let inspect = [
+        "operator",
+        "succession",
+        "--config",
+        config,
+        "--space",
+        space,
+    ];
+    let audit = state.join("audit.db");
+    let away = state.join("audit.missing");
+    fs::rename(&audit, &away).unwrap();
+    let (_, refusal) = a.cli(&inspect, None).await;
+    assert!(
+        refusal["reply"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("audit.db"),
+        "{refusal}"
+    );
+    fs::rename(&away, &audit).unwrap();
+    let (_, offer) = a.cli(&inspect, None).await;
+    assert_eq!(offer["broker"], id, "{offer}");
+    let file = env.path("offer.json");
+    fs::write(&file, serde_json::to_vec(&offer).unwrap()).unwrap();
+    let file = file.to_str().unwrap();
+    let left = approve(&a, &ka, owner.device, space, file, &offer).await;
+    let right = approve(&b, &kb, other.device, space, file, &offer).await;
+    drop(b.process.take());
+    let (first, second) = (env.path("first.json"), env.path("second.json"));
+    fs::write(&first, serde_json::to_vec(&left).unwrap()).unwrap();
+    fs::write(&second, serde_json::to_vec(&right).unwrap()).unwrap();
+    let (first, second) = (first.to_str().unwrap(), second.to_str().unwrap());
+    let ready = done(
+        &a,
+        &[
+            "space",
+            "successors",
+            space,
+            "--offer",
+            file,
+            "--vote",
+            second,
+        ],
+    )
+    .await;
+    assert_eq!(ready["successors"][0]["can_take_over"], true, "{ready}");
+    let install = |other| {
+        [
+            "operator",
+            "succession",
+            "--config",
+            config,
+            "--vote",
+            first,
+            "--vote",
+            other,
+        ]
+    };
+    assert_eq!(
+        a.cli(&install(first), None).await.1["reply"]["outcome"],
+        "policy-denied"
+    );
+    let (_, installed) = a.cli(&install(second), None).await;
+    assert_eq!(installed["installed"], true, "{installed}");
+    let (_new, addr, mode) =
+        Process::broker(&replacement, &env.path("captures"), None, false).await;
+    assert_eq!(mode, "Serving");
+    assert_eq!(addr.to_string(), address);
+    until("creator follows the installed server", async || {
+        a.cli(&list, None).await.1["reply"]["result"]["current"] == id
+    })
+    .await;
+    done(&a, &["send", "--space", space, "--text", "while closed"]).await;
+    b.restart().await;
+    receives(&b, "while closed").await;
+    assert_eq!(done(&b, &list).await["current"], id);
+    done(&b, &["send", "--space", space, "--text", "back"]).await;
+    receives(&a, "back").await;
+    assert!(!state.join("broker.seed").exists());
+}

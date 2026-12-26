@@ -40,7 +40,7 @@ pub(super) async fn dispatch(
                 return Err(Error::malformed("attachments"));
             }
             if !input.attachments.is_empty() {
-                let blobs = endpoint.sequencer().await?;
+                let blobs = endpoint.sequencer_for(input.space).await?;
                 for attachment in input.attachments {
                     let prepared = match attachment.source {
                         source @ (rtk_api::dto::AttachmentSource::Inline { .. }
@@ -133,11 +133,13 @@ pub(super) async fn dispatch(
                 true => std::time::Duration::from_secs(10),
                 false => std::time::Duration::from_secs(2),
             };
-            let status = endpoint.broker_status().await;
-            let reached = status.is_some_and(|status| status.in_session());
+            let route = endpoint.sequencer_for(input.space).await;
+            let reached = route
+                .as_ref()
+                .is_ok_and(|client| client.status().borrow().in_session());
             if let Ok(id) = &queued_send
                 && (must_hear || reached)
-                && let Ok(client) = endpoint.sequencer().await
+                && let Ok(client) = route
             {
                 match client.wait_accepted(*id, patience).await {
                     Ok(_) => {
@@ -248,7 +250,7 @@ pub(super) async fn dispatch(
             crate::api::completed(operation, input)
         }
         (OperationId::AttachmentRead, Request::AttachmentRead(input)) => {
-            let blobs = endpoint.sequencer().await?;
+            let blobs = endpoint.sequencer_for(input.message.space).await?;
             attachment_read(input, endpoint.endpoint(), blobs.as_ref()).await
         }
         (OperationId::MessageSearch, Request::MessageSearch(input)) => {

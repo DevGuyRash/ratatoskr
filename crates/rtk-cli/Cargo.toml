@@ -30,7 +30,7 @@ rtk-policy.workspace = true
 rtk-proto.workspace = true
 rtk-sdk.workspace = true
 rtk-types.workspace = true
-rtkd-core.workspace = true
+rtkd-core = { workspace = true, features = ["postgres"] }
 clap.workspace = true
 bytes.workspace = true
 http.workspace = true

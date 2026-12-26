@@ -181,3 +181,38 @@ pub struct RecoveryHandover {
     pub to: PrincipalId,
     pub text: String,
 }
+
+/// Naming, inspecting and approving a replacement for an intact direct space (PRD §18.4).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SuccessionRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    /// Replace the entire eligible list. Omit to inspect it.
+    pub name: Option<Vec<String>>,
+    /// Candidate-signed checkpoints and optional votes carried outside the failed service.
+    #[serde(default)]
+    pub offers: Vec<String>,
+    #[serde(default)]
+    pub votes: Vec<String>,
+    #[serde(default)]
+    pub approve: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SuccessorView {
+    pub broker: String,
+    pub ready_for_approval: bool,
+    pub can_take_over: bool,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SuccessionView {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    pub current: String,
+    pub successors: Vec<SuccessorView>,
+    pub vote: Option<String>,
+    pub guidance: String,
+}
