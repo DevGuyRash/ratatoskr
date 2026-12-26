@@ -191,6 +191,7 @@ impl Endpoint {
             identity.credential = own;
             identity.authority = authority;
             ctx.tx.put(kind::SINGLETON, IDENTITY, &identity)?;
+            ctx.tx.delete_prefix(kind::PENDING_REISSUE, &[])?;
             ctx.tx.delete_prefix(kind::ENROLLMENT_TICKET, &[])
         })
         .await

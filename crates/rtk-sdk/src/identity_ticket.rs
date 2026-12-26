@@ -170,15 +170,14 @@ impl Endpoint {
         custody: KeyCustody,
         lifetime: Option<DurationMs>,
     ) -> Result<TicketGrant> {
-        self.run(move |ctx| issue(ctx, recipient, principal_kind, custody, lifetime))
+        self.run(move |ctx| issue(ctx, recipient, principal_kind, custody, lifetime, None))
             .await
     }
 
-    /// At `previous`'s org identity authority, once its re-identification procedure re-issued
-    /// that principal (§4.6): the ticket the new principal that takes its place enrolls with,
-    /// bound to `announcement`, the re-issuance journaled for `previous`. It redeems only once
-    /// that announcement's objection window closed without a veto, so it lasts that window and
-    /// a day.
+    /// Reserve the replacement and its sealed ticket before submitting the §4.6
+    /// re-issuance. A repeat by the same recipient retrieves that grant, or renews
+    /// its expired ticket for the same principal. Submit only the announcement
+    /// returned by [`Self::reissued_by`], which may predate this call.
     pub async fn issue_reissue_ticket(
         &self,
         recipient: X25519Public,
@@ -188,23 +187,100 @@ impl Endpoint {
         announcement: Signed<rtk_identity::RecoveryAnnouncement>,
     ) -> Result<TicketGrant> {
         self.run(move |ctx| {
+            use rtk_identity::{RecoveryEventKind, RecoveryState};
             if announcement.statement.principal != previous
-                || announcement.statement.kind != rtk_identity::RecoveryEventKind::IdentityReissued
+                || announcement.statement.kind != RecoveryEventKind::IdentityReissued
+                || announcement.statement.device.is_some()
             {
                 return Err(Outcome::Malformed.into());
             }
-            let lifetime = DurationMs::from_millis(
-                rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW
-                    .as_millis()
-                    .saturating_add(rtk_types::defaults::TICKET_LIFETIME.as_millis()),
-            );
-            let grant = issue(ctx, recipient, principal_kind, custody, Some(lifetime))?;
+            let trust = &ctx.inner.trust;
+            if crate::departure::expelled(ctx.tx, trust, ctx.now, previous)? {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            let pending = ctx
+                .tx
+                .get::<PendingReissue>(kind::PENDING_REISSUE, previous.as_bytes())?;
+            let mut replacement = None;
+            let mut original = announcement;
+            let mut acknowledged = false;
+            if let Some(pending) = &pending {
+                let ticket = &pending.grant.ticket;
+                if pending.recipient != recipient
+                    || pending.kind != principal_kind
+                    || ticket.custody != custody
+                    || !ctx.tx.exists(kind::ENROLLMENT_TICKET, &ticket.id.0)?
+                    || ctx.tx.exists(kind::TICKET_REDEEMED, &ticket.id.0)?
+                {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                let (owner, held) = reissue_for(ctx, ticket.id)?.ok_or_else(not_usable)?;
+                if owner != previous {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                original = held;
+                replacement = Some(ticket.principal.ok_or_else(not_usable)?);
+            }
+            // A terminal identity permits only delivery of the replacement
+            // authorized by this exact event. No second window or new recipient.
+            for record in
+                crate::identity_journal::held_recoveries(ctx.tx, trust, ctx.now, previous)?
+            {
+                if record.announcement == original && replacement.is_some() {
+                    if !matches!(
+                        record.state,
+                        RecoveryState::WindowOpen { .. } | RecoveryState::Applied { .. }
+                    ) {
+                        return Err(Outcome::PolicyDenied.into());
+                    }
+                    acknowledged = true;
+                } else if record.announcement.statement.kind == RecoveryEventKind::IdentityReissued
+                    && record.announcement.statement.device.is_none()
+                    && matches!(
+                        record.state,
+                        RecoveryState::WindowOpen { .. } | RecoveryState::Applied { .. }
+                    )
+                {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+            }
+            if let Some(pending) = pending {
+                let ticket = &pending.grant.ticket;
+                if ctx.now < ticket.expiry {
+                    return Ok(pending.grant);
+                }
+                ctx.tx.delete(kind::ENROLLMENT_TICKET, &ticket.id.0)?;
+                ctx.tx.delete(kind::REISSUE_TICKET, &ticket.id.0)?;
+            }
+            let mut lifetime = rtk_types::defaults::TICKET_LIFETIME;
+            if !acknowledged {
+                lifetime = DurationMs::from_millis(
+                    rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW
+                        .as_millis()
+                        .saturating_add(lifetime.as_millis()),
+                );
+            }
+            let grant = issue(
+                ctx,
+                recipient,
+                principal_kind,
+                custody,
+                Some(lifetime),
+                replacement,
+            )?;
             ctx.tx.put(
                 kind::REISSUE_TICKET,
                 &grant.ticket.id.0,
-                &(previous, announcement),
+                &(previous, original),
             )?;
-            Ok(grant)
+            let pending = PendingReissue {
+                recipient,
+                kind: principal_kind,
+                grant,
+            };
+            ctx.tx
+                .put(kind::PENDING_REISSUE, previous.as_bytes(), &pending)?;
+            Ok(pending.grant)
         })
         .await
     }
@@ -214,9 +290,35 @@ impl Endpoint {
         &self,
         ticket: EnrollmentTicketId,
     ) -> Result<Option<(PrincipalId, Signed<rtk_identity::RecoveryAnnouncement>)>> {
-        self.run(move |ctx| ctx.tx.get(kind::REISSUE_TICKET, &ticket.0))
-            .await
+        self.run(move |ctx| reissue_for(ctx, ticket)).await
     }
+}
+
+/// A bearer token sealed to the operator's key, never the token itself.
+#[derive(Serialize, Deserialize)]
+struct PendingReissue {
+    recipient: X25519Public,
+    kind: PrincipalKind,
+    grant: TicketGrant,
+}
+
+fn reissue_for(
+    ctx: &Ctx<'_>,
+    ticket: EnrollmentTicketId,
+) -> Result<Option<(PrincipalId, Signed<rtk_identity::RecoveryAnnouncement>)>> {
+    ctx.tx.get(kind::REISSUE_TICKET, &ticket.0)
+}
+
+fn forget_grant(ctx: &Ctx<'_>, ticket: EnrollmentTicketId) -> Result<()> {
+    if let Some((previous, _)) = reissue_for(ctx, ticket)?
+        && let Some(pending) = ctx
+            .tx
+            .get::<PendingReissue>(kind::PENDING_REISSUE, previous.as_bytes())?
+        && pending.grant.ticket.id == ticket
+    {
+        ctx.tx.delete(kind::PENDING_REISSUE, previous.as_bytes())?;
+    }
+    Ok(())
 }
 
 /// Issue a ticket for a new principal of this endpoint's org, its bearer token sealed to
@@ -227,8 +329,10 @@ fn issue(
     principal_kind: PrincipalKind,
     custody: KeyCustody,
     lifetime: Option<DurationMs>,
+    replacement: Option<PrincipalId>,
 ) -> Result<TicketGrant> {
-    let (ticket, token, claim_key) = issue_bearer(ctx, principal_kind, custody, lifetime)?;
+    let (ticket, token, claim_key) =
+        issue_for(ctx, principal_kind, custody, lifetime, replacement)?;
     let sealed_token = rtk_crypto::hpke_seal(
         &recipient,
         rtk_identity::TICKET_GRANT_CONTEXT,
@@ -250,6 +354,16 @@ pub(crate) fn issue_bearer(
     custody: KeyCustody,
     lifetime: Option<DurationMs>,
 ) -> Result<(EnrollmentTicket, EnrollmentToken, X25519Public)> {
+    issue_for(ctx, principal_kind, custody, lifetime, None)
+}
+
+fn issue_for(
+    ctx: &mut Ctx<'_>,
+    principal_kind: PrincipalKind,
+    custody: KeyCustody,
+    lifetime: Option<DurationMs>,
+    replacement: Option<PrincipalId>,
+) -> Result<(EnrollmentTicket, EnrollmentToken, X25519Public)> {
     let identity = ctx.identity()?;
     // A service is always operated by somebody, and nobody else is: the credential's kind follows
     // from the custody when the ticket is redeemed.
@@ -263,7 +377,7 @@ pub(crate) fn issue_bearer(
         }
         _ => return Err(Outcome::PolicyDenied.into()),
     };
-    let principal = PrincipalId::from_bytes(ctx.random::<16>());
+    let principal = replacement.unwrap_or_else(|| PrincipalId::from_bytes(ctx.random::<16>()));
     let (ticket, token) = EnrollmentTicket::issue(
         TicketIssuer::Principal(identity.certificate.statement.principal),
         identity.credential.statement.org,
@@ -312,12 +426,7 @@ pub(crate) fn enrollable(
         .ok_or_else(not_usable)?;
     // A re-issuance takes effect only after its objection window closed without a veto
     // from a surviving device or the recovery signer of the principal it replaces (§4.6).
-    if let Some((previous, announcement)) =
-        ctx.tx
-            .get::<(PrincipalId, Signed<rtk_identity::RecoveryAnnouncement>)>(
-                kind::REISSUE_TICKET,
-                &id.0,
-            )?
+    if let Some((previous, announcement)) = reissue_for(ctx, id)?
         && !matches!(
             crate::identity_journal::recovery_state(
                 ctx.tx,
@@ -542,6 +651,7 @@ impl Endpoint {
             if crate::link_enroll::in_use(ctx, id)? {
                 return Err(Outcome::CasConflict.into());
             }
+            forget_grant(ctx, id)?;
             ctx.tx.delete(kind::ENROLLMENT_TICKET, &id.0)?;
             Ok(None)
         })
@@ -646,6 +756,7 @@ impl Endpoint {
                 authority: identity.authority,
                 facts: rtk_codec::to_vec(&facts)?,
             };
+            forget_grant(ctx, id)?;
             ctx.tx.put(kind::ENROLLMENT_TICKET, &id.0, &ticket)?;
             ctx.tx
                 .put(kind::TICKET_REDEEMED, &id.0, &(digest, approval.clone()))?;

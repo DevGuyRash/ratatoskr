@@ -463,7 +463,7 @@ async fn without_unannounced(
 
 /// This daemon as `principal`'s org identity authority: its authority key, its sequencer
 /// session and its access to the principal's journal, which it has read up to now.
-async fn authority_for(
+async fn synced_authority(
     runtime: &EndpointRuntime,
     principal: rtk_types::PrincipalId,
 ) -> Result<(SigningKey, Arc<BrokerClient>, AuthorityAccess)> {
@@ -479,6 +479,15 @@ async fn authority_for(
             .await
             .map_err(domain)?;
     }
+    Ok((authority, client, access))
+}
+
+async fn authority_for(
+    runtime: &EndpointRuntime,
+    principal: rtk_types::PrincipalId,
+) -> Result<(SigningKey, Arc<BrokerClient>, AuthorityAccess)> {
+    let (authority, client, access) = synced_authority(runtime, principal).await?;
+    let endpoint = runtime.endpoint();
     // A principal its org expelled, or that a new one replaced: nothing is done for it any more.
     if endpoint.identity_ended(principal).await.map_err(domain)? {
         return Err(Error::refused(
@@ -489,10 +498,9 @@ async fn authority_for(
     Ok((authority, client, access))
 }
 
-/// The proposal a recovery event journaled for `principal` is shown and vetoed under.
+/// The proposal a journaled recovery event is shown and vetoed under.
 async fn recovery_proposal(
     endpoint: &Endpoint,
-    principal: rtk_types::PrincipalId,
     notice: &rtk_sdk::IdentityNotice,
 ) -> Result<Option<ProposalId>> {
     let Ok(Some(rtk_identity::IdentityEvent::Record(rtk_identity::IdentityRecord::Recovery {
@@ -502,13 +510,21 @@ async fn recovery_proposal(
     else {
         return Ok(None);
     };
+    announcement_proposal(endpoint, &announcement).await
+}
+
+async fn announcement_proposal(
+    endpoint: &Endpoint,
+    announcement: &Signed<rtk_identity::RecoveryAnnouncement>,
+) -> Result<Option<ProposalId>> {
+    let principal = announcement.statement.principal;
     Ok(endpoint
         .identity_events(principal)
         .await
         .map_err(domain)?
         .recoveries
         .into_iter()
-        .find(|record| record.announcement == announcement && record.event.is_some())
+        .find(|record| &record.announcement == announcement && record.event.is_some())
         .and_then(|record| record.event)
         .and_then(|event| event.digest().ok())
         .map(|digest| rtk_sdk::proposal_id(&digest)))
@@ -598,12 +614,24 @@ async fn reissued(
         }
     }
     let principal = approval.credential.statement.principal_id;
+    // Publication read this principal's journal. A repeated redemption must
+    // not mark the same device a second time and start its window over.
+    let device = approval.certificate.statement.device;
+    let state = endpoint.identity_events(principal).await.map_err(domain)?;
+    if state.recoveries.iter().any(|record| {
+        record.event.is_some()
+            && record.announcement.statement.kind
+                == rtk_identity::RecoveryEventKind::IdentityReissued
+            && record.announcement.statement.device == Some(device)
+    }) {
+        return Ok(());
+    }
     let record = authority_announcement(
         endpoint,
         authority,
         principal,
         rtk_identity::RecoveryEventKind::IdentityReissued,
-        Some(approval.certificate.statement.device),
+        Some(device),
         None,
     )
     .await?;
@@ -2137,7 +2165,7 @@ pub(crate) async fn enroll_link(
             completed(
                 operation,
                 EnrollmentResult {
-                    proposal: recovery_proposal(endpoint, principal, &notice).await?,
+                    proposal: recovery_proposal(endpoint, &notice).await?,
                     ..result(runtime)
                 },
             )
@@ -2200,8 +2228,10 @@ pub(crate) async fn enroll_link(
                 return Err(Error::denied("re-issue of the authority's own principal"));
             }
             let (kind, custody) = ticket_principal(kind)?;
-            let (authority, client, access) = authority_for(runtime, principal).await?;
-            let record = authority_announcement(
+            // The original identity may have ended while the grant was in transit.
+            // The SDK checks that only the same authorized replacement can continue.
+            let (authority, client, access) = synced_authority(runtime, principal).await?;
+            let mut record = authority_announcement(
                 endpoint,
                 &authority,
                 principal,
@@ -2210,28 +2240,43 @@ pub(crate) async fn enroll_link(
                 None,
             )
             .await?;
-            let rtk_identity::IdentityRecord::Recovery { announcement, .. } = &record else {
+            let rtk_identity::IdentityRecord::Recovery { announcement, .. } = &mut record else {
                 return Err(Error::malformed("re-issuance announcement"));
             };
-            let announcement = announcement.clone();
-            let notice = endpoint
-                .authority_submit(&client, access, record)
-                .await
-                .map_err(domain)?;
             let grant = endpoint
                 .issue_reissue_ticket(
                     rtk_crypto::X25519Public::from_bytes(recipient),
                     kind,
                     custody,
                     principal,
-                    announcement,
+                    announcement.clone(),
                 )
                 .await
                 .map_err(domain)?;
+            let (_, original) = endpoint
+                .reissued_by(grant.ticket.id)
+                .await
+                .map_err(domain)?
+                .ok_or_else(|| Error::denied("retired re-issuance ticket"))?;
+            let proposal = match announcement_proposal(endpoint, &original).await? {
+                Some(id) => id,
+                None => {
+                    *announcement = original;
+                    let notice = endpoint
+                        .authority_submit(&client, access, record)
+                        .await
+                        .map_err(domain)?;
+                    rtk_env::failpoint!(&format!("reissue.submitted.{principal}"))
+                        .map_err(domain)?;
+                    recovery_proposal(endpoint, &notice)
+                        .await?
+                        .ok_or_else(|| Error::denied("unverified re-issuance"))?
+                }
+            };
             completed(
                 operation,
                 EnrollmentResult {
-                    proposal: recovery_proposal(endpoint, principal, &notice).await?,
+                    proposal: Some(proposal),
                     ticket: Some(artifact(&grant, "enrollment ticket")?),
                     ..result(runtime)
                 },

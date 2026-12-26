@@ -1023,6 +1023,15 @@ async fn a_re_issuance_waits_out_its_window_and_a_surviving_device_vetoes_it() {
         a.call::<ops::Enroll>(&redeem()).await,
         Outcome::PolicyDenied,
     );
+    reported(
+        a.call::<ops::Enroll>(&enroll(EnrollLink::Reissue {
+            principal,
+            recipient: operator.public_key().to_bytes(),
+            kind: TicketPrincipal::Agent,
+        }))
+        .await,
+        Outcome::PolicyDenied,
+    );
     assert!(!kt_devices(&f, principal).await.is_empty());
     d.close().await;
     a.close().await;

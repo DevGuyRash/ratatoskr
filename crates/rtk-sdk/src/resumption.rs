@@ -21,7 +21,11 @@ impl Endpoint {
     /// learns of them.
     pub async fn resume_from_copy(&self, logged: BTreeSet<PrincipalId>) -> Result<usize> {
         self.run_changed(move |ctx| {
-            for ticket in [kind::ENROLLMENT_TICKET, kind::REISSUE_TICKET] {
+            for ticket in [
+                kind::ENROLLMENT_TICKET,
+                kind::REISSUE_TICKET,
+                kind::PENDING_REISSUE,
+            ] {
                 ctx.tx.delete_prefix(ticket, &[])?;
             }
             let mut unmet = 0;
