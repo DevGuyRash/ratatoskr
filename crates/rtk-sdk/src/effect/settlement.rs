@@ -77,8 +77,9 @@ pub struct Shown {
 }
 
 impl EffectRunner {
-    /// The permit of this device's own attempt, to ask by its external key how it ended. None where
-    /// there is nothing to ask or no answer could settle it here: the attempt runs or is settled, a
+    /// The permit of this device's attempt (or an adopted extension attempt), to ask
+    /// by its external key how it ended. An extension may need the response
+    /// even after settlement. None where no answer is needed or allowed, a
     /// later one is known, the evidence has or may have a gap, a person decides, or this principal
     /// does not hold `reconcile`.
     pub async fn open_question(
@@ -90,7 +91,9 @@ impl EffectRunner {
         let Ok(_guard) = self.effect_lock(space, request).try_lock_owned() else {
             return Ok(None);
         };
-        self.question(client, space, request).await
+        self.question(client, space, request)
+            .await
+            .map(|q| q.map(|(permit, _)| permit))
     }
 
     /// Settle the attempt `asked` was given out for as `shown`. Says whether it did: not where the
@@ -103,11 +106,13 @@ impl EffectRunner {
     ) -> Result<bool> {
         let (space, request) = (asked.space, asked.request);
         let _guard = self.lock(space, request).await;
-        let same = self
-            .question(client, space, request)
-            .await?
-            .is_some_and(|now| now.attempt == asked.attempt && now.ext_key == asked.ext_key);
-        if !same {
+        let Some((now, settled)) = self.question(client, space, request).await? else {
+            return Ok(false);
+        };
+        if now.attempt != asked.attempt
+            || now.ext_key != asked.ext_key
+            || settled.is_some_and(|decision| decision != shown.resolution)
+        {
             return Ok(false);
         }
         let mut log = self.log(space, request).await?;
@@ -138,6 +143,11 @@ impl EffectRunner {
             // First, so that whoever reads the effect as done finds what it returned.
             log.response = Some(response);
             self.save(&mut log).await?;
+        }
+        // The original decision stands. Recording a second resolution could
+        // advance the attempt epoch twice for a single confirmed absence.
+        if settled.is_some() {
+            return Ok(true);
         }
         self.settle(
             client,
@@ -174,7 +184,7 @@ impl EffectRunner {
         client: &BrokerClient,
         space: SpaceId,
         request: RequestId,
-    ) -> Result<Option<EffectPermit>> {
+    ) -> Result<Option<(EffectPermit, Option<Resolution>)>> {
         let Some(log) = self.held_log(space, request).await? else {
             return Ok(None);
         };
@@ -195,22 +205,22 @@ impl EffectRunner {
                 let log = log.clone();
                 move |ctx| {
                     Ok(holds_reconcile(ctx, space)?
-                        && matches!(
-                            local_standing(ctx, &log, false)?,
-                            Standing::Unknown { gap: false }
-                        ))
+                        && (log.extension.is_some()
+                            || matches!(
+                                local_standing(ctx, &log, false)?,
+                                Standing::Unknown { gap: false }
+                            )))
                 }
             })
             .await?;
-        // The journal is read last: it is the one step that asks the broker.
+        // Refresh the journal before accepting a settlement or a fresh answer.
         if !open || !client.evidence_is_whole(space, request).await {
             return Ok(None);
         }
-        let for_a_person = self
-            .endpoint
-            .run(move |ctx| needs_person(ctx, space, request, Some(attempt)))
-            .await?;
-        if log.extension.is_some() {
+        let settled = if log.extension.is_some() {
+            if log.result.is_some() || log.evidence_gap || self.endpoint.broker_regressed() {
+                return Ok(None);
+            }
             let held = self.request_record(space, request).await?;
             if held.result.is_some()
                 || !held.claim.is_some_and(|claim| {
@@ -229,11 +239,33 @@ impl EffectRunner {
             {
                 return Ok(None);
             }
-        }
-        if for_a_person {
+            self.endpoint
+                .run(move |ctx| recovered_decision(ctx, space, request, attempt))
+                .await?
+        } else {
+            None
+        };
+        if settled.is_none()
+            && self
+                .endpoint
+                .run({
+                    let log = log.clone();
+                    move |ctx| {
+                        Ok(needs_person(ctx, space, request, Some(attempt))?
+                            || !matches!(
+                                local_standing(ctx, &log, false)?,
+                                Standing::Unknown { gap: false }
+                            ))
+                    }
+                })
+                .await?
+        {
             return Ok(None);
         }
-        self.permit_by_key(&log, attempt).await
+        Ok(self
+            .permit_by_key(&log, attempt)
+            .await?
+            .map(|permit| (permit, settled)))
     }
 
     /// The permit of this device's own latest attempt, whatever was recorded or decided about it,
@@ -317,7 +349,8 @@ impl EffectRunner {
             .endpoint
             .run(move |ctx| {
                 if !holds_reconcile(ctx, space)?
-                    || needs_person(ctx, space, request, Some(attempt))?
+                    || (needs_person(ctx, space, request, Some(attempt))?
+                        && recovered_decision(ctx, space, request, attempt)?.is_none())
                 {
                     return Ok(None);
                 }
@@ -339,8 +372,15 @@ impl EffectRunner {
                     return Ok(None);
                 }
                 let own = read_log(ctx, &log_key(space, request))?
-                    .filter(|log| log.record.as_ref() == Some(&record))
-                    .and_then(|log| log.extension.map(|c| c.destination));
+                    .filter(|log| log.record.as_ref() == Some(&record));
+                // A restart invalidates the previous replay. Once refreshed,
+                // a matching saved response is enough for the result pass.
+                if let Some(log) = &own
+                    && extension_status(ctx, log)?.is_some()
+                {
+                    return Ok(None);
+                }
+                let own = own.and_then(|log| log.extension.map(|c| c.destination));
                 let Some(destination) = own.or(ctx
                     .tx
                     .get::<[u8; 32]>(EXTENSION_TARGET, &target_key(space, r.executor, attempt))?)
@@ -417,7 +457,9 @@ impl EffectRunner {
                 })
                 .await?;
         }
-        self.question(client, space, request).await
+        self.question(client, space, request)
+            .await
+            .map(|q| q.map(|(permit, _)| permit))
     }
 
     /// PB5 has its own recovery pass. A settled effect has already disappeared from
@@ -463,15 +505,15 @@ impl EffectRunner {
         request: RequestId,
     ) -> Result<()> {
         let held = self.request_record(space, request).await?;
+        if self.endpoint.broker_regressed() || held.result.is_some() || held.history_only {
+            return Ok(());
+        }
         let Some(claim) = held
             .claim
             .filter(|claim| claim.device == self.endpoint.device())
         else {
             return Err(Outcome::Fenced.into());
         };
-        if self.endpoint.broker_regressed() || held.result.is_some() || held.history_only {
-            return Ok(());
-        }
         if claim.expires() <= self.endpoint.now() {
             self.claim(
                 client,
@@ -570,7 +612,7 @@ impl EffectRunner {
     }
 }
 
-fn extension_status(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<Option<ResultStatus>> {
+pub(super) fn extension_status(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<Option<ResultStatus>> {
     let (Some(contract), Some(record)) = (&log.extension, &log.record) else {
         return Ok(None);
     };
@@ -580,7 +622,12 @@ fn extension_status(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<Option<ResultStat
             .into_iter()
             .filter(|r| r.attempt_id == record.statement.attempt_id)
             .max_by_key(|r| r.time);
-        if !decision.is_some_and(|r| r.reconciler == ctx.inner.device && r.resolution == shown) {
+        let local =
+            decision.is_some_and(|r| r.reconciler == ctx.inner.device && r.resolution == shown);
+        if !local
+            && recovered_decision(ctx, log.space, log.request, record.statement.attempt_id)?
+                != Some(shown)
+        {
             return Ok(None);
         }
         return Ok(match shown {
@@ -590,7 +637,10 @@ fn extension_status(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<Option<ResultStat
         });
     }
     Ok(match &log.outcome {
-        Some(outcome) if outcome.statement.attempt_id == record.statement.attempt_id => {
+        Some(outcome)
+            if log.response.is_some()
+                && outcome.statement.attempt_id == record.statement.attempt_id =>
+        {
             match outcome.statement.status {
                 OutcomeStatus::Done => Some(ResultStatus::Completed),
                 OutcomeStatus::FailedDefinite => Some(ResultStatus::Failed(Outcome::Failed)),
@@ -599,4 +649,54 @@ fn extension_status(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<Option<ResultStat
         }
         _ => None,
     })
+}
+
+/// Only recover an answer that agrees with a decision in the current signed
+/// replay. A sealed resolution alone cannot authorize this path.
+fn recovered_decision(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    attempt: AttemptId,
+) -> Result<Option<Resolution>> {
+    if crate::rejoin::resync_held(ctx.tx, space)? || !crate::evidence::holds(ctx, space, attempt)? {
+        return Ok(None);
+    }
+    let Some(decision) = crate::evidence::settlement(ctx, space, attempt)? else {
+        return Ok(None);
+    };
+    if decision == Resolution::Abandoned
+        || ctx
+            .tx
+            .scan::<ReconciliationRecord>(FORMER_DECISION, &log_key(space, request))?
+            .iter()
+            .any(|(_, r)| {
+                r.attempt_id == attempt
+                    || r.attempt_id == NO_ATTEMPT
+                    || r.resolution != Resolution::ConfirmedNotDone
+            })
+    {
+        return Ok(None);
+    }
+    let effect = crate::outbound::effect_id(ctx.tx, space, request)?;
+    for r in resolutions(ctx, space, request)? {
+        if r.effect_id != effect
+            || (r.attempt_id == attempt && r.resolution != decision)
+            || (r.attempt_id != attempt && r.resolution != Resolution::ConfirmedNotDone)
+        {
+            return Ok(None);
+        }
+    }
+    if let Some(outcome) = ctx.tx.get::<Signed<OutcomeRecord>>(
+        crate::evidence::OUTCOME,
+        &crate::evidence::outcome_key(space, attempt),
+    )? && (outcome.statement.request_id != request
+        || outcome.statement.effect_id != effect
+        || outcome.statement.status == OutcomeStatus::FailedDefinite
+        || (outcome.statement.status == OutcomeStatus::Done
+            && decision != Resolution::ConfirmedDone))
+    {
+        return Ok(None);
+    }
+    Ok(Some(decision))
 }

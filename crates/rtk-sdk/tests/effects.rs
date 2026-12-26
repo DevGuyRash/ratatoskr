@@ -4738,6 +4738,15 @@ async fn an_unknown_effect_is_settled_by_its_own_key_and_never_called_again() {
 /// when the replacement answers. Neither a restart nor an extra pass repeats it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replacement_finishes_an_extension_for_an_offline_requester() {
+    extension_handover(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_different_device_delivers_after_the_settler_is_lost_and_returns() {
+    extension_handover(true).await;
+}
+
+async fn extension_handover(lost_after_settlement: bool) {
     use rtk_sdk::{ExternalSystem, RoleMutation, RoleWrite};
     struct Extension(HttpSystem, String);
     impl ExternalSystem for Extension {
@@ -4776,7 +4785,7 @@ async fn a_replacement_finishes_an_extension_for_an_offline_requester() {
                 expected: Generation(0),
                 rights: [Right::new("reconcile").unwrap()].into(),
                 constraints: BTreeSet::new(),
-                holders: [t.carol.principal].into(),
+                holders: [t.bob.principal, t.carol.principal].into(),
                 parents: Vec::new(),
                 expires: None,
                 reason: "finish interrupted requests".into(),
@@ -4820,6 +4829,35 @@ async fn a_replacement_finishes_an_extension_for_an_offline_requester() {
     failpoints::remove("executor.pb3");
     assert!(interrupted.is_err());
     assert_eq!(fake.counts().performed, 1);
+    t.broker.serve_evidence();
+    if lost_after_settlement {
+        let permit = bob
+            .open_extension_question(&t.b, space, request, &prefix, DurationMs::from_days(30))
+            .await
+            .unwrap()
+            .unwrap();
+        let rtk_sdk::LookupAnswer::Found(response) = system.lookup(&permit).await else {
+            panic!("the first holder finds its charge")
+        };
+        assert!(
+            bob.settle_shown(
+                &t.b,
+                &permit,
+                rtk_sdk::Shown {
+                    resolution: Resolution::ConfirmedDone,
+                    response: Some(response),
+                    note: String::new(),
+                }
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(
+            bob.pending_extension_results().await.unwrap(),
+            [(space, request)]
+        );
+    }
+    drop(bob);
     t.b.close().await;
     let replacement = EffectRunner::new(t.carol.endpoint.clone());
     let before_takeover = t
@@ -4843,7 +4881,6 @@ async fn a_replacement_finishes_an_extension_for_an_offline_requester() {
             .len(),
         1
     );
-    t.broker.serve_evidence();
     let retention = DurationMs::from_days(30);
     assert!(
         replacement
@@ -4854,6 +4891,28 @@ async fn a_replacement_finishes_an_extension_for_an_offline_requester() {
     );
     t.clock.advance(DurationMs::from_mins(11));
     t.carol.endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
+    if lost_after_settlement {
+        t.c.synchronize_evidence(space).await.unwrap();
+        assert!(
+            t.carol
+                .endpoint
+                .unknown_effects(None)
+                .await
+                .unwrap()
+                .effects
+                .is_empty()
+        );
+        let candidates = t.carol.endpoint.extension_questions().await.unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].request, request);
+        assert!(
+            replacement
+                .pending_extension_results()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
     assert_eq!(
         replacement
             .open_extension_question(&t.c, space, request, "https://other.invalid/", retention)
@@ -4872,6 +4931,30 @@ async fn a_replacement_finishes_an_extension_for_an_offline_requester() {
         panic!("the original key finds the charge")
     };
     assert_eq!(response.body, br#"{"outcome":1}"#);
+    if lost_after_settlement {
+        assert!(
+            !replacement
+                .settle_shown(
+                    &t.c,
+                    &permit,
+                    rtk_sdk::Shown {
+                        resolution: Resolution::ConfirmedNotDone,
+                        response: None,
+                        note: String::new(),
+                    }
+                )
+                .await
+                .unwrap(),
+            "a contradictory lookup cannot replace the settlement"
+        );
+        assert!(
+            replacement
+                .pending_extension_results()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
     assert!(
         replacement
             .settle_shown(
@@ -4886,12 +4969,41 @@ async fn a_replacement_finishes_an_extension_for_an_offline_requester() {
             .await
             .unwrap()
     );
+    assert_eq!(
+        replacement
+            .done_response(space, request)
+            .await
+            .unwrap()
+            .unwrap()
+            .body,
+        br#"{"outcome":1}"#
+    );
     drop(replacement);
     t.c.close().await;
     t.carol.reopen(&t.pki).await;
     let c = BrokerClient::start(t.carol.endpoint.clone(), t.broker.connector());
     c.connected(WAIT).await.unwrap();
     let replacement = EffectRunner::new(t.carol.endpoint.clone());
+    if lost_after_settlement {
+        // The restart discards replay completeness. Rediscovery refreshes it
+        // without asking the external system for the same response again.
+        if !t
+            .carol
+            .endpoint
+            .extension_questions()
+            .await
+            .unwrap()
+            .is_empty()
+        {
+            assert!(
+                replacement
+                    .open_extension_question(&c, space, request, &prefix, retention)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
     assert_eq!(
         replacement.pending_extension_results().await.unwrap(),
         [(space, request)]
@@ -4948,13 +5060,70 @@ async fn a_replacement_finishes_an_extension_for_an_offline_requester() {
             .unwrap()
             .result
     );
+    if lost_after_settlement {
+        t.bob.endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
+        t.bob.reopen(&t.pki).await;
+        let b = BrokerClient::start(t.bob.endpoint.clone(), t.broker.connector());
+        b.connected(WAIT).await.unwrap();
+        eventually(&t.bob.endpoint, || async {
+            t.bob
+                .endpoint
+                .request_snapshot(space, request)
+                .await
+                .unwrap()
+                .unwrap()
+                .result
+                == result
+        })
+        .await;
+        let returned = EffectRunner::new(t.bob.endpoint.clone());
+        returned
+            .finish_extension_result(&b, space, request)
+            .await
+            .unwrap();
+        assert!(
+            returned
+                .pending_extension_results()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            t.bob
+                .endpoint
+                .extension_questions()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            returned
+                .open_extension_question(&b, space, request, &prefix, retention)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let entries = t.broker.evidence_entries(space).await;
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| matches!(
+                    rtk_broker::endpoint_evidence::evidence_event(entry).unwrap(),
+                    Some(rtk_proto::EvidenceEvent::Reconciliation(_))
+                ))
+                .count(),
+            1,
+            "the replacement must not settle the same attempt again"
+        );
+        b.close().await;
+    }
     assert_eq!(
         (
             fake.counts().requests,
             fake.counts().performed,
             fake.counts().lookups
         ),
-        (1, 1, 1)
+        (1, 1, if lost_after_settlement { 2 } else { 1 })
     );
     assert_eq!(
         t.broker
