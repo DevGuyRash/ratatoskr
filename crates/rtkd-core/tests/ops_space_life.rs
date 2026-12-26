@@ -382,6 +382,7 @@ async fn a_message_burns_once_every_recipient_acknowledged_it() {
                 .call::<ops::Ack>(&AckRequest {
                     message,
                     acted_upon: false,
+                    preserve_for_report: None,
                 })
                 .await,
             Outcome::DurablyQueued,
@@ -793,7 +794,10 @@ async fn a_forced_close_deletes_the_inputs_before_anybody_reads() {
 async fn a_member_burns_its_own_copy_and_the_floor_holds_it_back() {
     let life = Life::new().await;
     let message = life.send(0, life.message("mine and yours", None)).await;
-    let own = MessageRequest { message };
+    let own = rtk_api::dto::BurnRequest {
+        message,
+        preserve_for_report: None,
+    };
     completed(life.api[1].call::<ops::BurnOwnCopy>(&own).await);
     life.gone(1, message).await;
     assert_eq!(life.find(1, "mine and yours").await, None);
@@ -805,7 +809,10 @@ async fn a_member_burns_its_own_copy_and_the_floor_holds_it_back() {
     let held = life.send(0, life.message("on record", None)).await;
     assert_outcome(
         &life.api[1]
-            .call::<ops::BurnOwnCopy>(&MessageRequest { message: held })
+            .call::<ops::BurnOwnCopy>(&rtk_api::dto::BurnRequest {
+                message: held,
+                preserve_for_report: None,
+            })
             .await,
         Outcome::BurnConflictsRetentionFloor,
     );
@@ -915,6 +922,7 @@ async fn hide_until_floor_is_the_senders_choice_and_hides_without_deleting() {
             .call::<ops::Ack>(&AckRequest {
                 message: acknowledged,
                 acted_upon: false,
+                preserve_for_report: None,
             })
             .await,
         Outcome::DurablyQueued,

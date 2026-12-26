@@ -28,7 +28,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.ack/3"
+    "schema": "cli.json.ack/4"
   },
   "admission.reattest": {
     "operation": "admission.reattest",
@@ -11376,6 +11376,6 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.burn.own_copy/1"
+    "schema": "cli.json.burn.own_copy/2"
   }
 }

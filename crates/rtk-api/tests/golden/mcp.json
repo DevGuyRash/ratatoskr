@@ -10150,6 +10150,13 @@
             },
             "message": {
               "$ref": "#/$defs/MessageRef"
+            },
+            "preserve_for_report": {
+              "description": "Keep a moderator-only report before an acknowledgment that may burn this message (§9.4).",
+              "type": [
+                "boolean",
+                "null"
+              ]
             }
           },
           "required": [
@@ -10191,7 +10198,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.ack/3:request",
+      "$id": "urn:ratatoskr:cli.json.ack/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Record an explicit member acknowledgment, or the claim that the member acted.",
@@ -10203,6 +10210,13 @@
         },
         "message": {
           "$ref": "#/$defs/MessageRef"
+        },
+        "preserve_for_report": {
+          "description": "Keep a moderator-only report before an acknowledgment that may burn this message (§9.4).",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "required": [
@@ -30791,6 +30805,26 @@
     "description": "Delete this endpoint's own copy of a message. Other members keep theirs.",
     "inputSchema": {
       "$defs": {
+        "BurnRequest": {
+          "additionalProperties": false,
+          "description": "Request burn with the canonical authorization; no deletion is claimed by this DTO.",
+          "properties": {
+            "message": {
+              "$ref": "#/$defs/MessageRef"
+            },
+            "preserve_for_report": {
+              "description": "Whether to keep, before the burn, a copy only the space's declared moderator can open, so\nthat the message can still be reported (§9.4). Where that is possible and this is absent,\nnothing burns and the answer asks for it.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "message"
+          ],
+          "type": "object"
+        },
         "HeaderDigest": {
           "pattern": "^header:[a-z2-7]{51}[aq]$",
           "type": "string"
@@ -30814,18 +30848,6 @@
           ],
           "type": "object"
         },
-        "MessageRequest": {
-          "additionalProperties": false,
-          "properties": {
-            "message": {
-              "$ref": "#/$defs/MessageRef"
-            }
-          },
-          "required": [
-            "message"
-          ],
-          "type": "object"
-        },
         "Seq": {
           "format": "uint64",
           "maximum": 18446744073709551615,
@@ -30837,12 +30859,20 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.burn.own_copy/1:request",
+      "$id": "urn:ratatoskr:cli.json.burn.own_copy/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
+      "description": "Request burn with the canonical authorization; no deletion is claimed by this DTO.",
       "properties": {
         "message": {
           "$ref": "#/$defs/MessageRef"
+        },
+        "preserve_for_report": {
+          "description": "Whether to keep, before the burn, a copy only the space's declared moderator can open, so\nthat the message can still be reported (§9.4). Where that is possible and this is absent,\nnothing burns and the answer asks for it.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "required": [

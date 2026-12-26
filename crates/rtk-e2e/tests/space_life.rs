@@ -150,7 +150,10 @@ async fn a_person_closes_a_space_and_it_stays_closed_after_a_crash() {
         rtk::<ops::BurnOwnCopy>(
             &daemon,
             &["burn-own-copy"],
-            &MessageRequest { message: own },
+            &BurnRequest {
+                message: own,
+                preserve_for_report: None,
+            },
         )
         .await,
     );
