@@ -1,5 +1,6 @@
 //! Durable, bounded full-jitter send retries (PRD §10.1). Reconnects retain the attempt count and due time; exhaustion retains the immutable send for late acceptance and reports uncertainty rather than unlinking a possibly accepted sender-chain entry. A later session that reads the space to its end without the send ends the uncertainty, and the same bytes go again: the horizon bounds how long a send is tried unanswered, not how long its machine may be off.
 use crate::endpoint::Ctx;
+use crate::outbox::{self, EntryState};
 use crate::store::Tx;
 use crate::{OutboxId, Result};
 use rtk_delivery::RetryDecision;
@@ -75,6 +76,7 @@ pub(crate) enum Decision {
 /// Decide and, if justified, renew within the admission transaction.
 pub(crate) fn decision(ctx: &Ctx<'_>, entry: &crate::outbox::OutboxEntry, before_read: Option<u64>) -> Result<Decision> {
     let id = entry.id;
+    if settling(ctx.tx, id)? { return Ok(Decision::Wait); }
     let Some(retry) = current(ctx, id)? else { return Ok(Decision::Send) };
     if retry.exhausted {
         if let Some(reason) = final_refusal(ctx, id)? {
@@ -116,7 +118,7 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<Option<Admission>
     let entry = crate::store::kept(crate::outbox::load(ctx.tx, id)?, "outbox entry", || {
         Ok(false)
     })?;
-    if !matches!(entry.state, crate::outbox::EntryState::Prepared { .. }) {
+    if settling(ctx.tx, id)? || !matches!(entry.state, EntryState::Prepared { .. }) {
         return Ok(None);
     }
     let mut policy = crate::handling::policy(ctx)?;
@@ -165,7 +167,7 @@ fn attempted(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
 
 /// A definite routing refusal may end this send only if no earlier
 /// transmission remains unresolved. Count responses across reconnects.
-pub(crate) fn retry_unavailable(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
+fn retry_unavailable(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
     let Some(retry) = ctx.tx.get::<Retry>(RETRY, &id.0)? else {
         return Ok(false);
     };
@@ -176,7 +178,7 @@ pub(crate) fn retry_unavailable(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
     )
 }
 
-pub(crate) fn hold(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
+fn hold(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
     if let Some(mut retry) = ctx.tx.get::<Retry>(RETRY, &id.0)? {
         retry.exhausted = true;
         ctx.tx.put(RETRY, &id.0, &retry)?;
@@ -221,6 +223,7 @@ fn again(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
 }
 
 pub(crate) fn settled(tx: &Tx<'_>, id: OutboxId) -> Result<()> {
+    tx.delete(ANSWER, &id.0)?;
     tx.delete(EXPORTED, &id.0)?;
     clear(tx, id)
 }
@@ -234,8 +237,7 @@ pub(crate) fn may_have_left(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
 /// invalidates older headers: earlier acceptances preceded the change,
 /// and the sequencer rejects them under the new generation.
 pub(crate) fn can_recall(ctx: &Ctx<'_>, entry: &crate::outbox::OutboxEntry) -> Result<bool> {
-    use crate::outbox::EntryState;
-    if !entry.waits() {
+    if !entry.waits() || settling(ctx.tx, entry.id)? {
         return Ok(false);
     }
     if !may_have_left(ctx, entry.id)? {
@@ -258,8 +260,88 @@ pub(crate) fn clear(tx: &Tx<'_>, id: OutboxId) -> Result<()> {
     tx.delete(RETRY, &id.0)
 }
 
+// The answer and its retry charge commit together. Losing the local
+// transaction which unlinks the entry must never reopen transmission.
+const ANSWER: &str = "outbox-unsettled-answer";
+
+pub(crate) fn settling(tx: &Tx<'_>, id: OutboxId) -> Result<bool> {
+    tx.exists(ANSWER, &id.0)
+}
+
+pub(crate) fn unsettled(tx: &Tx<'_>) -> Result<Vec<OutboxId>> {
+    tx.scan::<Outcome>(ANSWER, &[])?.into_iter()
+        .map(|(key, _)| Ok(OutboxId(crate::store::exact(&key, "unsettled send")?)))
+        .collect()
+}
+
+pub(crate) fn answer(ctx: &Ctx<'_>, admission: Admission, outcome: Outcome, wait: DurationMs) -> Result<bool> {
+    let id = admission.id;
+            if !admission.latest(ctx.tx)? { return Ok(true); }
+            let Some(entry) = outbox::load(ctx.tx, id)?.filter(outbox::OutboxEntry::waits) else {
+                return Ok(false);
+            };
+            if matches!(outcome, Outcome::OutcomeUnknown { reason: None }) {
+                // Keep the original bytes, idempotency key and unanswered-attempt count.
+                return Ok(true);
+            }
+            // A later routing failure says nothing about an earlier unanswered
+            // attempt. Overload spends time but no ambiguous-attempt allowance.
+            let retry = match outcome {
+                Outcome::TargetUnavailable => {
+                    let retry = retry_unavailable(ctx, id)?;
+                    if !retry && unanswered_before(ctx, id)? {
+                        hold(ctx, id)?;
+                        return Ok(true);
+                    }
+                    retry
+                }
+                Outcome::Overloaded => true,
+                // A claim transition is fenced for good. Other sends wait for a leader.
+                Outcome::Fenced => matches!(&entry.state, EntryState::Prepared { header, .. }
+                if header.statement.claimed_state_change.is_none()),
+                Outcome::Failed
+                | Outcome::TimedOut
+                | Outcome::JournalUnavailable
+                | Outcome::OutcomeUnknown {
+                    reason: Some(rtk_types::UnknownReason::EvidenceGap),
+                } => unanswered_before(ctx, id)?,
+                _ => false,
+            };
+            definite_refusal(ctx, id, &outcome, wait)?;
+    if !retry {
+        ctx.tx.put(ANSWER, &id.0, &outcome)?;
+    }
+    Ok(retry)
+}
+
+pub(crate) fn settle_answer(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<bool> {
+    let Some(outcome) = ctx.tx.get::<Outcome>(ANSWER, &id.0)? else { return Ok(true); };
+    ctx.tx.delete(ANSWER, &id.0)?;
+            let Some(entry) = outbox::load(ctx.tx, id)?.filter(outbox::OutboxEntry::waits) else {
+                return Ok(true);
+            };
+            if outcome == Outcome::TargetUnavailable && may_have_left(ctx, id)?
+            {
+                hold(ctx, id)?;
+                return Ok(false);
+            }
+            if outcome == Outcome::EpochStale && !matches!(entry.kind, outbox::EntryKind::Commit(_))
+            {
+                return outbox::mark_stale(ctx, entry);
+            }
+            if outcome == Outcome::PolicyInputStale
+                && (outbox::signed_before_change(ctx, &entry)?
+                    || outbox::may_hear_of_change(ctx, &entry)?)
+            {
+                return Ok(false);
+            }
+            outbox::fail_refused(ctx, entry, outcome)?;
+            Ok(true)
+
+}
+
 /// A signed pre-acceptance refusal proves this transmission was not ambiguous (§10.1).
-pub(crate) fn definite_refusal(
+fn definite_refusal(
     ctx: &Ctx<'_>,
     id: OutboxId,
     outcome: &Outcome,
@@ -292,7 +374,7 @@ fn prior_budget(tx: &Tx<'_>, id: OutboxId, retry: &Retry) -> Result<bool> {
 
 /// Whether a try of `id` before the one the broker just answered went without an answer, so that the
 /// broker may have it. Answered tries are taken off the count again ([`definite_refusal`]).
-pub(crate) fn unanswered_before(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
+fn unanswered_before(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
     if let Some(retry) = ctx.tx.get::<Retry>(RETRY, &id.0)?
         && (retry.attempts > 1 || prior_budget(ctx.tx, id, &retry)?)
     {
@@ -325,7 +407,7 @@ pub(crate) fn unadmit(tx: &Tx<'_>, id: OutboxId, now: Timestamp) -> Result<()> {
 
 pub(crate) fn redrive(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
     let previous = current(ctx, id)?.ok_or(Outcome::NotFound)?;
-    if !previous.exhausted || final_refusal(ctx, id)?.is_some() {
+    if settling(ctx.tx, id)? || !previous.exhausted || final_refusal(ctx, id)?.is_some() {
         return Err(Outcome::PolicyDenied.into());
     }
     let at = ctx

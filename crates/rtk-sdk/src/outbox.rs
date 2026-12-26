@@ -1753,7 +1753,8 @@ pub(crate) fn for_release(
     ctx: &mut Ctx<'_>,
     mut entry: OutboxEntry,
 ) -> Result<Option<SendMessage>> {
-    if crate::contradiction::lost(ctx.tx, entry.space)?
+    if crate::transmission::settling(ctx.tx, entry.id)?
+        || crate::contradiction::lost(ctx.tx, entry.space)?
         || crate::receive::waiting_at_cursor(ctx.tx, entry.space)?
     {
         return Ok(None);

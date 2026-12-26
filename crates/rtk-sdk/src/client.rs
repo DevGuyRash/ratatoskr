@@ -68,7 +68,7 @@ use tokio::task::JoinSet;
 
 use crate::endpoint::Endpoint;
 use crate::error::{Result, SdkError};
-use crate::outbox::{self, EntryState, OutboxId, OutboxStatus};
+use crate::outbox::{self, OutboxId, OutboxStatus};
 use crate::receive;
 use crate::space::{self, SpaceState};
 use crate::store::kind;
@@ -1002,12 +1002,11 @@ impl SendAttempts {
     }
 
     /// Recording the broker's refusal of the message failed with `error`, which ends the session:
-    /// the message stays queued, goes again with the next session, and is refused again. Until the
-    /// bound is spent, then the client holds.
+    /// the next session retries local settlement of a persisted answer until the bound is spent.
     fn unsettled(&mut self, id: OutboxId, error: SdkError) -> Result<Option<SessionEnd>> {
         let attempts = count(&mut self.settle, id);
         if !spent(attempts, &error) {
-            tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), attempts, "a refusal was not recorded; ending the session to send the message again");
+            tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), attempts, "ending the session to retry refusal settlement");
             return Err(error);
         }
         tracing::error!(target: "rtk_sdk", outcome = %error.outcome(), attempts, "a refusal cannot be recorded; holding the client with the message still queued");
@@ -1732,6 +1731,17 @@ async fn run_session<T: FrameTransport>(
     status.send_replace(ClientStatus::Connected {
         session: session.session,
     });
+    // A previous process may have stopped after persisting a refusal.
+    // Retry only its local settlement, with the same failure bound.
+    for id in endpoint.run(|ctx| crate::transmission::unsettled(ctx.tx)).await? {
+        if let Err(error) = endpoint.run_changed(move |ctx| crate::transmission::settle_answer(ctx, id)).await {
+            if let Some(end) = sends.unsettled(id, error)? {
+                return Ok(end);
+            }
+        } else {
+            sends.settled(id);
+        }
+    }
     let mut inflight = Inflight {
         initial_spaces,
         ..Default::default()
@@ -2770,74 +2780,11 @@ async fn refuse(
     wait: DurationMs,
 ) -> Result<bool> {
     let id = admission.id;
-    // Record the network answer even when the local write that closes the
-    // entry fails. Such a fault spends the client's settlement budget alone.
-    let reason = outcome.clone();
-    let retry = endpoint
-        .run(move |ctx| {
-            if !admission.latest(ctx.tx)? { return Ok(true); }
-            let outcome = reason;
-            let Some(entry) = outbox::load(ctx.tx, id)?.filter(outbox::OutboxEntry::waits) else {
-                return Ok(false);
-            };
-            if matches!(outcome, Outcome::OutcomeUnknown { reason: None }) {
-                // Keep the original bytes, idempotency key and unanswered-attempt count.
-                return Ok(true);
-            }
-            // A later routing failure says nothing about an earlier unanswered
-            // attempt. Overload spends time but no ambiguous-attempt allowance.
-            let retry = match outcome {
-                Outcome::TargetUnavailable => {
-                    let retry = crate::transmission::retry_unavailable(ctx, id)?;
-                    if !retry && crate::transmission::unanswered_before(ctx, id)? {
-                        crate::transmission::hold(ctx, id)?;
-                        return Ok(true);
-                    }
-                    retry
-                }
-                Outcome::Overloaded => true,
-                // A claim transition is fenced for good. Other sends wait for a leader.
-                Outcome::Fenced => matches!(&entry.state, EntryState::Prepared { header, .. }
-                if header.statement.claimed_state_change.is_none()),
-                Outcome::Failed
-                | Outcome::TimedOut
-                | Outcome::JournalUnavailable
-                | Outcome::OutcomeUnknown {
-                    reason: Some(rtk_types::UnknownReason::EvidenceGap),
-                } => crate::transmission::unanswered_before(ctx, id)?,
-                _ => false,
-            };
-            crate::transmission::definite_refusal(ctx, id, &outcome, wait)?;
-            Ok(retry)
-        })
-        .await?;
+    let retry = endpoint.run(move |ctx| crate::transmission::answer(ctx, admission, outcome, wait)).await?;
     if retry {
         return Ok(false);
     }
-    endpoint
-        .run_changed(move |ctx| {
-            let Some(entry) = outbox::load(ctx.tx, id)?.filter(outbox::OutboxEntry::waits) else {
-                return Ok(true);
-            };
-            if outcome == Outcome::TargetUnavailable && crate::transmission::may_have_left(ctx, id)?
-            {
-                crate::transmission::hold(ctx, id)?;
-                return Ok(false);
-            }
-            if outcome == Outcome::EpochStale && !matches!(entry.kind, outbox::EntryKind::Commit(_))
-            {
-                return outbox::mark_stale(ctx, entry);
-            }
-            if outcome == Outcome::PolicyInputStale
-                && (outbox::signed_before_change(ctx, &entry)?
-                    || outbox::may_hear_of_change(ctx, &entry)?)
-            {
-                return Ok(false);
-            }
-            outbox::fail_refused(ctx, entry, outcome)?;
-            Ok(true)
-        })
-        .await
+    endpoint.run_changed(move |ctx| crate::transmission::settle_answer(ctx, id)).await
 }
 
 impl Endpoint {
