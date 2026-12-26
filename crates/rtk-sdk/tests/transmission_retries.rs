@@ -1217,3 +1217,61 @@ async fn a_silent_cursor_is_retried_on_the_live_connection() {
     assert_eq!(broker.readers(space), 1);
     client.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn automatic_recovery_cannot_extend_manual_redrive() {
+    let start = Timestamp::from_millis(1_800_000_000_000);
+    let clock = ManualClock::new(start);
+    let pki = Pki::new(Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 9878, PrincipalKind::Human).await;
+    retry::set_retry_policy(&member, policy(1, DurationMs::from_days(1)));
+    let space = member
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
+    let submission = rtk_types::RequestId::from_bytes([95; 16]);
+    let id = member
+        .endpoint
+        .send_idempotent(
+            rtk_sdk::Compose::new(
+                space,
+                thread,
+                Payload::Text(rtk_proto::TextPayload {
+                    text: "redrive holding window".into(),
+                    supersedes: None,
+                }),
+            ),
+            submission,
+            [95; 32],
+        )
+        .await
+        .unwrap();
+    broker.overload_sends(2, true);
+    for attempt in 1..=2 {
+        let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+        eventually(&member.endpoint, || async { broker.send_attempts() == attempt }).await;
+        client.close().await;
+        clock.advance(DurationMs::from_secs(2));
+        assert_eq!(member.endpoint.outbox_status(id).await.unwrap(),
+            OutboxStatus::Failed(Outcome::OutcomeUnknown { reason: None }));
+        if attempt == 1 {
+            clock.advance(DurationMs::from_days(2));
+            member.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
+        }
+    }
+    // Day eight is after the first seven-day window but still inside a
+    // window measured from the second exhaustion on day two.
+    clock.set(start.saturating_add(DurationMs::from_days(8)));
+    member.endpoint.apply_feeds(pki.feeds(3)).await.unwrap();
+    assert_eq!(member.endpoint.redrive_submission(space, submission).await.unwrap_err().outcome(), Outcome::TimedOut);
+    let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+    eventually(&member.endpoint, || async { member.endpoint.sent_ref(id).await.is_ok() }).await;
+    assert_eq!(broker.send_attempts(), 3);
+    client.close().await;
+}

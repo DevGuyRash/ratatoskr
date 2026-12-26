@@ -25,6 +25,7 @@ struct Retry {
     attempts: u32,
     due: Timestamp,
     exhausted: bool,
+    manual: bool,
 }
 
 // A missing acknowledgment can outlive its connection. Refresh exhaustion even
@@ -36,8 +37,9 @@ fn current(ctx: &Ctx<'_>, id: OutboxId) -> Result<Option<Retry>> {
     let policy = crate::handling::policy(ctx)?;
     let exhausted_at = ctx.tx.get::<Timestamp>(EXHAUSTED_AT, &id.0)?;
     let horizon = retry.started.saturating_add(policy.horizon);
-    // Redrive cannot renew the original seven-day holding window (§25 C1).
-    let horizon = exhausted_at.map_or(horizon, |at| {
+    // The seven-day cutoff bounds manual redrive only. A later applied
+    // read can still reconcile the send after a long outage (§25 C1).
+    let horizon = exhausted_at.filter(|_| retry.manual).map_or(horizon, |at| {
         horizon.min(at.saturating_add(rtk_types::defaults::REDRIVE_WINDOW))
     });
     let at = if retry.attempts >= policy.max_attempts {
@@ -129,6 +131,7 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<Option<Admission>
         attempts: 0,
         due: ctx.now,
         exhausted: false,
+            manual: false,
     });
     if retry.exhausted || retry.due > ctx.now {
         return Ok(None);
@@ -218,11 +221,13 @@ fn again(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
             attempts: 0,
             due,
             exhausted: false,
+            manual: false,
         },
     )
 }
 
 pub(crate) fn settled(tx: &Tx<'_>, id: OutboxId) -> Result<()> {
+    tx.delete(EXHAUSTED_AT, &id.0)?;
     tx.delete(ANSWER, &id.0)?;
     tx.delete(EXPORTED, &id.0)?;
     clear(tx, id)
@@ -252,8 +257,8 @@ pub(crate) fn can_recall(ctx: &Ctx<'_>, entry: &crate::outbox::OutboxEntry) -> R
     Ok(false)
 }
 
+// Reset this budget without moving the first exhaustion deadline.
 pub(crate) fn clear(tx: &Tx<'_>, id: OutboxId) -> Result<()> {
-    tx.delete(EXHAUSTED_AT, &id.0)?;
     tx.delete(REDRIVE, &id.0)?;
     tx.delete(REFUSALS, &id.0)?;
     tx.delete(LAST_REFUSAL, &id.0)?;
@@ -421,7 +426,6 @@ pub(crate) fn redrive(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
         return Err(Outcome::TimedOut.into());
     }
     clear(ctx.tx, id)?;
-    ctx.tx.put(EXHAUSTED_AT, &id.0, &at)?;
     ctx.tx.put(
         RETRY,
         &id.0,
@@ -430,6 +434,7 @@ pub(crate) fn redrive(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
             attempts: 0,
             due: previous.due.max(ctx.now),
             exhausted: false,
+            manual: true,
         },
     )?;
     ctx.tx.put(REDRIVE, &id.0, &id)
