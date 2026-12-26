@@ -500,7 +500,7 @@
   "daemon.start": {
     "outcomes": "2ddb3a2f4166a1d90ac6beee257e3e548349f900b1079244ac494ae36c4131d2",
     "request": "060576de86b2f142a8543de38aacd6e64a4ee215d7fd842304dab5f185ea79cf",
-    "response": "ddb01e1ce31c428d651ba2f80c8da52a702fe35d094f4b117da79d1f9942d72a",
+    "response": "7084183861bcf5eef0b8722453505cc6fabd31b9de73a009b48d8414d90d16af",
     "schema": "cli.json.daemon.start/5"
   },
   "daemon.status": {
@@ -512,7 +512,7 @@
   "daemon.stop": {
     "outcomes": "6a5e77a606661b3a9fa1629b1f04877e5eedfa62c1c06fd52ae109c1fdd4f1cf",
     "request": "b061aca6e49d99af332801e84ac2ca6392274a1a2030ff3e08f2b7c628ef4554",
-    "response": "ea57262e7ee75e9ac5b16905fbf7bf37b1c35eaa6526fa27ad5f71d05d4b82e0",
+    "response": "30e6d9cffac938f270eaba3f0fa75c60233c8609e11d855eccd8ba1817059559",
     "schema": "cli.json.daemon.stop/5"
   },
   "defect.report": {
