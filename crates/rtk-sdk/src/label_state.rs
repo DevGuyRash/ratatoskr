@@ -430,8 +430,13 @@ pub(crate) fn history(tx: &Tx<'_>, space: SpaceId) -> Result<LabelHistory> {
         .transpose()
         .map(|h| h.unwrap_or_default())
 }
-pub(crate) fn snapshot(ctx: &Ctx<'_>, space: SpaceId) -> Result<LabelStateSnapshot> {
+pub(crate) fn snapshot(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    roster: &[DeviceCertificate],
+) -> Result<LabelStateSnapshot> {
     space::load(ctx.tx, space)?;
+    let devices: BTreeSet<_> = roster.iter().map(|m| m.device).collect();
     let admissions = ctx
         .tx
         .scan::<AdmissionProvenance>(ADMISSION, space.as_bytes())?
@@ -461,16 +466,17 @@ pub(crate) fn snapshot(ctx: &Ctx<'_>, space: SpaceId) -> Result<LabelStateSnapsh
             .collect(),
         declarations: ctx
             .tx
-            .scan("egress-sequenced", space.as_bytes())?
+            .scan::<(Seq, Signed<rtk_labels::inventory::EgressDeclaration>)>(
+                "egress-sequenced",
+                space.as_bytes(),
+            )?
             .into_iter()
             .map(|(_, v)| v)
+            .filter(|(_, d)| devices.contains(&d.statement.device))
             .collect(),
     })
 }
-/// Take over the label state a newcomer is handed. `at` is when the broker sequenced the commit that
-/// added it: every declaration in the state was sequenced by then, so what the members let through
-/// is let through here, whatever this device's own clock says.
-pub(crate) fn accept_snapshot(
+pub(crate) fn check_snapshot(
     ctx: &Ctx<'_>,
     space: SpaceId,
     snapshot: &LabelStateSnapshot,
@@ -523,6 +529,20 @@ pub(crate) fn accept_snapshot(
             return Err(Outcome::PolicyDenied.into());
         }
     }
+    Ok(())
+}
+
+/// Take over the label state a newcomer is handed. `at` is when the broker sequenced the commit that
+/// added it: every declaration in the state was sequenced by then, so what the members let through
+/// is let through here, whatever this device's own clock says.
+pub(crate) fn accept_snapshot(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    snapshot: &LabelStateSnapshot,
+    at: rtk_types::Timestamp,
+) -> Result<()> {
+    check_snapshot(ctx, space, snapshot, at)?;
+    let record = space::load(ctx.tx, space)?;
     let old = history(ctx.tx, space)?;
     let imported = old
         .merge_declared_snapshot(&snapshot.history)

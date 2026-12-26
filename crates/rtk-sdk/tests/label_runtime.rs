@@ -55,6 +55,167 @@ async fn declaration(
     }
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_declarations_follow_the_sequenced_policy_and_report_refusals() {
+    let _serial = SERIAL.lock().await;
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 10803, PrincipalKind::Human).await;
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let allowed = destination("approved model");
+    let denied = destination("removed model");
+    // All drafts are made offline at generation one. Only the first changes policy.
+    let (policy, _) = alice
+        .endpoint
+        .change_space_policy(
+            space,
+            Generation(1),
+            rtk_sdk::space_management::PolicyChange {
+                labels: Some(SpaceLabelPolicy {
+                    approved_destinations: Some(BTreeSet::from([allowed.id])),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let refused = alice
+        .endpoint
+        .publish_egress_declaration(declaration(&alice, space, vec![denied]).await, None)
+        .await
+        .unwrap();
+    let managed = declaration(&alice, space, vec![allowed.clone()]).await;
+    let attestation = Signed::sign(
+        rtk_labels::inventory::OrgEgressAttestation {
+            org: pki.org,
+            org_managed_policy: true,
+            declaration_digest: rtk_proto::tagged_digest("ratatoskr.egress-declaration", &managed)
+                .unwrap(),
+        },
+        &pki.root,
+    )
+    .unwrap();
+    let expired = alice
+        .endpoint
+        .publish_egress_declaration(managed, Some(attestation))
+        .await
+        .unwrap();
+    let accepted = alice
+        .endpoint
+        .publish_egress_declaration(
+            declaration(&alice, space, vec![allowed.clone()]).await,
+            None,
+        )
+        .await
+        .unwrap();
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    a.wait_accepted(policy, WAIT).await.unwrap();
+    assert_eq!(
+        a.wait_accepted(refused, WAIT).await.unwrap_err().outcome(),
+        Outcome::NotAdmitted
+    );
+    assert_eq!(
+        a.wait_accepted(expired, WAIT).await.unwrap_err().outcome(),
+        Outcome::PolicyInputStale
+    );
+    let seq = a.wait_accepted(accepted, WAIT).await.unwrap();
+    let inventory = alice.endpoint.space_inventories(space).await.unwrap();
+    assert_eq!(inventory.declarations.len(), 1);
+    let (published, signed) = &inventory.declarations[0];
+    assert_eq!(*published, seq);
+    assert_eq!(signed.statement.policy_generation, Generation(2));
+    assert_eq!(
+        signed.statement.destinations.as_slice(),
+        std::slice::from_ref(&allowed)
+    );
+    alice
+        .endpoint
+        .authorize_egress_destination(space, allowed.id)
+        .await
+        .unwrap();
+    a.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiting_declaration_is_renewed_once_and_then_ages_by_its_own_interval() {
+    use rtk_labels::inventory::DeclarationFreshness::{Current, Stale};
+    let _serial = SERIAL.lock().await;
+    let clock = Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(
+        &rtk_env::SystemClock,
+    )));
+    let pki = Pki::new(clock.clone());
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 10804, PrincipalKind::Human).await;
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let model = destination("local model");
+    let mut draft = declaration(&alice, space, vec![model.clone()]).await;
+    draft.refresh_interval = DurationMs::from_secs(2);
+    let id = alice
+        .endpoint
+        .publish_egress_declaration(draft, None)
+        .await
+        .unwrap();
+    clock.advance(DurationMs::from_secs(3));
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    clock.advance(DurationMs::from_secs(2));
+    assert_eq!(
+        alice
+            .endpoint
+            .space_inventories(space)
+            .await
+            .unwrap()
+            .plaintext
+            .members[0]
+            .freshness,
+        Current
+    );
+    clock.advance(DurationMs::from_secs(1));
+    assert_eq!(
+        alice
+            .endpoint
+            .space_inventories(space)
+            .await
+            .unwrap()
+            .plaintext
+            .members[0]
+            .freshness,
+        Stale
+    );
+    assert_eq!(
+        alice
+            .endpoint
+            .authorize_egress_destination(space, model.id)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    let refresh = alice
+        .endpoint
+        .refresh_egress_declaration(space)
+        .await
+        .unwrap();
+    a.wait_accepted(refresh, WAIT).await.unwrap();
+    alice
+        .endpoint
+        .authorize_egress_destination(space, model.id)
+        .await
+        .unwrap();
+    a.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn declarations_wait_for_sequence_and_destination_growth_holds_content_until_exact_confirmation()
  {
     let _serial = SERIAL.lock().await;
@@ -591,6 +752,16 @@ async fn approved_destinations_are_checked_before_add_and_forged_join_declaratio
     a.wait_accepted(change, WAIT).await.unwrap();
     let invitation = alice.endpoint.invite(space, bob.principal).await.unwrap();
     let generation = invitation.statement.policy.generation;
+    // A personal invitation predates this publication. The Welcome must include it.
+    let published = alice
+        .endpoint
+        .publish_egress_declaration(
+            declaration(&alice, space, vec![allowed.clone()]).await,
+            None,
+        )
+        .await
+        .unwrap();
+    let published_at = a.wait_accepted(published, WAIT).await.unwrap();
     let declaration = |destinations| EgressDeclaration {
         space,
         member: bob.principal,
@@ -661,6 +832,27 @@ async fn approved_destinations_are_checked_before_add_and_forged_join_declaratio
             .unwrap()
             .freshness,
         rtk_labels::inventory::DeclarationFreshness::Current
+    );
+    let joined = bob.endpoint.space_inventories(space).await.unwrap();
+    assert_eq!(joined.declarations.len(), 2);
+    assert!(
+        joined
+            .declarations
+            .iter()
+            .any(|(seq, d)| *seq == published_at && d.statement.device == alice.device)
+    );
+    let own = inventory
+        .declarations
+        .iter()
+        .find(|(_, d)| d.statement.device == bob.device)
+        .unwrap();
+    assert!(joined.declarations.contains(own));
+    assert!(
+        joined
+            .plaintext
+            .members
+            .iter()
+            .all(|m| m.freshness == rtk_labels::inventory::DeclarationFreshness::Current)
     );
     a.close().await;
     b.close().await;
