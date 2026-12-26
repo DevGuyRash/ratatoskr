@@ -166,7 +166,11 @@ pub(crate) fn save_received(state: &Path, received: &Received) -> Result<()> {
     save_in(state, RECEIVED, received.policy.handle, received)
 }
 pub(crate) fn remove_received(state: &Path, handle: SecretHandleId) -> Result<()> {
-    match std::fs::remove_file(state.join(RECEIVED).join(format!("{handle}.rce"))) {
+    match std::fs::remove_file(
+        state
+            .join(RECEIVED)
+            .join(format!("{}.rce", handle.to_bare_string())),
+    ) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(Error::Io(error)),
         _ => Ok(()),
     }
@@ -229,7 +233,9 @@ fn load_from<T: Serialize + for<'de> Deserialize<'de>>(
     directory: &str,
     handle: SecretHandleId,
 ) -> Result<Option<T>> {
-    let path = state.join(directory).join(format!("{handle}.rce"));
+    let path = state
+        .join(directory)
+        .join(format!("{}.rce", handle.to_bare_string()));
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -263,7 +269,7 @@ pub(crate) async fn remove_unactivated(state: &Path, handle: SecretHandleId) -> 
         Err(error) => return Err(error),
     }
     let directory = state.join(RECORDS);
-    match std::fs::remove_file(directory.join(format!("{handle}.rce"))) {
+    match std::fs::remove_file(directory.join(format!("{}.rce", handle.to_bare_string()))) {
         Ok(()) => Ok(rtk_crypto::private_fs::sync_directory(directory)?),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
@@ -272,13 +278,13 @@ pub(crate) async fn remove_unactivated(state: &Path, handle: SecretHandleId) -> 
 /// Drop a rotation once its generation is the active record.
 pub(crate) fn remove_rotation(state: &Path, handle: SecretHandleId) -> Result<()> {
     let directory = state.join(ROTATIONS);
-    match std::fs::remove_file(directory.join(format!("{handle}.rce"))) {
+    match std::fs::remove_file(directory.join(format!("{}.rce", handle.to_bare_string()))) {
         Ok(()) => Ok(rtk_crypto::private_fs::sync_directory(directory)?),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
     }
 }
-/// The secrets with a record in `directory`. Only `<handle>.rce` files are records; another file
+/// The secrets with a record in `directory`. Only `<bare handle>.rce` files are records; another file
 /// beside them is not one.
 fn handles(state: &Path, directory: &str) -> Result<Vec<SecretHandleId>> {
     let entries = match std::fs::read_dir(state.join(directory)) {
@@ -299,7 +305,7 @@ fn handles(state: &Path, directory: &str) -> Result<Vec<SecretHandleId>> {
             handles.extend(
                 path.file_stem()
                     .and_then(|name| name.to_str())
-                    .and_then(|name| name.parse::<SecretHandleId>().ok()),
+                    .and_then(|name| SecretHandleId::from_bare_str(name).ok()),
             );
         }
     }
@@ -368,7 +374,7 @@ fn save_in<T: Serialize>(
     let directory = state.join(directory);
     rtk_ipc::ensure_secure_socket_dir(&directory)?;
     let bytes = rtk_codec::to_vec(record).map_err(super::custody::domain)?;
-    let path = directory.join(format!("{handle}.rce"));
+    let path = directory.join(format!("{}.rce", handle.to_bare_string()));
     write_durably(&directory, &path, &bytes)
 }
 /// Replace the file `path` of `directory` as a whole; it survives a crash once this returns.
@@ -734,7 +740,9 @@ pub(crate) fn save_public(
 ) -> Result<()> {
     let directory = state.join("secret-public");
     let Some(public) = public else {
-        return match std::fs::remove_file(directory.join(format!("{handle}.pub"))) {
+        return match std::fs::remove_file(
+            directory.join(format!("{}.pub", handle.to_bare_string())),
+        ) {
             Ok(()) => Ok(rtk_crypto::private_fs::sync_directory(directory)?),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),
@@ -744,13 +752,17 @@ pub(crate) fn save_public(
     let mut file = tempfile::NamedTempFile::new_in(&directory)?;
     file.write_all(public)?;
     file.as_file().sync_all()?;
-    file.persist(directory.join(format!("{handle}.pub")))
+    file.persist(directory.join(format!("{}.pub", handle.to_bare_string())))
         .map_err(|error| Error::Io(error.error))?;
     rtk_crypto::private_fs::sync_directory(directory)?;
     Ok(())
 }
 pub(crate) fn load_public(state: &Path, handle: SecretHandleId) -> Result<Option<Vec<u8>>> {
-    match std::fs::read(state.join("secret-public").join(format!("{handle}.pub"))) {
+    match std::fs::read(
+        state
+            .join("secret-public")
+            .join(format!("{}.pub", handle.to_bare_string())),
+    ) {
         Ok(bytes) if bytes.len() <= 4096 => Ok(Some(bytes)),
         Ok(_) => Err(Error::malformed("secret public part")),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),

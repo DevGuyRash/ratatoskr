@@ -678,7 +678,7 @@ fn deposited(daemon: &Daemon) -> Vec<rtk_types::SecretHandleId> {
     records
         .filter_map(|record| {
             let path = record.unwrap().path();
-            path.file_stem()?.to_str()?.parse().ok()
+            rtk_types::SecretHandleId::from_bare_str(path.file_stem()?.to_str()?).ok()
         })
         .collect()
 }

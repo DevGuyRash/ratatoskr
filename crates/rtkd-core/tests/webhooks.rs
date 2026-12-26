@@ -520,6 +520,11 @@ impl Running {
     }
     async fn close(self) {
         self.stop_worker().await;
+        let state = &self.alice.context.state_dir;
+        assert_eq!(
+            rtk_testkit::unportable_names(state).unwrap(),
+            Vec::<std::path::PathBuf>::new()
+        );
         self.alice.close().await;
         self.bob.close().await;
         self.custody.close().await;

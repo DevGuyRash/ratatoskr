@@ -351,8 +351,10 @@ pub(crate) mod enabled {
             .map_err(domain)?,
         );
         Ok(BridgeStore::new(
-            rtk_store::EndpointStore::open(directory.join(format!("{space}.db")))
-                .map_err(domain)?,
+            rtk_store::EndpointStore::open(
+                directory.join(format!("{}.db", space.to_bare_string())),
+            )
+            .map_err(domain)?,
             pool,
         ))
     }

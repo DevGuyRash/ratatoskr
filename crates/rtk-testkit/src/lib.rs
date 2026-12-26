@@ -35,6 +35,7 @@
 //! - [`provider`]: GitHub, Discord and its gateway, Telnyx, Twilio and the Bot Framework
 //!   connector, each with its own signatures, rate limits, lost answers and repeats.
 //! - [`smime`]: a mail user's S/MIME key and its detached signatures.
+//! - [`unportable_names`]: what a directory holds under a name that Windows refuses.
 //! - [`agents`]: R0/R1/R2 tool restrictions, unfurlers and deterministic model scripts.
 //!
 //! The servers here need a Tokio runtime (`#[tokio::test]`); dropping a server stops it.
@@ -82,4 +83,28 @@ pub fn private_tempdir() -> std::io::Result<tempfile::TempDir> {
     #[cfg(windows)]
     rtk_crypto::private_fs::restrict_empty_directory(dir.path())?;
     Ok(dir)
+}
+
+/// Everything below `directory` whose name Windows refuses: state has one layout on every system,
+/// and a run on another one is to find such a name too.
+pub fn unportable_names(directory: &std::path::Path) -> std::io::Result<Vec<std::path::PathBuf>> {
+    let mut refused = Vec::new();
+    let mut stack = vec![directory.to_owned()];
+    while let Some(path) = stack.pop() {
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                stack.push(entry.path());
+            }
+            let name = entry.file_name();
+            let portable = name.to_str().is_some_and(|name| {
+                !name.contains(|c: char| c.is_control() || r#"<>:"/\|?*"#.contains(c))
+                    && !name.ends_with(['.', ' '])
+            });
+            if !portable {
+                refused.push(entry.path());
+            }
+        }
+    }
+    Ok(refused)
 }
