@@ -83,6 +83,9 @@ impl KtEntry {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum KtAttribute {
+    /// The signature on the sole listed credential. A restored authority can attest
+    /// membership to peers before the member reconnects (§4.7, §19).
+    CredentialSignature(rtk_crypto::Signature),
     /// The authority authenticated the first certificate's external admitting device (§4.2).
     SponsoredAdmission(Box<rtk_proto::Signed<rtk_proto::SponsoredAdmission>>),
     /// A handle binding, live or retired.

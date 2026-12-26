@@ -33,14 +33,20 @@ fn step(args: &[&str], input: &str) -> Result<Vec<Value>, String> {
         .spawn()
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
-    let _ = writeln!(stdin, "{}", input.trim());
+    if !input.is_empty() {
+        let _ = writeln!(stdin, "{}", input.trim());
+    }
     let mut printed = Vec::new();
     for line in BufReader::new(child.stdout.take().unwrap()).lines() {
         let value: Value = serde_json::from_str(&line.unwrap()).unwrap();
         match value["code"].as_str() {
             Some(code) => {
                 let rendered = value["rendered"].as_str().unwrap();
-                assert!(rendered.contains("oot: "));
+                if args[0] == "revoke" {
+                    assert!(rendered.contains(args[args.len() - 1]), "{rendered}");
+                } else {
+                    assert!(rendered.contains("oot: "));
+                }
                 // Who signs a rotation sees which online keys it certifies, and until when.
                 if ["rotate", "sign"].contains(&args[0]) {
                     assert!(rendered.contains(" until 20"), "{rendered}");
@@ -314,7 +320,18 @@ fn certified(org: &mut Org) -> (Offline, RemoteBrokerProvision, rtk_sdk::KtTrust
         make("second", true),
         make("third", true),
     ];
-    let pins = org.configuration.organization.statement.clone();
+    let mut pins = org.configuration.organization.statement.clone();
+    let public = step(
+        &[
+            "operator-key",
+            "--key-dir",
+            path("operator").to_str().unwrap(),
+        ],
+        "",
+    )
+    .unwrap();
+    pins.operators
+        .push(serde_json::from_value(public[0]["key"].clone()).unwrap());
     let new = serde_json::json!({
         "authority": rtkd_core::roles::AuthorityPublicKeys {
             identity: pins.authority.key,
@@ -721,7 +738,7 @@ async fn the_orgs_own_authority_knows_a_second_device_and_a_changed_code() {
 async fn the_orgs_own_authority_renews_its_members_and_nobody_it_revoked() {
     use rtk_types::DurationMs;
     let mut org = Org::new();
-    let (_offline, provision, kt, _broker) = certified(&mut org);
+    let (offline, provision, kt, _broker) = certified(&mut org);
     let running = host(&org).await;
     let [present, away, revoked] = [(); 3].map(|()| Member::new(&provision, &kt));
     let start = SystemClock.now();
@@ -730,15 +747,20 @@ async fn the_orgs_own_authority_renews_its_members_and_nobody_it_revoked() {
     let present_human = present.enroll_until(&mut org, &running, 2, soon).await;
     let away_human = away.enroll_until(&mut org, &running, 3, at_once).await;
     let revoked_human = revoked.enroll_until(&mut org, &running, 4, at_once).await;
-    let revoke = org.command(rtk_authority::Revoke {
-        id: rtk_proto::RevocationId::from_bytes([9; 16]),
-        target: rtk_proto::RevocationTarget::Principal(revoked_human.principal),
-        compromised_since: None,
-    });
-    running
-        .call(AuthorityRequest::Revoke(revoke))
-        .await
-        .unwrap();
+    let decision = step(
+        &[
+            "revoke",
+            "--state-dir",
+            org.state.path().to_str().unwrap(),
+            "--key-dir",
+            offline.path("operator").to_str().unwrap(),
+            "--principal",
+            &revoked_human.principal.to_string(),
+        ],
+        "",
+    )
+    .unwrap();
+    assert!(decision[0]["revoked"].is_object());
 
     assert_eq!(present.up(&provision)["status"], "completed");
     let left = at_once.saturating_since(SystemClock.now()).as_millis();

@@ -208,7 +208,7 @@ fn held(keys: &FileKeyStore, name: &'static str) -> Result<SigningKey> {
 }
 
 /// The key `name` in `directory`, made there first if the directory has none.
-fn made(directory: &Path, name: &str, class: KeyClass) -> Result<SigningKey> {
+pub(crate) fn made(directory: &Path, name: &str, class: KeyClass) -> Result<SigningKey> {
     let keys = key_store(directory)?;
     if let Some(key) = keys.signing_key(name).map_err(domain)? {
         return Ok(key);

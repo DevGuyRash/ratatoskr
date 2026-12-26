@@ -217,6 +217,22 @@ impl SealedCode {
 #[cfg(any(unix, windows))]
 #[derive(Subcommand)]
 enum OrgRootStep {
+    /// Create the operator key whose public half goes in the org's operators list.
+    OperatorKey {
+        #[arg(long)]
+        key_dir: PathBuf,
+    },
+    /// End a membership, or revoke just one device, at the local authority service.
+    Revoke {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        key_dir: PathBuf,
+        #[arg(long)]
+        principal: rtk_types::PrincipalId,
+        #[arg(long)]
+        device: Option<rtk_types::DeviceId>,
+    },
     /// Make an org root, or with `--signer` one of the org's signer keys, in a directory of its
     /// own, and print its public key.
     Create {
@@ -1017,6 +1033,13 @@ fn execute(cli: Cli) -> Result<()> {
             use rtkd_core::org_root;
             let which = |what| Error::refused(Outcome::Malformed, what);
             match step {
+                OrgRootStep::OperatorKey { key_dir } => rtkd_core::org_operator::create(&key_dir),
+                OrgRootStep::Revoke {
+                    state_dir,
+                    key_dir,
+                    principal,
+                    device,
+                } => rtkd_core::org_operator::revoke(&state_dir, &key_dir, principal, device).await,
                 OrgRootStep::Create { key_dir, signer } => org_root::create(&key_dir, signer),
                 OrgRootStep::Certify { key_dir } => org_root::certify(&key_dir).await,
                 OrgRootStep::Renew { key_dir } => org_root::renew(&key_dir).await,

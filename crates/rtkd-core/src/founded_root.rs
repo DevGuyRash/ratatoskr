@@ -263,6 +263,7 @@ pub async fn replace(state: &Path, without: &[PrincipalId]) -> Result<()> {
             .collect::<Vec<_>>(),
     );
     let expulsions = named.iter().map(|principal| rtk_identity::Expulsion {
+        device: None,
         principal: *principal,
         org: present.org,
         at: now,

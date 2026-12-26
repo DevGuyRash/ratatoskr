@@ -262,8 +262,8 @@ impl Endpoint {
         .await
     }
 
-    /// The members whose expulsion was decided here and then cut off. The broker may have shut one
-    /// out already, without the signed word on which the others put it out of their spaces (§4.7).
+    /// The members whose expulsion was decided here and then cut off, possibly
+    /// after the broker had already accepted it (§4.7).
     pub async fn unfinished_expulsions(&self) -> Result<Vec<PrincipalId>> {
         self.run(|ctx| {
             ctx.tx
@@ -723,7 +723,12 @@ impl Endpoint {
                         && crate::facts::principal_of(ctx.tx, *device)? == Some(principal)
                 }
                 IdentityDecision::Expel { member } => {
-                    if crate::facts::load(ctx.tx, *member)?.is_none() {
+                    if crate::facts::load(ctx.tx, *member)?.is_none()
+                        && ctx
+                            .tx
+                            .get::<PrincipalId>(crate::resumption::UNMET, member.as_bytes())?
+                            .is_none()
+                    {
                         return Err(Outcome::NotFound.into());
                     }
                     *member != principal

@@ -93,7 +93,7 @@ pub(crate) fn expelled(
     now: Timestamp,
     principal: PrincipalId,
 ) -> Result<bool> {
-    Ok(expulsion(tx, trust, now, principal)?.is_some())
+    Ok(expulsion(tx, trust, now, principal, None)?.is_some())
 }
 
 fn expulsion(
@@ -101,6 +101,7 @@ fn expulsion(
     trust: &TrustAnchors,
     now: Timestamp,
     principal: PrincipalId,
+    device: Option<DeviceId>,
 ) -> Result<Option<Word>> {
     let words = words(tx, principal)?;
     if words.is_empty() {
@@ -114,6 +115,9 @@ fn expulsion(
         return Ok(None);
     };
     for (expulsion, held) in words {
+        if expulsion.statement.device != device {
+            continue;
+        }
         let counts = |certificate: &IdentityAuthorityKeyCertificate| {
             certificate.key == held.key
                 && Expulsion::verify(&expulsion, certificate, &root, now).is_ok()
@@ -152,9 +156,9 @@ pub(crate) fn signed_with(
         .collect();
     let mut signed = BTreeMap::new();
     for principal in principals {
-        let word = words(tx, principal)?
-            .into_iter()
-            .find(|(expulsion, _)| expulsion.verify(authority).is_ok());
+        let word = words(tx, principal)?.into_iter().find(|(expulsion, _)| {
+            expulsion.statement.device.is_none() && expulsion.verify(authority).is_ok()
+        });
         if let Some((expulsion, _)) = word {
             signed.insert(principal, expulsion.statement);
         }
@@ -191,6 +195,9 @@ pub(crate) fn reason(
     let (tx, trust) = (ctx.tx, &ctx.inner.trust);
     if expelled(tx, trust, ctx.now, member.principal)? {
         return Ok(Some(DepartureReason::Expelled));
+    }
+    if expulsion(tx, trust, ctx.now, member.principal, Some(member.device))?.is_some() {
+        return Ok(Some(DepartureReason::DeviceRemoved));
     }
     if let Some(facts) = crate::facts::load(tx, member.principal)?
         && removal_of(ctx, &facts, member.device)?.is_some()
@@ -255,11 +262,13 @@ pub(crate) fn revoked_at(
         });
         ends.push(journaled.unwrap_or(stated));
     }
-    if expelled(tx, trust, ctx.now, principal)? {
-        let journaled = first(&|record| matches!(record, IdentityRecord::Expulsion { .. }));
-        let stated = words(tx, principal)?;
-        let stated = stated.iter().map(|(word, _)| word.statement.at).min();
-        ends.extend(journaled.or(stated));
+    for scope in [None, Some(device)] {
+        if let Some((word, _)) = expulsion(tx, trust, ctx.now, principal, scope)? {
+            let journaled = first(
+                &|record| matches!(record, IdentityRecord::Expulsion { expulsion, .. } if *expulsion == word),
+            );
+            ends.push(journaled.unwrap_or(word.statement.at));
+        }
     }
     // A principal that its org issued anew stands no more once nobody can object to that (§4.6).
     if first(&|record| matches!(record, IdentityRecord::Recovery { .. })).is_some() {
@@ -306,7 +315,11 @@ pub(crate) fn announce(
     principal: PrincipalId,
     device: DeviceId,
 ) -> Result<()> {
-    let evidence = if let Some(word) = expulsion(ctx.tx, &ctx.inner.trust, ctx.now, principal)? {
+    let word = match expulsion(ctx.tx, &ctx.inner.trust, ctx.now, principal, None)? {
+        Some(word) => Some(word),
+        None => expulsion(ctx.tx, &ctx.inner.trust, ctx.now, principal, Some(device))?,
+    };
+    let evidence = if let Some(word) = word {
         Evidence::Expelled(Box::new(word))
     } else {
         let facts =
@@ -360,6 +373,10 @@ pub(crate) fn receive(
             let (signed, certificate) = *word;
             let root = crate::trust::root(ctx, held.credential.statement.org)?;
             signed.statement.principal == principal
+                && signed
+                    .statement
+                    .device
+                    .is_none_or(|target| target == device)
                 && Expulsion::verify(&signed, &certificate, &root, at).is_ok()
         }
         Evidence::Removed(history) => {

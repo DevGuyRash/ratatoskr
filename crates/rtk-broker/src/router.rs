@@ -94,7 +94,7 @@ pub struct News {
     pub declarations: Vec<rtk_identity::IdentityRecord>,
     /// For a principal it revoked: the credential that names its org, and the signed word on which
     /// the members of its spaces remove it (§4.7).
-    pub expelled: Option<Expelled>,
+    pub expelled: Vec<Expelled>,
 }
 
 /// A revoked principal's credential and the record of its expulsion.

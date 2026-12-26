@@ -227,7 +227,7 @@ impl Daemon {
         let mut child = tokio::process::Command::new(binary)
             .args(["run", "--state-dir"])
             .arg(state)
-            .arg("--token-stdin")
+            .args(["--token-stdin", "--share-token"])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(errors.try_clone().unwrap())

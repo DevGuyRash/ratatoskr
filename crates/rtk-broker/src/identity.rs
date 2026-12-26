@@ -1173,12 +1173,14 @@ where
             |_| Box::pin(async { Ok(()) }),
         )
         .await?;
-    if let Some(credential) = revokes
-        && let Some(removal) = crate::journal::removal_in(event)
-    {
-        crate::authority::end_device(shared, principal, removal.statement.device);
-        if let Some(federation) = &shared.federation {
-            federation.broadcast(&credential, &crate::journal::revocation_by(&removal)?);
+    if let Some(credential) = revokes {
+        if let Some(removal) = crate::journal::removal_in(event) {
+            crate::authority::end_device(shared, principal, removal.statement.device);
+        }
+        if let Some(federation) = &shared.federation
+            && let Some(revocation) = crate::journal::identity_revocation(event)?
+        {
+            federation.broadcast(&credential, &revocation);
         }
     }
     let (position, sequenced_at) = match outcome {
@@ -1574,13 +1576,13 @@ where
 pub(crate) async fn follow<P, J>(
     shared: &Arc<Shared<P, J>>,
     principal: rtk_types::PrincipalId,
-) -> BrokerResult<Option<crate::router::Expelled>>
+) -> BrokerResult<Vec<crate::router::Expelled>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     let Some(service) = &shared.enrollment else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     shared.journals.require_not_fail_closed()?;
     // The authority says how far it has read: after a restart, that is nowhere.
@@ -1592,7 +1594,7 @@ where
     loop {
         let head = page.head;
         let Some(followed) = service.follow(principal, page).await? else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
         if let Some(news) = followed.news {
             for declaration in news.declarations {
@@ -1605,7 +1607,7 @@ where
             return Ok(news.expelled);
         }
         if followed.through >= head {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         // Neither a page that leads nowhere nor one that is not taken is handed over for ever.
         if read.is_some_and(|read| followed.through <= read) {

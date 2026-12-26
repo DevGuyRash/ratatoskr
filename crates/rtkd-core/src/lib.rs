@@ -62,6 +62,8 @@ pub mod notify_worker;
 pub mod operator_files;
 #[cfg(any(unix, windows))]
 pub mod ops;
+#[cfg(any(unix, windows))]
+pub mod org_operator;
 pub mod org_root;
 #[cfg(any(unix, windows))]
 pub mod partners;

@@ -541,7 +541,7 @@ impl rtk_broker::DeviceCodeService for Beside {
                     entry,
                     recoveries: vec![],
                     declarations: vec![],
-                    expelled: Some(expelled),
+                    expelled: vec![expelled],
                 }),
             });
         let followed = news.or_else(|| {
@@ -856,6 +856,7 @@ async fn put_out(env: Env) {
     let mut revoked = Client::connect(address, &env.ca, &alice).await;
     let mut other = Client::connect(address, &env.ca, &bob).await;
     let expulsion = env.org.sign_as_authority(rtk_identity::Expulsion {
+        device: None,
         principal: alice.principal,
         org: env.org.id,
         at: now(),
@@ -927,6 +928,7 @@ async fn later_pages(env: Env) {
         let principal = member.principal;
         let record = IdentityRecord::Expulsion {
             expulsion: env.org.sign_as_authority(rtk_identity::Expulsion {
+                device: None,
                 principal,
                 org: env.org.id,
                 at: now(),

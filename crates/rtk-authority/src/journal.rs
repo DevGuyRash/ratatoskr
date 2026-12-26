@@ -459,7 +459,9 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .into_iter()
             .filter_map(|(_, event)| match event {
                 AuthorityEvent::Revocation {
-                    target: RevocationTarget::Principal(principal),
+                    target:
+                        RevocationTarget::Principal(principal)
+                        | RevocationTarget::Device { principal, .. },
                     ..
                 } => Some(principal),
                 _ => None,
@@ -472,16 +474,32 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
     /// (§4.7). It is signed once and kept, so that it is one entry of the principal's journal however
     /// often it is asked for.
     pub async fn expulsion(&self, principal: PrincipalId) -> Result<IdentityRecord> {
-        let kept = key("expulsion", &principal)?;
+        self.expulsion_of(principal, None).await
+    }
+
+    /// One stable word per scope, including a device that only this service removed.
+    pub async fn expulsion_of(
+        &self,
+        principal: PrincipalId,
+        device: Option<DeviceId>,
+    ) -> Result<IdentityRecord> {
+        let kept = match device {
+            Some(device) => key("device-expulsion", &(principal, device))?,
+            None => key("expulsion", &principal)?,
+        };
         if let Some(word) = self.db.read(kept).await? {
             return Ok(word);
         }
-        if !self.principal(principal).await?.revoked {
+        let record = self.principal(principal).await?;
+        if !device.map_or(record.revoked, |device| {
+            record.revoked_devices.contains(&device)
+        }) {
             return Err(denied());
         }
         let word = IdentityRecord::Expulsion {
             expulsion: self
                 .sign(Expulsion {
+                    device,
                     principal,
                     org: self.config.org,
                     at: self.clock.now(),

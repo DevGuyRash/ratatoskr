@@ -45,7 +45,7 @@ pub struct JournalNews {
     pub entry: rtk_kt::KtEntry,
     pub recoveries: Vec<IdentityRecord>,
     pub declarations: Vec<IdentityRecord>,
-    pub expelled: Option<(Signed<rtk_proto::PrincipalCredential>, IdentityRecord)>,
+    pub expelled: Vec<(Signed<rtk_proto::PrincipalCredential>, IdentityRecord)>,
 }
 
 #[derive(Default)]
@@ -138,7 +138,7 @@ pub(in super::super) async fn journal<P: JournalApplier, J: JournalStore>(
     if held.through >= head {
         held.complete = Some(now);
     }
-    let news = if head > 0 && held.through >= head && due {
+    let news = if held.through >= head && (due || !record.revoked_devices.is_empty()) {
         let news = judged(service, principal, held, now).await?;
         held.judged = Some(now);
         news.map(Box::new)
@@ -223,12 +223,24 @@ async fn judged<P: JournalApplier, J: JournalStore>(
             });
         }
     }
+    let mut expelled = Vec::new();
+    if !standing.record.revoked_devices.is_empty() {
+        // A journaled device removal already carries its own proof. A revocation by
+        // the service alone needs a signed decision even when the member is offline.
+        let history = service.device_history(principal).await?;
+        for &device in standing.record.revoked_devices.difference(&history.removed) {
+            expelled.push((
+                standing.record.enrollment.credential.clone(),
+                service.expulsion_of(principal, Some(device)).await?,
+            ));
+        }
+    }
     Ok(Some(JournalNews {
         authority,
         entry: standing.entry,
         recoveries: announcements(&standing.record),
         declarations,
-        expelled: None,
+        expelled,
     }))
 }
 
@@ -249,9 +261,9 @@ async fn expelled<P: JournalApplier, J: JournalStore>(
         entry: lookup.entry,
         recoveries: announcements(&record),
         declarations: Vec::new(),
-        expelled: Some((
+        expelled: vec![(
             record.enrollment.credential,
             service.expulsion(principal).await?,
-        )),
+        )],
     })
 }

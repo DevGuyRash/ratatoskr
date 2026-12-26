@@ -2139,6 +2139,7 @@ fn a_binding_counts_only_for_what_the_journal_holds_after_its_grant() {
 fn only_a_certified_authority_of_the_org_expels() {
     let p = Principal::new();
     let statement = Expulsion {
+        device: None,
         principal: p.id,
         org: p.org,
         at: at(5 * HOUR),

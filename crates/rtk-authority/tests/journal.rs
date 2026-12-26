@@ -416,6 +416,41 @@ async fn whoever_was_revoked_is_named_once() {
         (person.principal, f.config.statement.org)
     );
     assert!(a.expulsion(other.principal).await.is_err());
+    let device = a
+        .principal(other.principal)
+        .await
+        .unwrap()
+        .enrollment
+        .certificate
+        .statement
+        .device;
+    let target = RevocationTarget::Device {
+        principal: other.principal,
+        device,
+    };
+    assert!(a.expulsion_of(other.principal, Some(device)).await.is_err());
+    a.revoke(f.command(Revoke {
+        id: RevocationId::from_bytes([10; 16]),
+        target: target.clone(),
+        compromised_since: None,
+    }))
+    .await
+    .unwrap();
+    assert_eq!(a.revoked_since(next).await.unwrap().1, [other.principal]);
+    assert!(a.expulsion(other.principal).await.is_err());
+    let word = a.expulsion_of(other.principal, Some(device)).await.unwrap();
+    assert_eq!(
+        word,
+        a.expulsion_of(other.principal, Some(device)).await.unwrap()
+    );
+    let IdentityRecord::Expulsion {
+        expulsion,
+        authority,
+    } = word
+    else {
+        panic!("device expulsion")
+    };
+    assert_eq!(expulsion.verify(&authority.key).unwrap().target(), target);
     let after = a.follow_journal(person.principal, &person.journal).await;
     assert!(after.is_err());
 }

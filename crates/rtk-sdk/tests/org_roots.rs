@@ -292,6 +292,7 @@ async fn members_pin_a_replaced_root_after_credentials_under_it_ran_out() {
     ];
     let expelled = Signed::sign(
         rtk_identity::Expulsion {
+            device: None,
             principal: carol.principal,
             org: pki.org,
             at: pki.now(),

@@ -221,6 +221,8 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     // what the witnesses signed, too.
     let done = old.machine.done(&["enroll", "--cancel-ticket", &cancelled]);
     assert!(done["note"].is_string(), "{done}");
+    let (_absent, absent_daemon, absent_id, _) = old.enroll_person();
+    absent_daemon.stop();
     let (carol, carol_daemon, carol_id, _) = old.enroll_person();
     let lost = open_between(&carol, &erin, &erin_id);
     let gone = acknowledged(&carol, &lost, "after the backup");
@@ -269,13 +271,15 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     );
     *store.fake.objects.lock().unwrap() = whole;
     let said = succeeds(&machine, "resume", &directory, &gone_for_good);
-    assert!(said.contains("Enrolled after the backup: 1."), "{said}");
+    assert!(said.contains("Enrolled after the backup: 2."), "{said}");
     let new = Server {
         machine,
         directory,
         fingerprint: old.fingerprint.clone(),
     };
     let running = new.run();
+    // No session or identity card from this post-backup member at the replacement.
+    new.machine.expel(&absent_id);
 
     // Members go on by themselves. What the old server had taken arrives, once.
     let ada_daemon = ada.daemon();
@@ -382,6 +386,8 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     let said = refuses(&old.machine, rtkd(), &run);
     assert!(said.contains("went on without it"), "{said}");
     let running = new.run();
+    // No session or identity card from this post-backup member at the replacement.
+    new.machine.expel(&absent_id);
     say(&ada, &space, "the old one came and went");
     hears_once(&bob, "the old one came and went");
 

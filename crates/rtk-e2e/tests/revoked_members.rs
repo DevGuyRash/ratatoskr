@@ -192,8 +192,8 @@ async fn a_removal_that_was_cut_off_is_finished_by_the_next_start() {
     assert_eq!(roster(&alice, space).await.0, before + 1);
 }
 
-/// The daemon that expels a member is killed once the broker shut it out, before the other members
-/// have the organization's word. Its next start finishes that by itself.
+/// The issuer and embedded broker are killed after the broker accepted the whole
+/// decision. On restart the journal still supplies the proof needed for removal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_expulsion_that_was_cut_off_is_finished_by_the_next_start() {
     let mut alice = Daemon::start_person().await;

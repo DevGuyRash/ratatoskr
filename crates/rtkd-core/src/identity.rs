@@ -748,8 +748,7 @@ pub(crate) async fn confirm(
     }
 }
 
-/// Finish the expulsions that were decided here and cut off (§4.7). One that is refused now stays
-/// open: the broker may have taken half of it before.
+/// Finish the expulsions that were decided here and cut off (§4.7). The broker may have committed the decision before a reply arrived.
 async fn resume_expulsions(runtime: &EndpointRuntime) -> Result<()> {
     // A command that is at one of them finishes it first.
     let _one = runtime.removals.lock().await;
@@ -762,7 +761,7 @@ async fn resume_expulsions(runtime: &EndpointRuntime) -> Result<()> {
     for principal in unfinished {
         let resumed = async {
             shut_out(runtime, &authority, principal).await?;
-            announce_expulsion(runtime, &authority, principal).await
+            finish_expulsion(runtime, principal).await
         };
         match resumed.await {
             Ok(()) => {
@@ -795,11 +794,10 @@ async fn expel(
         }
         return Err(error);
     }
-    announce_expulsion(runtime, authority, principal).await
+    finish_expulsion(runtime, principal).await
 }
 
-/// The first half of an expulsion: the broker ends the sessions of `principal` and takes nothing from
-/// it any more.
+/// Hand over the whole decision, including the proof the other members need.
 async fn shut_out(
     runtime: &EndpointRuntime,
     authority: &SigningKey,
@@ -807,63 +805,90 @@ async fn shut_out(
 ) -> Result<()> {
     let endpoint = runtime.endpoint();
     let client = runtime.sequencer().await?;
-    let facts = endpoint.identity_facts(principal).await.map_err(domain)?;
-    let mut id = [0; 16];
-    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut id);
-    let _: rtk_broker::wire::AuthorityAck = client
-        .request(
-            &rtk_broker::wire::MemberRevoke {
-                access: authority_access(endpoint, authority, principal).await?,
-                credential: facts.credential,
-                revocation: rtk_broker::wire::RevokeSubmit {
-                    id: rtk_proto::RevocationId::from_bytes(id),
-                    target: rtk_proto::RevocationTarget::Principal(principal),
-                    compromised_since: None,
-                    requested_at: endpoint.now(),
-                },
-            },
-            REQUEST_TIMEOUT,
-        )
-        .await
-        .map_err(domain)?;
-    rtk_env::failpoint!("member.expulsion.revoked").map_err(domain)
-}
-
-/// The second half: the signed word on which the members of its spaces remove `principal`, then the
-/// log.
-async fn announce_expulsion(
-    runtime: &EndpointRuntime,
-    authority: &SigningKey,
-    principal: rtk_types::PrincipalId,
-) -> Result<()> {
-    let endpoint = runtime.endpoint();
-    let client = runtime.sequencer().await?;
-    let identity = endpoint.identity().await.map_err(domain)?;
+    let access = authority_access(endpoint, authority, principal).await?;
+    let org = access.authority.org;
+    let credential = match endpoint.identity_facts(principal).await {
+        Ok(facts) => facts.credential,
+        Err(error) if error.outcome() == Outcome::NotFound => {
+            // The backup predates enrollment. Use the original signature, never
+            // issue a fresh credential on the broker's word.
+            let current: KtCurrent = client
+                .request(&KtRead { principal }, REQUEST_TIMEOUT)
+                .await
+                .map_err(domain)?;
+            let entry = current
+                .entry
+                .ok_or_else(|| Error::refused(Outcome::NotFound, "member"))?;
+            let [statement] = entry.credentials.as_slice() else {
+                return Err(Error::denied("member credential"));
+            };
+            let signature = entry
+                .attributes
+                .iter()
+                .find_map(|a| match a {
+                    rtk_kt::KtAttribute::CredentialSignature(signature) => Some(*signature),
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    Error::refused(Outcome::PolicyInputStale, "missing membership signature")
+                })?;
+            let credential = Signed {
+                statement: statement.clone(),
+                signature,
+            };
+            let verified = credential
+                .verify(&authority.verifying_key())
+                .map_err(domain)?;
+            if verified.org != org || verified.principal_id != principal {
+                return Err(Error::denied("member credential"));
+            }
+            credential
+        }
+        Err(error) => return Err(domain(error)),
+    };
     let expulsion = Signed::sign(
         rtk_identity::Expulsion {
+            device: None,
             principal,
-            org: identity.credential.statement.org,
+            org,
             at: endpoint.now(),
         },
         authority,
     )
     .map_err(domain)?;
-    endpoint
-        .authority_submit(
-            &client,
-            authority_access(endpoint, authority, principal).await?,
-            rtk_identity::IdentityRecord::Expulsion {
+    let _: rtk_broker::wire::AuthorityAck = client
+        .request(
+            &rtk_broker::wire::MemberRevoke {
+                access,
+                credential,
                 expulsion,
-                authority: identity.authority,
             },
+            REQUEST_TIMEOUT,
         )
         .await
         .map_err(domain)?;
-    endpoint.close_expulsion(principal).await.map_err(domain)?;
-    if let Err(error) = publish_principal(endpoint, &client, authority, principal, None).await {
-        tracing::warn!(target: "rtk_service", %principal, %error, "the log says of an expulsion in the next round");
+    rtk_env::failpoint!("member.expulsion.revoked").map_err(domain)?;
+    // Keep a local copy for a later root replacement. The other members
+    // already have everything they need in the broker journal.
+    if let Err(error) = endpoint
+        .authority_sync(
+            &client,
+            authority_access(endpoint, authority, principal).await?,
+        )
+        .await
+    {
+        tracing::warn!(%principal, outcome = %error.outcome(), "the operator will read the committed expulsion later");
     }
     Ok(())
+}
+
+/// The broker already holds the decision. Only local bookkeeping remains.
+async fn finish_expulsion(
+    runtime: &EndpointRuntime,
+    principal: rtk_types::PrincipalId,
+) -> Result<()> {
+    let endpoint = runtime.endpoint();
+    endpoint.close_expulsion(principal).await.map_err(domain)
 }
 
 pub(crate) fn result(runtime: &EndpointRuntime) -> EnrollmentResult {

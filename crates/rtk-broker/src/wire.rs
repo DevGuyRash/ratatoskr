@@ -829,8 +829,8 @@ pub struct MemberRevoke {
     pub access: AuthorityAccess,
     /// That principal's credential, which tells other brokers whose member it was.
     pub credential: Signed<rtk_proto::PrincipalCredential>,
-    /// The revocation of exactly that principal.
-    pub revocation: RevokeSubmit,
+    /// The decision the members of its spaces act on, committed with the revocation.
+    pub expulsion: Signed<rtk_identity::Expulsion>,
 }
 
 /// The removal of a device by another one of its principal (§4.6, §4.7). Answered with

@@ -1428,6 +1428,27 @@ pub(crate) fn revocation_by(
     })
 }
 
+/// Only for identity entries journaled with a verified credential as revocations.
+pub(crate) fn identity_revocation(event: &AuthorityEvent) -> BrokerResult<Option<AuthorityEvent>> {
+    if let Some(removal) = removal_in(event) {
+        return revocation_by(&removal).map(Some);
+    }
+    if let AuthorityEvent::IdentityRecord { record, .. } = event
+        && let Ok(rtk_identity::IdentityRecord::Expulsion { expulsion, .. }) =
+            rtk_identity::IdentityRecord::decode(record)
+    {
+        let mut id = [0; 16];
+        id.copy_from_slice(&event.dedup_key()?.0[..16]);
+        return Ok(Some(AuthorityEvent::Revocation {
+            id: rtk_proto::RevocationId::from_bytes(id),
+            target: expulsion.statement.target(),
+            compromised_since: None,
+            at: expulsion.statement.at,
+        }));
+    }
+    Ok(None)
+}
+
 pub(crate) fn revocation_state(target: &RevocationTarget) -> (Scope, rtk_proto::DedupKey) {
     let key = match target {
         RevocationTarget::Device { device, .. } => revoked_device_key(*device),
@@ -1715,6 +1736,13 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
             tx.put(card_key(), store_encode(&card)?).await?;
         }
         if let Some(credential) = data.credential {
+            if let AuthorityEvent::IdentityRecord { record, .. } = &event
+                && let Ok(rtk_identity::IdentityRecord::Expulsion { expulsion, .. }) =
+                    rtk_identity::IdentityRecord::decode(record)
+            {
+                let (_, key) = revocation_state(&expulsion.statement.target());
+                tx.put(key, store_encode(&expulsion.statement.at)?).await?;
+            }
             tx.put(
                 crate::authority::credential_key(),
                 store_encode(&credential)?,

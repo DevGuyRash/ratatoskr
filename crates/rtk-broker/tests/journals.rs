@@ -1772,12 +1772,12 @@ async fn expelled(env: Env) {
     let expel = |access: PrincipalId, target: PrincipalId| MemberRevoke {
         access: env.org.authority_access(access, now()),
         credential: member.credential.clone(),
-        revocation: RevokeSubmit {
-            id: RevocationId::from_bytes(random16()),
-            target: RevocationTarget::Principal(target),
-            compromised_since: None,
-            requested_at: now(),
-        },
+        expulsion: env.org.sign_as_authority(rtk_identity::Expulsion {
+            principal: target,
+            org: env.org.id,
+            at: now(),
+            device: None,
+        }),
     };
     // Access to one principal expels no other.
     let reply = session
@@ -1786,7 +1786,12 @@ async fn expelled(env: Env) {
     assert_eq!(refused(&reply), Outcome::PolicyDenied);
     // Another member asks without the authority's word.
     let reply = session
-        .call(&expel(member.principal, member.principal).revocation)
+        .call(&RevokeSubmit {
+            id: RevocationId::from_bytes(random16()),
+            target: RevocationTarget::Principal(member.principal),
+            compromised_since: None,
+            requested_at: now(),
+        })
         .await;
     assert_eq!(refused(&reply), Outcome::PolicyDenied);
     // The principal about to be expelled is the only administrator.
@@ -1801,16 +1806,46 @@ async fn expelled(env: Env) {
     let still = Client::connect(broker.addr, &env.ca, &member).await;
     still.close().await;
 
+    let decision = expel(member.principal, member.principal);
+    let reply = session.call(&decision).await;
+    let ack = open_or_refusal::<AuthorityAck>(&reply).unwrap();
+    // The issuer goes away without submitting a second frame. The very entry
+    // that barred the member must carry its signed expulsion.
+    session.close().await;
+    let mut session = Client::connect(broker.addr, &env.ca, &operator).await;
     let reply = session
-        .call(&expel(member.principal, member.principal))
+        .call(&rtk_broker::wire::IdentityLogRead {
+            principal: member.principal,
+            after: ack.position - 1,
+            authority: Some(env.org.authority_access(member.principal, now())),
+            space: None,
+            org: None,
+        })
         .await;
-    open_or_refusal::<AuthorityAck>(&reply).unwrap();
+    let log = open_or_refusal::<rtk_broker::wire::IdentityLog>(&reply).unwrap();
+    assert_eq!(log.entries.len(), 1);
+    assert_eq!(
+        log.entries[0].event,
+        rtk_identity::IdentityEvent::Record(rtk_identity::IdentityRecord::Expulsion {
+            expulsion: decision.expulsion.clone(),
+            authority: decision.access.authority.clone(),
+        })
+        .to_authority()
+        .unwrap()
+    );
+    let again = session.call(&decision).await;
+    assert!(
+        open_or_refusal::<AuthorityAck>(&again)
+            .unwrap()
+            .deduplicated
+    );
     open_or_refusal::<rtk_proto::SendAccepted>(&session.call(&removal).await).unwrap();
     // The members of its spaces read the authority's word in its journal. The authority of another
     // access puts none there.
     let word = |access: PrincipalId| {
         let access = env.org.authority_access(access, now());
         let expulsion = env.org.sign_as_authority(rtk_identity::Expulsion {
+            device: None,
             principal: member.principal,
             org: env.org.id,
             at: now(),

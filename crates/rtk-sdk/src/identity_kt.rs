@@ -241,6 +241,12 @@ impl Endpoint {
                 credentials: vec![facts.credential.statement],
                 attributes: attributes(ctx, principal, current.as_ref(), size)?,
             };
+            entry
+                .attributes
+                .retain(|a| !matches!(a, KtAttribute::CredentialSignature(_)));
+            entry
+                .attributes
+                .push(KtAttribute::CredentialSignature(facts.credential.signature));
             // The custodians its devices certified and journaled (§7.11, §25 F2).
             for (device, custodian) in &crate::identity_journal::custody(ctx, principal)?
                 .0
@@ -251,6 +257,9 @@ impl Endpoint {
                     *device,
                     Some(&crate::custodian_kt::OwnCustodian::stated(custodian)),
                 );
+            }
+            if entry.devices.is_empty() {
+                entry.custodian_keys.clear();
             }
             Ok((current.as_ref() != Some(&entry)).then_some(entry))
         })

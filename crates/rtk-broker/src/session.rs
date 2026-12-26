@@ -875,12 +875,10 @@ impl Sessions {
         work.extend(retries.drain(..retry_count));
         for principal in work {
             let put_out = async {
-                match crate::identity::follow(shared, principal).await? {
-                    Some(expelled) => {
-                        crate::authority::expel(shared, self, principal, expelled).await
-                    }
-                    None => Ok(()),
+                for expelled in crate::identity::follow(shared, principal).await? {
+                    crate::authority::expel(shared, self, principal, expelled).await?;
                 }
+                Ok::<_, BrokerError>(())
             };
             // One that has to wait holds up nobody else.
             if let Err(error) = put_out.await {
