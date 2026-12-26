@@ -1274,6 +1274,18 @@ async fn fresh_journey(team: bool, different: bool) {
     assert_ne!(renewed["result"]["handovers"], saved["result"]["handovers"]);
     a.restart().await;
     assert_eq!(renewed, recovery_step(&a, complete.clone()).await);
+    // Even a complete quorum is not a member roster accepted by the operator.
+    let submit = [
+        "operator",
+        "succession",
+        "--config",
+        config,
+        "--agreements",
+        file.to_str().unwrap(),
+    ];
+    let (_, premature) = a.cli(&submit, None).await;
+    assert_eq!(premature["reply"]["status"], "reported", "{premature}");
+    assert!(again["agreed_destination"].is_null());
     let certificate = &renewed["result"]["handovers"][0]["text"];
     let agree = json!({"step":"agree","certificate":certificate});
     let assemble = |agreements: Value| json!({"step":"assemble","certificate":certificate,"agreements":agreements});
@@ -1319,6 +1331,26 @@ async fn fresh_journey(team: bool, different: bool) {
         assert_eq!(full["result"]["space"], next, "{full}");
         person.restart().await;
         assert_eq!(full, recovery_step(person, request).await);
+        fs::write(&file, json!({"reply":full}).to_string()).unwrap();
+        let (_, accepted) = person.cli(&submit, None).await;
+        assert_eq!(accepted["agreed_destination"], next, "{accepted}");
+        assert_eq!(accepted["installed"], false);
+        // Reopen the operator without the handover file after a lost reply.
+        fs::remove_file(&file).unwrap();
+        let (_, restored) = person
+            .cli(
+                &[
+                    "operator",
+                    "succession",
+                    "--config",
+                    config,
+                    "--space",
+                    name,
+                ],
+                None,
+            )
+            .await;
+        assert_eq!(restored["agreed_destination"], next, "{restored}");
         let view = done(person, &["space", "recovery", next.as_str().unwrap()]).await;
         let destination = next.as_str().unwrap();
         let settings = done(person, &["space", "get", destination]).await;

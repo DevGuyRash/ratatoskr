@@ -73,14 +73,14 @@ pub async fn operator(
             serde_json::json!({"broker":broker,"guidance":"Give this ID to the creator or a group administrator to name in advance. Keep this configuration and key directory for the replacement."}),
         ),
         (Some(space), []) => {
-            let offer = rtk_broker::succession_offer(&config, space)
+            let (offer, agreed_destination) = rtk_broker::succession_status(&config, space)
                 .await
                 .map_err(refusal)?;
             let through = offer.statement.proposal.history.len();
             let bytes = rtk_codec::to_vec(&offer)
                 .map_err(|_| Error::malformed("The signed offer could not be encoded."))?;
             Ok(
-                serde_json::json!({"broker":broker,"space":space,"through":through,"checked_at":offer.statement.checked_at,"offer":BASE64.encode(&bytes),"guidance":"Give this private file to members. Keep the original process stopped and collect exactly the required votes shown by rtk space successors."}),
+                serde_json::json!({"broker":broker,"space":space,"agreed_destination":agreed_destination,"through":through,"checked_at":offer.statement.checked_at,"offer":BASE64.encode(&bytes),"guidance":"Give this private file to members. Keep the original process stopped and collect exactly the required votes shown by rtk space successors."}),
             )
         }
         (None, files) if !files.is_empty() && files.len() <= MAX_VOTES => {
@@ -122,16 +122,46 @@ pub async fn operator(
 
 /// Verify an appointment independently of the people who collected it.
 /// The certificate can be presented repeatedly, including after restart.
-pub async fn appointment(config: &Path, encoded: &str) -> Result<serde_json::Value> {
+pub async fn appointment(
+    config: &Path,
+    encoded: &str,
+    agreements: bool,
+) -> Result<serde_json::Value> {
     let config = BrokerConfig::load(config).map_err(refusal)?;
     let invalid = || {
-        Error::malformed("Ask the members for the result of rtk space recover with step certify.")
+        Error::malformed(if agreements {
+            "Ask the members for the result of rtk space recover with step assemble, including every person's agreement."
+        } else {
+            "Ask the members for the result of rtk space recover with step certify."
+        })
     };
     let bytes = BASE64.decode(encoded.as_bytes()).map_err(|_| invalid())?;
-    let certificate = rtk_codec::from_slice(&bytes).map_err(|_| invalid())?;
-    let (plan, work) = rtk_broker::check_fresh_appointment(&config, certificate)
-        .await
-        .map_err(refusal)?;
+    let (plan, work) = if agreements {
+        let assembly = rtk_codec::from_slice(&bytes).map_err(|_| invalid())?;
+        rtk_broker::accept_fresh_agreements(&config, assembly)
+            .await
+            .map_err(|error| match error.outcome() {
+                Outcome::PolicyDenied => Error::refused(
+                    Outcome::PolicyDenied,
+                    "Check the old quorum and ask every named person for one current agreement to the same appointment. Run assemble again with the complete set.",
+                ),
+                Outcome::CasConflict => Error::refused(
+                    Outcome::CasConflict,
+                    "This operator already recorded a different destination. Keep both records and compare the original appointments.",
+                ),
+                _ => refusal(error),
+            })?
+    } else {
+        let certificate = rtk_codec::from_slice(&bytes).map_err(|_| invalid())?;
+        rtk_broker::check_fresh_appointment(&config, certificate)
+            .await
+            .map_err(refusal)?
+    };
+    let guidance = if agreements {
+        "Each named person agreed. The operator saved the roster. The new conversation is not serving. Keep the original stores and all recovery files."
+    } else {
+        "The quorum appointed this destination. No conversation has started. Each member must agree separately. Keep the original stores and the certificate."
+    };
     let actions: Vec<_> = work
         .statement
         .attempts
@@ -147,10 +177,10 @@ pub async fn appointment(config: &Path, encoded: &str) -> Result<serde_json::Val
         .collect();
     let encoded = BASE64.encode(&rtk_codec::to_vec(&work).map_err(|_| invalid())?);
     Ok(serde_json::json!({
-        "work":encoded, "actions":actions,
+        "work":encoded, "actions":actions, "agreed_destination":agreements.then_some(plan.destination),
         "space":plan.statement.space, "destination":plan.destination, "members":plan.members, "left_out":plan.left_out,
         "through":plan.statement.anchor.seq, "end":plan.end, "fork":plan.fork,
         "generation":plan.statement.generation, "installed":false,
-        "guidance":"The quorum appointed this destination. No conversation has started. Each member must agree separately. Keep the original stores and the certificate."
+        "guidance":guidance
     }))
 }

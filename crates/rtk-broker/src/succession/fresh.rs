@@ -7,7 +7,7 @@ use crate::{BrokerResult, SpacePolicy};
 use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
 use rtk_delivery::{SuccessionStatement, SuccessionVote};
 use rtk_proto::{BrokerId, Signed, SignedAnnotation, Statement, tagged_digest};
-use rtk_types::{DeviceId, Outcome, PrincipalId, Seq, SpaceId};
+use rtk_types::{DeviceId, Outcome, PrincipalId, Seq, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -513,3 +513,91 @@ pub(crate) async fn original_work(
 }
 
 pub type Inspection = (Plan, Signed<Work>);
+
+/// One device speaks only for its own principal. This is also the
+/// existing member-recovery agreement, with a distinct plan digest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryAgreement {
+    pub plan: [u8; 32],
+    pub principal: PrincipalId,
+    pub device: DeviceId,
+    pub expires: Timestamp,
+}
+impl Statement for RecoveryAgreement {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.sdk.reinitialization", KeyClass::Device)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Assembly {
+    pub certificate: Certificate,
+    pub agreements: Vec<Signed<RecoveryAgreement>>,
+}
+
+impl Plan {
+    pub fn agreement_id(&self) -> BrokerResult<[u8; 32]> {
+        Ok(tagged_digest("ratatoskr.succession.participants/1", self)?)
+    }
+
+    pub fn verify_agreements(
+        &self,
+        devices: &Devices,
+        agreements: &[Signed<RecoveryAgreement>],
+        now: Timestamp,
+    ) -> BrokerResult<()> {
+        if agreements.len() != self.members.len() {
+            return Err(denied());
+        }
+        let expected = self.agreement_id()?;
+        let mut seen = BTreeSet::new();
+        for signed in agreements {
+            let (principal, key) = devices.get(&signed.statement.device).ok_or_else(denied)?;
+            let claim = signed.verify(key)?;
+            if claim.plan != expected
+                || claim.principal != *principal
+                || !self.members.contains(principal)
+                || claim.expires <= now
+                || !seen.insert(*principal)
+            {
+                return Err(denied());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A checked roster held by the proposed operator. It confers no lease.
+/// The signed date records when the agreements were still current.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Accepted {
+    pub plan: Plan,
+    pub assembly: Assembly,
+    pub at: Timestamp,
+}
+
+impl Statement for Accepted {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.succession.accepted/1", KeyClass::Broker)
+    }
+}
+
+pub(crate) fn accepted(
+    path: &std::path::Path,
+    key: &VerifyingKey,
+    space: SpaceId,
+) -> BrokerResult<Option<Accepted>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(crate::BrokerError::Config(e.to_string())),
+    };
+    let signed: Signed<Accepted> = crate::wire::decode(&bytes)?;
+    let record = signed.verify(key)?;
+    if record.plan.statement.space != space
+        || record.plan.statement.new_broker != BrokerId::from_key(key)
+    {
+        return Err(fenced());
+    }
+    Ok(Some(signed.statement))
+}

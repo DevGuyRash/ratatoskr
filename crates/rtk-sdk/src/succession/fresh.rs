@@ -392,11 +392,7 @@ const AGREED: &str = "fresh-membership-agreement";
 pub(crate) const ARCHIVE: &str = "fresh-membership-archive";
 type Agreement = Signed<crate::RecoveryAgreement>;
 
-#[derive(Serialize, Deserialize)]
-struct Archive {
-    certificate: Certificate,
-    agreements: Vec<Agreement>,
-}
+use rtk_broker::succession::fresh::Assembly as Archive;
 
 /// Metadata only. Read the original references through the usual view gates.
 pub struct FreshArchive {
@@ -432,7 +428,7 @@ pub(crate) fn read_prefix(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<(SpaceId,
 }
 
 fn agreement_id(plan: &Plan) -> Result<[u8; 32]> {
-    Ok(tagged_digest("ratatoskr.succession.participants/1", plan)?)
+    plan.agreement_id().map_err(refused)
 }
 
 /// The member's own stay must agree with the voters through the anchor.
@@ -495,31 +491,18 @@ fn participant(ctx: &mut Ctx<'_>, certificate: &Certificate) -> Result<Plan> {
 }
 
 fn verify_agreements(ctx: &mut Ctx<'_>, plan: &Plan, agreements: &[Agreement]) -> Result<()> {
-    if agreements.len() != plan.members.len() {
-        return Err(Outcome::PolicyDenied.into());
-    }
-    let expected = agreement_id(plan)?;
-    let roster = space::shown_roster(ctx, plan.statement.space)?;
-    let mut seen = std::collections::BTreeSet::new();
+    let devices = space::shown_roster(ctx, plan.statement.space)?
+        .into_iter()
+        .map(|cert| (cert.device, (cert.principal, cert.device_key)))
+        .collect();
+    plan.verify_agreements(&devices, agreements, ctx.now)
+        .map_err(refused)?;
     let own: Agreement = ctx
         .tx
         .get(AGREED, plan.destination.as_bytes())?
         .ok_or(Outcome::PolicyDenied)?;
-    for signed in agreements {
-        let member = roster
-            .iter()
-            .find(|cert| cert.device == signed.statement.device)
-            .ok_or(Outcome::NotAdmitted)?;
-        let claim = signed.verify(&member.device_key)?;
-        if claim.plan != expected
-            || claim.principal != member.principal
-            || !plan.members.contains(&claim.principal)
-            || claim.expires <= ctx.now
-            || !seen.insert(claim.principal)
-            || (claim.principal == ctx.principal()? && *signed != own)
-        {
-            return Err(Outcome::PolicyDenied.into());
-        }
+    if own.statement.principal != ctx.principal()? || !agreements.contains(&own) {
+        return Err(Outcome::PolicyDenied.into());
     }
     Ok(())
 }

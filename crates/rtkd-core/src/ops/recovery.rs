@@ -386,7 +386,13 @@ async fn recover(
                 .iter()
                 .map(|a| parse(a, "Give each member's own confirmed agreement."))
                 .collect::<Result<_>>()?;
-            let plan = endpoint.assemble_fresh(certificate,agreements).await.map_err(|e| {
+            let mut assembly = rtk_broker::succession::fresh::Assembly {
+                certificate,
+                agreements,
+            };
+            assembly.agreements.sort_by_key(|a| a.statement.principal);
+            let output = handovers(vec![(runtime.principal(), &assembly)])?;
+            let plan = endpoint.assemble_fresh(assembly.certificate,assembly.agreements).await.map_err(|e| {
                 if e.outcome() == Outcome::PolicyDenied {
                     Error::refused(Outcome::PolicyDenied,"Ask each named member, including yourself, for one current agreement with this certificate. A vote cannot enrol another person.")
                 } else { fresh_error(e) }
@@ -396,7 +402,7 @@ async fn recover(
                 SpaceRecoverResult {
                     space: plan.destination,
                     proposal: None,
-                    handovers: vec![],
+                    handovers: output,
                 },
             )
         }

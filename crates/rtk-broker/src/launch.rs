@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use crate::succession::fresh;
 use rtk_env::{Clock, SystemClock};
 use rtk_kt::OperatorStatement;
 use rtk_net::tls::TlsIdentity;
@@ -382,15 +383,15 @@ enum Job {
         enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
         metadata: Option<Arc<dyn crate::metadata::MetadataExtension>>,
     },
-    Inspect(
-        rtk_types::SpaceId,
-        Option<Box<crate::succession::fresh::Certificate>>,
-    ),
+    Inspect(rtk_types::SpaceId, Option<Box<fresh::Assembly>>),
     Install(crate::succession::Appointment),
 }
 enum Opened {
     Service(Box<Launched>),
-    Offer(Box<rtk_proto::Signed<crate::succession::Offer>>),
+    Offer(
+        Box<rtk_proto::Signed<crate::succession::Offer>>,
+        Option<rtk_types::SpaceId>,
+    ),
     Certified(Box<crate::succession::fresh::Inspection>),
     Installed,
 }
@@ -415,8 +416,19 @@ pub async fn succession_offer(
     config: &BrokerConfig,
     space: rtk_types::SpaceId,
 ) -> BrokerResult<rtk_proto::Signed<crate::succession::Offer>> {
+    Ok(succession_status(config, space).await?.0)
+}
+
+/// Return the agreed destination on a second inspection after restart.
+pub async fn succession_status(
+    config: &BrokerConfig,
+    space: rtk_types::SpaceId,
+) -> BrokerResult<(
+    rtk_proto::Signed<crate::succession::Offer>,
+    Option<rtk_types::SpaceId>,
+)> {
     match offline(config, Job::Inspect(space, None)).await? {
-        Opened::Offer(proposal) => Ok(*proposal),
+        Opened::Offer(proposal, agreed) => Ok((*proposal, agreed)),
         _ => Err(BrokerError::Failed("expected succession offer")),
     }
 }
@@ -427,8 +439,34 @@ pub async fn check_fresh_appointment(
     config: &BrokerConfig,
     certificate: crate::succession::fresh::Certificate,
 ) -> BrokerResult<crate::succession::fresh::Inspection> {
-    let space = certificate.offer.statement.proposal.space;
-    match offline(config, Job::Inspect(space, Some(Box::new(certificate)))).await? {
+    inspect_assembly(
+        config,
+        fresh::Assembly {
+            certificate,
+            agreements: Vec::new(),
+        },
+    )
+    .await
+}
+
+/// Save only a complete set of agreements to the exact decision. A quorum
+/// certificate alone is for inspection and cannot reserve a roster.
+pub async fn accept_fresh_agreements(
+    config: &BrokerConfig,
+    assembly: fresh::Assembly,
+) -> BrokerResult<fresh::Inspection> {
+    if assembly.agreements.is_empty() {
+        return Err(BrokerError::refused(rtk_types::Outcome::PolicyDenied));
+    }
+    inspect_assembly(config, assembly).await
+}
+
+async fn inspect_assembly(
+    config: &BrokerConfig,
+    assembly: fresh::Assembly,
+) -> BrokerResult<fresh::Inspection> {
+    let space = assembly.certificate.offer.statement.proposal.space;
+    match offline(config, Job::Inspect(space, Some(Box::new(assembly)))).await? {
         Opened::Certified(plan) => Ok(*plan),
         _ => Err(BrokerError::Failed("expected verified appointment")),
     }
@@ -704,7 +742,12 @@ where
         return Err(BrokerError::refused(rtk_types::Outcome::JournalUnavailable));
     }
     match job {
-        Job::Inspect(space, certificate) => {
+        Job::Inspect(space, submitted) => {
+            let path = config
+                .signing_directory()
+                .join(format!("members-{space}.rce"));
+            let prior = fresh::accepted(&path, &keys.verifying_key(), space)?;
+            let destination = prior.as_ref().map(|a| a.plan.destination);
             let (offer, policy, devices, signers) = crate::succession::inspect(
                 &journals,
                 space,
@@ -712,28 +755,58 @@ where
                 SystemClock.now(),
                 &mut audit,
                 &blobs,
-                certificate.as_deref(),
+                submitted.as_deref().map(|a| &a.certificate),
             )
             .await?;
-            if let Some(certificate) = certificate {
-                if certificate.offer.statement.proposal != offer.proposal
-                    || certificate.offer.statement.epoch != offer.epoch
-                {
+            if let Some(assembly) = submitted {
+                let held = &assembly.certificate.offer.statement;
+                if held.proposal != offer.proposal || held.epoch != offer.epoch {
                     return Err(BrokerError::refused(rtk_types::Outcome::Fenced));
                 }
-                let plan = journals
+                let now = offer.checked_at;
+                let (plan, accepted) = journals
                     .compute()
-                    .submit(move || certificate.verify(&policy, &devices, &signers))?
+                    .submit(move || -> BrokerResult<_> {
+                        let plan = assembly.certificate.verify(&policy, &devices, &signers)?;
+                        if assembly.agreements.is_empty() {
+                            return Ok((plan, None));
+                        }
+                        if let Some(previous) = prior {
+                            if previous.plan != plan {
+                                return Err(BrokerError::refused(rtk_types::Outcome::CasConflict));
+                            }
+                            if previous.assembly.agreements == assembly.agreements {
+                                // The persisted receipt dates the approvals. A
+                                // reply lost before expiry is still retrievable.
+                                plan.verify_agreements(
+                                    &devices,
+                                    &assembly.agreements,
+                                    previous.at,
+                                )?;
+                                return Ok((plan, None));
+                            }
+                        }
+                        plan.verify_agreements(&devices, &assembly.agreements, now)?;
+                        let record = fresh::Accepted {
+                            plan: plan.clone(),
+                            assembly: *assembly,
+                            at: now,
+                        };
+                        Ok((plan, Some(record)))
+                    })?
                     .await??;
-                let work = crate::succession::fresh::original_work(
-                    &journals.evidence,
-                    offer.proposal.evidence,
-                    &plan,
-                )
-                .await?;
+                let work = fresh::original_work(&journals.evidence, offer.proposal.evidence, &plan)
+                    .await?;
                 let signed = journals
                     .compute()
-                    .submit(move || rtk_proto::Signed::sign(work, keys.signing()))?
+                    .submit(move || -> BrokerResult<_> {
+                        let signed = rtk_proto::Signed::sign(work, keys.signing())?;
+                        if let Some(record) = accepted {
+                            let receipt = rtk_proto::Signed::sign(record, keys.signing())?;
+                            crate::witnessing::persist(&path, &crate::wire::encode(&receipt)?)?;
+                        }
+                        Ok(signed)
+                    })?
                     .await??;
                 return Ok(Opened::Certified(Box::new((plan, signed))));
             }
@@ -741,7 +814,7 @@ where
                 .compute()
                 .submit(move || rtk_proto::Signed::sign(offer, keys.signing()))?
                 .await??;
-            Ok(Opened::Offer(Box::new(signed)))
+            Ok(Opened::Offer(Box::new(signed), destination))
         }
         Job::Install(decision) => {
             let leases = Leases::single(keys.broker_id());

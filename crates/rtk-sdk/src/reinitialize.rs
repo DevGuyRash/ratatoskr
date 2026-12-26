@@ -23,10 +23,9 @@
 use crate::endpoint::Ctx;
 use crate::space::{self, JoinOffer, PendingAdmission, ProposedSpace};
 use crate::{BrokerClient, Endpoint, Invitation, JoinDecision, Result, SdkError, Welcome};
-use rtk_crypto::{KeyClass, StatementClass};
 use rtk_kt::{ComparisonArtifacts, ForkResponse};
-use rtk_proto::{Checkpoint, Payload, Signed, Statement};
-use rtk_types::{DeviceId, MessageRef, Outcome, PrincipalId, ProposalId, SpaceId, Timestamp};
+use rtk_proto::{Checkpoint, Payload, Signed};
+use rtk_types::{MessageRef, Outcome, PrincipalId, ProposalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -71,18 +70,7 @@ pub struct RecoveryMembership {
     pub participants: BTreeSet<PrincipalId>,
     pub evidence: [u8; 32],
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecoveryAgreement {
-    pub plan: [u8; 32],
-    pub principal: PrincipalId,
-    pub device: DeviceId,
-    pub expires: Timestamp,
-}
-impl Statement for RecoveryAgreement {
-    fn statement_class(&self) -> StatementClass {
-        StatementClass::new("ratatoskr.sdk.reinitialization", KeyClass::Device)
-    }
-}
+pub use rtk_broker::succession::fresh::RecoveryAgreement;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReinitializationDecision {
     pub plan: ReinitializationPlan,
