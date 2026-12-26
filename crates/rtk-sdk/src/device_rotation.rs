@@ -113,6 +113,11 @@ pub(crate) fn start(ctx: &mut Ctx<'_>, device: DeviceId) -> Result<()> {
         next.verifying_key(),
         facts.next_change_at(ctx.now),
     )?;
+    let change = DeviceSetChange::KeyRotated {
+        principal,
+        rotation: rotation.clone(),
+    };
+    facts.require_room(&change)?;
     // The device admits its new key itself: its previous key signed the rotation (§4.5).
     let certificate = Signed::sign(
         DeviceCertificate {

@@ -116,16 +116,15 @@ pub(crate) fn complete_link(
         certificate: certificate.clone(),
         signer: own_key,
     };
+    let change = rtk_identity::DeviceSetChange::Admitted {
+        certificate: entry.certificate.clone(),
+        signer: own_key,
+    };
+    facts.require_room(&change)?;
     facts.chain.push(entry.clone());
     crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts.clone())?;
     crate::transparency::expect_device(ctx, &certificate.statement)?;
-    crate::identity_journal::journal_device_set(
-        ctx,
-        rtk_identity::DeviceSetChange::Admitted {
-            certificate: entry.certificate.clone(),
-            signer: own_key,
-        },
-    )?;
+    crate::identity_journal::journal_device_set(ctx, change)?;
     let body = rtk_codec::to_vec(&DeviceSetNotice { entry })?;
     crate::identity_journal::broadcast(ctx, DEVICE_SET_CONTROL, &body)?;
     // The new device is not told of a code that nobody confirmed. It meets that in the journal, and

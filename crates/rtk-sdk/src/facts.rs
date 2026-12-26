@@ -841,6 +841,16 @@ impl PrincipalFacts {
         }
     }
 
+    /// Refuse `change`, which this device is about to make, where nobody would count it
+    /// ([`Self::has_room`]).
+    pub(crate) fn require_room(&self, change: &DeviceSetChange) -> Result<()> {
+        if self.has_room(change) {
+            return Ok(());
+        }
+        tracing::warn!(target: "rtk_sdk", principal = %self.principal(), "an identity went through so many changes that it takes no more of this kind; only its organization can issue it anew");
+        Err(Outcome::NotAdmitted.into())
+    }
+
     /// The date of a change this device adds to this history at `now`: after everything the history
     /// holds, also what a clock that ran ahead dated. A later change of the code or of a device's key is
     /// refused with an earlier date, and earlier versions of this program order by date all the

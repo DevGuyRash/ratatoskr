@@ -723,10 +723,16 @@ impl Endpoint {
                 let device_signature = keys
                     .signing()
                     .sign(DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation.statement)?;
+                let change = rtk_identity::DeviceSetChange::RecoveryRotated {
+                    rotation: rotation.clone(),
+                    device_signature,
+                    signer,
+                };
+                tried.require_room(&change)?;
                 tried.recovery_changes.push(RecoveryChange {
                     after_certificates: tried.chain.len(),
                     signer,
-                    rotation: rotation.clone(),
+                    rotation,
                     device_signature,
                 });
                 let after = tried.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust);
@@ -737,11 +743,7 @@ impl Endpoint {
                 {
                     return Err(Outcome::NotAdmitted.into());
                 }
-                Ok(Some(rtk_identity::DeviceSetChange::RecoveryRotated {
-                    rotation,
-                    device_signature,
-                    signer,
-                }))
+                Ok(Some(change))
             })
             .await?;
         let Some(change) = change else {
