@@ -3978,6 +3978,13 @@ fn rehearse(args: &RehearseArgs, json_mode: bool) -> i32 {
     match response {
         Some(value) => {
             emit_line(render(&value, json_mode));
+            // Keep stdout a single schema-checked response for JSON consumers.
+            let scope = "This result covers only the selected catalogue checks. The catalogue samples five SQLite fault schedules per seed. It omits the full takeover and restore matrix, PostgreSQL, live federation, native platform launches, R0/R1/R2 journeys through shipped services and confirmation through a pseudo-terminal. See rtk-e2e for separate process tests.";
+            if json_mode {
+                eprintln!("{scope}");
+            } else {
+                emit_line(scope);
+            }
             response_exit_code(&value)
         }
         None => {

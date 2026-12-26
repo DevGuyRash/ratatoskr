@@ -130,6 +130,18 @@ impl Installation {
         reader.join().unwrap()
     }
 
+    // §20.1: the program controls both ends of the exchange on this account.
+    fn shared_shell(&self, agent: Option<&str>, args: &[&str]) -> Value {
+        #[cfg(unix)]
+        {
+            let printed = self.on_a_terminal(agent, args);
+            let mut response: Value = serde_json::from_str(&printed).unwrap();
+            response["reply"].take()
+        }
+        #[cfg(not(unix))]
+        self.rtk(agent, args)
+    }
+
     fn eventually<T>(&self, what: &str, mut check: impl FnMut() -> Option<T>) -> T {
         let deadline = Instant::now() + WAIT;
         loop {
@@ -552,7 +564,7 @@ fn a_person_decides_who_may_write_to_them_and_reaches_their_own_agent() {
     assert_eq!(reply["proposal_id"], proposal);
 
     // The person reads the decision first. The peer's own words are no part of it.
-    let shown = machine.rtk(None, &["confirm", proposal]);
+    let shown = machine.shared_shell(None, &["confirm", proposal]);
     assert_eq!(shown["outcome"], "ceremony-required");
     let decision = text(&shown, "reason");
     assert!(
@@ -580,7 +592,10 @@ fn a_person_decides_who_may_write_to_them_and_reaches_their_own_agent() {
         1,
         "nothing was decided"
     );
-    assert_eq!(machine.refused(None, &accept), "durably-queued");
+    // On the shared account the very same program can select the person's profile.
+    let accepted = machine.shared_shell(None, &accept);
+    assert_eq!(accepted["outcome"], "durably-queued");
+    assert!(text(&accepted, "reason").contains("without a separated confirmation"));
 
     let space = machine.eventually("the direct space opens for the agent", || {
         let reply = machine.rtk(Some("bob"), &["dm", person]);
@@ -744,7 +759,7 @@ fn a_person_lets_a_mention_pull_their_agent_into_a_thread() {
     let itself = ["mention", "pull", "--args", &start];
     assert_eq!(machine.refused(Some("bob"), &itself), "separation-required");
     let allow = ["consent", "allow-pull", space, person];
-    let shown = machine.rtk(Some("bob"), &allow);
+    let shown = machine.shared_shell(Some("bob"), &allow);
     assert_eq!(shown["outcome"], "ceremony-required", "{shown}");
     let said = text(&shown, "reason");
     assert!(said.contains(space) && said.contains(person), "{said}");
@@ -754,7 +769,9 @@ fn a_person_lets_a_mention_pull_their_agent_into_a_thread() {
     assert_eq!(machine.refused(Some("bob"), &wrong), "policy-denied");
     assert!(!flagged("bob, meanwhile"));
     let confirmed = with(code);
-    assert_eq!(machine.refused(Some("bob"), &confirmed), "durably-queued");
+    let accepted = machine.shared_shell(Some("bob"), &confirmed);
+    assert_eq!(accepted["outcome"], "durably-queued");
+    assert!(text(&accepted, "reason").contains("without a separated confirmation"));
     assert!(flagged("bob, please"));
 
     machine.done(Some("bob"), &["mention", "pull", "--args", &stop]);

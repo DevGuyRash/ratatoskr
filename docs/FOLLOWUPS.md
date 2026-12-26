@@ -116,6 +116,8 @@ The PRD left these open, or a choice had to be made before the owner could be as
 
 ## Not proven yet
 
+- **Agent journeys (§17.4).** [Links](../crates/rtk-e2e/tests/links.rs) covers R0 and local R2 with the public box reader and the age library. [Gateway](../crates/rtk-e2e/tests/gateway.rs) covers R0 and curl. No complete pass or hosted-tool qualification is claimed. The gateway always refuses `secret.use` with `unsupported-for-recipient` on SC-3/X0. R1 needs a qualifying custodian and tool boundary before it can pass. [First use](../crates/rtk-e2e/tests/first_use.rs) exercises shared-account confirmation on a Unix pseudo-terminal. These process tests run separately from `rtk rehearse`, whose scope notice goes to stderr with `--json`. The full native takeover and restore matrix remains unproven.
+
 What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md#what-was-only-shown-against-stand-ins), and what a real check needs is in [the owner's list](RELEASING.md#what-the-owner-has-to-supply).
 
 - **What a passed check means.** A state is merged into `main` only after the complete check (`cargo xtask ci`) passed on exactly that commit, on GitHub's Linux machines. So it passed for what you read on `main`. On another branch it may not have. Tests that are marked as ignored prove nothing, and neither does a rehearsal (`rtk rehearse`): it checks decisions in a model, and says nothing of isolation, delivery by a provider, faults of PostgreSQL or capacity.

@@ -159,6 +159,8 @@ pub struct CeremonyStatus {
     pub label: &'static str,
     pub reason: &'static str,
 }
+pub(crate) const SHARED_LABEL: &str = "without a separated confirmation";
+
 pub fn unavailable(
     proposal: ProposalId,
     report: &PlatformReport,
@@ -172,7 +174,7 @@ pub fn unavailable(
             } else {
                 Outcome::CeremonyRequired
             },
-            label: "without a separated confirmation",
+            label: SHARED_LABEL,
             reason: "no channel the agent cannot drive; dependent ceremony capabilities unavailable",
         }
     } else {
