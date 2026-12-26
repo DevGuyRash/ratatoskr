@@ -389,6 +389,7 @@ pub(crate) struct Journals<P, J> {
     pub(crate) authority: J,
     pub(crate) evidence: J,
     compute: Arc<ComputePool>,
+    tracker: tokio_util::task::TaskTracker,
     registered: std::sync::Mutex<BTreeSet<(u8, Scope)>>,
     mode: RwLock<ServingMode>,
     refusal: RwLock<Option<Outcome>>,
@@ -424,12 +425,19 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    pub(crate) fn new(primary: P, authority: J, evidence: J, compute: Arc<ComputePool>) -> Self {
+    pub(crate) fn new(
+        primary: P,
+        authority: J,
+        evidence: J,
+        compute: Arc<ComputePool>,
+        tracker: tokio_util::task::TaskTracker,
+    ) -> Self {
         Self {
             primary,
             authority,
             evidence,
             compute,
+            tracker,
             registered: std::sync::Mutex::new(BTreeSet::new()),
             mode: RwLock::new(ServingMode::FailClosed),
             refusal: RwLock::new(Some(Outcome::JournalUnavailable)),
@@ -548,7 +556,7 @@ where
         validate: V,
     ) -> BrokerResult<AppendOutcome>
     where
-        V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send,
+        V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send + 'static,
     {
         self.commit_authority_keyed(lease, event, event.dedup_key()?, validate)
             .await
@@ -566,7 +574,7 @@ where
         validate: V,
     ) -> BrokerResult<AppendOutcome>
     where
-        V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send,
+        V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send + 'static,
     {
         self.commit_authority_data(lease, event, key, AuthorityData::default(), validate)
             .await
@@ -581,7 +589,7 @@ where
         validate: V,
     ) -> BrokerResult<AppendOutcome>
     where
-        V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send,
+        V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send + 'static,
     {
         let body = encode(&AuthorityRecord {
             event: event.clone(),
@@ -600,7 +608,7 @@ where
         validate: V,
     ) -> BrokerResult<AppendOutcome>
     where
-        V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send,
+        V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send + 'static,
     {
         self.require_serving()?;
         self.settle(scope).await?;
@@ -615,17 +623,40 @@ where
         // application is known complete. Dropping this future at any await must not leave a
         // committed suffix invisible to the next operation.
         let writer = self.block_for_commit(scope).await?;
-        let outcome = match rtk_store::commit_journal_first(
-            &self.primary,
-            &self.authority,
-            JournalKind::Authority,
-            lease,
-            (scope, key, body),
-            validate,
-            &apply_authority::<P::ApplyTxn>,
-        )
-        .await
-        {
+        // Dropping a submitted append future does not recall a SQLite writer
+        // or a COMMIT already sent to a server. Keep the scope gate with the
+        // operation until application finishes. If the receiver disappears,
+        // dropping the returned guard leaves the marker for the next reader.
+        let primary = self.primary.clone();
+        let authority = self.authority.clone();
+        let caller = tokio_util::sync::CancellationToken::new();
+        let _cancel = caller.clone().drop_guard();
+        let (writer, result) = self
+            .tracker
+            .spawn(async move {
+                let result = rtk_store::commit_journal_first(
+                    &primary,
+                    &authority,
+                    JournalKind::Authority,
+                    lease,
+                    (scope, key, body),
+                    move |tx| {
+                        Box::pin(async move {
+                            validate(tx).await?;
+                            if caller.is_cancelled() {
+                                return Err(StoreError::Refused(Outcome::TimedOut));
+                            }
+                            Ok(())
+                        })
+                    },
+                    &apply_authority::<P::ApplyTxn>,
+                )
+                .await;
+                (writer, result)
+            })
+            .await
+            .map_err(|_| BrokerError::refused(Outcome::JournalUnavailable))?;
+        let outcome = match result {
             Ok(outcome) => {
                 self.repairs().complete(scope);
                 drop(writer);

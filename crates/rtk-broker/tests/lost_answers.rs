@@ -75,6 +75,28 @@ async fn first_answer(
     client.close().await;
 }
 
+// Publication has already claimed the only session place when the ready write fails (§4.9).
+on_both! {
+    a_failed_ready_write_releases_the_only_session_place => lost_ready;
+}
+
+async fn lost_ready(env: Env) {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let mut options = Start::default();
+    options.limits.max_connections = 1;
+    let broker = env.start(options).await;
+    let point = "broker.write_session_ready";
+    failpoints::set(point, Action::Error);
+    let failed =
+        Client::establish(broker.addr, &env.ca, &env.org.identity(), Binding::Exporter).await;
+    failpoints::remove(point);
+    assert_eq!(failed.err(), Some(Outcome::TargetUnavailable));
+    let mut other = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    create_space(&mut other).await;
+    other.close().await;
+    broker.stop().await;
+}
+
 /// The broker is told to stop when a message, or a commit, is on its disk and the answer is not
 /// yet on its way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -319,4 +341,122 @@ async fn a_lost_hook_declaration_is_unknown_and_the_registration_exists() {
     reader.close().await;
     owner.close().await;
     broker.stop().await;
+}
+
+/// Pause inside the store after durability and before its acknowledgement.
+async fn lose_log_answer(env: &Env, sender: &mut Client, space: SpaceId, frame: Frame) -> Frame {
+    const POINT: &str = "sequenced.after_commit";
+    let before = held(env, space).await;
+    let pause = failpoints::pause(POINT);
+    let corr = sender.send_frames(vec![frame]).await[0];
+    tokio::time::timeout(WAIT, async {
+        while !pause.entered() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(held(env, space).await, before + 1);
+    pause.fail();
+    sender.response(corr).await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_quiet_subscriber_gets_membership_even_when_the_commit_answer_is_lost() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    for backend in [Backend::Sqlite, Backend::Postgres] {
+        let Some(env) = Env::new(backend).await else {
+            continue;
+        };
+        let broker = env.start(Start::default()).await;
+        let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+        let mut reader = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+        let (space, joined) = space_with(&mut owner, &mut [&mut reader]).await;
+        let _ = reader.next(QUIET).await;
+        let add = commit(
+            &owner.id,
+            space,
+            1,
+            Generation(1),
+            &[&env.org.identity()],
+            &[],
+        );
+        let frame = owner.frame(&add);
+        let reply = lose_log_answer(&env, &mut owner, space, frame).await;
+        assert_eq!(refused(&reply), UNKNOWN);
+        // The retry must not be what wakes this already subscribed reader.
+        let got = items_through(&mut reader, joined + 1, WAIT).await;
+        assert_seqs(&got, &broker.key, &[joined + 1]);
+        assert!(matches!(got.as_slice(), [Item::Message(_)]));
+        let retry: SendAccepted = open_or_refusal(&owner.call(&add).await).unwrap();
+        assert!(retry.deduplicated);
+        assert_eq!(retry.annotation.statement.seq.0, joined + 1);
+        assert!(
+            items_through(&mut reader, joined + 2, QUIET)
+                .await
+                .is_empty()
+        );
+        reader.close().await;
+        owner.close().await;
+        broker.stop().await;
+    }
+}
+
+/// The burn is journaled before its notice. A retry of notice publication
+/// sees an advanced cursor when only the storage acknowledgement was lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_quiet_subscriber_gets_the_durable_burn_notice_without_another_request() {
+    use rtk_broker::wire::{BurnSubmit, Notice};
+    use rtk_proto::{BurnRequest, Scope, Signed};
+    let _alone = ONE_AT_A_TIME.lock().await;
+    for backend in [Backend::Sqlite, Backend::Postgres] {
+        let Some(env) = Env::new(backend).await else {
+            continue;
+        };
+        let broker = env.start(Start::default()).await;
+        let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+        let mut reader = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+        let (space, _) = space_with(&mut owner, &mut [&mut reader]).await;
+        let sent = send_text(&mut owner, space, 1, b"explicit burn").await;
+        let target = sent.annotation.statement.message_ref();
+        let seq = target.seq.0;
+        assert_seqs(
+            &items_through(&mut reader, seq, WAIT).await,
+            &broker.key,
+            &[seq],
+        );
+        let _ = reader.next(QUIET).await;
+        let before = env.journal_head(Db::Authority, Scope::Space(space)).await;
+        let burn = BurnSubmit {
+            request: Signed::sign(
+                BurnRequest {
+                    target,
+                    requester: owner.id.device,
+                    requested_at: now(),
+                },
+                &owner.id.key,
+            )
+            .unwrap(),
+        };
+        let frame = owner.frame(&burn);
+        let _answer = lose_log_answer(&env, &mut owner, space, frame).await;
+        let got = items_through(&mut reader, seq + 1, WAIT).await;
+        assert_seqs(&got, &broker.key, &[seq + 1]);
+        let Item::Notice(delivery) = &got[0] else {
+            panic!("expected the burn notice")
+        };
+        assert!(
+            matches!(&delivery.notice, Notice::Burn(n) if n.seq == target.seq && n.header_digest == target.header_digest)
+        );
+        assert_eq!(
+            env.journal_head(Db::Authority, Scope::Space(space))
+                .await
+                .position,
+            before.position + 1
+        );
+        assert!(items_through(&mut reader, seq + 2, QUIET).await.is_empty());
+        reader.close().await;
+        owner.close().await;
+        broker.stop().await;
+    }
 }

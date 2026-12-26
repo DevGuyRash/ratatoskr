@@ -1089,9 +1089,8 @@ pub(crate) fn is_attached(ctx: &crate::endpoint::Ctx<'_>, principal: PrincipalId
 }
 
 /// Whether `member` was let into `space` for an attachment that ended, by whatever ended it, while no
-/// other stands for it (PRD §17.6). One that this endpoint cannot judge now may stand. How a member
-/// came in that this endpoint did not see come is left to those who did ([`crate::let_in`]), and a
-/// person is taken out for no attachment.
+/// other stands for it (PRD §17.6). One that this endpoint cannot judge now may stand.
+/// A person is taken out for no attachment.
 pub(crate) fn ended_for(
     ctx: &crate::endpoint::Ctx<'_>,
     space: SpaceId,
@@ -1234,14 +1233,7 @@ pub(crate) fn apply_announced(
     }
     let approved = approved.ok_or(Outcome::CeremonyRequired)?;
     judge_in_space(ctx, &record, roster, &row.attachment, &approved.approval)?;
-    // Whether it let its bridge in is no part of the state: a member that does not hold the approvals
-    // themselves, whose place in the log no clock moves, does not know it.
-    let given = approved.approval.digests()?;
-    let request = row.attachment.request_id();
-    if let Some(at) = approval::all_sequenced(ctx.tx, space, request, &given)? {
-        let attachment = (declaration.registration, bridge, declaration.device);
-        crate::let_in::announced(ctx.tx, space, roster, attachment, at)?;
-    }
+    crate::let_in::announced(ctx.tx, space, roster, declaration.registration, bridge)?;
     ctx.tx.put(ANNOUNCED, &key, &row)
 }
 
@@ -1353,6 +1345,102 @@ pub(crate) fn apply_detached(
     Ok(())
 }
 
+// The last position already received when both journals were checked. A later
+// negative answer has no trustworthy timestamp and cannot rewrite that history.
+const CHECKED: &str = "bridge-attribution-through";
+const EXTERNAL: &str = "last-external-message";
+
+pub(crate) fn note_external(tx: &Tx<'_>, message: MessageRef) -> Result<()> {
+    tx.put(EXTERNAL, message.space.as_bytes(), &message.seq)
+}
+
+fn checked(tx: &Tx<'_>, space: SpaceId, row: &HeldAttachment) -> Result<Seq> {
+    let key = row_key(space, row.attachment.registration);
+    Ok(tx.get::<Seq>(CHECKED, &key)?.unwrap_or(row.begun))
+}
+
+impl crate::BrokerClient {
+    /// Check the identity and registration journals for attribution (§4.7, §17.6).
+    /// Until checked, a new external message carries only the sending member's word.
+    /// A broker refusal never authorizes a membership change.
+    pub async fn confirm_bridge_messages(&self, space: SpaceId) -> Result<()> {
+        // One slow registration must not hold up a read or the daemon's consent pass indefinitely.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.check_attributions(space),
+        )
+        .await
+        .map_err(|_| SdkError::Outcome(Outcome::TimedOut))?
+    }
+
+    async fn check_attributions(&self, space: SpaceId) -> Result<()> {
+        let (through, rows) = self
+            .endpoint
+            .run(move |ctx| {
+                let mut due = Vec::new();
+                let Some(through) = ctx.tx.get::<Seq>(EXTERNAL, space.as_bytes())? else {
+                    return Ok((Seq(0), due));
+                };
+                if space::load(ctx.tx, space)?.is_operational() {
+                    for row in standing(ctx, space)? {
+                        if checked(ctx.tx, space, &row)? < through {
+                            due.push(row);
+                        }
+                    }
+                }
+                Ok((through, due))
+            })
+            .await?;
+        let mut failure = None;
+        for row in rows {
+            if let Err(error) = self.confirm_attachment(space, through, row).await {
+                failure.get_or_insert(error);
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    async fn confirm_attachment(
+        &self,
+        space: SpaceId,
+        through: Seq,
+        row: HeldAttachment,
+    ) -> Result<()> {
+        let attacher = row.attachment.attacher;
+        let registration = row.attachment.registration;
+        let status: rtk_broker::wire::BridgeStatus = self
+            .request(
+                &rtk_broker::wire::BridgeGet {
+                    space,
+                    registration,
+                    device: row.device,
+                },
+                std::time::Duration::from_secs(5),
+            )
+            .await?;
+        if status.removed
+            || status.registrant != attacher
+            || !self
+                .endpoint
+                .attacher_current(self, attacher, space)
+                .await?
+        {
+            return Ok(());
+        }
+        self.endpoint
+            .run(move |ctx| {
+                let key = row_key(space, registration);
+                if ctx.tx.get::<HeldAttachment>(ANNOUNCED, &key)?.as_ref() == Some(&row)
+                    && checked(ctx.tx, space, &row)? < through
+                {
+                    ctx.tx.put(CHECKED, &key, &through)?;
+                }
+                Ok(())
+            })
+            .await
+    }
+}
+
 /// Whether `principal` was, where `message` was sequenced `at`, a bridge attached to its space for
 /// `platform` (PRD §17.6), or is the bridge its own membership lock names (§6.11). A member that is
 /// neither speaks for no platform, whatever its messages look like, and a bridge before its
@@ -1376,6 +1464,7 @@ pub(crate) fn is_bridge(
         if row.attachment.bridge == principal
             && row.attachment.platform == platform
             && row.covers(message, at)
+            && message.seq <= checked(ctx.tx, space, row)?
             && row.unrevoked(ctx, record.space, at)?
         {
             return Ok(true);
