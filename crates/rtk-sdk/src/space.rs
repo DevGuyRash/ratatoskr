@@ -3392,6 +3392,43 @@ fn admission_world(
     Ok((action, world))
 }
 
+/// A linked account can be refused independently of the bridge inviting
+/// us. Its identity never supplies an allowance to the bridge (§17.6).
+fn linked_refusal(
+    ctx: &Ctx<'_>,
+    policy: &SpacePolicy,
+    manifest: &rtk_proto::ConsentManifest,
+    world: &rtk_policy::ConsentWorld,
+    at: Timestamp,
+) -> Result<bool> {
+    let SpaceKind::BridgedPair {
+        linked_principal: Some(principal),
+        counterpart,
+        ..
+    } = &policy.kind
+    else {
+        return Ok(false);
+    };
+    if *counterpart != ctx.principal()? {
+        return Ok(false);
+    }
+    let credential = facts::load(ctx.tx, *principal)?.map(|facts| facts.credential.statement);
+    let linked = rtk_policy::ConsentWorld {
+        sender: Some(*principal),
+        sender_roles: crate::consent::named_roles(ctx, *principal)?,
+        sender_org: credential.as_ref().map(|c| c.org),
+        sender_kind: credential.map(|c| c.kind),
+        sender_rights: policy.rights_at(*principal, at),
+        ..world.clone()
+    };
+    Ok(rtk_policy::withdraws(
+        at,
+        manifest,
+        ConsentAction::Contact,
+        &linked,
+    ))
+}
+
 /// Whether this restored device knew `principal` as a member of `record`'s space, or it is this
 /// device's own (§4.6 step 4). Everything else it learns of the space now, it learns from the
 /// broker, or from somebody the broker chose. So it returns only through a member of its own
@@ -3422,7 +3459,11 @@ pub(crate) fn consent_withdrawn(
         &record.group,
         ctx.now,
     )?;
-    Ok(manifest.is_some_and(|held| rtk_policy::withdraws(ctx.now, &held, action, &world)))
+    let Some(held) = manifest else {
+        return Ok(false);
+    };
+    Ok(rtk_policy::withdraws(ctx.now, &held, action, &world)
+        || linked_refusal(ctx, &record.policy, &held, &world, ctx.now)?)
 }
 
 /// The invitee's consent to an invitation, and whether it is an introduction. Opening a direct
@@ -3505,6 +3546,11 @@ fn admission_consent_at(
         world.sender_rights.extend(rights(&["invite"]));
     }
     let (manifest, policy) = crate::ops::consent_config(ctx.tx)?;
+    if let Some(held) = &manifest
+        && linked_refusal(ctx, &invitation.policy, held, &world, ctx.now)?
+    {
+        return Ok((rtk_proto::ConsentDecision::Deny, !shares_a_space));
+    }
     // Contact is whether a stranger reaches this principal at all, whatever it proposes: a live
     // `deny` there ends an invitation to a group too (§12.9).
     if action == ConsentAction::Admission
@@ -4912,8 +4958,11 @@ pub(crate) fn rules_out(ctx: &Ctx<'_>, welcome: &Welcome) -> Result<bool> {
         added_at,
     )?;
     world.sender_roles.clear();
-    let live = |at| rtk_policy::withdraws(at, &manifest, action, &world);
-    Ok(live(added_at) && live(ctx.now))
+    let live = |at| -> Result<bool> {
+        Ok(rtk_policy::withdraws(at, &manifest, action, &world)
+            || linked_refusal(ctx, &invitation.policy, &manifest, &world, at)?)
+    };
+    Ok(live(added_at)? && live(ctx.now)?)
 }
 
 pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<SpaceId> {

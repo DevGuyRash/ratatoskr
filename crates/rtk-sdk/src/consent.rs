@@ -54,7 +54,11 @@ pub(crate) fn check_notify(
     }
     let mut world = world(ctx, record, ctx.principal()?, None)?;
     let accepted = evaluate(ctx, ConsentAction::SpacePosture, &world)?.is_allow();
-    world.destination = Some(platform.clone());
+    // Choosing one's own notice destination is explicit consent (§17.6).
+    // Keep label and manifest restrictions. Only agents need an operator list.
+    if ctx.identity()?.credential.statement.kind != rtk_proto::PrincipalKind::Human {
+        world.destination = Some(platform.clone());
+    }
     if !evaluate(ctx, ConsentAction::SpacePosture, &world)?.is_allow() {
         let agent = ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Agent;
         return Err(SdkError::NotifyRefused(match (accepted, agent) {
