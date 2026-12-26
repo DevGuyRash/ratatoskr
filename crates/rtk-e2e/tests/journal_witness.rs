@@ -463,6 +463,18 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
         assert!(publisher.running.peered(peer.id));
         std::fs::remove_dir(&configuration.retained_heads).unwrap();
         std::fs::rename(saved, &configuration.retained_heads).unwrap();
+        // No reconnect and no new append. The offer that could not be handed over is still owed.
+        let retried = tokio::time::timeout(WAIT, async {
+            loop {
+                if let PeerMessage::JournalHeads(heads) = peer.recv(WAIT).await.expect("same link")
+                {
+                    break *heads;
+                }
+            }
+        })
+        .await
+        .expect("retained heads retried");
+        assert_eq!(rtk_codec::to_vec(&retried).unwrap(), retained);
         drop(peer);
         publisher.stop().await;
     }

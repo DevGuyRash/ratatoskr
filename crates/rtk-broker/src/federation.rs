@@ -446,6 +446,8 @@ struct Link {
 
 #[derive(Default)]
 struct LinkReady {
+    // One outstanding offer. The durable retained file owns the latest snapshot.
+    offer: tokio::sync::Notify,
     incoming: std::sync::atomic::AtomicBool,
     outgoing: std::sync::atomic::AtomicBool,
 }
@@ -605,24 +607,15 @@ impl rtk_net::Dns for PeerDns {
 }
 
 impl Federation {
-    pub(crate) fn mirror_heads(&self, heads: &crate::WitnessedHeads) {
-        let links: Vec<_> = self
+    pub(crate) fn mirror_heads(&self) {
+        for link in self
             .links
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter(|(_, link)| link.ready.outgoing.load(Ordering::Acquire))
-            .map(|(peer, link)| (*peer, link.clone()))
-            .collect();
-        for (peer, link) in links {
-            if self.require_trust(peer).is_ok()
-                && link
-                    .normal
-                    .try_send(PeerMessage::JournalHeads(Box::new(heads.clone())))
-                    .is_err()
-            {
-                // Informational snapshots use the ordinary best-effort lane (§19).
-                tracing::warn!(?peer, "journal head mirror lane unavailable");
+            .values()
+        {
+            if link.ready.outgoing.load(Ordering::Acquire) {
+                link.ready.offer.notify_one();
             }
         }
     }
@@ -1900,7 +1893,7 @@ where
             Link {
                 ready: ready.clone(),
                 priority: priority.clone(),
-                normal,
+                normal: normal.clone(),
                 epoch,
                 reset: reset.clone(),
             },
@@ -2037,6 +2030,47 @@ where
             }
         }
     });
+    if let Some(publisher) = shared.publisher.clone() {
+        let broker = shared.clone();
+        let gate = ready.clone();
+        let stop = reset.clone();
+        let links = federation.clone();
+        shared.tracker.spawn(async move {
+            let send = async {
+                loop {
+                    gate.offer.notified().await;
+                    loop {
+                        let source = publisher.clone();
+                        match crate::space::run_compute(&broker, move || source.retained_heads())
+                            .await
+                        {
+                            Ok(Some(heads)) => {
+                                if links.require_trust(peer).is_err() {
+                                    return;
+                                }
+                                // Wait here alone for room. A newer checkpoint coalesces into
+                                // another notification while this one is being handed over.
+                                if normal
+                                    .send(PeerMessage::JournalHeads(Box::new(heads)))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                break;
+                            }
+                            Ok(None) => break,
+                            Err(error) => {
+                                tracing::warn!(?peer,%error,"retrying retained journal heads")
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                }
+            };
+            tokio::select! { () = send => {}, () = stop.cancelled() => {} }
+        });
+    }
     let budget = Arc::new(Semaphore::new(IN_FLIGHT + AGREEMENT));
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
     let mut last_heard = tokio::time::Instant::now();
@@ -2188,35 +2222,7 @@ where
         PeerMessage::AuthoritySynced => return authority.send(ForeignEvent::Synced).await.is_ok(),
         PeerMessage::AuthorityReady => {
             ready.outgoing.store(true, Ordering::Release);
-            if let Some(publisher) = shared.publisher.clone() {
-                let retained =
-                    crate::space::run_compute(shared, move || publisher.retained_heads()).await;
-                match retained {
-                    Ok(Some(heads)) => {
-                        // The peer has acknowledged our authority replay. Its incoming
-                        // replay may still be finishing, so the bidirectional gate used
-                        // for member traffic need not be open yet.
-                        let link = federation
-                            .links
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .get(&peer)
-                            .cloned();
-                        let Some(link) = link else { return false };
-                        if link
-                            .normal
-                            .try_send(PeerMessage::JournalHeads(Box::new(heads)))
-                            .is_err()
-                        {
-                            tracing::warn!(?peer, "retained journal head mirror lane unavailable");
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        tracing::warn!(?peer, %error, "retained journal head mirror unavailable");
-                    }
-                }
-            }
+            ready.offer.notify_one();
         }
         #[cfg(feature = "raft")]
         PeerMessage::RaftAnswer { id, .. } => federation.answer(peer, id, message),
