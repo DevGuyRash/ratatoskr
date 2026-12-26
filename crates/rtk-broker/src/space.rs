@@ -546,6 +546,11 @@ async fn run<P, J>(
             reply,
         } = command
         {
+            // A waiting session can yield a contended slot and replay
+            // from its cursor. Skip abandoned work before admission.
+            if reply.is_closed() {
+                continue;
+            }
             let mut requests: Vec<_> = seqs.into_iter().map(|seq| (recipient, seq)).collect();
             let mut replies = vec![(requests.len(), reply)];
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(2);
@@ -566,8 +571,10 @@ async fn run<P, J>(
                         seqs,
                         reply,
                     }) => {
-                        replies.push((seqs.len(), reply));
-                        requests.extend(seqs.into_iter().map(|seq| (recipient, seq)));
+                        if !reply.is_closed() {
+                            replies.push((seqs.len(), reply));
+                            requests.extend(seqs.into_iter().map(|seq| (recipient, seq)));
+                        }
                     }
                     Some(command) => {
                         pending = Some(command);

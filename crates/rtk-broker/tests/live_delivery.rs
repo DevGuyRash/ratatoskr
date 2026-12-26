@@ -11,6 +11,8 @@ static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 on_both! {
     a_delivery_behind_an_append_does_not_hold_other_spaces => pending_decision;
+    two_silent_checks_leave_room_for_live_and_poll => silent_checks;
+    two_retrying_checks_leave_room_for_live_and_poll => retrying_checks;
     notice_sweep_finishes_while_the_head_keeps_moving => moving_head;
     unavailable_standing_forces_cursor_recovery_on_poll => unavailable_standing;
     disconnect_before_subscription_reply_releases_the_actor => cancel_subscribe;
@@ -41,6 +43,18 @@ fn idle_subscriber() -> oneshot::Receiver<()> {
         let _ = tx.send(());
     });
     rx
+}
+
+// Finish each poll before starting another so a cancelled HTTP request
+// cannot take the next test assertion's reply.
+async fn pump_until(reader: &Https, mut seen: oneshot::Receiver<()>) {
+    tokio::time::timeout(WAIT, async {
+        while seen.try_recv().is_err() {
+            assert!(reader.poll(200).await.is_empty());
+        }
+    })
+    .await
+    .unwrap();
 }
 
 async fn signing_failure(env: Env) {
@@ -275,35 +289,157 @@ async fn moving_head(env: Env) {
 }
 
 async fn with_journal_probe(env: &Env) -> TestBroker {
-    use counting::Counting;
     let mut options = Start::default();
     options.limits.catch_up_page = 1;
-    let Some(pg) = &env.pg else {
-        return counting::start(env, options).await.0;
-    };
-    let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pg.pool(&pg.primary, 4))
-        .await
-        .unwrap();
-    let authority =
-        rtk_store_pg::PostgresJournalStore::from_pool(pg.pool(&pg.authority, 4), &primary)
-            .await
-            .unwrap();
-    let evidence =
-        rtk_store_pg::PostgresJournalStore::from_pool(pg.pool(&pg.evidence, 4), &primary)
-            .await
-            .unwrap();
-    env.run(
-        primary,
-        Counting::new(authority),
-        Counting::new(evidence),
-        options,
-        true,
-        env.seed,
-        "state",
-        None,
+    if env.pg.is_some() {
+        counting::start_pg(env, options, 4).await.0
+    } else {
+        counting::start(env, options).await.0
+    }
+}
+
+async fn silent_checks(env: Env) {
+    stalled_checks(env, true).await;
+}
+
+async fn retrying_checks(env: Env) {
+    stalled_checks(env, false).await;
+}
+
+async fn stalled_checks(env: Env, silent: bool) {
+    let _guard = SERIAL.lock().await;
+    let mut options = Start::default();
+    options.limits.catch_up_page = 1;
+    if env.pg.is_some() {
+        let (broker, primary, _) = counting::start_pg(&env, options, 4).await;
+        check_progress(&env, broker, primary, silent).await;
+    } else {
+        let (broker, primary, _) = counting::start(&env, options).await;
+        check_progress(&env, broker, primary, silent).await;
+    }
+}
+
+async fn check_progress<S>(
+    env: &Env,
+    broker: TestBroker,
+    primary: counting::Counting<S>,
+    silent: bool,
+) {
+    use rtk_proto::{Cursor, CursorEnd, CursorRead, Frame, SessionResume};
+    use rtk_types::Seq;
+
+    let mut sender = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let id = env.org.identity();
+    let mut reader = Https::new(broker.addr, &env.ca);
+    reader.establish(&id).await.unwrap();
+    let mut cursors = Vec::new();
+    for _ in 0..3 {
+        let space = create_space(&mut sender).await;
+        let after = Seq(add_members(&mut sender, space, 0, &[&id]).await);
+        cursors.push(Cursor { space, after });
+    }
+    let slow = [cursors[0].space, cursors[1].space];
+    let fast = cursors[2].space;
+    let after = cursors[2].after;
+    let resume = Frame::wrap(1, &SessionResume { cursors }).unwrap();
+    let answers = reader.frames(vec![resume]).await;
+    open_or_refusal::<rtk_broker::wire::Accepted>(&answers[0]).unwrap();
+    pump_until(&reader, idle_subscriber()).await;
+
+    let mut held = Vec::new();
+    let mut expected = Vec::new();
+    for (index, space) in slow.into_iter().enumerate() {
+        let first = send_text(&mut sender, space, 1, b"first").await;
+        let second = send_text(&mut sender, space, 1, b"second").await;
+        expected.push([
+            first.annotation.statement.seq.0,
+            second.annotation.statement.seq.0,
+        ]);
+        // Both sends have committed. Stop the actor acquiring the fence
+        // for its delivery decision, before it can answer the outbox.
+        let (blocked, release) = hold("test.fence_unavailable");
+        let (queued, check) = hold("broker.delivery_queued");
+        primary.refuse_fences(&slow[..=index]);
+        pump_until(&reader, queued).await;
+        check.send(()).unwrap();
+        entered(blocked).await;
+        held.push(release);
+    }
+
+    if !silent {
+        for release in held.drain(..) {
+            release.send(()).unwrap();
+        }
+        // Both actors keep returning journal-unavailable. A retry must
+        // reload a page instead of sleeping with the frame in its slot.
+        let (page, resume) = hold("broker.before_catch_up_page");
+        pump_until(&reader, page).await;
+        resume.send(()).unwrap();
+    }
+
+    // A zero-item cursor reply uses the live channel but needs no check.
+    let preview = Frame::wrap(
+        2,
+        &CursorRead {
+            space: fast,
+            after,
+            max: 0,
+        },
     )
+    .unwrap();
+    let reply = reader
+        .authed(
+            "POST",
+            "/v1/frames?live=1",
+            rtk_codec::to_vec(&vec![preview]).unwrap(),
+        )
+        .await;
+    assert_eq!(reply.status, 200);
+    assert!(
+        rtk_codec::from_slice::<Vec<Frame>>(&reply.body)
+            .unwrap()
+            .is_empty()
+    );
+    let replies = reader.poll(5000).await;
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].corr, 2);
+    let end: CursorEnd = replies[0].open().unwrap();
+    assert_eq!((end.space, end.through), (fast, after));
+
+    let sent = send_text(&mut sender, fast, 1, b"independent").await;
+    let frames = reader.poll(5000).await;
+    assert_eq!(frames.len(), 1);
+    let item = Item::from_frame(&frames[0]).unwrap();
+    assert_eq!(
+        item.annotation().statement.message_ref(),
+        sent.annotation.statement.message_ref()
+    );
+
+    primary.refuse_fences(&[]);
+    for release in held {
+        release.send(()).unwrap();
+    }
+    let mut got = Vec::new();
+    tokio::time::timeout(WAIT, async {
+        while got.len() < 4 {
+            got.extend(
+                reader
+                    .poll(500)
+                    .await
+                    .iter()
+                    .map(|f| Item::from_frame(f).unwrap()),
+            );
+        }
+    })
     .await
-    .unwrap()
+    .unwrap();
+    for (space, seqs) in slow.into_iter().zip(expected) {
+        let items: Vec<_> = got.iter().filter(|i| i.space() == space).cloned().collect();
+        assert_seqs(&items, &broker.key, &seqs);
+    }
+    assert!(reader.poll(250).await.is_empty());
+    sender.close().await;
+    broker.stop().await;
 }
 
 async fn pending_decision(env: Env) {

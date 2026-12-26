@@ -72,6 +72,7 @@ pub struct Counting<S> {
     register_stall: Arc<Mutex<Option<RegisterStall>>>,
     apply_stall: Arc<Mutex<Option<ApplyStall>>>,
     register_failure: Arc<Mutex<Option<SpaceId>>>,
+    refused_fences: Arc<Mutex<Vec<SpaceId>>>,
 }
 
 impl<S> Counting<S> {
@@ -92,7 +93,12 @@ impl<S> Counting<S> {
             register_stall: Arc::default(),
             apply_stall: Arc::default(),
             register_failure: Arc::default(),
+            refused_fences: Arc::default(),
         }
+    }
+
+    pub fn refuse_fences(&self, spaces: &[SpaceId]) {
+        *self.refused_fences.lock().unwrap() = spaces.to_vec();
     }
 
     pub fn refuse_standing(&self, scope: Scope) {
@@ -436,12 +442,12 @@ impl<S: PrimaryStore> PrimaryStore for Counting<S> {
         self.inner.read_cursor(space, recipient).await
     }
 
-    fn sequenced(
-        &self,
-        space: SpaceId,
-        lease: SequencerLease,
-    ) -> impl Future<Output = StoreResult<Self::Txn>> + Send {
-        self.inner.sequenced(space, lease)
+    async fn sequenced(&self, space: SpaceId, lease: SequencerLease) -> StoreResult<Self::Txn> {
+        if self.refused_fences.lock().unwrap().contains(&space) {
+            rtk_env::failpoints::rendezvous("test.fence_unavailable").await;
+            return Err(StoreError::Refused(Outcome::JournalUnavailable));
+        }
+        self.inner.sequenced(space, lease).await
     }
 }
 

@@ -1214,7 +1214,14 @@ impl Session {
         outbox
             .subscribing
             .retain(|_, pending| pending.strong_count() > 0);
-        if outbox.subscribing.contains_key(&cursor.space) {
+        // Do not replace the old recipient and replay cursor underneath
+        // a removal still awaiting handoff, including a deferred check.
+        if outbox.subscribing.contains_key(&cursor.space)
+            || outbox
+                .spaces
+                .get(&cursor.space)
+                .is_some_and(|sub| sub.pending() || outbox.in_flight(cursor.space))
+        {
             return Err(crate::lanes::overloaded(&shared.limits));
         }
         outbox
@@ -1242,6 +1249,8 @@ impl Session {
             Sub {
                 recipient: subscribed.recipient,
                 delivered: start,
+                queued: CatchUp::Live,
+                retry: None,
                 subscriber: Some(subscriber),
                 catch_up: CatchUp::Notices {
                     from: after(start),
@@ -1299,7 +1308,10 @@ impl Session {
         // Usually the actor answers within this pump pass. Neither lock
         // travels across the wait, and a slow decision gets only one tick.
         let _ = tokio::time::timeout(DELIVERY_RETRY, changed.changed()).await;
-        self.outbox.lock().await.collect_check()
+        self.outbox
+            .lock()
+            .await
+            .collect_check(shared.limits.retry_after_ms)
     }
 
     /// Whether something is still to be sent: catch-up work, or live frames that a page's byte
@@ -1445,14 +1457,27 @@ struct Sub {
     delivered: Seq,
     subscriber: Option<Arc<Subscriber>>,
     catch_up: CatchUp,
+    // A queued page can outlive its cursor advance, even across several
+    // byte-limited handoffs. Remember which pass produced its frames.
+    queued: CatchUp,
+    retry: Option<(tokio::time::Instant, std::time::Duration)>,
     burns: Arc<crate::hub::Burns>,
 }
 
 impl Sub {
+    fn wait(&mut self, delay_ms: u64) {
+        self.retry = Some((
+            tokio::time::Instant::now(),
+            std::time::Duration::from_millis(delay_ms).max(DELIVERY_RETRY),
+        ));
+    }
+
     fn pending(&self) -> bool {
-        self.subscriber
-            .as_ref()
-            .is_some_and(|s| self.catch_up != CatchUp::Live || s.lagged.load(Ordering::Acquire))
+        self.retry.is_some()
+            || self
+                .subscriber
+                .as_ref()
+                .is_some_and(|s| self.catch_up != CatchUp::Live || s.lagged.load(Ordering::Acquire))
     }
 }
 
@@ -1474,9 +1499,10 @@ struct Page {
     removed_at: Option<Seq>,
 }
 
-/// One bounded handoff per space. The session retains the frames until
-/// the actor has serialized the decision against any competing burn.
+/// One bounded handoff per space. Only a completed check can release
+/// its frames. Deferral discards them and starts again from the log.
 struct Checking {
+    started: tokio::time::Instant,
     space: SpaceId,
     frames: Vec<Ready>,
     burns: Arc<crate::hub::Burns>,
@@ -1513,6 +1539,15 @@ impl Outbox {
         self.spaces
             .get(&space)
             .is_some_and(|sub| sub.subscriber.is_some())
+    }
+
+    fn in_flight(&self, space: SpaceId) -> bool {
+        self.reading.iter().any(|(id, _)| *id == space)
+            || self.checking.iter().any(|batch| batch.space == space)
+            || self
+                .ready
+                .iter()
+                .any(|entry| entry.item.is_some_and(|(id, ..)| id == space))
     }
 
     fn new(tx: mpsc::Sender<Live>, selection: &CapabilitySelection) -> Self {
@@ -1573,6 +1608,7 @@ impl Outbox {
                     return;
                 };
                 if let Some(frame) = frame {
+                    sub.queued = CatchUp::Live;
                     self.ready.push_back(Ready {
                         frame,
                         item: Some((item.space, item.seq, item.burns)),
@@ -1627,23 +1663,30 @@ impl Outbox {
         // Alternate even under a continuous stream of live items. At most
         // one extra page can enter the ready queue before it drains.
         if room {
-            self.collect_page()?;
+            self.collect_page(shared.limits.retry_after_ms)?;
             self.start_pages(shared, changed);
         }
-        let checked = self.collect_check()?;
+        let checked = self.collect_check(shared.limits.retry_after_ms)?;
         if !checked.is_empty() {
             return Ok(checked);
         }
         // Keep room for a second space even with a one-frame page limit.
         // A slow space cannot accumulate a second batch behind the first.
         let budget = shared.limits.max_body_bytes;
-        while self.checking.len() < PAGE_READS {
-            let Some(first) = self.ready.iter().position(|entry| {
-                entry
-                    .item
-                    .is_none_or(|(space, ..)| !self.checking.iter().any(|b| b.space == space))
-            }) else {
-                break;
+        while let Some(first) = self.ready.iter().position(|entry| {
+            entry
+                .item
+                .is_none_or(|(space, ..)| !self.checking.iter().any(|b| b.space == space))
+        }) {
+            // Already authorized replies need no free decision slot.
+            let full = self.checking.len() == PAGE_READS;
+            let first = if full {
+                self.ready
+                    .iter()
+                    .position(|entry| entry.item.is_none())
+                    .unwrap_or(first)
+            } else {
+                first
             };
             let Some((space, ..)) = self.ready[first].item else {
                 return Ok(self
@@ -1653,6 +1696,18 @@ impl Outbox {
                     .map(|ready| ready.frame)
                     .collect());
             };
+            if full {
+                // A silent actor may not even return a retryable error.
+                // Only yield under contention, after a full retry interval.
+                let interval = std::time::Duration::from_millis(shared.limits.retry_after_ms);
+                if self.checking[0].started.elapsed() < interval.max(DELIVERY_RETRY) {
+                    break;
+                }
+                let stalled = self.checking.remove(0);
+                self.defer(stalled, shared.limits.retry_after_ms)?;
+                // Discarding that space's queued suffix can change indices.
+                continue;
+            }
             let sub = self
                 .spaces
                 .get(&space)
@@ -1684,6 +1739,7 @@ impl Outbox {
             let recipient = sub.recipient;
             let (mut tx, result) = oneshot::channel();
             self.checking.push(Checking {
+                started: tokio::time::Instant::now(),
                 space,
                 frames,
                 burns: burns.clone(),
@@ -1716,54 +1772,73 @@ impl Outbox {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
-        loop {
-            let version = burns.count();
-            let result = if shared.journals.mode() == crate::journal::ServingMode::FailClosed {
-                let requested = seqs.iter().copied().collect();
-                shared
-                    .journals
-                    .journaled_burns(space, &requested)
-                    .await
-                    .map(|hidden| {
-                        seqs.iter()
-                            .map(|seq| {
-                                if hidden.contains(seq) {
-                                    Release::Skip
-                                } else {
-                                    Release::Keep
-                                }
-                            })
-                            .collect()
-                    })
-            } else {
-                delivery_allowed(shared, space, seqs.clone(), recipient)
-                    .await
-                    .map(|classes| {
-                        classes
-                            .into_iter()
-                            .map(|class| match class {
-                                ViewClass::Skip => Release::Skip,
-                                ViewClass::Header => Release::Header,
-                                _ => Release::Keep,
-                            })
-                            .collect()
-                    })
-            };
-            match result {
-                Err(error) if passes(&error) => {
-                    let delay = match error {
-                        BrokerError::Overloaded { retry_after } => retry_after.as_millis(),
-                        _ => shared.limits.retry_after_ms,
-                    };
-                    tokio::time::sleep(std::time::Duration::from_millis(delay).max(DELIVERY_RETRY))
-                        .await;
-                }
-                other => return other.map(|decisions| (version, decisions)),
-            }
-        }
+        let version = burns.count();
+        let result = if shared.journals.mode() == crate::journal::ServingMode::FailClosed {
+            let requested = seqs.iter().copied().collect();
+            shared
+                .journals
+                .journaled_burns(space, &requested)
+                .await
+                .map(|hidden| {
+                    seqs.iter()
+                        .map(|seq| {
+                            if hidden.contains(seq) {
+                                Release::Skip
+                            } else {
+                                Release::Keep
+                            }
+                        })
+                        .collect()
+                })
+        } else {
+            delivery_allowed(shared, space, seqs, recipient)
+                .await
+                .map(|classes| {
+                    classes
+                        .into_iter()
+                        .map(|class| match class {
+                            ViewClass::Skip => Release::Skip,
+                            ViewClass::Header => Release::Header,
+                            _ => Release::Keep,
+                        })
+                        .collect()
+                })
+        };
+        result.map(|decisions| (version, decisions))
     }
 
-    fn collect_check(&mut self) -> BrokerResult<Vec<Frame>> {
+    // Give back both the check slot and all frame storage. Re-read only
+    // the unsent suffix, in the same pass, after the requested delay.
+    fn defer(&mut self, batch: Checking, delay_ms: u64) -> BrokerResult<()> {
+        let space = batch.space;
+        let Some((_, from, _)) = batch.frames.first().and_then(|frame| frame.item) else {
+            return Err(BrokerError::Failed("empty delivery check"));
+        };
+        let sub = self
+            .spaces
+            .get_mut(&space)
+            .ok_or(BrokerError::Failed("missing subscription"))?;
+        self.ready
+            .retain(|entry| entry.item.is_none_or(|(id, ..)| id != space));
+        sub.catch_up = match sub.queued {
+            CatchUp::Notices { through, .. } => CatchUp::Notices { from, through },
+            CatchUp::Items { noticed, .. } => CatchUp::Items { from, noticed },
+            CatchUp::Live | CatchUp::Tail => {
+                sub.delivered = Seq(from.0.saturating_sub(1));
+                CatchUp::Notices {
+                    from,
+                    through: None,
+                }
+            }
+        };
+        if let Some(subscriber) = &sub.subscriber {
+            subscriber.lagged.store(true, Ordering::Release);
+        }
+        sub.wait(delay_ms);
+        Ok(())
+    }
+
+    fn collect_check(&mut self, retry_ms: u64) -> BrokerResult<Vec<Frame>> {
         use oneshot::error::TryRecvError;
         for i in 0..self.checking.len() {
             let result = match self.checking[i].result.try_recv() {
@@ -1774,6 +1849,10 @@ impl Outbox {
             let batch = self.checking.remove(i);
             let (version, mut decisions) = match result {
                 Ok(result) => result,
+                Err(error) if passes(&error) => {
+                    self.defer(batch, retry_delay(error, retry_ms))?;
+                    return Ok(Vec::new());
+                }
                 Err(error) => {
                     for frame in batch.frames.into_iter().rev() {
                         self.ready.push_front(frame);
@@ -1838,12 +1917,10 @@ impl Outbox {
                 .take(self.spaces.len())
                 .find(|(space, sub)| {
                     sub.pending()
-                        && !self.reading.iter().any(|(id, _)| id == *space)
-                        && !self.checking.iter().any(|batch| batch.space == **space)
-                        && !self
-                            .ready
-                            .iter()
-                            .any(|entry| entry.item.is_some_and(|(id, ..)| id == **space))
+                        && sub
+                            .retry
+                            .is_none_or(|(start, delay)| start.elapsed() >= delay)
+                        && !self.in_flight(**space)
                 })
                 .map(|(&space, _)| space);
             let Some(space) = next else { break };
@@ -1981,7 +2058,7 @@ impl Outbox {
         })
     }
 
-    fn collect_page(&mut self) -> BrokerResult<()> {
+    fn collect_page(&mut self, retry_ms: u64) -> BrokerResult<()> {
         use oneshot::error::TryRecvError;
         // Oldest completed read first, so a busy space never wins just
         // because its identifier sorts before the other subscriptions.
@@ -2001,15 +2078,35 @@ impl Outbox {
             return Ok(());
         };
         let (space, _) = self.reading.remove(i);
+        let Some(sub) = self.spaces.get_mut(&space) else {
+            return Ok(());
+        };
         let Page {
             through,
             frames,
             last,
             removed_at,
-        } = result?;
-        let Some(sub) = self.spaces.get_mut(&space) else {
-            return Ok(());
+        } = match result {
+            Err(error) if passes(&error) => {
+                sub.wait(retry_delay(error, retry_ms));
+                return Ok(());
+            }
+            other => other?,
         };
+        if !frames.is_empty() {
+            sub.queued = match sub.catch_up {
+                CatchUp::Notices { from, .. } => CatchUp::Notices {
+                    from,
+                    through: Some(through),
+                },
+                phase => phase,
+            };
+        }
+        // A removal may already have detached the subscriber before
+        // its handoff failed. Keep replaying up to that same removal.
+        if sub.subscriber.is_some() || removed_at.is_some() {
+            sub.retry = None;
+        }
         self.ready.extend(frames);
         match (sub.catch_up, last) {
             (CatchUp::Notices { .. }, Some(last)) if last < through => {
@@ -3869,6 +3966,13 @@ fn group_failure(
         || failure.as_ref().is_none_or(replace)
     {
         *failure = Some(error);
+    }
+}
+
+fn retry_delay(error: BrokerError, fallback_ms: u64) -> u64 {
+    match error {
+        BrokerError::Overloaded { retry_after } => retry_after.as_millis(),
+        _ => fallback_ms,
     }
 }
 
