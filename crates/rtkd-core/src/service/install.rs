@@ -96,8 +96,8 @@ pub struct SystemInstaller {
     pub networks: BTreeMap<Service, PathBuf>,
     /// A service's remote broker and its pinned trust (`RemoteBrokerProvision`).
     pub brokers: BTreeMap<Service, PathBuf>,
-    /// The key-transparency log of the organization a service enrolls in (`KtTrust`), when that
-    /// is another than the one it makes for itself.
+    /// The key-transparency log a service's remote broker hosts (`KtTrust`). Without it a service
+    /// believes only the log it makes for itself, and can be introduced to nobody there.
     pub kt_trust: BTreeMap<Service, PathBuf>,
     /// The signed list of partner organizations a service trusts (`Signed<PartnerList>`, §18.1).
     pub partner_orgs: BTreeMap<Service, PathBuf>,
