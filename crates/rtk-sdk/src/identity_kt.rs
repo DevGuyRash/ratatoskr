@@ -149,18 +149,7 @@ fn attributes(
 /// copy an earlier decision into a head computed from a later journal.
 fn publish_custody(ctx: &crate::endpoint::Ctx<'_>, entry: &mut KtEntry) -> Result<()> {
     let (records, active) = crate::identity_journal::custody(ctx, entry.principal)?;
-    entry
-        .attributes
-        .retain(|a| !matches!(a, KtAttribute::DecidingDevice(_)));
-    if let Some(set) = &entry.controller_set {
-        for device in &active {
-            if records.decides(*device, set, &active)
-                && entry.devices.iter().any(|listed| listed.device == *device)
-            {
-                entry.attributes.push(KtAttribute::DecidingDevice(*device));
-            }
-        }
-    }
+    entry.set_deciding_devices(|device, set| records.decides(device, set, &active));
     for (device, custodian) in &records.custodians {
         crate::custodian_kt::publish(
             entry,

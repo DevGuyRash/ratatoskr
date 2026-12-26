@@ -119,6 +119,26 @@ impl DeviceKeys {
             device,
         ))?;
         let Ok(key) = key else { return Ok(None) };
+        let kind = crate::facts::load(ctx.tx, principal)?
+            .ok_or(crate::SdkError::Outcome(Outcome::NotAdmitted))?
+            .credential
+            .statement
+            .kind;
+        Ok(Some(Self::from_journal(
+            kind, key, device, set, active, records,
+        )))
+    }
+
+    /// The active device key and those controller keys the principal's
+    /// verified journal says it holds apart from agents (§20.1).
+    pub fn from_journal(
+        kind: rtk_proto::PrincipalKind,
+        key: rtk_crypto::VerifyingKey,
+        device: DeviceId,
+        set: &ControllerSet,
+        active: &BTreeSet<DeviceId>,
+        records: &rtk_identity::CustodyRecords,
+    ) -> Self {
         let controllers = if records.decides(device, set, active) {
             rtk_identity::controller_custody(set, device, active, records)
                 .into_iter()
@@ -128,16 +148,11 @@ impl DeviceKeys {
         } else {
             Vec::new()
         };
-        let kind = crate::facts::load(ctx.tx, principal)?
-            .ok_or(crate::SdkError::Outcome(Outcome::NotAdmitted))?
-            .credential
-            .statement
-            .kind;
-        Ok(Some(Self {
+        Self {
             kind,
             key,
             controllers,
-        }))
+        }
     }
     fn said_in(&self, named: &NamedDevice) -> bool {
         named.kind == Some(self.kind)
@@ -262,25 +277,31 @@ impl MemberPosture {
 
     /// Say in it, signed apart by the identity authority `authority`, whose key `keys` are (§7.11).
     pub fn name(&mut self, keys: DeviceKeys, authority: &rtk_crypto::SigningKey) -> Result<()> {
+        let signed = Signed::sign(self.device_name(keys)?, authority)?;
+        self.issued
+            .as_mut()
+            .ok_or(crate::SdkError::Outcome(Outcome::PolicyDenied))?
+            .named = Some(signed);
+        Ok(())
+    }
+
+    /// The exact statement for an authority whose signing key lives in a separate service.
+    pub fn device_name(&self, keys: DeviceKeys) -> Result<NamedDevice> {
         let issued = self
             .issued
-            .as_mut()
+            .as_ref()
             .ok_or(crate::SdkError::Outcome(Outcome::PolicyDenied))?;
-        issued.named = Some(Signed::sign(
-            NamedDevice {
-                kind: Some(keys.kind),
-                controller_set: Some(issued.controller_set.clone()),
-                principal: self.principal,
-                device: self.device,
-                key: keys.key,
-                controllers: keys.controllers,
-                custodian: issued.custodian.clone(),
-                at: self.at,
-                expires: self.expires,
-            },
-            authority,
-        )?);
-        Ok(())
+        Ok(NamedDevice {
+            kind: Some(keys.kind),
+            controller_set: Some(issued.controller_set.clone()),
+            principal: self.principal,
+            device: self.device,
+            key: keys.key,
+            controllers: keys.controllers,
+            custodian: issued.custodian.clone(),
+            at: self.at,
+            expires: self.expires,
+        })
     }
 }
 /// Check who signed a declaration against the pinned root of its principal's org.
@@ -535,7 +556,7 @@ impl Endpoint {
         self.run(|ctx| has_separate_device(ctx, ctx.principal()?))
             .await
     }
-    /// What this device tells an identity authority that reads no journal of its principal, or
+    /// What this device tells the device-code authority, or
     /// nothing while the authority's last declaration is young and KT carries the custodian: its
     /// latest standing and its custodian, both as journaled.
     pub async fn standing_owed(

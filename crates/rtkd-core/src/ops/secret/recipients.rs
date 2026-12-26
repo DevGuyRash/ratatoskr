@@ -184,7 +184,7 @@ pub(super) async fn checkable(
 
 /// The evidence for whose key the key of `principal`'s `device` is, which a custodian apart from
 /// this daemon checks itself (§7.11 zero-trust table).
-pub(super) async fn evidence(
+pub(crate) async fn evidence(
     endpoint: &crate::endpoint::EndpointRuntime,
     principal: PrincipalId,
     device: rtk_types::DeviceId,

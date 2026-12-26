@@ -65,6 +65,24 @@ pub struct KtEntry {
 }
 
 impl KtEntry {
+    /// Replace the §20.1 decision markers from the same journal replay as
+    /// the active device list. No earlier marker survives a new publication.
+    pub fn set_deciding_devices(
+        &mut self,
+        decides: impl Fn(rtk_types::DeviceId, &ControllerSet) -> bool,
+    ) {
+        self.attributes
+            .retain(|a| !matches!(a, KtAttribute::DecidingDevice(_)));
+        if let Some(set) = &self.controller_set {
+            for listed in &self.devices {
+                if decides(listed.device, set) {
+                    self.attributes
+                        .push(KtAttribute::DecidingDevice(listed.device));
+                }
+            }
+        }
+    }
+
     /// An ambiguous or missing enrollment confirmation cannot establish first admission.
     pub fn sponsored_admission(&self) -> Option<&rtk_proto::Signed<rtk_proto::SponsoredAdmission>> {
         let mut proofs = self
