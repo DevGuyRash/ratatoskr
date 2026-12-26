@@ -216,11 +216,11 @@ pub async fn shutdown<P: PrimaryStore + JournalApplier + Clone + 'static>(world:
     world.broker.shutdown().await;
 }
 
-/// A session of `member` with the world's broker, which its KT log vouches for.
-pub async fn session<P: PrimaryStore + JournalApplier + Clone + 'static>(
+/// Publish the member's credentials without requiring a live session.
+pub async fn publish_member<P: PrimaryStore + JournalApplier + Clone + 'static>(
     world: &World<P>,
     member: &Member,
-) -> BrokerClient {
+) {
     let identity = member.endpoint.identity().await.unwrap();
     world
         .broker
@@ -238,6 +238,14 @@ pub async fn session<P: PrimaryStore + JournalApplier + Clone + 'static>(
         )
         .await
         .unwrap();
+}
+
+/// A session of `member` with the world's broker, which its KT log vouches for.
+pub async fn session<P: PrimaryStore + JournalApplier + Clone + 'static>(
+    world: &World<P>,
+    member: &Member,
+) -> BrokerClient {
+    publish_member(world, member).await;
     let client = connect(world, member);
     client.connected(WAIT).await.unwrap();
     client

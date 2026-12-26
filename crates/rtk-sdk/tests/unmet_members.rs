@@ -958,6 +958,9 @@ async fn a_stranger_joins_300_members() {
     for seed in 0..299 {
         clock.advance(rtk_types::DurationMs::from_millis(500));
         let member = Member::enroll(&world.pki, 20_000 + seed, PrincipalKind::Human).await;
+        // With a KT entry the broker can verify each joiner's permission
+        // and charge that principal instead of the inviter's fallback quota.
+        publish_member(&world, &member).await;
         introduce(alice, &member).await;
         let invitation = alice
             .endpoint
@@ -987,7 +990,7 @@ async fn a_stranger_joins_300_members() {
             .client
             .wait_accepted(pending.commit, WAIT)
             .await
-            .unwrap();
+            .unwrap_or_else(|err| panic!("commit {}: {err:?}", seed + 1));
         principals.insert(member.principal);
     }
     let carol = Member::enroll(&world.pki, 9771, PrincipalKind::Human).await;
