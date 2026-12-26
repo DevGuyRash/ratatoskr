@@ -146,7 +146,12 @@ pub(crate) fn report_key(id: RegistrationId) -> DedupKey {
 }
 
 impl Hook {
-    fn delivered(&mut self, evidence: &Evidence, broker: rtk_types::BrokerId, key: &rtk_crypto::SigningKey) -> BrokerResult<()> {
+    fn delivered(
+        &mut self,
+        evidence: &Evidence,
+        broker: rtk_proto::BrokerId,
+        key: &rtk_crypto::SigningKey,
+    ) -> BrokerResult<()> {
         rtk_env::failpoint!("broker.after_ping_evidence")
             .map_err(|_| BrokerError::refused(Outcome::OutcomeUnknown { reason: None }))?;
         let receipt = rtk_proto::Receipt::new(
@@ -163,7 +168,6 @@ impl Hook {
         self.pending = None;
         Ok(())
     }
-
 
     fn dead_letter(
         &mut self,
@@ -674,7 +678,8 @@ where
         .map(wire::decode::<Evidence>)
         .transpose()?;
     if let Some(prior) = &previous
-        && prior.status == Status::Delivered && prior.through >= through
+        && prior.status == Status::Delivered
+        && prior.through >= through
     {
         // Recover the receipt even if the activity has since burned.
         hook.delivered(prior, shared.broker_id(), shared.keys.signing())?;

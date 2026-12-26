@@ -104,29 +104,42 @@ async fn a_ping_waits_for_evidence_and_journals_each_retry() {
             before + 4,
             "two attempts and two outcomes"
         );
-        let inspect = PingHook { space, action: PingHookAction::Inspect(registration) };
+        let inspect = PingHook {
+            space,
+            action: PingHookAction::Inspect(registration),
+        };
         let first: PingHookStatus = open_or_refusal(&client.call(&inspect).await).unwrap();
         let first = first.last_delivery.unwrap();
         let first = first.verify(&broker.key).unwrap();
-        assert_eq!(first.subject(), &rtk_proto::ReceiptSubject::Ping {
-            registration, event: posts[1].headers["webhook-id"].to_str().unwrap().into()
-        });
+        assert_eq!(
+            first.subject(),
+            &rtk_proto::ReceiptSubject::Ping {
+                registration,
+                event: posts[1].headers["webhook-id"].to_str().unwrap().into()
+            }
+        );
 
         // Stop after the successful outcome, before advancing the registration.
         failpoints::set("broker.after_ping_evidence", Action::Error);
         send_text(&mut client, space, 0, b"one new delivery").await;
         let all = origin.sink.wait_for(3, WAIT).await;
         let expected = rtk_proto::ReceiptSubject::Ping {
-            registration, event: all[2].headers["webhook-id"].to_str().unwrap().into()
+            registration,
+            event: all[2].headers["webhook-id"].to_str().unwrap().into(),
         };
         assert_ne!(first.subject(), &expected);
         tokio::time::timeout(WAIT, async {
             while position().await < before + 6 {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         let interrupted: PingHookStatus = open_or_refusal(&client.call(&inspect).await).unwrap();
-        assert_eq!(interrupted.last_delivery.unwrap().statement.subject(), first.subject());
+        assert_eq!(
+            interrupted.last_delivery.unwrap().statement.subject(),
+            first.subject()
+        );
         client.close().await;
         broker.stop().await;
         failpoints::remove("broker.after_ping_evidence");
