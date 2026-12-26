@@ -1319,7 +1319,13 @@ impl crate::ops::DispatchContext {
             for principal in crate::ceremony::people(&decision) {
                 let is = runtime.endpoint().who(principal).await;
                 let is = is.map_err(crate::ops::domain)?;
-                who.push_str(&format!("Who this is about: {is}.\n"));
+                if who.is_empty() {
+                    who.push_str("Local hints only (not covered by the code). Verify the IDs independently.\n");
+                }
+                who.push_str(&format!("  {is}.\n"));
+            }
+            if !who.is_empty() {
+                who.push_str("\nDecision covered by the code:\n");
             }
             let text = format!("{who}{}Code: {code}", rendered.text);
             return reported(
