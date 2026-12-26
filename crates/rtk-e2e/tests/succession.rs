@@ -909,9 +909,10 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
         );
         seat.connect(&world, space, second.local_addr()).await;
         seat.client.synchronize_burns().await.unwrap();
-        assert_ne!(
+        seat.client.refresh_authority().await.unwrap();
+        assert_eq!(
             seat.member.endpoint.space_info(space).await.unwrap().state,
-            rtk_sdk::SpaceState::Contradicted
+            rtk_sdk::SpaceState::Active
         );
     }
     let former = rtk_kt::sign_operator_statement(

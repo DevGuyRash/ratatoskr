@@ -173,6 +173,7 @@ pub(crate) fn resynced(tx: &Tx<'_>) -> Result<Vec<SpaceId>> {
     let mut spaces = Vec::new();
     for record in space::all(tx)? {
         if record.state != SpaceState::Removed
+            && crate::succession::current(tx, record.space)?.is_none()
             && crate::sequencer::partner(tx, record.space)?.is_none()
         {
             spaces.push(record.space);

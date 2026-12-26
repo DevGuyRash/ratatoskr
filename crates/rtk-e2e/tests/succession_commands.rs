@@ -347,8 +347,9 @@ async fn journey(env: Env) {
         "space":space,"thread":reply["thread"],"request":rtk_types::RequestId::from_bytes([57;16]),
         "operation":"send","args":{"text":"please check the log"},
         "deadline":rtk_env::Clock::now(&rtk_env::SystemClock).as_millis()+3_600_000,
-        "wake":"none","targets":[other.principal],"idempotency_key":rtk_types::RequestId::from_bytes([58;16])
-    }).to_string();
+        "wake":"none","targets":[],"idempotency_key":rtk_types::RequestId::from_bytes([58;16])
+    })
+    .to_string();
     let request = done(&a, &["request", "submit", "--args", &submit]).await;
     let trace =
         json!({"target":{"kind":"request","id":request["request"]},"diagram":false}).to_string();
@@ -372,9 +373,62 @@ async fn journey(env: Env) {
         .cli(&["request", "force-close", "--args", &close], None)
         .await;
     assert_eq!(refused["reply"]["outcome"], "policy-denied", "{refused}");
+    // Starting the requester's own step refreshes authority before the
+    // sequenced transition. Observe the applied workflow, not just the reply.
+    use rtk_api::dto::{ClaimRequest, CoordinationGetRequest, CoordinationRequest, Rce};
+    use rtk_delivery::{CoordinationCommand, CoordinationView, WorkflowStep, WorkflowStepState};
+    let id = rtk_types::RequestId::from_bytes([57; 16]);
+    let workflow = rtk_types::RequestId::from_bytes([59; 16]);
+    let space_id: rtk_types::SpaceId = space.parse().unwrap();
+    let command = |value: CoordinationCommand| CoordinationRequest {
+        space: space_id,
+        command: Rce::new(&value).unwrap(),
+    };
+    completed(
+        a.call::<ops::CoordinationApply>(&command(CoordinationCommand::CreateWorkflow {
+            workflow,
+            steps: vec![WorkflowStep {
+                request: id,
+                effect_class: rtk_types::EffectClass::E1,
+                compensation: None,
+                dependencies: Default::default(),
+            }],
+        }))
+        .await,
+    );
+    completed(
+        a.call::<ops::Claim>(&ClaimRequest {
+            space: space_id,
+            request: id,
+            generation: Some(rtk_types::Generation(1)),
+            lease: rtk_sdk::CLAIM_LEASE,
+        })
+        .await,
+    );
+    completed(
+        a.call::<ops::CoordinationApply>(&command(CoordinationCommand::BeginStep {
+            workflow,
+            request: id,
+            generation: rtk_types::Generation(1),
+            resume: false,
+        }))
+        .await,
+    );
+    let view: CoordinationView = completed(
+        a.call::<ops::CoordinationGet>(&CoordinationGetRequest {
+            space: space_id,
+            id: workflow,
+        })
+        .await,
+    )
+    .decode()
+    .unwrap();
+    let CoordinationView::Workflow(state_after) = view else {
+        panic!("expected a workflow")
+    };
+    assert_eq!(state_after.state(id), Some(WorkflowStepState::Executing));
     // The recipient could have cached the plaintext. Check the actual server
     // chunk, not just the message that disappeared from the recipient's inbox.
-    let space_id: rtk_types::SpaceId = space.parse().unwrap();
     let dir = state
         .join("blobs")
         .join(data_encoding::HEXLOWER.encode(space_id.as_bytes()));

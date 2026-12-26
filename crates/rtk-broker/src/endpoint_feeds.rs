@@ -148,11 +148,16 @@ where
     // PRD freshness bound, and cannot be mislabeled as having preceded this snapshot.
     let at = shared.now();
     let mut logs = Vec::with_capacity(query.spaces.len());
-    let mut scopes = BTreeMap::from([
-        (Scope::Principal(caller.principal), None),
-        (Scope::Org(caller.org), None),
-        (Scope::Deployment, None),
-    ]);
+    // A replacement answers only for the space it was appointed to.
+    let mut scopes = if shared.appointed.is_some() {
+        BTreeMap::new()
+    } else {
+        BTreeMap::from([
+            (Scope::Principal(caller.principal), None),
+            (Scope::Org(caller.org), None),
+            (Scope::Deployment, None),
+        ])
+    };
     for space in &query.spaces {
         let scope = Scope::Space(*space);
         shared.journals.settle(scope).await?;
@@ -302,10 +307,7 @@ where
             position,
             hash: rtk_proto::tagged_digest("ratatoskr.sdk.authority-head-set-private/2", &heads)?,
         };
-        let kt = shared
-            .kt
-            .require_complete()
-            .is_ok()
+        let kt = (shared.appointed.is_none() && shared.kt.require_complete().is_ok())
             .then(|| shared.kt.head());
         Some(Signed::sign(
             AuthorityFeeds {

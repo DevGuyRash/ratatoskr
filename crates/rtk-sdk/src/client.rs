@@ -333,9 +333,12 @@ impl BrokerClient {
     /// signature and monotonic-head checks through the SDK's existing feed evaluator.
     pub async fn refresh_authority(&self) -> Result<()> {
         self.synchronize_burns().await?;
-        crate::secret_gate::refresh_authority(&self.endpoint, self)
-            .await
-            .map(drop)
+        if crate::secret_gate::refresh_authority(&self.endpoint, self).await?
+            && self.successor_space.is_some()
+        {
+            return Err(Outcome::PolicyInputStale.into());
+        }
+        Ok(())
     }
 
     /// [`refresh_authority`](Self::refresh_authority) for a single secret use: the same current
@@ -1421,7 +1424,7 @@ async fn read_feeds<T: FrameTransport>(
     }
     let deadline = tokio::time::Instant::now() + FEEDS_DEADLINE;
     for _ in 0..FEED_ROUNDS {
-        let (query, mut frame) = match ask_feeds(endpoint, None).await {
+        let (query, mut frame) = match ask_feeds(endpoint, None, None).await {
             Ok(asked) => asked,
             Err(error) if receive::item_error(&error) => return Ok(others),
             Err(error) => return Err(error),
@@ -1450,7 +1453,7 @@ async fn read_feeds<T: FrameTransport>(
             tracing::info!(target: "rtk_sdk", %outcome, "the authority feeds were refused");
             return Ok(others);
         }
-        match take_feeds(endpoint, None, query, &answer).await {
+        match take_feeds(endpoint, None, None, query, &answer).await {
             Ok((FeedRound::Complete, _)) => return Ok(others),
             Ok(_) => {}
             Err(error) if receive::item_error(&error) => {

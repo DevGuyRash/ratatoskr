@@ -1195,16 +1195,64 @@ pub(crate) fn forget_partner_marks(tx: &Tx<'_>, org: rtk_types::OrgId) -> Result
     tx.delete(kind::SINGLETON, &kept_at(MARKS, Some(org)))
 }
 
+const APPOINTED_FEEDS: &str = "appointed-space-feeds";
+
+/// These heads cover one space. The snapshot evaluator checked the challenge,
+/// scope and cursors. Never replace home revocations or KT on this authority.
+pub(crate) fn apply_appointed_feeds(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    feeds: &AuthorityFeeds,
+) -> Result<()> {
+    let (Some(revocation), Some(burn)) = (feeds.revocation_head, feeds.burn_head) else {
+        return Err(Outcome::PolicyInputStale.into());
+    };
+    if feeds.kt_head.is_some()
+        || feeds.kt_at.is_some()
+        || !feeds.revoked_tokens.is_empty()
+        || !feeds.tombstones.is_empty()
+        || revocation != burn
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    if !revocation
+        .1
+        .is_fresh(ctx.now, rtk_types::defaults::REVOCATION_FEED_FRESHNESS)
+    {
+        return Err(SdkError::ClocksApart);
+    }
+    let old = ctx
+        .tx
+        .get::<Marks>(APPOINTED_FEEDS, space.as_bytes())?
+        .unwrap_or_default();
+    advance(old.revocation, revocation)?;
+    advance(old.burn, burn)?;
+    ctx.tx.put(
+        APPOINTED_FEEDS,
+        space.as_bytes(),
+        &Marks {
+            revocation: Some(revocation),
+            burn: Some(burn),
+            ..Default::default()
+        },
+    )
+}
+
 /// [`marks`] as they count in `space` (§18.1). Its revocations and burns are journaled by the broker
 /// that sequences it, so for a partner's space those of that broker stand. The rest is this
 /// endpoint's own: what it revoked itself, and the head of its own org's log. The log of the
 /// partner is judged where one of its people is (`crate::partner`).
 pub(crate) fn marks_in(ctx: &Ctx<'_>, space: SpaceId) -> Result<Marks> {
     let home = marks(ctx.tx)?;
-    let Some(partner) = crate::sequencer::partner(ctx.tx, space)? else {
+    let read = if crate::succession::current(ctx.tx, space)?.is_some() {
+        ctx.tx
+            .get::<Marks>(APPOINTED_FEEDS, space.as_bytes())?
+            .unwrap_or_default()
+    } else if let Some(partner) = crate::sequencer::partner(ctx.tx, space)? {
+        partner_marks(ctx.tx, &partner)?
+    } else {
         return Ok(home);
     };
-    let read = partner_marks(ctx.tx, &partner)?;
     Ok(Marks {
         revocation: read.revocation,
         burn: read.burn,
@@ -2000,7 +2048,9 @@ pub(crate) fn require_fresh_in(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
 /// [`require_fresh_in`], with the marks that then stand in `space`.
 pub(crate) fn fresh_marks_in(ctx: &Ctx<'_>, space: SpaceId) -> Result<Marks> {
     let home = fresh_authority_marks(ctx.tx, ctx.now)?;
-    if crate::sequencer::partner(ctx.tx, space)?.is_none() {
+    if crate::sequencer::partner(ctx.tx, space)?.is_none()
+        && crate::succession::current(ctx.tx, space)?.is_none()
+    {
         return Ok(home);
     }
     let marks = marks_in(ctx, space)?;

@@ -257,14 +257,11 @@ fn maintenance(
                     tracing::debug!(outcome = %error.outcome(), "messages whose time came stay for now");
                 }
             }
-            if !home {
-                continue;
-            }
             // Whatever starts an effect or lets somebody in needs current authority (§5.1). One
             // that was read at the start would be too old after five quiet minutes.
             if authority.is_none_or(|read| read.elapsed() >= AUTHORITY_RETRY)
                 && client.connected(std::time::Duration::ZERO).await.is_ok()
-                && follow.authority_due().await.unwrap_or(false)
+                && (!home || follow.authority_due().await.unwrap_or(false))
             {
                 authority = Some(tokio::time::Instant::now());
                 if let Err(error) = client.refresh_authority().await {
@@ -273,7 +270,8 @@ fn maintenance(
             }
             // A device that shares no space with whoever changed the org's root learns of it
             // here (§18.6).
-            if roots.is_none_or(|read| read.elapsed() >= ORG_ROOT_INTERVAL)
+            if home
+                && roots.is_none_or(|read| read.elapsed() >= ORG_ROOT_INTERVAL)
                 && client.connected(std::time::Duration::ZERO).await.is_ok()
             {
                 roots = Some(tokio::time::Instant::now());
