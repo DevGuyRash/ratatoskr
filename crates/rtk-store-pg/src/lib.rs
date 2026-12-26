@@ -1079,6 +1079,26 @@ impl JournalApplier for PostgresPrimaryStore {
     }
 }
 impl ApplyTxn for PgApplyTxn {
+    async fn transfer_space(
+        &mut self,
+        previous: SequencerLease,
+        holder: BrokerId,
+        next: Seq,
+    ) -> StoreResult<()> {
+        let space = space_scope(self.head.scope)?;
+        let generation = previous.generation.next().ok_or(StoreError::Fenced)?;
+        let client = self.client.take().ok_or(StoreError::Fenced)?;
+        check_restore(&client, true).await?;
+        let changed = client.execute(
+            "UPDATE sequencer SET generation=$2, holder_id=$3 WHERE space_id=$1 AND next_seq=$4 AND generation=$5 AND holder_id=$6",
+            &[&space_bytes(space),&u64_i64(generation.0,"generation")?,&holder.as_bytes().as_slice(),&u64_i64(next.0,"sequence")?, &u64_i64(previous.generation.0,"generation")?,&previous.holder.as_bytes().as_slice()]
+        ).await.map_err(pg_error)?;
+        if changed != 1 {
+            return Err(StoreError::Fenced);
+        }
+        self.client = Some(client);
+        Ok(())
+    }
     async fn apply_sequenced(
         &mut self,
         item: SequencedItem,

@@ -67,6 +67,7 @@ pub async fn conformance<P: JournalApplier, J: JournalStore>(
     journal: &J,
     claim: SeqClaim,
 ) {
+    transfer_at_tip(primary).await;
     batched_journal_state(primary).await;
     messages(primary, journal).await;
     let space = SpaceId::from_bytes([124; 16]);
@@ -409,4 +410,58 @@ async fn messages<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
             .await,
         Err(StoreError::Fenced)
     ));
+}
+
+/// The same primary transaction reserves the move and cuts off the former writer.
+async fn transfer_at_tip<P: JournalApplier>(primary: &P) {
+    let space = SpaceId::from_bytes([218; 16]);
+    let scope = Scope::Space(space);
+    let old = SequencerLease::new(Generation(5), BrokerId([1; 32]));
+    let new = SequencerLease::new(Generation(6), BrokerId([2; 32]));
+    primary
+        .advance_generation(space, old.generation, old.holder)
+        .await
+        .unwrap();
+    let key = DedupKey([81; 32]);
+    let begin = || primary.begin_apply(JournalKind::Authority, scope, Some(old));
+    let mut tx = begin().await.unwrap();
+    tx.put_sequenced(StateTable::Registers, key, vec![9])
+        .await
+        .unwrap();
+    tx.transfer_space(old, new.holder, Seq(1)).await.unwrap();
+    drop(tx);
+    assert!(primary.read_register(space, key).await.unwrap().is_none());
+    let mut writer = primary.sequenced(space, old).await.unwrap();
+    writer.append_ciphertext(key, vec![7]).await.unwrap();
+    writer.commit().await.unwrap();
+    let mut tx = begin().await.unwrap();
+    assert!(matches!(
+        tx.transfer_space(old, new.holder, Seq(1)).await,
+        Err(StoreError::Fenced)
+    ));
+    drop(tx);
+    let mut tx = begin().await.unwrap();
+    tx.put_sequenced(StateTable::Registers, key, vec![9])
+        .await
+        .unwrap();
+    tx.transfer_space(old, new.holder, Seq(2)).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(matches!(begin().await, Err(StoreError::Fenced)));
+    assert!(matches!(
+        primary.sequenced(space, old).await,
+        Err(StoreError::Fenced)
+    ));
+    let mut tx = primary.sequenced(space, new).await.unwrap();
+    assert_eq!(
+        tx.get(StateTable::Registers, key).await.unwrap(),
+        Some(vec![9])
+    );
+    assert_eq!(
+        tx.append_ciphertext(DedupKey([82; 32]), vec![8])
+            .await
+            .unwrap()
+            .seq,
+        Seq(2)
+    );
+    tx.commit().await.unwrap();
 }

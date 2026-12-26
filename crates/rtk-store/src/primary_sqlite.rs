@@ -628,6 +628,27 @@ impl JournalApplier for SqlitePrimaryStore {
     }
 }
 impl ApplyTxn for SqliteApplyTxn {
+    async fn transfer_space(
+        &mut self,
+        previous: SequencerLease,
+        holder: BrokerId,
+        next: Seq,
+    ) -> StoreResult<()> {
+        let Scope::Space(space) = self.head.scope else {
+            return Err(StoreError::Fenced);
+        };
+        let generation = previous.generation.next().ok_or(StoreError::Fenced)?;
+        self.session.call(move |db| {
+            check_fence(db,space,previous)?;
+            check_restore(db,true)?;
+            let changed = db.execute(
+                "UPDATE sequencer SET generation=?2, holder_id=?3 WHERE space_id=?1 AND next_seq=?4",
+                params![space.as_bytes(),u64_i64(generation.0,"generation")?,holder.as_bytes(),u64_i64(next.0,"sequence")?]
+            ).map_err(sqlite_error)?;
+            if changed != 1 {return Err(StoreError::Fenced)}
+            Ok(())
+        }).await
+    }
     async fn apply_sequenced(
         &mut self,
         item: SequencedItem,
