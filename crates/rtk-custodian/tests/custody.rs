@@ -1246,6 +1246,44 @@ async fn burning_twice_also_removes_the_staged_rotation_on_reopen() {
     ));
 }
 
+#[tokio::test]
+async fn acceptance_replaces_the_import_label_with_the_new_generation_origin() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    let creator = Creator::new(1);
+    let key = custodian.identity().custodian_key;
+    let mut policy = policy_for_token(&creator, key, env.now());
+    import(
+        &custodian,
+        &creator,
+        &policy,
+        &Zeroizing::new(bearer()),
+        env.now(),
+    )
+    .await;
+    policy.generation.0 += 1;
+    policy.lineage = rtk_types::LineageId::from_bytes(random16());
+    let mut request = creator.request(&policy, IngestOrigin::Generate, key, 0, env.now());
+    request.display_name = "generated successor".into();
+    let payload = sealed(
+        custodian
+            .generate(
+                &creator.context(),
+                request,
+                GenerateSpec::Token { bytes: 32 },
+            )
+            .await,
+    );
+    custodian
+        .accept(payload, creator.facts(IngestOrigin::Generate))
+        .await
+        .unwrap();
+    drop(custodian);
+    let held = env.open().await.explain(policy.handle).await.unwrap();
+    assert_eq!(held.creation, IngestOrigin::Generate);
+    assert_eq!(held.handle.display_name(), "generated successor");
+}
+
 mod untrusted_input {
     use proptest::prelude::*;
     use rtk_custodian::PolicyBundle;

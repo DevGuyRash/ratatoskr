@@ -593,6 +593,9 @@ impl Custodian {
                                 // R-IND′: the old lineage is frozen; none of its versions is used again.
                                 l.freeze()?;
                             }
+                            old.display_name.clone_from(&display_name);
+                            old.origin = facts.origin;
+                            old.importer = policy.creator;
                             old.state = state;
                             old.bundle = bundle.clone();
                             old.authority = payload.authority.clone();

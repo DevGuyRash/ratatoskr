@@ -1957,6 +1957,22 @@ async fn rotated_key(backend: common::Backend, interrupt: bool) {
         first.verify(signed.as_bytes(), &signature).is_err(),
         "the old key never signs again"
     );
+    for restart in [false, true] {
+        if restart {
+            fixture.restart(None).await;
+        }
+        let view = completed(
+            fixture
+                .daemon
+                .call::<ops::SecretGet>(&SecretRequest { handle })
+                .await,
+        );
+        assert_eq!(
+            view.handle.decode().unwrap().display_name(),
+            "rotated active policy"
+        );
+        assert_eq!(public_key(&fixture, handle).await, second);
+    }
     fixture.stop().await;
 }
 #[cfg(target_os = "linux")]
