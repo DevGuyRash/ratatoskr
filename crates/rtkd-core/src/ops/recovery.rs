@@ -68,30 +68,48 @@ async fn status(
     endpoint: &rtk_sdk::Endpoint,
     space: rtk_types::SpaceId,
 ) -> Result<SpaceRecoveryView> {
-    let trouble = endpoint.trouble(space).await.map_err(domain)?;
-    let recovered_from = match endpoint
-        .managed_policy(space)
-        .await
-        .map_err(domain)?
-        .recovery
-    {
-        Some(recovery) => Some(RecoveredFromView {
-            source: recovery.source,
-            excluded: recovery.excluded.into_iter().collect(),
-            agreed: recovery.checkpoint,
-            carried: endpoint
-                .recovered_history(space)
-                .await
-                .map_err(domain)?
-                .into_iter()
-                .map(|(message, _)| message)
-                .collect(),
-        }),
-        None => None,
+    let archive = endpoint.fresh_archive(space).await.map_err(fresh_error)?;
+    let original = archive.as_ref().map_or(space, |a| a.plan.statement.space);
+    let trouble = endpoint.trouble(original).await.map_err(domain)?;
+    let prepared = archive.as_ref().map(|a|rtk_api::dto::PreparedRecovery {
+        name: a.name.clone(),
+        members: a.plan.members.iter().copied().collect(),
+        roles: a.roles.clone(),
+        guidance: "The members agreed. The new group is not serving yet. Read each message with its original space ID. Old links and drop boxes do not move. Ask their creators to review them. Keep unfinished actions and withdrawals with the old space.".into(),
+    });
+    let recovered_from = if let Some(a) = archive {
+        Some(RecoveredFromView {
+            source: original,
+            excluded: Vec::new(),
+            agreed: a.plan.statement.anchor.seq,
+            carried: a.carried,
+        })
+    } else {
+        match endpoint
+            .managed_policy(space)
+            .await
+            .map_err(domain)?
+            .recovery
+        {
+            Some(recovery) => Some(RecoveredFromView {
+                source: recovery.source,
+                excluded: recovery.excluded.into_iter().collect(),
+                agreed: recovery.checkpoint,
+                carried: endpoint
+                    .recovered_history(space)
+                    .await
+                    .map_err(domain)?
+                    .into_iter()
+                    .map(|(message, _)| message)
+                    .collect(),
+            }),
+            None => None,
+        }
     };
     let nothing_known = format!("{} {SPACE_LOST}", super::ONLY_THE_SERVER_SAYS);
     Ok(SpaceRecoveryView {
         space,
+        prepared,
         contradiction: trouble.contradiction.map(|(fork, acknowledged_at)| {
             let (fault, guidance) = respond(fork.response);
             ContradictionView {
@@ -271,6 +289,54 @@ async fn recover(
                 },
             )
         }
+        SpaceRecoverRequest::Agree { certificate } => {
+            let certificate = parse(
+                &certificate,
+                "Give the quorum's certificate from the certify step.",
+            )?;
+            let (plan, decision) = endpoint
+                .agree_fresh(certificate)
+                .await
+                .map_err(fresh_error)?;
+            let (proposal, handovers) = match decision {
+                Ok(agreement) => (None, handovers(vec![(runtime.principal(), agreement)])?),
+                Err(id) => (Some(id), vec![]),
+            };
+            crate::api::completed(
+                operation,
+                SpaceRecoverResult {
+                    space: plan.destination,
+                    proposal,
+                    handovers,
+                },
+            )
+        }
+        SpaceRecoverRequest::Assemble {
+            certificate,
+            agreements,
+        } => {
+            let certificate = parse(
+                &certificate,
+                "Give the quorum's certificate from the certify step.",
+            )?;
+            let agreements = agreements
+                .iter()
+                .map(|a| parse(a, "Give each member's own confirmed agreement."))
+                .collect::<Result<_>>()?;
+            let plan = endpoint.assemble_fresh(certificate,agreements).await.map_err(|e| {
+                if e.outcome() == Outcome::PolicyDenied {
+                    Error::refused(Outcome::PolicyDenied,"Ask each named member, including yourself, for one current agreement with this certificate. A vote cannot enrol another person.")
+                } else { fresh_error(e) }
+            })?;
+            crate::api::completed(
+                operation,
+                SpaceRecoverResult {
+                    space: plan.destination,
+                    proposal: None,
+                    handovers: vec![],
+                },
+            )
+        }
         SpaceRecoverRequest::AcknowledgeContradiction { space } => {
             acknowledge(Acknowledge::Contradiction(space)).await
         }
@@ -417,16 +483,24 @@ pub(super) async fn confirm(
 ) -> Result<Option<Value>> {
     use rtk_sdk::TypedDecision;
     let endpoint = runtime.endpoint();
-    let space = match rtk_sdk::proposal_decision(proposal).map_err(domain)? {
+    let decision = rtk_sdk::proposal_decision(proposal).map_err(domain)?;
+    let space = match &decision {
         TypedDecision::AcknowledgeContradiction(decision) => Some(decision.space),
         TypedDecision::AcknowledgeEvidenceGap(decision) => Some(decision.space),
         TypedDecision::AcknowledgeRegression(decision) => decision.space,
         TypedDecision::Reinitialize(decision) => Some(decision.plan.source),
-        TypedDecision::FreshAppointment(plan) => {
-            endpoint
-                .confirm_fresh(proposal.id, confirmation.clone())
-                .await
-                .map_err(fresh_error)?;
+        TypedDecision::FreshAppointment(plan) | TypedDecision::FreshMembership(plan) => {
+            if matches!(&decision, TypedDecision::FreshMembership(_)) {
+                endpoint
+                    .confirm_membership(proposal.id, confirmation.clone())
+                    .await
+                    .map_err(fresh_error)?;
+            } else {
+                endpoint
+                    .confirm_fresh(proposal.id, confirmation.clone())
+                    .await
+                    .map_err(fresh_error)?;
+            }
             let info = endpoint
                 .space_info(plan.statement.space)
                 .await

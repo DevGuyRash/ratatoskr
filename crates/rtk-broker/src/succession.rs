@@ -68,6 +68,10 @@ pub enum HistoryGap {
         "The proposed execution evidence does not preserve this device’s verified journal through entry {position}. Ask the operator for the original journal and its verified continuation. Do not repeat outside work."
     )]
     Evidence { position: u64 },
+    #[error(
+        "Position {position} may have changed who belongs or who decides. Ask the members for a verified record of the policy and roles at the common checkpoint. This build cannot recover them from a later policy."
+    )]
+    Governance { position: u64 },
 }
 
 impl rtk_types::HasOutcome for HistoryGap {
@@ -79,6 +83,7 @@ impl rtk_types::HasOutcome for HistoryGap {
             | Self::Discard { .. }
             | Self::Conflict { .. }
             | Self::Buffered
+            | Self::Governance { .. }
             | Self::Evidence { .. } => Outcome::Fenced,
         }
     }

@@ -80,6 +80,7 @@ pub enum TypedDecision {
     Reinitialize(crate::ReinitializationDecision),
     /// Appoint a fresh destination. Each member still has to join separately.
     FreshAppointment(rtk_broker::succession::fresh::Plan),
+    FreshMembership(rtk_broker::succession::fresh::Plan),
     /// CER-7c. Appoint a replacement at the verified tip (§18.4).
     Succession {
         previous: rtk_proto::BrokerId,
@@ -187,6 +188,7 @@ impl TypedDecision {
             TypedDecision::IntroductionAccept(_) => CeremonyClass::IntroductionAccept,
             TypedDecision::AcknowledgeContradiction(_)
             | TypedDecision::Reinitialize(_)
+            | TypedDecision::FreshMembership(_)
             | TypedDecision::FreshAppointment(_)
             | TypedDecision::Succession { .. } => CeremonyClass::AcknowledgeContradiction,
             TypedDecision::AcknowledgeEvidenceGap(_) | TypedDecision::ReconcileEvidenceGap(_) => {
@@ -577,7 +579,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 intro.sender, intro.space
             ));
         }
-        TypedDecision::FreshAppointment(plan) => {
+        TypedDecision::FreshAppointment(plan) | TypedDecision::FreshMembership(plan) => {
             let at = plan.statement.anchor.seq.0;
             let members = plan
                 .members
@@ -596,7 +598,12 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             if at < plan.end.0 {
                 text.push_str(&format!("Leave out positions {} through {}. Those messages will not appear in the new history.\n", at + 1, plan.end.0));
             }
-            text.push_str("The old server can never take the conversation back. This build can verify the appointment but cannot yet start the fresh conversation. Keep the original journals. An outside action may already have happened. Never repeat it on the strength of this vote. This vote cannot be changed for this generation. It appoints the server only. It does not start the new space. Appoint it?\n");
+            text.push_str("The old server can never take the conversation back. This build can verify the appointment and prepare the archive but cannot yet start the fresh conversation. Keep the original journals. An outside action may already have happened. Never repeat it on the strength of this agreement. ");
+            if matches!(decision, TypedDecision::FreshMembership(_)) {
+                text.push_str("Join with exactly these people at this checkpoint? Your approval lasts one hour. Old links and drop boxes do not move. Each item in the archive keeps its original access rules and burn duties.\n");
+            } else {
+                text.push_str("Your vote cannot be changed for this generation. It appoints the server only. Appoint it?\n");
+            }
         }
         TypedDecision::Succession {
             previous,

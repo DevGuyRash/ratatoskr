@@ -213,6 +213,7 @@ pub mod provision;
 mod sequencer;
 mod succession;
 pub use partner::{MAX_PARTNERS, PartnerList, PartnerOrg};
+pub use succession::FreshArchive;
 mod state_control;
 #[cfg(feature = "test-support")]
 pub use newcomer::FalseState;

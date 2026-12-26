@@ -1097,5 +1097,45 @@ async fn the_last_common_stretch_and_destination_survive_a_cut_after_each_vote()
         assert_eq!(verified["through"], last.0);
         assert_eq!(verified["installed"], false);
     }
+    let certificate = &saved["result"]["handovers"][0]["text"];
+    let agree = json!({"step":"agree","certificate":certificate});
+    let assemble = |agreements: Value| json!({"step":"assemble","certificate":certificate,"agreements":agreements});
+    // Even all the appointment signatures cannot admit a single principal.
+    let missing = recovery_step(&a, assemble(json!([]))).await;
+    assert_eq!(missing["outcome"], "policy-denied", "{missing}");
+    let mut agreements = Vec::new();
+    for (person, key, device) in [(&mut a, &ka, alice.device), (&mut b, &kb, bob.device)] {
+        let pending = recovery_step(person, agree.clone()).await;
+        assert_eq!(pending["result"]["space"], next, "{pending}");
+        person.restart().await;
+        let words = separated(person, key, device, &pending["result"]["proposal"]).await;
+        for member in [alice.principal, bob.principal] {
+            assert!(words.contains(&member.to_string()), "{words}");
+        }
+        assert!(words.contains("Join"), "{words}");
+        person.restart().await;
+        let signed = recovery_step(person, agree.clone()).await;
+        assert!(signed["result"]["proposal"].is_null(), "{signed}");
+        agreements.push(signed["result"]["handovers"][0]["text"].clone());
+    }
+    let repeated = recovery_step(&a, assemble(json!([agreements[0], agreements[0]]))).await;
+    assert_eq!(repeated["outcome"], "policy-denied", "{repeated}");
+    for person in [&mut a, &mut b] {
+        let request = assemble(json!(agreements));
+        let full = recovery_step(person, request.clone()).await;
+        assert_eq!(full["result"]["space"], next, "{full}");
+        person.restart().await;
+        assert_eq!(full, recovery_step(person, request).await);
+        let view = done(person, &["space", "recovery", next.as_str().unwrap()]).await;
+        let history = &view["recovered_from"];
+        assert_eq!(history["source"], name);
+        assert_eq!(history["agreed"], last.0);
+        let refs = history["carried"].as_array().unwrap();
+        assert!(refs.iter().any(|r| r["seq"] == last.0));
+        assert!(
+            refs.iter()
+                .all(|r| r["space"] == name && r["seq"].as_u64().unwrap() <= last.0)
+        );
+    }
     assert_eq!(saved, recovery_step(&a, complete).await);
 }

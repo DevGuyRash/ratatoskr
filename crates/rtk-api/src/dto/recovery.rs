@@ -20,6 +20,18 @@ pub struct SpaceRecoveryView {
     pub evidence_gaps: Vec<EvidenceGapView>,
     /// The contradicted space this one goes on from.
     pub recovered_from: Option<RecoveredFromView>,
+    /// Where the members have agreed but the new space is not serving.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared: Option<PreparedRecovery>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PreparedRecovery {
+    pub name: String,
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub members: Vec<PrincipalId>,
+    pub roles: Vec<String>,
+    pub guidance: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -123,6 +135,13 @@ pub enum SpaceRecoverRequest {
     Appointed {
         #[schemars(with = "Via<SpaceId>")]
         space: SpaceId,
+    },
+    /// Review this person's participation in exactly the certified group.
+    Agree { certificate: String },
+    /// Confirm all the members' separate agreements and prepare their archive.
+    Assemble {
+        certificate: String,
+        agreements: Vec<String>,
     },
     /// Record that the human knows the space is contradicted. It stays stopped.
     AcknowledgeContradiction {

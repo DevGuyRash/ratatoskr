@@ -3,6 +3,7 @@
 //! never switches routes. The successor must first acknowledge the joint decision.
 
 mod fresh;
+pub use fresh::FreshArchive;
 
 use rtk_broker::succession::{
     Appointment, Devices, HistoryGap, Installed, Proposal, require_intact_tip,

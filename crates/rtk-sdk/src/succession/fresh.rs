@@ -136,6 +136,37 @@ fn fresh(ctx: &mut Ctx<'_>, offer: &Offer) -> Result<()> {
     ballot_ready(ctx, offer)
 }
 
+// A current policy is usable at the checkpoint only when nothing in
+// the excluded stretch could have installed it. Never grant authority
+// from a later membership change, role edit or policy notice.
+fn unchanged_governance(ctx: &Ctx<'_>, source: SpaceId, through: Seq) -> Result<()> {
+    let record = space::load(ctx.tx, source)?;
+    for n in through.0.saturating_add(1)..=record.cursor.0 {
+        let seq = Seq(n);
+        if let Some(row) = receive::message(ctx.tx, source, seq)? {
+            if row.header.statement.op_class == rtk_types::OpClass::Membership
+                || row.header.statement.kind == rtk_types::Kind::Control
+            {
+                return Err(HistoryGap::Governance { position: n }.into());
+            }
+        } else {
+            let notice: Option<rtk_broker::wire::NoticeDeliver> = ctx.tx.get(
+                crate::native_broker::NOTICE,
+                &crate::store::seq_key(source, seq),
+            )?;
+            if notice.is_none_or(|n| {
+                matches!(
+                    n.notice,
+                    rtk_broker::wire::Notice::Policy(_) | rtk_broker::wire::Notice::Floor { .. }
+                )
+            }) {
+                return Err(HistoryGap::Governance { position: n }.into());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn examine(ctx: &mut Ctx<'_>, review: &Review) -> Result<(Plan, Signed<History>)> {
     let here = local(ctx, &review.offer)?;
     let proposal = &review.offer.statement.proposal;
@@ -149,6 +180,7 @@ fn examine(ctx: &mut Ctx<'_>, review: &Review) -> Result<(Plan, Signed<History>)
     if own.statement != here.history {
         return Err(Outcome::Fenced.into());
     }
+    unchanged_governance(ctx, proposal.space, comparison.through)?;
     let hash = checkpoint(ctx, proposal.space, comparison.through)?;
     let plan = comparison
         .plan(proposal, &here.policy, &here.devices, hash)
@@ -166,6 +198,7 @@ fn checked(ctx: &mut Ctx<'_>, certificate: &Certificate) -> Result<Plan> {
         .map_err(refused)?;
     let source = plan.statement.space;
     let at = plan.statement.anchor.seq;
+    unchanged_governance(ctx, source, at)?;
     if here.history.settings != plan.settings || checkpoint(ctx, source, at)? != plan.checkpoint {
         return Err(Outcome::HeaderMismatch.into());
     }
@@ -297,6 +330,250 @@ impl Endpoint {
             ctx.tx.put(CERTIFIED, source.as_bytes(), &certificate)?;
             ctx.next_generation()?;
             Ok((plan, certificate))
+        })
+        .await
+    }
+}
+
+// The participant's agreement is distinct from a quorum ballot. Keep the
+// old space as the owner of every message, retention decision and role.
+const JOIN_REVIEW: &str = "fresh-membership-review";
+const AGREED: &str = "fresh-membership-agreement";
+const ARCHIVE: &str = "fresh-membership-archive";
+type Agreement = Signed<crate::RecoveryAgreement>;
+
+#[derive(Serialize, Deserialize)]
+struct Archive {
+    certificate: Certificate,
+    agreements: Vec<Agreement>,
+}
+
+/// Metadata only. Read the original references through the usual view gates.
+pub struct FreshArchive {
+    pub plan: Plan,
+    pub name: String,
+    pub roles: Vec<String>,
+    pub carried: Vec<rtk_types::MessageRef>,
+}
+
+fn agreement_id(plan: &Plan) -> Result<[u8; 32]> {
+    Ok(tagged_digest("ratatoskr.succession.participants/1", plan)?)
+}
+
+/// The member's own stay must agree with the voters through the anchor.
+/// Agreement about sender chains alone would miss a disputed server notice.
+fn participant(ctx: &mut Ctx<'_>, certificate: &Certificate) -> Result<Plan> {
+    let plan = checked(ctx, certificate)?;
+    let source = plan.statement.space;
+    let at = plan.statement.anchor.seq;
+    let held = space::load(ctx.tx, source)?;
+    for &member in &plan.members {
+        if member != ctx.principal()? && space::consent_withdrawn(ctx, &held, member)? {
+            return Err(Outcome::PolicyDenied.into());
+        }
+    }
+    if !plan.members.contains(&ctx.principal()?)
+        || held.joined_at > at
+        || held.cursor < at
+        || held.cursor > plan.end
+        || space::find(ctx.tx, plan.destination)?.is_some()
+    {
+        return Err(Outcome::Fenced.into());
+    }
+    if let Some((_, later)) = crate::contradiction::broker_proof(ctx.tx, source)?
+        && plan
+            .fork
+            .is_none_or(|fork| later.statement.seq < fork || later.statement.seq > plan.end)
+    {
+        return Err(Outcome::Fenced.into());
+    }
+    if let Some(previous) = ctx.tx.get::<Certificate>(CERTIFIED, source.as_bytes())?
+        && checked(ctx, &previous)? != plan
+    {
+        return Err(Outcome::CasConflict.into());
+    }
+    let mut common = std::collections::BTreeMap::new();
+    for ballot in &certificate.ballots {
+        for record in &ballot.report.statement.records {
+            if record.statement.seq <= at {
+                common.insert(record.statement.seq, &record.statement);
+            }
+        }
+    }
+    for n in held.joined_at.0.max(1)..=at.0 {
+        let own = receive::shown(ctx.tx, source, Seq(n))?
+            .ok_or(HistoryGap::Unverified { position: n })?;
+        if common
+            .get(&Seq(n))
+            .is_none_or(|seen| !seen.same_item(&own.statement))
+        {
+            return Err(HistoryGap::Different { position: n }.into());
+        }
+    }
+    Ok(plan)
+}
+
+fn verify_agreements(ctx: &mut Ctx<'_>, plan: &Plan, agreements: &[Agreement]) -> Result<()> {
+    if agreements.len() != plan.members.len() {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let expected = agreement_id(plan)?;
+    let roster = space::shown_roster(ctx, plan.statement.space)?;
+    let mut seen = std::collections::BTreeSet::new();
+    let own: Agreement = ctx
+        .tx
+        .get(AGREED, plan.destination.as_bytes())?
+        .ok_or(Outcome::PolicyDenied)?;
+    for signed in agreements {
+        let member = roster
+            .iter()
+            .find(|cert| cert.device == signed.statement.device)
+            .ok_or(Outcome::NotAdmitted)?;
+        let claim = signed.verify(&member.device_key)?;
+        if claim.plan != expected
+            || claim.principal != member.principal
+            || !plan.members.contains(&claim.principal)
+            || claim.expires <= ctx.now
+            || !seen.insert(claim.principal)
+            || (claim.principal == ctx.principal()? && *signed != own)
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+    }
+    Ok(())
+}
+
+impl Endpoint {
+    /// Every person confirms separately, including every voter.
+    pub async fn agree_fresh(
+        &self,
+        certificate: Certificate,
+    ) -> Result<(Plan, std::result::Result<Agreement, ProposalId>)> {
+        self.run(move |ctx| {
+            let plan = participant(ctx, &certificate)?;
+            if let Some(prior) = ctx
+                .tx
+                .get::<Agreement>(AGREED, plan.destination.as_bytes())?
+                && prior.statement.expires > ctx.now
+                && prior.statement.plan == agreement_id(&plan)?
+            {
+                return Ok((plan, Ok(prior)));
+            }
+            fresh(ctx, &certificate.offer.statement)?;
+            let (id, _) = ceremony::require_once(
+                ctx,
+                TypedDecision::FreshMembership(plan.clone()),
+                INSPECTION_LIFETIME,
+            )?;
+            ctx.tx.put(JOIN_REVIEW, id.as_bytes(), &certificate)?;
+            Ok((plan, Err(id)))
+        })
+        .await
+    }
+
+    pub async fn confirm_membership(
+        &self,
+        id: ProposalId,
+        confirmation: Signed<CeremonyConfirmation>,
+    ) -> Result<()> {
+        self.run_changed(move |ctx| {
+            let certificate: Certificate = ctx
+                .tx
+                .get(JOIN_REVIEW, id.as_bytes())?
+                .ok_or(Outcome::PolicyStaleSyncRequired)?;
+            let plan = participant(ctx, &certificate)?;
+            fresh(ctx, &certificate.offer.statement)?;
+            let pending = ceremony::pending(ctx.tx, id)?.ok_or(Outcome::CeremonyRequired)?;
+            if ceremony::decision(&pending)? != TypedDecision::FreshMembership(plan.clone()) {
+                return Err(Outcome::HeaderMismatch.into());
+            }
+            ceremony::complete_own(ctx, &pending, &confirmation, ceremony::Separation::Required)?;
+            let agreement = Signed::sign(
+                crate::RecoveryAgreement {
+                    plan: agreement_id(&plan)?,
+                    principal: ctx.principal()?,
+                    device: ctx.inner.device,
+                    expires: ctx.now.saturating_add(rtk_types::DurationMs::from_hours(1)),
+                },
+                ctx.inner.keys().signing(),
+            )?;
+            ctx.tx
+                .put(CERTIFIED, plan.statement.space.as_bytes(), &certificate)?;
+            ctx.tx
+                .put(AGREED, plan.destination.as_bytes(), &agreement)?;
+            ctx.tx.delete(JOIN_REVIEW, id.as_bytes())?;
+            ctx.next_generation()?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn assemble_fresh(
+        &self,
+        certificate: Certificate,
+        mut agreements: Vec<Agreement>,
+    ) -> Result<Plan> {
+        self.run_changed(move |ctx| {
+            let plan = participant(ctx, &certificate)?;
+            agreements.sort_by_key(|a| a.statement.principal);
+            let key = plan.destination.as_bytes();
+            if let Some(prior) = ctx.tx.get::<Archive>(ARCHIVE, key)? {
+                if prior.agreements != agreements || checked(ctx, &prior.certificate)? != plan {
+                    return Err(Outcome::CasConflict.into());
+                }
+                return Ok(plan);
+            }
+            verify_agreements(ctx, &plan, &agreements)?;
+            ctx.tx.put(
+                ARCHIVE,
+                key,
+                &Archive {
+                    certificate,
+                    agreements,
+                },
+            )?;
+            ctx.next_generation()?;
+            Ok(plan)
+        })
+        .await
+    }
+
+    /// Read by reference, without making a second copy of the body or
+    /// spending a counted view simply to list it. No 64-item carry list.
+    pub async fn fresh_archive(&self, destination: SpaceId) -> Result<Option<FreshArchive>> {
+        self.run_changed(move |ctx| {
+            let Some(saved) = ctx.tx.get::<Archive>(ARCHIVE, destination.as_bytes())? else {
+                return Ok(None);
+            };
+            let plan = participant(ctx, &saved.certificate)?;
+            if plan.destination != destination {
+                return Err(Outcome::Fenced.into());
+            }
+            let source = plan.statement.space;
+            let record = space::load(ctx.tx, source)?;
+            let mut carried = Vec::new();
+            for n in record.joined_at.0.max(1)..=plan.statement.anchor.seq.0 {
+                if let Some(row) = receive::message(ctx.tx, source, Seq(n))?
+                    && row.has_content()
+                    && row.header.statement.kind != rtk_types::Kind::Secret
+                    && crate::dispatch::retention_gate(ctx, row.reference())?.is_ok()
+                {
+                    carried.push(row.reference());
+                }
+            }
+            let roles = record
+                .policy
+                .roles
+                .iter()
+                .filter(|(_, role)| role.statement.expires.is_none_or(|expiry| expiry > ctx.now))
+                .map(|(name, _)| name.clone())
+                .collect();
+            Ok(Some(FreshArchive {
+                plan,
+                name: record.shown_name(),
+                roles,
+                carried,
+            }))
         })
         .await
     }
