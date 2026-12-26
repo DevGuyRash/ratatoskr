@@ -455,6 +455,29 @@ async fn whoever_was_revoked_is_named_once() {
     assert!(after.is_err());
 }
 
+/// A recovery and a link it signed may arrive through different journals.
+#[tokio::test]
+async fn a_link_waits_for_the_recovered_device_that_signed_it() {
+    let mut f = Fixture::new();
+    let a = open(&f).await;
+    let (mut person, first) = Person::new(&mut f, &a, 2).await;
+    let next = RecoveryCode::generate(&mut f.rng);
+    let recovered = device_key(&mut f);
+    let linked = device_key(&mut f);
+    let admission = person.recovers(&f, (&first, &next), 80, &recovered);
+    a.recover_device(admission.clone()).await.unwrap();
+    person.links(&f, (device(80), &recovered), 81, &linked);
+    person.announces(&f, &admission, &first);
+    assert_eq!(
+        person.read_by(&a).await.active,
+        [person.device(), device(80), device(81)].into()
+    );
+    assert_eq!(
+        a.active_device(device(81)).await.unwrap(),
+        linked.verifying_key()
+    );
+}
+
 /// A later key cannot authorize anything until the rotation into it is known.
 /// The order of receipt need not be the order in which those keys were used.
 #[tokio::test]

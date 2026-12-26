@@ -194,6 +194,11 @@ impl Walk {
             self.set = set;
             self.devices.push(certificate.clone());
             self.recoveries.push(held.clone());
+            if let Some(waiting) = self.waiting.remove(&certificate.statement.device_key) {
+                for change in &waiting {
+                    self.in_key_order(change);
+                }
+            }
         }
     }
 }
