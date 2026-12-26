@@ -522,6 +522,8 @@ pub enum DisclosurePath {
     CallRecording,
     /// A backup the user opted into.
     Backup,
+    /// An unchanged S1 gift and its signed standing across spaces (§7.11).
+    SecretCarry,
 }
 
 /// Who received it (§7.10).

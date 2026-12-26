@@ -1703,10 +1703,25 @@ async fn explain(
                 .await
                 .map_err(domain)?
             {
-                let text = if outcome == Outcome::NotFound {
-                    "This gift arrived after your custodian changed keys. The giver can no longer deliver it. Ask the giver for a new gift."
-                } else {
-                    "This gift arrived after your custodian changed keys. The giver has been asked to seal the same gift to the new key."
+                let text = match &outcome {
+                    Outcome::NotFound => {
+                        "This gift arrived after your custodian changed keys. The giver can no longer deliver it. Ask the giver for a new gift."
+                    }
+                    Outcome::PolicyInputStale => {
+                        "This gift arrived after your custodian changed keys. The giver has been asked to seal the same gift to the new key."
+                    }
+                    Outcome::SecretBudgetUnreachable => {
+                        "The original space must sequence this budget. Ask the giver for a partitioned slice or delivery in the original space."
+                    }
+                    Outcome::DeclinedByRecipientPolicy => {
+                        "Your consent policy declined this gift. Review who may send you secrets before asking the giver to try again."
+                    }
+                    Outcome::UnsupportedForRecipient => {
+                        "This device cannot hold this gift. Choose a native device with a custodian separated from your agents."
+                    }
+                    _ => {
+                        "This delivery ended. Ask the giver to check its policy and deadline before sharing again."
+                    }
                 };
                 return crate::api::reported(operation, outcome, None, Some(text));
             }
@@ -1884,6 +1899,7 @@ pub fn render_activation(
     text.push_str("This deadline includes the space's retention ceiling at creation. A burn, revocation or shorter retention policy can end use sooner.\n");
     use std::fmt::Write;
     if let Some(relay) = &policy.relay {
+        text.push_str("A carried copy shows the original space ID and log position, your identity and device, the recipient devices, this policy and deadline. Its recipient gets signed updates about this gift, including the last check time and whether it ended or was deleted. The updates contain no roster or records of other gifts.\n");
         let _ = writeln!(
             text,
             "This secret may be passed on for up to {} hops to {:?}. Each transfer moves uses from the sender.",
@@ -1964,7 +1980,7 @@ pub(super) fn find_proposal(
         {
             return Ok(Some(SecretProposal {
                 principal: r.principal,
-                space: record.gift.space,
+                space: record.facts.space,
                 handle: record.policy.handle,
                 reveal: true,
             }));

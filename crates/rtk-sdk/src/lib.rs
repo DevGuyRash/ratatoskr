@@ -266,6 +266,7 @@ mod secret_carry;
 mod secret_consent;
 mod secret_delivery;
 pub mod secret_gate;
+mod secret_proof;
 mod secret_standing;
 mod secret_word;
 mod space;

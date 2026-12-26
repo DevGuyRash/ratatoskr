@@ -42,7 +42,7 @@ async fn space_with(pki: &Pki, owner: &Member, client: &BrokerClient, member: &M
     space
 }
 
-async fn carry<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
+async fn carry<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>, revoke: bool)
 where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
     J: rtk_store::JournalStore + Send + Sync + 'static,
@@ -209,6 +209,18 @@ where
     carriers.wait_accepted(forwarded, WAIT).await.unwrap();
     let forwarded = carrier.endpoint.sent_ref(forwarded).await.unwrap();
     assert_eq!(forwarded.space, delivery);
+    let disclosures = carrier
+        .endpoint
+        .disclosures(handoff, None, 32)
+        .await
+        .unwrap();
+    assert!(disclosures.iter().any(|row| {
+        let d = &row.intent.statement;
+        d.object == rtk_proto::DisclosedObject::Message(source)
+            && d.path == rtk_proto::DisclosurePath::SecretCarry
+            && d.recipient_class == rtk_proto::RecipientClass::Custodian
+            && d.expiry == Some(sealed.handle.expiry())
+    }));
     eventually(&user.endpoint, || async {
         user.endpoint.visible_message(forwarded).await.is_ok()
     })
@@ -221,6 +233,71 @@ where
         .unwrap();
     assert_eq!(received.payload(), &sealed);
     assert_eq!(received.payload().envelopes[0].envelope, envelope);
+    let gift = rtk_sdk::SecretGift::new(
+        &sealed.authority.as_ref().unwrap().statement,
+        sealed.handle.expiry(),
+    )
+    .unwrap();
+    assert!(user.endpoint.space_info(handoff).await.is_err());
+    gifts::read((&user, &users), &carrier, delivery).await;
+    assert!(
+        user.endpoint
+            .received_secrets()
+            .await
+            .unwrap()
+            .iter()
+            .any(|row| row.gift == gift && row.message == forwarded)
+    );
+    assert!(matches!(
+        gifts::standing(&user, gift).await,
+        rtk_sdk::SecretStanding::Stands { .. }
+    ));
+    // A rotated destination asks through the same carrier. Only the maker
+    // answers and no new message of kind secret comes into existence.
+    let next =
+        rtk_crypto::X25519Secret::generate(&mut rtk_crypto::SeededRng::from_u64(7105)).public_key();
+    user.endpoint
+        .request_secret_delivery(forwarded, next)
+        .await
+        .unwrap();
+    eventually(&creator.endpoint, || async {
+        !creator
+            .endpoint
+            .secret_delivery_requests()
+            .await
+            .unwrap()
+            .is_empty()
+    })
+    .await;
+    assert!(
+        carrier
+            .endpoint
+            .secret_delivery_requests()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let request = creator
+        .endpoint
+        .secret_delivery_requests()
+        .await
+        .unwrap()
+        .remove(0);
+    let mut renewed = sealed.envelopes[0].clone();
+    renewed.custodian_key = next;
+    renewed.envelope = rtk_crypto::hpke_seal(&next, b"custody", b"", b"sealed value").unwrap();
+    creator
+        .endpoint
+        .answer_secret_delivery(request, Some(renewed.clone()))
+        .await
+        .unwrap();
+    eventually(&user.endpoint, || async {
+        user.endpoint
+            .secret_for_custodian(forwarded, next)
+            .await
+            .is_ok_and(|p| p.payload().envelopes == [renewed.clone()])
+    })
+    .await;
     // A message that is not a secret is not forwarded as one.
     let text = creator
         .endpoint
@@ -282,6 +359,28 @@ where
             .is_some_and(|error| error.outcome() == Outcome::PolicyDenied)
     })
     .await;
+    // Only the maker can refresh the outside holder's proof. Burning the
+    // original ends the carried copy without joining the first space.
+    let expected = if revoke {
+        creators
+            .revoke_secret(handoff, gift.handle, None)
+            .await
+            .unwrap();
+        rtk_sdk::SecretEnd::Revoked { burned: false }
+    } else {
+        gifts::burn((&creator, &creators), source).await;
+        rtk_sdk::SecretEnd::Burned
+    };
+    gifts::read((&creator, &creators), &creator, handoff).await;
+    gifts::vouched((&creator, &creators)).await;
+    gifts::read((&carrier, &carriers), &creator, handoff).await;
+    gifts::vouched((&carrier, &carriers)).await;
+    gifts::read((&user, &users), &carrier, delivery).await;
+    assert_eq!(
+        gifts::standing(&user, gift).await,
+        rtk_sdk::SecretStanding::Ended(expected)
+    );
+    assert!(user.endpoint.space_info(handoff).await.is_err());
     for client in [creators, carriers, users] {
         client.close().await;
     }
@@ -290,5 +389,10 @@ where
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_carrier_forwards_a_sealed_envelope_unchanged_on_sqlite() {
     let pki = common::system_pki();
-    carry(&pki, &pki.sqlite_broker()).await;
+    carry(&pki, &pki.sqlite_broker(), false).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_outside_holder_learns_revocation_without_joining_the_source() {
+    let pki = common::system_pki();
+    carry(&pki, &pki.sqlite_broker(), true).await;
 }

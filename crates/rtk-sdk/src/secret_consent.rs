@@ -150,6 +150,7 @@ fn consents(
     sender: PrincipalId,
     thread: Option<ThreadId>,
     sealed_to_me: bool,
+    shared: bool,
     uses: &Uses,
 ) -> Result<()> {
     let identity = ctx.identity()?;
@@ -158,6 +159,7 @@ fn consents(
     }
     let own = sender == ctx.principal()?;
     let mut world = crate::consent::world(ctx, record, sender, thread)?;
+    world.shared_space = shared;
     world.secret_class = Some(if sealed_to_me { "S2" } else { "S1" }.to_owned());
     world.secret_contained = sealed_to_me && uses.iter().any(|(_, class)| contained(*class));
     let (manifest, policy) = crate::ops::consent_config(ctx.tx)?;
@@ -200,7 +202,7 @@ pub(crate) fn receive(
         sealed_to_me |= envelope.device == ctx.inner.device
             || crate::facts::principal_of(ctx.tx, envelope.device)? == Some(me);
     }
-    consents(ctx, record, sender, Some(thread), sealed_to_me, &uses)
+    consents(ctx, record, sender, Some(thread), sealed_to_me, true, &uses)
 }
 
 /// Keep the envelope for this device only. Its creator's message still governs its lifetime.
@@ -288,8 +290,8 @@ pub(crate) fn answer(
         let uses = &offer.secret.uses;
         crate::receive::verdict(
             crate::handoff::check_secret_constraints(ctx, record, uses)
-                .and_then(|()| consents(ctx, record, sender, None, true, uses))
-                .and_then(|()| consents(ctx, record, creator, None, true, uses)),
+                .and_then(|()| consents(ctx, record, sender, None, true, true, uses))
+                .and_then(|()| consents(ctx, record, creator, None, true, true, uses)),
         )?
         .err()
     };
@@ -510,8 +512,20 @@ impl Endpoint {
         device: Option<DeviceId>,
         source: Option<&KtSource>,
     ) -> Result<SecretRecipient> {
-        let info = self.space_info(space).await?;
-        if !info.members.contains(&principal) {
+        self.resolve_recipient(Some(space), principal, device, source)
+            .await
+    }
+
+    pub(crate) async fn resolve_recipient(
+        &self,
+        space: Option<SpaceId>,
+        principal: PrincipalId,
+        device: Option<DeviceId>,
+        source: Option<&KtSource>,
+    ) -> Result<SecretRecipient> {
+        if let Some(space) = space
+            && !self.space_info(space).await?.members.contains(&principal)
+        {
             return Err(Outcome::NotAdmitted.into());
         }
         self.run(move |ctx| require_recipient(ctx, principal))
@@ -521,14 +535,18 @@ impl Endpoint {
         let mut found = self
             .run(move |ctx| {
                 let here = ctx.inner.device;
-                let roster = crate::space::roster(ctx, space)?;
+                let roster = space
+                    .map(|space| crate::space::roster(ctx, space))
+                    .transpose()?;
                 let mut there = published
                     .into_iter()
                     .filter(|found| {
                         device.is_none_or(|id| id == found.device)
                             && found.device != here
-                            && roster.iter().any(|member| {
-                                member.device == found.device && member.principal == principal
+                            && roster.as_ref().is_none_or(|roster| {
+                                roster.iter().any(|member| {
+                                    member.device == found.device && member.principal == principal
+                                })
                             })
                     })
                     .peekable();
@@ -655,7 +673,9 @@ impl Endpoint {
             .find(|listed| listed.device == stated.device)
             .ok_or(SdkError::Outcome(Outcome::SignatureInvalid))?;
         signed.verify(&device.device_key)?;
-        Ok(())
+        let (maker, key) = (stated.device, device.device_key);
+        self.run(move |ctx| crate::secret_proof::verified_maker(ctx, maker, key))
+            .await
     }
 
     /// The secrets sealed to this device's custodian that were not handed over yet, in the order
@@ -663,7 +683,11 @@ impl Endpoint {
     pub async fn received_secrets(&self) -> Result<Vec<crate::GivenSecret>> {
         self.run(|ctx| {
             let mut waiting = Vec::new();
+            let pending = crate::secret_delivery::outstanding(ctx)?;
             for (_, message) in ctx.tx.scan::<MessageRef>(RECEIVED, &[])? {
+                if pending.contains(&message) {
+                    continue;
+                }
                 waiting.extend(crate::secret_standing::delivery_in(ctx, message)?);
             }
             Ok(waiting)
@@ -699,7 +723,26 @@ impl Endpoint {
                 .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
             let record = crate::space::load(ctx.tx, message.space)?;
             crate::handoff::check_secret_constraints(ctx, &record, &uses)?;
-            consents(ctx, &record, given.gift.creator, None, true, &uses)
+            // The carrier's membership does not imply that the creator and
+            // recipient share a space. Check actual common membership.
+            let creator = given.gift.creator;
+            let mut shared = message.space == given.gift.space;
+            if !shared {
+                crate::secret_proof::check_delivery(ctx, &given)?;
+                for space in crate::space::all(ctx.tx)?
+                    .into_iter()
+                    .filter(SpaceRecord::is_operational)
+                {
+                    if crate::space::roster(ctx, space.space)?
+                        .iter()
+                        .any(|m| m.principal == creator)
+                    {
+                        shared = true;
+                        break;
+                    }
+                }
+            }
+            consents(ctx, &record, creator, None, true, shared, &uses)
         })
         .await
     }
@@ -707,6 +750,7 @@ impl Endpoint {
     /// Record that the custodian took `message`'s secret, or definitely refused it.
     pub async fn secret_handed_over(&self, message: MessageRef) -> Result<()> {
         self.run(move |ctx| {
+            crate::secret_delivery::finish(ctx, message)?;
             ctx.tx
                 .delete(RECEIVED, &seq_key(message.space, message.seq))
         })

@@ -93,7 +93,7 @@ pub enum SecretStanding {
 }
 
 /// Why a secret is over here.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SecretEnd {
     /// Its creator revoked it, for good. The message that gave it may be burned as well.
     Revoked {
@@ -195,12 +195,24 @@ pub(crate) fn given(
         || gift.space != message.space
         || (onward && original(ctx, &authority.statement)?.is_some())
     {
-        if onward
-            && recipients.contains(&ctx.inner.device)
-            && let Some(root) = original(ctx, &authority.statement)?
-            && gift.expires <= root.gift.expires
-            && stayed(ctx, gift.space, ctx.inner.device, gift.after)?
+        if !onward || !recipients.contains(&ctx.inner.device) {
+            return Ok(());
+        }
+        let root = original(ctx, &authority.statement)?;
+        let foreign = gift.space != message.space
+            && root.is_none()
+            && authority
+                .statement
+                .onward
+                .as_ref()
+                .is_some_and(|ids| ids.contains(&ctx.inner.device));
+        if foreign
+            || root.is_some_and(|root| gift.expires <= root.gift.expires)
+                && stayed(ctx, gift.space, ctx.inner.device, gift.after)?
         {
+            if foreign {
+                crate::secret_proof::arrived(ctx, gift, message, payload)?;
+            }
             ctx.tx.put(
                 DELIVERED,
                 &seq_key(message.space, message.seq),
@@ -213,6 +225,14 @@ pub(crate) fn given(
             )?;
         }
         return Ok(());
+    }
+    if authority
+        .statement
+        .onward
+        .as_ref()
+        .is_some_and(|ids| !ids.is_empty())
+    {
+        crate::secret_proof::root(ctx, message, payload)?;
     }
     let key = given_key(&gift, message.seq);
     ctx.tx
@@ -289,6 +309,18 @@ fn recent(ctx: &Ctx<'_>, at: Timestamp) -> bool {
     at.is_fresh(ctx.now, defaults::REVOCATION_FEED_FRESHNESS)
 }
 
+/// A complete, recent read, dated by the feed rather than the forwarding device.
+pub(crate) fn read_at(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<Timestamp>> {
+    let Some(record) = crate::space::find(ctx.tx, space)? else {
+        return Ok(None);
+    };
+    if !crate::rejoin::reads_feeds(ctx, &record)? {
+        return Ok(None);
+    }
+    let read: ReadThrough = ctx.tx.get(READ, space.as_bytes())?.unwrap_or_default();
+    Ok(read.at(record.cursor).filter(|at| recent(ctx, *at)))
+}
+
 /// Whether this device has read the feed and the log of `record`'s space lately.
 pub(crate) fn read_lately(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<bool> {
     let read: ReadThrough = ctx
@@ -339,7 +371,7 @@ pub(crate) fn policy_burn(expires: Timestamp) -> rtk_proto::HeaderBurnClass {
 /// Does the message burn end the handle? The §8.4 policy deadline erases the
 /// message through the normal retention gate but ends only its own generation.
 /// Independent burn notices (including an explicit burn) still end the handle.
-fn burned(ctx: &Ctx<'_>, given: &GivenSecret, gift: &SecretGift) -> Result<bool> {
+pub(crate) fn burned(ctx: &Ctx<'_>, given: &GivenSecret, gift: &SecretGift) -> Result<bool> {
     let message = given.message;
     let key = seq_key(message.space, message.seq);
     let pending = ctx
@@ -432,6 +464,9 @@ pub(crate) fn stayed(ctx: &Ctx<'_>, space: SpaceId, device: DeviceId, after: Seq
 }
 
 pub(crate) fn standing(ctx: &Ctx<'_>, gift: &SecretGift) -> Result<SecretStanding> {
+    if let Some(standing) = crate::secret_proof::standing(ctx, gift)? {
+        return Ok(standing);
+    }
     let given = gifts(ctx, gift.space, gift.handle)?;
     if let Some(end) = end(ctx, gift, &given)? {
         return Ok(SecretStanding::Ended(end));
@@ -703,7 +738,8 @@ impl Endpoint {
     pub async fn secret_use_state(&self, gift: SecretGift) -> Result<crate::SecretGateState> {
         self.run(move |ctx| {
             let as_of = require(ctx, &gift)?;
-            let mut state = crate::secret_gate::gate_state(ctx, gift.space, "secret:use")?;
+            let local = crate::secret_proof::local_space(ctx, &gift)?;
+            let mut state = crate::secret_gate::gate_state(ctx, local, "secret:use")?;
             state.revocation_as_of = as_of;
             Ok(state)
         })

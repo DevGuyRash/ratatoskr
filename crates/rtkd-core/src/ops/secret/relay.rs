@@ -18,6 +18,15 @@ fn denied(reason: &'static str) -> Error {
     Error::refused(Outcome::PolicyDenied, reason)
 }
 
+fn check_target_evidence(apart: bool, target: &RelayTarget) -> Result<()> {
+    if apart && matches!(target, RelayTarget::Role { .. }) {
+        return Err(Error::absent(
+            "This custodian cannot verify a role membership. Ask the giver to name the recipient explicitly in the relay policy, then relay to that principal.",
+        ));
+    }
+    Ok(())
+}
+
 /// The recipient, and the policy's target that permits it: a named principal by name or by a role
 /// it holds now; a role alone names its one holder besides the relayer.
 async fn target(
@@ -44,6 +53,9 @@ async fn target(
             return Err(denied("secret relay target"));
         }
         RelayTarget::Principal(principal) => {
+            if policy.relayable_to(to) {
+                return Ok((*principal, to.clone()));
+            }
             for permitted in policy.relay.iter().flat_map(|relay| &relay.targets) {
                 if policy.relayable_to(permitted) && holders(permitted).await?.contains(principal) {
                     return Ok((*principal, permitted.clone()));
@@ -322,6 +334,8 @@ pub(super) async fn relay(
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
     let endpoint = context.endpoint()?;
+    let peer = peer(&context)?;
+    check_target_evidence(peer.stands_apart(), &input.to)?;
     let (me, sdk) = (endpoint.principal(), endpoint.endpoint());
     // One relay of a secret at a time, across the calls that build and send it.
     let _write = crate::secret_state::lock(input.handle).await;
@@ -357,7 +371,12 @@ pub(super) async fn relay(
         .clone()
         .ok_or_else(|| Error::malformed("secret policy authority"))?;
     let (principal, permitted) = target(&endpoint, &held.policy, &input.to).await?;
-    let peer = peer(&context)?;
+    check_target_evidence(peer.stands_apart(), &permitted)?;
+    if held.space != held.gift.space {
+        return Err(Error::absent(
+            "A carried copy cannot certify a relay in the original space. Ask the giver to seal directly to the next recipient.",
+        ));
+    }
     if principal == me
         || principal == held.policy.creator
         || held
@@ -517,4 +536,25 @@ pub(super) async fn relay(
         .await
         .map_err(domain)?;
     crate::api::completed(OperationId::SecretRelay, view(None, &handle)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn an_installed_service_requires_a_named_permission_before_offering() {
+        let role = RelayTarget::Role {
+            space: rtk_types::SpaceId::from_bytes([1; 16]),
+            role: "operator".into(),
+        };
+        let error = check_target_evidence(true, &role).unwrap_err();
+        assert_eq!(error.outcome(), Outcome::CapabilityAbsent);
+        assert!(error.reason().unwrap().contains("name"));
+        check_target_evidence(false, &role).unwrap();
+        check_target_evidence(
+            true,
+            &RelayTarget::Principal(PrincipalId::from_bytes([2; 16])),
+        )
+        .unwrap();
+    }
 }

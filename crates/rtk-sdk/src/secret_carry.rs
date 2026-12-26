@@ -33,9 +33,35 @@ impl Endpoint {
             {
                 return Err(Outcome::NotAdmitted.into());
             }
-            let mut compose = Compose::new(space, thread, Payload::Secret(payload));
+            let mut recipients = std::collections::BTreeSet::new();
+            for member in target
+                .iter()
+                .filter(|m| payload.envelopes.iter().any(|e| e.device == m.device))
+            {
+                crate::secret_consent::require_recipient(ctx, member.principal)?;
+                recipients.insert(member.principal);
+            }
+            let mut compose = Compose::new(space, thread, Payload::Secret(payload.clone()));
             compose.burn = Some(burn);
-            crate::outbox::queue(ctx, compose)
+            let sent = crate::outbox::queue(ctx, compose)?;
+            if source.space != space {
+                crate::derivation::disclose_object_locally(
+                    ctx,
+                    crate::derivation::LocalDisclosure {
+                        space: source.space,
+                        path: rtk_proto::DisclosurePath::SecretCarry,
+                        recipient_class: rtk_proto::RecipientClass::Custodian,
+                        host_operated: false,
+                        expiry: Some(payload.handle.expiry()),
+                        operation: "secret.forward",
+                    },
+                    rtk_proto::DisclosedObject::Message(source),
+                    &source,
+                    &(space, &recipients),
+                )?;
+                crate::secret_proof::carry(ctx, &payload, space, recipients)?;
+            }
+            Ok(sent)
         })
         .await
     }

@@ -1029,3 +1029,85 @@ async fn a_known_value_called_generated_starts_no_lineage_of_its_own() {
         .unwrap_err();
     assert!(refused.reason.contains("fingerprint"), "{refused:?}");
 }
+
+/// PRD §4.5, §7.11. The last custodian changes key before it has
+/// registered anything. The relayer never makes a second transfer.
+#[tokio::test]
+async fn an_in_flight_relay_keeps_one_slice_across_rotation_and_late_copies() {
+    let creator = Creator::new(1);
+    let (carrier, user) = (Party::new(3).await, Party::new(4).await);
+    let parent = policy_for(&creator, &[(&carrier, 5)], &[&user], 1);
+    carrier
+        .custodian
+        .accept(
+            seal(&creator, &parent, &[&carrier]).await,
+            carrier.facts(&creator, &[]),
+        )
+        .await
+        .unwrap();
+    let mut child = child_of(&parent, &user, 2);
+    let target = user.target();
+    child.recipients[0].device = Some(target.device);
+    let (original, _, _) = carrier
+        .custodian
+        .relay(carrier.relay(&parent, &child, &user))
+        .await
+        .unwrap();
+    let id = original.envelopes[0].delivery_id().unwrap();
+    let key = device_key();
+    user.custodian
+        .provision_device(target.device, key.verifying_key(), &[])
+        .await
+        .unwrap();
+    let certify = |custodian_key| {
+        Signed::sign(
+            rtk_proto::CustodianKeyCertificate {
+                device: target.device,
+                custodian_key,
+                custodian_class: CustodianClass::Sc1,
+                issued_at: user.env.now(),
+            },
+            &key,
+        )
+        .unwrap()
+    };
+    let next = user.custodian.next_key().await.unwrap();
+    user.custodian
+        .rotate_key(&rtk_custodian::KeyRotation {
+            old: certify(target.custodian_key),
+            new: certify(next),
+            device_key: key.verifying_key(),
+        })
+        .await
+        .unwrap();
+    let accept = async |payload| {
+        user.custodian
+            .accept(payload, user.facts(&creator, &[&carrier]))
+            .await
+    };
+    assert_eq!(
+        accept(original.clone()).await.unwrap_err().outcome(),
+        Outcome::DecryptFailed
+    );
+    let cell = user.cell().await;
+    for left in [1, 0] {
+        let mut copy = original.clone();
+        copy.envelopes[0] = carrier.custodian.redeliver(id, next, None).await.unwrap();
+        let held = accept(copy).await.unwrap();
+        assert_eq!(held.expiry(), child.expires);
+        done(&user.custodian.use_secret(user.call(&cell, &child)).await);
+        accept(original.clone()).await.unwrap();
+        assert_eq!(remaining(&user, &child).await, Some(left));
+        assert_eq!(remaining(&carrier, &parent).await, Some(3));
+    }
+    carrier.custodian.burn(parent.handle).await.unwrap();
+    assert_eq!(
+        carrier
+            .custodian
+            .redeliver(id, next, None)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotFound
+    );
+}

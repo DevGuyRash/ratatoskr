@@ -73,7 +73,7 @@ impl DispatchContext {
             if !certified || round {
                 certified = state_custodian(&self, &endpoint, &custodian).await;
             }
-            if let Err(error) = repair_deliveries(&endpoint, &custodian).await {
+            if let Err(error) = repair_deliveries(&endpoint, &custodian, round).await {
                 tracing::warn!(target:"rtk_service",%error,"delivery repair waits");
             }
             if let Err(error) = receive(&self, &endpoint, &custodian).await {
@@ -226,9 +226,23 @@ async fn withheld(context: &DispatchContext, custodian: &CustodianPeer) -> bool 
 
 /// Requests survive a restart. A missing original is an answer, while
 /// refreshing the device's certificate or the feed can be retried.
-async fn repair_deliveries(endpoint: &EndpointRuntime, peer: &CustodianPeer) -> Result<()> {
+async fn repair_deliveries(
+    endpoint: &EndpointRuntime,
+    peer: &CustodianPeer,
+    round: bool,
+) -> Result<()> {
     let sdk = endpoint.endpoint();
-    for request in sdk.secret_delivery_requests().await.map_err(domain)? {
+    let requests = sdk.secret_delivery_requests().await.map_err(domain)?;
+    // The identity journal and feed can still predate the new key.
+    // Rate-limit refresh independently of wakes from our own writes.
+    if round
+        && requests.iter().any(|r| r.next.is_some())
+        && let Ok(client) = endpoint.sequencer().await
+    {
+        let _ = client.refresh_authority().await;
+        let _ = sdk.sync_member_identities(&client).await;
+    }
+    for request in requests {
         super::ops::secret::require_native(endpoint)?;
         let id = request.id;
         let Some(next) = request.next else {
@@ -259,17 +273,13 @@ async fn repair_deliveries(endpoint: &EndpointRuntime, peer: &CustodianPeer) -> 
             continue;
         };
         let replacement = async {
+            let payload = sdk.outgoing_secret(&request).await.map_err(domain)?;
             sdk.require_secret_standing(request.gift)
                 .await
                 .map_err(domain)?;
             let source = endpoint.kt_reader().await.ok();
             let recipient = sdk
-                .secret_recipient_on(
-                    request.gift.space,
-                    request.recipient,
-                    Some(request.device),
-                    source.as_ref(),
-                )
+                .delivery_recipient(&request, source.as_ref())
                 .await
                 .map_err(domain)?;
             if recipient.custodian_key != next
@@ -285,7 +295,6 @@ async fn repair_deliveries(endpoint: &EndpointRuntime, peer: &CustodianPeer) -> 
                 ));
             }
             if request.recipient != request.gift.creator {
-                let payload = sdk.outgoing_secret(&request).await.map_err(domain)?;
                 let bundle = PolicyBundle::decode(&payload.policy).map_err(domain)?;
                 crate::ops::secret::recipients::floor(&bundle.policy, &recipient)?;
             }
@@ -361,6 +370,17 @@ async fn receive(
                     return Ok(());
                 }
                 tracing::warn!(target: "rtk_service", %error, "a received secret was refused");
+                if message.space != given.gift.space
+                    || sdk
+                        .secret_delivery_notice(given.gift.handle)
+                        .await
+                        .map_err(domain)?
+                        .is_some()
+                {
+                    sdk.record_secret_refusal(message, error.outcome())
+                        .await
+                        .map_err(domain)?;
+                }
                 // A refused copy must never retire a handle already in use.
                 // Only clean up the exact interrupted handover.
                 if !secret_state::load_received(&context.state_dir, given.gift.handle)?
@@ -539,6 +559,12 @@ async fn accept(
         }
     }
     if policy.budget.mode == rtk_secrets::budget::BudgetMode::Sequenced {
+        if message.space != gift.space {
+            return Err(Error::refused(
+                Outcome::SecretBudgetUnreachable,
+                "This budget needs the original space's spend register. Ask the giver for a partitioned slice or delivery in the original space.",
+            ));
+        }
         for named in &policy.recipients {
             let named_key = rtk_crypto::X25519Public::from_bytes(named.custodian.0);
             if own.contains(&named_key) {
@@ -555,8 +581,6 @@ async fn accept(
     let handle = gift.handle;
     let _write = secret_state::lock(handle).await;
     secret_state::require_not_ended(&context.state_dir, handle)?;
-    crate::secret_ends::require_standing(endpoint, gift).await?;
-    let keys = endpoint.policy_keys(true).await?;
     let held = secret_state::load_received(&context.state_dir, handle)?;
     // The same message again, or an older generation, changes nothing.
     if let Some(held) = &held
@@ -570,6 +594,15 @@ async fn accept(
         .iter()
         .any(|e| e.custodian_key != identity.custodian_key)
     {
+        if matches!(
+            sdk.secret_standing(gift).await.map_err(domain)?,
+            rtk_sdk::SecretStanding::Ended(_)
+        ) {
+            return Err(Error::refused(
+                Outcome::SecretUseDenied { reason: None },
+                "this gift ended before delivery",
+            ));
+        }
         sdk.request_secret_delivery(message, identity.custodian_key)
             .await
             .map_err(domain)?;
@@ -579,6 +612,8 @@ async fn accept(
             "waiting for the same gift at the new key",
         ));
     }
+    crate::secret_ends::require_standing(endpoint, gift).await?;
+    let keys = endpoint.policy_keys(true).await?;
     // A rotation keeps the issuer this recipient already uses for the handle, and an acceptance
     // that was cut off the one the custodian may have pinned.
     let (issuer, root) = match &held {
@@ -590,8 +625,8 @@ async fn accept(
     };
     let facts = AcceptFacts {
         creator_root: rtk_policy::CapabilityRoot::from_bytes(stated.root),
-        space: stated.space,
-        sequencer: Some(sdk.sequencer_key(stated.space).await.map_err(domain)?),
+        space: message.space,
+        sequencer: Some(sdk.sequencer_key(message.space).await.map_err(domain)?),
         twin_of: None,
         origin: stated.origin,
         relay_signers,

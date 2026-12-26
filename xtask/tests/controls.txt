@@ -76,4 +76,5 @@ rtk-sdk.withdrawal
 rtk.secret.delivery/1
 rtk.secret.offer-answer/2
 rtk.secret.offer/2
+rtk.secret.standing/1
 webhook-declared

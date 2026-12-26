@@ -11,9 +11,12 @@ use rtk_types::{
 use serde::{Deserialize, Serialize};
 
 pub(crate) const CONTROL: &str = "rtk.secret.delivery/1";
+const VIA: &str = "secret-delivery-via";
 const SENT: &str = "secret-delivery-sent";
 const REQUESTS: &str = "secret-delivery-requests";
 const WAITING: &str = "secret-delivery-waiting";
+const RETRY: DurationMs = DurationMs::from_mins(2);
+const GONE: &str = "secret-delivery-gone";
 const NOTICE: &str = "secret-delivery-notice";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +62,7 @@ struct Waiting {
     request: SecretDeliveryRequest,
     sender: DeviceId,
     at: Timestamp,
+    message: MessageRef,
     reply: Option<Reply>,
 }
 
@@ -90,12 +94,19 @@ fn queue(ctx: &mut Ctx<'_>, space: SpaceId, to: PrincipalId, control: Control) -
             body: rtk_codec::to_vec(&control)?,
         }),
     );
+    if let Control::Answer(answer) = &control
+        && answer.statement.envelope.is_some()
+    {
+        compose.burn = Some(crate::secret_standing::policy_burn(
+            answer.statement.request.gift.expires,
+        ));
+    }
     compose.audience = Audience::Principals([to].into());
     crate::outbox::queue(ctx, compose)
 }
 
 pub(crate) fn receive(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     space: SpaceId,
     principal: PrincipalId,
     device: DeviceId,
@@ -104,30 +115,77 @@ pub(crate) fn receive(
     let Ok(control) = rtk_codec::from_slice::<Control>(bytes) else {
         return Ok(());
     };
-    let Ok(key) = crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, principal, device)
-    else {
-        return Ok(());
-    };
     match control {
         Control::Ask(signed) => {
-            let Ok(r) = signed.verify(&key) else {
+            let r = &signed.statement;
+            let original = ctx
+                .tx
+                .get::<(MessageRef, SecretGift, DeviceId, X25519Public)>(SENT, &r.id)?;
+            let Ok(key) =
+                crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, r.recipient, r.device)
+            else {
                 return Ok(());
             };
-            let Some((message, gift, to, old)) =
-                ctx.tx
-                    .get::<(MessageRef, SecretGift, DeviceId, X25519Public)>(SENT, &r.id)?
-            else {
+            if signed.verify(&key).is_err() {
+                return Ok(());
+            }
+            let Some((message, gift, to, old)) = original else {
+                // A receipt may have crossed a delayed request. No authority
+                // is granted by answering that this sealer has nothing left.
+                if r.next.is_some()
+                    && r.gift.device == ctx.inner.device
+                    && r.gift.space == space
+                    && r.recipient == principal
+                    && r.device == device
+                {
+                    let reply = Signed::sign(
+                        Reply {
+                            request: r.clone(),
+                            envelope: None,
+                        },
+                        ctx.inner.keys().signing(),
+                    )?;
+                    let _ = crate::receive::verdict(queue(
+                        ctx,
+                        space,
+                        principal,
+                        Control::Answer(reply),
+                    ))?;
+                }
                 return Ok(());
             };
             if r.receipt.is_some() == r.next.is_some()
                 || message.space != space
-                || r.recipient != principal
-                || r.device != device
-                || to != device
+                || to != r.device
                 || gift != r.gift
                 || old != r.previous
             {
                 return Ok(());
+            }
+            if gift.space != space {
+                // S1 return path. Only the actual final device may ask here.
+                if device == r.device && principal == r.recipient {
+                    let _ = crate::receive::verdict(queue(
+                        ctx,
+                        gift.space,
+                        gift.creator,
+                        Control::Ask(signed),
+                    ))?;
+                }
+                return Ok(());
+            }
+            if device != r.device {
+                if gift.device != ctx.inner.device
+                    || !crate::secret_proof::portable(ctx, Some(message))?
+                {
+                    return Ok(());
+                }
+                ctx.tx.put(VIA, &r.id, &principal)?;
+            } else {
+                if principal != r.recipient {
+                    return Ok(());
+                }
+                ctx.tx.delete(VIA, &r.id)?;
             }
             if ctx
                 .tx
@@ -138,16 +196,56 @@ pub(crate) fn receive(
             }
         }
         Control::Answer(signed) => {
-            let Ok(reply) = signed.verify(&key) else {
+            let r = &signed.statement.request;
+            if r.device != ctx.inner.device {
+                // Only a carrier with a matching outgoing copy can send this
+                // back. It never substitutes its own signature.
+                let Some((message, gift, to, old)) =
+                    ctx.tx
+                        .get::<(MessageRef, SecretGift, DeviceId, X25519Public)>(SENT, &r.id)?
+                else {
+                    return Ok(());
+                };
+                if gift == r.gift
+                    && to == r.device
+                    && old == r.previous
+                    && gift.device == device
+                    && gift.creator == principal
+                    && gift.space == space
+                    && message.space != space
+                    && let Ok(key) = crate::facts::device_key(
+                        ctx.tx,
+                        ctx.now,
+                        &ctx.inner.trust,
+                        principal,
+                        device,
+                    )
+                    && signed.verify(&key).is_ok()
+                {
+                    let _ = crate::receive::verdict(queue(
+                        ctx,
+                        message.space,
+                        r.recipient,
+                        Control::Answer(signed),
+                    ))?;
+                }
+                return Ok(());
+            }
+            let Some(mut waiting) = ctx.tx.get::<Waiting>(WAITING, &r.id)? else {
                 return Ok(());
             };
-            let r = &reply.request;
-            let Some(mut waiting) = ctx.tx.get::<Waiting>(WAITING, &r.id)? else {
+            let key = if space == r.gift.space {
+                crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, principal, device).ok()
+            } else {
+                crate::secret_proof::maker_key(ctx, &r.gift)?
+            };
+            let Some(key) = key else { return Ok(()) };
+            let Ok(reply) = signed.verify(&key) else {
                 return Ok(());
             };
             if r.device != ctx.inner.device
                 || waiting.sender != device
-                || space != r.gift.space
+                || space != waiting.message.space
                 || waiting.request != *r
                 || waiting.reply.is_some()
                 || reply
@@ -158,8 +256,9 @@ pub(crate) fn receive(
                 return Ok(());
             }
             if reply.envelope.is_none() {
+                ctx.tx.put(GONE, &r.id, &())?;
                 ctx.tx
-                    .put(NOTICE, r.gift.handle.as_bytes(), &(r.id, true))?;
+                    .put(NOTICE, r.gift.handle.as_bytes(), &Outcome::NotFound)?;
             }
             waiting.reply = Some(reply.clone());
             ctx.tx.put(WAITING, &r.id, &waiting)?;
@@ -168,9 +267,39 @@ pub(crate) fn receive(
     Ok(())
 }
 
+/// Do not wake the daemon again on its own send while the remote device
+/// is away. A reply, expiry or the retry interval makes it runnable.
+pub(crate) fn outstanding(ctx: &Ctx<'_>) -> Result<Vec<MessageRef>> {
+    Ok(ctx
+        .tx
+        .scan::<Waiting>(WAITING, &[])?
+        .into_iter()
+        .filter_map(|(_, w)| {
+            (w.reply.is_none()
+                && ctx.now < w.request.gift.expires
+                && ctx.now.saturating_since(w.at) < RETRY)
+                .then_some(w.message)
+        })
+        .collect())
+}
+
+/// Remove temporary ciphertext at the end of handover, including a refusal.
+pub(crate) fn finish(ctx: &Ctx<'_>, message: MessageRef) -> Result<()> {
+    for (id, waiting) in ctx.tx.scan::<Waiting>(WAITING, &[])? {
+        if message == waiting.message || waiting.request.gift.expires <= ctx.now {
+            ctx.tx.delete(WAITING, &id)?;
+        }
+    }
+    Ok(())
+}
+
 /// Applied after the original message passed dispatch and retention again.
 pub(crate) fn replace(ctx: &Ctx<'_>, envelope: &mut SecretEnvelope) -> Result<()> {
-    if let Some(waiting) = ctx.tx.get::<Waiting>(WAITING, &envelope.delivery_id()?)?
+    let id = envelope.delivery_id()?;
+    if ctx.tx.exists(GONE, &id)? {
+        return Err(Outcome::NotFound.into());
+    }
+    if let Some(waiting) = ctx.tx.get::<Waiting>(WAITING, &id)?
         && let Some(reply) = waiting.reply
     {
         *envelope = reply.envelope.ok_or(SdkError::Outcome(Outcome::NotFound))?;
@@ -233,8 +362,7 @@ impl Endpoint {
                 if next.is_some() {
                     if let Some(old) = ctx.tx.get::<Waiting>(WAITING, &id)?
                         && old.request == request
-                        && (old.reply.is_some()
-                            || ctx.now.saturating_since(old.at) < DurationMs::from_mins(2))
+                        && (old.reply.is_some() || ctx.now.saturating_since(old.at) < RETRY)
                     {
                         return Ok(false);
                     }
@@ -244,11 +372,13 @@ impl Endpoint {
                         &Waiting {
                             request: request.clone(),
                             at: ctx.now,
+                            message,
                             sender,
                             reply: None,
                         },
                     )?;
-                    ctx.tx.put(NOTICE, gift.handle.as_bytes(), &(id, false))?;
+                    ctx.tx
+                        .put(NOTICE, gift.handle.as_bytes(), &Outcome::PolicyInputStale)?;
                 } else {
                     ctx.tx.delete(WAITING, &id)?;
                     ctx.tx.delete(NOTICE, gift.handle.as_bytes())?;
@@ -265,18 +395,38 @@ impl Endpoint {
     }
 
     pub async fn secret_delivery_notice(&self, handle: SecretHandleId) -> Result<Option<Outcome>> {
+        self.run(move |ctx| ctx.tx.get(NOTICE, handle.as_bytes()))
+            .await
+    }
+
+    /// Preserve the typed outcome for the person inspecting this delivery.
+    pub async fn record_secret_refusal(&self, message: MessageRef, outcome: Outcome) -> Result<()> {
         self.run(move |ctx| {
-            Ok(ctx
-                .tx
-                .get::<([u8; 32], bool)>(NOTICE, handle.as_bytes())?
-                .map(|(_, gone)| {
-                    if gone {
-                        Outcome::NotFound
-                    } else {
-                        Outcome::PolicyInputStale
-                    }
-                }))
+            if let Some(row) = crate::secret_standing::delivery_in(ctx, message)?
+                && row.recipients.contains(&ctx.inner.device)
+            {
+                ctx.tx.put(NOTICE, row.gift.handle.as_bytes(), &outcome)?;
+            }
+            Ok(())
         })
+        .await
+    }
+
+    /// Resolve a previously sealed destination. Only a checked S1 return
+    /// path may refer to a recipient outside the originating roster.
+    pub async fn delivery_recipient(
+        &self,
+        request: &SecretDeliveryRequest,
+        source: Option<&crate::KtSource>,
+    ) -> Result<crate::SecretRecipient> {
+        let id = request.id;
+        let via = self.run(move |ctx| ctx.tx.exists(VIA, &id)).await?;
+        self.resolve_recipient(
+            (!via).then_some(request.gift.space),
+            request.recipient,
+            Some(request.device),
+            source,
+        )
         .await
     }
     /// Read the original signed policy to repeat the custody floor check.
@@ -310,6 +460,7 @@ impl Endpoint {
     }
     pub async fn forget_secret_delivery(&self, id: [u8; 32]) -> Result<()> {
         self.run(move |ctx| {
+            ctx.tx.delete(VIA, &id)?;
             ctx.tx.delete(SENT, &id)?;
             ctx.tx.delete(REQUESTS, &id)
         })
@@ -334,7 +485,10 @@ impl Endpoint {
                 crate::secret_standing::require(ctx, &request.gift)?;
             }
             let space = request.gift.space;
-            let to = request.recipient;
+            let to = ctx
+                .tx
+                .get::<PrincipalId>(VIA, &id)?
+                .unwrap_or(request.recipient);
             let reply = Signed::sign(Reply { request, envelope }, ctx.inner.keys().signing())?;
             let sent = queue(ctx, space, to, Control::Answer(reply))?;
             ctx.tx.delete(REQUESTS, &id)?;
