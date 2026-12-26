@@ -5408,7 +5408,7 @@ pub(crate) fn commit_accepted(
             &removes,
         )?;
         if let (Some(mut welcome), [newcomer]) = (release, adds.as_slice()) {
-            welcome.state = crate::newcomer::handoff(ctx, space, seq, *newcomer, &welcome)?;
+            welcome.state = crate::newcomer::handoff(ctx, space, seq, *newcomer)?;
             ctx.tx.put(kind::WELCOME, &entry.id.0, &welcome)?;
         }
     }

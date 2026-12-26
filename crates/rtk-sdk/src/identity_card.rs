@@ -36,7 +36,7 @@ const MAX_CANDIDATE: usize = 64 * 1024;
 const MAX_INLINE: usize = 256 * 1024;
 /// The most a Welcome takes: every exchange that carries one relays it in one frame, of 1 MiB
 /// unless the broker's operator chose more, beside its sender's own card.
-pub(crate) const MAX_WELCOME: usize = 768 * 1024;
+const MAX_WELCOME: usize = 768 * 1024;
 /// What the tree of a group takes in the MLS part of a Welcome, by member, before there is one.
 pub(crate) const TREE: usize = 1024;
 /// The most a newcomer takes in of cards left at the broker.
