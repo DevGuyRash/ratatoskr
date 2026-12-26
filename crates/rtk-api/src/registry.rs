@@ -818,7 +818,7 @@ catalogue! {
     ReactionSend: "reaction.send", 2, ReactionRequest => SendResult, Send, false, "Send an informational reaction with no authority or wake.";
     ProgressSend: "progress.send", 2, ProgressRequest => SendResult, Send, false, "Report sealed progress on a request.";
     Explain: "explain", 6, ExplainRequest => ExplainResult, Read, false, "Explain an authorized item and optionally render Mermaid locally.";
-    SecurityAnswer: "security.answer", 1, SecurityQuestion => rtk_labels::SecurityAnswer, Read, false, "Answer one security question of PRD §20 from the endpoint's real state: a typed decision, its normative wording and whatever could not be established.";
+    SecurityAnswer: "security.answer", 2, SecurityQuestion => rtk_labels::SecurityAnswer, Read, false, "Answer one security question of PRD §20 from the endpoint's real state: a typed decision, its normative wording and whatever could not be established.";
     Preflight: "preflight", 15, PreflightRequest => PreflightResult, Read, false, "Evaluate a proposed action on a named snapshot without consuming state.";
     Rehearse: "rehearse", 4, RehearseRequest => RehearseResult, Read, false, "Run deterministic scenarios locally with rtk rehearse. The daemon returns target-unavailable.";
     RoleList: "role.list", 4, PageRequest => Page<RoleView>, Read, false, "List visible role documents.";
@@ -952,10 +952,10 @@ catalogue! {
     SpaceRecovery: "space.recovery", 1, SpaceRequest => SpaceRecoveryView, Read, false, "Show what stops work in a space, whose evidence says so, and how its members can go on.";
     SpaceRecover: "space.recover", 1, SpaceRecoverRequest => SpaceRecoverResult, Identity, false, "Take one step of a recovery: acknowledge what happened, or go on in a new space without the member the evidence names.";
     IntroductionSend: "introduction.send", 2, IntroductionRequest => SendResult, Send, false, "Introduce known principals under recipient contact consent.";
-    DirectorySearch: "directory.search", 3, DirectorySearchRequest => Page<CardResult>, Read, false, "Search published space cards; no people search is exposed.";
-    DirectoryCard: "directory.card", 1, ListingRequest => ListingView, Read, false, "Read who could find this principal or space, and its card as the public sees it.";
-    DirectoryList: "directory.list", 1, ListingEditRequest => ListingView, Identity, false, "List a principal, as its controller, or a space, as a holder of `list`, in the public directory under a signed card; nothing else ever lists one.";
-    DirectoryEdit: "directory.edit", 1, ListingEditRequest => ListingView, Identity, false, "Edit a card without listing it; a principal's declared availability changes at most once an hour.";
+    DirectorySearch: "directory.search", 4, DirectorySearchRequest => Page<CardResult>, Read, false, "Search listed spaces and principals. A verified signature authenticates the publisher, not the declared classes or disclosure.";
+    DirectoryCard: "directory.card", 1, ListingRequest => ListingView, Read, false, "Read this principal or space's listing and card. The operator can suppress a listing.";
+    DirectoryList: "directory.list", 2, ListingEditRequest => ListingView, Identity, false, "List a principal, as its controller, or a space, as a holder of `list`, in the public directory under a signed card; nothing else ever lists one.";
+    DirectoryEdit: "directory.edit", 2, ListingEditRequest => ListingView, Identity, false, "Edit a card without listing it; a principal's declared availability changes at most once an hour.";
     DirectoryUnlist: "directory.unlist", 1, ListingRequest => ListingView, Identity, false, "Take a card out of the directory for the future without claiming recall of what was seen.";
     AvailabilityDeclare: "availability.declare", 1, AvailabilityRequest => AvailabilityView, Identity, false, "Declare dormant capability, and the quiet hours set for wakes if asked to show them, to the members of shared spaces, where observation consent lets them see it; changes at most once an hour.";
     AvailabilityList: "availability.list", 1, SpaceRequest => Vec<AvailabilityView>, Read, false, "Read what the members of a space declare about their availability; never a live state.";

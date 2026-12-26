@@ -68,6 +68,7 @@ pub struct BrokerBuilder<P, J> {
     witnessing: Option<crate::witnessing::JournalWitnessing>,
     secret_revocations: Option<Arc<dyn crate::router::SecretRevocations>>,
     metadata: Option<Arc<dyn crate::metadata::MetadataExtension>>,
+    suppressed_cards: Vec<rtk_proto::CardSubject>,
     moderators: std::collections::BTreeSet<rtk_types::PrincipalId>,
 }
 
@@ -132,6 +133,7 @@ where
             router: Router::default(),
             secret_revocations: None,
             metadata: None,
+            suppressed_cards: Vec::new(),
             moderators: Default::default(),
             state_dir,
             kt_origin: "rtk.broker/kt".to_owned(),
@@ -229,6 +231,12 @@ where
         moderators: impl IntoIterator<Item = rtk_types::PrincipalId>,
     ) -> Self {
         self.moderators = moderators.into_iter().collect();
+        self
+    }
+
+    /// Suppress these subjects from this broker's public directory (§13.3).
+    pub fn suppressed_cards(mut self, subjects: Vec<rtk_proto::CardSubject>) -> Self {
+        self.suppressed_cards = subjects;
         self
     }
 
@@ -492,7 +500,7 @@ where
             clock: self.clock,
             hub: crate::hub::Hub::recorded(self.state_dir.join("device-duplicates"))?,
             registry: crate::policy::registry(),
-            directory: Directory::default(),
+            directory: Directory::new(self.suppressed_cards),
             push: self.push,
             member_hooks: crate::member_hook::Service::new(
                 self.member_network,

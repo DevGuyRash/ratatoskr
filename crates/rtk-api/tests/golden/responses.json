@@ -1383,7 +1383,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.directory.edit/1"
+    "schema": "cli.json.directory.edit/2"
   },
   "directory.list": {
     "operation": "directory.list",
@@ -1395,7 +1395,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.directory.list/1"
+    "schema": "cli.json.directory.list/2"
   },
   "directory.search": {
     "operation": "directory.search",
@@ -1403,6 +1403,12 @@
       "result": {
         "items": [
           {
+            "name": "Builders",
+            "principal": null,
+            "declared_disclosure": null,
+            "declared_wake_tier": null,
+            "declared_enforcement": null,
+            "declared_reach": null,
             "card": "EARuYW1lCEJ1aWxkZXJzBWxhYmVsBnNlYWxlZAVvd25lciRwcmluY2lwYWw6YXVjcWtiaWZhdWNxa2JpZmF1Y3FrYmlmYXUGZWdyZXNzAwdicmlkZ2VzAQIEbW9kZQZtaXJyb3IIcGxhdGZvcm0Fc2xhY2sId2ViaG9va3MBFG5vdGlmeV9yZWdpc3RyYXRpb25zAAZoYW5kbGUAB2dhdGV3YXkAB3N1YmplY3QFc3BhY2Ugc3BhY2U6YWVhcWNhaWJhZWFxY2FpYmFlYXFjYWliYWUHdmVyc2lvbgEJaXNzdWVkX2F0gNjBoow0CWpvaW5fbW9kZQEPcmVxdWVzdC10by1qb2luC2Rlc2NyaXB0aW9uEFdlIGJ1aWxkIHRoaW5ncy4MYXZhaWxhYmlsaXR5AQIJd2FrZV90aWVyAUIVYWNjZXB0c19pbnRyb2R1Y3Rpb25zAQxjYXBhYmlsaXRpZXMBCHJlZ2lzdGVyDWFkbWlzc2lvbl9rZXkBOTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTkNbGFiZWxfaGlzdG9yeRVzZWFsZWQgc2luY2UgY3JlYXRpb24TYWNjZXB0ZWRfb3BlcmF0aW9ucwEJYnVpbGQucnVu"
           }
         ],
@@ -1410,7 +1416,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.directory.search/3"
+    "schema": "cli.json.directory.search/4"
   },
   "directory.unlist": {
     "operation": "directory.unlist",
@@ -11114,7 +11120,7 @@
   },
   "security.answer": {
     "operation": "security.answer",
-    "schema": "cli.json.security.answer/1",
+    "schema": "cli.json.security.answer/2",
     "reply": {
       "status": "completed",
       "result": {

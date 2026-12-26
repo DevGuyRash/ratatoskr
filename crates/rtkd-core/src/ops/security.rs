@@ -239,23 +239,29 @@ fn public_card(card: rtk_proto::Card) -> Result<ux::PublicCard> {
         capabilities: card.capabilities.iter().map(ToString::to_string).collect(),
         accepts_introductions: availability.map(|declared| declared.accepts_introductions),
         wake_tier: availability
-            .map(|declared| kebab(&declared.wake_tier))
+            .and_then(|declared| declared.wake_tier)
+            .map(|tier| kebab(&tier))
             .transpose()?,
         join_mode: card.join_mode.map(|mode| kebab(&mode)).transpose()?,
         bridges: card
             .egress
-            .bridges
-            .iter()
-            .map(|bridge| {
-                Ok(format!(
-                    "{}, {}",
-                    kebab(&bridge.platform)?,
-                    kebab(&bridge.mode)?
-                ))
+            .as_ref()
+            .map(|egress| {
+                egress
+                    .bridges
+                    .iter()
+                    .map(|bridge| {
+                        Ok(format!(
+                            "{}, {}",
+                            kebab(&bridge.platform)?,
+                            kebab(&bridge.mode)?
+                        ))
+                    })
+                    .collect::<Result<Vec<_>>>()
             })
-            .collect::<Result<_>>()?,
-        webhooks: card.egress.webhooks,
-        notify_registrations: card.egress.notify_registrations,
+            .transpose()?,
+        webhooks: card.egress.as_ref().map(|e| e.webhooks),
+        notify_registrations: card.egress.as_ref().map(|e| e.notify_registrations),
         name: card.name,
         description: card.description,
         accepted_operations: card.accepted_operations,

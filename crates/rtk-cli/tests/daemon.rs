@@ -146,7 +146,7 @@ async fn directory_search_validates_before_the_first_direct_fetch() {
         let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(output.status.code(), Some(code), "{response}");
         assert_eq!(response["operation"], "directory.search");
-        assert_eq!(response["schema"], "cli.json.directory.search/3");
+        assert_eq!(response["schema"], "cli.json.directory.search/4");
         assert_eq!(
             String::from_utf8_lossy(&output.stderr)
                 .matches("The host sees the fetch IP.")

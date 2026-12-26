@@ -217,11 +217,11 @@ pub struct PublicCard {
     pub gateway: Option<String>,
     pub handle: Option<String>,
     /// The platforms it is bridged to, each with its mode.
-    pub bridges: Vec<String>,
-    pub webhooks: u32,
-    pub notify_registrations: u32,
-    #[schemars(with = "String")]
-    pub label: ConfidentialityLabel,
+    pub bridges: Option<Vec<String>>,
+    pub webhooks: Option<u32>,
+    pub notify_registrations: Option<u32>,
+    #[schemars(with = "Option<String>")]
+    pub label: Option<ConfidentialityLabel>,
     pub label_history: String,
     pub join_mode: Option<String>,
     #[schemars(with = "String")]
@@ -246,7 +246,7 @@ impl Visibility {
             ),
             Self::Listed { card } => {
                 format!(
-                    "Listed: anyone can find the card {:?} in the directory.",
+                    "Listed: the card {:?} is public unless the operator suppresses it.",
                     card.name
                 )
             }

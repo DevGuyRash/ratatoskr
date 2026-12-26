@@ -721,6 +721,7 @@ where
     .embedded(config.state.embedded)
     .postgres(postgres)
     .enrollment(enrollment)
+    .suppressed_cards(config.suppressed_cards.clone())
     .moderators(config.operator.moderators.iter().copied());
     let broker = match metadata {
         Some(extension) => broker.metadata_extension(extension),

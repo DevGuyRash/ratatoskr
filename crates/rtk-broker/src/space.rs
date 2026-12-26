@@ -1479,6 +1479,10 @@ where
             }
             Command::JoinCard { reply } => {
                 let result = if self.policy.visibility != Discoverability::Private
+                    && !self
+                        .shared
+                        .directory
+                        .suppresses(rtk_proto::CardSubject::Space(self.space))
                     && self.closure.is_none()
                 {
                     self.policy
@@ -1786,12 +1790,14 @@ where
         if policy.generation != Generation(1)
             || !holds(&creator_rights, rights::ADMIN)
             || !policy.lock_permits(caller.principal)
-            || (policy.card.is_some() && caller.probationary)
+            || (policy.lists() && !holds(&creator_rights, rights::LIST))
+            || ((policy.card.is_some() || policy.lists()) && caller.probationary)
         {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
         if let Some(card) = &policy.card {
             card.verify(&caller.key)?;
+            shared.charge_card(&caller, now)?;
         }
         let lease = self.writable().await?;
         let event = rtk_proto::AuthorityEvent::PolicyGeneration {
@@ -2456,7 +2462,12 @@ where
             .ok_or_else(BrokerError::not_found)?;
         Ok(crate::posts::Reading {
             listed,
-            card: self.policy.card.clone(),
+            card: self.policy.card.clone().filter(|_| {
+                !self
+                    .shared
+                    .directory
+                    .suppresses(rtk_proto::CardSubject::Space(self.space))
+            }),
             member: member.map(|entry| entry.principal),
             since,
             next: self.state.next_seq,
@@ -4158,18 +4169,8 @@ where
             // What a published card says follows the space's policy and its label. Only a card
             // that is new, or shown to others than before, counts as created (§13.3).
             let created = current.card.is_none() || current.visibility != policy.visibility;
-            if created
-                && !shared.limiter.allow_identity(
-                    "card-creation",
-                    &caller,
-                    shared.rates.card_creation,
-                    &shared.rates,
-                    now,
-                )
-            {
-                return Err(BrokerError::Overloaded {
-                    retry_after: DurationMs::from_millis(shared.rates.card_creation.per_ms),
-                });
+            if created {
+                shared.charge_card(&caller, now)?;
             }
             if let Some(card) = &policy.card {
                 card.verify(&caller.key)?;
