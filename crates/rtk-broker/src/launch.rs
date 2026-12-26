@@ -712,6 +712,7 @@ where
                 SystemClock.now(),
                 &mut audit,
                 &blobs,
+                certificate.as_deref(),
             )
             .await?;
             if let Some(certificate) = certificate {

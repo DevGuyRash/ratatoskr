@@ -41,7 +41,10 @@ pub(crate) fn current(tx: &Tx<'_>, space: SpaceId) -> Result<Option<VerifyingKey
 }
 
 fn refused(error: rtk_broker::BrokerError) -> SdkError {
-    error.outcome().into()
+    match error {
+        rtk_broker::BrokerError::SuccessionHistory(gap) => gap.into(),
+        other => other.outcome().into(),
+    }
 }
 
 pub(crate) fn administrators(

@@ -11,6 +11,14 @@ use rtk_types::{DeviceId, Outcome, PrincipalId, Seq, SpaceId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The checked Welcome checkpoint and the committer's original signed
+/// header. The latter binds the checkpoint signer to the admission.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Admission {
+    pub checkpoint: Signed<rtk_proto::Checkpoint>,
+    pub header: rtk_proto::SignedHeader,
+}
+
 /// Everything the signer has checked since admission. Only metadata travels.
 /// A separately observed signed conflict can predate the end of this copy.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,6 +27,7 @@ pub struct History {
     pub inspection: [u8; 32],
     pub settings: [u8; 32],
     pub records: Vec<SignedAnnotation>,
+    pub admission: Option<Admission>,
     pub conflict: Option<(SignedAnnotation, SignedAnnotation)>,
 }
 
@@ -86,6 +95,7 @@ impl Proposal {
         let mut voters = BTreeSet::new();
         let mut ordered = BTreeMap::new();
         let mut records = BTreeMap::new();
+        let mut admissions = BTreeMap::new();
         let mut settings = None;
         let mut through = Seq(MAX_ITEMS as u64);
         let mut end = inspected.anchor.seq;
@@ -105,8 +115,42 @@ impl Proposal {
             {
                 return Err(denied());
             }
-            let mut expected = history.records.first().ok_or_else(fenced)?.statement.seq;
+            let first = &history.records.first().ok_or_else(fenced)?.statement;
+            let mut expected = first.seq;
             start = start.max(expected);
+            if let Some(admission) = &history.admission {
+                let invalid = || {
+                    crate::BrokerError::from(super::HistoryGap::Admission {
+                        position: expected.0,
+                    })
+                };
+                let (_, issuer) = devices
+                    .get(&admission.checkpoint.statement.signer)
+                    .ok_or_else(invalid)?;
+                let state = admission.checkpoint.verify(issuer).map_err(|_| invalid())?;
+                let header = admission.header.verify(issuer).map_err(|_| invalid())?;
+                if state.space != self.space
+                    || header.space != self.space
+                    || header.sender_device != state.signer
+                    || header.op_class != rtk_types::OpClass::Membership
+                    || admission.header.digest()? != first.header_digest
+                    || state.position != expected
+                    || Some(state.epoch) != first.epoch.checked_add(1)
+                    || !state
+                        .chain_heads
+                        .windows(2)
+                        .all(|p| p[0].sender < p[1].sender)
+                {
+                    return Err(invalid());
+                }
+                let digest = checkpoint_digest(state)?;
+                if admissions
+                    .insert(expected, digest)
+                    .is_some_and(|other| other != digest)
+                {
+                    return Err(invalid());
+                }
+            }
             for annotation in &history.records {
                 let at = annotation.verify(&rule.origin)?;
                 if at.space != self.space
@@ -157,10 +201,21 @@ impl Proposal {
         if let Some(position) = fork {
             through = through.min(Seq(position.0 - 1));
         }
-        if through < start
-            || different.is_some_and(|seq| seq <= through)
-            || (1..=through.0).any(|n| !records.contains_key(&Seq(n)))
-        {
+        // The first voter present vouches for the earlier stretch by
+        // its verified Welcome. Later Welcome states are compared by
+        // everyone present at that admission before casting their votes.
+        if !records.contains_key(&Seq(1)) {
+            for signed in ordered.values() {
+                let history = &signed.statement;
+                if history.admission.is_none() {
+                    return Err(super::HistoryGap::Admission {
+                        position: history.records.first().ok_or_else(fenced)?.statement.seq.0,
+                    }
+                    .into());
+                }
+            }
+        }
+        if through < start || different.is_some_and(|seq| seq <= through) {
             return Err(fenced());
         }
         if fork.is_none() && through == end && through == inspected.anchor.seq {
@@ -256,4 +311,18 @@ impl Certificate {
             .verify(&self.offer.statement.proposal.successor)?;
         offer.proposal.verify_fresh(policy, devices, &self.ballots)
     }
+}
+
+/// Only the signer varies between two independently checked copies.
+pub fn checkpoint_digest(at: &rtk_proto::Checkpoint) -> BrokerResult<[u8; 32]> {
+    Ok(tagged_digest(
+        "ratatoskr.succession.mls/1",
+        &(
+            at.space,
+            at.position,
+            at.epoch,
+            at.epoch_authenticator,
+            &at.chain_heads,
+        ),
+    )?)
 }

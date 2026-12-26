@@ -5128,7 +5128,14 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
     crate::space_archive::joined(ctx, space, &welcome.checkpoint.statement.chain_heads)?;
     // What was sequenced of this device's own chain, as far as it knows.
     let own_sequenced = crate::chain::load(ctx.tx, space, ctx.inner.device)?;
-    crate::chain::accept_checkpoint(ctx, &welcome.checkpoint, &inviter_key, space, commit_seq)?;
+    crate::chain::accept_checkpoint(
+        ctx,
+        &welcome.checkpoint,
+        &welcome.commit_header,
+        &inviter_key,
+        space,
+        commit_seq,
+    )?;
     let roster = roster_devices(ctx, space)?;
     for device in &roster {
         if *device != ctx.inner.device {

@@ -962,15 +962,70 @@ async fn separated(
 /// the first person may select an earlier point, appoint alone or enrol the other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_last_common_stretch_and_destination_survive_a_cut_after_each_vote() {
+    fresh_journey(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_later_administrators_can_appoint_while_the_founder_is_offline() {
+    fresh_journey(true).await;
+}
+
+async fn fresh_journey(team: bool) {
     let env = Env::new(Backend::Sqlite).await.unwrap();
-    let (people, mut old, remote) = provisioned::moderated_team(&env, &["", ""], 0).await;
-    let [mut a, mut b]: [Daemon; 2] = people.try_into().unwrap_or_else(|_| panic!("two people"));
+    let configs = vec![""; if team { 3 } else { 2 }];
+    let (mut people, mut old, remote) = provisioned::moderated_team(&env, &configs, 0).await;
+    let mut founder = team.then(|| people.remove(0));
+    let [mut a, mut b]: [Daemon; 2] = people.try_into().unwrap_or_else(|_| panic!("two voters"));
     let ka = provisioned::device_key(&mut a).await;
     let kb = provisioned::device_key(&mut b).await;
     let (alice, bob) = (up(&a, &remote).await, up(&b, &remote).await);
-    let chat = done(&a, &["dm", &bob.principal.to_string()]).await;
-    let name = chat["space"].as_str().unwrap();
-    let space: rtk_types::SpaceId = name.parse().unwrap();
+    let mut later = None;
+    let space: rtk_types::SpaceId = if let Some(owner) = &mut founder {
+        let key = provisioned::device_key(owner).await;
+        let identity = up(owner, &remote).await;
+        later = Some((key, identity.device));
+        let space = group(owner).await;
+        done(
+            owner,
+            &[
+                "send",
+                "--space",
+                &space.to_string(),
+                "--text",
+                "before either admission",
+            ],
+        )
+        .await;
+        join_group(owner, &a, space).await;
+        join_group(owner, &b, space).await;
+        let role = json!({"space":space,"role":"deputies","if_generation":0,"rights":["space:admin"],
+            "constraints":[],"holders":[alice.principal,bob.principal],"parents":[],"expires":null,"reason":"backup administrators"});
+        let (_, result) = owner
+            .cli(&["role", "create", "--args", &role.to_string()], None)
+            .await;
+        assert_eq!(result["reply"]["outcome"], "durably-queued", "{result}");
+        for principal in [alice.principal, bob.principal] {
+            let query = rtk_api::dto::AuthorityRequest {
+                space,
+                principal,
+                operation: None,
+                thread: None,
+            };
+            until("the deputies have authority", async || {
+                completed(owner.call::<ops::AuthorityGet>(&query).await)
+                    .rights
+                    .iter()
+                    .any(|r| r.as_str() == "space:admin")
+            })
+            .await;
+        }
+        space
+    } else {
+        let chat = done(&a, &["dm", &bob.principal.to_string()]).await;
+        chat["space"].as_str().unwrap().parse().unwrap()
+    };
+    let space_name = space.to_string();
+    let name = space_name.as_str();
     let (state, config, _) = replacement_config(&env, &remote);
     let config = config.to_str().unwrap();
     let (_, candidate) = a
@@ -981,7 +1036,12 @@ async fn the_last_common_stretch_and_destination_survive_a_cut_after_each_vote()
         b.cli(&["space", "successors", name], None).await.1["reply"]["result"]["space"] == name
     })
     .await;
-    let original = done(&a, &["space", "successors", name, "--name", id]).await;
+    let original = done(
+        founder.as_ref().unwrap_or(&a),
+        &["space", "successors", name, "--name", id],
+    )
+    .await;
+    until("the first voter knows the plan",async ||a.cli(&["space","successors",name],None).await.1["reply"]["result"]["successors"][0]["broker"]==id).await;
     until("the other person knows the plan", async || {
         b.cli(&["space","successors",name],None).await.1["reply"]["result"]["successors"][0]["broker"] == id
     }).await;
@@ -990,6 +1050,10 @@ async fn the_last_common_stretch_and_destination_survive_a_cut_after_each_vote()
     let last = dropbox::search(&b, space, "agreed stretch").await[0]
         .message
         .seq;
+    if let Some(owner) = &mut founder {
+        receives(owner, "agreed stretch").await;
+        drop(owner.process.take());
+    }
     drop(b.process.take());
     done(&a, &["send", "--space", name, "--text", "missing end"]).await;
     let omitted = dropbox::search(&a, space, "missing end").await[0]
@@ -1118,9 +1182,21 @@ async fn the_last_common_stretch_and_destination_survive_a_cut_after_each_vote()
         assert!(signed["result"]["proposal"].is_null(), "{signed}");
         agreements.push(signed["result"]["handovers"][0]["text"].clone());
     }
+    if let Some(owner) = &mut founder {
+        // The entire appointment took place without the founder. The
+        // founder still decides whether to join, after reopening.
+        let insufficient = recovery_step(&a, assemble(json!(agreements))).await;
+        assert_eq!(insufficient["outcome"], "policy-denied", "{insufficient}");
+        owner.restart().await;
+        let (key, device) = later.unwrap();
+        let pending = recovery_step(owner, agree.clone()).await;
+        separated(owner, &key, device, &pending["result"]["proposal"]).await;
+        let signed = recovery_step(owner, agree.clone()).await;
+        agreements.push(signed["result"]["handovers"][0]["text"].clone());
+    }
     let repeated = recovery_step(&a, assemble(json!([agreements[0], agreements[0]]))).await;
     assert_eq!(repeated["outcome"], "policy-denied", "{repeated}");
-    for person in [&mut a, &mut b] {
+    for person in [&mut a, &mut b].into_iter().chain(founder.iter_mut()) {
         let request = assemble(json!(agreements));
         let full = recovery_step(person, request.clone()).await;
         assert_eq!(full["result"]["space"], next, "{full}");

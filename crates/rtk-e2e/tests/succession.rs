@@ -324,6 +324,7 @@ async fn only_both_members_can_move_the_intact_direct_space() {
     interrupted_posts().await;
     conflict_after_voting().await;
     interrupted_removal().await;
+    long_tail().await;
     for expire_before_transfer in [true, false] {
         temporary_administrator(expire_before_transfer).await;
     }
@@ -721,6 +722,79 @@ async fn interrupted_posts() {
     );
     a.client.stop().await.unwrap();
     second.shutdown().await;
+}
+
+/// The endpoint can check intact signed history on both sides of the
+/// in-memory sender-chain cache boundary (§§7.7, 9.1, 18.4).
+async fn long_tail() {
+    let world = World::new().await;
+    let broker = world.start(world.env.seed, None).await.unwrap();
+    let a = Seat::new(&world.env, &world.pki, &broker, 9290).await;
+    let b = Seat::new(&world.env, &world.pki, &broker, 9291).await;
+    sdk::introduce(&a.member, &b.member).await;
+    let owner = &a.member.endpoint;
+    let space = owner
+        .create_space(
+            world.pki.template(rtk_policy::SpaceTemplate::Direct),
+            SpaceKind::Direct {
+                peer: b.member.principal,
+            },
+        )
+        .await
+        .unwrap();
+    owner.publish_space(&a.client, space).await.unwrap();
+    joins(&a, &b, space).await;
+    name_successor(&a, space).await;
+    let agreed = a.say(space, "last common message").await;
+    b.sees(space, agreed, &["last common message"]).await;
+    b.client.stop().await.unwrap();
+    for count in 1..=256 {
+        let seq = a.say(space, "after the checkpoint").await;
+        if count < 255 {
+            continue;
+        }
+        assert_eq!(seq.0, agreed.0 + count);
+        sdk::eventually(owner, || async {
+            owner.space_info(space).await.unwrap().cursor == seq
+        })
+        .await;
+        // Inspection is read-only. Do not vote at either length.
+        let proposal = world.propose(space, SECOND).await.unwrap();
+        let offer = rtk_proto::Signed::sign(
+            rtk_broker::succession::Offer {
+                checked_at: world.pki.now(),
+                epoch: 1,
+                generations: Default::default(),
+                proposal,
+            },
+            &signer(&SECOND),
+        )
+        .unwrap();
+        let reports = vec![
+            owner.succession_history(offer.clone()).await.unwrap(),
+            b.member
+                .endpoint
+                .succession_history(offer.clone())
+                .await
+                .unwrap(),
+        ];
+        let (left, review) = owner
+            .appoint_fresh(offer.clone(), reports.clone())
+            .await
+            .unwrap();
+        assert!(review.is_err());
+        let (right, _) = b
+            .member
+            .endpoint
+            .appoint_fresh(offer, reports)
+            .await
+            .unwrap();
+        assert_eq!(left, right);
+        assert_eq!(left.statement.anchor.seq, agreed);
+        assert_eq!(left.end, seq);
+    }
+    a.client.stop().await.unwrap();
+    broker.shutdown().await;
 }
 
 /// §18.4 counts administrators at the fenced decision. Expiry on

@@ -102,6 +102,7 @@ fn local(ctx: &mut Ctx<'_>, signed: &Signed<Offer>) -> Result<Local> {
         inspection: statement.anchor.hash,
         settings,
         records,
+        admission: crate::chain::admission(ctx.tx, source)?,
         conflict: proof,
     };
     Ok(Local {
@@ -117,16 +118,35 @@ fn checkpoint(ctx: &Ctx<'_>, space: SpaceId, position: Seq) -> Result<[u8; 32]> 
             position: position.0,
         })?
         .statement;
-    Ok(tagged_digest(
-        "ratatoskr.succession.mls/1",
-        &(
-            space,
-            position,
-            at.epoch,
-            at.epoch_authenticator,
-            at.chain_heads,
-        ),
-    )?)
+    rtk_broker::succession::fresh::checkpoint_digest(&at).map_err(refused)
+}
+
+fn verify_admissions<'a>(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    reports: impl Iterator<Item = &'a Signed<History>>,
+) -> Result<()> {
+    let record = space::load(ctx.tx, space)?;
+    for report in reports {
+        let Some(checked) = &report.statement.admission else {
+            continue;
+        };
+        let at = &checked.checkpoint.statement;
+        if at.position < record.joined_at {
+            continue;
+        }
+        let missing = || HistoryGap::Admission {
+            position: at.position.0,
+        };
+        let held = crate::verification::held_at(ctx, space, at.position)?.ok_or_else(missing)?;
+        if held.statement.epoch != at.epoch
+            || held.statement.epoch_authenticator != at.epoch_authenticator
+            || held.statement.chain_heads != at.chain_heads
+        {
+            return Err(missing().into());
+        }
+    }
+    Ok(())
 }
 
 fn fresh(ctx: &mut Ctx<'_>, offer: &Offer) -> Result<()> {
@@ -180,6 +200,7 @@ fn examine(ctx: &mut Ctx<'_>, review: &Review) -> Result<(Plan, Signed<History>)
     if own.statement != here.history {
         return Err(Outcome::Fenced.into());
     }
+    verify_admissions(ctx, proposal.space, comparison.reports.values())?;
     unchanged_governance(ctx, proposal.space, comparison.through)?;
     let hash = checkpoint(ctx, proposal.space, comparison.through)?;
     let plan = comparison
@@ -198,6 +219,7 @@ fn checked(ctx: &mut Ctx<'_>, certificate: &Certificate) -> Result<Plan> {
         .map_err(refused)?;
     let source = plan.statement.space;
     let at = plan.statement.anchor.seq;
+    verify_admissions(ctx, source, certificate.ballots.iter().map(|b| &b.report))?;
     unchanged_governance(ctx, source, at)?;
     if here.history.settings != plan.settings || checkpoint(ctx, source, at)? != plan.checkpoint {
         return Err(Outcome::HeaderMismatch.into());

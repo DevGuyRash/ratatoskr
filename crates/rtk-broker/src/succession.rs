@@ -72,13 +72,17 @@ pub enum HistoryGap {
         "Position {position} may have changed who belongs or who decides. Ask the members for a verified record of the policy and roles at the common checkpoint. This build cannot recover them from a later policy."
     )]
     Governance { position: u64 },
+    #[error(
+        "The members cannot verify the signed admission checkpoint at position {position}. Ask the voting devices for their original checked Welcome records. A later join cannot establish missing earlier history."
+    )]
+    Admission { position: u64 },
 }
 
 impl rtk_types::HasOutcome for HistoryGap {
     fn outcome(&self) -> Outcome {
         match self {
             Self::Different { .. } => Outcome::HeaderMismatch,
-            Self::Unverified { .. } => Outcome::DependencyMissing,
+            Self::Unverified { .. } | Self::Admission { .. } => Outcome::DependencyMissing,
             Self::Behind { .. }
             | Self::Discard { .. }
             | Self::Conflict { .. }
@@ -765,6 +769,7 @@ pub(crate) async fn inspect<
     checked_at: Timestamp,
     audit: &mut crate::audit::AuditStore,
     blobs: &crate::blob::BlobStore,
+    certificate: Option<&fresh::Certificate>,
 ) -> BrokerResult<(Offer, SpacePolicy, Devices)> {
     check_companions(journals, space).await?;
     check_projection(&journals.primary, space, keys).await?;
@@ -779,6 +784,21 @@ pub(crate) async fn inspect<
         Phase::Inspect,
     )
     .await?;
+    if let Some(certificate) = certificate {
+        for ballot in &certificate.ballots {
+            let report = &ballot.report.statement;
+            let first = report.records.first().ok_or_else(fenced)?.statement.seq;
+            let joined = source
+                .roster
+                .members
+                .get(&report.device)
+                .ok_or_else(denied)?
+                .joined_at;
+            if first != joined.max(Seq(1)) {
+                return Err(HistoryGap::Admission { position: joined.0 }.into());
+            }
+        }
+    }
     check_devices(journals, &source).await?;
     source
         .policy
