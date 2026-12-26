@@ -2430,6 +2430,18 @@ impl Endpoint {
         self.run_changed(move |ctx| queue(ctx, compose)).await
     }
 
+    /// Resolve a message retry before preparing uploads or claiming an attachment view.
+    /// A miss reserves nothing. send_idempotent rechecks in the queue transaction.
+    pub async fn message_submission(
+        &self,
+        space: SpaceId,
+        key: RequestId,
+        intent: [u8; 32],
+    ) -> Result<Option<OutboxId>> {
+        self.inspect(move |ctx| replay_idempotent(ctx, space, key, intent))
+            .await
+    }
+
     /// Queue a caller-authored message once, including across daemon restarts. `intent` is the
     /// digest of the complete canonical surface request, including all options and its operation
     /// name. Reusing `key` in this device and space with another intent returns `cas-conflict`.
