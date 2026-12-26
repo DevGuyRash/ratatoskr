@@ -81,7 +81,7 @@ enum Admitted {
     /// Proceed with the use.
     Use(Box<AdmittedUse>, Option<Bound>),
     /// Resume a bound E2/E3 use without a new spend.
-    Resume(Bound, AttemptBinding),
+    Resume(Bound, Box<AttemptBinding>),
     /// Answer from the stored result of a finished attempt.
     Answer(Box<UseAnswer>, bool),
     /// A sequenced preflight passed: reserve at the space's register first.
@@ -448,7 +448,7 @@ impl Custodian {
             })),
             // An earlier call of this attempt may have reached the destination.
             Admitted::Resume(bound, binding) => self
-                .resume_attempt(&record, &request, prepared, cell_id, bound, binding, now)
+                .resume_attempt(&record, &request, prepared, cell_id, bound, *binding, now)
                 .await
                 .map(Some)
                 .map_err(|error| Error::unknown(error.reason)),
@@ -1061,7 +1061,7 @@ impl Custodian {
                 txn.put_attempt(bound.key, binding.clone());
                 return Ok(match answer {
                     Some(answer) => Admitted::Answer(Box::new(answer), binding.release.is_some()),
-                    None => Admitted::Resume(bound, binding),
+                    None => Admitted::Resume(bound, Box::new(binding)),
                 });
             }
 
