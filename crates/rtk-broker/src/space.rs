@@ -1844,9 +1844,10 @@ where
     /// sequenced rotation moved it off the key its session still authenticates (§4.5), which learns
     /// from the space that its rotation landed. Nothing else is open to the previous key. A device
     /// that was removed since reads up to its removal and nothing later, also when it was added
-    /// again meanwhile: it cannot follow its new stay before it knows that the old one ended. One
-    /// that was readmitted by the very commit that ended its old stay (§4.6 step 4), and asks from
-    /// right before that commit, follows the new stay: the commit is all that is left of the old.
+    /// again meanwhile, or added and removed again: it cannot follow a stay before it knows that the
+    /// one before ended. One that was readmitted by the very commit that ended its old stay (§4.6
+    /// step 4), and asks from right before that commit, follows the next stay: the commit is all that
+    /// is left of the old.
     async fn reader(&self, caller: &Caller, after: Seq) -> BrokerResult<Recipient> {
         if !self.exists() {
             return Err(BrokerError::not_found());
@@ -1874,21 +1875,24 @@ where
                 .transpose()?,
             None => None,
         };
-        let left = left
-            .as_ref()
-            .filter(|left| after < left.until && is_caller(&left.entry))
-            .filter(|left| {
-                after.0.saturating_add(1) != left.until.0
-                    || member.is_none_or(|entry| entry.joined_at != left.until)
-            });
-        let (entry, until) = match left {
-            Some(left) => (&left.entry, Some(left.until)),
-            None => (member.ok_or_else(BrokerError::not_found)?, None),
+        let left = left.as_ref().filter(|left| is_caller(&left.entry));
+        let ended: Vec<_> = left.into_iter().flat_map(|left| left.stays()).collect();
+        let starts = ended.iter().map(|stay| stay.joined_at);
+        let next = starts.chain(member.map(|entry| entry.joined_at)).skip(1);
+        let next = next.map(Some).chain([None]);
+        let unread = ended.iter().zip(next).find(|(stay, next)| {
+            after < stay.until
+                && (after.0.saturating_add(1) != stay.until.0 || *next != Some(stay.until))
+        });
+        let (joined_at, until) = match (unread, member) {
+            (Some((stay, _)), _) => (stay.joined_at, Some(stay.until)),
+            (None, Some(entry)) => (entry.joined_at, None),
+            (None, None) => return Err(BrokerError::not_found()),
         };
         Ok(Recipient {
             device: caller.device,
-            principal: entry.principal,
-            joined_at: entry.joined_at,
+            principal: caller.principal,
+            joined_at,
             until,
         })
     }
@@ -4454,8 +4458,17 @@ where
         let mut roster = self.roster.clone();
         if let LogRecord::Commit(c) = &record {
             for device in &c.removes {
+                let before = match roster.departed.contains_key(device) {
+                    true => None,
+                    false => txn
+                        .get(StateTable::Registers, crate::wire::departure_key(*device))
+                        .await?
+                        .map(|bytes| decode::<crate::wire::Departure>(&bytes))
+                        .transpose()?,
+                };
+                let read = txn.get_cursor(*device).await?.unwrap_or(Seq(0));
                 // A readmission ends a stay as well (§4.6): a device that was away reads up to it.
-                if let Some((device, left)) = roster.remove(*device, acceptance.seq) {
+                if let Some((device, left)) = roster.remove(*device, acceptance.seq, before, read) {
                     let key = crate::wire::departure_key(device);
                     txn.put(StateTable::Registers, key, encode(&left)?).await?;
                 }

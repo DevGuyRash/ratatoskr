@@ -208,8 +208,9 @@ where
 
 /// The space's epoch, and how many commits past `local`, the epoch `device` is in, still wait for it
 /// (PRD §4.6 step 1). Those before its cursor it had read, so they do not explain an older copy of
-/// its state. A device that was removed while it was away is told of its own stay: it learns of the
-/// removal from the log, which it reads only after this comparison.
+/// its state. A device that was removed while it was away, or readmitted (§4.6 step 4), is told of the
+/// stay it is in: it learns of its end from the log, which it reads only after this comparison, and
+/// takes up the next stay after that.
 ///
 /// Only receipts for messages move the cursor. A copy that is older by nothing but commits it had
 /// received therefore passes for a device that was off, and reads them again. It sent nothing under
@@ -249,11 +250,20 @@ where
             .transpose()?,
         None => None,
     };
-    let (joined_at, until) = match (&left, member) {
-        (Some(left), _) if read < left.until => (left.entry.joined_at, Some(left.until)),
-        (_, Some(entry)) => (entry.joined_at, None),
-        (Some(left), None) => (left.entry.joined_at, Some(left.until)),
-        (None, None) => return Ok(unknown),
+    let mut unread = None;
+    for stay in left.iter().flat_map(crate::wire::Departure::stays) {
+        // The epoch says more than the cursor, which no commit moves: a device that is past the commit
+        // that ended the stay took it up again since.
+        if read < stay.until && !past(primary, space, stay.until, local).await? {
+            unread = Some(stay);
+            break;
+        }
+    }
+    let (joined_at, until) = match (unread, member, &left) {
+        (Some(stay), ..) => (stay.joined_at, Some(stay.until)),
+        (None, Some(entry), _) => (entry.joined_at, None),
+        (None, None, Some(left)) => (left.entry.joined_at, Some(left.until)),
+        (None, None, None) => return Ok(unknown),
     };
     let mut observed = EpochObservation {
         space,
@@ -285,6 +295,19 @@ where
         }
     }
     Ok(observed)
+}
+
+/// Whether `local` is an epoch after the one that the commit at `seq` ended.
+async fn past<P: PrimaryStore>(
+    primary: &P,
+    space: SpaceId,
+    seq: Seq,
+    local: u64,
+) -> BrokerResult<bool> {
+    let item = primary.read_space_from(space, seq, 1).await?;
+    let item = item.first().filter(|item| item.seq == seq);
+    let record = item.map(|item| LogRecord::decode(&item.ciphertext));
+    Ok(matches!(record.transpose()?, Some(LogRecord::Commit(commit)) if commit.epoch < local))
 }
 
 /// How much of a space's log one step of the comparison reads.
