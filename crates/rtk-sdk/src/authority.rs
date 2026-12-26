@@ -419,7 +419,16 @@ pub(crate) fn may(
     principal: PrincipalId,
     right: &Right,
 ) -> Result<bool> {
-    if !record.policy.holds_at(principal, right.as_str(), ctx.now) {
+    may_at(record, principal, right, ctx.now)
+}
+
+pub(crate) fn may_at(
+    record: &SpaceRecord,
+    principal: PrincipalId,
+    right: &Right,
+    at: Timestamp,
+) -> Result<bool> {
+    if !record.policy.holds_at(principal, right.as_str(), at) {
         return Ok(false);
     }
     let rules = rules_of(record, principal);
@@ -430,7 +439,7 @@ pub(crate) fn may(
     Ok(!rules
         .as_ref()
         .is_some_and(|rules| rules.restrictions.stops(right.as_str()))
-        && InheritedConstraints::new(constraints_on(record, principal, ctx.now)).permits(
+        && InheritedConstraints::new(constraints_on(record, principal, at)).permits(
             &operation,
             rules.as_ref().and_then(|rules| rules.member.as_ref()),
             rtk_types::EffectClass::E1,

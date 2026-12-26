@@ -42,11 +42,12 @@ fn refused(error: rtk_broker::BrokerError) -> SdkError {
 pub(crate) fn administrators(
     ctx: &mut Ctx<'_>,
     record: &space::SpaceRecord,
+    at: rtk_types::Timestamp,
 ) -> Result<std::collections::BTreeSet<rtk_types::PrincipalId>> {
     let right = rtk_policy::Right::new("space:admin")?;
     let mut principals = std::collections::BTreeSet::new();
     for cert in space::shown_roster(ctx, record.space)? {
-        if crate::authority::may(ctx, record, cert.principal, &right)? {
+        if crate::authority::may_at(record, cert.principal, &right, at)? {
             principals.insert(cert.principal);
         }
     }
@@ -56,6 +57,7 @@ pub(crate) fn administrators(
 fn check(
     ctx: &mut Ctx<'_>,
     proposal: &Proposal,
+    decided_at: Option<rtk_types::Timestamp>,
 ) -> Result<(rtk_broker::SpacePolicy, Devices, SuccessionStatement)> {
     let space = proposal.space;
     if moves(ctx.tx, space)?
@@ -87,7 +89,7 @@ fn check(
         return Err(Outcome::PolicyInputStale.into());
     }
     if let Some(group) = policy.succession.as_ref().and_then(|p| p.group.as_ref())
-        && group.principals != administrators(ctx, &record)?
+        && group.principals != administrators(ctx, &record, decided_at.unwrap_or(ctx.now))?
     {
         return Err(Outcome::PolicyInputStale.into());
     }
@@ -100,6 +102,9 @@ fn check(
     {
         return Err(Outcome::NotAdmitted.into());
     }
+    policy.succession.as_ref().ok_or(Outcome::PolicyDenied)?.check_administrators(
+        &policy, &devices, decided_at.unwrap_or(ctx.now),
+    ).map_err(refused)?;
     let statement = proposal.statement(&policy, &devices).map_err(refused)?;
     if record.cursor != statement.anchor.seq {
         return Err(Outcome::Fenced.into());
@@ -132,7 +137,7 @@ impl Endpoint {
                 return Err(Outcome::PolicyStaleSyncRequired.into());
             }
             let proposal = &inspection.proposal;
-            let (_, _, decision) = check(ctx, proposal)?;
+            let (_, _, decision) = check(ctx, proposal, None)?;
             if let Some(old) = ctx
                 .tx
                 .get::<SuccessionVote>(VOTE, proposal.space.as_bytes())?
@@ -155,7 +160,7 @@ impl Endpoint {
         votes: Vec<SuccessionVote>,
     ) -> Result<()> {
         self.run(move |ctx| {
-            let (policy, devices, statement) = check(ctx, &proposal)?;
+            let (policy, devices, statement) = check(ctx, &proposal, None)?;
             proposal
                 .verify(&policy, &devices, &Appointment { statement, votes })
                 .map_err(refused)
@@ -171,8 +176,11 @@ impl Endpoint {
         votes: Vec<SuccessionVote>,
     ) -> Result<()> {
         self.run_changed(move |ctx| {
-            let proposal = &offer.verify(&offer.statement.proposal.successor)?.proposal;
-            let (policy, devices, statement) = check(ctx, proposal)?;
+            let inspected = offer.verify(&offer.statement.proposal.successor)?;
+            let proposal = &inspected.proposal;
+            // This only schedules the challenge. Adoption verifies the
+            // installation instant separately, even for a late follower.
+            let (policy, devices, statement) = check(ctx, proposal, Some(inspected.checked_at))?;
             if matches!(policy.lock, rtk_identity::MembershipLock::Pair { .. }) {
                 return Err(Outcome::PolicyDenied.into());
             }
@@ -239,7 +247,7 @@ impl Endpoint {
         confirmation: Option<Signed<CeremonyConfirmation>>,
     ) -> Result<SuccessionVote> {
         self.run_changed(move |ctx| {
-            let (policy, _, statement) = check(ctx, &proposal)?;
+            let (policy, _, statement) = check(ctx, &proposal, None)?;
             let plan = policy.succession.as_ref().ok_or(Outcome::PolicyDenied)?;
             let (voters, _) = plan
                 .quorum(&policy.lock)
@@ -328,11 +336,12 @@ impl Endpoint {
             }) {
                 return Ok(());
             }
-            let (policy, devices, statement) = check(ctx, &proposal)?;
+            let proof = installed.verify(&proposal.successor)?;
+            let (policy, devices, statement) = check(ctx, &proposal, Some(proof.1))?;
             proposal
                 .verify(&policy, &devices, &decision)
                 .map_err(refused)?;
-            if installed.verify(&proposal.successor)?.0 != statement {
+            if proof.0 != statement {
                 return Err(Outcome::Fenced.into());
             }
             let approved = ctx.tx.get::<Proposal>(APPROVED, space.as_bytes())?;

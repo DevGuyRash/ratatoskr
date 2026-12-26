@@ -319,10 +319,78 @@ const THIRD: [u8; 32] = [92; 32];
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_both_members_can_move_the_intact_direct_space() {
     journey(World::new().await, false).await;
+    for expire_before_transfer in [true, false] {
+        temporary_administrator(expire_before_transfer).await;
+    }
     // Keep process-wide failure injection serial across both real backends.
     for lose_quorum in [false, true] {
         postgres_journey(lose_quorum).await;
     }
+}
+
+/// §18.4 counts administrators at the fenced decision. Expiry on
+/// opposite sides of that lock must give opposite answers on restart.
+async fn temporary_administrator(expire_before_transfer: bool) {
+    let world = World::new().await;
+    let first = world.start(world.env.seed, None).await.unwrap();
+    let a = Seat::new(&world.env, &world.pki, &first, 9241).await;
+    let b = Seat::new(&world.env, &world.pki, &first, 9242).await;
+    sdk::introduce(&a.member, &b.member).await;
+    let owner = &a.member.endpoint;
+    let space = owner.create_space(world.pki.template(rtk_policy::SpaceTemplate::Team), SpaceKind::Group).await.unwrap();
+    owner.publish_space(&a.client, space).await.unwrap();
+    joins(&a, &b, space).await;
+    let end = owner.now().saturating_add(rtk_types::DurationMs::from_mins(10));
+    let role = rtk_sdk::RoleWrite {
+        role: "deputy".into(),
+        expected: Generation(0),
+        rights: [rtk_policy::Right::new("space:admin").unwrap()].into(),
+        constraints: Default::default(),
+        holders: [b.member.principal].into(),
+        parents: Vec::new(),
+        expires: Some(end),
+        reason: "temporary administrator".into(),
+        stop: Default::default(),
+    };
+    let id = owner.write_role(space, role, rtk_sdk::RoleMutation::Create).await.unwrap();
+    let seq = a.client.wait_accepted(id, sdk::WAIT).await.unwrap();
+    a.sees(space, seq, &[]).await;
+    let successor = BrokerKeys::from_seed(&SECOND, "rtk.broker.kt").unwrap().broker_id();
+    let (id, _) = owner.change_space_policy(space, owner.space_info(space).await.unwrap().policy_generation,
+        rtk_sdk::space_management::PolicyChange { successors: Some([successor].into()), ..Default::default() }).await.unwrap();
+    let seq = a.client.wait_accepted(id, sdk::WAIT).await.unwrap();
+    a.sees(space, seq, &[]).await;
+    owner.publish_managed_policy(&a.client, space).await.unwrap();
+    let tip = a.say(space, "before the deadline").await;
+    b.sees(space, tip, &["before the deadline"]).await;
+    a.client.stop().await.unwrap();
+    b.client.stop().await.unwrap();
+    first.shutdown().await;
+    let proposal = world.propose(space, SECOND).await.unwrap();
+    let votes = vec![a.vote(&proposal).await, b.vote(&proposal).await];
+    let decision = Appointment { statement: votes[0].statement.statement.clone(), votes };
+    if expire_before_transfer {
+        world.clock.set(660_000);
+        let refused = world.start(SECOND, Some(decision)).await;
+        assert_eq!(refused.err().unwrap().outcome(), Outcome::PolicyDenied);
+        let lease = SequencerLease::new(proposal.authority.generation, proposal.previous);
+        drop(world.primary.sequenced(space, lease).await.unwrap());
+        return;
+    }
+    failpoints::set("succession.after_primary", Action::Error);
+    let interrupted = world.start(SECOND, Some(decision.clone())).await;
+    failpoints::remove("succession.after_primary");
+    assert!(interrupted.is_err());
+    world.clock.set(660_000);
+    let second = world.start(SECOND, None).await.unwrap();
+    let installed = second.installed(space).await.unwrap();
+    assert!(installed.statement.1 < end);
+    assert!(owner.now() >= end);
+    for seat in [&a, &b] {
+        seat.member.endpoint.adopt_succession(proposal.clone(), decision.clone(), installed.clone()).await.unwrap();
+        assert_eq!(seat.member.endpoint.sequencer_key(space).await.unwrap(), second.verifying_key());
+    }
+    second.shutdown().await;
 }
 
 async fn postgres_journey(lose_quorum: bool) {

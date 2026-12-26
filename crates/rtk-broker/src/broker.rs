@@ -423,6 +423,7 @@ where
             &self.leases,
             &self.keys,
             self.appointment,
+            self.clock.as_ref(),
             &mut audit,
             &blobs,
         )

@@ -495,7 +495,7 @@ fn pin_route(member: &Member, space: rtk_types::SpaceId, old: &Pki, new: &Pki) {
         },
     };
     let installed =
-        rtk_proto::Signed::sign(rtk_broker::succession::Installed(statement), &new.broker).unwrap();
+        rtk_proto::Signed::sign(rtk_broker::succession::Installed(statement, member.endpoint.now()), &new.broker).unwrap();
     let db = rusqlite::Connection::open(&member.db).unwrap();
     db.execute(
         "INSERT INTO sdk_records(kind,key,value) VALUES('succession-moves',?1,?2)",

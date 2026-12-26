@@ -35,7 +35,7 @@ fn refusal(error: BrokerError) -> Error {
                 "The operator must retain the organization's trust and one original unrevoked device per member."
             }
             Outcome::PolicyDenied => {
-                "A direct chat needs both votes. A group needs the published number of distinct current administrators. Ask the voters for the same named server and checkpoint. An administrator change needs a new list published before loss."
+                "A direct chat needs both votes. A group needs the published number of distinct current administrators. Ask the voters for the same named server and checkpoint. An expired role or a change of administrators requires a fresh list published by a current administrator before loss."
             }
             _ => {
                 "The operator must check the replacement configuration, TLS, exclusive use of the original state directory and access to both journals."

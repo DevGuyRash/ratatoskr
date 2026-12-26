@@ -80,6 +80,20 @@ impl Plan {
         }
     }
 
+    /// The plan records a fixed set. A temporary role ending changes that
+    /// set even when nobody has published another policy (§12.2, §18.4).
+    pub fn check_administrators(&self, policy: &SpacePolicy, devices: &Devices, at: Timestamp) -> BrokerResult<()> {
+        if let Some(group) = &self.group {
+            let actual = devices.values().map(|(principal, _)| *principal)
+                .filter(|principal| crate::policy::holds(&policy.rights_at(*principal, at), crate::policy::rights::ADMIN))
+                .collect::<BTreeSet<_>>();
+            if actual != group.principals {
+                return Err(denied());
+            }
+        }
+        Ok(())
+    }
+
     pub fn rule(&self) -> String {
         match &self.group {
             Some(group) => format!(
@@ -131,7 +145,7 @@ pub struct Appointment {
 
 /// The successor acknowledges the exact statement only after applying it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Installed(pub SuccessionStatement);
+pub struct Installed(pub SuccessionStatement, pub Timestamp);
 impl Statement for Installed {
     fn statement_class(&self) -> StatementClass {
         StatementClass::new("ratatoskr.succession.installed", KeyClass::Broker)
@@ -596,6 +610,9 @@ pub(crate) async fn inspect<
     )
     .await?;
     check_devices(journals, &source).await?;
+    source.policy.succession.as_ref().ok_or_else(denied)?.check_administrators(
+        &source.policy, &source.devices, checked_at.max(source.state.last_at.unwrap_or(checked_at)),
+    )?;
     let past = files(journals, space).await?;
     check_files(journals, space, &source, &past, audit, blobs).await?;
     let mut generations = BTreeMap::new();
@@ -640,6 +657,7 @@ pub(crate) async fn start<P, J>(
     leases: &crate::Leases,
     keys: &crate::BrokerKeys,
     requested: Option<Appointment>,
+    clock: &dyn rtk_env::Clock,
     audit: &mut crate::audit::AuditStore,
     blobs: &crate::blob::BlobStore,
 ) -> BrokerResult<Option<SpaceId>>
@@ -714,7 +732,7 @@ where
             if request.is_some_and(|r| r.statement != pending.statement) {
                 return Err(fenced());
             }
-            install(journals, leases, key, &pending, true, audit, blobs).await?;
+            install(journals, leases, key, &pending, true, audit, blobs, clock).await?;
         } else if let Some(decision) = request {
             if current
                 .as_ref()
@@ -725,7 +743,7 @@ where
                     return Err(fenced());
                 }
             } else {
-                install(journals, leases, key, decision, false, audit, blobs).await?;
+                install(journals, leases, key, decision, false, audit, blobs, clock).await?;
             }
         } else if owner.is_some_and(|owner| owner != broker) {
             return Err(fenced());
@@ -737,6 +755,7 @@ where
     Ok(restricted)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn install<P, J>(
     journals: &Journals<P, J>,
     leases: &crate::Leases,
@@ -745,6 +764,7 @@ async fn install<P, J>(
     resuming: bool,
     audit: &mut crate::audit::AuditStore,
     blobs: &crate::blob::BlobStore,
+    clock: &dyn rtk_env::Clock,
 ) -> BrokerResult<()>
 where
     P: JournalApplier + Clone + 'static,
@@ -793,10 +813,13 @@ where
         return Err(denied());
     }
     let ballot = decision.clone();
+    let policy = source.policy.clone();
+    let devices = source.devices.clone();
     journals
         .compute()
-        .submit(move || proposal.verify(&source.policy, &source.devices, &ballot))?
+        .submit(move || proposal.verify(&policy, &devices, &ballot))?
         .await??;
+    let plan = source.policy.succession.as_ref().ok_or_else(denied)?;
     if !resuming {
         let mut tx = journals.primary.sequenced(space, previous).await?;
         let current = tx
@@ -823,6 +846,13 @@ where
         if inventory != source.blobs {
             return Err(fenced());
         }
+        // Linearize the electorate check under the same lock as the fence.
+        // A retry after this commit and a member returning later both judge
+        // the decision by this instant, even if a role has ended since.
+        let now = clock.now();
+        let at = source.state.last_at.map_or(now, |last| last.max(now));
+        plan.check_administrators(&source.policy, &source.devices, at)?;
+        history.decided_at = Some(at);
         tx.put(StateTable::Registers, history_key(), encode(&history)?)
             .await?;
         tx.transfer_space(lease.holder, source.state.next_seq, encode(decision)?)
@@ -830,6 +860,7 @@ where
         rtk_env::failpoint!("succession.after_primary").map_err(|_| fenced())?;
     }
     if resuming {
+        plan.check_administrators(&source.policy, &source.devices, history.decided_at.ok_or_else(fenced)?)?;
         journals
             .primary
             .confirm_transfer(space, lease, encode(decision)?)
@@ -881,6 +912,8 @@ where
 
 #[derive(Default, Serialize, Deserialize)]
 struct History {
+    #[serde(default)]
+    decided_at: Option<Timestamp>,
     current: Option<VerifyingKey>,
     past: Vec<crate::audit::Tenure>,
 }
@@ -970,10 +1003,11 @@ pub(crate) async fn proof<
     }
     let keys = shared.keys.clone();
     let statement = appointment.statement.clone();
+    let at = files(&shared.journals, space).await?.decided_at.ok_or_else(fenced)?;
     let signed = shared
         .journals
         .compute()
-        .submit(move || Signed::sign(Installed(statement), keys.signing()))?
+        .submit(move || Signed::sign(Installed(statement, at), keys.signing()))?
         .await??;
     Ok((appointment, signed))
 }

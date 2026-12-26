@@ -594,7 +594,7 @@ impl Endpoint {
             }
             if let Some(brokers) = options.successors {
                 let group = if !brokers.is_empty() && next.kind == SpaceKind::Group {
-                    let principals = crate::succession::administrators(ctx, &record)?;
+                    let principals = crate::succession::administrators(ctx, &record, ctx.now)?;
                     let required = options
                         .succession_quorum
                         .unwrap_or(principals.len() / 2 + 1);
