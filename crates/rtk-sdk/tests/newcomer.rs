@@ -3219,7 +3219,10 @@ async fn a_device_comes_back_while_another_of_its_principal_still_leaves() {
     c.close().await;
     let c = BrokerClient::start(carol.endpoint.clone(), t.broker.connector());
     c.connected(WAIT).await.unwrap();
-    t.admit(&carol).await;
+    // Alice must see Carol's removal first. Her outbox can still be trying to remove the
+    // tablet when she admits Carol again.
+    t.caught_up(&[&t.alice]).await;
+    common::join_beside_a_change(&t.alice, &t.a, &carol, t.space).await;
     t.confirmed(&carol).await;
 
     let tried = t.broker.refused_removals();
