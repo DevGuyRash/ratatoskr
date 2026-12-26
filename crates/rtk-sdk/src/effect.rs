@@ -1702,6 +1702,42 @@ impl EffectRunner {
             .await
     }
 
+    /// Terminal evidence for a local outbound worker (§10.3, §10.6). An expired
+    /// capability cannot undo a recorded call. This path grants no call permit
+    /// and returns neither the arguments nor the external response.
+    pub async fn settled_outbound(
+        &self,
+        client: &BrokerClient,
+        event: crate::OutboundEvent,
+        request: RequestId,
+    ) -> Result<Option<EffectStanding>> {
+        let space = event.message.space;
+        let _guard = self.lock(space, request).await;
+        let standing = self.standing(space, request).await?;
+        if !matches!(standing, EffectStanding::Done | EffectStanding::Ended) {
+            return Ok(None);
+        }
+        let mut log = self.log(space, request).await?;
+        if log.effect != event.effect_id(request)? {
+            return Err(Outcome::TargetMismatch.into());
+        }
+        // Finish an interrupted PB4 append even if execution has since expired.
+        if let Some(outcome) = log.outcome.clone() {
+            self.ensure_outcome(client, &mut log, &outcome).await?;
+        }
+        // While the request is usable, let the normal runner publish a missing
+        // result (PB5) or return the original typed refusal.
+        let now = self.endpoint.now();
+        if (log.result.is_none() || standing == EffectStanding::Ended)
+            && log.lease_expires > now
+            && self.request_record(space, request).await?.deadline > now
+            && crate::receive::verdict(self.outbound_arguments(space, request).await)?.is_ok()
+        {
+            return Ok(None);
+        }
+        Ok(Some(standing))
+    }
+
     /// Where the request's effect stands by this endpoint's own records: its attempt log and the
     /// resolutions it holds. No broker is asked, so it answers while none can be reached.
     pub async fn standing(&self, space: SpaceId, request: RequestId) -> Result<EffectStanding> {

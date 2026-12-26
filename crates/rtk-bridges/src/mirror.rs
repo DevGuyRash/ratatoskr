@@ -50,6 +50,9 @@ struct Flight {
     message: MessageRef,
     request: RequestId,
     deletion: bool,
+    /// Retain the rendered decision even when the request can no longer be opened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    placeholder: Option<bool>,
 }
 /// A mirrored message that may still burn: one record each, so the watch is as long as the
 /// deliveries and is read a page at a time. `request` is the carrier request that holds the
@@ -265,6 +268,7 @@ impl<T: PlatformTransport> Bridge<T> {
         if !self.ready(id).await? {
             return Ok(report);
         }
+        let pending = self.recover_finished(registration, &mut report).await?;
         // Relay-sealed mail is encrypted to the key the attacher's live mail-encryption binding
         // names (PRD §17.6, §4.11), read again on every pass: a revoked, expired or stale binding
         // stops it with its typed outcome, and nothing is posted or skipped meanwhile.
@@ -275,7 +279,7 @@ impl<T: PlatformTransport> Bridge<T> {
                 return Ok(report);
             }
         };
-        if let Some(flight) = self.flight(id).await? {
+        if let Some(flight) = pending {
             match self.resume(registration, flight, &mut report).await {
                 Ok(true) => {}
                 Ok(false) => return Ok(report),
@@ -365,6 +369,7 @@ impl<T: PlatformTransport> Bridge<T> {
             message: row.message,
             request,
             deletion: false,
+            placeholder: Some(!delivery.carries_content()),
         };
         self.set_flight(config.id, Some(flight)).await?;
         // Watched from before its request exists: whether or not it is ever posted, the copy
@@ -613,6 +618,32 @@ impl<T: PlatformTransport> Bridge<T> {
         Ok(())
     }
 
+    async fn accepted(
+        &self,
+        registration: &Registration,
+        flight: Flight,
+        report: &mut MirrorReport,
+        placeholder: bool,
+    ) -> Result<()> {
+        let id = registration.config().id;
+        let message = flight.message;
+        if flight.deletion {
+            let told = self
+                .tell_copy(registration, message, CopyState::Requested)
+                .await?;
+            self.retire(id, message).await?;
+            self.set_flight(id, None).await?;
+            report.deletions.extend(told.map(|told| (message, told)));
+        } else {
+            self.posted(id, flight, placeholder).await?;
+            if placeholder {
+                report.withheld += 1;
+            } else {
+                report.posted += 1;
+            }
+        }
+        Ok(())
+    }
     /// Apply a finished effect: post bookkeeping on success, nothing on a definite refusal,
     /// and an unresolved effect keeps its flight (never retried silently).
     async fn settle(
@@ -627,22 +658,8 @@ impl<T: PlatformTransport> Bridge<T> {
         let message = flight.message;
         match outcome {
             Ok(EffectOutcome::Done { .. } | EffectOutcome::Recovered { .. }) => {
-                if flight.deletion {
-                    self.set_flight(id, None).await?;
-                    let told = self
-                        .tell_copy(registration, message, CopyState::Requested)
-                        .await?;
-                    self.retire(id, message).await?;
-                    report.deletions.extend(told.map(|told| (message, told)));
-                } else {
-                    self.posted(id, flight, placeholder).await?;
-                    if placeholder {
-                        report.withheld += 1;
-                    } else {
-                        report.posted += 1;
-                    }
-                }
-                Ok(())
+                self.accepted(registration, flight, report, placeholder)
+                    .await
             }
             Ok(EffectOutcome::FailedDefinite { response, .. }) => {
                 self.set_flight(id, None).await?;
@@ -664,6 +681,68 @@ impl<T: PlatformTransport> Bridge<T> {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Account for a completed post before consulting today's relay key or
+    /// author consent. Only work that still needs the runner proceeds to resume.
+    async fn recover_finished(
+        &self,
+        registration: &Registration,
+        report: &mut MirrorReport,
+    ) -> Result<Option<Flight>> {
+        let id = registration.config().id;
+        let Some(flight) = self.flight(id).await? else {
+            return Ok(None);
+        };
+        let runner = EffectRunner::new(self.endpoint.clone());
+        let Some(standing) = Delivery::settled(
+            registration,
+            &runner,
+            &self.client,
+            self.carrier,
+            flight.request,
+            flight.message,
+        )
+        .await?
+        else {
+            return Ok(Some(flight));
+        };
+        if standing == rtk_sdk::EffectStanding::Done {
+            let placeholder = match flight.placeholder {
+                Some(value) => value,
+                None if flight.deletion => false,
+                // Older flights kept this fact only in the carrier. Read our
+                // own history under the burn gate, never execute from it.
+                None => {
+                    let reference = self
+                        .endpoint
+                        .request_message(self.carrier, flight.request)
+                        .await
+                        .map_err(mapped)?;
+                    let held = self
+                        .endpoint
+                        .bridge_message(reference)
+                        .await
+                        .map_err(mapped)?;
+                    let rtk_proto::Payload::Request(request) = held.payload else {
+                        return Err(Outcome::TargetMismatch.into());
+                    };
+                    !Delivery::decode_plan(registration, self.carrier, &request.args)?
+                        .carries_content()
+                }
+            };
+            self.accepted(registration, flight, report, placeholder)
+                .await?;
+        } else {
+            if flight.deletion {
+                self.refused(registration, flight.message).await?;
+            } else {
+                self.set_cursor(id, flight.message.seq).await?;
+            }
+            self.set_flight(id, None).await?;
+            report.deferred = Some(Outcome::Failed);
+        }
+        Ok(None)
     }
 
     /// Resume the one delivery in flight: the SDK's attempt log says where it stopped.
@@ -815,6 +894,7 @@ impl<T: PlatformTransport> Bridge<T> {
                 message: posted.message,
                 request,
                 deletion: true,
+                placeholder: None,
             };
             self.set_flight(id, Some(flight)).await?;
             let executor = self.principal().await?;
