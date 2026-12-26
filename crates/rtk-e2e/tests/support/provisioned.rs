@@ -287,7 +287,34 @@ async fn deployment(
     configs: &[&str],
     introduced: bool,
     moderator: Option<usize>,
+    enrollment: &(EnrollAs, bool),
+) -> (Vec<Daemon>, Process, String) {
+    deployment_with_faults(env, configs, introduced, moderator, enrollment, None).await
+}
+
+pub async fn restricted_team(
+    env: &Env,
+    configs: &[&str],
+    faults: &str,
+) -> (Vec<Daemon>, Process, String) {
+    deployment_with_faults(
+        env,
+        configs,
+        true,
+        None,
+        &(EnrollAs::Agent, true),
+        Some(faults),
+    )
+    .await
+}
+
+async fn deployment_with_faults(
+    env: &Env,
+    configs: &[&str],
+    introduced: bool,
+    moderator: Option<usize>,
     (who, separated): &(EnrollAs, bool),
+    faults: Option<&str>,
 ) -> (Vec<Daemon>, Process, String) {
     let mut states: Vec<tempfile::TempDir> = Vec::new();
     let mut identities = Vec::new();
@@ -353,7 +380,7 @@ async fn deployment(
         rtk_sdk::local_broker::kt_trust(&broker_state).unwrap()
     });
     let (broker, address, mode) =
-        Process::broker(&broker_config, &env.path("captures"), None, false).await;
+        Process::broker(&broker_config, &env.path("captures"), faults, false).await;
     assert_eq!(mode, "Serving");
     let remote = RemoteBrokerProvision {
         endpoint: format!("wss://{address}/v1/ws"),

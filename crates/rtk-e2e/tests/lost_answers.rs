@@ -32,6 +32,11 @@ const STORED: &str = "sqlite.after_group_commit";
 struct Held(&'static str);
 
 impl Held {
+    fn block(point: &'static str) -> Self {
+        failpoints::set(point, Action::Error);
+        Self(point)
+    }
+
     fn at(point: &'static str, millis: u64) -> Self {
         failpoints::set(point, Action::Sleep(millis));
         Self(point)
@@ -721,4 +726,110 @@ async fn restricted_request_and_late_reports_on_sqlite() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restricted_request_and_late_reports_on_postgres() {
     late_reports(Backend::Postgres).await;
+}
+
+/// PRD §5. The sender's answer disappears after storage on HTTPS. Keep upgrades
+/// blocked through the retry so the same cursor and outbox contracts must work there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn https_recovers_the_unanswered_send_once() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let _blocked = Held::block("broker.block_upgrade");
+    let mut world = World::new(Env::new(Backend::Sqlite).await.unwrap()).await;
+    let id = world
+        .stopped_in_the_gap(async |world| world.send(1, ONCE).await)
+        .await;
+    is_there_once(world, id).await;
+}
+
+/// No forced reconnect. After opening upgrades, refuse new HTTPS handshakes:
+/// only WSS can yield a different authenticated session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn https_returns_to_wss_when_upgrades_work_again() {
+    use rtk_sdk::ClientStatus;
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let blocked = Held::block("broker.block_upgrade");
+    let world = World::new(Env::new(Backend::Sqlite).await.unwrap()).await;
+    let mut status = world.people[0].client.status();
+    let before = status.borrow().clone();
+    assert!(matches!(before, ClientStatus::Connected { .. }));
+    let _no_new_http = Held::block("broker.block_hello");
+    drop(blocked);
+    let _ = tokio::time::timeout(
+        PATIENCE,
+        status.wait_for(|now| matches!(now, ClientStatus::Connected { .. }) && now != &before),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    world.says(0, "after the upgrade").await;
+    world
+        .all_have(
+            &[0, 1, 2],
+            &["0 is here", "1 is here", "2 is here", "after the upgrade"],
+        )
+        .await;
+    world.close().await;
+}
+
+/// The last member joined after the other two, so it has no subsequent roster
+/// change to acknowledge before dispatch (§6.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wake_reaches_the_agent_over_each_binding() {
+    use rtk_proto::{Payload, TextPayload};
+    use rtk_types::WakeLevel;
+    let _alone = ONE_AT_A_TIME.lock().await;
+    for blocked in [
+        None,
+        Some("broker.block_upgrade"),
+        Some("broker.block_poll"),
+    ] {
+        let _upgrade = blocked.map(|_| Held::block("broker.block_upgrade"));
+        let _poll =
+            (blocked == Some("broker.block_poll")).then(|| Held::block("broker.block_poll"));
+        let mut world = World::new(Env::new(Backend::Sqlite).await.unwrap()).await;
+        let initial = ["0 is here", "1 is here", "2 is here"];
+        world.all_have(&[2], &initial).await;
+        let Seat { member, client } = world.people.pop().unwrap();
+        client.close().await;
+        world.says(0, "while away").await;
+        let client = BrokerClient::start_bootstrap(
+            member.endpoint.clone(),
+            connector(&world.env, &world.pki, world.address),
+        );
+        client.connected(sdk::WAIT).await.unwrap();
+        world.people.push(Seat { member, client });
+        world
+            .all_have(&[2], &["0 is here", "1 is here", "2 is here", "while away"])
+            .await;
+        let alice = &world.people[0];
+        let carol = &world.people[2].member;
+        let endpoint = &alice.member.endpoint;
+        let thread = endpoint.space_info(world.space).await.unwrap().main_thread;
+        let mut message = rtk_sdk::Compose::new(
+            world.space,
+            thread,
+            Payload::Text(TextPayload {
+                text: "your turn".into(),
+                supersedes: None,
+            }),
+        );
+        message.wake = WakeLevel::Normal;
+        message.wake_targets.insert(carol.principal);
+        let id = endpoint.send(message).await.unwrap();
+        let seq = alice.client.wait_accepted(id, sdk::WAIT).await.unwrap();
+        let dispatch = tokio::time::timeout(sdk::WAIT, async {
+            loop {
+                if let Some(dispatch) = carol.endpoint.next_dispatch().await.unwrap() {
+                    return dispatch;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(dispatch.sender, alice.member.principal);
+        assert_eq!(dispatch.message.seq, seq);
+        assert_eq!(dispatch.level, WakeLevel::Normal);
+        world.close().await;
+    }
 }

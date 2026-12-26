@@ -68,6 +68,15 @@ async fn pair_and(more: usize) -> (Pair, Vec<(Daemon, PrincipalId)>) {
 /// `introduced` they know each other by the broker's own log alone, which `rtk connect` gives a
 /// person as well and whoever posts into a link's box needs.
 async fn paired(calls: &str, more: usize, introduced: bool) -> (Pair, Vec<(Daemon, PrincipalId)>) {
+    transport_pair(calls, more, introduced, None).await
+}
+
+async fn transport_pair(
+    calls: &str,
+    more: usize,
+    introduced: bool,
+    faults: Option<&str>,
+) -> (Pair, Vec<(Daemon, PrincipalId)>) {
     let media = support::binary("rtk-calls", "rtk-calls-media").await;
     support::binary("rtk-calls", "rtk-forwarder").await;
     let env = Env::new(Backend::Sqlite).await.unwrap();
@@ -76,7 +85,9 @@ async fn paired(calls: &str, more: usize, introduced: bool) -> (Pair, Vec<(Daemo
         media.parent().unwrap()
     );
     let configs = vec![config.as_str(); 2 + more];
-    let (mut daemons, broker, remote) = if introduced {
+    let (mut daemons, broker, remote) = if let Some(faults) = faults {
+        provisioned::restricted_team(&env, &configs, faults).await
+    } else if introduced {
         provisioned::team(&env, &configs).await
     } else {
         provisioned::strangers(&env, &configs).await
@@ -920,4 +931,28 @@ async fn a_daemon_off_overnight_goes_on_and_an_older_copy_of_it_is_readmitted() 
     // His fresh leaf opens nothing from before it: had he passed for a device that was merely off,
     // he would have read this.
     assert!(!pair.has(&pair.bob, "written in night 2").await);
+}
+
+/// PRD §5. Same provision, join and two-way conversation with each live binding
+/// as the only one the broker will serve.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn daemons_deliver_over_wss_long_poll_and_events() {
+    for faults in [
+        "broker.block_hello=error",
+        "broker.block_upgrade=error",
+        "broker.block_upgrade=error,broker.block_poll=error",
+    ] {
+        let (pair, _) = transport_pair("", 0, true, Some(faults)).await;
+        pair.bob_joins().await;
+        assert_eq!(
+            pair.alice_says("a question", 71).await,
+            Outcome::DurablyQueued
+        );
+        pair.bob_reads("a question").await;
+        assert_eq!(
+            pair.says(&pair.bob, "an answer", 72).await,
+            Outcome::DurablyQueued
+        );
+        pair.reads(&pair.alice, "an answer").await;
+    }
 }

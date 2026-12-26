@@ -94,6 +94,7 @@ on_both! {
     receipts_for_a_private_space_at_a_peer_find_nothing => receipts_nowhere;
     many_spaces_at_a_stopped_partner_hold_up_no_message_at_home => many_spaces_away;
     a_silent_peer_holds_up_no_other_request_and_no_delivery => silent_peer;
+    a_silent_peer_does_not_hold_a_home_send_in_the_same_https_batch => silent_https;
     a_commit_that_waits_for_a_silent_home_holds_up_no_other_space => silent_home;
     what_a_silent_peer_leaves_open_leaves_room_for_others => room_beside_the_silent;
     requests_for_one_space_at_a_peer_keep_their_order => order_at_a_peer;
@@ -6083,4 +6084,47 @@ async fn old_head_renewed(env: Env) {
         a.stop().await;
     }
     b.stop().await;
+}
+
+/// §5, §18.1. One signed POST contains both the request the partner leaves
+/// unanswered and a send at home. The latter must reach the sequencer now.
+async fn silent_https(env: Env) {
+    let f_org = Org::new(false);
+    let (_, a, mut fake) = with_fake_peer(&env, &f_org, None).await;
+    let (alice_id, bob_id) = (env.org.identity(), env.org.identity());
+    let mut alice = Client::connect(a.addr, &env.ca, &alice_id).await;
+    let mut bob = Https::new(a.addr, &env.ca);
+    bob.establish(&bob_id).await.unwrap();
+    let home = create_space(&mut alice).await;
+    add_members(&mut alice, home, 0, &[&bob_id]).await;
+    let seen = tokio::sync::watch::Sender::new(0);
+    let story = async {
+        let requests = vec![
+            Frame::wrap(1, &read(SpaceId::from_bytes(random16()))).unwrap(),
+            Frame::wrap(2, &message(&bob_id, home, 1, &Spec::text(), b"still here")).unwrap(),
+        ];
+        let reply = bob
+            .authed(
+                "POST",
+                "/v1/frames?live=1",
+                rtk_codec::to_vec(&requests).unwrap(),
+            )
+            .await;
+        assert_eq!(reply.status, 200);
+        let mut answers: Vec<Frame> = rtk_codec::from_slice(&reply.body).unwrap();
+        reaches(&seen, 1).await;
+        while !answers
+            .iter()
+            .any(|frame| frame.corr == 2 && frame.is::<SendAccepted>())
+        {
+            answers = bob.poll(500).await;
+        }
+    };
+    tokio::select! {
+        result = tokio::time::timeout(PROMPT, story) => result.expect("the home send finished before the peer answered"),
+        () = answer_no_request(&mut fake, home, &seen) => {}
+    }
+    alice.close().await;
+    drop(fake);
+    a.stop().await;
 }
