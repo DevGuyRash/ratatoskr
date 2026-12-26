@@ -28,7 +28,7 @@ use rtk_proto::{
     Signed,
 };
 use rtk_sdk::{AuthorityRules, BrokerClient, RejoinRequest, SpaceKind, SpaceState};
-use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, RequestId, Seq, SpaceId, Timestamp};
+use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, RequestId, SpaceId, Timestamp};
 use sdk::{Member, WAIT, close_broker_client, eventually, introduce};
 use std::sync::Arc;
 
