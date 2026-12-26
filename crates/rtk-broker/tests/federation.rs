@@ -4466,20 +4466,26 @@ async fn revocation_priority(env: Env) {
         {
             tokio::task::yield_now().await;
         }
+        // The TLS writer is still blocked. Fill the entire 256-place
+        // end lane before submitting a revocation on the same peer link.
+        // A shared priority queue would now reset that link.
+        let mut handles = BTreeSet::new();
+        for _ in 0..260 {
+            let handle = rtk_types::SecretHandleId::from_bytes(random16());
+            handles.insert(handle);
+            let end = RevokeSubmit {
+                id: RevocationId::from_bytes(random16()),
+                target: RevocationTarget::Secret { space, handle },
+                compromised_since: None,
+                requested_at: now(),
+            };
+            let committed: SecretRevocationAck = open_or_refusal(&alice.call(&end).await).unwrap();
+            assert!(matches!(committed, SecretRevocationAck::Committed { .. }));
+        }
         let ack: AuthorityAck =
             open_or_refusal(&erin.call(&revoke_device(&erin_id, &erin_spare)).await).unwrap();
         assert!(!ack.deduplicated);
-        // Dave is still catching up. A secret end must not wait behind
-        // the backlog, even though it is addressed only to space members.
-        let handle = rtk_types::SecretHandleId::from_bytes(random16());
-        let end = RevokeSubmit {
-            id: RevocationId::from_bytes(random16()),
-            target: RevocationTarget::Secret { space, handle },
-            compromised_since: None,
-            requested_at: now(),
-        };
-        let committed: SecretRevocationAck = open_or_refusal(&alice.call(&end).await).unwrap();
-        assert!(matches!(committed, SecretRevocationAck::Committed { .. }));
+        assert!(a.running.peered(fake.id));
         let mut passed = None;
 
         // Count every flood message on each side of the revocation.
@@ -4493,9 +4499,11 @@ async fn revocation_priority(env: Env) {
                         && let rtk_broker::wire::Notice::SecretRevoked(end) = notice.notice
                     {
                         assert_eq!(
-                            (end.space, end.handle, end.issuer, end.through),
-                            (space, handle, alice_id.principal, None)
+                            (end.space, end.issuer, end.through),
+                            (space, alice_id.principal, None)
                         );
+                        assert!(handles.contains(&end.handle));
+                        assert!(revocation.is_some(), "the authority lane drains first");
                         passed.get_or_insert(received.len());
                     }
                     if let Some(Item::Message(message)) = Item::from_frame(&frame) {
