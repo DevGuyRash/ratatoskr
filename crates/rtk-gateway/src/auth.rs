@@ -798,6 +798,54 @@ impl AuthStore {
             .try_acquire_owned()
             .map_err(|_| Outcome::Overloaded.into())
     }
+    /// Recheck the exact credential after waits, including before dispatch and release.
+    pub(crate) async fn require_grant(
+        &self,
+        auth: &Authenticated,
+        gift: rtk_sdk::SecretGift,
+    ) -> Result<[u8; 32]> {
+        let token = Zeroizing::new(auth.token.to_bytes());
+        let digest = rtk_sdk::services::crypto::sha256(&token);
+        let key = credential_key(&token);
+        let private = self.private.clone();
+        let clock = self.endpoint.clock();
+        let principal = auth.registration.principal;
+        self.compute
+            .submit(move || {
+                private.with_txn(|tx| {
+                    let current = active_record(tx, &key, clock.now())?.registration;
+                    if current.principal != principal
+                        || current.space != gift.space
+                        || !current.gifts.contains(&gift)
+                    {
+                        return Err(StoreError::Refused(Outcome::NotFound));
+                    }
+                    Ok(())
+                })
+            })?
+            .await??;
+        // A file-provisioned credential may have an earlier caveat than its registration.
+        let delegated = self
+            .endpoint
+            .delegate(auth.context(RequestId::from_bytes([0; 16]))?);
+        for thread in &auth.registration.threads {
+            for op in [rtk_sdk::GATEWAY_READ, "send", "claim", "secret.use"] {
+                if delegated
+                    .authorize(OperationRequest {
+                        space: Some(gift.space),
+                        thread: Some(*thread),
+                        ..OperationRequest::new(op, Vec::new())
+                    })
+                    .await
+                    .is_ok()
+                {
+                    return Ok(digest);
+                }
+            }
+        }
+        Err(Outcome::PolicyDenied.into())
+    }
+
     pub async fn authenticate(
         &self,
         method: http::Method,

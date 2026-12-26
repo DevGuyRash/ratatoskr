@@ -2794,27 +2794,7 @@ async fn queue_record(
     name: &str,
     body: Vec<u8>,
 ) -> Result<rtk_sdk::OutboxId> {
-    let position = endpoint.space_position(space).await.map_err(domain)?;
-    let intent = rtk_proto::tagged_digest("ratatoskr.secret.use-ledger-post", &(space, &body))
-        .map_err(domain)?;
-    let key = rtk_types::RequestId::from_bytes(
-        intent[..16]
-            .try_into()
-            .map_err(|_| Error::malformed("use-ledger post key"))?,
-    );
-    endpoint
-        .send_idempotent(
-            rtk_sdk::Compose::new(
-                space,
-                position.main_thread,
-                rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
-                    name: name.into(),
-                    body,
-                }),
-            ),
-            key,
-            intent,
-        )
+    rtk_sdk::secret_driver::queue_record(endpoint, space, name, body)
         .await
         .map_err(domain)
 }

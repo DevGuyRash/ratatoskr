@@ -18,12 +18,7 @@ pub(crate) struct ProviderBudget {
 }
 
 /// Whether `operation` calls a provider that charges for it.
-pub(crate) fn charges(operation: &OperationManifest) -> bool {
-    operation
-        .params
-        .iter()
-        .any(|param| param.name == "reservation_sha256")
-}
+pub(crate) use rtk_sdk::secret_driver::bound::charges;
 
 impl ProviderBudget {
     /// Reserve every input token the conversation of `operation` can hold, and the output that

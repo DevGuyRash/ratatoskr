@@ -250,8 +250,42 @@ pub trait Gate: Sync {
     ) -> impl std::future::Future<Output = Result<rtk_custodian::protocol::GateAnswer>> + Send;
 }
 
+pub mod bound;
+#[cfg(feature = "gateway")]
+mod execution;
 #[cfg(feature = "gateway")]
 mod reception;
+pub mod register;
+
+/// Queue a sealed, idempotent record in the secret's space (§7.11).
+pub async fn queue_record(
+    endpoint: &crate::Endpoint,
+    space: rtk_types::SpaceId,
+    name: &str,
+    body: Vec<u8>,
+) -> Result<crate::OutboxId> {
+    let position = endpoint.space_position(space).await.map_err(domain)?;
+    let intent = rtk_proto::tagged_digest("ratatoskr.secret.use-ledger-post", &(space, &body))
+        .map_err(domain)?;
+    let key =
+        rtk_types::RequestId::from_bytes(intent[..16].try_into().map_err(|_| Outcome::Malformed)?);
+    endpoint
+        .send_idempotent(
+            crate::Compose::new(
+                space,
+                position.main_thread,
+                rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                    name: name.into(),
+                    body,
+                }),
+            ),
+            key,
+            intent,
+        )
+        .await
+        .map_err(domain)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

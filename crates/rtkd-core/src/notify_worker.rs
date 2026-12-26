@@ -569,12 +569,7 @@ impl BoundUse {
         mut parameters: rtk_custodian::adapter::ParamMap,
         content: Option<Vec<u8>>,
     ) -> Self {
-        if let Some(content) = &content {
-            parameters.insert(
-                "content_sha256".into(),
-                Parameter::Text(data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(content))),
-            );
-        }
+        rtk_sdk::secret_driver::bound::sign_content(&mut parameters, content.as_deref());
         Self {
             name,
             parameters,
@@ -744,18 +739,14 @@ impl<G: Gate> SecretUse<G> {
     /// the use itself.
     async fn win_slot(&self, call: &UseCall) -> Result<Option<rtk_custodian::protocol::UseAnswer>> {
         let gate = BridgeGate(self.gate.as_ref());
-        match gate
+        use rtk_sdk::secret_driver::bound::{Preflight, preflight};
+        let answer = gate
             .ask(GateCall::PreflightReserve(Box::new(call.clone())))
-            .await?
-        {
-            // This use's winner, or its bound attempt, is already held in custody.
-            GateAnswer::Done => return Ok(None),
-            GateAnswer::Use(answer) if answer.reserve.is_none() => return Ok(Some(answer)),
-            GateAnswer::Use(_) => {}
-            GateAnswer::Refused(outcome) => {
-                return Err(Error::refused(outcome, "sequenced use preflight"));
-            }
-            _ => return Err(Error::malformed("sequenced use preflight")),
+            .await?;
+        match preflight(answer).map_err(crate::ops::domain)? {
+            Preflight::Admitted => return Ok(None),
+            Preflight::Settled(answer) => return Ok(Some(answer)),
+            Preflight::Reserve => {}
         }
         let runtime = self.context.endpoint()?;
         let client = runtime.sequencer().await?;

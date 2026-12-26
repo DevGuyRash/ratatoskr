@@ -656,17 +656,8 @@ impl Usable {
             return token(&self.policy, &issuer, holder, now);
         };
         let issuer = open_issuer(keys, handle, &self.issuer, root)?;
-        let credential = PolicyCredential::mint_received(
-            self.policy.clone(),
-            me,
-            &issuer,
-            holder,
-            now,
-            token_expiry(&self.policy, now),
-            &mut OsRng,
-        )
-        .map_err(super::custody::domain)?;
-        Ok(credential.token().to_bytes())
+        rtk_sdk::secret_driver::bound::received_token(&self.policy, me, &issuer, holder, now)
+            .map_err(crate::ops::domain)
     }
 
     /// The pass-through grant of the clause `name`, if its creator's controllers gave one.

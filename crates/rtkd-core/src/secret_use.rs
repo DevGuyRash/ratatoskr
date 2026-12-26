@@ -29,18 +29,18 @@ use rtk_api::{
 };
 use rtk_proto::OutcomeStatus;
 use rtk_sdk::{
-    CallResult, EffectOutcome, EffectPermit, EffectRunner, EffectStanding, ExternalDeclaration,
-    ExternalResponse, ExternalSystem, LookupAnswer, RequestSpec,
+    CallResult, EffectOutcome, EffectPermit, EffectRunner, ExternalDeclaration, ExternalResponse,
+    ExternalSystem, LookupAnswer,
 };
 use rtk_secrets::policy::{ContainedForm, Destination, Parameter, UseClause, UseForm};
 use rtk_types::{
-    AttemptId, CustodianClass, DurationMs, EffectClass, EnforcementClass, Generation, HasOutcome,
-    MraClass, Outcome, SecretUseDeniedReason, UseClass,
+    AttemptId, CustodianClass, EffectClass, EnforcementClass, Generation, HasOutcome, MraClass,
+    Outcome, SecretUseDeniedReason, UseClass,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
@@ -353,7 +353,7 @@ fn confirmation(
     if record.payload.is_none() {
         return Ok(Some("secret activation"));
     }
-    if clause.class == UseClass::Mediated(MraClass::Mra4) && record.grant(&clause.name).is_none() {
+    if rtk_sdk::secret_driver::bound::needs_grant(clause, record.grant(&clause.name)) {
         return crate::custody::grant_confirmation(record.proposal).map(Some);
     }
     Ok(None)
@@ -422,10 +422,7 @@ pub(crate) async fn use_secret(
         Err(_) => None,
     };
     let begun = earlier.is_some()
-        && !matches!(
-            runner.standing(input.space, request).await,
-            Ok(EffectStanding::NotDone)
-        );
+        && rtk_sdk::secret_driver::bound::begun(&runner, input.space, request).await;
     let asked = Asked::read(&input, named, &context).await;
     if begun && !matches!(&asked, Ok(asked) if asked.journaled.is_some()) {
         return Err(recorded(&runner, input.space, request).await);
@@ -536,49 +533,22 @@ pub(crate) async fn use_secret(
                 .await
                 .map_err(domain)?
                 .main_thread;
-            let mut spec = RequestSpec {
-                space: record.space,
-                thread: behalf
-                    .as_ref()
-                    .map_or(main, |live| live.journal_thread(main)),
-                op: OPERATION.into(),
-                args: call.arguments.clone(),
-                capability: rtk_proto::CapabilityRef(Vec::new()),
+            let thread = behalf
+                .as_ref()
+                .map_or(main, |live| live.journal_thread(main));
+            rtk_sdk::secret_driver::bound::submit(
+                endpoint.endpoint(),
+                endpoint.principal(),
+                delegated,
+                record.space,
+                thread,
+                request,
                 deadline,
-                parent: None,
-                audience: rtk_proto::Audience::Principals(BTreeSet::from([endpoint.principal()])),
-                wake: rtk_types::WakeLevel::None,
-                wake_targets: BTreeSet::new(),
-            };
-            let submitted = match delegated {
-                Some(delegated) => {
-                    delegated
-                        .request_idempotent(request, spec, call.intent)
-                        .await
-                }
-                None => {
-                    spec.capability = endpoint
-                        .endpoint()
-                        .request_capability(
-                            record.space,
-                            OPERATION.into(),
-                            deadline
-                                .saturating_since(now)
-                                .min(rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME),
-                        )
-                        .await
-                        .map_err(|error| {
-                            Error::refused(error.outcome(), "secret effect capability")
-                        })?;
-                    endpoint
-                        .endpoint()
-                        .request_with_id_idempotent(spec, Some(request), request, call.intent)
-                        .await
-                }
-            };
-            submitted
-                .map_err(|error| Error::refused(error.outcome(), "secret effect request"))?
-                .0
+                call.arguments.clone(),
+                call.intent,
+            )
+            .await
+            .map_err(|error| Error::refused(error.outcome(), "secret effect request"))?
         }
     };
     client
@@ -731,12 +701,7 @@ impl<'a> Journaled<'a> {
 }
 impl ExternalSystem for Journaled<'_> {
     fn declaration(&self) -> ExternalDeclaration {
-        ExternalDeclaration {
-            durable_external_keys: false,
-            external_lookup: false,
-            external_retention: DurationMs::ZERO,
-            duplicate_tolerant: false,
-        }
+        rtk_sdk::secret_driver::bound::declaration()
     }
     fn target(&self) -> &str {
         &self.target
