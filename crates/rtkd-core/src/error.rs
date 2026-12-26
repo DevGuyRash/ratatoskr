@@ -22,27 +22,10 @@ pub enum Error {
     #[error("{outcome}: {reason}")]
     Explained { outcome: Outcome, reason: String },
     #[error("I/O: {0}")]
-    Io(#[source] std::io::Error),
+    Io(#[from] std::io::Error),
     #[error("IPC: {0}")]
     Ipc(#[from] rtk_ipc::IpcError),
 }
-// Temporary diagnostic for the Windows system installation trial. Never log the
-// error text or any runtime path. Keep the public outcome and reason unchanged.
-impl From<std::io::Error> for Error {
-    #[track_caller]
-    fn from(error: std::io::Error) -> Self {
-        #[cfg(all(windows, debug_assertions))]
-        {
-            let site = std::panic::Location::caller();
-            let source = std::path::Path::new(site.file())
-                .file_name()
-                .and_then(std::ffi::OsStr::to_str);
-            tracing::warn!(target: "rtk_service", source, line = site.line(), kind = ?error.kind(), os = error.raw_os_error(), "daemon I/O failure");
-        }
-        Self::Io(error)
-    }
-}
-
 impl Error {
     pub fn refused(outcome: Outcome, context: &'static str) -> Self {
         Self::Refused { outcome, context }
