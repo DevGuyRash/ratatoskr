@@ -6938,11 +6938,8 @@ async fn fanout_task<P, J>(
                     Ok(item) => Arc::new(item),
                     Err(error) => {
                         tracing::warn!(%space, %error, "fan-out signing failed; subscribers catch up");
-                        for (_, subscriber) in subscribers.values() {
-                            subscriber
-                                .lagged
-                                .store(true, std::sync::atomic::Ordering::Release);
-                        }
+                        rtk_env::failpoints::rendezvous("broker.sign_failed").await;
+                        subscribers.retain(|_, (_, subscriber)| subscriber.cursor());
                         drained.fetch_add(1, Ordering::AcqRel);
                         continue;
                     }
@@ -6970,6 +6967,7 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    rtk_env::failpoint!("broker.sign_item").map_err(|_| BrokerError::Failed("fan-out signing"))?;
     let record = Arc::new(committed.record);
     let keys = shared.keys.clone();
     let job_record = record.clone();

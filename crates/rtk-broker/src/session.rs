@@ -1228,7 +1228,12 @@ impl Session {
     /// limit or unavailable standing left buffered.
     pub(crate) async fn delivery_pending(&self) -> bool {
         let outbox = self.outbox.lock().await;
-        !outbox.ready.is_empty() || outbox.catching_up()
+        let pending = !outbox.ready.is_empty() || outbox.catching_up();
+        if !pending && !outbox.spaces.is_empty() {
+            drop(outbox);
+            rtk_env::failpoints::rendezvous("broker.subscriber_idle").await;
+        }
+        pending
     }
 
     /// Wait for the next live item (cancellation-safe: nothing is taken from the channel unless
