@@ -2294,6 +2294,24 @@ async fn rotated_key(backend: common::Backend, interrupt: bool) {
         view.handle.decode().unwrap().display_name(),
         "rotated active policy"
     );
+    // List still reads the old generation from custody until the next use.
+    // It must pair the new public key with the same policy as get.
+    let listed = completed(
+        fixture
+            .daemon
+            .call::<ops::SecretList>(&PageRequest {
+                space: Some(fixture.up.solo.space),
+                cursor: None,
+                limit: 10,
+            })
+            .await,
+    );
+    assert_eq!(listed.items.len(), 1);
+    assert_eq!(listed.items[0].public_key, view.public_key);
+    assert_eq!(
+        listed.items[0].handle.decode().unwrap().display_name(),
+        "rotated active policy"
+    );
     let (signed, signature) = sign_jwt(&fixture, handle).await;
     second
         .verify(signed.as_bytes(), &signature)

@@ -758,7 +758,7 @@ pub enum GateAnswer {
     /// A reservation signed by this custodian, to publish in the creating space.
     ReserveProposal(Signed<rtk_secrets::sealed_register::SpendProposal>),
     /// Current metadata only.
-    Inventory(Vec<SecretHandle>),
+    Inventory(Vec<(SecretHandle, Generation)>),
     AdapterClasses(Vec<Option<(rtk_types::UseClass, rtk_types::EffectClass)>>),
     /// The handle a delivered secret shows.
     Accepted(SecretHandle),
