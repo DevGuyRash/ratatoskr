@@ -85,7 +85,15 @@ rtk request get --args '{"space":"SPACE","request":"REQUEST"}'
 
 Repeat the last read until `result.message.content.output`, a terminal outcome or the deadline. Bob can instead use `claim release` with his claim arguments and generation. After `declined-by-executor` another target can claim without specifying generation. `no-willing-executor` ends the wait. Check the answer before using `accept` with evidence. A result alone leaves `status.accepted` false.
 
-For approval, `approve` decides an existing proposal. There is no general ask command. For an egress webhook or bridge, start with `webhook register` or `bridge attach` without approval. Another human with `approval:sign` uses `approval list`, prepares a decision with `approval propose` and confirms on their own device. Repeat the original command with `approval` set to the original proposal ID.
+**If work needs approval, pause before acting.** In a team with another eligible approver, bob runs `approval_status` with the saved IDs. Check the operation, threshold, approvers and `ask.audience` before sharing the arguments. Replace ASK with the complete returned `ask` object. On `cas-conflict` review a fresh preview. On `durably-queued` poll status instead of sending again.
+
+```sh
+rtk --agent bob approval status --args '{"space":"SPACE","request":"REQUEST"}'
+rtk --agent bob approval ask --args 'ASK'
+rtk --agent bob approval status --args '{"space":"SPACE","request":"REQUEST"}'
+```
+
+If `ceremony_required` is false, an eligible approver reads the question in the inbox and uses `approval decide` with its full message reference and decision `approve` or `reject`. For a human decision use `approval list`, then `approval propose` or `approval reject` and confirm on a separate device. Bob polls the last command for `questions` and signed `answers`. Only the executor checks whether they count. Recheck the lease before resuming. For a standing webhook or bridge approval repeat the original registration or attachment with `approval` set to its proposal ID.
 
 After a restart, reopen the same state and agent. Check `daemon status`, follow saved joins and work with `request get`, and inspect history before retrying a send. Check `claim.device`, generation and expiry and renew the same generation before continuing. Stop if fenced. Check `rtk reconcile` and `not_established` for uncertainty. A timeout leaves the effect unknown. Never repeat an unknown external effect just because a result is missing.
 
