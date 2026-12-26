@@ -484,6 +484,81 @@ fn policy_for_token(
     )
 }
 
+/// Cancel only the caller, while the single blocking worker is waiting
+/// for SQLite's writer. The next operation sees the committed head.
+#[test]
+fn cancelled_import_publishes_before_another_handle_writes() {
+    use std::time::Duration;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let env = Env::new();
+            let custodian = env.open().await;
+            let creator = Creator::new(1);
+            let key = custodian.identity().custodian_key;
+            let first = policy_for_token(&creator, key, env.now());
+            let second = policy_for_token(&creator, key, env.now());
+            let writer = rusqlite::Connection::open(env.db()).unwrap();
+            writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let value = Zeroizing::new(bearer());
+            let request =
+                creator.request(&first, IngestOrigin::Import, key, value.len(), env.now());
+            let service = custodian.clone();
+            let context = creator.context();
+            let upload = tokio::spawn(async move { service.put(&context, request, value).await });
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    tokio::task::yield_now().await;
+                    if futures::poll!(Box::pin(custodian.halted())).is_pending() {
+                        break;
+                    }
+                    assert!(!upload.is_finished());
+                }
+            })
+            .await
+            .expect("import acquired the commit lock");
+            tokio::task::yield_now().await;
+            let mut behind = tokio::task::spawn_blocking(|| ());
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), &mut behind)
+                    .await
+                    .is_err()
+            );
+            upload.abort();
+            assert!(upload.await.unwrap_err().is_cancelled());
+            writer.execute_batch("ROLLBACK").unwrap();
+            behind.await.unwrap();
+            import(&custodian, &creator, &second, &bearer(), env.now()).await;
+            assert!(custodian.halted().await.is_none());
+            assert_eq!(
+                custodian
+                    .explain(second.handle)
+                    .await
+                    .unwrap()
+                    .handle
+                    .budget_remaining(),
+                Some(5)
+            );
+            let device = device_key();
+            let confirmation = creator.confirm(&device, first.handle, first.generation, env.now());
+            assert!(matches!(
+                custodian
+                    .activate(
+                        &creator.context(),
+                        first.handle,
+                        &confirmation,
+                        &device.verifying_key(),
+                        &[]
+                    )
+                    .await,
+                IngestAnswer::Sealed { .. }
+            ));
+        });
+}
+
 /// SEC-7.11-REGISTER: the same value stored again joins the lineage it has (CI-3′), whatever its new
 /// policy proposes and however it arrives, and every handle of it is usable on that one budget.
 #[tokio::test]

@@ -68,7 +68,8 @@ pub(crate) struct Inner {
     pub keys: Arc<CustodianKeys>,
     key_store: Arc<dyn KeyStore>,
     pub store: Store,
-    pub durable: tokio::sync::Mutex<Durable>,
+    pub durable: Arc<tokio::sync::Mutex<Durable>>,
+    commits: Mutex<tokio::task::JoinSet<()>>,
     pub clock: Arc<dyn Clock>,
     pub network: Option<crate::net::NetworkConfig>,
     pub compute: Arc<ComputePool>,
@@ -210,7 +211,8 @@ impl Custodian {
                     keys: Arc::new(keys),
                     key_store: counter_store,
                     store,
-                    durable: tokio::sync::Mutex::new(durable),
+                    durable: Arc::new(tokio::sync::Mutex::new(durable)),
+                    commits: Mutex::new(tokio::task::JoinSet::new()),
                     clock,
                     network,
                     compute,
@@ -264,7 +266,8 @@ impl Custodian {
             keys: Arc::new(keys),
             key_store: counter_store,
             store,
-            durable: tokio::sync::Mutex::new(durable),
+            durable: Arc::new(tokio::sync::Mutex::new(durable)),
+            commits: Mutex::new(tokio::task::JoinSet::new()),
             clock,
             network,
             compute,
@@ -635,15 +638,37 @@ impl Custodian {
         out
     }
 
-    /// Commit staged changes against `durable` (the commit lock is held by the caller): the head
-    /// records the next counter value, and only after the store has it does the key store's
-    /// monotonic counter advance to it.
-    pub(crate) async fn commit_changes(
+    /// Once the write starts, the lock belongs to the task that will also
+    /// publish its result. A disconnected client only drops the receiver.
+    /// The lock admits one commit at a time. False asks for a fresh decision.
+    async fn commit_changes(
         &self,
-        durable: &mut Durable,
+        mut durable: tokio::sync::OwnedMutexGuard<Durable>,
         changes: Changes,
-    ) -> Result<()> {
-        self.commit_with(durable, changes, None).await
+    ) -> Result<bool> {
+        if changes.is_empty() {
+            return Ok(true);
+        }
+        let (send, receive) = tokio::sync::oneshot::channel();
+        {
+            let mut commits = self
+                .inner
+                .commits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while commits.try_join_next().is_some() {}
+            let owner = self.clone();
+            commits.spawn(async move {
+                let result = match owner.commit_with(&mut durable, changes, None).await {
+                    Err(error) if owner.retry_head(&mut durable, &error) => Ok(false),
+                    committed => committed.map(|()| true),
+                };
+                let _ = send.send(result);
+            });
+        }
+        receive
+            .await
+            .map_err(|_| Error::unknown("custodian commit task"))?
     }
 
     /// [`Self::commit_changes`], replacing the wrapped key seeds in the same store transaction
@@ -695,8 +720,8 @@ impl Custodian {
         &self,
         mut decide: impl FnMut(&mut Txn<'_>, &Durable) -> Result<T>,
     ) -> Result<T> {
-        let mut durable = self.inner.durable.lock().await;
         for _ in 0..64 {
+            let mut durable = self.inner.durable.clone().lock_owned().await;
             self.refresh_deployment(&mut durable).await?;
             if let Some(outcome) = &durable.halted {
                 return Err(Error::new(outcome.clone(), "custodian halted"));
@@ -706,12 +731,8 @@ impl Custodian {
                 let result = decide(&mut txn, &durable);
                 (result, txn.finish())
             };
-            match self.commit_changes(&mut durable, changes).await {
-                Err(error) if self.retry_head(&mut durable, &error) => continue,
-                committed => {
-                    committed?;
-                    return result;
-                }
+            if self.commit_changes(durable, changes).await? {
+                return result;
             }
         }
         Err(Error::new(
@@ -736,8 +757,8 @@ impl Custodian {
             )>,
         ) -> Result<T>,
     ) -> Result<T> {
-        let mut durable = self.inner.durable.lock().await;
         for _ in 0..64 {
+            let mut durable = self.inner.durable.clone().lock_owned().await;
             self.refresh_deployment(&mut durable).await?;
             if let Some(outcome) = &durable.halted {
                 return Err(Error::new(outcome.clone(), "custodian halted"));
@@ -757,12 +778,8 @@ impl Custodian {
                 let result = decide(&mut txn, &durable, &mut grants);
                 (result, txn.finish())
             };
-            match self.commit_changes(&mut durable, changes).await {
-                Err(error) if self.retry_head(&mut durable, &error) => continue,
-                committed => {
-                    committed?;
-                    return result;
-                }
+            if self.commit_changes(durable, changes).await? {
+                return result;
             }
         }
         Err(Error::new(
