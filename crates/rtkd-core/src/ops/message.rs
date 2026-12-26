@@ -469,20 +469,37 @@ pub(super) async fn dispatch(
                 crate::secret_ends::burning(&context, &endpoint, input.message).await?;
             let client = endpoint.sequencer().await?;
             let accepted = client.burn(signed).await.map_err(domain)?;
+            // The burn has committed. A failed read cannot turn it into a refusal or grant
+            // access to ledger entries the caller could not read before the burn.
+            let missing = super::security::synchronize(&endpoint, &[input.message.space]).await;
+            let disclosures = endpoint
+                .endpoint()
+                .message_disclosures(input.message)
+                .await
+                .ok()
+                .map(|mut answer| {
+                    answer.limits.extend(missing);
+                    answer
+                });
             if let Some(gift) = unconfirmed {
                 return crate::api::reported(
                     operation,
                     Outcome::DurablyQueued,
                     None,
                     Some(&format!(
-                        "The message is burned, and the secret it gave is over on this device. {}",
-                        crate::secret_ends::unconfirmed(&gift)
+                        "The message is burned, and the secret it gave is over on this device. {}\n{}",
+                        crate::secret_ends::unconfirmed(&gift),
+                        disclosures
+                            .as_ref()
+                            .map(|d| d.summary())
+                            .unwrap_or_else(|| "Disclosure history unavailable.".into())
                     )),
                 );
             }
             crate::api::completed(
                 operation,
                 rtk_api::dto::BurnResult {
+                    disclosures,
                     generation: accepted.statement.generation,
                     seq: accepted.statement.seq,
                     #[cfg(feature = "notify")]

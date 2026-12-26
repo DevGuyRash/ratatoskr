@@ -71,7 +71,7 @@ async fn operator_changes_need_exact_logged_statements_and_cannot_erase_adverse_
         join_request_retention: "none".into(),
         call_metadata_retention: "none".into(),
         roles: [OperatorRole::Custodian].into(),
-        at_rest_encryption: "operator declared".into(),
+        at_rest_encryption: "volume encryption".into(),
         backup_retention_ms: None,
         legal_demand_policy: "published policy".into(),
         transparency_report_cadence: "quarterly".into(),
@@ -107,6 +107,15 @@ async fn operator_changes_need_exact_logged_statements_and_cannot_erase_adverse_
             .is_empty()
     );
     alice.endpoint.monitor_operator(first).await.unwrap();
+    let facts = alice
+        .endpoint
+        .space_inventories(space)
+        .await
+        .unwrap()
+        .operator_statements
+        .join(" ");
+    assert!(facts.contains("encryption at rest: volume encryption"));
+    assert!(facts.contains("backup retention after deletion: unknown"));
     assert!(
         alice
             .endpoint

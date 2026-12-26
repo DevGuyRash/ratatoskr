@@ -196,15 +196,15 @@ impl Endpoint {
     /// Every ledger entry of `message`'s space that took the message out of the group: the
     /// message itself, a range of its thread that includes it, or the whole space (§7.10).
     pub async fn message_disclosures(&self, message: MessageRef) -> Result<DisclosureAnswer> {
-        self.message_trace(message).await?;
         self.run(move |ctx| {
-            let held = crate::receive::held(ctx.tx, message)?;
+            let held = crate::diagnostics::readable_message(ctx, message)?;
             let thread = held.header.statement.thread;
             let (ledger, _) = crate::label_state::ledger(ctx.tx, message.space)?;
-            let ids: Vec<_> = ledger
-                .entries()
-                .map(|entry| entry.intent())
-                .filter(|intent| match &intent.object {
+            let mut paths = Vec::new();
+            let mut entries = Vec::new();
+            for entry in ledger.entries() {
+                let intent = entry.intent();
+                let applies = match &intent.object {
                     rtk_proto::DisclosedObject::Message(target) => *target == message,
                     rtk_proto::DisclosedObject::ThreadRange {
                         thread: range,
@@ -212,28 +212,37 @@ impl Endpoint {
                         to,
                     } => *range == thread && (*from..=*to).contains(&message.seq),
                     rtk_proto::DisclosedObject::Space => true,
-                })
-                .map(|intent| intent.ledger_id)
-                .collect();
-            let entries = ids
-                .into_iter()
-                .map(|id| {
-                    ledger
-                        .visible_entry(
-                            id,
-                            rtk_labels::ledger::DisclosureAccess {
-                                member: true,
-                                object_visible: true,
-                                inspect_disclosure: false,
-                            },
-                        )
-                        .map_err(|error| SdkError::Outcome(error.outcome()))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            Ok(DisclosureAnswer::new(
-                &entries,
-                ledger.broker_observation_views(),
-            ))
+                };
+                if !applies {
+                    continue;
+                }
+                let access = rtk_labels::ledger::DisclosureAccess {
+                    member: true,
+                    object_visible: true,
+                    inspect_disclosure: false,
+                };
+                let view = ledger
+                    .visible_entry(intent.ledger_id, access)
+                    .map_err(|error| SdkError::Outcome(error.outcome()))?;
+                entries.push(view);
+                if entry.counts_as_exposure() {
+                    paths.push(&intent.path);
+                }
+            }
+            let mut answer = DisclosureAnswer::new(&entries, ledger.broker_observation_views());
+            answer
+                .limits
+                .extend(crate::operator_labels::storage_facts(ctx, message.space)?);
+            answer.limits.push(
+                "A burn cannot recall these copies if made. Other exposures may be unknown.".into(),
+            );
+            let limits = rtk_retention::limits::applicable(
+                &held.header.statement.kind,
+                crate::burn::quoted(ctx.tx, message)?,
+                paths,
+            );
+            answer.limits.extend(limits.into_iter().map(str::to_owned));
+            Ok(answer)
         })
         .await
     }
@@ -302,10 +311,11 @@ impl Endpoint {
 
     /// What burning `message` now would do, and which requests it is evidence for (§8.3, §8.4).
     pub async fn burn_consequences(&self, message: MessageRef) -> Result<BurnAnswer> {
-        self.message_trace(message).await?;
+        let disclosures = self.message_disclosures(message).await?;
         self.run(move |ctx| {
             let outcome = crate::receive::verdict(crate::ops::check_burn(ctx, message))?.err();
             Ok(BurnAnswer {
+                disclosures: Some(disclosures),
                 permitted: outcome.is_none(),
                 outcome,
                 evidence_lost: crate::acceptance::evidence_in(ctx, message)?,

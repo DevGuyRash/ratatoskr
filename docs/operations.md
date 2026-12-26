@@ -26,6 +26,8 @@ sudo -u ratatoskr rtkd server init --dir /srv/ratatoskr/server --domain example.
 
 `--domain` is your organization's name, and the part after `@` in your members' names. `--address` is where members reach the server, with `:PORT` unless it is 443. The last three options are what every member can read about you. The directory's name has at most 80 bytes.
 
+What encrypts the server’s metadata on disk? Add `--at-rest-encryption 'LUKS2'` if that is what you use, or `--at-rest-encryption none` if you use no encryption. How long can a deleted message survive in backups? Add `--backup-retention-days 14` for two weeks or use 0 for no backups. Omit either answer if unknown. Members see the signed declaration in `rtk security readers`. To change it, edit `at_rest_encryption` or `backup_retention_days` under `[operator]` in `broker/broker.toml` and restart.
+
 `init` makes everything and starts nothing. It prints the fingerprint of the connection file, which you need below. Then let systemd run the server. Put this in `/etc/systemd/system/ratatoskr.service`:
 
 ```ini
@@ -310,10 +312,10 @@ A server can go on after its disk or its whole machine is gone, if you decided s
 **Set it up.** You need a bucket with versioning and object lock. What to write and which rights the credential needs is in [the broker's README](../crates/rtk-broker/README.md#journals-in-an-object-store). Put the `[journal.object_store]` tables into a file, here `journals.toml`, and the store's credential into a file only you can read. Then:
 
 ```sh
-sudo -u ratatoskr rtkd server init --journals journals.toml …      # and the rest as in step 1
+sudo -u ratatoskr rtkd server init --journals journals.toml --backup-retention-days 30 …      # and the rest as in step 1
 ```
 
-This is decided once: journals do not move into a store later. `init` copies the credential to `broker/object-store.credentials`; remove the file you made. To change the credential, write a new file with mode 0600 and rename it over that one. No restart is needed.
+Replace 30 with your actual upper bound. The object lock must cover at least seven more days. This is decided once: journals do not move into a store later. `init` copies the credential to `broker/object-store.credentials`; remove the file you made. To change the credential, write a new file with mode 0600 and rename it over that one. No restart is needed.
 
 Then [add two independent witnesses](#add-independent-witnesses). The store is somebody else's computer. It cannot change or invent anything without being noticed, but it could leave out the newest entries, and only what the witnesses signed shows that.
 

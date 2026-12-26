@@ -1013,6 +1013,9 @@ pub struct BurnRequest {
 /// the latest.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BurnResult {
+    /// The message's disclosure ledger and limits of deletion, when readable here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disclosures: Option<rtk_labels::ux::DisclosureAnswer>,
     #[schemars(with = "Via<Generation>")]
     pub generation: Generation,
     #[schemars(with = "Via<Seq>")]

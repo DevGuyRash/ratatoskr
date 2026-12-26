@@ -171,6 +171,14 @@ pub(crate) fn track_quote(tx: &Tx<'_>, reply: MessageRef, body: &SealedBody) -> 
     Ok(())
 }
 
+/// A reply once carried an excerpt of this message, even if already redacted here.
+pub(crate) fn quoted(tx: &Tx<'_>, target: MessageRef) -> Result<bool> {
+    Ok(tx
+        .scan_after::<QuoteEntry>(kind::QUOTE, &seq_key(target.space, target.seq), None, 1)?
+        .iter()
+        .any(|(_, (_, quoted, _))| *quoted == target))
+}
+
 /// The target burned: every quoting reply held here loses its excerpt.
 pub(crate) fn redact_quotes_of(tx: &Tx<'_>, target: MessageRef) -> Result<()> {
     let prefix = seq_key(target.space, target.seq);
