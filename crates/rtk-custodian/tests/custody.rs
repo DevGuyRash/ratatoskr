@@ -957,6 +957,39 @@ async fn an_s1_envelope_opens_only_at_the_final_custodian_with_its_policy_intact
     assert_eq!(handle.budget_remaining(), Some(5));
 }
 
+#[tokio::test]
+async fn the_giver_is_told_before_staging_a_value_too_weak_for_the_ceiling() {
+    let (source, target) = (Env::new(), Env::new());
+    let giver = source.open().await;
+    giver.vouch_for_recipients();
+    let key = target.open().await.identity().custodian_key;
+    let creator = Creator::new(1);
+    let mut policy = policy_for_token(&creator, key, source.now());
+    policy.q_l = Some(16);
+    let put = async |value: Vec<u8>| {
+        let request = creator.request(
+            &policy,
+            IngestOrigin::ImportFromDevice,
+            key,
+            value.len(),
+            source.now(),
+        );
+        giver
+            .put(&creator.context(), request, Zeroizing::new(value))
+            .await
+    };
+    assert!(matches!(
+        put(vec![b'a'; 32]).await,
+        IngestAnswer::Refused(Outcome::BoundViolated {
+            parameter: rtk_types::Param::QL
+        })
+    ));
+    assert!(matches!(
+        put(bearer()).await,
+        IngestAnswer::PendingActivation { .. }
+    ));
+}
+
 /// SEC-7.11-IMPORT-FROM-DEVICE: a human device seals the value straight to the agent's
 /// custodian; that custodian registers it and makes it usable only after the creator's
 /// activation ceremony, keeping the creator's lineage.
