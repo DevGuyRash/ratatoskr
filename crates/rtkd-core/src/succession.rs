@@ -129,10 +129,25 @@ pub async fn appointment(config: &Path, encoded: &str) -> Result<serde_json::Val
     };
     let bytes = BASE64.decode(encoded.as_bytes()).map_err(|_| invalid())?;
     let certificate = rtk_codec::from_slice(&bytes).map_err(|_| invalid())?;
-    let plan = rtk_broker::check_fresh_appointment(&config, certificate)
+    let (plan, work) = rtk_broker::check_fresh_appointment(&config, certificate)
         .await
         .map_err(refusal)?;
+    let actions: Vec<_> = work
+        .statement
+        .attempts
+        .iter()
+        .map(|item| {
+            serde_json::json!({
+                "space":plan.statement.space, "request":item.request, "attempt":item.attempt,
+                "class":item.class, "recorded":item.recorded, "resolution":item.resolution,
+                "review":if item.class == rtk_types::EffectClass::E3 { "outcome-unknown" }
+                    else { "Check with the original executor. Do not repeat the action." }
+            })
+        })
+        .collect();
+    let encoded = BASE64.encode(&rtk_codec::to_vec(&work).map_err(|_| invalid())?);
     Ok(serde_json::json!({
+        "work":encoded, "actions":actions,
         "space":plan.statement.space, "destination":plan.destination, "members":plan.members, "left_out":plan.left_out,
         "through":plan.statement.anchor.seq, "end":plan.end, "fork":plan.fork,
         "generation":plan.statement.generation, "installed":false,

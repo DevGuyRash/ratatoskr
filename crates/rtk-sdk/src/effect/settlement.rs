@@ -844,3 +844,149 @@ fn recorded_response(
         _ => Err(Outcome::PolicyDenied.into()),
     }
 }
+
+/// A recovery observation never authorizes a retry, closes an original
+/// claim, spends an approval or advances the evidence journal.
+const OBSERVED: &str = "fresh-original-done";
+
+impl EffectRunner {
+    /// Resolve the catalog entry locally. Nothing in an operator handover
+    /// specifies the service, arguments, original key or lookup URL.
+    pub async fn original_operation(&self, space: SpaceId, request: RequestId) -> Result<String> {
+        Ok(self.request_record(space, request).await?.op)
+    }
+
+    /// PRD §§10.3, 18.4. A read by the original key only. A missing
+    /// receipt (including expiry of the provider's record) proves nothing.
+    pub async fn check_original(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+        work: Signed<rtk_broker::succession::fresh::Work>,
+        contract: Option<(&str, &str, DurationMs)>,
+        lookup: impl AsyncFnOnce(&EffectPermit) -> Option<Shown>,
+    ) -> Result<bool> {
+        let _guard = self.lock(space, request).await;
+        let (plan, certificate) = self.endpoint.appointed_space(space).await?;
+        let proposal = &certificate.offer.statement.proposal;
+        let proof = work.verify(&proposal.successor)?;
+        if proof.appointment != plan.statement.anchor.hash || proof.head != proposal.evidence {
+            return Err(Outcome::Fenced.into());
+        }
+        let Some(item) = proof.attempts.iter().rev().find(|a| a.request == request) else {
+            return Ok(false);
+        };
+        // No point-in-time evidence head has placed an E3 attempt before
+        // this anchor. Its original evidence survives, its status is unknown.
+        if item.class != EffectClass::E2 || item.executor != self.endpoint.device() {
+            return Ok(false);
+        }
+        let Some(log) = self.held_log(space, request).await? else {
+            return Ok(false);
+        };
+        let Some(record) = &log.record else {
+            return Ok(false);
+        };
+        if !log.record_acked
+            || log.evidence_gap
+            || log.effect != item.effect
+            || !item
+                .matches(record)
+                .map_err(|_| SdkError::Outcome(Outcome::HeaderMismatch))?
+            || !log.attempts.iter().all(|attempt| {
+                proof.attempts.iter().any(|other| {
+                    other.request == request
+                        && other.effect == log.effect
+                        && other.attempt == *attempt
+                })
+            })
+        {
+            return Ok(false);
+        }
+        let (attempt, digest, revision) = (item.attempt, item.digest, log.revision);
+        let key = crate::evidence::outcome_key(space, attempt);
+        let check = key.clone();
+        let signed = record.clone();
+        let (allowed, observed) = self
+            .endpoint
+            .run(move |ctx| {
+                verify_stored_attempt(ctx, &signed)?;
+                let allowed = holds_reconcile(ctx, space)?
+                    && !crate::rejoin::resync_held(ctx.tx, space)?
+                    && !contradicts(ctx, space, request, attempt)?;
+                Ok((
+                    allowed,
+                    ctx.tx.get::<[u8; 32]>(OBSERVED, &check)? == Some(digest),
+                ))
+            })
+            .await?;
+        if !allowed
+            || item.resolution.is_some()
+            || item.recorded.is_some_and(|r| r != OutcomeStatus::Unknown)
+        {
+            return Ok(false);
+        }
+        if observed {
+            return Ok(true);
+        }
+        let (Some((name, prefix, retention)), Some(original)) = (contract, log.extension.as_ref())
+        else {
+            return Ok(false);
+        };
+        let held = self.request_record(space, request).await?;
+        if held.op != name
+            || held.history_only
+            || held.result.is_some()
+            || original.shown.is_some()
+            || log.call_started != Some(attempt)
+            || log.not_sent == Some(attempt)
+        {
+            return Ok(false);
+        }
+        let configured = ExtensionLookup::new(prefix, retention, original.destination);
+        if configured.target() != original.target() {
+            return Ok(false);
+        }
+        let Some(permit) = self.permit_by_key(&log, attempt).await? else {
+            return Ok(false);
+        };
+        let effect_key = self.effect_key(space, request).await?;
+        let args = self.args(space, request).await?;
+        if permit.ext_key != ExtKey(rtk_crypto::ext_key(&effect_key, &item.effect, item.epoch))
+            || record.statement.args_commitment.0
+                != rtk_crypto::args_commitment(
+                    &effect_key,
+                    &held.op,
+                    args.as_slice(),
+                    &configured.target(),
+                    &item.effect,
+                )?
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let Some(shown) = lookup(&permit).await else {
+            return Ok(false);
+        };
+        if shown.resolution != Resolution::ConfirmedDone || shown.response.is_none() {
+            return Ok(false);
+        }
+        // Save only the positive observation against the old attempt. A
+        // lost reply can repeat a read but cannot repeat the action.
+        if self.endpoint.appointed_space(space).await?.0 != plan {
+            return Err(Outcome::Fenced.into());
+        }
+        self.endpoint
+            .run_changed(move |ctx| {
+                if read_log(ctx, &log_key(space, request))?.is_none_or(|l| l.revision != revision)
+                    || !holds_reconcile(ctx, space)?
+                    || contradicts(ctx, space, request, attempt)?
+                {
+                    return Ok(false);
+                }
+                ctx.tx.put(OBSERVED, &key, &digest)?;
+                ctx.next_generation()?;
+                Ok(true)
+            })
+            .await
+    }
+}

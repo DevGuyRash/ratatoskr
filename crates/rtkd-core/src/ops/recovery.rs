@@ -325,6 +325,55 @@ async fn recover(
                 },
             )
         }
+        SpaceRecoverRequest::Reconcile {
+            space,
+            request,
+            work,
+        } => {
+            runtime.require_succession_route()?;
+            let work = parse(
+                &work,
+                "Ask the new operator for the signed work report for this appointment.",
+            )?;
+            let runner = rtk_sdk::EffectRunner::new(endpoint.clone());
+            let name = runner
+                .original_operation(space, request)
+                .await
+                .map_err(domain)?;
+            let extensions = runtime.extensions().ok();
+            let entry = extensions.and_then(|e| e.e2_operation(&name));
+            let contract = entry.and_then(|op| {
+                Some((
+                    name.as_str(),
+                    op.outcome_lookup.as_deref()?,
+                    op.external_retention?,
+                ))
+            });
+            let done = runner
+                .check_original(space, request, work, contract, async |permit| {
+                    extensions?.looked_up(entry?, permit, false).await
+                })
+                .await
+                .map_err(fresh_error)?;
+            if !done {
+                return crate::api::reported(
+                    operation,
+                    Outcome::OutcomeUnknown { reason: None },
+                    None,
+                    Some(
+                        "Keep the original record. Ask the original executor and the outside service for proof of what happened. Do not repeat the action. An unplaced E3 action stays unknown.",
+                    ),
+                );
+            }
+            crate::api::completed(
+                operation,
+                SpaceRecoverResult {
+                    space,
+                    proposal: None,
+                    handovers: vec![],
+                },
+            )
+        }
         SpaceRecoverRequest::Assemble {
             certificate,
             agreements,

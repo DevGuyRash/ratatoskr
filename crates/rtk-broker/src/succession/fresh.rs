@@ -345,3 +345,133 @@ pub fn checkpoint_digest(at: &rtk_proto::Checkpoint) -> BrokerResult<[u8; 32]> {
         ),
     )?)
 }
+
+/// The replacement's reading of the original execution journal. Its head is
+/// already covered by the quorum. No arguments, approval material or keys
+/// travel with this report. A message position cannot date an attempt.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Work {
+    pub appointment: [u8; 32],
+    pub head: rtk_proto::JournalHead,
+    pub attempts: Vec<OriginalAttempt>,
+}
+
+impl Statement for Work {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.succession.work/1", KeyClass::Broker)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OriginalAttempt {
+    pub request: rtk_types::RequestId,
+    pub effect: rtk_types::EffectId,
+    pub attempt: rtk_types::AttemptId,
+    pub class: rtk_types::EffectClass,
+    pub executor: DeviceId,
+    pub digest: [u8; 32],
+    pub epoch: u64,
+    pub recorded: Option<rtk_proto::OutcomeStatus>,
+    pub resolution: Option<rtk_proto::Resolution>,
+}
+
+impl OriginalAttempt {
+    pub fn matches(&self, record: &Signed<rtk_proto::AttemptRecord>) -> BrokerResult<bool> {
+        let r = &record.statement;
+        Ok(self.request == r.request_id
+            && self.effect == r.effect_id
+            && self.attempt == r.attempt_id
+            && self.class == r.effect_class
+            && self.executor == r.executor
+            && self.digest == attempt_digest(record)?)
+    }
+}
+
+fn attempt_digest(record: &Signed<rtk_proto::AttemptRecord>) -> BrokerResult<[u8; 32]> {
+    Ok(tagged_digest("ratatoskr.succession.attempt/1", record)?)
+}
+
+pub(crate) async fn original_work(
+    evidence: &impl rtk_store::JournalStore,
+    head: rtk_proto::JournalHead,
+    plan: &Plan,
+) -> BrokerResult<Work> {
+    use rtk_proto::EvidenceEvent;
+    let mut at = rtk_proto::JournalHead::genesis(rtk_proto::Scope::Space(plan.statement.space));
+    let mut positions = BTreeMap::new();
+    let mut epochs = BTreeMap::new();
+    let mut attempts = Vec::new();
+    while at.position < head.position {
+        let entries = evidence.read_from(at.scope, at.position + 1, 128).await?;
+        if entries.is_empty() {
+            return Err(fenced());
+        }
+        at = rtk_proto::verify_chain(&at, &entries)?;
+        for entry in entries {
+            match crate::endpoint_evidence::evidence_event(&entry)? {
+                Some(EvidenceEvent::Attempt(event)) => {
+                    let record = event.record();
+                    let r = &record.statement;
+                    if positions
+                        .insert((r.effect_id, r.attempt_id), attempts.len())
+                        .is_some()
+                    {
+                        return Err(fenced());
+                    }
+                    if attempts.len() >= MAX_ITEMS {
+                        return Err(crate::BrokerError::refused(Outcome::Overloaded));
+                    }
+                    attempts.push(OriginalAttempt {
+                        request: r.request_id,
+                        effect: r.effect_id,
+                        attempt: r.attempt_id,
+                        class: r.effect_class,
+                        executor: r.executor,
+                        digest: attempt_digest(record)?,
+                        epoch: *epochs.get(&r.effect_id).unwrap_or(&0),
+                        recorded: None,
+                        resolution: None,
+                    });
+                }
+                Some(EvidenceEvent::Outcome(outcome)) => {
+                    let r = outcome.statement;
+                    let index = positions
+                        .get(&(r.effect_id, r.attempt_id))
+                        .ok_or_else(fenced)?;
+                    let item = &mut attempts[*index];
+                    if item.request != r.request_id
+                        || item.executor != r.executor
+                        || item.recorded.replace(r.status).is_some()
+                    {
+                        return Err(fenced());
+                    }
+                }
+                Some(EvidenceEvent::Reconciliation(result)) => {
+                    let r = result.statement;
+                    if let Some(epoch) = r.next_attempt_epoch {
+                        epochs.insert(r.effect_id, epoch);
+                    }
+                    // A decision about a journal gap may name no existing attempt.
+                    if let Some(index) = positions.get(&(r.effect_id, r.attempt_id)) {
+                        let item = &mut attempts[*index];
+                        if item.request != r.request_id {
+                            return Err(fenced());
+                        }
+                        item.resolution = Some(r.resolution);
+                    }
+                }
+                Some(EvidenceEvent::ApprovalConsumption(_)) | None => {}
+            }
+        }
+    }
+    if !super::agrees(at, head) {
+        return Err(fenced());
+    }
+    Ok(Work {
+        appointment: plan.statement.anchor.hash,
+        head,
+        attempts,
+    })
+}
+
+pub type Inspection = (Plan, Signed<Work>);

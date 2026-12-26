@@ -391,7 +391,7 @@ enum Job {
 enum Opened {
     Service(Box<Launched>),
     Offer(Box<rtk_proto::Signed<crate::succession::Offer>>),
-    Certified(Box<crate::succession::fresh::Plan>),
+    Certified(Box<crate::succession::fresh::Inspection>),
     Installed,
 }
 
@@ -426,7 +426,7 @@ pub async fn succession_offer(
 pub async fn check_fresh_appointment(
     config: &BrokerConfig,
     certificate: crate::succession::fresh::Certificate,
-) -> BrokerResult<crate::succession::fresh::Plan> {
+) -> BrokerResult<crate::succession::fresh::Inspection> {
     let space = certificate.offer.statement.proposal.space;
     match offline(config, Job::Inspect(space, Some(Box::new(certificate)))).await? {
         Opened::Certified(plan) => Ok(*plan),
@@ -725,7 +725,17 @@ where
                     .compute()
                     .submit(move || certificate.verify(&policy, &devices))?
                     .await??;
-                return Ok(Opened::Certified(Box::new(plan)));
+                let work = crate::succession::fresh::original_work(
+                    &journals.evidence,
+                    offer.proposal.evidence,
+                    &plan,
+                )
+                .await?;
+                let signed = journals
+                    .compute()
+                    .submit(move || rtk_proto::Signed::sign(work, keys.signing()))?
+                    .await??;
+                return Ok(Opened::Certified(Box::new((plan, signed))));
             }
             let signed = journals
                 .compute()

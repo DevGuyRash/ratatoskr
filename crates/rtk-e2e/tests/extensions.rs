@@ -3185,13 +3185,30 @@ async fn an_e2_effect_cut_off_by_a_crash_is_settled_by_its_key_and_not_sent_agai
 /// any lookup. The question and the eventual result need the new route.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_interrupted_extension_is_settled_only_once_after_succession() {
+    interrupted_extension(false, KEEPS_KEYS).await;
+}
+
+/// After another member wrote past the executor's last checked position
+/// the old journal and the original outside key still identify the call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fresh_appointment_checks_the_original_effect_once_after_restart() {
+    interrupted_extension(true, KEEPS_KEYS).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_missing_outside_receipt_cannot_justify_repeating_the_action() {
+    interrupted_extension(true, rtk_testkit::ExternalMode::NonConforming).await;
+}
+
+async fn interrupted_extension(fresh: bool, mode: rtk_testkit::ExternalMode) {
     use std::{fs, time::Duration};
     use succession::{approve, done, group, replacement_config};
     let env = common::Env::new(common::Backend::Sqlite).await.unwrap();
     let (mut people, mut old, remote) = provisioned::moderated_team(&env, &["", ""], 0).await;
     let mut daemon = people.remove(0);
     let key = provisioned::device_key(&mut daemon).await;
-    let fake = rtk_testkit::ExternalFake::start(&env.ca, KEEPS_KEYS).await;
+    let missing = matches!(mode, rtk_testkit::ExternalMode::NonConforming);
+    let fake = rtk_testkit::ExternalFake::start(&env.ca, mode).await;
     let url = fake.effect_url();
     let origin = origin_of(&url);
     let mut budgets = Budgets::default();
@@ -3212,6 +3229,10 @@ async fn an_interrupted_extension_is_settled_only_once_after_succession() {
     daemon.restart().await;
     let owner = succession::up(&daemon, &remote).await;
     let space = group(&daemon).await;
+    if fresh {
+        succession::up(&people[0], &remote).await;
+        succession::join_group(&daemon, &people[0], space).await;
+    }
     let name = space.to_string();
     let e = Endpoint {
         thread: main_thread(&daemon, space).await,
@@ -3264,6 +3285,19 @@ async fn an_interrupted_extension_is_settled_only_once_after_succession() {
         }
     }
     assert!(!k.e.daemon.process.as_mut().unwrap().wait().await.success());
+    if fresh {
+        done(
+            &people[0],
+            &[
+                "send",
+                "--space",
+                &name,
+                "--text",
+                "after the executor stopped",
+            ],
+        )
+        .await;
+    }
     old.signal(nix::sys::signal::Signal::SIGKILL);
     assert!(!old.wait().await.success());
     drop(old);
@@ -3276,6 +3310,52 @@ async fn an_interrupted_extension_is_settled_only_once_after_succession() {
                 None,
             )
             .await;
+    if fresh {
+        use serde_json::json;
+        use succession::recovery_step;
+        let daemon = &mut k.e.daemon;
+        let report = recovery_step(daemon, json!({"step":"history","offer":offer["offer"]})).await;
+        let appoint = json!({"step":"appoint","offer":offer["offer"],"reports":[report["result"]["handovers"][0]["text"]]});
+        let pending = recovery_step(daemon, appoint.clone()).await;
+        succession::separated(daemon, &key, owner.device, &pending["result"]["proposal"]).await;
+        let ballot = recovery_step(daemon, appoint).await;
+        let cert = recovery_step(daemon,json!({"step":"certify","offer":offer["offer"],"ballots":[ballot["result"]["handovers"][0]["text"]]})).await;
+        let file = env.path("appointment.json");
+        fs::write(&file, json!({"reply":cert}).to_string()).unwrap();
+        let (_, inspected) = daemon
+            .cli(
+                &[
+                    "operator",
+                    "succession",
+                    "--config",
+                    path,
+                    "--appointment",
+                    file.to_str().unwrap(),
+                ],
+                None,
+            )
+            .await;
+        let review =
+            json!({"step":"reconcile","space":space,"request":request,"work":inspected["work"]});
+        assert_eq!(k.fake.counts().lookups, 0);
+        assert_eq!(inspected["actions"][0]["space"], json!(space));
+        assert_eq!(inspected["actions"][0]["request"], json!(request));
+        for repetition in 0..2 {
+            daemon.restart().await;
+            let result = recovery_step(daemon, review.clone()).await;
+            if missing {
+                assert_eq!(result["outcome"], "outcome-unknown", "{result}");
+                assert!(result["reason"].as_str().unwrap().contains("Do not repeat"));
+            } else {
+                assert_eq!(result["result"]["space"], json!(space), "{result}");
+            }
+            let calls = k.fake.requests();
+            assert_eq!(calls.len(), if missing { 2 + repetition } else { 2 });
+            assert!(calls[1..].iter().all(|call|matches!(call,rtk_testkit::ExternalRequest::Lookup(found) if found==effect_key(&calls))));
+            assert_eq!(k.fake.counts().performed, 1);
+        }
+        return;
+    }
     let file = env.path("offer.json");
     fs::write(&file, serde_json::to_vec(&offer).unwrap()).unwrap();
     let ballot = approve(

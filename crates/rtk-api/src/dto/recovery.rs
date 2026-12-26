@@ -138,6 +138,14 @@ pub enum SpaceRecoverRequest {
     },
     /// Check the whole quorum and retain the same appointment on retry.
     Certify { offer: String, ballots: Vec<String> },
+    /// Ask the original executor for positive evidence. Never repeat the call.
+    Reconcile {
+        #[schemars(with = "Via<SpaceId>")]
+        space: SpaceId,
+        #[schemars(with = "Via<RequestId>")]
+        request: RequestId,
+        work: String,
+    },
     /// Retrieve the quorum certificate kept on this device after a restart.
     Appointed {
         #[schemars(with = "Via<SpaceId>")]
@@ -202,7 +210,7 @@ pub enum SpaceRecoverRequest {
 /// What a recovery step produced.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SpaceRecoverResult {
-    /// The new space.
+    /// The destination for a move, the original space for reconciliation.
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
     /// The caller's own decision, to confirm before the space can be created.
