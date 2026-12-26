@@ -338,7 +338,8 @@ async fn source<T: ApplyTxn>(tx: &mut T) -> BrokerResult<Source> {
 }
 
 /// Read the candidate from the surviving stores while the predecessor is down.
-/// No state is reserved. Installation repeats this read after ordinary journal repair.
+/// No appointment is reserved. An interrupted ordinary acquisition by the
+/// recorded predecessor may finish. Installation repeats the inspection.
 pub async fn propose<P: JournalApplier, J: JournalStore>(
     primary: &P,
     authority: &J,
@@ -405,10 +406,51 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
     }
     drop(tx);
     let previous = source.previous;
-    let lease = SequencerLease::new(auth.generation, previous);
     if pending.is_none() {
-        let mut locked = primary.sequenced(space, lease).await?;
+        // Single-coordinator acquisition advances primary, authority, evidence,
+        // in that order (§19). Probe the exact holder under the row lock. Never
+        // infer a higher generation from participants or move the primary here.
+        let g = auth.generation;
+        if proof.generation != g && proof.generation.next() != Some(g) {
+            return Err(fenced());
+        }
+        let (generation, mut locked) = match primary
+            .sequenced(space, SequencerLease::new(g, previous))
+            .await
+        {
+            Ok(tx) => (g, tx),
+            Err(rtk_store::StoreError::Fenced) if proof.generation == g => {
+                let next = g.next().ok_or_else(fenced)?;
+                (
+                    next,
+                    primary
+                        .sequenced(space, SequencerLease::new(next, previous))
+                        .await?,
+                )
+            }
+            Err(e) => return Err(e.into()),
+        };
         locked.require_e1().await?;
+        drop(locked);
+        if proof.generation != generation {
+            // Same-generation calls check the recorded holder on both journals
+            // before completing either missing step. A retry is idempotent.
+            authority.advance_generation(scope, g, previous).await?;
+            evidence
+                .advance_generation(scope, proof.generation, previous)
+                .await?;
+            authority
+                .advance_generation(scope, generation, previous)
+                .await?;
+            evidence
+                .advance_generation(scope, generation, previous)
+                .await?;
+            auth.generation = generation;
+            proof.generation = generation;
+            if authority.head(scope).await? != auth || evidence.head(scope).await? != proof {
+                return Err(fenced());
+            }
+        }
     }
     let count = source.state.next_seq.0.checked_sub(1).ok_or_else(fenced)?;
     if count > MAX_ITEMS as u64 {

@@ -330,7 +330,11 @@ async fn postgres_journey(lose_quorum: bool) {
         rtk_store_pg::PostgresJournalStore::from_pool(pg.pool(&pg.evidence, 8), &primary)
             .await
             .unwrap();
-    journey(World::with_stores(primary, authority, evidence, env), lose_quorum).await;
+    journey(
+        World::with_stores(primary, authority, evidence, env),
+        lose_quorum,
+    )
+    .await;
 }
 
 async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static>(
@@ -554,31 +558,52 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     // the old process permanently, let the ordinary restart replay them.
     let replay = world.start(env.seed, None).await.unwrap();
     replay.shutdown().await;
-    let applied = primary.applied_head(JournalKind::Evidence, scope).await.unwrap();
+    let applied = primary
+        .applied_head(JournalKind::Evidence, scope)
+        .await
+        .unwrap();
     let durable = evidence.head(scope).await.unwrap();
     assert!(durable.position >= 2);
-    assert_eq!((applied.position, applied.hash), (durable.position, durable.hash));
+    assert_eq!(
+        (applied.position, applied.hash),
+        (durable.position, durable.hash)
+    );
     let last = primary
         .read_space_from(space, tip, 1)
         .await
         .unwrap()
         .remove(0);
     assert_eq!(last.seq, tip);
-    // An acquisition occurred after the anchor, without sequencing an item.
-    let old = Leases::single(first.broker_id())
-        .acquire(scope, last.generation)
+    // Two successive losses before writing any new item. First only the
+    // primary advanced. Then the primary and the authority journal did.
+    let holder = first.broker_id();
+    let first_acquisition = Leases::single(holder)
+        .acquire(scope, authority.head(scope).await.unwrap().generation)
         .await
         .unwrap();
     primary
-        .advance_generation(space, old.generation, old.holder)
+        .advance_generation(space, first_acquisition.generation, holder)
         .await
         .unwrap();
-    for journal in [authority, evidence] {
-        journal
-            .advance_generation(scope, old.generation, old.holder)
-            .await
-            .unwrap();
-    }
+    let repaired = world.propose(space, SECOND).await.unwrap();
+    assert_eq!(repaired.authority.generation, first_acquisition.generation);
+    assert_eq!(repaired.evidence.generation, first_acquisition.generation);
+    let old = Leases::single(holder)
+        .acquire(scope, first_acquisition.generation)
+        .await
+        .unwrap();
+    primary
+        .advance_generation(space, old.generation, holder)
+        .await
+        .unwrap();
+    authority
+        .advance_generation(scope, old.generation, holder)
+        .await
+        .unwrap();
+    assert_eq!(
+        evidence.head(scope).await.unwrap().generation,
+        first_acquisition.generation
+    );
     let proposal = world.propose(space, SECOND).await.unwrap();
     assert_eq!(proposal.history.len() as u64, tip.0);
     let inspection = rtk_broker::succession::Offer {
@@ -634,7 +659,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     assert_eq!(retry.statement, vote.statement);
     assert_eq!(
         vote.statement.statement.generation,
-        Generation(last.generation.0 + 2)
+        Generation(old.generation.0 + 1)
     );
     let new = SequencerLease::new(vote.statement.statement.generation, successors[0]);
     let mut appointment = Appointment {
@@ -754,8 +779,15 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
             let pg = env.pg.as_ref().unwrap();
             // Disposable cluster. A physical slot without synchronous standbys
             // makes this primary async-only. No replica promotion is simulated.
-            pg.execute(&pg.primary, "SELECT pg_create_physical_replication_slot('succession_async')").await;
-            assert_eq!(primary.primary_durability().await.unwrap(), rtk_store::Durability::AsyncOnly);
+            pg.execute(
+                &pg.primary,
+                "SELECT pg_create_physical_replication_slot('succession_async')",
+            )
+            .await;
+            assert_eq!(
+                primary.primary_durability().await.unwrap(),
+                rtk_store::Durability::AsyncOnly
+            );
             let before = authority.head(scope).await.unwrap();
             let retry = world.start(SECOND, Some(appointment.clone())).await;
             let after = authority.head(scope).await.unwrap();
@@ -1017,8 +1049,13 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     assert!(notice.statement.seq > last);
     b.client.read_through(space, sdk::WAIT).await.unwrap();
     for seat in [&a, &b] {
-        assert!(seat.member.endpoint.body(attached).await
-            .is_err_and(|e| e.outcome() == Outcome::TargetBurned));
+        assert!(
+            seat.member
+                .endpoint
+                .body(attached)
+                .await
+                .is_err_and(|e| e.outcome() == Outcome::TargetBurned)
+        );
     }
     a.client.revoke_link(space, link).await.unwrap();
     assert!(
