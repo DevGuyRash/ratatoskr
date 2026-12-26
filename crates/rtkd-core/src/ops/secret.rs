@@ -243,7 +243,7 @@ async fn backup(
         disclose_backup(&endpoint, *space, digest).await?;
     }
     for space in spaces {
-        super::backup::declare(&endpoint, space, true).await?;
+        super::backup::declare(&endpoint, space, true, false).await?;
     }
     crate::api::completed(
         OperationId::SecretBackup,

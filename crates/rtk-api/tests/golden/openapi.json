@@ -1568,6 +1568,11 @@
         "additionalProperties": false,
         "description": "Back up this endpoint: contacts, device sets, verification state, the consent manifest and\nexternal-key bindings, with the history opted into. Never MLS state, never a secret.",
         "properties": {
+          "at_authority": {
+            "default": false,
+            "type": "boolean",
+            "description": "Also replace the authority backup via OPAQUE. Requires a passphrase. The host can test guesses offline."
+          },
           "expires": {
             "$ref": "#/components/schemas/Timestamp",
             "description": "When the backup, and every copy restored from it, stops being readable."
@@ -1854,15 +1859,21 @@
         "description": "Restore a backup of this endpoint's principal. The key that opens it reaches the daemon as a\nprivate transfer, never in this request.",
         "properties": {
           "backup": {
-            "$ref": "#/components/schemas/TransferId",
-            "description": "A completed transfer holding the backup."
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TransferId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A completed transfer holding the backup. Omit to retrieve it from the authority with a passphrase."
           },
           "key": {
             "$ref": "#/components/schemas/BackupKey"
           }
         },
         "required": [
-          "backup",
           "key"
         ],
         "type": "object"
@@ -39077,7 +39088,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.backup.create/1"
+                          "const": "cli.json.backup.create/2"
                         }
                       }
                     }
@@ -39102,7 +39113,7 @@
         },
         "summary": "Back up contacts, consent, verification state and opted-in history, sealed to the recovery key; never MLS state or a secret.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.backup.create/1",
+        "x-rtk-json-capability": "cli.json.backup.create/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -39372,7 +39383,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.backup.restore/1"
+                          "const": "cli.json.backup.restore/2"
                         }
                       }
                     }
@@ -39397,7 +39408,7 @@
         },
         "summary": "Restore a backup of this principal; its spaces are rejoined, never restored.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.backup.restore/1",
+        "x-rtk-json-capability": "cli.json.backup.restore/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",

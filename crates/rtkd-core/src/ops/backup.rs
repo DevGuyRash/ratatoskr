@@ -42,7 +42,17 @@ pub(super) async fn dispatch(
 }
 
 async fn create(input: BackupCreateRequest, context: &DispatchContext) -> Result<BackupView> {
-    // Whoever asks names the passphrase. On a system install that may be an agent of the operator's
+    if input.at_authority {
+        if !cfg!(feature = "opaque") {
+            return Err(Error::absent("OPAQUE backup retrieval"));
+        }
+        if input.passphrase.is_none() {
+            return Err(Error::malformed(
+                "an authority backup requires a passphrase",
+            ));
+        }
+    }
+    // Whoever asks names the passphrase or supplies a wrapping key. On a system install that may be an agent of the operator's
     // account, so only the person's recovery code opens a backup of it (§7.9, §17.5).
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let installed = matches!(
@@ -53,7 +63,7 @@ async fn create(input: BackupCreateRequest, context: &DispatchContext) -> Result
     let installed = false;
     if installed && (input.passphrase.is_some() || input.prf.is_some()) {
         return Err(Error::absent(
-            "a system install seals a backup to your recovery code alone, because your agents could name a passphrase of their own",
+            "a system install seals a backup to your recovery code alone, because your agents could supply their own passphrase or wrapping key",
         ));
     }
     let endpoint = context.endpoint()?;
@@ -68,22 +78,29 @@ async fn create(input: BackupCreateRequest, context: &DispatchContext) -> Result
         ),
         Err(why) => {
             let why = why.context().unwrap_or_default();
-            if input.passphrase.is_none() {
-                let more = match installed {
-                    true => "",
-                    false => ". Or have a passphrase open the backup: --passphrase-file FILE",
-                };
-                return Err(Error::Explained {
-                    outcome: Outcome::CapabilityAbsent,
-                    reason: format!("{why}{more}"),
-                });
+            if input.prf.is_some() {
+                (
+                    None,
+                    format!("The recovery code does not open this backup. {why}"),
+                )
+            } else {
+                if input.passphrase.is_none() {
+                    let more = match installed {
+                        true => "",
+                        false => ". Or have a passphrase open the backup: --passphrase-file FILE",
+                    };
+                    return Err(Error::Explained {
+                        outcome: Outcome::CapabilityAbsent,
+                        reason: format!("{why}{more}"),
+                    });
+                }
+                (
+                    None,
+                    format!(
+                        "Only the passphrase opens this backup, and your recovery code does not: {why}."
+                    ),
+                )
             }
-            (
-                None,
-                format!(
-                    "Only the passphrase opens this backup, and your recovery code does not: {why}."
-                ),
-            )
         }
     };
     let space = match input.space {
@@ -106,6 +123,9 @@ async fn create(input: BackupCreateRequest, context: &DispatchContext) -> Result
         Some(upload) => Some(passphrase(context, upload).await?),
         None => None,
     };
+    if passphrase.is_some() && input.prf.is_some() {
+        notices.push("The passphrase also opens the local file.".into());
+    }
     notices.extend(
         passphrase
             .as_ref()
@@ -114,14 +134,18 @@ async fn create(input: BackupCreateRequest, context: &DispatchContext) -> Result
     );
     let client = endpoint.sequencer().await?;
     let prf = if let Some(upload) = input.prf {
-        notices
-            .push("The passkey and its credential file also open this backup. Keep both.".into());
+        notices.push("The passkey and its credential file open this backup. Keep both.".into());
         Some(passkey(context, upload).await?)
     } else {
         None
     };
+    #[cfg(feature = "opaque")]
+    let remote = passphrase
+        .as_ref()
+        .filter(|_| input.at_authority)
+        .map(|phrase| rtk_crypto::Passphrase::new(phrase.expose_secret().to_owned()));
     let created = sdk
-        .create_backup_with_prf(plan, passphrase, prf)
+        .create_portable_backup(plan, passphrase, prf, input.at_authority)
         .await
         .map_err(domain)?;
     // Each space's ledger holds the backup, and its members read that this device's plaintext
@@ -134,7 +158,7 @@ async fn create(input: BackupCreateRequest, context: &DispatchContext) -> Result
     }
     let mut declared = false;
     for held in created.contents.iter().filter(|held| held.messages > 0) {
-        declare(&endpoint, held.space, false).await?;
+        declare(&endpoint, held.space, false, input.at_authority).await?;
         declared = true;
     }
     if declared {
@@ -142,6 +166,11 @@ async fn create(input: BackupCreateRequest, context: &DispatchContext) -> Result
     }
     let envelope = created.envelope;
     let bytes = rtk_codec::to_vec(&envelope).map_err(domain)?;
+    #[cfg(feature = "opaque")]
+    if let Some(phrase) = remote {
+        crate::roles::enrollment::backup::store(&endpoint, phrase, &bytes).await?;
+        notices.push(format!("{}. The authority can test guesses offline. This replaces your previous authority backup.", rtk_authority::OPAQUE_HOST_PATH));
+    }
     let size = bytes.len() as u64;
     let upload = super::transfer::stage_bytes(context, &bytes).await?;
     Ok(BackupView {
@@ -198,7 +227,33 @@ async fn restore(
 ) -> Result<BackupRestoreView> {
     let endpoint = context.endpoint()?;
     let sdk = endpoint.endpoint();
-    let bytes = super::transfer::read_completed(context, input.backup, MAX_BACKUP).await?;
+    let (bytes, phrase) = match (input.backup, &input.key) {
+        (Some(file), _) => (
+            super::transfer::read_completed(context, file, MAX_BACKUP).await?,
+            None,
+        ),
+        (None, BackupKey::Passphrase { upload }) => {
+            #[cfg(feature = "opaque")]
+            {
+                let (bytes, phrase) = crate::roles::enrollment::backup::fetch(
+                    &endpoint,
+                    passphrase(context, *upload).await?,
+                )
+                .await?;
+                (bytes, Some(phrase))
+            }
+            #[cfg(not(feature = "opaque"))]
+            {
+                let _ = upload;
+                return Err(Error::absent("OPAQUE backup retrieval"));
+            }
+        }
+        _ => {
+            return Err(Error::malformed(
+                "an authority backup requires a passphrase",
+            ));
+        }
+    };
     let limits = rtk_codec::Limits {
         max_size: bytes.len(),
         ..rtk_codec::Limits::DEFAULT
@@ -215,8 +270,11 @@ async fn restore(
             sdk.open_backup_with_key(envelope, key).await
         }
         BackupKey::Passphrase { upload } => {
-            sdk.open_backup_with_passphrase(envelope, passphrase(context, upload).await?)
-                .await
+            let phrase = match phrase {
+                Some(value) => value,
+                None => passphrase(context, upload).await?,
+            };
+            sdk.open_backup_with_passphrase(envelope, phrase).await
         }
     }
     .map_err(domain)?;
@@ -319,10 +377,11 @@ pub(super) async fn declare(
     endpoint: &EndpointRuntime,
     space: SpaceId,
     custodian_keys: bool,
+    at_authority: bool,
 ) -> Result<()> {
     let outbox = endpoint
         .endpoint()
-        .declare_backup(space, custodian_keys)
+        .declare_backup_paths(space, custodian_keys, at_authority)
         .await
         .map_err(domain)?;
     endpoint

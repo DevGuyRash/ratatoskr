@@ -7307,6 +7307,11 @@
           "additionalProperties": false,
           "description": "Back up this endpoint: contacts, device sets, verification state, the consent manifest and\nexternal-key bindings, with the history opted into. Never MLS state, never a secret.",
           "properties": {
+            "at_authority": {
+              "default": false,
+              "type": "boolean",
+              "description": "Also replace the authority backup via OPAQUE. Requires a passphrase. The host can test guesses offline."
+            },
             "expires": {
               "$ref": "#/$defs/Timestamp",
               "description": "When the backup, and every copy restored from it, stops being readable."
@@ -7478,11 +7483,16 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.backup.create/1:request",
+      "$id": "urn:ratatoskr:cli.json.backup.create/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Back up this endpoint: contacts, device sets, verification state, the consent manifest and\nexternal-key bindings, with the history opted into. Never MLS state, never a secret.",
       "properties": {
+        "at_authority": {
+          "default": false,
+          "type": "boolean",
+          "description": "Also replace the authority backup via OPAQUE. Requires a passphrase. The host can test guesses offline."
+        },
         "expires": {
           "$ref": "#/$defs/Timestamp",
           "description": "When the backup, and every copy restored from it, stops being readable."
@@ -7620,15 +7630,21 @@
           "description": "Restore a backup of this endpoint's principal. The key that opens it reaches the daemon as a\nprivate transfer, never in this request.",
           "properties": {
             "backup": {
-              "$ref": "#/$defs/TransferId",
-              "description": "A completed transfer holding the backup."
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TransferId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "A completed transfer holding the backup. Omit to retrieve it from the authority with a passphrase."
             },
             "key": {
               "$ref": "#/$defs/BackupKey"
             }
           },
           "required": [
-            "backup",
             "key"
           ],
           "type": "object"
@@ -7639,21 +7655,27 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.backup.restore/1:request",
+      "$id": "urn:ratatoskr:cli.json.backup.restore/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Restore a backup of this endpoint's principal. The key that opens it reaches the daemon as a\nprivate transfer, never in this request.",
       "properties": {
         "backup": {
-          "$ref": "#/$defs/TransferId",
-          "description": "A completed transfer holding the backup."
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TransferId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A completed transfer holding the backup. Omit to retrieve it from the authority with a passphrase."
         },
         "key": {
           "$ref": "#/$defs/BackupKey"
         }
       },
       "required": [
-        "backup",
         "key"
       ],
       "type": "object"

@@ -365,19 +365,24 @@ impl Endpoint {
         plan: BackupPlan,
         passphrase: Option<Passphrase>,
     ) -> Result<CreatedBackup> {
-        self.create_backup_with_prf(plan, passphrase, None).await
+        self.create_portable_backup(plan, passphrase, None, false)
+            .await
     }
 
-    /// Also wrap the backup key with the authenticator's PRF when available (§4.2).
-    pub async fn create_backup_with_prf(
+    /// Add a PRF wrap when available and disclose any host retrieval path (§4.2, §4.11).
+    /// The caller must wait for the disclosures and publish the corresponding declarations
+    /// before uploading the encrypted file.
+    pub async fn create_portable_backup(
         &self,
         plan: BackupPlan,
         passphrase: Option<Passphrase>,
         prf: Option<AeadKey>,
+        at_authority: bool,
     ) -> Result<CreatedBackup> {
         self.run_changed(move |ctx| {
             check(&plan, ctx.now)?;
-            if plan.recovery.is_none() && passphrase.is_none() {
+            if (at_authority || (plan.recovery.is_none() && prf.is_none())) && passphrase.is_none()
+            {
                 return Err(Outcome::Malformed.into());
             }
             let (envelope, contents) = build(ctx, plan.clone(), passphrase.as_ref(), prf.as_ref())?;
@@ -390,13 +395,20 @@ impl Endpoint {
             );
             let mut disclosed = Vec::with_capacity(spaces.len());
             for space in spaces {
+                let host_operated = at_authority
+                    && contents
+                        .iter()
+                        .any(|held| held.space == space && held.messages > 0);
+                if host_operated {
+                    crate::space::host_export_gate(ctx, &crate::space::load(ctx.tx, space)?)?;
+                }
                 let outbox = crate::derivation::disclose_locally(
                     ctx,
                     crate::derivation::LocalDisclosure {
                         space,
                         path: DisclosurePath::Backup,
                         recipient_class: RecipientClass::NamedSink,
-                        host_operated: false,
+                        host_operated,
                         expiry: Some(plan.expires),
                         operation: BACKUP_OPERATION,
                     },

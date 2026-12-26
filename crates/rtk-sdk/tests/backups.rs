@@ -93,6 +93,20 @@ async fn backups<P, J>(
         expires: pki.now().saturating_add(DurationMs::from_days(2)),
     };
     let passphrase = Passphrase::generate(&mut SeededRng::from_u64(6303), 128).unwrap();
+    // §4.11: enabling host retrieval must respect a space that does not grant host export.
+    let remote = alice
+        .endpoint
+        .create_portable_backup(
+            plan.clone(),
+            Some(Passphrase::new(passphrase.expose_secret().to_owned())),
+            None,
+            true,
+        )
+        .await;
+    assert_eq!(
+        remote.err().unwrap().outcome(),
+        rtk_types::Outcome::PolicyDenied
+    );
     let passphrase_copy = Passphrase::new(passphrase.expose_secret().to_owned());
     let system = alice
         .endpoint

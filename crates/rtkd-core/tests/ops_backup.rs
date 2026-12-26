@@ -143,6 +143,7 @@ async fn a_backup_restores_contacts_and_opted_in_history_and_never_loosens_conse
         history,
         recovery_key: None,
         prf: None,
+        at_authority: false,
         passphrase,
         expires,
     };
@@ -231,7 +232,7 @@ async fn a_backup_restores_contacts_and_opted_in_history_and_never_loosens_conse
     let wrong = upload(&b, 3, &[9; 32]).await;
     let refused = b
         .call::<ops::BackupRestore>(&BackupRestoreRequest {
-            backup,
+            backup: Some(backup),
             key: BackupKey::Recovery { upload: wrong },
         })
         .await;
@@ -240,7 +241,7 @@ async fn a_backup_restores_contacts_and_opted_in_history_and_never_loosens_conse
     let key = upload(&b, 4, &unwrapped(&full, &code)).await;
     let restored = api::completed(
         b.call::<ops::BackupRestore>(&BackupRestoreRequest {
-            backup,
+            backup: Some(backup),
             key: BackupKey::Recovery { upload: key },
         })
         .await,
@@ -284,7 +285,7 @@ async fn a_backup_restores_contacts_and_opted_in_history_and_never_loosens_conse
     let phrase = upload(&b, 5, b"correct horse battery staple").await;
     let again = b
         .call::<ops::BackupRestore>(&BackupRestoreRequest {
-            backup,
+            backup: Some(backup),
             key: BackupKey::Passphrase { upload: phrase },
         })
         .await;
@@ -292,7 +293,7 @@ async fn a_backup_restores_contacts_and_opted_in_history_and_never_loosens_conse
     let backup = upload(&b, 6, &bare).await;
     let restore = async |key| {
         b.call::<ops::BackupRestore>(&BackupRestoreRequest {
-            backup,
+            backup: Some(backup),
             key: BackupKey::Recovery { upload: key },
         })
         .await
@@ -308,7 +309,7 @@ async fn a_backup_restores_contacts_and_opted_in_history_and_never_loosens_conse
     let key = upload(&a, 2, &unwrapped(&full, &code)).await;
     let foreign = a
         .call::<ops::BackupRestore>(&BackupRestoreRequest {
-            backup,
+            backup: Some(backup),
             key: BackupKey::Recovery { upload: key },
         })
         .await;

@@ -160,6 +160,7 @@
     "recovery_key": null,
     "passphrase": null,
     "prf": null,
+    "at_authority": false,
     "expires": 5000
   },
   "backup.read": {

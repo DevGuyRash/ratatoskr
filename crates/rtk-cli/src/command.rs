@@ -1554,6 +1554,9 @@ pub enum BackupCommand {
         /// this device knows none, alone. The answer says which.
         #[arg(long)]
         passphrase_file: Option<PathBuf>,
+        /// Also replace the authority's backup (960 KiB via OPAQUE). The host can test guesses offline.
+        #[arg(long, requires = "passphrase_file")]
+        at_authority: bool,
         /// Add a FIDO2 passkey with PIN and hmac-secret. Carry this new credential file with the backup.
         #[arg(long)]
         passkey: Option<PathBuf>,
@@ -1566,8 +1569,11 @@ pub enum BackupCommand {
     },
     /// Restore a backup of this principal. Its spaces are rejoined, never restored.
     Restore {
-        #[arg(long)]
-        backup: PathBuf,
+        #[arg(long, required_unless_present = "at_authority")]
+        backup: Option<PathBuf>,
+        /// Fetch the backup from the organization's OPAQUE authority.
+        #[arg(long, conflicts_with = "backup", requires = "passphrase_file")]
+        at_authority: bool,
         /// The credential file created with --passkey. Plug in the same security key.
         #[arg(long, conflicts_with_all=["key_file","passphrase_file"])]
         passkey: Option<PathBuf>,
@@ -1617,6 +1623,7 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
             with_history,
             passphrase_file,
             passkey,
+            at_authority,
             expire,
             output_dir,
         } => {
@@ -1631,6 +1638,7 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
                 .map(|p| authenticator(p, true))
                 .transpose()?;
             let request = BackupCreateRequest {
+                at_authority,
                 space,
                 history: if with_history {
                     BackupHistory::Recent
@@ -1651,17 +1659,20 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
         }
         BackupCommand::Restore {
             backup,
+            at_authority: _,
             key_file,
             passphrase_file,
             passkey,
         } => {
             // `create` writes into a new directory, so that directory names its file too.
-            let backup = if backup.is_dir() {
-                backup.join("000001.rtk")
-            } else {
-                backup
-            };
-            let backup = stage(crate::transfer::Source::File(backup));
+            let backup = backup.map(|path| {
+                let file = if path.is_dir() {
+                    path.join("000001.rtk")
+                } else {
+                    path
+                };
+                stage(crate::transfer::Source::File(file))
+            });
             let (key, upload) = match (key_file, passphrase_file) {
                 (Some(path), None) => {
                     let upload = private(&path)?;
@@ -1679,13 +1690,13 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
                 _ => return Err(SurfaceError::Malformed),
             };
             let request = BackupRestoreRequest {
-                backup: backup.id,
+                backup: backup.as_ref().map(|u| u.id),
                 key,
             };
             encode(
                 OperationId::BackupRestore,
                 serde_json::to_value(request).map_err(|_| SurfaceError::Malformed)?,
-                vec![backup, upload],
+                backup.into_iter().chain([upload]).collect(),
                 None,
             )
         }

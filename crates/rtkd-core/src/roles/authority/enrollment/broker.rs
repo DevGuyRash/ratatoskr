@@ -7,7 +7,7 @@ use rtk_broker::{BrokerError, BrokerResult, DeviceCodeReply, Listing, Pending};
 use rtk_types::{Outcome, PrincipalId};
 use zeroize::Zeroizing;
 
-/// The longest message but a page of a journal: an enrollment step with who asks.
+/// Limit on standing and listing requests. Journal pages and encrypted backups use the IPC frame bound.
 const STEP: usize = 8192 + 33;
 
 /// The parent only relays the broker's four private message types. It never
@@ -19,8 +19,8 @@ pub(crate) async fn relay(
     loop {
         let request = channel.recv_secret(protocol::MAX_FRAME).await?;
         let known = match request.first() {
-            Some(&JOURNAL) => true,
-            Some(&BROKER | &STANDING | &LISTING) => request.len() <= STEP,
+            Some(&JOURNAL | &BROKER) => true,
+            Some(&STANDING | &LISTING) => request.len() <= STEP,
             _ => false,
         };
         if !known {
