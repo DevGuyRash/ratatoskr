@@ -107,11 +107,9 @@ struct Gap {
     overtaken: bool,
     /// Whether a holder that lacks nothing stated the same state since: it made no difference to that.
     /// What its sender took back only from itself is not part of the state.
-    #[serde(default)]
     agreed: bool,
     /// Whether it is shown that the state of the members differs from this device's by it, and a commit
     /// overtook it.
-    #[serde(default)]
     differs: bool,
 }
 impl Gap {

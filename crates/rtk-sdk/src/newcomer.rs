@@ -202,6 +202,7 @@ struct Handoff {
     /// The controls the committer went on without: whatever they changed is missing in the state.
     missed: missed::Missed,
     /// The first of them that may have been a stop, or have taken a right from somebody.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     hole: Option<Seq>,
 }
 impl rtk_proto::Statement for Handoff {
@@ -1136,8 +1137,10 @@ pub struct FalseState {
     /// Role versions put in place of the held ones.
     pub roles: BTreeMap<String, Signed<crate::RoleEdit>>,
     /// Whether the stops in force are left out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub without_stops: bool,
     /// Whether it does not say what it went on without.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub without_gaps: bool,
     /// A speaking policy put in place of the held one.
     #[cfg(feature = "calls")]
