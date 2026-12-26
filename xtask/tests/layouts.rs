@@ -30,6 +30,26 @@ const RECORD: &str = "pub name: String, pub at: Timestamp,";
 const STATE: &str = "Open { since: u64 }, Moved(u64, String), Closed,";
 
 #[test]
+fn a_previously_omitted_field_must_still_read_as_absent() {
+    let now = r#"#[derive(Default, Serialize, Deserialize)]
+    struct Record {
+        #[serde(skip_serializing_if = "Vec::is_empty")] labels: Vec<String>
+    }"#;
+    // The release could leave out empty labels. Only the source of the read default differs.
+    let field = now.replace("skip_serializing_if", "default, skip_serializing_if");
+    let container = now.replace("struct Record", "#[serde(default)] struct Record");
+    for (released, at) in [
+        (field, "rtk-example::Record.labels"),
+        (container, "rtk-example::Record"),
+    ] {
+        assert!(changes(&released, &released).is_empty());
+        let found = changes(&released, now);
+        assert_eq!(found.len(), 1, "{released}");
+        assert_eq!(found[0].at, at);
+    }
+}
+
+#[test]
 fn what_leaves_old_records_readable_is_accepted() {
     for (record, state) in [
         // Declared in another order, imported otherwise, boxed.
