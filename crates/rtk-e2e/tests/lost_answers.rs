@@ -1020,6 +1020,17 @@ async fn a_wake_reaches_the_agent_over_each_binding() {
 /// quarantine the device, while insisting on HTTP cleanup would strand it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wss_returns_after_broker_expiry_when_the_https_route_is_gone() {
+    returns_after_expiry(true).await;
+}
+
+/// Upgrades stay blocked. The proxy restores live POSTs but never accepts
+/// the plain POST that would confirm termination of the old session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn https_returns_after_broker_expiry_when_only_cleanup_is_blocked() {
+    returns_after_expiry(false).await;
+}
+
+async fn returns_after_expiry(restore_wss: bool) {
     use rtk_sdk::ClientStatus;
     let _alone = ONE_AT_A_TIME.lock().await;
     let blocked = Held::block("broker.block_upgrade");
@@ -1033,20 +1044,29 @@ async fn wss_returns_after_broker_expiry_when_the_https_route_is_gone() {
     let mut status = world.people[0].client.status();
     let before = status.borrow_and_update().clone();
     assert!(matches!(before, ClientStatus::Connected { .. }));
-    let _frames = Held::block("broker.block_frames");
-    let _hello = Held::block("broker.block_hello");
+    let mut outage = Some(Held::block("broker.block_frames"));
+    let _cleanup = Held::block("broker.block_cleanup");
+    let _hello = restore_wss.then(|| Held::block("broker.block_hello"));
     device.advance(DurationMs::from_secs(31));
-    drop(blocked);
+    if restore_wss {
+        drop(blocked);
+    }
 
     // A queued send loses its HTTP route. Observe a retry while the old
     // session is live, without forcing the client to reconnect.
     let id = world.send(0, "queued during the outage").await;
     tokio::time::timeout(PATIENCE, async {
         let mut disconnected = 0;
-        while disconnected < 2 {
+        while disconnected < 3 {
             status.changed().await.unwrap();
             match &*status.borrow_and_update() {
-                ClientStatus::Disconnected(_) => disconnected += 1,
+                ClientStatus::Disconnected(_) => {
+                    disconnected += 1;
+                    if !restore_wss && disconnected == 1 {
+                        // Two failed attempts must retain the old expiry.
+                        drop(outage.take());
+                    }
+                }
                 ClientStatus::Connecting => {}
                 other => panic!("unexpected status before broker expiry: {other:?}"),
             }
@@ -1072,8 +1092,8 @@ async fn wss_returns_after_broker_expiry_when_the_https_route_is_gone() {
         .unwrap();
     expected.push("queued during the outage");
     world.all_have(&[0, 1, 2], &expected).await;
-    world.says(1, "back on the socket").await;
-    expected.push("back on the socket");
+    world.says(1, "back online").await;
+    expected.push("back online");
     world.all_have(&[0, 1, 2], &expected).await;
     world.close().await;
 }
