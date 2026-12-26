@@ -705,37 +705,31 @@ impl BrokerClient {
     pub async fn read_through(&self, space: SpaceId, timeout: Duration) -> Result<()> {
         let mut changes = self.endpoint.changes();
         tokio::time::timeout(timeout, async {
+            let mut after = self.endpoint.space_position(space).await?.cursor;
             loop {
-                let applied = self.endpoint.space_info(space).await?.cursor;
-                if self.is_last(space, applied, timeout).await? {
+                let read = CursorRead {
+                    space,
+                    after,
+                    max: 256,
+                };
+                let end: CursorEnd = self.request(&read, timeout).await?;
+                if end.space != space || end.through < after {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+                if end.through == after {
+                    // Later pages can prove burns that fill earlier holes.
+                    // Only the local cursor proves that the whole prefix applied.
+                    while self.endpoint.space_position(space).await?.cursor < after {
+                        let _ = tokio::time::timeout(Duration::from_millis(250), changes.changed())
+                            .await;
+                    }
                     return Ok(());
                 }
-                let _ = tokio::time::timeout(Duration::from_millis(250), changes.changed()).await;
+                after = end.through;
             }
         })
         .await
         .unwrap_or(Err(SdkError::Outcome(Outcome::TimedOut)))
-    }
-
-    /// Whether the sequencer has nothing for this device in `space` after `seq`.
-    async fn is_last(&self, space: SpaceId, mut seq: Seq, timeout: Duration) -> Result<bool> {
-        loop {
-            let read = CursorRead {
-                space,
-                after: seq,
-                max: 256,
-            };
-            match self.request::<_, CursorEnd>(&read, timeout).await {
-                Ok(end) if end.through <= seq => return Ok(true),
-                // What lies between is not for this device.
-                Ok(end) => seq = end.through,
-                // An item comes before the end. The session delivers it as well.
-                Err(SdkError::Proto(rtk_proto::ProtoError::UnexpectedOperation)) => {
-                    return Ok(false);
-                }
-                Err(error) => return Err(error),
-            }
-        }
     }
 
     /// Append an execution-evidence event to the broker's journal and wait for its durable
@@ -1520,12 +1514,18 @@ async fn handshake<T: FrameTransport>(
 /// Where a queued report is stored: its kind and key.
 type ReportKey = (&'static str, Vec<u8>);
 
+struct ControlReply {
+    cursor: bool,
+    reply: oneshot::Sender<Result<Frame>>,
+}
+
 #[derive(Default)]
 struct Inflight {
     sends: BTreeMap<u64, OutboxId>,
     ids: BTreeSet<OutboxId>,
     evidence: BTreeMap<u64, oneshot::Sender<Result<AttemptAck>>>,
-    control: BTreeMap<u64, oneshot::Sender<Result<Frame>>>,
+    // A cursor query receives a page of deliveries before its answer.
+    control: BTreeMap<u64, ControlReply>,
     domains: BTreeMap<u64, oneshot::Sender<Result<Frame>>>,
     /// The pending quorum wakes this session asked about (§6.6).
     quorums: BTreeMap<u64, rtk_types::RequestId>,
@@ -1557,6 +1557,8 @@ struct Inflight {
     /// Spaces the broker could not read when last asked, as while their sequencer is away: when to
     /// ask again, and the delays between the tries.
     read_later: BTreeMap<SpaceId, (tokio::time::Instant, Backoff)>,
+    /// Only a transport refusal calls for a new subscription alongside the retry.
+    resubscribe: BTreeSet<SpaceId>,
     /// The reports under way, and for which space. Each space has those of one pass at a time.
     reports: BTreeMap<u64, (Option<SpaceId>, Vec<ReportKey>)>,
     /// Spaces whose reports the broker did not take for now: when to send them again, and the delays
@@ -1749,6 +1751,8 @@ async fn run_session<T: FrameTransport>(
             inflight.push.present(endpoint, &mut session).await?;
             // Items past a long wait were dropped, and nobody sends them again unasked.
             for (space, after) in endpoint.run(|ctx| receive::short(ctx)).await? {
+                inflight.catching_up.entry(space).or_insert(after);
+                endpoint.read_to_end().remove(&space);
                 inflight.read_after.insert(space, after);
                 inflight.read_next.insert(space, after);
             }
@@ -1782,13 +1786,16 @@ async fn run_session<T: FrameTransport>(
                 break;
             };
             // What refused the read refused to stream the space, too, whoever asked for the reads.
-            if inflight.read_later.contains_key(&space) {
+            if inflight.resubscribe.remove(&space) {
                 let cursors = vec![Cursor { space, after }];
                 let corr = session.corr();
                 inflight.resumes.insert(corr, vec![space]);
                 reads.push(Frame::wrap(corr, &SessionResume { cursors })?);
             }
             let corr = session.corr();
+            // A fresh resume or a dropped-item repair supersedes any
+            // outstanding read of the earlier prefix.
+            inflight.reads.retain(|_, asked| *asked != space);
             inflight.reads.insert(corr, space);
             reads.push(Frame::wrap(
                 corr,
@@ -1841,13 +1848,13 @@ async fn run_session<T: FrameTransport>(
                     return Ok(SessionEnd::Lost(None));
                 }
                 Some(Command::Control { mut frame, reply }) => {
-                    inflight.control.retain(|_, waiting| !waiting.is_closed());
+                    inflight.control.retain(|_, waiting| !waiting.reply.is_closed());
                     if reply.is_closed() { continue; }
                     if inflight.control.len() >= COMMAND_CAPACITY {
                         let _ = reply.send(Err(Outcome::Overloaded.into()));
                     } else {
                         frame.corr = session.corr();
-                        inflight.control.insert(frame.corr, reply);
+                        inflight.control.insert(frame.corr, ControlReply { cursor: frame.is::<CursorRead>(), reply });
                         session.send(vec![frame]).await?;
                     }
                 }
@@ -1903,7 +1910,7 @@ async fn run_session<T: FrameTransport>(
                     wait
                 });
                 inflight.evidence.retain(|_, waiting| !waiting.is_closed());
-                inflight.control.retain(|_, waiting| !waiting.is_closed());
+                inflight.control.retain(|_, waiting| !waiting.reply.is_closed());
                 inflight.domains.retain(|_, waiting| !waiting.is_closed());
                 let retry = std::mem::take(&mut inflight.retry);
                 // What only time makes due, a retry after its delay included, is looked for
@@ -2005,6 +2012,7 @@ async fn resume<T: FrameTransport>(
     // The first one says that this session listens, also when it names nothing.
     let first = !std::mem::replace(&mut inflight.resumed, true);
     for (cursor, (held, joined_at), _) in &cursors {
+        endpoint.read_to_end().remove(&cursor.space);
         inflight.catching_up.insert(cursor.space, *held);
         inflight.subscribed.insert(cursor.space, *joined_at);
         inflight.read_after.insert(cursor.space, cursor.after);
@@ -2028,7 +2036,7 @@ async fn resume<T: FrameTransport>(
 }
 
 fn fail_evidence(inflight: &mut Inflight) {
-    for (_, reply) in std::mem::take(&mut inflight.control) {
+    for (_, ControlReply { reply, .. }) in std::mem::take(&mut inflight.control) {
         let _ = reply.send(Err(Outcome::OutcomeUnknown { reason: None }.into()));
     }
     for (_, reply) in std::mem::take(&mut inflight.domains) {
@@ -2258,10 +2266,22 @@ async fn handle_frame(
     sends: &mut SendAttempts,
     frame: Frame,
 ) -> Result<Option<SessionEnd>> {
-    if let Some(reply) = inflight
-        .control
-        .remove(&frame.corr)
-        .or_else(|| inflight.domains.remove(&frame.corr))
+    // The broker correlates every item of a cursor page. Apply the
+    // deliveries here and return only the final answer to the requester.
+    let item = frame.is::<Deliver>()
+        || frame.is::<rtk_broker::wire::NoticeDeliver>()
+        || frame.is::<rtk_broker::wire::WelcomeDeliver>();
+    let page = item
+        && inflight
+            .control
+            .get(&frame.corr)
+            .is_some_and(|reply| reply.cursor);
+    if !page
+        && let Some(reply) = inflight
+            .control
+            .remove(&frame.corr)
+            .map(|control| control.reply)
+            .or_else(|| inflight.domains.remove(&frame.corr))
     {
         let result = if frame.is::<Refused>() {
             Err(SdkError::Outcome(frame.open::<Refused>()?.outcome))
@@ -2411,6 +2431,7 @@ async fn handle_frame(
             if outcome != Outcome::NotFound {
                 tracing::info!(target: "rtk_sdk", %space, %outcome, "a space can't be read now");
                 let draw = jitter(endpoint).await;
+                inflight.resubscribe.insert(space);
                 inflight.unread(space, draw);
                 return Ok(None);
             }
@@ -2459,14 +2480,19 @@ async fn handle_frame(
     } else if frame.is::<CursorEnd>() {
         let end: CursorEnd = frame.open()?;
         let space = end.space;
-        inflight.reads.remove(&frame.corr);
-        inflight.read_later.remove(&space);
-        let Some(held) = inflight.catching_up.get(&space).copied() else {
+        // An unrelated (or already timed-out) caller can also read this
+        // space. Its last page says nothing about the session's own read.
+        let Some(asked) = inflight.reads.remove(&frame.corr) else {
             return Ok(None);
         };
-        let lost = endpoint
-            .run(move |ctx| crate::contradiction::lost_from(ctx.tx, space))
-            .await?;
+        if asked != space {
+            return Err(Outcome::Malformed.into());
+        }
+        let Some(held) = inflight.catching_up.get(&space).copied() else {
+            inflight.read_later.remove(&space);
+            inflight.read_after.remove(&space);
+            return Ok(None);
+        };
         // A page boundary is not where the space stands: it is read until the broker answers the same
         // cursor. Only then does what was written offline leave, because a consent or a right that
         // ended meanwhile may stand on the last page, and only then is the broker's record judged.
@@ -2479,8 +2505,41 @@ async fn handle_frame(
             inflight.read_next.insert(space, end.through);
             return Ok(None);
         }
+        let (lost, record) = endpoint
+            .run(move |ctx| {
+                Ok((
+                    crate::contradiction::lost_from(ctx.tx, space)?,
+                    space::find(ctx.tx, space)?,
+                ))
+            })
+            .await?;
+        if lost.is_none()
+            && end.through >= held
+            && let Some(record) = &record
+            && (record.is_followed() || record.state == SpaceState::Leaving)
+            && (record.cursor < end.through
+                || inflight
+                    .read_after
+                    .get(&space)
+                    .is_some_and(|after| *after > end.through))
+        {
+            // A waiting admission holds the prefix. A header-only item,
+            // denial or proven burn advances it in receive::apply. Never
+            // skip an unexplained hole. Re-read from the applied position
+            // with backoff in case a missing delivery must be fetched again.
+            inflight.read_after.insert(space, record.cursor);
+            inflight.unread(space, jitter(endpoint).await);
+            return Ok(None);
+        }
+        inflight.read_later.remove(&space);
         inflight.read_after.remove(&space);
         inflight.catching_up.remove(&space);
+        if record.is_none_or(|record| {
+            matches!(record.state, SpaceState::Removed | SpaceState::Rejoining)
+        }) {
+            inflight.again.remove(&space);
+            return Ok(None);
+        }
         // By now this device holds every message of its own that a report can be about.
         inflight.kept.insert(space, 0);
         let again = inflight.again.remove(&space).unwrap_or_default();

@@ -434,6 +434,16 @@ async fn a_commit_waiting_for_identity_facts_is_applied_once_they_arrive_case<P,
         .unwrap();
     common::join(pki, &alice, &a, &bob, space).await;
     let before = bob.endpoint.space_info(space).await.unwrap().epoch;
+    b.close().await;
+    let waiting = bob
+        .endpoint
+        .send_text(
+            space,
+            bob.endpoint.space_info(space).await.unwrap().main_thread,
+            "wait for the add".into(),
+        )
+        .await
+        .unwrap();
     // Carol is added before Bob has her identity facts: the Add carries the device claim, and no card
     // that says who she is.
     alice.endpoint.admit_without_card(space).await.unwrap();
@@ -446,7 +456,21 @@ async fn a_commit_waiting_for_identity_facts_is_applied_once_they_arrive_case<P,
         .unwrap();
     a.wait_accepted(id, WAIT).await.unwrap();
     let after = alice.endpoint.sent_ref(id).await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let attempts = broker.send_attempts();
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    let read = b
+        .read_through(space, std::time::Duration::from_millis(500))
+        .await;
+    assert!(matches!(
+        read,
+        Err(rtk_sdk::SdkError::Outcome(Outcome::TimedOut))
+    ));
+    assert_eq!(
+        broker.send_attempts(),
+        attempts,
+        "even a refused stale send would be too soon"
+    );
     // The commit waits at Bob's cursor: not skipped, not refused.
     let info = bob.endpoint.space_info(space).await.unwrap();
     assert_eq!(info.epoch, before);
@@ -465,6 +489,7 @@ async fn a_commit_waiting_for_identity_facts_is_applied_once_they_arrive_case<P,
         bob.endpoint.space_info(space).await.unwrap().epoch,
         alice.endpoint.space_info(space).await.unwrap().epoch
     );
+    assert!(b.wait_accepted(waiting, WAIT).await.unwrap() > after.seq);
     for client in [a, b, c] {
         client.close().await;
     }

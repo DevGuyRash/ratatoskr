@@ -86,6 +86,7 @@ struct State {
 /// What a broker that lost or changed part of a space's record says instead of what it sequenced.
 #[derive(Default)]
 struct Told {
+    unrelated_end: Option<Seq>,
     /// Its record ends here.
     end: Option<Seq>,
     /// What it sends for a position: another notice, or nothing.
@@ -853,6 +854,17 @@ where
         }
     }
 
+    /// A late final frame from a different cursor request, before the next read response.
+    pub fn unrelated_end(&self, space: SpaceId, through: Seq) {
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(space)
+            .or_default()
+            .unrelated_end = Some(through);
+    }
+
     /// Answer reads of `space` as if its record ended at `end`, or with all of it again.
     pub fn end_record(&self, space: SpaceId, end: Option<Seq>) {
         self.inner
@@ -1459,11 +1471,37 @@ where
             };
             if refused {
                 let outcome = Outcome::TargetUnavailable;
-                return Some(vec![Frame::wrap(frame.corr, &Refused { outcome }).ok()?]);
+                let mut out = Vec::new();
+                if let Some(through) = self
+                    .inner
+                    .told
+                    .lock()
+                    .unwrap()
+                    .get_mut(&read.space)
+                    .and_then(|told| told.unrelated_end.take())
+                {
+                    out.push(
+                        Frame::wrap(
+                            u64::MAX,
+                            &CursorEnd {
+                                space: read.space,
+                                through,
+                                e1_available: None,
+                            },
+                        )
+                        .ok()?,
+                    );
+                }
+                out.push(Frame::wrap(frame.corr, &Refused { outcome }).ok()?);
+                return Some(out);
             }
             let (mut out, through) = self
                 .read(read.space, read.after, max, Some(principal))
                 .await;
+            // Like dispatch in the shipping broker, correlate the entire page.
+            for item in &mut out {
+                item.corr = frame.corr;
+            }
             let end = CursorEnd {
                 e1_available: (max == 0)
                     .then(|| selected_e1 && !self.inner.replication_lag.load(Ordering::SeqCst)),

@@ -950,6 +950,43 @@ fn settled(request: u8) -> Notice {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_end_cannot_release_an_unanswered_read() {
+    let mut w = TwoSpaces::new(7611).await;
+    let [space, other] = w.spaces;
+    w.stop().await;
+    let held = w.info(space).await.cursor;
+    let waiting = w.queues(space, "only after the last page").await;
+    w.broker.refuse_reads(space, u64::MAX);
+    // A different read ended at the cursor the automatic read started from.
+    // A genuine page still has the last held item to compare.
+    w.broker.unrelated_end(space, Seq(held.0 - 1));
+    w.start();
+    w.says(other, "an independent round trip").await;
+    assert_eq!(
+        w.alice.endpoint.outbox_status(waiting).await.unwrap(),
+        OutboxStatus::Queued
+    );
+    assert!(!w.alice.endpoint.broker_regressed());
+    w.broker.refuse_reads(space, 0);
+    w.client().wait_accepted(waiting, WAIT).await.unwrap();
+    w.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_last_look_applies_the_first_item_of_its_own_page() {
+    let mut w = TwoSpaces::new(7612).await;
+    let space = w.spaces[0];
+    w.stop().await;
+    let last = w.broker.sequence_notice(space, settled(17), None).await;
+    // No live subscription or automatic resume to mask a discarded first response.
+    let client = BrokerClient::start_bootstrap(w.alice.endpoint.clone(), w.broker.connector());
+    client.connected(WAIT).await.unwrap();
+    client.read_through(space, WAIT).await.unwrap();
+    assert_eq!(w.info(space).await.cursor, last);
+    client.close().await;
+}
+
 /// PRD §4.6, §18.5, §19: the last item a device read was a notice. The broker comes back with
 /// another one there, so its record is as long as before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
