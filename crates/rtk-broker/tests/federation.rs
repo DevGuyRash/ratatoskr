@@ -2137,7 +2137,7 @@ async fn late_after_the_end(env: Env) {
     ];
     for (id, (home, step)) in (1..).zip(steps) {
         let Some((frame, served)) = step else {
-            let device = bob.device;
+            let device = (bob.principal, bob.device);
             let session = home;
             fake.send(&PeerMessage::Ended { device, session }).await;
             continue;
@@ -2224,7 +2224,7 @@ async fn two_routes(env: Env) {
     let space = create_space(&mut alice).await;
     let through = Seq(add_members(&mut alice, space, 0, &[&bob]).await);
     let session = SessionId::from_bytes(random16());
-    let device = bob.device;
+    let device = (bob.principal, bob.device);
     let home = h.id;
     for id in 1..=4 {
         let mut path = route(home, id);
@@ -2301,7 +2301,7 @@ async fn late_lookup(env: Env) {
     let (r, org, mut h, mut q) = two_neighbors(&env, false).await;
     let bob = org.identity();
     let session = SessionId::from_bytes(random16());
-    let device = bob.device;
+    let device = (bob.principal, bob.device);
     for id in 1..=2 {
         let space = SpaceId::from_bytes(random16());
         let frame = Frame::wrap(7, &read(space)).unwrap();
@@ -2320,7 +2320,7 @@ async fn late_lookup(env: Env) {
             }
         };
         if id == 2 {
-            let point = format!("broker.relay_ended.{device}");
+            let point = format!("broker.relay_ended.{}", device.1);
             rtk_env::failpoints::set(&point, rtk_env::failpoints::Action::Error);
             h.send(&PeerMessage::Ended { device, session }).await;
             loop {
@@ -2384,7 +2384,7 @@ async fn ended_in_the_middle(env: Env) {
                 break id;
             }
         };
-        let (device, session) = (bob.device, earlier);
+        let (device, session) = ((bob.principal, bob.device), earlier);
         if ends {
             h.send(&PeerMessage::Ended { device, session }).await;
         }
@@ -2422,7 +2422,7 @@ async fn ended_in_the_middle(env: Env) {
         q.send(&PeerMessage::Ended { device, session }).await;
         loop {
             if let PeerMessage::Ended { device, session } = h.recv(WAIT).await.expect("the end") {
-                assert_eq!((device, session), (bob.device, later));
+                assert_eq!((device, session), ((bob.principal, bob.device), later));
                 break;
             }
         }
@@ -5117,12 +5117,42 @@ async fn routing(env: Env) {
     };
     let f = fake.id;
     for message in [
-        deliver(alice_id.device, 41, vec![f], MAX_HOPS, 1),
-        deliver(alice_id.device, 41, vec![f], MAX_HOPS, 1),
-        deliver(alice_id.device, 42, vec![a_id, f], MAX_HOPS, 2),
-        deliver(alice_id.device, 43, vec![f], 0, 3),
-        deliver(erin_id.device, 44, vec![f], MAX_HOPS, 4),
-        deliver(alice_id.device, 45, vec![f], MAX_HOPS, 5),
+        deliver(
+            (alice_id.principal, alice_id.device),
+            41,
+            vec![f],
+            MAX_HOPS,
+            1,
+        ),
+        deliver(
+            (alice_id.principal, alice_id.device),
+            41,
+            vec![f],
+            MAX_HOPS,
+            1,
+        ),
+        deliver(
+            (alice_id.principal, alice_id.device),
+            42,
+            vec![a_id, f],
+            MAX_HOPS,
+            2,
+        ),
+        deliver((alice_id.principal, alice_id.device), 43, vec![f], 0, 3),
+        deliver(
+            (erin_id.principal, erin_id.device),
+            44,
+            vec![f],
+            MAX_HOPS,
+            4,
+        ),
+        deliver(
+            (alice_id.principal, alice_id.device),
+            45,
+            vec![f],
+            MAX_HOPS,
+            5,
+        ),
     ] {
         fake.send(&message).await;
     }
@@ -5143,7 +5173,7 @@ async fn routing(env: Env) {
     );
 
     fake.send(&PeerMessage::Ended {
-        device: alice_id.device,
+        device: (alice_id.principal, alice_id.device),
         session: alice_home,
     })
     .await;
@@ -5549,7 +5579,7 @@ async fn fail_closed_deliveries(env: Env) {
     };
     q.send(&PeerMessage::Deliver {
         route: route(q.id, 2),
-        device: bob.device,
+        device: (bob.principal, bob.device),
         frame: Frame::wrap(0, &chunk).unwrap(),
     })
     .await;
@@ -5745,7 +5775,7 @@ async fn relay_routes(env: Env) {
                 frame,
             } = message
             {
-                assert_eq!(*device, dave.device);
+                assert_eq!(*device, (dave.principal, dave.device));
                 assert_eq!(route.path, vec![b_id, a_id]);
                 assert_eq!(route.hops_left, MAX_HOPS - 1);
                 if let Some(item) = Item::from_frame(frame) {
@@ -5777,7 +5807,7 @@ async fn relay_routes(env: Env) {
     );
 
     fake.send(&PeerMessage::Ended {
-        device: dave.device,
+        device: (dave.principal, dave.device),
         session: home,
     })
     .await;
@@ -6012,7 +6042,7 @@ proptest::proptest! {
                 path: path.into_iter().map(BrokerId).collect(),
                 hops_left,
             },
-            device: rtk_types::DeviceId::from_bytes([7; 16]),
+            device: (rtk_types::PrincipalId::from_bytes([6; 16]),rtk_types::DeviceId::from_bytes([7; 16])),
             frame: Frame::wrap(
                 id,
                 &rtk_broker::wire::Accepted {

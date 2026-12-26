@@ -493,7 +493,7 @@ impl Sessions {
         if !shared.limiter.allow(
             "sessions",
             &[(
-                crate::limits::Subject::Device(certificate.device),
+                crate::limits::Subject::Device((certificate.principal, certificate.device)),
                 shared.rates.sessions,
             )],
             now,
@@ -558,7 +558,7 @@ impl Sessions {
         shared
             .hub
             .register(
-                caller.device,
+                caller.address(),
                 SessionLink {
                     session: session.id,
                     tx,
@@ -712,8 +712,8 @@ impl Sessions {
             liveness,
         };
         match origin {
-            Some(_) => shared.hub.register(caller.device, link).await,
-            None => shared.hub.register_passive(caller.device, link),
+            Some(_) => shared.hub.register(caller.address(), link).await,
+            None => shared.hub.register_passive(caller.address(), link),
         }
         .map_err(BrokerError::refused)?;
         self.live
@@ -765,11 +765,11 @@ impl Sessions {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&session.id);
-        shared.hub.unregister(session.caller.device, session.id);
+        shared.hub.unregister(session.caller.address(), session.id);
         if session.origin.is_none()
             && let Some(federation) = &shared.federation
         {
-            federation.session_ended(session.caller.device, session.id);
+            federation.session_ended(session.caller.address(), session.id);
         }
         let spaces =
             std::mem::take(&mut *session.subscribed.lock().unwrap_or_else(|e| e.into_inner()));
@@ -898,13 +898,13 @@ impl Sessions {
     }
 
     /// The live sessions of `principal`'s devices.
-    pub(crate) fn devices_of(&self, principal: PrincipalId) -> Vec<DeviceId> {
+    pub(crate) fn devices_of(&self, principal: PrincipalId) -> Vec<crate::DeviceAddress> {
         self.live
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
             .filter(|s| s.caller.principal == principal)
-            .map(|s| s.caller.device)
+            .map(|s| s.caller.address())
             .collect()
     }
 }
@@ -2800,16 +2800,16 @@ where
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
             if register.token.is_empty() {
-                shared.push_registrations.remove(caller.device);
-                shared.push.withdraw(caller.device, register.platform);
+                shared.push_registrations.remove(caller.address());
+                shared.push.withdraw(caller.address(), register.platform);
             } else {
                 shared
                     .push
-                    .register(caller.device, register.platform, &register.token)
+                    .register(caller.address(), register.platform, &register.token)
                     .map_err(BrokerError::refused)?;
                 shared
                     .push_registrations
-                    .insert(caller.device, register.platform);
+                    .insert(caller.address(), register.platform);
             }
             Ok(vec![Frame::wrap(
                 0,

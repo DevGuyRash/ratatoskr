@@ -18,6 +18,7 @@ use rtk_proto::{
 use rtk_types::{DeviceId, Outcome, PrincipalId, Seq};
 
 on_both! {
+    a_legacy_duplicate_file_needs_operator_action => legacy_duplicates;
     a_peers_org_cannot_revoke_somebody_of_this_one => revoked_by_a_peer;
     a_peers_org_cannot_act_as_somebody_of_this_one => relayed_by_a_peer;
     a_revocation_from_before_the_home_binding_stops_no_link => revoked_before_the_binding;
@@ -332,4 +333,21 @@ async fn borrowed_device_id(env: Env) {
     drop(world.peer);
     world.other.stop().await;
     world.broker.stop().await;
+}
+
+async fn legacy_duplicates(env: Env) {
+    let dir = env.path("state");
+    broker_directory(&dir);
+    let file = dir.join("device-duplicates");
+    // Two old IDs have exactly the length of one new entry.
+    let old = [random16(), random16()].concat();
+    std::fs::write(&file, &old).unwrap();
+    let Err(rtk_broker::BrokerError::Config(reason)) = env.try_start(Start::default()).await else {
+        panic!("legacy duplicate records must stop startup");
+    };
+    assert!(
+        reason.contains("device-duplicates") && reason.contains("revoke"),
+        "{reason}"
+    );
+    assert_eq!(std::fs::read(file).unwrap(), old);
 }
