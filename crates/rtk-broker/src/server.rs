@@ -81,6 +81,7 @@ pub(crate) struct Server<P, J> {
     pub(crate) tls: rtk_net::tls::ServerTls,
     #[cfg(feature = "ohttp")]
     pub(crate) oblivious_gateways: Vec<Arc<rtk_net::oblivious::Gateway>>,
+    pub(crate) relay_lookups: std::collections::BTreeMap<IpAddr, crate::config::Rate>,
     pub(crate) allowed_origins: Vec<String>,
     pub(crate) behind_proxy: bool,
     /// Whether this broker dates its KT checkpoints with its own co-signer (§5.1, §7.6).
@@ -1552,26 +1553,27 @@ where
     J: JournalStore + Clone + 'static,
 {
     let shared = server.shared.clone();
-    let rate = shared.rates.lookups;
-    let rate = crate::config::Rate {
-        count: rate
-            .count
-            .saturating_mul(if relayed { RELAY_RATE_MULTIPLIER } else { 1 }),
-        ..rate
+    // Only an operator-declared transport peer gets an aggregate KT allowance.
+    // OHTTP by itself says nothing about how many people share this address.
+    let declared = server.relay_lookups.get(&ip).filter(|_| relayed);
+    let (bucket, rate, refusal) = match declared {
+        Some(&rate) if shared.rates.lookups.count != 0 => {
+            ("ohttp-kt-lookup", rate, rtk_net::fetch::KT_RELAY_LIMIT)
+        }
+        _ => (
+            "kt-lookup",
+            shared.rates.lookups,
+            rtk_net::fetch::KT_ADDRESS_LIMIT,
+        ),
     };
-    if !shared.limiter.allow(
-        if relayed {
-            "ohttp-kt-lookup"
-        } else {
-            "kt-lookup"
-        },
-        &[(Subject::Address(ip), rate)],
-        shared.now(),
-    ) {
+    if !shared
+        .limiter
+        .allow(bucket, &[(Subject::Address(ip), rate)], shared.now())
+    {
         return respond(
             StatusCode::TOO_MANY_REQUESTS,
             "text/plain",
-            Bytes::from_static(b"overloaded"),
+            Bytes::from_static(refusal),
         );
     }
     let Ok(body) = read_body(&shared, request.into_body(), 4_096).await else {

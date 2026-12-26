@@ -74,3 +74,19 @@ The space moves when the broker next acquires its lease, which is at its first u
 ## Push
 
 `[push]` names the provider credentials: `fcm_credentials`, or `apns_credentials` with `apns_topic`. Without them a registration answers `capability-absent`. Devices register through the SDK or the [C ABI](../rtk-ffi/README.md) and present their token at every connection, because the broker keeps it only in memory. An empty token withdraws it.
+
+### Public KT lookup limits (§5, §13.3, §13.9)
+
+A public handle lookup needs no login. Direct callers and undeclared OHTTP senders share `rate.lookups` at each source IP, including unsuccessful lookups. An authenticated introduction card read also spends the caller's identity and organization allowances. Before enabling a relay, disclose that the relay sees and limits client addresses while the broker sees a common egress address and limits its aggregate traffic. The relay and broker must be independent for oblivious fetch protection.
+
+In the gateway's TOML, declare each dedicated relay egress address with its own allowance. For example, two thousand lookups per minute on one relay would use the following table.
+
+```toml
+[oblivious_gateway.relay_lookups."192.0.2.1"]
+count = 2000
+per_ms = 60000
+```
+
+Use the socket peer the broker actually sees. Never list a general reverse proxy or a shared NAT as a dedicated relay. Each listed address has an independent KT counter for OHTTP. A zero global lookup count disables all lookups. The separate envelope work limit still applies. HTTP 429 inside the response names the spent allowance with `kt-lookup-address-limit` or `kt-lookup-relay-limit`.
+
+This repository supplies a ciphertext forwarder without an inbound relay server. Relay operators must count every incoming envelope by the connecting client's address before forwarding, including requests that will miss. Because the relay cannot inspect the request, apply this limit to all envelopes. Return an outer HTTP 429 when the client address limit is reached. Never forward client addresses, cookies or identifiers to the gateway.

@@ -1149,6 +1149,22 @@ async fn fetch_lookup(
     decode_lookup(&fetch(network, &url, kt_lookup_request(principal)?).await?)
 }
 
+pub(crate) fn check_lookup_limit(response: &rtk_net::HttpResponse) -> Result<()> {
+    if response.status == http::StatusCode::TOO_MANY_REQUESTS {
+        let reason = match response.body.as_slice() {
+            rtk_net::fetch::KT_RELAY_LIMIT => {
+                "The declared relay has reached its shared KT lookup limit."
+            }
+            rtk_net::fetch::KT_ADDRESS_LIMIT => {
+                "The source address has reached its KT lookup limit."
+            }
+            _ => "The KT lookup rate limit was reached.",
+        };
+        return Err(SdkError::LookupLimited(reason));
+    }
+    Ok(())
+}
+
 async fn fetch(network: &rtk_net::Network, url: &str, body: Vec<u8>) -> Result<Vec<u8>> {
     fetch_held(network, url, body)
         .await?
@@ -1183,6 +1199,9 @@ async fn fetch_held(
             rtk_net::SendProgress::default(),
         )
         .await?;
+    if url.ends_with(KT_LOOKUP_PATH) {
+        check_lookup_limit(&response)?;
+    }
     match response.status {
         http::StatusCode::OK => Ok(Some(response.body.to_vec())),
         http::StatusCode::NOT_FOUND => Ok(None),
