@@ -248,6 +248,18 @@ async fn deposed_sequencer(env: Env) {
     assert_eq!(refused(&reply), Outcome::Fenced);
     // A quiet reader learns of the loss without sending another request.
     assert_eq!(reader.ended(WAIT).await, Some(Some(Outcome::Fenced)));
+    if env.backend == Backend::Postgres {
+        // Reconnect at the current cursor, so no backlog decision can
+        // incidentally detect the wrong holder. The second lease is live.
+        let mut stale = Client::connect(first.addr, &env.ca, &reader_id).await;
+        let answer = stale
+            .call(&rtk_proto::SessionResume {
+                cursors: vec![rtk_proto::Cursor { space, after }],
+            })
+            .await;
+        assert_eq!(refused(&answer), Outcome::Fenced);
+        stale.close().await;
+    }
     let mut replacement = Client::connect(second.addr, &env.ca, &reader_id).await;
     resume(&mut replacement, space, before.annotation.statement.seq.0).await;
     let caught_up = items(&mut replacement, 1, WAIT).await;

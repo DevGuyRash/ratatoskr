@@ -1676,7 +1676,7 @@ where
                 reply,
             } => {
                 let result = self.subscribe(caller, after, subscriber).await;
-                let _ = reply.send(result);
+                let _ = reply.send(self.fenced(result).await);
             }
             Command::Member {
                 caller,
@@ -4680,6 +4680,12 @@ where
         subscriber: std::sync::Weak<Subscriber>,
     ) -> BrokerResult<Subscribed> {
         let recipient = self.reader(&caller, after).await?;
+        // Stored recovery pages are available without a writer. Only the
+        // current sequencer can promise notifications for later commits.
+        if self.shared.journals.mode() != crate::journal::ServingMode::FailClosed {
+            let lease = self.writable().await?;
+            drop(self.begin(lease).await?);
+        }
         let id = subscriber
             .upgrade()
             .ok_or_else(|| BrokerError::refused(Outcome::TargetUnavailable))?
