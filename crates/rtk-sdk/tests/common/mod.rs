@@ -873,11 +873,15 @@ impl Member {
     }
 
     pub async fn reopen_with_wake(&mut self, pki: &Pki, wake: rtk_sdk::WakeLimits) {
-        let mut recorded = self.endpoint.device_state().await.unwrap().statement;
-        let store = EndpointStore::open(&self.db).unwrap();
         self.seed += 1000;
         let mut config = pki.config(self.keystore.clone(), self.seed);
         config.wake = wake;
+        self.reopen_with_config(pki, config).await;
+    }
+
+    pub async fn reopen_with_config(&mut self, pki: &Pki, config: EndpointConfig) {
+        let mut recorded = self.endpoint.device_state().await.unwrap().statement;
+        let store = EndpointStore::open(&self.db).unwrap();
         self.endpoint = Endpoint::open(store, config).await.unwrap();
         // The broker answers for every space the reopened copy asks about. One that is missing in
         // the later record is one this device was removed from, by a commit it had read.
@@ -1485,6 +1489,12 @@ impl OffClock {
         let clock = Self::default();
         clock.set(ms);
         clock
+    }
+    pub fn advance(&self, by: DurationMs) {
+        self.0.fetch_add(
+            i64::try_from(by.as_millis()).unwrap(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
     }
     pub fn set(&self, ms: i64) {
         self.0.store(ms, std::sync::atomic::Ordering::SeqCst);

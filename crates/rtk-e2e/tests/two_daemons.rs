@@ -1080,7 +1080,8 @@ async fn daemons_deliver_over_wss_long_poll_and_events() {
 
 fn scan_symbol(image: &std::path::Path) -> Vec<u8> {
     let scan = std::process::Command::new("zbarimg")
-        .args(["--quiet", "--raw"])
+        // A dense QR can also look like a linear barcode to a multi-format scanner.
+        .args(["--quiet", "--raw", "-Sdisable", "-Sqrcode.enable"])
         .arg(image)
         .output()
         .expect("QR integration test requires zbarimg (zbar-tools)");

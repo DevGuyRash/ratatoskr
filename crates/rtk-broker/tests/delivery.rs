@@ -1356,9 +1356,27 @@ async fn burn_after_queueing(env: Env) {
             &[SqlParam::Bytes(space.as_bytes().to_vec())]
         )
         .await,
-        register_rows - 72,
-        "each burn removes its candidate list and retains the journaled history"
+        // Each burn drops its candidates and expiry audience, replaces its recipient
+        // row with history, and keeps a report. All 72 share one new sender range.
+        register_rows - 72 + 1,
+        "burns retire the delivery rows and retain the sender reports"
     );
+    use rtk_broker::wire::{KeptReports, Report, ReportsRead};
+    let page: KeptReports =
+        open_or_refusal(&alice.call(&ReportsRead { space, taken: 0 }).await).unwrap();
+    assert_eq!(page.reports.len(), 72);
+    let burned = std::iter::once(&early).chain(&later).chain([&last]);
+    for (report, sent) in page.reports.iter().zip(burned) {
+        let Report::Receipt(signed) = report else {
+            panic!("expected a broker burn receipt");
+        };
+        let receipt = signed.verify(&broker.key).unwrap();
+        assert_eq!(receipt.kind(), rtk_proto::ReceiptKind::Burned);
+        assert_eq!(
+            receipt.subject(),
+            &rtk_proto::ReceiptSubject::Message(sent.annotation.statement.message_ref())
+        );
+    }
 
     if let Some(primary) = &counter {
         primary.take_reads();

@@ -17,7 +17,6 @@ use std::time::Duration;
 use common::{
     DEPLOY_E2, Member, PAYOUT_E2, Pki, WAIT, eventually, introduce, loopback_network, port_of,
 };
-use rtk_env::{Clock, ManualClock, SystemClock};
 use rtk_net::Limits;
 use rtk_policy::{Right, SpaceTemplate};
 use rtk_proto::{
@@ -32,11 +31,11 @@ use rtk_sdk::{
 use rtk_testkit::{ExternalFake, ExternalMode, TestCa};
 use rtk_types::{
     DurationMs, Generation, HasOutcome, MessageRef, Outcome, ProposalId, RequestId, Seq, SpaceId,
-    ThreadId, Timestamp, WakeLevel,
+    ThreadId, WakeLevel,
 };
 
 struct World {
-    clock: ManualClock,
+    clock: common::OffClock,
     pki: Pki,
     broker: common::SqliteBroker,
     alice: Member,
@@ -68,8 +67,8 @@ fn rights(of: &[&str]) -> BTreeSet<Right> {
 }
 
 async fn world(seed: u64) -> World {
-    let start = SystemClock.now().as_millis() - DurationMs::from_mins(30).as_millis();
-    let clock = ManualClock::new(Timestamp::from_millis(start));
+    // Stay behind MLS time while letting sends retry after an epoch change.
+    let clock = common::OffClock::new(-1_800_000);
     let pki = Pki::new(Arc::new(clock.clone()));
     let broker = pki.sqlite_broker();
     let alice = Member::enroll(&pki, seed, PrincipalKind::Human).await;

@@ -585,6 +585,11 @@ async fn execute(
         .unwrap()
         .unwrap();
     assert_eq!(snapshot.message, asked);
+    // Reopening compares startup state but still holds effects until feed and
+    // execution evidence replay. This deployment supplies its own signed feeds.
+    bob.endpoint.apply_feeds(world.pki.feeds(2)).await.unwrap();
+    client.synchronize_evidence(space).await.unwrap();
+    bob.endpoint.complete_resync().await.unwrap();
     let runner = rtk_sdk::EffectRunner::new(bob.endpoint.clone());
     runner
         .claim(&client, space, request, Generation(1))
@@ -629,7 +634,7 @@ async fn execute(
         ];
         sdk::eventually(&bob.endpoint, || async {
             world.env.query_count(Db::Primary,
-                "SELECT count(*) FROM space_log WHERE space_id=$1 AND seq=$2 AND burned=1 AND length(ciphertext)=0",
+                "SELECT count(*) FROM space_log WHERE space_id=$1 AND seq=$2 AND burned AND length(ciphertext)=0",
                 &params).await == 1
         }).await;
     }
@@ -973,10 +978,7 @@ async fn a_wake_reaches_the_agent_over_each_binding() {
         assert_eq!(*client.status().borrow(), rtk_sdk::ClientStatus::Closed);
         drop(client);
         world.says(0, "while away").await;
-        let client = BrokerClient::start_bootstrap(
-            member.endpoint.clone(),
-            connector(&world.env, &world.pki, world.address),
-        );
+        let client = resume(&member, connector(&world.env, &world.pki, world.address));
         client.connected(sdk::WAIT).await.unwrap();
         world.people.push(Seat { member, client });
         world
