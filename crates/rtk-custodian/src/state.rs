@@ -224,7 +224,7 @@ pub(crate) struct Preflight {
 }
 
 /// An imported value awaiting its activation ceremony (CI-3′ "imported, pending-activation").
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct PendingImport {
     pub version: VersionId,
     pub principal: PrincipalId,
@@ -236,8 +236,38 @@ pub(crate) struct PendingImport {
     pub bundle: PolicyBundle,
     pub recipients: Vec<CustodianRecipient>,
     /// The value, sealed to this custodian under the staging binding.
-    pub staged: SecretEnvelope,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "staging_envelope"
+    )]
+    pub staged: Option<SecretEnvelope>,
+    /// Digest of the exact signed ceremony that consumed the registry activation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation: Option<[u8; 32]>,
+    /// Replaces staging until the endpoint acknowledges durable installation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed: Option<rtk_proto::SecretPayload>,
     pub exposure: Vec<String>,
+}
+
+/// §7.11 import recovery. Old records encode a required envelope without an Option tag.
+mod staging_envelope {
+    use super::*;
+    pub(super) fn serialize<S: serde::Serializer>(
+        value: &Option<SecretEnvelope>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let Some(envelope) = value else {
+            return Err(serde::ser::Error::custom("missing staging envelope"));
+        };
+        envelope.serialize(serializer)
+    }
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<SecretEnvelope>, D::Error> {
+        SecretEnvelope::deserialize(deserializer).map(Some)
+    }
 }
 
 /// One entry of the sealed use ledger (§7.11 "Use ledger"): handle, use, destination, slice

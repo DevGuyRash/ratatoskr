@@ -1874,6 +1874,57 @@ async fn a_lapsed_local_upload_does_not_block_the_next_rotation() {
     fixture.stop().await;
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn import_confirmation_resumes_on_both_sides_of_sealing() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    let (handle, proposal) = fixture.import(&canary).await;
+    let confirm = fixture.confirm(&proposal).await;
+    fixture
+        .restart(Some("custodian.ingest.after_activation=error"))
+        .await;
+    assert_eq!(
+        confirm_refusal(&fixture, &confirm).await.0,
+        rtk_types::Outcome::Failed
+    );
+    fixture.restart(Some("secret.before_install=crash")).await;
+    assert!(
+        fixture
+            .daemon
+            .client
+            .call::<ops::Confirm>(&confirm, support::WAIT)
+            .await
+            .is_err()
+    );
+    assert!(
+        String::from_utf8_lossy(&fixture.daemon.process.as_ref().unwrap().stderr())
+            .contains("rtk failpoint secret.before_install: crash")
+    );
+    fixture.restart(None).await;
+    let committed = completed(fixture.daemon.call::<ops::Confirm>(&confirm).await);
+    assert_eq!(committed.generation, rtk_types::Generation(1));
+    fixture.restart(None).await;
+    use_import(&fixture, handle).await;
+    let (runtime, client) = fixture.offline().await;
+    let mut published = Vec::new();
+    for entry in runtime
+        .endpoint()
+        .history(fixture.up.solo.space)
+        .await
+        .unwrap()
+    {
+        if let Ok(payload) = runtime.endpoint().sealed_secret(entry.message).await
+            && payload.handle.id() == handle
+        {
+            published.push(entry.message.seq);
+        }
+    }
+    assert_eq!(published, [committed.seq]);
+    client.stop().await.unwrap();
+    fixture.stop().await;
+}
+
 /// §7.11 "rotate": a new value under the same handle ID, with the next policy generation;
 /// custodians use the newest generation they hold. While the rotation waits for its activation
 /// the active generation keeps signing; once activated, the same handle signs with the new key,

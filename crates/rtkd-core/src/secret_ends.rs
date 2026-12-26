@@ -316,6 +316,17 @@ pub(crate) async fn deliver(
     let client = endpoint.sequencer().await?;
     let (handle, generation) = (record.policy.handle, record.policy.generation);
     if record.outbox.is_none() {
+        // Installation is durable. Repeat this acknowledgment after a crash before publication.
+        if matches!(
+            crate::ops::secret::creation_origin(record)?,
+            rtk_proto::IngestOrigin::Import | rtk_proto::IngestOrigin::ImportFromDevice
+        ) {
+            let custodian = context
+                .custodian
+                .as_ref()
+                .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "custodian peer"))?;
+            finish_import(custodian, record).await?;
+        }
         let payload = record
             .payload
             .clone()

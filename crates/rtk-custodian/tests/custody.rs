@@ -1284,6 +1284,77 @@ async fn acceptance_replaces_the_import_label_with_the_new_generation_origin() {
     assert_eq!(held.handle.display_name(), "generated successor");
 }
 
+#[tokio::test]
+async fn only_the_same_device_import_confirmation_recovers_the_sealed_reply_until_install() {
+    let env = Env::new();
+    let creator = Creator::new(1);
+    let custodian = env.open().await;
+    let target = rtk_crypto::X25519Secret::generate(&mut OsRng).public_key();
+    custodian.vouch_for_recipients();
+    let policy = policy_for_token(&creator, target, env.now());
+    let value = Zeroizing::new(bearer());
+    let request = creator.request(
+        &policy,
+        IngestOrigin::ImportFromDevice,
+        target,
+        value.len(),
+        env.now(),
+    );
+    assert!(matches!(
+        custodian.put(&creator.context(), request, value).await,
+        IngestAnswer::PendingActivation { .. }
+    ));
+    let device = device_key();
+    let confirm = creator.confirm(&device, policy.handle, policy.generation, env.now());
+    let first = sealed(
+        custodian
+            .activate(
+                &creator.context(),
+                policy.handle,
+                &confirm,
+                &device.verifying_key(),
+                &[],
+            )
+            .await,
+    );
+    drop(custodian);
+    let custodian = env.open().await;
+    custodian.vouch_for_recipients();
+    let different = creator.confirm(&device, policy.handle, policy.generation, env.now());
+    assert!(matches!(
+        custodian
+            .activate(
+                &creator.context(),
+                policy.handle,
+                &different,
+                &device.verifying_key(),
+                &[]
+            )
+            .await,
+        IngestAnswer::Refused(Outcome::CeremonyRequired)
+    ));
+    let retry = async || {
+        custodian
+            .activate(
+                &creator.context(),
+                policy.handle,
+                &confirm,
+                &device.verifying_key(),
+                &[],
+            )
+            .await
+    };
+    assert!(sealed(retry().await) == first);
+    custodian
+        .finish_import(policy.handle, policy.generation)
+        .await
+        .unwrap();
+    assert!(matches!(
+        retry().await,
+        IngestAnswer::Refused(Outcome::NotFound)
+    ));
+}
+
 mod untrusted_input {
     use proptest::prelude::*;
     use rtk_custodian::PolicyBundle;
