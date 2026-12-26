@@ -52,7 +52,7 @@ pub trait ShlinkCustodian: Sync {
 pub struct EndpointShlink<C> {
     origin: Origin,
     key: SecretHandle,
-    pub owner: PrincipalId,
+    owner: PrincipalId,
     custodian: C,
     lookup: bool,
     retention: DurationMs,
@@ -286,13 +286,53 @@ impl<C: ShlinkCustodian> EndpointShlink<C> {
     /// Use a disposable URL created by this owner and a distinct principal's author-only key.
     /// Probe mutations are journaled effects too. A shared instance is enabled only after
     /// every probe succeeds, and a server version change invalidates the result.
-    pub async fn probe_isolation<D: ShlinkCustodian>(
+    /// Supply a fresh operator-owned file path for each run. The listing is an audit
+    /// record, never an importable authorization. Restarting requires fresh probes.
+    pub async fn qualify_shared<D: ShlinkCustodian>(
+        &self,
+        listing: &std::path::Path,
+        network: &Network,
+        other: &EndpointShlink<D>,
+        command: &ShortenCommand,
+        edit: EffectCall<'_>,
+        delete: EffectCall<'_>,
+    ) -> Result<IsolationConformance> {
+        use tokio::io::AsyncWriteExt;
+        let unavailable =
+            |_| Error::new(Outcome::JournalUnavailable, "shlink qualification record");
+        let mut file = tokio::fs::File::create_new(listing)
+            .await
+            .map_err(unavailable)?;
+        let version = self.version(network).await;
+        let result = match &version {
+            Ok(version) => {
+                self.probe_isolation(network, other, command, edit, delete, version)
+                    .await
+            }
+            Err(_) => Err(Error::denied()),
+        };
+        let record = serde_json::json!({
+            "origin": self.origin.as_str(),
+            "version": version.as_ref().ok(),
+            "hosting": if result.is_ok() { "shared-operator" } else { "personal-only" },
+            "passed": result.is_ok(),
+        });
+        file.write_all(record.to_string().as_bytes())
+            .await
+            .map_err(unavailable)?;
+        file.sync_all().await.map_err(unavailable)?;
+        version?;
+        result
+    }
+
+    async fn probe_isolation<D: ShlinkCustodian>(
         &self,
         network: &Network,
         other: &EndpointShlink<D>,
         command: &ShortenCommand,
         edit: EffectCall<'_>,
         delete: EffectCall<'_>,
+        version: &str,
     ) -> Result<IsolationConformance> {
         if self.origin != other.origin
             || self.key.id() == other.key.id()
@@ -301,7 +341,6 @@ impl<C: ShlinkCustodian> EndpointShlink<C> {
             return Err(Error::denied());
         }
         self.check_command(command)?;
-        let version = self.version(network).await?;
         if self.lookup(network, command).await?.is_none() {
             return Err(Error::denied());
         }
@@ -370,7 +409,7 @@ impl<C: ShlinkCustodian> EndpointShlink<C> {
             return Err(Error::denied());
         }
         Ok(IsolationConformance {
-            version,
+            version: version.to_owned(),
             origin: self.origin.clone(),
             owner_key: self.key.id(),
             owner: self.owner,

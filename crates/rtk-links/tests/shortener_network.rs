@@ -415,14 +415,14 @@ async fn shlink_journal_boundary_retries_key_isolation_and_native_fragment_hygie
     for leak in ["GET", "list", "PATCH", "DELETE", "visits"] {
         server.state.lock().unwrap().leak = Some(leak);
         assert!(
-            conformance(&endpoint, &other, &network, &command, &server.origin)
+            conformance(&endpoint, &other, &network, &command, &server.origin, true)
                 .await
                 .is_err(),
             "probe must catch {leak}"
         );
     }
     server.state.lock().unwrap().leak = None;
-    let proof = conformance(&endpoint, &other, &network, &command, &server.origin)
+    let proof = conformance(&endpoint, &other, &network, &command, &server.origin, false)
         .await
         .unwrap();
     assert_eq!(proof.version(), "4.4.0");
@@ -607,6 +607,7 @@ async fn conformance(
     network: &Network,
     command: &ShortenCommand,
     origin: &Origin,
+    personal_only: bool,
 ) -> Result<IsolationConformance> {
     let (mut edit, ek) = machine(
         other.classification()?,
@@ -624,8 +625,11 @@ async fn conformance(
         origin,
         true,
     );
-    owner
-        .probe_isolation(
+    let dir = tempfile::tempdir().unwrap();
+    let listing = dir.path().join("qualification.json");
+    let result = owner
+        .qualify_shared(
+            &listing,
             network,
             other,
             command,
@@ -642,5 +646,18 @@ async fn conformance(
                 now: NOW,
             },
         )
-        .await
+        .await;
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(listing).unwrap()).unwrap();
+    assert_eq!(record["version"], "4.4.0");
+    assert_eq!(record["origin"], origin.as_str());
+    assert_eq!(
+        record["hosting"],
+        if personal_only {
+            "personal-only"
+        } else {
+            "shared-operator"
+        }
+    );
+    result
 }
