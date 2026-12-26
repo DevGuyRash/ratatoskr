@@ -4268,18 +4268,13 @@ pub(crate) fn check_admission(
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     // A claim is tied to the exact Add and its signed header, never to the broker's view of
     // the committer's rights. A missing claim is an input the commit must wait for.
-    // One made under a policy that this device went on without is there, and will not get older.
-    let known = match crate::missed::any(tx, record.space)? {
-        true => Generation(u64::MAX),
-        false => record.policy.generation,
-    };
     let authorization = facts::committer_admission(
         tx,
         record.space,
         candidate.principal,
         committer.device,
         key_package_ref,
-        known,
+        Generation(policy.generation),
     )?
     .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
     let holders = match authorization.statement.right {
@@ -5496,13 +5491,13 @@ pub(crate) fn process_commit(
     summary: &CommitSummary,
 ) -> Result<Vec<Signed<JoinConsent>>> {
     crate::space_management::check_commit(tx, record, at, summary)?;
-    // Waiting for a newer policy never ends at a device that went on without it.
-    if policy_generation > header_generation(tx, record)?
-        && !crate::missed::any(tx, record.space)?
-    {
+    let mut policy = admission_policy(record, roster, at);
+    if crate::missed::any(tx, record.space)? {
+        // The commit may rest on a policy that this device went on without. Waiting brings none.
+        policy.generation = u64::MAX;
+    } else if policy_generation > header_generation(tx, record)? {
         return Err(Outcome::PolicyInputStale.into());
     }
-    let policy = admission_policy(record, roster, at);
     record.policy.check_newcomers(
         roster
             .iter()
