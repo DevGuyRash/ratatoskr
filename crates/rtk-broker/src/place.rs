@@ -12,10 +12,10 @@
 //! its machine is whole again.
 //!
 //! The broker inside a person's own daemon makes no claim: nothing moves such an installation as a
-//! whole, so its owner could not avoid the closure (§5.1). There only a copy that somebody declared
-//! counts.
+//! whole, so its owner could not avoid the closure (§5.1). Instead its SQLite writers keep separate
+//! progress records. Only a strictly newer observation counts as evidence of a restore.
 //!
-//! What this cannot tell: a snapshot or an image of a whole system, which carries the machine's ID
+//! What a place claim cannot tell: a snapshot or an image of a whole system, which carries the machine's ID
 //! with it, wherever it runs; an image or a snapshot of a disk or a file system that was put back into
 //! the same machine; and files written back over the existing ones. Where the journals are kept
 //! elsewhere and went on since, `tenure` finds these out.
@@ -215,5 +215,52 @@ pub fn hold(directory: &Path) -> io::Result<Option<Held>> {
         Ok(()) => Ok(Some(Held(file))),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
+/// §5.1. Keep the observations alongside the installation, outside DIR/broker and DIR itself.
+/// Use the broker identity so renaming DIR or making a fresh installation is harmless.
+pub(crate) fn records(directory: &Path, broker: rtk_proto::BrokerId) -> io::Result<PathBuf> {
+    let directory = directory.canonicalize()?;
+    let installation = if directory.ends_with("broker") {
+        directory.parent().unwrap_or(&directory)
+    } else {
+        &directory
+    };
+    let name = format!(
+        ".ratatoskr-progress-{}",
+        data_encoding::HEXLOWER.encode(broker.as_bytes())
+    );
+    let parent = installation.parent().unwrap_or(installation);
+    let records = parent.join(&name);
+    let create = |path: &Path| -> io::Result<()> {
+        #[cfg(windows)]
+        rtk_crypto::private_fs::directory(path)?;
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+            match std::fs::DirBuilder::new().mode(0o700).create(path) {
+                Ok(()) => rtk_crypto::private_fs::sync_directory(path.parent().unwrap_or(path))?,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+            let meta = path.symlink_metadata()?;
+            if !meta.is_dir()
+                || meta.mode() & 0o077 != 0
+                || meta.uid() != directory.metadata()?.uid()
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+        Ok(())
+    };
+    // A service may own only its state directory. Still cover replacement of its broker files.
+    match create(&records) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied && !records.try_exists()? => {
+            let local = installation.join(name);
+            create(&local)?;
+            Ok(local)
+        }
+        result => result.map(|()| records),
     }
 }

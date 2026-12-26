@@ -1,7 +1,7 @@
 //! Bounded shard writer and WAL readers. Only this thread runs SQLite writes.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -75,7 +75,7 @@ impl Database {
             None => Connection::open_in_memory(),
         }
         .map_err(error)?;
-        Self::from_connection(path, connection, migrate)
+        Self::from_connection(path, connection, migrate, None)
     }
     pub fn open_existing(
         path: &Path,
@@ -83,12 +83,47 @@ impl Database {
     ) -> StoreResult<Self> {
         let connection =
             Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(error)?;
-        Self::from_connection(Some(path), connection, migrate)
+        Self::from_connection(Some(path), connection, migrate, None)
     }
+    /// §5.1. Compare before any writer can run. A newer record survives until the caller
+    /// has durably declared a restore and allowed the first new transaction.
+    pub fn open_observed(
+        path: &Path,
+        migrate: fn(&Connection) -> StoreResult<()>,
+        record: &Path,
+    ) -> StoreResult<(Self, bool)> {
+        let connection = Connection::open(path).map_err(error)?;
+        let progress = Progress::load(record).map_err(progress_error)?;
+        let current = if connection
+            .table_exists(None, "rtk_local_progress")
+            .map_err(error)?
+        {
+            connection
+                .query_row(
+                    "SELECT version FROM rtk_local_progress WHERE id=1",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(error)?
+        } else {
+            connection.execute_batch("BEGIN IMMEDIATE;
+                CREATE TABLE rtk_local_progress(id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL);
+                INSERT INTO rtk_local_progress VALUES(1,0); COMMIT;").map_err(error)?;
+            0
+        };
+        let older = current < progress.seen;
+        if current > progress.seen {
+            progress.publish(current).map_err(progress_error)?;
+        }
+        let database = Self::from_connection(Some(path), connection, migrate, Some(progress))?;
+        Ok((database, older))
+    }
+
     fn from_connection(
         path: Option<&Path>,
         connection: Connection,
         migrate: fn(&Connection) -> StoreResult<()>,
+        progress: Option<Progress>,
     ) -> StoreResult<Self> {
         connection
             .execute_batch(
@@ -134,7 +169,7 @@ impl Database {
         let (sender, receiver) = mpsc::channel(CAPACITY);
         let thread = std::thread::Builder::new()
             .name("rtk-sqlite-writer".into())
-            .spawn(move || writer(connection, receiver))
+            .spawn(move || writer(connection, receiver, progress))
             .map_err(|e| StoreError::Backend(e.to_string()))?;
         owner.sender = Some(sender);
         owner.threads.push(thread);
@@ -397,7 +432,58 @@ impl Session {
     }
 }
 
-fn writer(mut db: Connection, mut receiver: mpsc::Receiver<Work>) {
+/// Each file has one writer under the embedded broker's exclusive place lock. Publish the
+/// counter only *after* SQLite has made the corresponding changes durable. Atomic replacement
+/// leaves the previous observation intact on a short write or a full disk.
+struct Progress {
+    record: PathBuf,
+    seen: i64,
+}
+
+fn progress_error(e: std::io::Error) -> StoreError {
+    StoreError::Backend(format!("embedded broker progress: {e}"))
+}
+
+impl Progress {
+    fn load(record: &Path) -> std::io::Result<Self> {
+        use std::io::{ErrorKind, Read};
+        let seen = match rtk_crypto::private_fs::open(record) {
+            Ok(mut file) => {
+                let mut bytes = [0; 8];
+                file.read_exact(&mut bytes)?;
+                let seen = i64::from_be_bytes(bytes);
+                if seen < 0 || file.metadata()?.len() != 8 {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+                seen
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => 0,
+            Err(e) => return Err(e),
+        };
+        Ok(Self {
+            record: record.to_owned(),
+            seen,
+        })
+    }
+
+    fn publish(&self, version: i64) -> std::io::Result<()> {
+        use std::io::Write;
+        let parent = self
+            .record
+            .parent()
+            .ok_or(std::io::ErrorKind::InvalidInput)?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        file.write_all(&version.to_be_bytes())?;
+        rtk_env::failpoint!("sqlite.progress_sync").map_err(|_| std::io::ErrorKind::StorageFull)?;
+        file.as_file().sync_all()?;
+        file.persist(&self.record).map_err(|e| e.error)?;
+        rtk_crypto::private_fs::sync_directory(parent)
+    }
+}
+
+fn writer(mut db: Connection, mut receiver: mpsc::Receiver<Work>, progress: Option<Progress>) {
+    // Keep an unpublished commit through a retry that makes no changes (e.g. dedup).
+    let mut unpublished = None;
     let mut queues: BTreeMap<Scope, VecDeque<Work>> = BTreeMap::new();
     let mut rotation = VecDeque::new();
     while let Some(first) = receiver.blocking_recv() {
@@ -419,6 +505,7 @@ fn writer(mut db: Connection, mut receiver: mpsc::Receiver<Work>) {
                 rotation.clear();
                 break;
             };
+            let before = tx.total_changes();
             let mut finished = Vec::new();
             let mut count = 0;
             let mut healthy = true;
@@ -469,16 +556,37 @@ fn writer(mut db: Connection, mut receiver: mpsc::Receiver<Work>) {
                     break;
                 }
             }
+            let mut observation = unpublished;
+            if healthy
+                && let Some(record) = &progress
+                && tx.total_changes() != before
+            {
+                // After a restore start above the previous high-water mark, even when this
+                // database was missing altogether. Overflow fails the transaction.
+                match tx.query_row(
+                    "UPDATE rtk_local_progress SET version=max(version,?1)+1 WHERE id=1 RETURNING version",
+                    [record.seen], |row| row.get::<_, i64>(0),
+                ) {
+                    Ok(version) => observation = Some((record, version)),
+                    Err(_) => healthy = false,
+                }
+            }
             let committed =
                 if !healthy || rtk_env::failpoint!("sqlite.before_group_commit").is_err() {
                     drop(tx); // No COMMIT was sent.
                     CommitStatus::RolledBack
-                } else if tx.commit().is_err()
-                    || rtk_env::failpoint!("sqlite.after_group_commit").is_err()
-                {
+                } else if tx.commit().is_err() {
                     CommitStatus::Unknown
                 } else {
-                    CommitStatus::Committed
+                    unpublished =
+                        observation.filter(|(record, version)| record.publish(*version).is_err());
+                    if unpublished.is_some()
+                        || rtk_env::failpoint!("sqlite.after_group_commit").is_err()
+                    {
+                        CommitStatus::Unknown
+                    } else {
+                        CommitStatus::Committed
+                    }
                 };
             for finish in finished {
                 finish(committed);

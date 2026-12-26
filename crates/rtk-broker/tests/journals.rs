@@ -2635,3 +2635,78 @@ async fn a_device_removed_after_the_backup_fetches_no_attachment_after_the_resto
     phone.close().await;
     broker.stop().await;
 }
+
+/// §5.1. Replace the files in place without using the broker's restore command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_personal_installation_notices_older_files_but_can_move() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let old = env.path("personal");
+    let new = env.path("moved");
+    let config = write_config(&env, &old.join("broker"), "");
+    let text = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace("[state]", "[state]\nembedded = true")
+        .replace(
+            &format!("{}/", env.dir.path().to_string_lossy().replace('\\', "/")),
+            "",
+        );
+    // Use the ordinary relative database names and update the directory as the SDK does.
+    let prepare = |root: &std::path::Path| {
+        let dir = root.join("broker");
+        let config = dir.join("broker.toml");
+        let text = text.replace("personal/broker", &dir.to_string_lossy().replace('\\', "/"));
+        std::fs::write(&config, text).unwrap();
+        config
+    };
+    let config = prepare(&old);
+    let id = env.org.identity();
+    let process = Process::spawn(&config, None, false).await;
+    assert_eq!(process.mode, "Serving");
+    let mut alice = Client::connect(process.addr, &env.ca, &id).await;
+    let bob_id = env.org.identity();
+    let mut bob = Client::connect(process.addr, &env.ca, &bob_id).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    bob.close().await;
+    alice.close().await;
+    process.stop().await;
+    std::fs::rename(&old, &new).unwrap();
+    let config = prepare(&new);
+    // The broker shut down and closed its WALs. Keep the three databases and its
+    // generation from that same instant. Leave its identity and other files in place.
+    let yesterday = ["primary.db", "authority.db", "evidence.db", "generation"].map(|name| {
+        let path = new.join("broker").join(name);
+        let contents = std::fs::read(&path).unwrap();
+        (path, contents)
+    });
+    let process = Process::spawn(&config, None, false).await;
+    assert_eq!(process.mode, "Serving");
+    let mut alice = Client::connect(process.addr, &env.ca, &id).await;
+    send_text(&mut alice, space, 1, b"after the backup").await;
+    alice.close().await;
+    process.stop().await;
+    let process = Process::spawn(&config, None, false).await;
+    assert_eq!(process.mode, "Serving");
+    process.stop().await;
+    for (path, contents) in yesterday {
+        std::fs::write(path, contents).unwrap();
+    }
+    for _ in 0..2 {
+        let process = Process::spawn(&config, None, false).await;
+        assert_eq!(process.mode, "EvidenceGap");
+        let mut alice = Client::connect(process.addr, &env.ca, &id).await;
+        let revoke = RevokeSubmit {
+            id: RevocationId::from_bytes(random16()),
+            target: RevocationTarget::Principal(id.principal),
+            compromised_since: None,
+            requested_at: now(),
+        };
+        assert_eq!(
+            refused(&alice.call(&revoke).await),
+            Outcome::OutcomeUnknown {
+                reason: Some(UnknownReason::EvidenceGap)
+            }
+        );
+        alice.close().await;
+        process.stop().await;
+    }
+}
