@@ -72,7 +72,7 @@ async fn a_platform_message_is_sealed_into_the_space_as_bridge_asserted_data_onc
             .await
             .unwrap()
     );
-    let messages = s.bridged_messages().await;
+    let messages = s.bridged_messages_count(1).await;
     assert_eq!(messages.len(), 1, "{messages:?}");
     assert_eq!(messages[0]["text"], "hello from the platform");
     assert_eq!(messages[0]["trust"], "BridgeAsserted");
@@ -189,7 +189,7 @@ async fn a_pass_drops_each_bad_event_and_commits_past_it() {
     );
     assert_eq!(*source.committed.lock().unwrap(), [0, 1, 2, 3]);
     let texts: Vec<_> = s
-        .bridged_messages()
+        .bridged_messages_count(2)
         .await
         .into_iter()
         .map(|m| m["text"].as_str().unwrap().to_owned())
