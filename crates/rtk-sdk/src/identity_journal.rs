@@ -40,7 +40,7 @@ use rtk_proto::{
     AuthorityEvent, ControlPayload, ControllerStatementBody, Payload, Signed,
     SignedControllerStatement,
 };
-use rtk_types::{Outcome, PrincipalId, ProposalId, SpaceId, Timestamp};
+use rtk_types::{OrgId, Outcome, PrincipalId, ProposalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::endpoint::Ctx;
@@ -136,9 +136,13 @@ fn journal_key(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<rtk_crypto::Veri
 }
 
 fn verify(ctx: &Ctx<'_>, notice: &IdentityNotice) -> Result<IdentityEvent> {
-    notice
-        .receipt
-        .verify(&journal_key(ctx, notice.receipt.statement.principal)?)?;
+    let key = journal_key(ctx, notice.receipt.statement.principal)?;
+    verify_with(&key, notice)
+}
+
+/// [`verify`] where `key` is known to sign the receipts of that journal.
+fn verify_with(key: &rtk_crypto::VerifyingKey, notice: &IdentityNotice) -> Result<IdentityEvent> {
+    notice.receipt.verify(key)?;
     let Ok(Some(event)) = IdentityEvent::from_authority(&notice.event) else {
         // The broker takes no such entry. Where one is there all the same, this device reads the
         // journal no further than that, and says so.
@@ -158,24 +162,74 @@ fn verify(ctx: &Ctx<'_>, notice: &IdentityNotice) -> Result<IdentityEvent> {
     Ok(event)
 }
 
-/// The position a page of `principal`'s journal, read after `after`, lets this endpoint read on
-/// from (§4.6): the page's progress must verify with the key this endpoint expects for that
-/// principal's journal, name the principal, the position read after and the page's last
-/// position, and cover exactly the page's receipts, each of them inside the range. Any other
+/// What was read of a principal's identity journal in one go and is not recorded yet.
+///
+/// Deriving somebody's devices goes through all of their journal. So the pages that are there are
+/// recorded together: once for each page would make a long journal take far longer than its length.
+struct Reading {
+    principal: PrincipalId,
+    org: Option<OrgId>,
+    /// The key that signs what the journal's broker says of it ([`journal_key`]).
+    key: rtk_crypto::VerifyingKey,
+    /// The positions read through before and now.
+    after: u64,
+    through: u64,
+    notices: Vec<IdentityNotice>,
+}
+
+impl Reading {
+    fn begin(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Self> {
+        let after = read_through(ctx, principal)?;
+        let facts = crate::facts::load(ctx.tx, principal)?;
+        Ok(Self {
+            principal,
+            org: facts.map(|facts| facts.credential.statement.org),
+            key: journal_key(ctx, principal)?,
+            after,
+            through: after,
+            notices: Vec::new(),
+        })
+    }
+
+    /// Record what was read: each entry as its broadcast notice would be, and the position read
+    /// through. Returns that position.
+    fn finish(self, ctx: &mut Ctx<'_>) -> Result<u64> {
+        let principal = self.principal;
+        // Another read may have come further meanwhile.
+        let through = self.through.max(read_through(ctx, principal)?);
+        let own = principal == ctx.principal()?;
+        if own {
+            ctx.tx.put(kind::SINGLETON, CURSOR, &through)?;
+        } else {
+            ctx.tx
+                .put(kind::AUTHORITY_CURSOR, principal.as_bytes(), &through)?;
+        }
+        take_on(ctx, principal, &self.notices, (self.after, through))?;
+        if own {
+            for notice in &self.notices {
+                deliver(ctx, notice, None)?;
+            }
+        }
+        keep_in_force(ctx, principal, false)?;
+        Ok(through)
+    }
+}
+
+/// The entries of a page of `principal`'s journal, read after `after`, and the position it lets this
+/// endpoint read on from (§4.6): the page's progress must verify with `key`, the one this endpoint
+/// expects for that principal's journal, name the principal, the position read after and the page's
+/// last position, and cover exactly the page's receipts, each of them inside the range. Any other
 /// page is refused (`signature-invalid`), and the position held stays where it was: no broker
-/// that forwards a page moves a reader on through it, nor holds back an entry it covers.
-fn page_through(
-    ctx: &Ctx<'_>,
+/// that forwards a page moves a reader on through it, nor holds back an entry it covers. Each entry
+/// has to be authenticated by its receipt and about that principal.
+fn checked(
+    key: &rtk_crypto::VerifyingKey,
     principal: PrincipalId,
     after: u64,
-    page: &IdentityLog,
-) -> Result<u64> {
+    page: IdentityLog,
+) -> Result<(u64, Vec<IdentityNotice>)> {
     let invalid = || SdkError::Outcome(Outcome::SignatureInvalid);
-    let progress = page
-        .progress
-        .as_ref()
-        .ok_or_else(invalid)?
-        .verify(&journal_key(ctx, principal)?)?;
+    let progress = page.progress.as_ref().ok_or_else(invalid)?.verify(key)?;
     if progress.principal != principal
         || progress.after != after
         || progress.through != page.through
@@ -191,11 +245,24 @@ fn page_through(
         }
         last = position;
     }
+    let through = progress.through;
     // A journal behind the position held here.
-    if progress.through < after {
+    if through < after {
         return Err(Outcome::PolicyInputStale.into());
     }
-    Ok(progress.through)
+    let mut notices = Vec::with_capacity(page.entries.len());
+    for entry in page.entries {
+        let notice = IdentityNotice {
+            receipt: entry.receipt,
+            event: entry.event,
+        };
+        verify_with(key, &notice)?;
+        if notice.receipt.statement.principal != principal {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        notices.push(notice);
+    }
+    Ok((through, notices))
 }
 
 fn position_key(principal: PrincipalId, position: u64) -> Vec<u8> {
@@ -973,46 +1040,6 @@ pub(crate) fn receive(
     Ok(())
 }
 
-/// Record a page of `principal`'s identity journal, this endpoint's own or another's, read after
-/// `after` from its sequencer: its progress verified ([`page_through`]), each entry authenticated by
-/// its receipt and about that principal, recorded as its broadcast notice would be, and the position
-/// read through. Returns that position.
-fn record_read(
-    ctx: &mut Ctx<'_>,
-    principal: PrincipalId,
-    after: u64,
-    page: IdentityLog,
-) -> Result<u64> {
-    let through = page_through(ctx, principal, after, &page)?;
-    let own = principal == ctx.principal()?;
-    if own {
-        ctx.tx.put(kind::SINGLETON, CURSOR, &through)?;
-    } else {
-        ctx.tx
-            .put(kind::AUTHORITY_CURSOR, principal.as_bytes(), &through)?;
-    }
-    let mut read = Vec::with_capacity(page.entries.len());
-    for entry in page.entries {
-        let notice = IdentityNotice {
-            receipt: entry.receipt,
-            event: entry.event,
-        };
-        verify(ctx, &notice)?;
-        if notice.receipt.statement.principal != principal {
-            return Err(Outcome::PolicyDenied.into());
-        }
-        read.push(notice);
-    }
-    take_on(ctx, principal, &read, (after, through))?;
-    if own {
-        for notice in &read {
-            deliver(ctx, notice, None)?;
-        }
-    }
-    keep_in_force(ctx, principal, false)?;
-    Ok(through)
-}
-
 /// The digest of a pending statement or open recovery event shown under `proposal`.
 fn target_of(state: &IdentityState, proposal: ProposalId) -> Result<[u8; 32]> {
     state
@@ -1610,33 +1637,7 @@ impl Endpoint {
     /// device's own spaces.
     pub async fn sync_identity(&self, client: &BrokerClient) -> Result<IdentityState> {
         let principal = self.run(|ctx| ctx.principal()).await?;
-        for _ in 0..MAX_LOG_PAGES {
-            let after = self
-                .run(|ctx| Ok(ctx.tx.get::<u64>(kind::SINGLETON, CURSOR)?.unwrap_or(0)))
-                .await?;
-            let page: IdentityLog = client
-                .request(
-                    &IdentityLogRead {
-                        principal,
-                        after,
-                        authority: None,
-                        space: None,
-                        org: None,
-                    },
-                    SUBMIT_TIMEOUT,
-                )
-                .await?;
-            let done = self
-                .run_changed(move |ctx| {
-                    let empty = page.entries.is_empty();
-                    let through = record_read(ctx, principal, after, page)?;
-                    Ok(empty && through == after)
-                })
-                .await?;
-            if done {
-                break;
-            }
-        }
+        self.read_journal(client, principal, None).await?;
         self.run_changed(move |ctx| {
             let state = settle(ctx)?;
             keep_in_force(ctx, principal, false)?;
@@ -1694,36 +1695,60 @@ impl Endpoint {
         if principal == self.run(|ctx| ctx.principal()).await? {
             return Err(Outcome::PolicyDenied.into());
         }
+        match self.read_journal(client, principal, Some(access)).await? {
+            (through, true) => Ok(through),
+            _ => Err(Outcome::Overloaded.into()),
+        }
+    }
+
+    /// Read `principal`'s journal on, at most [`MAX_LOG_PAGES`] pages of it, and record them. Returns
+    /// the position read through and whether nothing follows. Where a page cannot be read, those
+    /// before it are recorded all the same.
+    async fn read_journal(
+        &self,
+        client: &BrokerClient,
+        principal: PrincipalId,
+        authority: Option<AuthorityAccess>,
+    ) -> Result<(u64, bool)> {
+        let mut reading = self.run(move |ctx| Reading::begin(ctx, principal)).await?;
+        let mut more = Ok(true);
         for _ in 0..MAX_LOG_PAGES {
-            let after = self
-                .run(move |ctx| {
-                    Ok(ctx
-                        .tx
-                        .get::<u64>(kind::AUTHORITY_CURSOR, principal.as_bytes())?
-                        .unwrap_or(0))
-                })
-                .await?;
-            let page: IdentityLog = client
-                .request(
-                    &IdentityLogRead {
-                        principal,
-                        after,
-                        authority: Some(access.clone()),
-                        space: None,
-                        org: None,
-                    },
-                    SUBMIT_TIMEOUT,
-                )
-                .await?;
-            let empty = page.entries.is_empty();
-            let through = self
-                .run_changed(move |ctx| record_read(ctx, principal, after, page))
-                .await?;
-            if empty && through == after {
-                return Ok(through);
+            more = self
+                .read_page(client, &mut reading, authority.clone(), None)
+                .await;
+            if !matches!(more, Ok(true)) {
+                break;
             }
         }
-        Err(Outcome::Overloaded.into())
+        let through = self.run_changed(|ctx| reading.finish(ctx)).await?;
+        Ok((through, !more?))
+    }
+
+    /// Read the next page behind `reading`, with the access of `authority` or as a member of `space`.
+    /// Whether more may follow it. A member's read names the principal's org, so a space's sequencer
+    /// that does not home the principal reaches the broker that does (§18.1).
+    async fn read_page(
+        &self,
+        client: &BrokerClient,
+        reading: &mut Reading,
+        authority: Option<AuthorityAccess>,
+        space: Option<SpaceId>,
+    ) -> Result<bool> {
+        let (key, principal, after) = (reading.key, reading.principal, reading.through);
+        let read = IdentityLogRead {
+            principal,
+            after,
+            authority,
+            space,
+            org: space.and(reading.org),
+        };
+        let page: IdentityLog = client.request(&read, SUBMIT_TIMEOUT).await?;
+        let (through, notices) = self
+            .run(move |_| checked(&key, principal, after, page))
+            .await?;
+        reading.notices.extend(notices);
+        reading.through = through;
+        Ok(through > after)
     }
 
     /// Upgrade existing native memberships before device loss (§4.6, §18.2). Each pass
@@ -1831,19 +1856,32 @@ impl Endpoint {
         if let Err(error) = self.read_peer_directory(client).await {
             tracing::info!(target: "rtk_sdk", outcome = %rtk_types::HasOutcome::outcome(&error), "the broker's peer directory was not read");
         }
-        let mut turn = member_turns(&members, from);
+        let turn = member_turns(&members, from).into_iter();
+        let mut turn: std::collections::VecDeque<_> = turn
+            .map(|(principal, space)| (principal, space, None))
+            .collect();
         let mut last = None;
         for _ in 0..MEMBER_READ_PAGES {
-            let Some((principal, space)) = turn.pop_front() else {
+            let Some((principal, space, reading)) = turn.pop_front() else {
                 break;
             };
             last = Some(principal);
-            match self.read_member_page(client, principal, space).await {
-                Ok(true) => turn.push_back((principal, space)),
-                Ok(false) => {}
+            match self
+                .read_member_page(client, principal, space, reading)
+                .await
+            {
+                Ok(None) => {}
+                Ok(reading) => turn.push_back((principal, space, reading)),
                 Err(error) => {
                     tracing::info!(target: "rtk_sdk", %principal, outcome = %rtk_types::HasOutcome::outcome(&error), "a member's identity journal was not read");
                 }
+            }
+        }
+        for (principal, _, reading) in turn {
+            if let Some(reading) = reading
+                && let Err(error) = self.finish_member(reading).await
+            {
+                tracing::info!(target: "rtk_sdk", %principal, outcome = %rtk_types::HasOutcome::outcome(&error), "a member's identity journal was not read");
             }
         }
         if let Some(last) = last {
@@ -1867,46 +1905,37 @@ impl Endpoint {
         .await
     }
 
-    /// Read one page of `principal`'s identity journal after where this endpoint read it
-    /// through, as a member of `space`; `true` when more may follow it. The read names the
-    /// principal's org, so a space's sequencer that does not home the principal reaches the
-    /// broker that does (§18.1).
+    /// Read one more page of `principal`'s identity journal behind `reading`, or behind where this
+    /// endpoint read it through, as a member of `space`. Returns what was read where more may follow,
+    /// and records it otherwise.
     async fn read_member_page(
         &self,
         client: &BrokerClient,
         principal: PrincipalId,
         space: SpaceId,
-    ) -> Result<bool> {
-        let (after, org) = self
-            .run(move |ctx| {
-                Ok((
-                    ctx.tx
-                        .get::<u64>(kind::AUTHORITY_CURSOR, principal.as_bytes())?
-                        .unwrap_or(0),
-                    crate::facts::load(ctx.tx, principal)?
-                        .map(|facts| facts.credential.statement.org),
-                ))
-            })
-            .await?;
-        let page: IdentityLog = client
-            .request(
-                &IdentityLogRead {
-                    principal,
-                    after,
-                    authority: None,
-                    space: Some(space),
-                    org,
-                },
-                SUBMIT_TIMEOUT,
-            )
-            .await?;
-        let more = !page.entries.is_empty();
+        reading: Option<Reading>,
+    ) -> Result<Option<Reading>> {
+        let mut reading = match reading {
+            Some(reading) => reading,
+            None => self.run(move |ctx| Reading::begin(ctx, principal)).await?,
+        };
+        let more = self
+            .read_page(client, &mut reading, None, Some(space))
+            .await;
+        if matches!(more, Ok(true)) {
+            return Ok(Some(reading));
+        }
+        self.finish_member(reading).await?;
+        more.map(|_| None)
+    }
+
+    async fn finish_member(&self, reading: Reading) -> Result<()> {
+        let principal = reading.principal;
         self.run_changed(move |ctx| {
-            record_read(ctx, principal, after, page)?;
+            reading.finish(ctx)?;
             crate::declaration::catch_up(ctx, principal)
         })
-        .await?;
-        Ok(more)
+        .await
     }
 
     /// As the org identity authority of `access`'s principal, journal its own `record` there:

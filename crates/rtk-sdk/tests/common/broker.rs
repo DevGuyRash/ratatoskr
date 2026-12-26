@@ -443,6 +443,8 @@ where
             .unwrap()
             .iter()
             .filter(|held| held.receipt.statement.position > shown_after)
+            // As many as a broker's page has.
+            .take(128)
             .cloned()
             .collect();
         let through = entries
