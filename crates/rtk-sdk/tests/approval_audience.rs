@@ -523,8 +523,11 @@ async fn an_approver_who_came_later_answers_whoever_that_question_was_put_to() {
     }
     let said = w.said(&erin).await;
     assert_eq!(said.len(), 2 * answers.len());
-    for (n, (what, message, audience)) in said.into_iter().enumerate() {
-        assert_eq!(audience, concerned, "{what} {}", n / 2 + 1);
+    let astray = said.iter().enumerate();
+    let astray = astray.filter(|(_, (.., audience))| *audience != concerned);
+    let astray: Vec<_> = astray.map(|(n, said)| (n / 2 + 1, said.0)).collect();
+    assert_eq!(astray, [], "answers and proofs, by question");
+    for (_, message, _) in said {
         read_to(&w.robot, w.space, message.seq).await;
         cannot_read(&w.robot, message).await;
     }
