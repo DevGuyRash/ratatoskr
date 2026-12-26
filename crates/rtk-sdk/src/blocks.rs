@@ -40,9 +40,7 @@ const IN_ONE: usize = 64;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Block {
     rule: ConsentRule,
-    /// Which device decided it. Nobody knows that of a denial that a backup brought back or that is
-    /// older than this record. Such a one counts only while no device's own decision is known: a
-    /// backup from before the controllers lifted a block does not bring it back.
+    /// Absent for denials older than the decision record.
     by: Option<DeviceId>,
     /// How often that device decided it.
     count: u64,
@@ -122,12 +120,80 @@ fn all(ctx: &Ctx<'_>) -> Result<BTreeMap<Vec<u8>, Vec<Block>>> {
                 .or_insert_with(|| vec![Block::new(rule, None)]);
         }
     }
-    for decisions in known.values_mut() {
-        if decisions.iter().any(|block| block.by.is_some()) {
-            decisions.retain(|block| block.by.is_some());
-        }
-    }
     Ok(known)
+}
+
+/// A backup can carry the order of a refusal, never evidence for lifting one (§7.9).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Refusal {
+    rule: ConsentRule,
+    by: DeviceId,
+    count: u64,
+    after: u64,
+}
+
+pub(crate) fn backup(ctx: &Ctx<'_>) -> Result<Vec<Refusal>> {
+    Ok(all(ctx)?
+        .into_values()
+        .flatten()
+        .filter_map(|block| {
+            if !block.lifted.is_empty() {
+                return None;
+            }
+            Some(Refusal {
+                rule: block.rule,
+                by: block.by?,
+                count: block.count,
+                after: block.after,
+            })
+        })
+        .collect())
+}
+
+pub(crate) fn restore(
+    ctx: &Ctx<'_>,
+    saved: Vec<Refusal>,
+    manifest: &ConsentManifest,
+    current: &ConsentManifest,
+) -> Result<bool> {
+    let mut uncertain: Vec<_> = manifest
+        .rules
+        .iter()
+        .filter(|rule| is_block(rule) && current.rules.contains(rule))
+        .cloned()
+        .collect();
+    let mut changed = false;
+    for refusal in saved {
+        if !is_block(&refusal.rule)
+            || !manifest.rules.contains(&refusal.rule)
+            || !current.rules.contains(&refusal.rule)
+        {
+            continue;
+        }
+        uncertain.retain(|rule| rule != &refusal.rule);
+        let mut block = Block::new(refusal.rule, Some(refusal.by));
+        block.count = refusal.count;
+        block.after = refusal.after;
+        changed |= remember(ctx, block)?;
+    }
+    // Older backups have no ordering evidence. Count their restrictions as fresh local
+    // decisions so a lift for an earlier decision cannot erase them.
+    decided(ctx, &uncertain)?;
+    Ok(changed || !uncertain.is_empty())
+}
+
+fn remember(ctx: &Ctx<'_>, heard: Block) -> Result<bool> {
+    let key = heard.key()?;
+    let held: Option<Block> = ctx.tx.get(BLOCKS, &key)?;
+    let block = match held.clone() {
+        Some(held) => held.merged(heard),
+        None => heard,
+    };
+    if held.as_ref() == Some(&block) {
+        return Ok(false);
+    }
+    ctx.tx.put(BLOCKS, &key, &block)?;
+    Ok(true)
 }
 
 /// This device decided to refuse what `rules` say, for the first time or once more.
@@ -268,16 +334,7 @@ pub(crate) fn receive(
         if !is_block(&heard.rule) || *heard.rule.subject() == ConsentSubject::Principal(me) {
             continue;
         }
-        let key = heard.key()?;
-        let held: Option<Block> = ctx.tx.get(BLOCKS, &key)?;
-        let block = match held.clone() {
-            Some(held) => held.merged(heard),
-            None => heard,
-        };
-        if held.as_ref() != Some(&block) {
-            ctx.tx.put(BLOCKS, &key, &block)?;
-            news = true;
-        }
+        news |= remember(ctx, heard)?;
     }
     if !news {
         return Ok(());

@@ -330,3 +330,58 @@ async fn an_old_backup_does_not_bring_back_a_block_that_was_lifted() {
         client.close().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newer_backup_keeps_a_second_block_after_an_old_lift() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    broker.serve_journal_pages(JournalPage::Kept);
+    let mut desk = Member::enroll(&pki, 8_231, PrincipalKind::Human).await;
+    let mut phone = desk.link_device(&pki, 8_232).await;
+    introduce(&desk, &phone).await;
+    let (d, p) = (online(&broker, &desk).await, online(&broker, &phone).await);
+    let notes = note_to_self(&pki, &desk, &d, &phone).await;
+    let [bob, carol] = [41, 42].map(|id| PrincipalId::from_bytes([id; 16]));
+    blocks(&desk, bob).await;
+    comes_to_refuse(&phone, bob).await;
+    let recovery = || X25519Secret::generate(&mut SeededRng::from_u64(8_233));
+    let plan = BackupPlan {
+        space: notes,
+        history: Vec::new(),
+        recovery: Some(recovery().public_key()),
+        expires: pki.now().saturating_add(DurationMs::from_days(20)),
+    };
+    let signed = lifting(&desk, bob).await;
+    submits(&desk, &d, signed).await;
+    for device in [&desk, &phone] {
+        no_longer_refuses(device, bob).await;
+    }
+
+    p.close().await;
+    blocks(&phone, bob).await;
+    assert!(refuses(&phone, bob).await);
+    let backup = phone.endpoint.create_backup(plan, None).await.unwrap();
+
+    let tablet = desk.link_device(&pki, 8_234).await;
+    introduce(&desk, &tablet).await;
+    phone.facts = tablet.facts.clone();
+    introduce(&phone, &tablet).await;
+    let t = online(&broker, &tablet).await;
+    let opened = tablet.endpoint.open_backup(backup.envelope, recovery());
+    let restored = tablet.endpoint.restore_backup(opened.await.unwrap()).await;
+    assert!(restored.unwrap().consent);
+    assert!(refuses(&tablet, bob).await, "it knows of no lift yet");
+    join(&pki, &desk, &d, &tablet, notes).await;
+    // As its daemon does: the statement was journaled before the tablet was in any space.
+    tablet.endpoint.sync_identity(&t).await.unwrap();
+    // The desk still knows only the first block and its lift.
+    blocks(&desk, carol).await;
+    comes_to_refuse(&tablet, carol).await;
+    assert!(
+        refuses(&tablet, bob).await,
+        "the lift predates the phone's block"
+    );
+    for client in [d, t] {
+        client.close().await;
+    }
+}
