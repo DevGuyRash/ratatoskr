@@ -22,10 +22,13 @@ async fn a_failed_creation_releases_only_its_uncommitted_keys() {
     )
     .await;
     failpoints::remove("endpoint.created_keys");
-    assert!(failed.is_err());
+    assert!(
+        matches!(failed, Err(rtk_sdk::SdkError::Failpoint(name)) if name == "endpoint.created_keys")
+    );
     assert!(keys.signing_key(DEVICE_KEY).unwrap().is_none());
     assert!(keys.agreement_key(WRAP_KEY).unwrap().is_none());
-    let endpoint = Endpoint::create(
+    // Normal startup resumes the empty database left by the interrupted creation.
+    let endpoint = Endpoint::open_or_create(
         EndpointStore::open(&path).unwrap(),
         pki.config(keys.clone(), 7101),
     )
@@ -182,13 +185,21 @@ async fn a_versioned_empty_store_can_initialize_and_reopen() {
     let _serial = SERIAL.lock().await;
     let pki = common::system_pki();
     let keys = Arc::new(MemoryKeyStore::new());
-    let store = EndpointStore::in_memory().unwrap();
-    let first = Endpoint::open_or_create(store.clone(), pki.config(keys.clone(), 9021))
-        .await
-        .unwrap();
-    let reopened = Endpoint::open_or_create(store, pki.config(keys, 9022))
-        .await
-        .unwrap();
-    assert_eq!(reopened.device(), first.device());
-    assert_eq!(reopened.device_key(), first.device_key());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("endpoint.db");
+    let first = Endpoint::open_or_create(
+        EndpointStore::open(&path).unwrap(),
+        pki.config(keys.clone(), 9021),
+    )
+    .await
+    .unwrap();
+    let device = first.device();
+    let public = first.device_key();
+    drop(first);
+    let reopened =
+        Endpoint::open_or_create(EndpointStore::open(path).unwrap(), pki.config(keys, 9022))
+            .await
+            .unwrap();
+    assert_eq!(reopened.device(), device);
+    assert_eq!(reopened.device_key(), public);
 }
