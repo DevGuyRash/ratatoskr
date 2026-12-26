@@ -293,6 +293,10 @@ enum Awaits {
 }
 
 /// What became of a change that was tried.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "an answer is made once for each change tried and matched at once"
+)]
 enum Tried {
     /// It counts now.
     Counts,
