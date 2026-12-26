@@ -410,6 +410,44 @@ async fn recover(
                 },
             )
         }
+        SpaceRecoverRequest::Invitations { space } => {
+            runtime.require_succession_route()?;
+            let invitations=endpoint.fresh_invitations(space).await.map_err(|e|match e.outcome() {
+                Outcome::PolicyDenied|Outcome::NotAdmitted=>Error::refused(e.outcome(),"Ask the original creator on the device that agreed to this roster. It must still hold the right to invite. Nobody else can reissue the original authority in this version."),
+                Outcome::NotFound=>Error::refused(e.outcome(),"Collect every named person's agreement and run assemble on the creator's device first."),
+                _=>fresh_error(e),
+            })?;
+            crate::api::completed(
+                operation,
+                SpaceRecoverResult {
+                    space,
+                    proposal: None,
+                    handovers: handovers(invitations)?,
+                },
+            )
+        }
+        SpaceRecoverRequest::Consent { invitation } => {
+            runtime.require_succession_route()?;
+            let letter: rtk_proto::Signed<rtk_sdk::Invitation> = parse(
+                &invitation,
+                "Give this device's own invitation from the invitations step.",
+            )?;
+            let space = letter.statement.space;
+            let who = letter.statement.inviter;
+            let offer=endpoint.consent_fresh(letter).await.map_err(|e|match e.outcome(){
+                Outcome::NotAdmitted=>Error::refused(e.outcome(),"Assemble this appointment on the device that agreed. Ask the creator for a current invitation addressed to you."),
+                Outcome::DeclinedByRecipientPolicy=>Error::refused(e.outcome(),"Your current consent rules decline this invitation. No join consent was issued."),
+                _=>fresh_error(e)
+            })?;
+            crate::api::completed(
+                operation,
+                SpaceRecoverResult {
+                    space,
+                    proposal: None,
+                    handovers: handovers(vec![(who, offer)])?,
+                },
+            )
+        }
         SpaceRecoverRequest::AcknowledgeContradiction { space } => {
             acknowledge(Acknowledge::Contradiction(space)).await
         }

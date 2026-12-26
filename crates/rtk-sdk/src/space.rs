@@ -2733,16 +2733,7 @@ pub(crate) fn plan_edited_space(
     }
     let space = SpaceId::from_bytes(ctx.random());
     let main_thread = ThreadId::from_bytes(ctx.random());
-    let seed = ctx.random::<32>();
-    let issuer = CapabilityIssuer::from_bytes(&seed);
-    let capability_root = issuer.root()?;
-    let sealed_seed = seal_local(
-        ctx.inner.keystore.as_ref(),
-        &mut *ctx.rng,
-        ISSUER_INFO,
-        space.as_bytes(),
-        &seed,
-    )?;
+    let (capability_root, sealed_seed) = fresh_issuer(ctx, space)?;
     let (mut policy, group) = initial_policy(template, kind, me, capability_root, auditor)?;
     policy.succession = crate::pair_service::initial(ctx, space, &policy.kind)?;
     let statement = Signed::sign(
@@ -2762,6 +2753,23 @@ pub(crate) fn plan_edited_space(
         issuer: sealed_seed,
         statement,
     })
+}
+
+pub(crate) fn fresh_issuer(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+) -> Result<(CapabilityRoot, SealedLocal)> {
+    let seed = zeroize::Zeroizing::new(ctx.random::<32>());
+    let issuer = CapabilityIssuer::from_bytes(&seed);
+    let capability_root = issuer.root()?;
+    let sealed_seed = seal_local(
+        ctx.inner.keystore.as_ref(),
+        &mut *ctx.rng,
+        ISSUER_INFO,
+        space.as_bytes(),
+        seed.as_slice(),
+    )?;
+    Ok((capability_root, sealed_seed))
 }
 
 /// Create a planned space's MLS group and store its record: the space is live from here.
@@ -3268,6 +3276,22 @@ pub(crate) fn invite_planned(
     invitee: PrincipalId,
     note: Option<String>,
 ) -> Result<Signed<Invitation>> {
+    invite_planned_on(
+        ctx,
+        planned,
+        invitee,
+        note,
+        rtk_proto::BrokerId::from_key(&ctx.inner.trust.broker),
+    )
+}
+
+pub(crate) fn invite_planned_on(
+    ctx: &Ctx<'_>,
+    planned: &ProposedSpace,
+    invitee: PrincipalId,
+    note: Option<String>,
+    sequencer: rtk_proto::BrokerId,
+) -> Result<Signed<Invitation>> {
     check_note(note.as_deref())?;
     let mut policy = planned.policy.clone();
     policy
@@ -3287,7 +3311,7 @@ pub(crate) fn invite_planned(
         note,
         policy_statement: planned.statement.clone(),
         revoked_grants: Vec::new(),
-        sequencer: Some(rtk_proto::BrokerId::from_key(&ctx.inner.trust.broker)),
+        sequencer: Some(sequencer),
         // The space is published with this policy, and its sequencer counts on from there itself.
         broker_generation: Some(planned.policy.generation),
         join_intent: None,
@@ -3496,7 +3520,7 @@ pub(crate) fn consent_withdrawn(
 /// other invitation is `admission`, which a principal that denies strangers contact also denies
 /// to them. Without a manifest the §12.9 defaults apply; an agent's
 /// allowances also need its operator's policy (F3).
-fn admission_consent(
+pub(crate) fn admission_consent(
     ctx: &mut Ctx<'_>,
     invitation: &Invitation,
 ) -> Result<(rtk_proto::ConsentDecision, bool)> {

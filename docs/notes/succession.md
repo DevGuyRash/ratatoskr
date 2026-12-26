@@ -147,6 +147,12 @@ Every voter and participant derives the starting rules from their authenticated 
 
 The fresh space starts private and by invitation only. Old grants, capability issuers, export exceptions, invitations, join links, reporter destinations, directory listing, automatic admission and the old list of successor servers do not transfer. Old scope limits remain limits on that scope. For example, permission limited to a particular thread cannot silently acquire a new target. Inspect `prepared` in `rtk space recovery DESTINATION_ID` for the agreed creator, attendance, current role holders and approval threshold. The old signed documents remain in the original space.
 
+### Invitations for the successor
+
+With the agreements assembled, the original creator runs `rtk space recover --args @FILE` with `{"step":"invitations","space":"DESTINATION_ID"}`. Give each named person their own private invitation text. The creator still needs the right to invite. A different organizer cannot inherit the power to issue authority revisions. The creator makes a fresh capability issuer and signs new role and authority statements. The new rules retain inherited restrictions and old member exclusions. The old activation stops and dispatch pauses are also bound by the agreement.
+
+Each other person uses `{"step":"consent","invitation":"…"}` on the device where they assembled the agreements. Return its handover privately to the creator. The device checks the exact invitation, issuer, group and every role and restriction against its own reconstruction. A current denial still wins. The response contains the ordinary KeyPackage, signed join consent and permission for the named sequencer. A retry finds the same live invitation or consent. Renew an expired invitation by repeating the creator's step. The creator retains the same issuer and main thread. These commands prepare admissions. They cannot publish the group or deliver Welcomes until the coordinated switch is available.
+
 ### Checking an interrupted outside call
 
 The operator's appointment check also returns `actions` and a signed `work` text after checking the original execution journal through the appointed head. Give the text privately to the original executor. Its report carries identifiers and coarse outcomes. Keep the original journal, including all the signed details that remain there.

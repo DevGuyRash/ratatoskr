@@ -164,6 +164,13 @@ pub enum SpaceRecoverRequest {
         certificate: String,
         agreements: Vec<String>,
     },
+    /// Issue the agreed group's invitations on the original creator's consenting device.
+    Invitations {
+        #[schemars(with = "Via<SpaceId>")]
+        space: SpaceId,
+    },
+    /// Answer just this member's invitation with an ordinary signed admission offer.
+    Consent { invitation: String },
     /// Record that the human knows the space is contradicted. It stays stopped.
     AcknowledgeContradiction {
         #[schemars(with = "Via<SpaceId>")]

@@ -1512,6 +1512,76 @@ async fn fresh_journey(team: bool, different: bool) {
                 .all(|r| r["space"] == name && r["seq"].as_u64().unwrap() <= last.0)
         );
     }
+    // All of the members now hold the same archive. Its organizer
+    // cannot issue the original creator's rights or answer for a peer.
+    let invitations = json!({"step":"invitations","space":next});
+    let no = recovery_step(&b, invitations.clone()).await;
+    assert_eq!(no["outcome"], "policy-denied", "{no}");
+    let (issued, creator) = if let Some(owner) = &mut founder {
+        let no = recovery_step(&a, invitations.clone()).await;
+        assert_eq!(no["outcome"], "policy-denied", "{no}");
+        (
+            recovery_step(owner, invitations.clone()).await,
+            survivors[2].clone(),
+        )
+    } else {
+        (
+            recovery_step(&a, invitations.clone()).await,
+            json!(alice.principal),
+        )
+    };
+    assert_eq!(issued["result"]["space"], next, "{issued}");
+    let issuer = founder.as_mut().unwrap_or(&mut a);
+    issuer.restart().await;
+    assert_eq!(issued, recovery_step(issuer, invitations.clone()).await);
+    let letters = issued["result"]["handovers"].as_array().unwrap();
+    assert_eq!(letters.len(), if team { 2 } else { 1 });
+    let mut answers = Vec::new();
+    for (member, principal) in [(&mut a, alice.principal), (&mut b, bob.principal)] {
+        if creator == json!(principal) {
+            continue;
+        }
+        let letter = letters
+            .iter()
+            .find(|h| h["to"] == json!(principal))
+            .unwrap();
+        let args = json!({"step":"consent","invitation":letter["text"]});
+        if let Some(other) = letters.iter().find(|h| h["to"] != json!(principal)) {
+            let wrong =
+                recovery_step(member, json!({"step":"consent","invitation":other["text"]})).await;
+            assert_eq!(wrong["outcome"], "not-admitted", "{wrong}");
+        }
+        let reply = recovery_step(member, args.clone()).await;
+        let returned = &reply["result"]["handovers"][0];
+        assert_eq!(returned["to"], creator, "{reply}");
+        member.restart().await;
+        assert_eq!(reply, recovery_step(member, args).await);
+        let bytes = data_encoding::BASE64
+            .decode(returned["text"].as_str().unwrap().as_bytes())
+            .unwrap();
+        let offer: rtk_sdk::JoinOffer = rtk_codec::from_slice(&bytes).unwrap();
+        assert_eq!(offer.certificate.statement.principal, principal);
+        assert_eq!(json!(offer.consent.statement.space), next);
+        assert_eq!(json!(offer.invitation.statement.policy.creator), creator);
+        assert_eq!(
+            offer.invitation.statement.policy.policy.join_mode,
+            rtk_proto::JoinMode::InviteOnly
+        );
+        assert!(offer.invitation.statement.policy.grants.is_empty());
+        assert!(offer.invitation.statement.policy.succession.is_none());
+        assert_eq!(
+            offer
+                .invitation
+                .statement
+                .policy
+                .roles
+                .contains_key("deputies"),
+            team
+        );
+        assert!(offer.permission.is_some());
+        answers.push(returned["text"].clone());
+    }
+    assert_eq!(answers.len(), letters.len());
     if let Some(former) = &mut absent {
         former.restart().await;
         let left = recovery_step(former, agree).await;

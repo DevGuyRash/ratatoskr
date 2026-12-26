@@ -15,6 +15,8 @@ pub(super) struct Rules {
     pub roles: BTreeMap<String, RoleEdit>,
     pub limits: BTreeMap<PrincipalId, AuthorityRules>,
     pub reporting_off: bool,
+    pub barred: BTreeSet<PrincipalId>,
+    pub andons: BTreeMap<crate::AndonScope, crate::Andon>,
 }
 
 impl Rules {
@@ -62,7 +64,10 @@ pub(super) fn derive(
     // Keep restrictions on later readmission. Positive rights conferred on
     // someone no longer participating cannot come back with a new leaf.
     for &person in old.authority.keys() {
-        let mut rules = old.rules(person).ok_or(Outcome::HeaderMismatch)?.into_owned();
+        let mut rules = old
+            .rules(person)
+            .ok_or(Outcome::HeaderMismatch)?
+            .into_owned();
         if !members.contains(&person) {
             rules.rights = Some(BTreeSet::new());
         } else if rules.revoked {
@@ -91,7 +96,17 @@ pub(super) fn derive(
         roles.insert(name.clone(), edit);
     }
     crate::space_management::policy_shape(ctx, &base, &record.group)?;
+    let barred = old
+        .recovery
+        .as_ref()
+        .map(|r| r.excluded.clone())
+        .unwrap_or_default();
+    if !members.is_disjoint(&barred) {
+        return Err(HistoryGap::RevokedMember.into());
+    }
     Ok(Rules {
+        barred,
+        andons: crate::andon::held(ctx.tx, source)?,
         base,
         group: record.group,
         roles,

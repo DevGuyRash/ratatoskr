@@ -1,6 +1,8 @@
 //! Comparing survivors' records and appointing a fresh group (PRD §§7.7, 18.4).
 //! Reports can travel in any order. Only a separated confirmation makes a
 //! vote. Neither a report nor a vote is consent to join the new group.
+mod admission;
+pub(crate) use admission::invited;
 mod rules;
 use super::{INSPECTION_LIFETIME, VOTE, ballot_ready, membership, refused};
 use crate::endpoint::Ctx;
