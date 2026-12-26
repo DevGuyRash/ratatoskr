@@ -6,7 +6,7 @@
 //! of what came when. It is derived again whenever something was added:
 //!
 //! 1. The entries that were read, in their order, from the principal's first device on. An entry that
-//!    does not check is tried again once a later one brought what it waits for ([`Awaits`]), in the order
+//!    does not check is tried again once a later one brought its missing dependency, in the order
 //!    they have in the journal. What a device that came through a contested recovery signs after the
 //!    objection counts for nothing. Everybody who read as far has this alike.
 //! 2. Behind that, as if the journal had it next, what this endpoint was told and no entry says: by a
@@ -17,9 +17,9 @@
 //! What was told is no record of its own: it is what is held and stands in no entry. What does not fit
 //! any more is dropped, and counts once the journal has it.
 //!
-//! Anybody can fill the journal of their own identity, and everybody they talk to derives it, all of it
-//! whenever it has more. So the steps this takes grow with the entries and not faster, and there is a
-//! limit to what counts ([`PrincipalFacts::has_room`]).
+//! Each batch reads and replays the whole journal. Single notices can therefore cost quadratic
+//! work in total. Indexes avoid searching the prefix for each ordinary change. Late objections,
+//! unresolved code dependencies and changes learned outside the journal can require extra passes.
 
 use crate::Result;
 use crate::device_changes::ByCertificate;
@@ -175,6 +175,9 @@ pub(crate) fn derive(
     ctx.tx.delete(DERIVED, principal.as_bytes())?;
     let own = is_own(ctx, principal)?;
     let mut journal = entries(ctx.tx, principal, own)?;
+    // Count records read, entries inspected during replay and reconciliation,
+    // and changes submitted to final validation, across the entire derivation.
+    let mut visits = journal.len();
     let first = crate::first_code::in_force(ctx, &held, &journal)?;
     // Settlements also depend on controller holdings at earlier positions.
     let settles = journal
@@ -216,6 +219,7 @@ pub(crate) fn derive(
         held.credential.statement.controller_set.as_ref(),
         root.as_ref(),
     )?;
+    visits += read;
     for record in journal[..read].iter().filter_map(record_in) {
         if matches!(record, IdentityRecord::Recovery { .. })
             && !journaled.has(record)
@@ -223,7 +227,7 @@ pub(crate) fn derive(
         {
             let why = match why {
                 Some(why) => why,
-                None => crate::first_code::why_none(ctx, &start)?.to_owned(),
+                None => first.why_none.to_owned(),
             };
             if let Some(ignored) = Ignored::of(record, why) {
                 ignored.say(ctx)?;
@@ -235,6 +239,7 @@ pub(crate) fn derive(
     let mut beside: Vec<Told> = Vec::new();
     let mut there: HashMap<_, Vec<usize>> = HashMap::new();
     for told in told_in(&held).into_iter().chain(told) {
+        visits += 1;
         let signature = told.change.signature();
         let mut entries = index.signed(&signature).filter_map(record_in);
         let same = there.entry(signature.to_bytes()).or_default();
@@ -250,9 +255,9 @@ pub(crate) fn derive(
     // this device.
     let known: BTreeSet<_> = held.chain.iter().map(device_of).collect();
     let (whole, left) = journaled.go_on(&journal, read, &known, beside, &mut contested)?;
-    tracing::debug!(target: "rtk_sdk::device_history", %principal, entries = journal.len(), steps = index.steps(), "derived the devices of an identity");
     // A device of the principal itself hears of what it journals before it reads that.
     for entry in journal[read..].iter().filter(|_| !own) {
+        visits += 1;
         if let Some(record) = record_in(entry).filter(|record| !whole.has(record))
             && let Some(waits) = Ignored::unread(record)
         {
@@ -270,18 +275,24 @@ pub(crate) fn derive(
             recovery_changes: lists.recovery_changes,
             ..start.clone()
         };
-        if facts != held
-            && let Err(outcome) =
+        if facts != held {
+            visits += facts.chain.len()
+                + facts.removals.len()
+                + facts.rotations.len()
+                + facts.recovery_changes.len();
+            if let Err(outcome) =
                 crate::receive::verdict(facts::record_derived(ctx.tx, trust, ctx.now, facts))?
-        {
-            tracing::error!(target: "rtk_sdk", %principal, %outcome, "a derived history of an identity did not check as a whole");
-            continue;
+            {
+                tracing::error!(target: "rtk_sdk", %principal, %outcome, "a derived history of an identity did not check as a whole");
+                continue;
+            }
         }
         if through == read_through(ctx, principal)? {
             ctx.tx.put(DERIVED, principal.as_bytes(), &())?;
         }
         break;
     }
+    tracing::debug!(target: "rtk_sdk::device_history", %principal, entries = journal.len(), steps = visits + index.steps(), "derived the devices of an identity");
     Ok(())
 }
 

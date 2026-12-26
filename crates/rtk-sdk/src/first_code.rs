@@ -77,23 +77,6 @@ pub(crate) enum FirstCode {
     Counts(Box<Signed<RecoveryBinding>>),
 }
 
-/// Why no code is held of the principal of `facts`.
-pub(crate) fn why_none(ctx: &Ctx<'_>, facts: &PrincipalFacts) -> Result<&'static str> {
-    if ahead(ctx, facts)? {
-        return Ok("its journal is not read as far as this yet");
-    }
-    Ok(match journaled(ctx, facts)? {
-        FirstCode::Unnamed => {
-            "this device was told of no recovery code of it, and its journal names none"
-        }
-        FirstCode::Unread => "its journal is not read as far as its recovery code yet",
-        FirstCode::Late => {
-            "its first recovery code was journaled after a further device, so it does not count"
-        }
-        FirstCode::Counts(_) => "its first recovery code was read after this",
-    })
-}
-
 /// Whether some of the journal of the principal of `facts` arrived ahead of what was read of it in
 /// order, so that entries may be missing in between.
 pub(crate) fn ahead(ctx: &Ctx<'_>, facts: &PrincipalFacts) -> Result<bool> {
@@ -167,6 +150,8 @@ pub(crate) struct InForce {
     pub binding: Option<Signed<RecoveryBinding>>,
     /// Whether the journal names another one ([`contradicted`]).
     pub contradicted: bool,
+    /// Explanation shared by all ignored recoveries in this derivation.
+    pub why_none: &'static str,
 }
 
 /// The first code that counts for the principal of `held`, by `journal` as far as it was read in
@@ -185,6 +170,20 @@ pub(crate) fn in_force(
     if own {
         report_foreign(ctx, held, journal, &journaled)?;
     }
+    let why_none = if journal.last().is_some_and(|last| last.position > through) {
+        "its journal is not read as far as this yet"
+    } else {
+        match journaled {
+            FirstCode::Unnamed => {
+                "this device was told of no recovery code of it, and its journal names none"
+            }
+            FirstCode::Unread => "its journal is not read as far as its recovery code yet",
+            FirstCode::Late => {
+                "its first recovery code was journaled after a further device, so it does not count"
+            }
+            FirstCode::Counts(_) => "its first recovery code was read after this",
+        }
+    };
     let contradicted = journaled == FirstCode::Unread;
     let binding = match journaled {
         FirstCode::Counts(named) => Some(*named),
@@ -194,6 +193,7 @@ pub(crate) fn in_force(
     Ok(InForce {
         binding,
         contradicted,
+        why_none,
     })
 }
 

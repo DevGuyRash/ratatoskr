@@ -399,6 +399,8 @@ pub struct History<'a> {
     /// Applied changes in replay order, including their source journal positions.
     pub applied: Vec<(u64, DeviceSetChange)>,
     position: u64,
+    /// Latest removal or code change in certificate order, then by date.
+    latest: Option<(usize, Timestamp)>,
     ignored: BTreeSet<u64>,
     /// Settlement positions whose removal counted but whose code still waits.
     pending_codes: HashSet<u64>,
@@ -450,6 +452,7 @@ impl<'a> History<'a> {
             came: Vec::new(),
             applied: Vec::new(),
             position: 0,
+            latest: None,
             ignored: BTreeSet::new(),
             pending_codes: HashSet::new(),
         }
@@ -595,6 +598,7 @@ impl<'a> History<'a> {
         // the signer's authority to remove another device from the journal.
         let mut told = told;
         for entry in read {
+            self.index.step();
             if let Some(IdentityRecord::DeviceSet(
                 change @ DeviceSetChange::Removed { removal, signer },
             )) = record_in(entry)
@@ -927,6 +931,8 @@ impl<'a> History<'a> {
                     removal: removal.clone(),
                     signer: *signer,
                 });
+                let at = removal.statement.removed_at;
+                self.latest = self.latest.max(Some((after_certificates, at)));
                 self.gave_up(last);
             }
             DeviceSetChange::RecoveryRotated {
@@ -943,7 +949,9 @@ impl<'a> History<'a> {
                 {
                     return Tried::Never;
                 }
-                if !self.facts.code_may_change_at(after_certificates, at) {
+                let order = (after_certificates, at);
+                self.index.step();
+                if self.latest.is_some_and(|last| last >= order) {
                     return Tried::Awaits(Awaits::Certificate);
                 }
                 let changed =
@@ -951,6 +959,7 @@ impl<'a> History<'a> {
                 if changed.is_err() {
                     return Tried::Awaits(Awaits::Code);
                 }
+                self.latest = Some(order);
                 self.facts.recovery_changes.push(RecoveryChange {
                     after_certificates,
                     signer: *signer,

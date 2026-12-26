@@ -41,9 +41,9 @@ impl<'a> JournalIndex<'a> {
             }
         }
         Self {
+            steps: Cell::new(entries.len()),
             entries,
             signed,
-            steps: Cell::new(0),
         }
     }
 
@@ -54,8 +54,8 @@ impl<'a> JournalIndex<'a> {
         entries.map(|index| self.entries[*index])
     }
 
-    /// How often anything of the journal was gone through or tried, which [`Self::step`] counts. This
-    /// says how much work a journal makes, whatever else the machine does.
+    /// Indexed entries, replay visits and date checks. This does not measure
+    /// time spent verifying signatures or the cost of a map lookup.
     pub fn steps(&self) -> usize {
         self.steps.get()
     }
@@ -464,12 +464,9 @@ impl Recovery {
         }
 
         let fresh = self.renew(set);
-        for index in 0..end {
-            let entry = named[index];
+        let start = if again { 0 } else { checked };
+        for (index, entry) in named.iter().enumerate().take(end).skip(start) {
             let new = index >= checked;
-            if !new && !again {
-                continue;
-            }
             journal.step();
             self.checked = self.checked.max(index + 1);
             if !(self.event.sequenced_at..self.event.window_ends()).contains(&entry.sequenced_at) {

@@ -3964,3 +3964,34 @@ async fn a_settlement_cannot_change_the_code_without_its_removal() {
     assert_eq!(gone(&held), [j.phone.id]);
     assert!(held.recovery_changes.is_empty());
 }
+
+/// Count the complete derivation including previous pages, date checks and the
+/// final candidate. The last read appends just one change to a long history.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn code_history_work_is_bounded_per_entry_in_each_derivation() {
+    logged();
+    let j = Journal::new(20_280, |_| vec![]).await;
+    let mut codes = Vec::new();
+    let mut previous = None;
+    for n in 1..=257_u64 {
+        let seed = 58_000 + n;
+        let from = previous.as_ref().unwrap_or(&j.code);
+        codes.push(j.recoded(from, seed, &j.key, i64::try_from(n).unwrap()));
+        previous = Some(other_code(seed));
+    }
+    let entries = j.entries(codes);
+    for changes in [64, 256, 257] {
+        let count = changes + 2;
+        j.met.broker.keep_journal(entries[..count].to_vec());
+        let offset = logged().lock().unwrap().len();
+        let read = j.met.read_by(0).await;
+        assert_eq!(read.recovery_changes.len(), changes);
+        let work = j.derived_since(offset);
+        assert_eq!(work.len(), 1, "{work:?}");
+        let (records, steps) = work[0];
+        assert_eq!(records, count as f64);
+        // Loading, indexing, trying and checking the result all visit the
+        // prefix. A scan of all preceding code dates per change is too much.
+        assert!((4.0 * records..12.0 * records).contains(&steps), "{work:?}");
+    }
+}
