@@ -109,7 +109,7 @@ async fn unshorten(
             .await
             .map_err(domain)?
             .ok_or_else(|| Error::refused(Outcome::NotFound, "link shortener"))?;
-        let system = shortener(context, endpoint, uses, &spec);
+        let system = shortener(context, endpoint, uses, &spec).for_deletion(endpoint.endpoint());
         if let Err(error) = client.unshorten_link(link, &system).await {
             tracing::debug!(outcome = %error.outcome(), "short URL cleanup deferred");
         }
@@ -352,11 +352,22 @@ impl ShlinkUse for Custody<'_> {
 pub struct Shortener<U> {
     uses: U,
     origin: String,
+    deletions: Option<rtk_sdk::Endpoint>,
 }
 
 impl<U: ShlinkUse> Shortener<U> {
     pub fn new(uses: U, origin: String) -> Self {
-        Self { uses, origin }
+        Self {
+            uses,
+            origin,
+            deletions: None,
+        }
+    }
+
+    /// Recover the original alias and mapping from the durable deletion request, even on restart.
+    pub fn for_deletion(mut self, endpoint: &rtk_sdk::Endpoint) -> Self {
+        self.deletions = Some(endpoint.clone());
+        self
     }
 
     /// What the call returned, or would have.
@@ -398,6 +409,25 @@ impl<U: ShlinkUse> Shortener<U> {
         call: &OpenShortening,
         permit: &EffectPermit,
     ) -> Result<Option<Shown>> {
+        let Some(found) = self.present(call, permit).await? else {
+            return Ok(None);
+        };
+        if found == call.deletes.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(Shown {
+            resolution: rtk_proto::Resolution::ConfirmedDone,
+            response: Self::response(call, permit)?,
+            note: if found {
+                "the shortener has the short URL this call asked for"
+            } else {
+                "the shortener no longer has the short URL"
+            }
+            .into(),
+        }))
+    }
+
+    async fn present(&self, call: &OpenShortening, permit: &EffectPermit) -> Result<Option<bool>> {
         let short_url = call.short_url(permit).as_str().to_owned();
         let text = Parameter::Text;
         let slug = short_url.rsplit('/').next().unwrap_or_default().to_owned();
@@ -421,19 +451,7 @@ impl<U: ShlinkUse> Shortener<U> {
         }
         let Projected { found } = serde_json::from_slice(&output)
             .map_err(|_| Error::malformed("shortener lookup answer"))?;
-        if found == call.deletes.is_some() {
-            return Ok(None);
-        }
-        Ok(Some(Shown {
-            resolution: rtk_proto::Resolution::ConfirmedDone,
-            response: Self::response(call, permit)?,
-            note: if found {
-                "the shortener has the short URL this call asked for"
-            } else {
-                "the shortener no longer has the short URL"
-            }
-            .into(),
-        }))
+        Ok(Some(found))
     }
 
     async fn perform(&self, permit: &EffectPermit, op: &str, args: &[u8]) -> Result<CallResult> {
@@ -507,10 +525,17 @@ fn milliseconds(at: rtk_types::Timestamp) -> Result<Parameter> {
 
 impl<U: ShlinkUse> rtk_sdk::ExternalSystem for Shortener<U> {
     fn declaration(&self) -> ExternalDeclaration {
+        let delete = self.deletions.is_some();
         ExternalDeclaration {
-            durable_external_keys: false,
-            external_lookup: false,
-            external_retention: DurationMs::ZERO,
+            durable_external_keys: delete,
+            external_lookup: delete,
+            // The deletion key is the saved alias itself. DELETE also succeeds on
+            // 404, so idempotence does not depend on an expiring server receipt.
+            external_retention: if delete {
+                DurationMs::from_millis(u64::MAX)
+            } else {
+                DurationMs::ZERO
+            },
             duplicate_tolerant: false,
         }
     }
@@ -530,8 +555,29 @@ impl<U: ShlinkUse> rtk_sdk::ExternalSystem for Shortener<U> {
         }
     }
 
-    async fn lookup(&self, _: &EffectPermit) -> LookupAnswer {
-        LookupAnswer::Unknown
+    async fn lookup(&self, permit: &EffectPermit) -> LookupAnswer {
+        let Some(endpoint) = &self.deletions else {
+            return LookupAnswer::Unknown;
+        };
+        let Ok(calls) = endpoint.open_shortenings().await else {
+            return LookupAnswer::Unknown;
+        };
+        let Some(call) = calls.into_iter().find(|call| {
+            call.space == permit.space
+                && call.request == permit.request
+                && call.deletes.is_some()
+                && call.args.origin == self.origin
+        }) else {
+            return LookupAnswer::Unknown;
+        };
+        match self.present(&call, permit).await {
+            Ok(Some(false)) => LookupAnswer::Found(ExternalResponse {
+                status: Some(200),
+                body: Vec::new(),
+            }),
+            Ok(Some(true)) => LookupAnswer::NotFound,
+            _ => LookupAnswer::Unknown,
+        }
     }
 }
 

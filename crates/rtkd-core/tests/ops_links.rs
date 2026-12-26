@@ -857,6 +857,9 @@ mod shortening {
             parameters: BTreeMap<String, Parameter>,
             permit: &EffectPermit,
         ) -> rtkd_core::Result<ShlinkAnswer> {
+            if operation == "delete" {
+                assert_eq!(permit.class, rtk_proto::ExternalClass::E2);
+            }
             let clause = UseClause {
                 name: format!("bound:shlink:{operation}"),
                 form: UseForm::Bound {
@@ -1043,7 +1046,19 @@ mod shortening {
             runtime.endpoint().links_to_unshorten().await.unwrap(),
             vec![link]
         );
-        client.unshorten_link(link, &system).await.unwrap();
+        let weak = client.unshorten_link(link, &system).await.unwrap_err();
+        assert_eq!(
+            rtk_types::HasOutcome::outcome(&weak),
+            Outcome::CapabilityAbsent
+        );
+        assert_eq!(
+            runtime.endpoint().links_to_unshorten().await.unwrap(),
+            vec![link]
+        );
+        client
+            .unshorten_link(link, &system.for_deletion(runtime.endpoint()))
+            .await
+            .unwrap();
         assert_eq!(visit().await.unwrap().status, http::StatusCode::NOT_FOUND);
 
         // §10.6: the shortener acts and its answer is lost. The daemon looks for the name derived
@@ -1057,18 +1072,14 @@ mod shortening {
                 ..custody()
             },
             origin.clone(),
-        );
+        )
+        .for_deletion(runtime.endpoint());
         let runner = rtk_sdk::EffectRunner::new(runtime.endpoint().clone());
-        let lose = async |create: bool| {
-            let lost = if create {
-                client.shorten_link(link, &losing).await.map(|_| ())
-            } else {
-                client.unshorten_link(link, &losing).await
-            };
-            rtk_types::HasOutcome::outcome(&lost.expect_err("the answer is lost"))
-        };
-        let unknown = Outcome::OutcomeUnknown { reason: None };
-        assert_eq!(lose(true).await, unknown);
+        let lost = client.shorten_link(link, &losing).await.unwrap_err();
+        assert_eq!(
+            rtk_types::HasOutcome::outcome(&lost),
+            Outcome::OutcomeUnknown { reason: None }
+        );
         assert!(
             runtime
                 .endpoint()
@@ -1139,9 +1150,9 @@ mod shortening {
         };
         assert_eq!(redirects(short.as_str().to_owned()).await, 302);
         client.revoke_link(space, link).await.unwrap();
-        assert_eq!(lose(false).await, unknown);
+        // Deletion recovers in the runner itself without a separate reconciliation.
+        client.unshorten_link(link, &losing).await.unwrap();
         assert_eq!(redirects(short.as_str().to_owned()).await, 404);
-        settle().await;
         assert!(
             runtime
                 .endpoint()
