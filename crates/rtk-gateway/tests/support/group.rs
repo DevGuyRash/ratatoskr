@@ -1,7 +1,9 @@
 //! Public broker and sealed group for the R1 process and native service journeys (§7.11, §17.5).
+#[path = "broker_enrollment.rs"]
+pub mod broker_enrollment;
 use crate::{common::*, sdk};
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
-use rtk_proto::{DerivativeValue, PrincipalKind};
+use rtk_proto::DerivativeValue;
 use rtk_sdk::{BrokerClient, SpaceKind, services::custodian};
 use rtk_types::{CustodianClass, KeyCustody, SpaceId};
 use std::sync::Arc;
@@ -41,6 +43,7 @@ pub async fn start(env: &mut Env) -> Group {
     pki.broker = SigningKey::generate(&mut SeededRng::from_seed(seed), KeyClass::Broker);
     let broker = env
         .start(Start {
+            member_operated_log: true,
             trust: Some(vec![rtk_broker::TrustAnchor {
                 org: pki.org,
                 root: pki.root.verifying_key(),
@@ -54,29 +57,15 @@ pub async fn start(env: &mut Env) -> Group {
         })
         .await;
     let operator: rtk_types::OperatingParty = "gateway test operator".parse().unwrap();
-    let member = sdk::Member::enroll_with_custody(
+    let connection = broker_enrollment::connection(env, &broker, &pki);
+    let member = broker_enrollment::enroll(
+        &broker,
         &pki,
+        &connection,
         815,
-        PrincipalKind::Human,
-        pki.feeds(1),
         KeyCustody::OperatedBy(operator),
     )
     .await;
-    let identity = member.endpoint.identity().await.unwrap();
-    broker
-        .running
-        .kt_append(
-            rtk_kt::LookupIdentifier::Principal(member.principal),
-            rtk_kt::KtEntry {
-                principal: member.principal,
-                devices: vec![identity.certificate.statement.clone()],
-                custodian_keys: Vec::new(),
-                credentials: vec![identity.credential.statement.clone()],
-                controller_set: identity.credential.statement.controller_set.clone(),
-                attributes: Vec::new(),
-            },
-        )
-        .await;
     let mut template = pki.template(rtk_policy::SpaceTemplate::Team);
     // Delegate-owned fetch services below have unknown placement. This ordinary private
     // sealed group explicitly permits host exports; it does not claim host confidentiality.
@@ -128,21 +117,6 @@ pub async fn enroll(
     space: SpaceId,
     author: &sdk::Member,
 ) -> BrokerClient {
-    let identity = author.endpoint.identity().await.unwrap();
-    broker
-        .running
-        .kt_append(
-            rtk_kt::LookupIdentifier::Principal(author.principal),
-            rtk_kt::KtEntry {
-                principal: author.principal,
-                devices: vec![identity.certificate.statement.clone()],
-                custodian_keys: Vec::new(),
-                credentials: vec![identity.credential.statement.clone()],
-                controller_set: identity.credential.statement.controller_set.clone(),
-                attributes: Vec::new(),
-            },
-        )
-        .await;
     sdk::introduce(member, author).await;
     let connection =
         BrokerClient::start_gateway(author.endpoint.clone(), connector(env, broker, pki));

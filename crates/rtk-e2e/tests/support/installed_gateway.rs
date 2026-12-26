@@ -5,7 +5,7 @@ use crate::{common, group, sdk};
 use crate::{installed_service::Operator, proof::Proof};
 use rtk_crypto::{KeyClass, KeyStore, OsRng, SigningKey, rand_core::RngCore};
 use rtk_env::{Clock, SystemClock};
-use rtk_proto::{CustodianRecipient, IngestOrigin, IngestRequest, PrincipalKind, Signed};
+use rtk_proto::{CustodianRecipient, IngestOrigin, IngestRequest, Signed};
 use rtk_sdk::{
     BrokerClient,
     services::{
@@ -122,7 +122,7 @@ fn provision(
             &Zeroizing::new(fs::read(snapshot.path().join(source)).unwrap()),
         );
     }
-    let connection = pki.connection(broker.addr, env.ca.cert_der().to_vec());
+    let connection = group::broker_enrollment::connection(env, broker, pki);
     stage("connection.toml", connection.to_toml().unwrap().as_bytes());
     let cert = env.ca.issue_localhost();
     stage("server.crt", cert.cert_pem().as_bytes());
@@ -364,7 +364,15 @@ pub async fn journey(user: &str, other: &str, #[cfg(windows)] proof: Proof) {
         client,
         space,
     } = Box::pin(group::start(&mut env)).await;
-    let sender = Member::enroll(&pki, 816, PrincipalKind::Human).await;
+    let connection = group::broker_enrollment::connection(&env, &broker, &pki);
+    let sender = Box::pin(group::broker_enrollment::enroll(
+        &broker,
+        &pki,
+        &connection,
+        816,
+        rtk_types::KeyCustody::PrincipalHeld,
+    ))
+    .await;
     let sender_client = Box::pin(group::enroll(
         &env, &broker, &pki, &member, &client, space, &sender,
     ))

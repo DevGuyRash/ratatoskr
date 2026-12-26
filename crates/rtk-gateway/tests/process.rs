@@ -20,11 +20,11 @@ use rtk_gateway::{
     DelegateRegistration,
     launch::{DelegateFile, GatewayConfig},
 };
-use rtk_proto::{DerivativeValue, Payload, PrincipalKind, TextPayload};
-use rtk_sdk::provision::{Connection, RemoteBrokerProvision};
+use rtk_proto::{DerivativeValue, Payload, TextPayload};
 use rtk_sdk::services::http_signatures;
 use rtk_sdk::{BrokerClient, Compose};
 use rtk_types::DurationMs;
+use rtk_types::KeyCustody;
 use std::{path::Path, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use zeroize::Zeroizing;
@@ -322,9 +322,20 @@ async fn scenario(mut env: Env) {
     } = group::start(&mut env).await;
     let operator: rtk_types::OperatingParty = "gateway test operator".parse().unwrap();
     let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
-    let sender = sdk::Member::enroll(&pki, 816, PrincipalKind::Human).await;
-    let second = sdk::Member::enroll(&pki, 817, PrincipalKind::Human).await;
-    let third = sdk::Member::enroll(&pki, 818, PrincipalKind::Human).await;
+    let connection = group::broker_enrollment::connection(&env, &broker, &pki);
+    let enroll = async |seed| {
+        group::broker_enrollment::enroll(
+            &broker,
+            &pki,
+            &connection,
+            seed,
+            KeyCustody::PrincipalHeld,
+        )
+        .await
+    };
+    let sender = enroll(816).await;
+    let second = enroll(817).await;
+    let third = enroll(818).await;
     sdk::introduce(&sender, &third).await;
     sdk::introduce(&second, &third).await;
     sdk::introduce(&sender, &second).await;
@@ -681,25 +692,6 @@ async fn scenario(mut env: Env) {
     )
     .unwrap();
     let path = |name: &str| state.path().join(name);
-    let connection = Connection {
-        broker: RemoteBrokerProvision {
-            endpoint: format!("wss://{}/v1/ws", broker.addr),
-            ca: env.ca.cert_der().to_vec(),
-            broker: pki.broker.verifying_key(),
-            anchor: rtk_broker::TrustAnchor {
-                org: pki.org,
-                root: pki.root.verifying_key(),
-                authorities: vec![pki.authority_cert.clone()],
-                namespace: None,
-                probationary: false,
-                generation: 0,
-                signers: Some(pki.signers()),
-            },
-            addresses: vec![broker.addr.ip()],
-        },
-        kt: pki.trust().kt,
-        witness_routes: Default::default(),
-    };
     std::fs::write(path("connection.toml"), connection.to_toml().unwrap()).unwrap();
     let cert = env.ca.issue_localhost();
     std::fs::write(path("server.crt"), cert.cert_pem()).unwrap();
