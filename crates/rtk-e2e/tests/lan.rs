@@ -24,6 +24,15 @@ fn settings(daemon: &Daemon, networks: &[&str], certificate: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_daemon_finds_its_sequencer_on_the_lan_and_both_sides_authenticate() {
+    exercise(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_send_survives_a_move_from_configured_ipv6_to_discovered_ipv4() {
+    exercise(true).await;
+}
+
+async fn exercise(moving: bool) {
     let mut env = Env::new(Backend::Sqlite).await.unwrap();
     env.cert = env.ca.issue_server(&[NAME]);
     let mut daemon = Daemon::start().await;
@@ -65,15 +74,17 @@ async fn a_daemon_finds_its_sequencer_on_the_lan_and_both_sides_authenticate() {
         "listen = \"127.0.0.1:0\"\n",
         &format!("listen = \"0.0.0.0:{port}\"\nclient_ca = \"ca.pem\"\n"),
     );
-    std::fs::write(&config, text).unwrap();
+    let first = if moving { "[::1]" } else { "0.0.0.0" };
+    std::fs::write(&config, text.replace("0.0.0.0", first)).unwrap();
     let mut command = std::process::Command::new(daemon.executable());
-    command
-        .args(["broker", "--announce-lan", "--config"])
-        .arg(&config)
-        .env("RUST_LOG", "warn");
+    command.arg("broker");
+    if !moving {
+        command.arg("--announce-lan");
+    }
+    command.arg("--config").arg(&config).env("RUST_LOG", "warn");
     let broker = support::Process::spawn(command, &env.path("captures"), "lan-broker");
     tokio::time::timeout(Duration::from_secs(60), async {
-        while tokio::net::TcpStream::connect(("127.0.0.1", port))
+        while tokio::net::TcpStream::connect((if moving { "::1" } else { "127.0.0.1" }, port))
             .await
             .is_err()
         {
@@ -90,7 +101,7 @@ async fn a_daemon_finds_its_sequencer_on_the_lan_and_both_sides_authenticate() {
         ca: env.ca.cert_der().to_vec(),
         broker: broker_key,
         anchor: bootstrap.anchor.clone(),
-        addresses: vec!["192.0.2.1".parse().unwrap()],
+        addresses: vec![(if moving { "::1" } else { "192.0.2.1" }).parse().unwrap()],
     });
     let client = env.ca.issue_client("laptop");
     std::fs::write(
@@ -113,24 +124,29 @@ async fn a_daemon_finds_its_sequencer_on_the_lan_and_both_sides_authenticate() {
         broker: Some(endpoint),
         display_name: None,
     };
-    settings(&daemon, &["198.51.100.0/24"], true);
-    daemon.restart().await;
-    assert!(
-        !matches!(
-            daemon.call::<ops::Up>(&up).await.reply,
-            Reply::Completed { .. }
-        ),
-        "an announcement outside the approved networks is not followed"
-    );
-    settings(&daemon, &private, false);
-    assert!(
-        !matches!(
-            daemon.call::<ops::Up>(&up).await.reply,
-            Reply::Completed { .. }
-        ),
-        "the sequencer admits no client without a certificate"
-    );
+    if !moving {
+        settings(&daemon, &["198.51.100.0/24"], true);
+        daemon.restart().await;
+        assert!(
+            !matches!(
+                daemon.call::<ops::Up>(&up).await.reply,
+                Reply::Completed { .. }
+            ),
+            "an announcement outside the approved networks is not followed"
+        );
+        settings(&daemon, &private, false);
+        assert!(
+            !matches!(
+                daemon.call::<ops::Up>(&up).await.reply,
+                Reply::Completed { .. }
+            ),
+            "the sequencer admits no client without a certificate"
+        );
+    }
     settings(&daemon, &private, true);
+    if moving {
+        daemon.restart().await;
+    }
     let result = completed(daemon.call::<ops::Up>(&up).await);
     assert!(!result.embedded_broker);
     // The broker's HTTPS surface is reached over the same route, with the same certificate.
@@ -147,5 +163,57 @@ async fn a_daemon_finds_its_sequencer_on_the_lan_and_both_sides_authenticate() {
             })
             .await,
     );
+    if !moving {
+        return;
+    }
+    let (_, created) = daemon
+        .cli(
+            &[
+                "space",
+                "create",
+                "--name",
+                "moving",
+                "--without-separation",
+            ],
+            None,
+        )
+        .await;
+    let id = created["reply"]["result"]["space"].as_str().unwrap();
+    let space = id.parse().unwrap();
     drop(broker);
+    let (_, queued) = daemon
+        .cli(&["send", "--space", id, "--text", "roaming"], None)
+        .await;
+    assert_eq!(queued["reply"]["outcome"], "durably-queued", "{queued}");
+    std::fs::write(&config, text).unwrap();
+    let mut command = std::process::Command::new(daemon.executable());
+    command
+        .args(["broker", "--announce-lan", "--config"])
+        .arg(&config);
+    let _moved = support::Process::spawn(command, &env.path("captures"), "moved");
+    tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            let page = completed(
+                daemon
+                    .call::<ops::MessageSearch>(&SearchRequest {
+                        space: Some(space),
+                        query: "roaming".into(),
+                        page: PageRequest {
+                            space: Some(space),
+                            cursor: None,
+                            limit: 32,
+                        },
+                    })
+                    .await,
+            );
+            if !page.items.is_empty() {
+                assert_eq!(page.items.len(), 1);
+                assert_eq!(page.items[0].text.as_deref(), Some("roaming"));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("delivery without another up");
 }
