@@ -33,6 +33,7 @@ on_both! {
     an_authority_publishes_a_recovered_device_only_once_it_is_announced => published_after;
     a_device_heard_of_through_somebody_else_is_listed => relayed_first;
     a_busy_authority_ends_no_session => busy_authority;
+    who_lost_their_standing_goes_though_a_journal_is_away => standing_apart;
     the_authority_is_handed_every_change_of_a_journal => handed_over;
     whoever_the_authority_revoked_is_put_out_once => put_out;
 }
@@ -465,6 +466,9 @@ struct Beside {
     lists: Mutex<Option<(rtk_kt::KtEntry, Vec<IdentityRecord>)>>,
     authority: Mutex<Option<IdentityAuthorityKeyCertificate>>,
     busy: AtomicBool,
+    /// Nobody has standing any more, and what takes a journal gets no answer.
+    gone: AtomicBool,
+    stuck: AtomicBool,
     /// How far it read the journals of the principals it enrolled, and what they held.
     journals: Mutex<BTreeMap<PrincipalId, (u64, Vec<AuthorityEvent>)>>,
     /// Whom it revoked, with what it says of them.
@@ -482,7 +486,7 @@ impl rtk_broker::DeviceCodeService for Beside {
                     retry_after: DurationMs::from_secs(1),
                 })
             } else {
-                Ok(true)
+                Ok(!self.gone.load(Ordering::SeqCst))
             }
         })
     }
@@ -548,6 +552,9 @@ impl rtk_broker::DeviceCodeService for Beside {
         &self,
         from: u64,
     ) -> rtk_broker::Pending<'_, rtk_broker::BrokerResult<(u64, Vec<PrincipalId>)>> {
+        if self.stuck.load(Ordering::SeqCst) {
+            return Box::pin(std::future::pending());
+        }
         let revoked = self.revoked.lock().unwrap();
         let answer = match &*revoked {
             Some((entry, _)) if from == 0 => (1, vec![entry.principal]),
@@ -748,6 +755,23 @@ async fn busy_authority(env: Env) {
     tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
     beside.busy.store(false, Ordering::SeqCst);
     assert!(kept(&mut client, &env).await.is_empty());
+    drop(client);
+    stop.await;
+}
+
+/// Putting out whom the authority revoked takes the journals, which may be somebody else's and away.
+/// Whose standing ended meanwhile is disconnected all the same.
+async fn standing_apart(env: Env) {
+    let (address, stop, beside) = with_authority(&env).await;
+    let alice = env.org.identity();
+    beside.stuck.store(true, Ordering::SeqCst);
+    let mut client = Client::connect(address, &env.ca, &alice).await;
+    // The broker asks every five seconds whom it has to put out.
+    let open = client.ended(std::time::Duration::from_secs(7)).await;
+    assert_eq!(open, None);
+    beside.gone.store(true, Ordering::SeqCst);
+    let ended = client.ended(std::time::Duration::from_secs(10)).await;
+    assert_eq!(ended, Some(Some(Outcome::PolicyDenied)));
     drop(client);
     stop.await;
 }

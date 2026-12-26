@@ -731,35 +731,34 @@ impl Sessions {
         let Some(service) = &shared.enrollment else {
             return;
         };
-        let watch = async {
-            // Whom the authority revoked is asked from the beginning at every start: what was done
-            // about it already changes nothing, and what a stop cut off goes on.
+        let every = |seconds| tokio::time::sleep(std::time::Duration::from_secs(seconds));
+        // Whom the authority revoked is asked from the beginning at every start: what was done
+        // about it already changes nothing, and what a stop cut off goes on.
+        let expulsions = async {
             let mut revoked = 0;
-            let mut round = 0u64;
             loop {
-                round += 1;
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                if round.is_multiple_of(EXPULSIONS) {
-                    revoked = self.expel_revoked(&shared, service, revoked).await;
-                }
-                let live: Vec<_> = self
-                    .live
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .values()
-                    .cloned()
+                every(EXPULSIONS).await;
+                revoked = self.expel_revoked(&shared, service, revoked).await;
+            }
+        };
+        // A declaration lapses, and an objection window ends, though nobody writes anything.
+        let journals = async {
+            loop {
+                every(JOURNALS).await;
+                let live = self.sessions();
+                let principals: std::collections::BTreeSet<_> = live
+                    .iter()
+                    .map(|session| session.caller.principal)
                     .collect();
-                // A declaration lapses, and an objection window ends, though nobody writes anything.
-                if round.is_multiple_of(JOURNALS) {
-                    let principals: std::collections::BTreeSet<_> = live
-                        .iter()
-                        .map(|session| session.caller.principal)
-                        .collect();
-                    for principal in principals {
-                        crate::identity::followed(&shared, principal).await;
-                    }
+                for principal in principals {
+                    crate::identity::followed(&shared, principal).await;
                 }
-                for session in live {
+            }
+        };
+        let standing = async {
+            loop {
+                every(1).await;
+                for session in self.sessions() {
                     if session.ended(shared.now()).is_some() {
                         continue;
                     }
@@ -777,7 +776,13 @@ impl Sessions {
                 }
             }
         };
-        tokio::select! { () = shared.cancel.cancelled() => {}, () = watch => {} }
+        // The first two wait for journals, which may be slow or away. Nobody stays connected for that.
+        tokio::select! {
+            () = shared.cancel.cancelled() => {}
+            () = expulsions => {}
+            () = journals => {}
+            () = standing => {}
+        }
     }
 
     /// Put out whom the org's authority revoked since `from` (§4.7), and return from where to ask
@@ -817,6 +822,11 @@ impl Sessions {
         next
     }
 
+    fn sessions(&self) -> Vec<Arc<Session>> {
+        let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        live.values().cloned().collect()
+    }
+
     /// The live sessions of `principal`'s devices.
     pub(crate) fn devices_of(&self, principal: PrincipalId) -> Vec<DeviceId> {
         self.live
@@ -829,8 +839,8 @@ impl Sessions {
     }
 }
 
-/// Every how many rounds of [`Sessions::watch_authority`], a second each, the broker asks whom the
-/// authority revoked, and has it read the journals of the principals that are connected.
+/// After how many seconds each time [`Sessions::watch_authority`] asks whom the authority revoked, and
+/// has it read the journals of the principals that are connected.
 const EXPULSIONS: u64 = 5;
 const JOURNALS: u64 = 60;
 
