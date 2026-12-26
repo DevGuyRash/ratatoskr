@@ -5531,6 +5531,12 @@
             ],
             "description": "What the endpoint's broker client stopped at because it could not handle it. Absent while\nnothing is held."
           },
+          "mirror_waits": {
+            "items": {
+              "$ref": "#/components/schemas/MirrorWait"
+            },
+            "type": "array"
+          },
           "org_roots": {
             "description": "Organizations whose root is another at the server than here (PRD §18.6). Absent while they\nagree.",
             "items": {
@@ -13145,6 +13151,26 @@
           "refs",
           "attachments",
           "at"
+        ],
+        "type": "object"
+      },
+      "MirrorWait": {
+        "description": "The last mirror pass for an attached bridge stopped (§8.5, §17.6).",
+        "properties": {
+          "outcome": {
+            "$ref": "#/components/schemas/Outcome"
+          },
+          "registration": {
+            "$ref": "#/components/schemas/RegistrationId"
+          },
+          "since": {
+            "$ref": "#/components/schemas/Timestamp"
+          }
+        },
+        "required": [
+          "registration",
+          "since",
+          "outcome"
         ],
         "type": "object"
       },
