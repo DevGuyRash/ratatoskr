@@ -336,7 +336,7 @@ async fn a_member_that_missed_a_statement_checks_the_ones_it_is_handed() {
     assert_eq!(*to, carol.principal);
     // Somebody else's name on the same statements is no proof.
     let mut framed = invited.clone();
-    framed.plan.excluded = Some(alice.principal);
+    framed.plan.excluded = [alice.principal].into();
     assert_eq!(
         carol
             .endpoint
@@ -367,6 +367,38 @@ async fn a_member_that_missed_a_statement_checks_the_ones_it_is_handed() {
         .answer_reinitialization(invited.clone())
         .await
         .unwrap();
+    // A second signer conflicts after the first report. Neither can be invited back.
+    let mut view = carol.endpoint.comparison(space).await.unwrap();
+    alice.endpoint.compare_peer(view.clone()).await.unwrap();
+    let key = carol
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let mut changed = view.checkpoint.statement.clone();
+    changed.epoch_authenticator[0] ^= 1;
+    view.checkpoint = Signed::sign(changed, &key).unwrap();
+    alice.endpoint.compare_peer(view).await.unwrap();
+    let next = alice
+        .endpoint
+        .propose_reinitialization(
+            space,
+            None,
+            vec![],
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+        )
+        .await
+        .unwrap();
+    assert_eq!(next.plan.excluded, [bob.principal, carol.principal].into());
+    assert_eq!(next.plan.proofs.len(), 2);
+    let decision = alice.endpoint.proposal(next.proposal).await.unwrap();
+    for member in [bob.principal, carol.principal] {
+        assert!(
+            decision
+                .text
+                .contains(&format!("Principal {member} stays out"))
+        );
+    }
     for client in [a, b] {
         client.close().await;
     }

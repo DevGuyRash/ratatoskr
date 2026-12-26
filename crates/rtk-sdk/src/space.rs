@@ -4202,7 +4202,7 @@ pub(crate) fn check_admission(
         .policy
         .recovery
         .as_ref()
-        .is_some_and(|r| r.excluded == Some(candidate.principal))
+        .is_some_and(|r| r.excluded.contains(&candidate.principal))
     {
         return Err(Outcome::PolicyDenied.into());
     }

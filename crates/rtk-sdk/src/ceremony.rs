@@ -579,12 +579,12 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 (None, true) => "This device's own copy of the space was not stopped. Whether to go on with these members is your decision.\n".into(),
             });
             text.push_str(&render_disputed(&recovery.disputed));
-            if let Some(excluded) = plan.excluded {
+            for &excluded in &plan.excluded {
                 text.push_str(&format!(
                     "Principal {excluded} stays out and can't be invited to the new space.\n"
                 ));
                 if recovery.named != Some(excluded) {
-                    text.push_str(if recovery.proven {
+                    text.push_str(if recovery.proven.contains(&excluded) {
                         "The proposer sent two statements signed by them that can't both be true. This device checked that.\n"
                     } else {
                         "Only the proposer says that they conflicted. This device has no evidence of it.\n"

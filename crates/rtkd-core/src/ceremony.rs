@@ -63,7 +63,7 @@ pub(crate) fn people(
             .copied()
             .chain([recovery.owner])
             .chain(recovery.left_out.iter().copied())
-            .chain(recovery.plan.excluded)
+            .chain(recovery.plan.excluded.iter().copied())
             .chain(recovery.named)
             .collect(),
         _ => Default::default(),

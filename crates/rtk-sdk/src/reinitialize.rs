@@ -51,11 +51,11 @@ pub struct ReinitializationPlan {
     pub source: SpaceId,
     /// The planned space.
     pub destination: SpaceId,
-    /// Who can never be admitted to the new space: the member the proposer's evidence names.
-    pub excluded: Option<PrincipalId>,
+    /// Who can never be admitted to the new space: all members the proposer's evidence names.
+    pub excluded: BTreeSet<PrincipalId>,
     /// Their two statements that cannot both be true, for members who did not get both: one that
     /// joined between them, or that the broker kept one from.
-    pub proof: Option<(ComparisonArtifacts, ComparisonArtifacts)>,
+    pub proofs: Vec<(ComparisonArtifacts, ComparisonArtifacts)>,
     /// The state every member who goes on held, from before the fork.
     pub checkpoint: Signed<Checkpoint>,
     pub survivors: BTreeSet<PrincipalId>,
@@ -67,7 +67,7 @@ pub struct ReinitializationPlan {
 pub struct RecoveryMembership {
     pub source: SpaceId,
     pub checkpoint: rtk_types::Seq,
-    pub excluded: Option<PrincipalId>,
+    pub excluded: BTreeSet<PrincipalId>,
     pub participants: BTreeSet<PrincipalId>,
     pub evidence: [u8; 32],
 }
@@ -90,8 +90,8 @@ pub struct ReinitializationDecision {
     pub owner: PrincipalId,
     /// The member this device's own evidence names.
     pub named: Option<PrincipalId>,
-    /// Whether the proposer's evidence shows it as well, checked here.
-    pub proven: bool,
+    /// Whose conflicting statements this device checked in the proposal.
+    pub proven: BTreeSet<PrincipalId>,
     /// The other members who are not to go on. They can be invited later.
     pub left_out: BTreeSet<PrincipalId>,
     /// Where this device's own evidence names nobody, whose statement or change it disagreed with.
@@ -181,9 +181,9 @@ fn check(ctx: &mut Ctx<'_>, plan: &ReinitializationPlan) -> Result<Reinitializat
     if plan.survivors.len() > MAX_SURVIVORS
         || plan.carry.len() > MAX_CARRIED
         || !plan.survivors.contains(&ctx.principal()?)
-        || plan
-            .excluded
-            .is_some_and(|excluded| plan.survivors.contains(&excluded))
+        || !plan.excluded.is_disjoint(&plan.survivors)
+        || plan.proofs.len() > plan.excluded.len()
+        || plan.excluded.len() > MAX_SURVIVORS
         || plan
             .survivors
             .iter()
@@ -223,27 +223,25 @@ fn check(ctx: &mut Ctx<'_>, plan: &ReinitializationPlan) -> Result<Reinitializat
         }
         crate::dispatch::retention_gate(ctx, *message)?.map_err(SdkError::Outcome)?;
     }
-    let proven = match &plan.proof {
-        Some(claims) => {
-            let convicted = crate::verification::convicts(ctx, plan.source, claims)?;
-            if convicted.is_none() || convicted != plan.excluded {
-                return Err(Outcome::PolicyDenied.into());
-            }
-            true
+    let mut proven = BTreeSet::new();
+    for claims in &plan.proofs {
+        let principal = crate::verification::convicts(ctx, plan.source, claims)?
+            .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+        if !plan.excluded.contains(&principal) || !proven.insert(principal) {
+            return Err(Outcome::PolicyDenied.into());
         }
-        None => false,
-    };
-    // Whom this device's own evidence names stays out for good. A plan names one member. Where it
-    // proves that it was another one, this one is only left out: two that conflicted could otherwise
-    // keep everybody else from going on.
-    if let Some(named) = found.named
-        && plan.excluded != Some(named)
-        && (!proven || plan.survivors.contains(&named))
+    }
+    let known = crate::verification::conflicts(ctx.tx, plan.source)?;
+    if known
+        .keys()
+        .copied()
+        .chain(found.named)
+        .any(|p| !plan.excluded.contains(&p))
     {
         return Err(Outcome::PolicyDenied.into());
     }
     let mut left_out: BTreeSet<_> = source.policy.rights.keys().copied().collect();
-    left_out.retain(|member| Some(*member) != plan.excluded && !plan.survivors.contains(member));
+    left_out.retain(|member| !plan.excluded.contains(member) && !plan.survivors.contains(member));
     Ok(ReinitializationDecision {
         plan: plan.clone(),
         owner: signer,
@@ -353,41 +351,41 @@ impl Endpoint {
                 return Err(Outcome::PolicyDenied.into());
             }
             let found = found(ctx, source)?;
-            let survivors = match (survivors, found.named) {
-                (Some(survivors), _) => survivors,
-                (None, Some(named)) => {
-                    let mut others: BTreeSet<_> = record.policy.rights.keys().copied().collect();
-                    others.remove(&named);
-                    others
-                }
-                (None, None) => return Err(Outcome::PolicyDenied.into()),
+            let conflicts = crate::verification::conflicts(ctx.tx, source)?;
+            let excluded: BTreeSet<_> = conflicts.keys().copied().chain(found.named).collect();
+            let survivors = match survivors {
+                Some(survivors) => survivors,
+                None if !excluded.is_empty() => record
+                    .policy
+                    .rights
+                    .keys()
+                    .copied()
+                    .filter(|p| !excluded.contains(p))
+                    .collect(),
+                None => return Err(Outcome::PolicyDenied.into()),
             };
-            let excluded = found.named;
             let position = found.before.min(record.cursor);
             let checkpoint = crate::verification::held_at(ctx, source, position)?
                 .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
             let membership = RecoveryMembership {
                 source,
                 checkpoint: position,
-                excluded,
+                excluded: excluded.clone(),
                 participants: survivors.clone(),
                 evidence: found.evidence,
             };
             let planned = space::plan_reinitialized(ctx, template.clone(), membership)?;
-            // Another member may have signed two conflicting statements since, or before. They are no
-            // proof against this one, and every member would refuse the plan for them.
-            let mut proof = crate::verification::conflicting(ctx.tx, source)?;
-            if let Some(claims) = &proof
-                && (excluded.is_none()
-                    || crate::verification::convicts(ctx, source, claims)? != excluded)
-            {
-                proof = None;
+            let mut proofs = Vec::new();
+            for (member, claims) in conflicts {
+                if crate::verification::convicts(ctx, source, &claims)? == Some(member) {
+                    proofs.push(claims);
+                }
             }
             let plan = ReinitializationPlan {
                 source,
                 destination: planned.space,
                 excluded,
-                proof,
+                proofs,
                 checkpoint,
                 survivors,
                 carry,
@@ -445,7 +443,7 @@ impl Endpoint {
             let recovery = RecoveryMembership {
                 source: plan.source,
                 checkpoint: plan.checkpoint.statement.position,
-                excluded: plan.excluded,
+                excluded: plan.excluded.clone(),
                 participants: plan.survivors.clone(),
                 // The proposer's own evidence, which this device cannot judge and does not show.
                 evidence: offered.evidence,
