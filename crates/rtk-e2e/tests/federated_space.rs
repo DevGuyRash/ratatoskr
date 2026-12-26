@@ -350,27 +350,37 @@ fn trusting(a: &sdk::Pki, b: &sdk::Pki) -> Start {
 /// Alice and Bob, each connected to the own broker. Bob is a person: an agent accepts no inviter of
 /// another org, whatever its manifest allows.
 async fn seated(world: &World) -> (Seat, Seat) {
-    let alice = sdk::Member::enroll_org_managed(&world.a_pki, 9101).await;
-    // His device reads the heads of the log from his broker, which has a log of its own.
+    // Both devices refresh authority from their own live logs. A synthetic
+    // transparency head from enrollment cannot be continued by either broker.
+    let alice = sdk::Member::enroll_mode(
+        &world.a_pki,
+        9101,
+        rtk_proto::PrincipalKind::Agent,
+        world.a_pki.feeds_without_kt(1),
+        rtk_types::KeyCustody::PrincipalHeld,
+        true,
+    )
+    .await;
     let kind = rtk_proto::PrincipalKind::Human;
     let feeds = world.b_pki.feeds_without_kt(1);
     let bob = sdk::Member::enroll_with_feeds(&world.b_pki, 9102, kind, feeds).await;
-    let identity = bob.endpoint.identity().await.unwrap();
-    world
-        .bobs()
-        .running
-        .kt_append(
-            rtk_kt::LookupIdentifier::Principal(bob.principal),
-            rtk_kt::KtEntry {
-                principal: bob.principal,
-                devices: vec![identity.certificate.statement.clone()],
-                custodian_keys: vec![],
-                credentials: vec![identity.credential.statement.clone()],
-                controller_set: identity.credential.statement.controller_set.clone(),
-                attributes: vec![],
-            },
-        )
-        .await;
+    for (member, broker) in [(&alice, world.alices()), (&bob, world.bobs())] {
+        let identity = member.endpoint.identity().await.unwrap();
+        broker
+            .running
+            .kt_append(
+                rtk_kt::LookupIdentifier::Principal(member.principal),
+                rtk_kt::KtEntry {
+                    principal: member.principal,
+                    devices: vec![identity.certificate.statement.clone()],
+                    custodian_keys: vec![],
+                    credentials: vec![identity.credential.statement.clone()],
+                    controller_set: identity.credential.statement.controller_set.clone(),
+                    attributes: vec![],
+                },
+            )
+            .await;
+    }
     let alice_client = client(&world.env, &world.a_pki, &alice, world.alices().addr);
     let bob_client = BrokerClient::start_bootstrap(
         bob.endpoint.clone(),
@@ -381,6 +391,7 @@ async fn seated(world: &World) -> (Seat, Seat) {
     );
     alice_client.connected(sdk::WAIT).await.unwrap();
     bob_client.connected(sdk::WAIT).await.unwrap();
+    alice_client.refresh_authority().await.unwrap();
     bob_client.refresh_authority().await.unwrap();
     (
         Seat {
