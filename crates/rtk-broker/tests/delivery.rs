@@ -434,6 +434,15 @@ async fn cursor_domain(env: Env) {
         assert_eq!(refused(&reply), Outcome::Malformed, "read after {after}");
     }
     let sent = send_text(&mut alice, space, 1, b"after the refusals").await;
+    let position = fresh
+        .call(&rtk_proto::CursorRead {
+            space,
+            after: Seq(added),
+            max: 0,
+        })
+        .await;
+    let end: rtk_proto::CursorEnd = open_or_refusal(&position).unwrap();
+    assert_eq!(end.through, sent.annotation.statement.seq);
     assert!(
         items(&mut fresh, 1, QUIET).await.is_empty(),
         "the refused resumes subscribed nothing"

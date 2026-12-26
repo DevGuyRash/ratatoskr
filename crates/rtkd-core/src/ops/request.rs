@@ -87,11 +87,7 @@ pub(super) async fn dispatch(
                     .endpoint()
                     .encode_arguments(&input.operation, &input.args)
                     .map_err(domain)?;
-                let audience = if input.targets.is_empty() {
-                    Audience::ThreadSubscribers
-                } else {
-                    Audience::Principals(input.targets.into_iter().collect::<BTreeSet<_>>())
-                };
+                let (audience, wake_targets) = routing(&input.targets);
                 endpoint
                     .endpoint()
                     .request_with_contract_idempotent(
@@ -105,7 +101,7 @@ pub(super) async fn dispatch(
                             parent: input.parent_request,
                             audience,
                             wake: input.wake,
-                            wake_targets: BTreeSet::new(),
+                            wake_targets,
                         },
                         Some(input.request),
                         input.idempotency_key,
@@ -926,4 +922,16 @@ pub(super) fn view(snapshot: RequestSnapshot) -> rtk_api::dto::RequestView {
         accepted,
         waiting: None,
     }
+}
+
+/// The request surface selects an audience but has no independent wake target list.
+pub(super) fn routing(
+    targets: &[rtk_types::PrincipalId],
+) -> (Audience, BTreeSet<rtk_types::PrincipalId>) {
+    let audience = if targets.is_empty() {
+        Audience::ThreadSubscribers
+    } else {
+        Audience::Principals(targets.iter().copied().collect())
+    };
+    (audience, BTreeSet::new())
 }

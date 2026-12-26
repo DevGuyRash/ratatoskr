@@ -721,10 +721,26 @@ async fn revocation(
     runtime: &EndpointRuntime,
     id: rtk_proto::RevocationId,
 ) -> Result<SecurityAnswer> {
+    let (_, record) = diagnostics::committed_revocation(runtime, id).await?;
+    let observed = revocation_observations(context, runtime, &record).await?;
+    Ok(SecurityAnswer::revocation(observed.answer).without(observed.unknown))
+}
+
+pub(super) struct RevocationObservations {
+    pub answer: ux::RevocationAnswer,
+    pub unknown: Vec<String>,
+    pub disclosures: Vec<rtk_proto::LedgerId>,
+}
+
+pub(super) async fn revocation_observations(
+    context: &DispatchContext,
+    runtime: &EndpointRuntime,
+    record: &rtk_identity::RevocationRecord,
+) -> Result<RevocationObservations> {
     use rtk_proto::RevocationTarget;
     let endpoint = runtime.endpoint();
-    let (_, record) = diagnostics::committed_revocation(runtime, id).await?;
-    let effects = rtk_identity::revocation_effects(&record).map_err(domain)?;
+    let mut disclosures = Vec::new();
+    let effects = rtk_identity::revocation_effects(record).map_err(domain)?;
     let mut stopped: Vec<String> = [
         (effects.end_sessions, "its sessions"),
         (effects.fence_claims, "its claims"),
@@ -794,7 +810,7 @@ async fn revocation(
                 _ => BTreeSet::new(),
             };
             let mut readable = 0_usize;
-            let mut disclosed = 0_usize;
+
             for space in endpoint.spaces().await.map_err(domain)? {
                 let roster = endpoint
                     .space_inventories(space)
@@ -815,18 +831,20 @@ async fn revocation(
                         .map_err(domain)?;
                     let Some(last) = page.last() else { break };
                     after = Some(last.intent.statement.ledger_id);
-                    disclosed += page
-                        .iter()
-                        .filter(|entry| {
-                            devices.contains(&entry.intent.statement.actor)
-                                && entry.outcome.as_ref().is_none_or(|outcome| {
-                                    outcome.statement.status
-                                        != rtk_proto::OutcomeStatus::FailedDefinite
-                                })
-                        })
-                        .count();
+                    disclosures.extend(
+                        page.iter()
+                            .filter(|entry| {
+                                devices.contains(&entry.intent.statement.actor)
+                                    && entry.outcome.as_ref().is_none_or(|outcome| {
+                                        outcome.statement.status
+                                            != rtk_proto::OutcomeStatus::FailedDefinite
+                                    })
+                            })
+                            .map(|entry| entry.intent.statement.ledger_id),
+                    );
                 }
             }
+            let disclosed = disclosures.len();
             if readable > 0 {
                 escaped.push(format!(
                     "whatever it read in {readable} space{} it is still a member of here",
@@ -845,13 +863,16 @@ async fn revocation(
     let stops_at = effects
         .invalidate_tokens
         .then(|| record.sequenced_at.saturating_add(LONGEST_TOKEN));
-    Ok(SecurityAnswer::revocation(ux::RevocationAnswer {
-        stopped_now: stopped,
-        stops_at,
-        already_escaped: escaped,
-        rotate_at_source: rotate,
+    Ok(RevocationObservations {
+        answer: ux::RevocationAnswer {
+            stopped_now: stopped,
+            stops_at,
+            already_escaped: escaped,
+            rotate_at_source: rotate,
+        },
+        disclosures,
+        unknown,
     })
-    .without(unknown))
 }
 
 async fn recovery_loss(

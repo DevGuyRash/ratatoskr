@@ -688,31 +688,8 @@ pub(crate) fn check_wake_targets(
     }
 }
 
-/// As [`queue`], for wake targets that were checked when they were named. The sequencer's answer
-/// names one that has left since.
-pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId> {
-    crate::ops::prepare_quote(ctx, &mut compose)?;
-    if let Some(id) = crate::delegate::before(ctx, &compose)? {
-        return Ok(id);
-    }
-    let reply_depth = crate::ops::prepare_reply(ctx, &compose)?;
-    crate::mention::prepare(ctx, &mut compose)?;
-    let record = space::load(ctx.tx, compose.space)?;
-    space::require_sendable(&record)?;
-    check_mechanisms(ctx.tx, &record, &compose.payload, &compose.refs)?;
-    crate::egress::check_send(ctx, compose.space, &compose.payload)?;
-    // The space's policy decides who posts what (`announce`: publishers send, members react).
-    if !record.policy.posts(
-        ctx.principal()?,
-        &compose.payload.kind(),
-        compose.thread,
-        ctx.now,
-    ) {
-        return Err(SdkError::Outcome(Outcome::PolicyDenied));
-    }
-    if record.policy.is_guest(ctx.principal()?) {
-        crate::join_link::guest_says(&compose.payload)?;
-    }
+/// Before lineage can impose additional restrictions, check the sender's choice (§8.2).
+pub(crate) fn chosen_burn(ctx: &Ctx<'_>, record: &SpaceRecord, compose: &Compose) -> Result<HeaderBurnClass> {
     // The burn class must fit the space's retention envelope: a trigger that could fire
     // before the floor is refused before anything is sealed (§8.3).
     //
@@ -727,13 +704,13 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    let default_burn = crate::space_management::default_burn(ctx.tx, &record, compose.thread)?;
+    let default_burn = crate::space_management::default_burn(ctx.tx, record, compose.thread)?;
     let default_burn = if compose.request.is_none() {
         crate::request_close::without_request(default_burn)
     } else {
         default_burn
     };
-    let mut burn_class = match &compose.burn {
+    let burn_class = match &compose.burn {
         // A message can be stricter than its space, never looser (§8.2).
         Some(burn) if space::post_right(&compose.payload.kind()) == Some("send") => {
             let mut tightened = rtk_retention::policy::tighten(&default_burn, burn);
@@ -766,14 +743,53 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
         triggers: rtk_types::BurnClass::new(chosen.copied()),
         hide_until_floor: burn_class.hide_until_floor,
     };
-    crate::space_management::check_send(&record, &chosen)?;
-    let lineage = crate::lineage::compose(ctx, &record, &compose, &mut burn_class)?;
-    burn_class = crate::request_close::applicable(&compose.payload.kind(), burn_class);
-    let mut envelope = crate::space_management::thread_envelope(ctx.tx, &record, compose.thread)?;
-    if let Some(retention) = compose.retention {
+    crate::space_management::check_send(record, &chosen)?;
+    Ok(burn_class)
+}
+
+pub(crate) fn send_envelope(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    thread: ThreadId,
+    retention: Option<rtk_types::RetentionClass>,
+) -> Result<rtk_retention::policy::Envelope> {
+    let mut envelope = crate::space_management::thread_envelope(ctx.tx, record, thread)?;
+    if let Some(retention) = retention {
         envelope.retention =
             rtk_retention::policy::tighten_retention(envelope.retention, retention)?;
     }
+    Ok(envelope)
+}
+
+/// As [`queue`], for wake targets that were checked when they were named. The sequencer's answer
+/// names one that has left since.
+pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId> {
+    crate::ops::prepare_quote(ctx, &mut compose)?;
+    if let Some(id) = crate::delegate::before(ctx, &compose)? {
+        return Ok(id);
+    }
+    let reply_depth = crate::ops::prepare_reply(ctx, &compose)?;
+    crate::mention::prepare(ctx, &mut compose)?;
+    let record = space::load(ctx.tx, compose.space)?;
+    space::require_sendable(&record)?;
+    check_mechanisms(ctx.tx, &record, &compose.payload, &compose.refs)?;
+    crate::egress::check_send(ctx, compose.space, &compose.payload)?;
+    // The space's policy decides who posts what (`announce`: publishers send, members react).
+    if !record.policy.posts(
+        ctx.principal()?,
+        &compose.payload.kind(),
+        compose.thread,
+        ctx.now,
+    ) {
+        return Err(SdkError::Outcome(Outcome::PolicyDenied));
+    }
+    if record.policy.is_guest(ctx.principal()?) {
+        crate::join_link::guest_says(&compose.payload)?;
+    }
+    let mut burn_class = chosen_burn(ctx, &record, &compose)?;
+    let lineage = crate::lineage::compose(ctx, &record, &compose, &mut burn_class)?;
+    burn_class = crate::request_close::applicable(&compose.payload.kind(), burn_class);
+    let mut envelope = send_envelope(ctx, &record, compose.thread, compose.retention)?;
     // Request triggers need a finite ceiling even in a space with no default (§8.3).
     if matches!(compose.payload, Payload::Progress(_))
         && envelope.retention.ceiling().is_none()

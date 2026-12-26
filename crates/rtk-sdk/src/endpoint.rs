@@ -201,6 +201,7 @@ pub struct Endpoint {
 /// One live endpoint transaction with everything a decision needs.
 pub(crate) struct Ctx<'a> {
     pub inner: &'a Inner,
+    pub preview: Option<Preview>,
     pub tx: &'a Tx<'a>,
     /// The time to judge by: this device's own, or an item's while that is judged at the time the
     /// sequencer gave it.
@@ -395,7 +396,44 @@ pub(crate) fn install(
     ctx.tx.put(kind::SINGLETON, IDENTITY, identity)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Preview {
+    Cached,
+    Current(rtk_types::SpaceId, rtk_types::Seq),
+}
+
+tokio::task_local! {
+    static PREVIEW: Preview;
+}
+
 impl Endpoint {
+    /// Scope the endpoint reads of a §21.5 diagnostic, including nested driver lookups.
+    /// Only covers SDK transactions awaited here, never spawned tasks or external I/O.
+    pub async fn preview_reads<F: std::future::Future>(reads: F) -> F::Output {
+        if PREVIEW.try_with(|_| ()).is_ok() {
+            reads.await
+        } else {
+            PREVIEW.scope(Preview::Cached, reads).await
+        }
+    }
+
+    /// Require the transaction that evaluates the action to cover the observed log head.
+    pub(crate) async fn preview_at<F: std::future::Future>(
+        space: rtk_types::SpaceId,
+        head: rtk_types::Seq,
+        reads: F,
+    ) -> F::Output {
+        PREVIEW.scope(Preview::Current(space, head), reads).await
+    }
+
+    pub(crate) async fn inspect<T, F>(&self, apply: F) -> Result<T>
+    where
+        F: FnOnce(&mut Ctx<'_>) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        Self::preview_reads(self.run(apply)).await
+    }
+
     /// Create a new device in an empty endpoint database: generate its device key on this
     /// device (§4.1), keep it in the key store, and seal the MLS signer's seed to the key store's
     /// wrap key. Refused when the database or keystore already holds a device.
@@ -697,9 +735,10 @@ impl Endpoint {
     {
         let inner = self.inner.clone();
         let delegate = self.delegate.clone();
+        let preview = PREVIEW.try_with(|head| *head).ok();
         self.pool
             .submit(move || {
-                inner.transact(|ctx| {
+                inner.transaction(preview, |ctx| {
                     ctx.delegate = delegate;
                     apply(ctx)
                 })
@@ -713,6 +752,9 @@ impl Endpoint {
         F: FnOnce(&mut Ctx<'_>) -> Result<T> + Send + 'static,
         T: Send + 'static,
     {
+        if PREVIEW.try_with(|_| ()).is_ok() {
+            return Err(Outcome::PolicyDenied.into());
+        }
         let result = self.run(apply).await;
         self.notify();
         result
@@ -1061,19 +1103,24 @@ impl Inner {
         let mut rng = self.rng.lock().unwrap_or_else(PoisonError::into_inner);
         crate::ledger_retention::maintain(self, self.clock.now(), &mut **rng)
     }
-    pub(crate) fn transact<T>(&self, apply: impl FnOnce(&mut Ctx<'_>) -> Result<T>) -> Result<T> {
+    fn transaction<T>(
+        &self,
+        preview: Option<Preview>,
+        apply: impl FnOnce(&mut Ctx<'_>) -> Result<T>,
+    ) -> Result<T> {
         let mut rng = self.rng.lock().unwrap_or_else(PoisonError::into_inner);
         // Read only once it is this transaction's turn: what the one before it stored would
         // otherwise be dated after `now`, and fresh authority would count as stale.
         let now = self.clock.now();
         let durable_generation = std::cell::Cell::new(None);
         let startup_change = std::cell::Cell::new(None);
-        let result = self.db.txn(|tx| {
+        let result = self.db.transaction(preview.is_some(), |tx| {
             if self.is_duplicate(tx)? {
                 return Err(Outcome::DeviceDuplicate.into());
             }
             let mut ctx = Ctx {
                 inner: self,
+                preview,
                 tx,
                 now,
                 clock: now,
@@ -1083,6 +1130,9 @@ impl Inner {
                 unjudged: std::cell::Cell::new(false),
                 waiting: std::cell::Cell::default(),
             };
+            if ctx.preview.is_some() {
+                return apply(&mut ctx);
+            }
             // Bounded cleanup participates in ordinary endpoint activity, including reads
             // after an offline interval. No expired backup remains an idempotency response.
             crate::backup::purge_expired(&mut ctx)?;

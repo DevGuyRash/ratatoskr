@@ -108,50 +108,47 @@ async fn preflight(
     input: rtk_api::dto::PreflightRequest,
     context: &DispatchContext,
 ) -> Result<Value> {
-    let endpoint = context.endpoint()?;
-    let action = input.action.clone();
-    let cached = rtk_api::dto::PreflightRequest {
-        cached_only: true,
-        ..input.clone()
-    };
-    let mut value = if matches!(action, rtk_api::dto::PreflightAction::Send(_)) {
-        preflight_endpoint(operation, cached, endpoint.endpoint()).await?
-    } else {
-        preflight_other(operation, cached, context).await?
-    };
     if !input.cached_only
-        && let Some(space) = preflight_space(&action)
+        && let Some(space) = preflight_space(&input.action)
     {
-        let observed = match endpoint.sequencer().await {
-            Ok(client) => authority_pages(&client, rtk_proto::Scope::Space(space)).await,
-            Err(error) => Err(error),
-        };
-        let observed = match observed {
-            Ok(observed) => observed,
-            Err(error)
-                if matches!(
-                    error.outcome(),
-                    Outcome::TargetUnavailable | Outcome::JournalUnavailable | Outcome::TimedOut
-                ) =>
+        let runtime = context.endpoint()?;
+        match runtime.sequencer().await {
+            Ok(client) => match client
+                .preview_current(
+                    space,
+                    std::time::Duration::from_secs(10),
+                    evaluate_preflight(operation, input.clone(), context),
+                )
+                .await
             {
-                return Ok(value);
-            }
+                Ok(answer) => return answer,
+                Err(error)
+                    if matches!(
+                        error.outcome(),
+                        Outcome::TargetUnavailable
+                            | Outcome::TimedOut
+                            | Outcome::JournalUnavailable
+                    ) => {}
+                Err(error) => return Err(domain(error)),
+            },
+            Err(error) if offline(&error) => {}
             Err(error) => return Err(error),
-        };
-        if value["reply"]["status"] == "completed" || value["reply"]["result"].is_object() {
-            let snapshot = value["reply"]["result"]["snapshot"].clone();
-            let heads = observed.iter().map(|entry| entry.0).collect::<Vec<_>>();
-            let digest = rtk_crypto::sha256(
-                &rtk_codec::to_vec(&(snapshot, heads))
-                    .map_err(|_| Error::malformed("preflight snapshot"))?,
-            );
-            value["reply"]["result"]["snapshot"] =
-                serde_json::to_value(rtk_api::dto::PolicySnapshotId(digest))
-                    .map_err(|_| Error::malformed("preflight snapshot"))?;
-            value["reply"]["result"]["cached_only"] = Value::Bool(false);
         }
     }
-    Ok(value)
+    evaluate_preflight(operation, input, context).await
+}
+
+async fn evaluate_preflight(
+    operation: OperationId,
+    input: rtk_api::dto::PreflightRequest,
+    context: &DispatchContext,
+) -> Result<Value> {
+    let endpoint = context.endpoint()?;
+    if matches!(input.action, rtk_api::dto::PreflightAction::Send(_)) {
+        preflight_endpoint(operation, input, endpoint.endpoint()).await
+    } else {
+        preflight_other(operation, input, context).await
+    }
 }
 
 /// Endpoint-owned preflight used by the daemon's local API driver.
@@ -167,27 +164,6 @@ async fn preflight_endpoint(
     let rtk_api::dto::PreflightAction::Send(send) = input.action else {
         return unavailable(operation, "preflight action mismatch");
     };
-    let evaluated = endpoint
-        .evaluate_preflight(
-            send.space,
-            rtk_policy::OperationRequest {
-                thread: send.thread,
-                wake_requested: send.wake,
-                ..rtk_policy::OperationRequest::new(
-                    "send",
-                    rtk_codec::to_vec(&send.text)
-                        .map_err(|_| Error::malformed("send preflight"))?,
-                )
-            },
-            rtk_explain::preflight::ActionKind::Send(
-                rtk_wake::WakeRequest::new(send.wake, send.wake_targets.iter().copied())
-                    .map_err(domain)?,
-            ),
-            input.cached_only,
-            None,
-        )
-        .await
-        .map_err(domain)?;
     let quote = if send.quote.is_some() {
         Some(
             send.reply_to
@@ -196,45 +172,35 @@ async fn preflight_endpoint(
     } else {
         None
     };
-    let preview = endpoint
-        .preflight_send(rtk_sdk::SendPreviewInput {
-            space: send.space,
-            thread: send.thread,
-            wake: send.wake,
-            wake_targets: send.wake_targets.into_iter().collect(),
-            burn: send.burn.map(|burn| rtk_proto::HeaderBurnClass {
-                triggers: rtk_types::BurnClass::new(burn.triggers),
-                hide_until_floor: burn.hide_until_floor,
-            }),
-            quote,
-        })
+    let (preview, evaluated) = endpoint
+        .preview_message(
+            rtk_sdk::SendPreviewInput {
+                space: send.space,
+                thread: send.thread,
+                wake: send.wake,
+                wake_targets: send.wake_targets.into_iter().collect(),
+                burn: send.burn.map(|burn| rtk_proto::HeaderBurnClass {
+                    triggers: rtk_types::BurnClass::new(burn.triggers),
+                    hide_until_floor: burn.hide_until_floor,
+                }),
+                quote,
+            },
+            send.text,
+            super::message::mentions(send.mentions, send.role_mentions),
+            send.reply_to,
+            send.automatic,
+            send.retention,
+        )
         .await
         .map_err(domain)?;
-    let recipients = recipient_predictions(&evaluated);
-    let andons = super::governance::andons(endpoint, send.space).await?;
-    crate::api::completed(
-        operation,
-        rtk_api::dto::PreflightResult {
-            snapshot: rtk_api::dto::PolicySnapshotId(preview.snapshot),
-            cached_only: input.cached_only,
-            advisory: true,
-            label: preview.info.label,
-            open_paths: preview.open_paths,
-            label_history: Vec::new(),
-            destinations: preview.destinations,
-            recipients,
-            burn_conflicts: preview.burn_conflicts,
-            registration: None,
-            secrets: Vec::new(),
-            aggregate_rate: None,
-            effect: rtk_types::EffectClass::E1,
-            approval_required: evaluated.effect.required_approvers != 0,
-            ceremony_required: preview.ceremony_required,
-            unavailable: Vec::new(),
-            andons,
-            template_policy: None,
-        },
-    )
+    let mut result = evaluated_preflight(&evaluated.report)?;
+    result.ceremony_required |= preview.ceremony_required;
+    result.burn_conflicts = preview.burn_conflicts;
+    result.destinations.extend(preview.destinations);
+    result.destinations.sort();
+    result.destinations.dedup();
+    result.andons = super::governance::andon_views(evaluated.andons);
+    crate::api::completed(operation, result)
 }
 
 async fn explain(
@@ -254,8 +220,7 @@ async fn explain(
         // attempt log belongs to the executor; every reader needs the journal's current head,
         // including readers who cached an earlier attempt without its eventual outcome.
         endpoint.message_trace(message).await.map_err(domain)?;
-        let client = runtime.sequencer().await?;
-        Some(read_execution_evidence(endpoint, &client, message.space, *request).await?)
+        Some(read_execution_evidence(&runtime, message.space, *request).await?)
     } else {
         None
     };
@@ -281,6 +246,9 @@ async fn explain(
                 "removed": revoked,
                 "opt_in": "attaching approves the bridge; each author opts in separately",
             }));
+            result
+                .unknown
+                .extend(["delivery history".into(), "notice history".into()]);
             result.registration = Some(rtk_api::dto::RegistrationTrace {
                 level: None,
                 kind: Some(rtk_api::dto::RegistrationKind::Bridge),
@@ -312,6 +280,9 @@ async fn explain(
         rtk_api::dto::ExplainTarget::Revocation(id) => {
             let (head, record) = committed_revocation(&runtime, (*id).into()).await?;
             let target = record.target.clone();
+            let observed =
+                super::security::revocation_observations(context, &runtime, &record).await?;
+            let until = observed.answer.stops_at;
             let effects = rtk_identity::revocation_effects(&record).map_err(domain)?;
             let report = rtk_explain::explain::RevocationReport::new(record).map_err(domain)?;
             let item = rtk_explain::explain::Item::Revocation(report);
@@ -325,10 +296,42 @@ async fn explain(
                 rtk_api::dto::Rce::new(&head)
                     .map_err(|_| Error::malformed("revocation position"))?,
             ];
-            result.revocation = Some(rtk_api::dto::RevocationTrace { stopped_immediately: [(effects.end_sessions, "sessions"), (effects.fence_claims, "claims"), (effects.revoke_custodian, "custodian uses"),
-                (effects.end_links, "owned links"), (effects.remove_registrations, "owned registrations"), (effects.fence_secret_policies, "owned secret policies")].into_iter().filter(|(stopped,_)| *stopped).map(|(_,name)| name.into()).collect(),
-                outstanding_tokens_until: None, stops_at_expiry: vec![], suspect_range_actions: crate::identity::suspect_range_actions(endpoint, &target).await?, readable_epochs: vec![], custodian_held_secrets: vec![], contained_use_secrets: vec![], disclosures: vec![],
-                advice: vec!["Commit position is observed; token expiries and prior escaped disclosures require their issuer's retained records, and absence here is not proof of erasure.".into()] });
+            result.unknown = observed.unknown;
+            result.unknown.extend([
+                "individual token expiries".into(),
+                "remote disclosures".into(),
+            ]);
+            let mut advice = observed.answer.already_escaped;
+            advice.push(
+                "The token deadline is an upper bound. Local disclosures cannot establish erasure."
+                    .into(),
+            );
+            result.revocation = Some(rtk_api::dto::RevocationTrace {
+                stopped_immediately: [
+                    (effects.end_sessions, "sessions"),
+                    (effects.fence_claims, "claims"),
+                    (effects.revoke_custodian, "custodian uses"),
+                    (effects.end_links, "owned links"),
+                    (effects.remove_registrations, "owned registrations"),
+                    (effects.fence_secret_policies, "owned secret policies"),
+                ]
+                .into_iter()
+                .filter(|(stopped, _)| *stopped)
+                .map(|(_, name)| name.into())
+                .collect(),
+                outstanding_tokens_until: until,
+                stops_at_expiry: until
+                    .map(|_| "outstanding capability tokens".to_owned())
+                    .into_iter()
+                    .collect(),
+                suspect_range_actions: crate::identity::suspect_range_actions(endpoint, &target)
+                    .await?,
+                readable_epochs: vec![],
+                custodian_held_secrets: vec![],
+                contained_use_secrets: vec![],
+                disclosures: observed.disclosures.into_iter().map(Into::into).collect(),
+                advice,
+            });
             if input.diagram {
                 result.mermaid = Some(rtk_explain::diagram::mermaid(&report).map_err(domain)?);
             }
@@ -350,6 +353,9 @@ async fn explain(
             let delivery = super::notify::delivery(context, &view).await;
             result.detail =
                 Some(serde_json::json!({"notify": view, "revoked": revoked, "delivery": delivery}));
+            result
+                .unknown
+                .extend(["delivery history".into(), "notice history".into()]);
             result.registration = Some(rtk_api::dto::RegistrationTrace {
                 level: None,
                 kind: Some(rtk_api::dto::RegistrationKind::Notify),
@@ -458,6 +464,9 @@ async fn explain(
             result.detail = Some(
                 serde_json::json!({"registration": id, "kind": kind, "declared_at": message, "origin": origin, "expiry": expires, "revoked": revoked}),
             );
+            result
+                .unknown
+                .extend(["delivery history".into(), "notice history".into()]);
             result.registration = Some(rtk_api::dto::RegistrationTrace {
                 level: None,
                 kind: Some(rtk_api::dto::RegistrationKind::Webhook(kind.clone())),
@@ -563,16 +572,34 @@ async fn explain(
         _ => None,
     };
     if let Some(space) = space {
-        let client = runtime.sequencer().await?;
-        let entries = authority_pages(&client, rtk_proto::Scope::Space(space)).await?;
-        let heads = entries
-            .iter()
-            .map(|(head, _)| {
-                rtk_api::dto::Rce::new(head).map_err(|_| Error::malformed("authority head"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        value["reply"]["result"]["authority"] =
-            serde_json::to_value(heads).map_err(|_| Error::malformed("authority heads"))?;
+        let entries = async {
+            let client = runtime.sequencer().await?;
+            authority_pages(&client, rtk_proto::Scope::Space(space)).await
+        }
+        .await;
+        let result = &mut value["reply"]["result"];
+        match entries {
+            Ok(entries) => {
+                let generation: Option<rtk_types::Generation> =
+                    serde_json::from_value(result["generation"].clone())
+                        .map_err(|_| Error::malformed("authority generation"))?;
+                let heads = entries
+                    .iter()
+                    .filter(|(head, _)| Some(head.generation) == generation)
+                    .map(|(head, _)| {
+                        rtk_api::dto::Rce::new(head).map_err(|_| Error::malformed("authority head"))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                result["authority"] =
+                    serde_json::to_value(heads).map_err(|_| Error::malformed("authority heads"))?;
+            }
+            Err(error) if offline(&error) => {
+                if let Some(unknown) = result["unknown"].as_array_mut() {
+                    unknown.push(Value::String("authority journal positions".into()));
+                }
+            }
+            Err(error) => return Err(error),
+        }
     }
     if input.diagram && value["reply"]["result"].is_object() {
         value["reply"]["result"]["mermaid"] = Value::Null;
@@ -583,8 +610,16 @@ async fn explain(
     Ok(value)
 }
 
+fn offline(error: &Error) -> bool {
+    matches!(
+        error.outcome(),
+        Outcome::TargetUnavailable | Outcome::JournalUnavailable | Outcome::TimedOut
+    )
+}
+
 #[derive(Default)]
 struct ExecutionEvidence {
+    cached: bool,
     attempts: Vec<rtk_proto::Signed<rtk_proto::AttemptRecord>>,
     outcomes: std::collections::BTreeMap<
         rtk_types::AttemptId,
@@ -596,14 +631,28 @@ struct ExecutionEvidence {
 /// (PRD §10.3, §19, §21.1). Each refresh is O(space history) and writes recovered
 /// attempts, outcomes, approval consumption and the completeness proof to local state.
 async fn read_execution_evidence(
-    endpoint: &rtk_sdk::Endpoint,
-    client: &rtk_sdk::BrokerClient,
+    runtime: &EndpointRuntime,
     space: rtk_types::SpaceId,
     request: rtk_types::RequestId,
 ) -> Result<ExecutionEvidence> {
-    client.synchronize_evidence(space).await.map_err(domain)?;
+    let endpoint = runtime.endpoint();
+    let cached = match async {
+        runtime
+            .sequencer()
+            .await?
+            .synchronize_evidence(space)
+            .await
+            .map_err(domain)
+    }
+    .await
+    {
+        Ok(_) => false,
+        Err(error) if offline(&error) => true,
+        Err(error) => return Err(error),
+    };
     let runner = rtk_sdk::EffectRunner::new(endpoint.clone());
     Ok(ExecutionEvidence {
+        cached,
         attempts: runner
             .attempt_records(space, request)
             .await
@@ -772,6 +821,9 @@ async fn explain_endpoint(
             serde_json::to_value(report.detail())
                 .map_err(|_| Error::malformed("explain detail"))?,
         );
+        if let Some(rtk_explain::explain::Item::Bound(bound)) = report.detail() {
+            result.bounds = unavailable_guarantees(&bound.guarantees)?;
+        }
         result.denials = report
             .trace()
             .denials
@@ -907,6 +959,7 @@ async fn explain_endpoint(
     };
     let trace = endpoint.message_trace(message).await.map_err(domain)?;
     let ExecutionEvidence {
+        cached,
         attempts: attempt_records,
         outcomes: outcome_records,
     } = evidence.unwrap_or_default();
@@ -1040,6 +1093,16 @@ async fn explain_endpoint(
     crate::api::completed(
         operation,
         rtk_api::dto::ExplainResult {
+            unknown: {
+                let mut missing = vec![
+                    "role version at sequencing".into(),
+                    "role binding authority entry".into(),
+                ];
+                if cached {
+                    missing.push("current attempt and outcome journal".into());
+                }
+                missing
+            },
             target: input.target,
             detail: Some(
                 serde_json::to_value(assembled.detail())
@@ -1110,7 +1173,7 @@ async fn explain_endpoint(
                 vec![]
             },
             generation: Some(trace.generation),
-            role_version: Some(trace.policy_generation),
+            role_version: None,
             registration: None,
             secret: None,
             controller: None,
@@ -1246,6 +1309,7 @@ fn receipt_trace(receipt: &rtk_proto::Receipt) -> Result<rtk_api::dto::ReceiptTr
 
 fn metadata_result(target: rtk_api::dto::ExplainTarget) -> rtk_api::dto::ExplainResult {
     rtk_api::dto::ExplainResult {
+        unknown: vec![],
         target,
         detail: None,
         lifecycle: vec![],
@@ -1413,12 +1477,54 @@ fn recipient_predictions(
                 Decision::Refused(_) => rtk_api::dto::Prediction::No,
                 _ => rtk_api::dto::Prediction::Unknown,
             },
-            flagged: rtk_api::dto::Prediction::Unknown,
+            flagged: match recipient.notification {
+                Some(rtk_wake::NotificationLevel::Flag) => rtk_api::dto::Prediction::Yes,
+                Some(_) => rtk_api::dto::Prediction::No,
+                None => rtk_api::dto::Prediction::Unknown,
+            },
             wake: recipient.wake.as_ref().map(|wake| wake.granted),
             outcome: recipient.consent_outcome.clone(),
         })
         .collect()
 }
+fn unavailable_guarantees(
+    views: &[std::result::Result<rtk_labels::GuaranteeView, Outcome>],
+) -> Result<Vec<rtk_api::dto::UnavailableGuarantee>> {
+    let mut unavailable = Vec::new();
+    for view in views {
+        let view = view
+            .as_ref()
+            .map_err(|outcome| Error::refused(outcome.clone(), "guarantee evaluation"))?;
+        let Some(reason) = &view.unavailable else {
+            continue;
+        };
+        let entry = rtk_labels::guarantees::lookup(&view.record.id)
+            .ok_or_else(|| Error::malformed("guarantee catalog"))?;
+        let outcome = reason.outcome.clone().unwrap_or(Outcome::Unknown);
+        // Some guarantees (including burn freshness) name no implementation
+        // capability. Their bound is still part of core.security-bounds.
+        let capabilities = if entry.capabilities.is_empty() {
+            &["core.security-bounds"][..]
+        } else {
+            entry.capabilities
+        };
+        for capability in capabilities {
+            unavailable.push(rtk_api::dto::UnavailableGuarantee {
+                capability: capability
+                    .parse()
+                    .map_err(|_| Error::malformed("guarantee capability"))?,
+                parameter: match &outcome {
+                    Outcome::BoundViolated { parameter } => Some(*parameter),
+                    _ => None,
+                },
+                condition: format!("{} — {}", entry.id, reason.reason),
+                outcome: outcome.clone(),
+            });
+        }
+    }
+    Ok(unavailable)
+}
+
 fn evaluated_preflight(
     report: &rtk_explain::preflight::PreflightReport,
 ) -> Result<rtk_api::dto::PreflightResult> {
@@ -1436,7 +1542,55 @@ fn evaluated_preflight(
         Ok(classification) => classification.class(),
         Err(_) => rtk_types::EffectClass::E3,
     };
+    let mut unavailable = unavailable_guarantees(&report.unavailable_guarantees)?;
+    if let Some(outcome) = outcome {
+        unavailable.push(rtk_api::dto::UnavailableGuarantee {
+            capability: "diag.preflight"
+                .parse()
+                .map_err(|_| Error::malformed("preflight capability"))?,
+            parameter: None,
+            condition: if report.authority.outcome().as_ref() == Some(&outcome) {
+                "operation authority"
+            } else if report.effect.approval.outcome().as_ref() == Some(&outcome) {
+                "required approval"
+            } else if report.burn_conflicts.contains(&outcome) {
+                "retention envelope"
+            } else if report
+                .recipients
+                .iter()
+                .any(|r| r.decision.outcome().as_ref() == Some(&outcome))
+            {
+                "recipient decision"
+            } else {
+                "action policy"
+            }
+            .into(),
+            outcome,
+        });
+    }
+    let mut unknown = Vec::<String>::new();
+    if matches!(
+        report.source,
+        rtk_explain::preflight::SnapshotSource::CacheOnly
+    ) {
+        unknown.push("live policy and published consent refresh".into());
+    }
+    if !report.recipients.is_empty() {
+        unknown.extend([
+            "live broker wake budgets".into(),
+            "recipient local wake ceilings".into(),
+        ]);
+    }
+    for recipient in &report.recipients {
+        if matches!(recipient.decision, Decision::Unknown(_)) {
+            unknown.push(format!("published consent for {}", recipient.principal));
+        }
+    }
+    if report.effect.required_approvers > 0 {
+        unknown.push("future approval signatures and consumption".into());
+    }
     Ok(rtk_api::dto::PreflightResult {
+        unknown,
         snapshot: rtk_api::dto::PolicySnapshotId(report.snapshot_id.0),
         cached_only: matches!(
             report.source,
@@ -1482,18 +1636,7 @@ fn evaluated_preflight(
         effect,
         approval_required: report.effect.required_approvers != 0,
         ceremony_required: report.effect.ceremony_required,
-        unavailable: if let Some(outcome) = outcome {
-            vec![rtk_api::dto::UnavailableGuarantee {
-                capability: "diag.preflight"
-                    .parse()
-                    .map_err(|_| Error::malformed("preflight capability"))?,
-                parameter: None,
-                condition: "current authority and action evaluator".into(),
-                outcome,
-            }]
-        } else {
-            vec![]
-        },
+        unavailable,
         andons: Vec::new(),
         template_policy: None,
     })
@@ -1545,8 +1688,9 @@ async fn preflight_other(
             &rtk_codec::to_vec(&document).map_err(|_| Error::malformed("template preview"))?,
         );
         let result = PreflightResult {
+            unknown: vec![],
             snapshot: PolicySnapshotId(snapshot),
-            cached_only: input.cached_only,
+            cached_only: true,
             advisory: true,
             label: preview.earned_label,
             open_paths: vec![],
@@ -1915,28 +2059,50 @@ async fn preflight_other(
         op,
         args.map_err(|_| Error::malformed("preflight arguments"))?,
     );
-    if let PreflightAction::Request(request) = &input.action {
+    let (kind, request_facts) = if let PreflightAction::Request(request) = &input.action {
         action.thread = Some(request.thread);
         action.wake_requested = request.wake;
-    }
-    let report = endpoint
-        .evaluate_preflight(space, action, kind, input.cached_only, capability)
+        let (audience, wake_targets) = super::request::routing(&request.targets);
+        let wake = rtk_wake::WakeRequest::new(request.wake, wake_targets).map_err(domain)?;
+        (
+            ActionKind::Send(wake),
+            Some((
+                audience,
+                request.deadline,
+                request.independently_reproducible_evidence,
+            )),
+        )
+    } else {
+        (kind, None)
+    };
+    let evaluated = endpoint
+        .preview_operation(space, action, kind, capability, request_facts)
         .await
         .map_err(domain)?;
+    let report = evaluated.report;
     let mut result = evaluated_preflight(&report)?;
-    result.andons = super::governance::andons(endpoint, space).await?;
-    if let PreflightAction::Request(request) = &input.action
-        && request.independently_reproducible_evidence
-    {
-        match endpoint
-            .check_acceptance_contract(request.space, request.thread, request.deadline, true)
-            .await
-        {
-            Ok(()) => {}
-            Err(error) if error.outcome() == Outcome::BurnConflictsAcceptanceContract => {
-                result.burn_conflicts.push(error.outcome());
+    result.andons = super::governance::andon_views(evaluated.andons);
+    if let PreflightAction::Request(request) = &input.action {
+        if request.capability_ref.is_none() {
+            result.unknown.push("issuance of request capability".into());
+        }
+        for target in &request.targets {
+            if !result
+                .recipients
+                .iter()
+                .any(|recipient| recipient.principal == *target)
+            {
+                result.recipients.push(RecipientPrediction {
+                    principal: *target,
+                    reached: Prediction::Unknown,
+                    flagged: Prediction::Unknown,
+                    wake: None,
+                    outcome: Some(Outcome::Unknown),
+                });
+                result
+                    .unknown
+                    .push(format!("membership and consent for {target}"));
             }
-            Err(error) => return Err(domain(error)),
         }
     }
     if let (Some(registration), Some(link)) = (&mut registration, &report.link) {

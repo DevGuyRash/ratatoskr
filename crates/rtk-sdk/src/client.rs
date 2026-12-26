@@ -653,6 +653,51 @@ impl BrokerClient {
         }
     }
 
+    /// Read the sequencer position without requesting any deliveries. Published consent
+    /// and space policy travel in sealed control messages. Only the independently running
+    /// receiver may apply them. A preview can wait for that receiver, never drive it.
+    pub async fn preview_current<F: std::future::Future>(
+        &self,
+        space: SpaceId,
+        timeout: Duration,
+        reads: F,
+    ) -> Result<F::Output> {
+        let head = self.preview_head(space, timeout).await?;
+        Ok(Endpoint::preview_at(space, head, reads).await)
+    }
+
+    async fn preview_head(&self, space: SpaceId, timeout: Duration) -> Result<Seq> {
+        Endpoint::preview_reads(async {
+            tokio::time::timeout(timeout, async {
+                let mut changes = self.endpoint.changes();
+                let after = self.endpoint.space_position(space).await?.cursor;
+                let end: CursorEnd = self
+                    .request(
+                        &CursorRead {
+                            space,
+                            after,
+                            max: 0,
+                        },
+                        timeout,
+                    )
+                    .await?;
+                if end.space != space || end.through < after {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+                while self.endpoint.space_position(space).await?.cursor < end.through {
+                    changes
+                        .changed()
+                        .await
+                        .map_err(|_| SdkError::Outcome(Outcome::TargetUnavailable))?;
+                }
+                Ok(end.through)
+            })
+            .await
+            .unwrap_or(Err(SdkError::Outcome(Outcome::TimedOut)))
+        })
+        .await
+    }
+
     /// Wait until this device has applied everything that the sequencer has of `space` when it answers.
     /// `timed-out` after `timeout`.
     pub async fn read_through(&self, space: SpaceId, timeout: Duration) -> Result<()> {

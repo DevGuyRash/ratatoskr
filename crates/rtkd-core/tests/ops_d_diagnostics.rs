@@ -83,6 +83,49 @@ async fn preflight_covers_every_action_without_committing_or_consuming_state() {
     let before_history = runtime.endpoint().history(space).await.unwrap();
     let before_outbox = runtime.endpoint().outbox_batch(128).await.unwrap();
     let before_spaces = runtime.endpoint().spaces().await.unwrap();
+    let live = completed(
+        api.call::<ops::Preflight>(&PreflightRequest {
+            action: PreflightAction::Send(send.clone()),
+            cached_only: false,
+        })
+        .await,
+    );
+    assert!(!live.cached_only);
+    assert!(
+        !live
+            .unknown
+            .iter()
+            .any(|item| item.contains("published consent refresh"))
+    );
+    assert!(!live.label_history.is_empty());
+    let mut bad_reply = send.clone();
+    bad_reply.automatic = Some(true);
+    bad_reply.reply_to = None;
+    let invalid = api
+        .call::<ops::Preflight>(&PreflightRequest {
+            action: PreflightAction::Send(bad_reply),
+            cached_only: true,
+        })
+        .await;
+    assert!(matches!(
+        invalid.reply,
+        Reply::Reported {
+            outcome: Outcome::Malformed,
+            ..
+        }
+    ));
+    let mut explicit = request.clone();
+    explicit.targets = vec![runtime.principal()];
+    let targeted = completed(
+        api.call::<ops::Preflight>(&PreflightRequest {
+            action: PreflightAction::Request(explicit),
+            cached_only: true,
+        })
+        .await,
+    );
+    assert_eq!(targeted.recipients.len(), 1);
+    assert_eq!(targeted.recipients[0].principal, runtime.principal());
+    assert_eq!(targeted.recipients[0].flagged, Prediction::Unknown);
     for action in [
         PreflightAction::Send(send),
         PreflightAction::Link(link),
@@ -181,7 +224,10 @@ async fn preflight_covers_every_action_without_committing_or_consuming_state() {
                             rtk_types::Discoverability::Private
                         );
                     }
-                    PreflightAction::Request(_) => assert_eq!(result.effect, EffectClass::E1),
+                    PreflightAction::Request(_) => {
+                        assert_eq!(result.effect, EffectClass::E1);
+                        assert_eq!(result.recipients, targeted.recipients);
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -261,10 +307,21 @@ async fn controller_key_bound_and_private_target_explanations_have_authorized_co
                 );
             }
             ExplainTarget::Bound(_) => {
-                assert!(result.bounds.is_empty());
+                let failed = runtime
+                    .endpoint()
+                    .checked_conditions(space)
+                    .await
+                    .unwrap()
+                    .bounds
+                    .contains(&rtk_types::Param::KtMaxStaleness);
+                assert_eq!(!result.bounds.is_empty(), failed);
                 let detail = result.detail.unwrap();
                 assert_eq!(detail["bound"]["parameter"], "kt-max-staleness");
-                assert_eq!(detail["bound"]["guarantees"], serde_json::json!([]));
+                assert_eq!(detail["bound"]["observations"][space.to_string()], !failed);
+                assert_eq!(
+                    !detail["bound"]["guarantees"].as_array().unwrap().is_empty(),
+                    failed
+                );
             }
             _ => unreachable!(),
         }
@@ -631,6 +688,15 @@ async fn link_and_revocation_explanations_read_the_brokers_own_lifecycle_records
             .iter()
             .any(|item| item == "claims")
     );
+    assert_eq!(
+        trace.outstanding_tokens_until,
+        Some(
+            revocation
+                .sequenced_at
+                .saturating_add(DurationMs::from_hours(24))
+        )
+    );
+    assert!(!trace.stops_at_expiry.is_empty());
     assert!(!trace.advice.is_empty());
     assert!(result.mermaid.is_some());
     // PRD §20: the same revocation, as what stopped, what stops when, and what escaped.

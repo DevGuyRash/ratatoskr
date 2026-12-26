@@ -229,7 +229,7 @@ mod permission;
 mod posts;
 mod posture;
 mod preflight;
-pub use preflight::{SendPreview, SendPreviewInput};
+pub use preflight::{EndpointPreview, SendPreview, SendPreviewInput};
 mod qr;
 mod read_claim;
 mod receive;

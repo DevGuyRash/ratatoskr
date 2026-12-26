@@ -1383,10 +1383,13 @@ pub(super) async fn andons(
     space: rtk_types::SpaceId,
 ) -> Result<Vec<rtk_api::dto::AndonView>> {
     endpoint.space_info(space).await.map_err(domain)?;
-    Ok(endpoint
-        .andons(space)
-        .await
-        .map_err(domain)?
+    Ok(andon_views(endpoint.andons(space).await.map_err(domain)?))
+}
+
+pub(super) fn andon_views(
+    andons: Vec<(rtk_sdk::AndonScope, rtk_sdk::Andon)>,
+) -> Vec<rtk_api::dto::AndonView> {
+    andons
         .into_iter()
         .map(|(scope, andon)| rtk_api::dto::AndonView {
             scope: match scope {
@@ -1398,7 +1401,7 @@ pub(super) async fn andons(
             pause_dispatch: andon.pause_dispatch,
             stop_execution: andon.stop_execution,
         })
-        .collect())
+        .collect()
 }
 
 /// Publish the caller's broker-enforced consent subset (§12.9): the chosen manifest rules, each

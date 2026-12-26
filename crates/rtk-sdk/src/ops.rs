@@ -1465,6 +1465,9 @@ fn automatic_reply(
     if times.len() as u64 >= budget.count {
         return Err(rtk_wake::WakeError::ReplyDepthLimit.into());
     }
+    if ctx.preview.is_some() {
+        return Ok(());
+    }
     times.push(ctx.now);
     ctx.tx.put(kind::AUTO_REPLY, &key, &times)
 }

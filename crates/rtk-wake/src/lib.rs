@@ -207,7 +207,7 @@ impl WakeRequest {
 }
 
 /// The set of principals a role proof permits a sender to wake.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub enum WakeTargetScope {
     /// The role may wake any principal in the message audience.
     Any,
@@ -234,7 +234,7 @@ impl WakeTargetScope {
 /// both the broker and endpoint; this crate never interprets role or capability tokens. Validity
 /// intervals must come from the caller's authenticated, sequenced role history, including every
 /// tightening through the message sequence; an obsolete proof alone cannot establish its end.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct WakeRights {
     /// The highest ordinary wake level; capped at `urgent` when evaluated.
     pub ceiling: WakeLevel,
@@ -336,7 +336,7 @@ impl WakeGrant {
 
 /// A fixed-window counter used for sender, recipient, group, role and ping limits. A zero-length
 /// window is deny-all; it can never be interpreted as an unlimited policy.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct WakeBudget {
     capacity: u32,
     used: u32,
@@ -395,7 +395,7 @@ impl WakeBudget {
 }
 
 /// Role bucket identity. Kept separate from space IDs and principal IDs.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 pub struct RoleId(String);
 impl RoleId {
     pub fn new(name: &str) -> Result<Self, WakeError> {
@@ -406,7 +406,7 @@ impl RoleId {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 enum BudgetKey {
     Sender(PrincipalId),
     Recipient(PrincipalId),
@@ -416,7 +416,7 @@ enum BudgetKey {
 
 /// Hierarchical wake budgets. Sender and recipient buckets are mandatory: unseen principals get
 /// the configured defaults rather than an unlimited path. Group and role buckets stay optional.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct WakeBudgetLedger {
     default_sender: WakeBudget,
     default_recipient: WakeBudget,
@@ -1127,7 +1127,7 @@ pub fn validate_hop_count(
 }
 
 /// Cycle detection over authenticated wakes, scoped to one space. Drivers record each non-duplicate granted wake once. Self-wakes are ignored; a cycle must repeat every edge at least `min_traversals` times without an inactivity gap of `window` on that edge. State exhaustion fails closed with `overloaded`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct WakeCycleDetector {
     edges: BTreeMap<PrincipalId, BTreeMap<PrincipalId, (Timestamp, u64)>>,
     quarantined: BTreeSet<PrincipalId>,

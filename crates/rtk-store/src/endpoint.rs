@@ -73,6 +73,29 @@ impl EndpointStore {
         })
     }
 
+    /// Inspect a consistent snapshot without a commit or WAL checkpoint (§21.5).
+    /// A lookup that issued a write is rolled back and cannot report success.
+    pub fn inspect<T>(
+        &self,
+        apply: impl FnOnce(&Transaction<'_>) -> StoreResult<T>,
+    ) -> StoreResult<T> {
+        let mut connection = self
+            .connection
+            .lock()
+            .map_err(|_| StoreError::Backend("endpoint mutex poisoned".into()))?;
+        let tx = connection.transaction().map_err(sqlite_error)?;
+        let before = tx.total_changes();
+        let value = apply(&tx)?;
+        let changed = tx.total_changes() != before;
+        tx.rollback().map_err(sqlite_error)?;
+        if changed {
+            return Err(StoreError::Invalid(
+                "write during endpoint inspection".into(),
+            ));
+        }
+        Ok(value)
+    }
+
     /// Runs the entire read/decision/write sequence under BEGIN IMMEDIATE. An error or
     /// unwind before commit rolls it back. A lost commit acknowledgment is `outcome-unknown`.
     /// Cleanup failure after a known commit returns `StoreError::CommittedCheckpointPending`;

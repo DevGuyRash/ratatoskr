@@ -13,6 +13,15 @@ use std::collections::BTreeSet;
 pub(crate) const CONTROL: &str = "rtk-sdk.acceptance";
 const ACCEPTED: &str = "request-acceptance";
 
+pub(crate) fn contract(
+    request_deadline: Timestamp,
+    independently_reproducible: bool,
+) -> rtk_retention::policy::AcceptanceContract {
+    let mut contract = rtk_retention::policy::AcceptanceContract::c1(request_deadline);
+    contract.independently_reproducible = independently_reproducible;
+    contract
+}
+
 pub(crate) fn check_creation(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -22,8 +31,7 @@ pub(crate) fn check_creation(
 ) -> Result<()> {
     let record = crate::space::load(ctx.tx, space)?;
     let envelope = crate::space_management::thread_envelope(ctx.tx, &record, thread)?;
-    let mut contract = rtk_retention::policy::AcceptanceContract::c1(request_deadline);
-    contract.independently_reproducible = independently_reproducible;
+    let contract = contract(request_deadline, independently_reproducible);
     contract.check(
         &envelope,
         &crate::space_management::default_burn(ctx.tx, &record, thread)?,

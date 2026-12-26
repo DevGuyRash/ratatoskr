@@ -314,7 +314,11 @@ fn classification(
     held: &crate::request::RequestRecord,
 ) -> Result<rtk_delivery::EffectClassification> {
     let descriptor = ctx.inner.registry.resolve(&held.op);
-    Ok(classify_operation(Some(EffectDeclaration {
+    Ok(classify_operation(Some(delivery_effect(&descriptor)))?)
+}
+
+pub(crate) fn delivery_effect(descriptor: &rtk_policy::OperationDescriptor) -> EffectDeclaration {
+    EffectDeclaration {
         class: Some(descriptor.effect_class),
         stance: descriptor.e3_stance,
         duplicate_tolerant: descriptor.e3_stance == rtk_types::E3Stance::AtLeastOnce,
@@ -326,7 +330,7 @@ fn classification(
         retry_horizon: rtk_types::defaults::RETRY_HORIZON,
         redrive_horizon: rtk_types::defaults::REDRIVE_WINDOW,
         clock_skew: DurationMs::from_mins(5),
-    }))?)
+    }
 }
 fn checks(ctx: &mut Ctx<'_>, held: &crate::request::RequestRecord) -> Result<DeliveryChecks> {
     let record = ctx.tx.require(
