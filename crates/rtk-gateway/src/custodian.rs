@@ -29,7 +29,7 @@ enum Peer {
 }
 
 enum Transport {
-    Remote(custodian::remote::RemoteClient),
+    Remote(Box<custodian::remote::RemoteClient>),
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     Installed(PathBuf),
 }
@@ -118,7 +118,7 @@ impl CustodianClient {
     pub fn remote(config: &custodian::RemoteConfig) -> Result<Self> {
         let (client, identity) = config.open().map_err(|e| Error::new(e.outcome, e.reason))?;
         Ok(Self(Peer::Separate(Arc::new(Separate {
-            client: Transport::Remote(client),
+            client: Transport::Remote(Box::new(client)),
             identity,
             published: Default::default(),
         }))))

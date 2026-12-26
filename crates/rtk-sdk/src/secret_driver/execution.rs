@@ -365,7 +365,7 @@ impl<G: Gate + Send> Use<'_, G> {
                 .await?;
             match bound::preflight(answer)? {
                 bound::Preflight::Admitted => {}
-                bound::Preflight::Settled(answer) => return Ok(answer),
+                bound::Preflight::Settled(answer) => return Ok(*answer),
                 bound::Preflight::Reserve => {
                     register::win(
                         self.endpoint,

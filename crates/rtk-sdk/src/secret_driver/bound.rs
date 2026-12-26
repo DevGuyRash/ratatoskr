@@ -154,7 +154,7 @@ pub fn declaration() -> crate::ExternalDeclaration {
 
 /// The preflight either settles a use itself, admits it, or asks for a sequenced slot.
 pub enum Preflight {
-    Settled(rtk_custodian::protocol::UseAnswer),
+    Settled(Box<rtk_custodian::protocol::UseAnswer>),
     Admitted,
     Reserve,
 }
@@ -162,7 +162,9 @@ pub fn preflight(answer: rtk_custodian::protocol::GateAnswer) -> Result<Prefligh
     use rtk_custodian::protocol::GateAnswer;
     match answer {
         GateAnswer::Done => Ok(Preflight::Admitted),
-        GateAnswer::Use(answer) if answer.reserve.is_none() => Ok(Preflight::Settled(answer)),
+        GateAnswer::Use(answer) if answer.reserve.is_none() => {
+            Ok(Preflight::Settled(Box::new(answer)))
+        }
         GateAnswer::Use(_) => Ok(Preflight::Reserve),
         GateAnswer::Refused(outcome) => Err(outcome.into()),
         _ => Err(rtk_types::Outcome::Malformed.into()),
