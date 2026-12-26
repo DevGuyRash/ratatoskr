@@ -468,65 +468,75 @@ async fn export(
         return Err(Error::malformed("bundle spaces"));
     }
     let endpoint = context.endpoint()?;
-    if !input.qr && input.qr_sequence != 0 {
-        return Err(Error::malformed("sequence without QR export"));
-    }
-    let mut files = Vec::new();
-    let mut sequence = input.qr_sequence as usize;
     let after = input.after.unwrap_or(rtk_types::Seq(0));
-    for space in input.spaces {
-        if input.qr {
-            let (count, parts) = endpoint
+    let export_error = |error: rtk_sdk::SdkError| {
+        if input.qr && error.outcome() == Outcome::BundleStale {
+            Error::Explained {
+                outcome: Outcome::BundleStale,
+                reason: BundleExportRequest::RESTART_QR.into(),
+            }
+        } else {
+            domain(error)
+        }
+    };
+    let mut receipts = Vec::new();
+    let (files, next_cursor) = if input.qr {
+        let (parts, next, receipt) = endpoint
+            .endpoint()
+            .stage_qr_page(input.spaces, after, input.include_outbox, input.cursor)
+            .await
+            .map_err(export_error)?;
+        check_export_quota(context, &parts).await?;
+        receipts.push(receipt);
+        (parts, next)
+    } else {
+        if input.cursor.is_some() {
+            return Err(Error::malformed("cursor without QR export"));
+        }
+        let mut files = Vec::new();
+        for space in input.spaces {
+            let (bundles, receipt) = endpoint
                 .endpoint()
-                .export_qr_sequence(space, after, input.include_outbox, sequence)
+                .stage_bundle_files(
+                    space,
+                    after,
+                    rtk_proto::MAX_BUNDLE_LEN,
+                    rtk_proto::MAX_BUNDLE_ITEMS,
+                    input.include_outbox,
+                )
                 .await
                 .map_err(domain)?;
-            let Some(parts) = parts else {
-                sequence -= count;
-                continue;
-            };
-            files = parts;
-        } else {
-            files.extend(
-                endpoint
-                    .endpoint()
-                    .export_bundle_with_options(
-                        space,
-                        after,
-                        rtk_proto::MAX_BUNDLE_LEN,
-                        rtk_proto::MAX_BUNDLE_ITEMS,
-                        input.include_outbox,
-                    )
-                    .await
-                    .map_err(domain)?,
-            );
+            receipts.push(receipt);
+            files.extend(bundles);
+            check_export_quota(context, &files).await?;
         }
-        // Bound accumulated files across spaces. Dispatch holds TRANSFERS
-        // through preflight, publication and any rollback.
-        quota(
-            context,
-            files.len(),
-            files.iter().map(|file| file.len() as u64).sum(),
-        )
-        .await?;
-        if input.qr {
-            break;
-        }
-    }
-    let mut completed = Vec::new();
+        (files, None)
+    };
+    let mut page = rtk_api::dto::Page {
+        items: Vec::new(),
+        next_cursor,
+    };
     let result = async {
         for bytes in files {
-            completed.push(CompletedTransfer {
+            page.items.push(CompletedTransfer {
                 upload: stage(context, &bytes).await?,
                 size: bytes.len() as u64,
                 complete: true,
             });
         }
-        crate::api::completed(operation, &completed)
+        let response = crate::api::completed(operation, &page)?;
+        // The handles are still private. A failed handoff rolls back the
+        // entire page, including a send withdrawn while the files were written.
+        endpoint
+            .endpoint()
+            .publish_bundles(receipts)
+            .await
+            .map_err(export_error)?;
+        Ok(response)
     }
     .await;
     if result.is_err() {
-        for part in completed {
+        for part in page.items {
             let _ = remove(
                 OperationId::BlobRemove,
                 BlobRequest {
@@ -538,6 +548,16 @@ async fn export(
         }
     }
     result
+}
+
+// Dispatch holds TRANSFERS through preflight, publication and any rollback.
+async fn check_export_quota(context: &DispatchContext, files: &[Vec<u8>]) -> Result<()> {
+    quota(
+        context,
+        files.len(),
+        files.iter().map(|file| file.len() as u64).sum(),
+    )
+    .await
 }
 
 async fn import(

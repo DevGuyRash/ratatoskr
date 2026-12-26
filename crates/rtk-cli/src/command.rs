@@ -1711,7 +1711,7 @@ fn bundle_invocation(command: BundleCommand) -> Result<Invocation, SurfaceError>
                     spaces: space,
                     after: after.map(rtk_types::Seq),
                     include_outbox,
-                    qr_sequence: 0,
+                    cursor: None,
                     qr,
                 })
                 .map_err(|_| SurfaceError::Malformed)?,
@@ -5328,7 +5328,7 @@ where
                 eprintln!("{contents}");
             }
             let transfers = if operation == OperationId::BackupCreate {
-                serde_json::json!([result["backup"]])
+                serde_json::json!({"items":[result["backup"]]})
             } else {
                 result.clone()
             };
@@ -5340,15 +5340,14 @@ where
                     shown = print_qr;
                 }
                 Err(outcome) => {
-                    value = reported(
-                        operation,
-                        outcome,
-                        Some(if print_qr {
-                            "cannot print QR codes"
-                        } else {
-                            "cannot write to a new directory"
-                        }),
-                    )
+                    let reason = if outcome == Outcome::BundleStale {
+                        BundleExportRequest::RESTART_QR
+                    } else if print_qr {
+                        "cannot print QR codes"
+                    } else {
+                        "cannot write to a new directory"
+                    };
+                    value = reported(operation, outcome, Some(reason));
                 }
             }
         }

@@ -277,11 +277,12 @@ async fn incomplete_and_expired_qr_sequences_never_report_a_successful_import() 
                 spaces: vec![up.solo.space],
                 after: None,
                 include_outbox: false,
-                qr_sequence: 0,
+                cursor: None,
                 qr: false,
             })
             .await,
     )
+    .items
     .remove(0);
     let bytes = completed(
         daemon

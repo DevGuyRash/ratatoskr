@@ -284,8 +284,9 @@ pub async fn export(
     timeout: Duration,
     mut qr: Option<BundleExportRequest>,
 ) -> Result<Value, Outcome> {
-    let mut transfers: Vec<CompletedTransfer> =
+    let mut page: rtk_api::dto::Page<CompletedTransfer> =
         serde_json::from_value(result.clone()).map_err(|_| Outcome::Malformed)?;
+    let mut sequence = 1u64;
     let mut written = Vec::new();
     let mut created = false;
     let mut saved = Vec::new();
@@ -307,18 +308,10 @@ pub async fn export(
                 .map_err(|_| Outcome::TargetUnavailable)?;
         }
         let mut stdout = tokio::io::stdout();
-        while !transfers.is_empty() {
-            for (index, transfer) in transfers.iter().enumerate() {
-                let part = if let Some(request) = &qr {
-                    Some(
-                        qr_part(
-                            client,
-                            transfer,
-                            timeout,
-                            u64::from(request.qr_sequence) + 1,
-                        )
-                        .await?,
-                    )
+        loop {
+            for (index, transfer) in page.items.iter().enumerate() {
+                let part = if qr.is_some() {
+                    Some(qr_part(client, transfer, timeout, sequence).await?)
                 } else {
                     None
                 };
@@ -371,22 +364,22 @@ pub async fn export(
             }
             // Keep the receipt for JSON output, but release every slot before
             // asking the daemon for the next sequence (which can need all 256).
-            for transfer in transfers.drain(..) {
+            for transfer in page.items.drain(..) {
                 discard(client, transfer.upload, timeout).await;
                 saved.push(transfer);
             }
             let Some(request) = &mut qr else { break };
-            request.qr_sequence = request
-                .qr_sequence
-                .checked_add(1)
-                .ok_or(Outcome::Malformed)?;
+            let Some(cursor) = page.next_cursor.take() else {
+                break;
+            };
+            request.cursor = Some(cursor);
+            sequence += 1;
             let body = serde_json::to_vec(request).map_err(|_| Outcome::Malformed)?;
             let reply = client
                 .call(OperationId::BundleExport.spec(), &body, timeout)
                 .await
                 .map_err(|err| err.outcome())?;
-            transfers =
-                serde_json::from_value(completed(&reply)?).map_err(|_| Outcome::Malformed)?;
+            page = serde_json::from_value(completed(&reply)?).map_err(|_| Outcome::Malformed)?;
         }
         if directory.is_none() {
             stdout
@@ -394,7 +387,11 @@ pub async fn export(
                 .await
                 .map_err(|_| Outcome::TargetUnavailable)?;
         }
-        serde_json::to_value(saved).map_err(|_| Outcome::Malformed)
+        serde_json::to_value(rtk_api::dto::Page {
+            items: saved,
+            next_cursor: None,
+        })
+        .map_err(|_| Outcome::Malformed)
     }
     .await;
     if result.is_err()
@@ -406,7 +403,7 @@ pub async fn export(
         }
         let _ = tokio::fs::remove_dir(directory).await;
     }
-    for transfer in transfers {
+    for transfer in page.items {
         discard(client, transfer.upload, timeout).await;
     }
     result

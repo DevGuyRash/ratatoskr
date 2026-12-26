@@ -182,3 +182,38 @@ async fn transfers_on_postgresql() {
     };
     transfers(&pki, &broker).await;
 }
+
+#[tokio::test]
+async fn withdrawal_during_staging_invalidates_the_whole_handoff() {
+    let pki = common::system_pki();
+    let member = Member::enroll(&pki, 6610, PrincipalKind::Human).await;
+    let endpoint = &member.endpoint;
+    let space = endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let thread = endpoint.space_info(space).await.unwrap().main_thread;
+    let first = endpoint
+        .send_text(space, thread, "still private".into())
+        .await
+        .unwrap();
+    let second = endpoint
+        .send_text(space, thread, "withdrawn".into())
+        .await
+        .unwrap();
+    let (files, receipt) = endpoint
+        .stage_bundle_files(space, rtk_types::Seq(0), rtk_proto::MAX_BUNDLE_LEN, 1, true)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 2);
+    assert!(endpoint.withdraw_text(second).await.unwrap());
+    assert_eq!(
+        endpoint
+            .publish_bundles(vec![receipt])
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::BundleStale
+    );
+    assert!(endpoint.withdraw_text(first).await.unwrap());
+}

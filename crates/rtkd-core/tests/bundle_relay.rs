@@ -438,16 +438,17 @@ async fn qr_export_reuses_transfer_slots_across_a_long_conversation() {
         after: Some(info.cursor),
         include_outbox: false,
         qr: true,
-        qr_sequence: 0,
+        cursor: None,
     };
     let mut count = 0;
+    let mut sequences = 0;
+    let mut late = None;
+    let mut first_cursor = None;
     loop {
-        let parts = api::completed(api.call::<ops::BundleExport>(&request).await);
-        if parts.is_empty() {
-            break;
-        }
+        let page = api::completed(api.call::<ops::BundleExport>(&request).await);
+        let parts = page.items;
         assert!(parts.len() <= 256);
-        if request.qr_sequence == 0 {
+        if request.cursor.is_none() {
             // The first sequence fits once, but not twice. A failed attempt
             // must leave the spare slots free and the first page intact.
             assert!(parts.len() > 128 && parts.len() < 256);
@@ -496,19 +497,122 @@ async fn qr_export_reuses_transfer_slots_across_a_long_conversation() {
                 .await,
             );
         }
-        request.qr_sequence += 1;
-        assert!(request.qr_sequence <= 18);
+        sequences += 1;
+        assert!(sequences <= 18);
+        let Some(cursor) = page.next_cursor else {
+            break;
+        };
+        if sequences == 1 {
+            first_cursor = Some(cursor.clone());
+            // Shrink the already exported prefix by multiple messages, so
+            // repacking from the beginning would move the next boundary.
+            for &message in &messages[..2] {
+                bob.endpoint().body(message).await.unwrap();
+                sender.burn_local(message).await.unwrap();
+                assert!(sender.body(message).await.is_err());
+            }
+            let id = sender
+                .send_text(space, info.main_thread, "after snapshot".into())
+                .await
+                .unwrap();
+            a.wait_accepted(id, governance::WAIT).await.unwrap();
+            late = Some(sender.sent_ref(id).await.unwrap());
+        }
+        request.cursor = Some(cursor);
     }
-    assert!(count > 256 && request.qr_sequence >= 2);
+    assert!(count > 256 && sequences >= 2);
+    assert!(bob.endpoint().body(late.unwrap()).await.is_err());
     assert_eq!(bob.endpoint().space_info(space).await.unwrap().cursor, end);
     for message in messages {
         bob.endpoint().body(message).await.unwrap();
     }
     drop(receiver);
-    request.after = Some(rtk_types::Seq(end.0 - 1));
-    request.qr_sequence = 0;
-    assert!(!api::completed(api.call::<ops::BundleExport>(&request).await).is_empty());
+    // A different scan is still at the first boundary. A deletion in
+    // its unread suffix must be reported instead of silently skipping it.
+    request.cursor = first_cursor;
+    sender
+        .burn_local(sender.sent_ref(last).await.unwrap())
+        .await
+        .unwrap();
+    let reply = api.call::<ops::BundleExport>(&request).await;
+    assert!(matches!(reply.reply, Reply::Reported {
+        outcome: Outcome::BundleStale, reason: Some(reason), ..
+    } if reason.contains("begin again")));
+    request.after = Some(end);
+    request.cursor = None;
+    assert!(
+        !api::completed(api.call::<ops::BundleExport>(&request).await)
+            .items
+            .is_empty()
+    );
     api.close().await;
     drop(a);
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_outbox_sends_in_a_published_page_are_beyond_recall() {
+    let fixture = governance::Fixture::with_members(2).await;
+    let space = fixture.space;
+    let bob = &fixture.members[1];
+    bob.sequencer().await.unwrap().stop().await.unwrap();
+    let api = api::Api::start(fixture.dirs[1].path(), bob.clone()).await;
+    let sender = bob.endpoint();
+    let info = sender.space_info(space).await.unwrap();
+    let mut settings = sender.operational_defaults().await.unwrap();
+    settings.bundle_max_items = 1;
+    sender
+        .configure_operational_defaults(settings)
+        .await
+        .unwrap();
+    let send = |text: &str| sender.send_text(space, info.main_thread, text.to_owned());
+    let first = send("first page").await.unwrap();
+    let second = send("later page").await.unwrap();
+    let mut request = BundleExportRequest {
+        spaces: vec![space],
+        after: Some(info.cursor),
+        include_outbox: true,
+        qr: true,
+        cursor: None,
+    };
+    let page = api::completed(api.call::<ops::BundleExport>(&request).await);
+    assert!(page.next_cursor.is_some());
+    assert!(!sender.withdraw_text(first).await.unwrap());
+    assert!(sender.withdraw_text(second).await.unwrap());
+
+    // Leave the first page staged and use every remaining transfer slot.
+    for index in page.items.len()..256 {
+        api::completed(
+            api.call::<ops::BlobWrite>(&BlobWriteRequest {
+                upload: TransferId((index as u128).to_be_bytes()),
+                offset: 0,
+                data: Vec::new(),
+                complete: true,
+            })
+            .await,
+        );
+    }
+    // Put the new send in the refused page alongside the first, which
+    // remains in the offline outbox until the broker acknowledges it.
+    let mut settings = sender.operational_defaults().await.unwrap();
+    settings.bundle_max_items = 2;
+    sender
+        .configure_operational_defaults(settings)
+        .await
+        .unwrap();
+    for qr in [true, false] {
+        request.qr = qr;
+        let refused = send("no room").await.unwrap();
+        assert!(matches!(
+            api.call::<ops::BundleExport>(&request).await.reply,
+            Reply::Reported {
+                outcome: Outcome::Overloaded,
+                ..
+            }
+        ));
+        assert!(sender.withdraw_text(refused).await.unwrap());
+    }
+    assert!(!sender.withdraw_text(first).await.unwrap());
+    api.close().await;
     fixture.close().await;
 }

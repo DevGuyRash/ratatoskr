@@ -140,17 +140,17 @@ async fn bundle_export_and_import_use_staged_caller_owned_transfers() {
                 spaces: vec![up.solo.space],
                 after: None,
                 include_outbox: true,
-                qr_sequence: 0,
+                cursor: None,
                 qr: false,
             })
             .await,
     );
-    assert!(!exported.is_empty());
-    assert!(exported.iter().all(|part| part.complete));
+    assert!(!exported.items.is_empty());
+    assert!(exported.items.iter().all(|part| part.complete));
     let imported = completed(
         daemon
             .call::<ops::BundleImport>(&BundleImportRequest {
-                uploads: exported.into_iter().map(|part| part.upload).collect(),
+                uploads: exported.items.into_iter().map(|part| part.upload).collect(),
             })
             .await,
     );
@@ -167,16 +167,16 @@ async fn qr_bundle_parts_reassemble_before_import() {
                 spaces: vec![up.solo.space],
                 after: None,
                 include_outbox: false,
-                qr_sequence: 0,
+                cursor: None,
                 qr: true,
             })
             .await,
     );
-    assert!(!exported.is_empty());
+    assert!(!exported.items.is_empty());
     let imported = completed(
         daemon
             .call::<ops::BundleImport>(&BundleImportRequest {
-                uploads: exported.into_iter().map(|part| part.upload).collect(),
+                uploads: exported.items.into_iter().map(|part| part.upload).collect(),
             })
             .await,
     );
