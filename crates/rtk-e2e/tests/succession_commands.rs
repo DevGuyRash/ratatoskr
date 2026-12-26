@@ -40,6 +40,10 @@ async fn receives(person: &Daemon, text: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_people_replace_a_dead_server_and_a_closed_daemon_catches_up() {
     journey(Env::new(Backend::Sqlite).await.unwrap()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_closed_daemon_catches_up_after_server_loss() {
     if let Some(env) = Env::new(Backend::Postgres).await {
         journey(env).await;
     }

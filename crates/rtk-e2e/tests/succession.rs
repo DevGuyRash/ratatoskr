@@ -1,5 +1,5 @@
 //! A replacement takes over a direct conversation at its intact tip (PRD §18.4, §19, C3).
-//! All failpoints belong to this one test in its own process.
+//! Serialize the journeys because failure injection is process-wide.
 #![cfg(unix)]
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
@@ -318,17 +318,42 @@ fn signer(seed: &[u8; 32]) -> SigningKey {
 const SECOND: [u8; 32] = [91; 32];
 const THIRD: [u8; 32] = [92; 32];
 
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_both_members_can_move_the_intact_direct_space() {
+    let _alone = ONE_AT_A_TIME.lock().await;
     journey(World::new().await, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interrupted_deposits_survive_the_move() {
+    let _alone = ONE_AT_A_TIME.lock().await;
     interrupted_posts().await;
-    for expire_before_transfer in [true, false] {
-        temporary_administrator(expire_before_transfer).await;
-    }
-    // Keep process-wide failure injection serial across both real backends.
-    for lose_quorum in [false, true] {
-        postgres_journey(lose_quorum).await;
-    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn administrator_expires_before_transfer() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    temporary_administrator(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn administrator_expires_after_transfer() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    temporary_administrator(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_direct_space_transfer() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    postgres_journey(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_pending_transfer_requires_quorum() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    postgres_journey(true).await;
 }
 
 async fn name_successor(a: &Seat, space: SpaceId) {
@@ -835,6 +860,10 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     let tip = b.say(space, "two").await;
     a.sees(space, tip, &["one", "two"]).await;
     a.client.synchronize_burns().await.unwrap();
+    assert_eq!(
+        a.member.endpoint.space_info(space).await.unwrap().state,
+        rtk_sdk::SpaceState::Active
+    );
     a.client.stop().await.unwrap();
     b.client.stop().await.unwrap();
     let audit = first.audit_records(scope, 1).await.unwrap();
@@ -1192,6 +1221,10 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
         );
         seat.connect(&world, space, second.local_addr()).await;
         seat.client.synchronize_burns().await.unwrap();
+        assert_eq!(
+            seat.member.endpoint.space_info(space).await.unwrap().state,
+            rtk_sdk::SpaceState::Active
+        );
         seat.client.refresh_authority().await.unwrap();
         assert_eq!(
             seat.member.endpoint.space_info(space).await.unwrap().state,
