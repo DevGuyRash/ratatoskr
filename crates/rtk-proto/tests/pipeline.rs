@@ -157,7 +157,11 @@ fn only_a_signed_join_stands_in_for_a_missing_grant() {
     assert_eq!(level(&proof), WakeLevel::Urgent, "capped at the request");
     decision.level = WakeLevel::Normal;
     let mut proof = Signed::sign(decision.clone(), &keys.broker).unwrap();
-    assert_eq!(level(&proof), WakeLevel::Normal, "capped at the signed join");
+    assert_eq!(
+        level(&proof),
+        WakeLevel::Normal,
+        "capped at the signed join"
+    );
     proof.statement.level = WakeLevel::Urgent;
     assert_eq!(level(&proof), WakeLevel::None, "altered decision");
     decision.recipient = principal();
