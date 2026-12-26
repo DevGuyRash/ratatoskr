@@ -556,8 +556,7 @@ pub(crate) fn handoff(
         .find(|member| member.device == newcomer)
         .ok_or(Outcome::NotAdmitted)?
         .principal;
-    let present: BTreeSet<PrincipalId> =
-        roster.iter().map(|member| member.principal).collect();
+    let present: BTreeSet<PrincipalId> = roster.iter().map(|member| member.principal).collect();
     let mut departed = Vec::new();
     for principal in signers(ctx, &state)?.difference(&present) {
         departed.extend(crate::facts::load(ctx.tx, *principal)?);

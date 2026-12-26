@@ -2472,7 +2472,8 @@ where
         let before_send = state;
         let accepted_at = state.stamp(now);
         if let Some(deadline) = header.retention_class.attachment_deadline() {
-            let envelope = retention::retention_envelope(&header, self.retention_policy, state.pending_floor)?;
+            let envelope =
+                retention::retention_envelope(&header, self.retention_policy, state.pending_floor)?;
             rtk_retention::policy::check_attachment_floor(
                 envelope.retention.with_attachment_deadline(Some(deadline)),
                 accepted_at,
@@ -3845,7 +3846,12 @@ where
                 reduce(grant.granted, reduced);
             }
         }
-        Ok((grants, joins, outcome.map(|(_, outcome)| outcome), Some(pending)))
+        Ok((
+            grants,
+            joins,
+            outcome.map(|(_, outcome)| outcome),
+            Some(pending),
+        ))
     }
 
     /// Write one pointer per recipient queue (§15.1); a recipient at its queue limit gets none

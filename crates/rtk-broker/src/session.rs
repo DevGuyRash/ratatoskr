@@ -2552,7 +2552,15 @@ where
                 .ids
                 .iter()
                 .any(|id| id.as_str() == rtk_types::capabilities::STORE_E1);
-            cursor_read(shared, &caller, read, selected, held.local_deadline, wake_joins(&session.selection)).await
+            cursor_read(
+                shared,
+                &caller,
+                read,
+                selected,
+                held.local_deadline,
+                wake_joins(&session.selection),
+            )
+            .await
         }
         (caps::SIGNATURE_BINDING, core_ops::SESSION_RESUME) => {
             let resume: SessionResume = frame.open()?;
