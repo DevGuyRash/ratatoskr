@@ -918,11 +918,7 @@ async fn secret_page(
     {
         rtk_custodian::protocol::GateAnswer::Explained(panel)
             if panel.policy.creator == runtime.principal()
-                || panel
-                    .policy
-                    .recipients
-                    .iter()
-                    .any(|recipient| recipient.principal == runtime.principal()) =>
+                || panel.held_for == runtime.principal() =>
         {
             Ok(panel)
         }

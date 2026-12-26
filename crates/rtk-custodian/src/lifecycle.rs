@@ -25,6 +25,8 @@ pub const ROTATE_AT_SOURCE: &str = "rotate the credential at its source";
 /// What `rtk explain secret` shows. It never contains the value.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Explanation {
+    /// The recipient whose custody and usage this panel describes.
+    pub held_for: rtk_types::PrincipalId,
     /// Owner-signed metadata; the capability token and secret envelope are absent.
     pub policy: rtk_secrets::policy::UsePolicy,
     pub mode: CarryMode,
@@ -104,12 +106,11 @@ impl Custodian {
                     .values()
                     .filter(|record| {
                         space.is_none_or(|space| record.space == space)
-                            && record
-                                .bundle
-                                .policy
-                                .recipients
-                                .iter()
-                                .any(|r| r.principal == principal)
+                            && self
+                                .inner
+                                .keys
+                                .local_recipient(&record.bundle.policy)
+                                .is_ok_and(|r| r.principal == principal)
                     })
                     .cloned()
                     .collect::<Vec<_>>())
@@ -445,6 +446,11 @@ impl Custodian {
                 .push("T-DNR: mediated writes/twinless reads: reviewed, not tested".to_owned());
         }
         Ok(Explanation {
+            held_for: self
+                .inner
+                .keys
+                .local_recipient(&record.bundle.policy)?
+                .principal,
             policy: record.bundle.policy.clone(),
             mode: if record
                 .bundle

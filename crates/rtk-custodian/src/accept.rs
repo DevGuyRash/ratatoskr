@@ -251,12 +251,8 @@ impl Custodian {
             })?;
         // One delivered before this custodian rotated its key is held under the new one.
         let envelope = self.current_envelope(envelope, &policy).await?;
-        let my_id = self.inner.keys.named_in(&policy);
-        let recipient = policy
-            .recipients
-            .iter()
-            .find(|r| r.custodian == my_id)
-            .ok_or_else(|| Error::denied("this custodian is not a recipient of the policy"))?;
+        let recipient = self.inner.keys.local_recipient(&policy)?;
+        let my_id = recipient.custodian;
         // The receiver's custody floor applies before opening the envelope, not just at
         // its first use. The caller's actual execution class is checked again at use.
         if !restored {

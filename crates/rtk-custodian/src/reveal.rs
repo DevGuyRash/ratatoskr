@@ -171,6 +171,11 @@ impl Custodian {
                     .handle(&call.handle)
                     .cloned()
                     .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
+                if keys.local_recipient(&record.bundle.policy)?.principal != call.recipient {
+                    return Err(Error::denied(
+                        "the revealed secret belongs to another recipient",
+                    ));
+                }
                 let signers = record.signers();
                 let (credential, root) =
                     record.credential(call.token.clone(), call.recipient, &call.facts.revoked)?;
