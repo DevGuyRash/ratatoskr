@@ -2133,13 +2133,17 @@ where
     let mut delivery_changed = session.delivery_changed.subscribe();
     loop {
         delivery_changed.borrow_and_update();
-        let frames = session
-            .ready_frames(shared, shared.limits.catch_up_page)
-            .await?;
-        if !frames.is_empty() {
-            return Ok(Some(frames));
+        // Ask whether the device still has standing only when there is something to send.
+        let mut pending = session.delivery_pending().await;
+        if pending {
+            let frames = session
+                .ready_frames(shared, shared.limits.catch_up_page)
+                .await?;
+            if !frames.is_empty() {
+                return Ok(Some(frames));
+            }
+            pending = session.delivery_pending().await;
         }
-        let pending = session.delivery_pending().await;
         tokio::select! {
             _ = delivery_changed.changed() => {}
             () = tokio::time::sleep(crate::session::DELIVERY_RETRY), if pending => {}
