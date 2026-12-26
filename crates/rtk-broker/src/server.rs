@@ -1598,31 +1598,41 @@ where
         && let Some(federation) = &shared.federation
         && let Some(peer) = federation.kt_home(handle)
     {
-        return match federation.lookup(peer, identifier).await {
-            Some(bytes) => respond(
-                StatusCode::OK,
-                "application/vnd.ratatoskr.kt-lookup",
-                bytes.into(),
-            ),
-            None => not_found(),
-        };
+        return kt_answer(
+            federation.lookup(peer, identifier).await,
+            "application/vnd.ratatoskr.kt-lookup",
+        );
     }
-    let result = if let Some(service) = &shared.enrollment {
-        service
+    kt_answer(
+        home_lookup(&shared, identifier).await,
+        "application/vnd.ratatoskr.kt-lookup",
+    )
+}
+
+/// A peer asks the same log as a client attached directly to this broker (§18.1).
+pub(crate) async fn home_lookup<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    identifier: LookupIdentifier,
+) -> crate::BrokerResult<Option<Vec<u8>>>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    shared.journals.require_not_fail_closed()?;
+    if let Some(service) = &shared.enrollment {
+        return service
             .transparency(crate::TransparencyQuery::Lookup(identifier))
-            .await
-    } else {
-        let kt = shared.kt.clone();
-        crate::space::run_compute(&shared, move || {
-            kt.require_complete()?;
-            match kt.lookup(identifier)? {
-                LookupResult::Found(found) => Ok(Some(rtk_codec::to_vec(&*found)?)),
-                LookupResult::NotFound => Ok(None),
-            }
-        })
-        .await
-    };
-    kt_answer(result, "application/vnd.ratatoskr.kt-lookup")
+            .await;
+    }
+    let kt = shared.kt.clone();
+    crate::space::run_compute(shared, move || {
+        kt.require_complete()?;
+        match kt.lookup(identifier.clone())? {
+            LookupResult::Found(found) => Ok(Some(rtk_codec::to_vec(&*found)?)),
+            LookupResult::NotFound => Ok(None),
+        }
+    })
+    .await
 }
 
 fn kt_answer(
@@ -1881,8 +1891,8 @@ where
     let member_operated = server.member_operated_log;
     let now = shared.now();
     let note = crate::space::run_compute(&shared, move || {
-        let note = if let Some(bytes) = remote {
-            rtk_kt::CheckpointNote::from_note(bytes)?
+        let note = if let Some(bytes) = &remote {
+            rtk_kt::CheckpointNote::from_note(bytes.clone())?
         } else {
             kt.require_complete()?;
             kt.checkpoint(keys.kt_log())?

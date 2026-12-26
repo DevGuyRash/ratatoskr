@@ -2928,8 +2928,7 @@ async fn peer_upgrade_deadline(env: Env) {
 
 /// A question to a peer (here a handle lookup through the peer hosting its domain) waits for
 /// the answer only while the link that carried it is up: when a peer that left it unanswered
-/// drops the link, the asker gets the uniform not-found at once, not after the answer
-/// deadline.
+/// drops the link, the asker learns at once that the log is unavailable.
 async fn unanswered_question(env: Env) {
     let ca = PeerCa::new();
     let a_site = Site::main(&env, &ca, "a.peers.test", env.org.id, "a.example");
@@ -2970,28 +2969,39 @@ async fn unanswered_question(env: Env) {
             &[],
         )
         .await;
-    let asked = tokio::spawn(async move {
-        let started = tokio::time::Instant::now();
-        let reply = https
-            .request(
-                "POST",
-                "/v1/kt/lookup",
-                rtk_codec::to_vec(&rtk_kt::LookupIdentifier::Handle("eve@f.example".into()))
-                    .unwrap(),
-                &[],
-            )
-            .await;
-        (reply, started.elapsed())
-    });
-    let question = fake.recv(WAIT).await;
-    assert!(
-        matches!(question, Some(PeerMessage::Lookup { .. })),
-        "the lookup reached the hosting peer: {question:?}"
-    );
+    assert_eq!(baseline.status, 404);
+    let ask = || {
+        let https = Https::new(a.addr, &env.ca);
+        tokio::spawn(async move {
+            let started = tokio::time::Instant::now();
+            let reply = https
+                .request(
+                    "POST",
+                    "/v1/kt/lookup",
+                    rtk_codec::to_vec(&rtk_kt::LookupIdentifier::Handle("eve@f.example".into()))
+                        .unwrap(),
+                    &[],
+                )
+                .await;
+            (reply, started.elapsed())
+        })
+    };
+    let asked = ask();
+    let Some(PeerMessage::Lookup { id, .. }) = fake.recv(WAIT).await else {
+        panic!("the hosting peer must receive the question")
+    };
+    fake.send(&PeerMessage::LookupUnavailable { id }).await;
+    let (unavailable, _) = tokio::time::timeout(WAIT, asked).await.unwrap().unwrap();
+    assert_eq!(unavailable.status, 503);
+    let asked = ask();
+    assert!(matches!(
+        fake.recv(WAIT).await,
+        Some(PeerMessage::Lookup { .. })
+    ));
     drop(fake);
     let (reply, waited) = tokio::time::timeout(WAIT, asked).await.unwrap().unwrap();
-    assert_eq!(reply.status, 404);
-    assert_eq!(reply.body, baseline.body, "the uniform not-found");
+    assert_eq!(reply.status, 503);
+    assert_eq!(reply.body, unavailable.body);
     assert!(
         waited < Duration::from_secs(10),
         "the asker stopped waiting with the link, after {waited:?}"

@@ -403,6 +403,8 @@ pub enum PeerMessage {
     },
     /// A heartbeat.
     Ping,
+    /// The hosting log cannot answer an exact lookup (§13.9, §18.1).
+    LookupUnavailable { id: u64 },
 }
 
 impl PeerMessage {
@@ -1331,13 +1333,13 @@ impl Federation {
         &self,
         peer: BrokerId,
         identifier: LookupIdentifier,
-    ) -> Option<Vec<u8>> {
+    ) -> BrokerResult<Option<Vec<u8>>> {
         match self
             .ask(peer, |id| PeerMessage::Lookup { id, identifier })
             .await
         {
-            Ok(PeerMessage::Found { response, .. }) => response,
-            _ => None,
+            Ok(PeerMessage::Found { response, .. }) => Ok(response),
+            _ => Err(BrokerError::refused(Outcome::TargetUnavailable)),
         }
     }
 
@@ -2282,6 +2284,7 @@ where
         PeerMessage::Located { id, .. }
         | PeerMessage::Response { id, .. }
         | PeerMessage::Found { id, .. }
+        | PeerMessage::LookupUnavailable { id }
         | PeerMessage::AdmissionValidated { id, .. }
         | PeerMessage::Journal { id, .. } => federation.answer(peer, id, message),
         PeerMessage::Locate { id, space, path } => {
@@ -2616,27 +2619,18 @@ where
             });
         }
         PeerMessage::Lookup { id, identifier } => {
-            if shared.journals.require_not_fail_closed().is_err() {
-                federation.notify(peer, PeerMessage::Found { id, response: None });
-                return true;
-            }
             let Ok(permit) = budget.clone().try_acquire_owned() else {
+                federation.notify(peer, PeerMessage::LookupUnavailable { id });
                 return true;
             };
             let shared = shared.clone();
             let federation = federation.clone();
             shared.clone().tracker.spawn(async move {
-                let kt = shared.kt.clone();
-                let result = crate::space::run_compute(&shared, move || {
-                    kt.require_complete()?;
-                    kt.lookup(identifier.clone())
-                })
-                .await;
-                let response = match result {
-                    Ok(rtk_kt::LookupResult::Found(found)) => rtk_codec::to_vec(&*found).ok(),
-                    _ => None,
+                let answer = match crate::server::home_lookup(&shared, identifier).await {
+                    Ok(response) => PeerMessage::Found { id, response },
+                    Err(_) => PeerMessage::LookupUnavailable { id },
                 };
-                federation.notify(peer, PeerMessage::Found { id, response });
+                federation.notify(peer, answer);
                 drop(permit);
             });
         }
