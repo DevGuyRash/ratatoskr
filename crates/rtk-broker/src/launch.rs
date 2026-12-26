@@ -810,9 +810,12 @@ where
         None => broker,
     };
     let trace = if rtk_env::JsonLinesSink::requested() {
-        let file = rtk_crypto::private_fs::create(config.state.dir.join("broker-decisions.jsonl"))
-            .map_err(|error| BrokerError::Config(format!("decision trace: {error}")))?;
-        Some(Arc::new(rtk_env::JsonLinesSink::from_file(file)))
+        let sink = rtk_env::JsonLinesSink::create_run(
+            &config.state.dir.join("broker-decisions.jsonl"),
+            |path| rtk_crypto::private_fs::create(path),
+        )
+        .map_err(|error| BrokerError::Config(format!("decision trace: {error}")))?;
+        Some(Arc::new(sink))
     } else {
         None
     };
