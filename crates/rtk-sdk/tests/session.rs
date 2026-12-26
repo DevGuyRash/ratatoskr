@@ -955,12 +955,13 @@ async fn a_late_end_cannot_release_an_unanswered_read() {
     let mut w = TwoSpaces::new(7611).await;
     let [space, other] = w.spaces;
     w.stop().await;
-    let held = w.info(space).await.cursor;
+    let log = w.broker.log(space).await.len();
+    let later = w.broker.sequence_notice(space, settled(16), None).await;
     let waiting = w.queues(space, "only after the last page").await;
     w.broker.refuse_reads(space, u64::MAX);
-    // A different read ended at the cursor the automatic read started from.
-    // A genuine page still has the last held item to compare.
-    w.broker.unrelated_end(space, Seq(held.0 - 1));
+    // The first page repeats the last held item. A different read
+    // ends there while the real second page (the notice) is unavailable.
+    w.broker.unrelated_end(space);
     w.start();
     w.says(other, "an independent round trip").await;
     assert_eq!(
@@ -968,8 +969,9 @@ async fn a_late_end_cannot_release_an_unanswered_read() {
         OutboxStatus::Queued
     );
     assert!(!w.alice.endpoint.broker_regressed());
+    assert_eq!(w.broker.log(space).await.len(), log);
     w.broker.refuse_reads(space, 0);
-    w.client().wait_accepted(waiting, WAIT).await.unwrap();
+    assert!(w.client().wait_accepted(waiting, WAIT).await.unwrap() > later);
     w.stop().await;
 }
 

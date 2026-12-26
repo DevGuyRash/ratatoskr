@@ -86,7 +86,7 @@ struct State {
 /// What a broker that lost or changed part of a space's record says instead of what it sequenced.
 #[derive(Default)]
 struct Told {
-    unrelated_end: Option<Seq>,
+    unrelated_end: bool,
     after_page: Option<Notice>,
     /// Its record ends here.
     end: Option<Seq>,
@@ -872,15 +872,15 @@ where
             .after_page = Some(notice);
     }
 
-    /// A late final frame from a different cursor request, before the next read response.
-    pub fn unrelated_end(&self, space: SpaceId, through: Seq) {
+    /// Answer one page, then send another reader’s end before the next page.
+    pub fn unrelated_end(&self, space: SpaceId) {
         self.inner
             .told
             .lock()
             .unwrap()
             .entry(space)
             .or_default()
-            .unrelated_end = Some(through);
+            .unrelated_end = true;
     }
 
     /// Answer reads of `space` as if its record ended at `end`, or with all of it again.
@@ -1488,30 +1488,30 @@ where
                 }
             };
             if refused {
-                let outcome = Outcome::TargetUnavailable;
-                let mut out = Vec::new();
-                if let Some(through) = self
+                let late = self
                     .inner
                     .told
                     .lock()
                     .unwrap()
                     .get_mut(&read.space)
-                    .and_then(|told| told.unrelated_end.take())
-                {
-                    out.push(
-                        Frame::wrap(
-                            u64::MAX,
-                            &CursorEnd {
-                                space: read.space,
-                                through,
-                                e1_available: None,
-                            },
-                        )
-                        .ok()?,
-                    );
+                    .is_some_and(|told| std::mem::take(&mut told.unrelated_end));
+                if late {
+                    let (mut out, through) =
+                        self.read(read.space, read.after, 1, Some(principal)).await;
+                    for item in &mut out {
+                        item.corr = frame.corr;
+                    }
+                    let end = CursorEnd {
+                        space: read.space,
+                        through,
+                        e1_available: None,
+                    };
+                    out.push(Frame::wrap(frame.corr, &end).ok()?);
+                    out.push(Frame::wrap(u64::MAX, &end).ok()?);
+                    return Some(out);
                 }
-                out.push(Frame::wrap(frame.corr, &Refused { outcome }).ok()?);
-                return Some(out);
+                let outcome = Outcome::TargetUnavailable;
+                return Some(vec![Frame::wrap(frame.corr, &Refused { outcome }).ok()?]);
             }
             let (mut out, through) = self
                 .read(read.space, read.after, max, Some(principal))

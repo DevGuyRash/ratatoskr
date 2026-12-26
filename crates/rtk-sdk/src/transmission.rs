@@ -48,7 +48,10 @@ fn current(ctx: &Ctx<'_>, id: OutboxId) -> Result<Option<Retry>> {
         retry.exhausted = true;
         ctx.tx.put(RETRY, &id.0, &retry)?;
     }
-    if retry.exhausted && exhausted_at.is_none() && retry.attempts > 0 {
+    if retry.exhausted
+        && exhausted_at.is_none()
+        && (retry.attempts > 0 || ctx.tx.exists(EXPORTED, &id.0)?)
+    {
         // Also backfill an exhausted row from an older endpoint, using when it exhausted,
         // rather than the later time at which this endpoint first observed it.
         ctx.tx.put(EXHAUSTED_AT, &id.0, &at)?;
@@ -102,7 +105,7 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<bool> {
     Ok(true)
 }
 
-/// Whether `id` was ever handed to a transport, so that it may have been sequenced. A redrive
+/// Whether a session has an unanswered attempt for `id`. A redrive
 /// counts its attempts from nothing again; that it was exhausted before stays on record.
 pub(crate) fn attempted(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
     Ok(current(ctx, id)?.is_some_and(|retry| retry.attempts > 0)
@@ -147,7 +150,7 @@ pub(crate) fn exhausted(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
 }
 
 /// The broker does not have `id`: give the same bytes a new budget. They were handed to a transport
-/// before, so they stay what they are ([`attempted`]).
+/// before, so they stay what they are ([`may_have_left`]).
 pub(crate) fn again(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
     let due = current(ctx, id)?.map_or(ctx.now, |previous| previous.due.max(ctx.now));
     clear(ctx.tx, id)?;
@@ -192,6 +195,11 @@ pub(crate) fn definite_refusal(
 ) -> Result<()> {
     if let Some(mut retry) = ctx.tx.get::<Retry>(RETRY, &id.0)? {
         retry.attempts = retry.attempts.saturating_sub(1);
+        // A status read may have observed exhaustion before this late
+        // answer. It is no longer uncertain if this was the only try.
+        if retry.exhausted && retry.attempts == 0 && !prior_budget(ctx.tx, id, &retry)? {
+            ctx.tx.delete(EXHAUSTED_AT, &id.0)?;
+        }
         retry.exhausted = false;
         retry.due = retry.due.max(ctx.now.saturating_add(wait));
         ctx.tx.put(LAST_REFUSAL, &id.0, outcome)?;
@@ -202,13 +210,23 @@ pub(crate) fn definite_refusal(
     Ok(())
 }
 
+// Only a redrive carries an exhaustion time from before this budget.
+// Keep the earlier window when both events share the same clock tick.
+fn prior_budget(tx: &Tx<'_>, id: OutboxId, retry: &Retry) -> Result<bool> {
+    Ok(tx
+        .get::<Timestamp>(EXHAUSTED_AT, &id.0)?
+        .is_some_and(|at| at <= retry.started))
+}
+
 /// Whether a try of `id` before the one the broker just answered went without an answer, so that the
 /// broker may have it. Answered tries are taken off the count again ([`definite_refusal`]).
 pub(crate) fn unanswered_before(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
-    let tries = ctx.tx.get::<Retry>(RETRY, &id.0)?;
-    Ok(tries.is_some_and(|retry| retry.attempts > 1)
-        || ctx.tx.exists(EXHAUSTED_AT, &id.0)?
-        || ctx.tx.exists(EXPORTED, &id.0)?)
+    if let Some(retry) = ctx.tx.get::<Retry>(RETRY, &id.0)?
+        && (retry.attempts > 1 || prior_budget(ctx.tx, id, &retry)?)
+    {
+        return Ok(true);
+    }
+    ctx.tx.exists(EXPORTED, &id.0)
 }
 
 /// How often the broker refused `id` since it was last sealed or given a new budget.
@@ -235,7 +253,7 @@ pub(crate) fn unadmit(tx: &Tx<'_>, id: OutboxId, now: Timestamp) -> Result<()> {
 
 pub(crate) fn redrive(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
     let previous = current(ctx, id)?.ok_or(Outcome::NotFound)?;
-    if !previous.exhausted {
+    if !previous.exhausted || final_refusal(ctx, id)?.is_some() {
         return Err(Outcome::PolicyDenied.into());
     }
     let at = ctx
@@ -256,7 +274,7 @@ pub(crate) fn redrive(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
         &Retry {
             started: ctx.now,
             attempts: 0,
-            due: ctx.now,
+            due: previous.due.max(ctx.now),
             exhausted: false,
         },
     )?;

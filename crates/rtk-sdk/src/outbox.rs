@@ -1904,6 +1904,14 @@ pub(crate) struct PreparationFault {
     pub error: SdkError,
 }
 
+/// What the session has read and applied. A fresh read may reconcile an
+/// earlier uncertain send, but never a send admitted after that read.
+pub(crate) struct Reading {
+    pub applied: std::collections::BTreeMap<SpaceId, Seq>,
+    pub fresh: BTreeSet<SpaceId>,
+    pub reserved: BTreeSet<OutboxId>,
+}
+
 /// The next frames to send: per space, the first entry not yet accepted, once prepared. Sends
 /// in one space go one at a time in their sender-chain order, so a refusal never strands a
 /// later message whose `prev_link` names a message that was never sequenced (§8.6).
@@ -1919,7 +1927,7 @@ pub(crate) fn sendable(
     ctx: &mut Ctx<'_>,
     limit: usize,
     working: &Working,
-    unread: &BTreeSet<SpaceId>,
+    session: Option<&Reading>,
 ) -> Result<Vec<(OutboxId, SendMessage)>> {
     if crate::recovery_evidence::require_ready(ctx).is_err()
         || crate::contradiction::device_lost(ctx.tx)?
@@ -1928,7 +1936,19 @@ pub(crate) fn sendable(
     }
     let mut out = Vec::new();
     let rotating = crate::device_rotation::under_way(ctx.tx)?;
-    for space in space::all(ctx.tx)? {
+    let spaces = space::all(ctx.tx)?;
+    let mut unread = BTreeSet::new();
+    if let Some(reading) = session {
+        unread.extend(crate::sequencer::waiting(ctx)?);
+        // Include new or readmitted spaces even when their resume was
+        // deferred, or when they appeared between resume and this pass.
+        for record in &spaces {
+            if reading.applied.get(&record.space) != Some(&record.joined_at) {
+                unread.insert(record.space);
+            }
+        }
+    }
+    for space in spaces {
         // Most spaces have nothing to do in most passes. Each step below reads the space's whole
         // record again, so tell those apart first.
         if !rotating
@@ -1980,15 +2000,25 @@ pub(crate) fn sendable(
         {
             if let Some(reason) = crate::transmission::final_refusal(ctx, entry.id)? {
                 fail_refused(ctx, entry, reason)?;
+                continue;
             }
-            continue;
+            if !session.is_some_and(|read| {
+                read.fresh.contains(&space.space) && !read.reserved.contains(&entry.id)
+            }) || !crate::transmission::exhausted(ctx, entry.id)?
+            {
+                continue;
+            }
+            crate::transmission::again(ctx, entry.id)?;
+            if !crate::transmission::ready(ctx, entry.id)? {
+                continue;
+            }
         }
         prepare_space(ctx, space.space)?;
         let record = space::load(ctx.tx, space.space)?;
         let next = next_open(ctx, &record)?;
         working.entry(next.as_ref().map(|entry| entry.id));
         if let Some(entry) = &next
-            && crate::derivation::copied_from(ctx.tx, entry, unread)?
+            && crate::derivation::copied_from(ctx.tx, entry, &unread)?
         {
             continue;
         }
@@ -2218,7 +2248,7 @@ impl Endpoint {
             return Err(Outcome::Overloaded.into());
         }
         self.run(move |ctx| {
-            let batch = sendable(ctx, limit, &Working::default(), &BTreeSet::new())?;
+            let batch = sendable(ctx, limit, &Working::default(), None)?;
             for (id, _) in &batch {
                 crate::transmission::exported(ctx.tx, *id)?;
             }
@@ -2230,15 +2260,13 @@ impl Endpoint {
     /// [`outbox_batch`](Self::outbox_batch) for the broker client, which bounds its retries of a
     /// message it fails to prepare: a failure names the space and the entry it was working on. A
     /// pass that went on without a space's self-removes, because of a fault of this endpoint,
-    /// returns what it prepared with that fault. Spaces in `unread` send nothing yet.
+    /// returns what it prepared with that fault. Only spaces with an applied read send.
     pub(crate) async fn prepare_sends(
         &self,
         limit: usize,
         window: usize,
-        ids: std::collections::BTreeSet<OutboxId>,
         pending: Vec<OutboxId>,
-        subscribed: Option<std::collections::BTreeSet<SpaceId>>,
-        unread: std::collections::BTreeSet<SpaceId>,
+        reading: Reading,
     ) -> std::result::Result<
         (
             Vec<OutboxId>,
@@ -2259,16 +2287,9 @@ impl Endpoint {
                 if slots == 0 {
                     return Ok((redrives, Vec::new()));
                 }
-                let mut unread = unread;
-                unread.extend(crate::sequencer::waiting(ctx)?);
-                let candidates = sendable(ctx, limit, &at, &unread)?
+                let candidates = sendable(ctx, limit, &at, Some(&reading))?
                     .into_iter()
-                    .filter(|(id, message)| {
-                        subscribed
-                            .as_ref()
-                            .is_none_or(|spaces| spaces.contains(&message.header.statement.space))
-                            && (!ids.contains(id) || redrives.contains(id))
-                    })
+                    .filter(|(id, _)| !reading.reserved.contains(id) || redrives.contains(id))
                     .take(slots);
                 let mut ready = Vec::new();
                 for (id, message) in candidates {

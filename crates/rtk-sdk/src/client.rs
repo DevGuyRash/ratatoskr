@@ -1539,6 +1539,8 @@ struct Inflight {
     retry: BTreeSet<OutboxId>,
     /// Spaces whose catch-up has not ended yet, and how far this device had read each.
     catching_up: BTreeMap<SpaceId, Seq>,
+    /// No send in this space since its last completed, applied read.
+    fresh: BTreeSet<SpaceId>,
     /// The space each cursor read under way is about.
     reads: BTreeMap<u64, SpaceId>,
     /// Spaces this session resumed, and where the stay in each began: one that was left and joined again is resumed anew.
@@ -2109,10 +2111,17 @@ async fn flush<T: FrameTransport>(
         .prepare_sends(
             SEND_WINDOW * 2,
             SEND_WINDOW,
-            inflight.ids.clone(),
             inflight.sends.values().copied().collect(),
-            native.then(|| inflight.subscribed.keys().copied().collect()),
-            inflight.catching_up.keys().copied().collect(),
+            outbox::Reading {
+                applied: inflight
+                    .subscribed
+                    .iter()
+                    .filter(|(space, _)| !inflight.catching_up.contains_key(*space))
+                    .map(|(space, joined)| (*space, *joined))
+                    .collect(),
+                fresh: inflight.fresh.clone(),
+                reserved: inflight.ids.clone(),
+            },
         )
         .await
     {
@@ -2146,6 +2155,7 @@ async fn flush<T: FrameTransport>(
                 return sends.failed((Some(space), Some(id)), error);
             }
         }
+        inflight.fresh.remove(&space);
         inflight.sends.insert(corr, id);
         inflight.ids.insert(id);
     }
@@ -2611,21 +2621,7 @@ async fn handle_frame(
             // As long as before, and not whole: the loss stands as it was found.
             report_regression(endpoint, status, space, held, Seq(broker)).await?;
         } else {
-            let pending = inflight.ids.clone();
-            endpoint
-                .run(move |ctx| {
-                    // Reconcile once, here. This read says nothing about a send
-                    // admitted later in this same session.
-                    if let Some(entry) = outbox::first_open(ctx, space)?
-                        && !pending.contains(&entry.id)
-                        && crate::transmission::exhausted(ctx, entry.id)?
-                        && crate::transmission::final_refusal(ctx, entry.id)?.is_none()
-                    {
-                        crate::transmission::again(ctx, entry.id)?;
-                    }
-                    Ok(())
-                })
-                .await?;
+            inflight.fresh.insert(space);
             endpoint.read_to_end().insert(space);
         }
     } else if frame.is::<Receipts>() {
