@@ -154,7 +154,8 @@ fn export(
         }
         // Refused items travel too (the importer validates every item itself). A burned
         // message, or one this endpoint held only as a header, travels as its authenticated
-        // header alone: no content, but the importer's cursor and sender chains move past it.
+        // header alone. The receiver waits for server evidence before advancing past
+        // an addressed claim transition that has no body (§5.1, §6.9).
         // A trigger that elapsed burns the copy here first: an export is a content boundary.
         let has_content = message.has_content();
         let burned_now = has_content
