@@ -755,13 +755,6 @@ fn chosen_burn(ctx: &Ctx<'_>, record: &SpaceRecord, compose: &Compose) -> Result
         {
             HeaderBurnClass::default()
         }
-        None if matches!(compose.payload, Payload::Progress(_)) => rtk_retention::policy::tighten(
-            &default_burn,
-            &HeaderBurnClass {
-                triggers: rtk_delivery::progress_burn(),
-                hide_until_floor: false,
-            },
-        ),
         None => default_burn,
     };
     // The space says which triggers its members may choose. What a message inherits from its
@@ -816,19 +809,38 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     if record.policy.is_guest(ctx.principal()?) {
         crate::join_link::guest_says(&compose.payload)?;
     }
-    let (burn_class, lineage) = inherited_burn(ctx, &record, &compose)?;
+    let (mut burn_class, lineage) = inherited_burn(ctx, &record, &compose)?;
     let mut envelope = send_envelope(ctx, &record, compose.thread, compose.retention)?;
-    // Request triggers need a finite ceiling even in a space with no default (§8.3).
-    if matches!(compose.payload, Payload::Progress(_))
-        && envelope.retention.ceiling().is_none()
-        && crate::request_close::waits(&burn_class.triggers)
-    {
-        envelope.retention = rtk_types::RetentionClass::new(
-            envelope.retention.floor(),
-            Some(ctx.operational()?.burn_ceiling),
-        )
-        .ok_or(Outcome::BurnConflictsRetentionFloor)?;
-        compose.retention = Some(envelope.retention);
+    if matches!(compose.payload, Payload::Progress(_)) {
+        // Claim, renewal and decline are progress too. Only add the §6.9 default
+        // and its finite ceiling together when policy permits both. Never opt
+        // the sender into hiding, or discard an explicit or inherited trigger.
+        let mut candidate = envelope.clone();
+        if candidate.retention.ceiling().is_none()
+            && let Some(retention) = rtk_types::RetentionClass::new(
+                candidate.retention.floor(),
+                Some(ctx.operational()?.burn_ceiling),
+            )
+        {
+            candidate.retention = retention;
+        }
+        if compose.burn.is_none() && compose.request.is_some() {
+            let automatic = HeaderBurnClass {
+                triggers: rtk_delivery::progress_burn(),
+                hide_until_floor: burn_class.hide_until_floor,
+            };
+            if crate::space_management::check_send(&record, &automatic).is_ok()
+                && rtk_retention::policy::check_send(&candidate, &automatic, ctx.now).is_ok()
+            {
+                burn_class = rtk_retention::policy::tighten(&burn_class, &automatic);
+            }
+        }
+        if envelope.retention.ceiling().is_none()
+            && crate::request_close::waits(&burn_class.triggers)
+        {
+            envelope = candidate;
+            compose.retention = Some(envelope.retention);
+        }
     }
     rtk_retention::policy::check_send(&envelope, &burn_class, ctx.now)?;
     if let Payload::Request(request) = &compose.payload
