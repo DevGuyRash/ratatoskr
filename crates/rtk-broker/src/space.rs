@@ -6849,7 +6849,14 @@ where
         }
         txn.put(StateTable::Registers, space_state_key(), encode(&state)?)
             .await?;
-        txn.commit().await?;
+        if let Err(error) = txn.commit().await {
+            if matches!(error, rtk_store::StoreError::CommitUnknown) {
+                // A maintenance retry can find noticed_through already advanced
+                // and no new item to fan out. Wake readers of the committed log now.
+                self.recover_publication(lease).await;
+            }
+            return Err(error.into());
+        }
         self.state = state;
         let seqs = sequenced.iter().map(|(seq, _, _)| *seq).collect();
         for (seq, generation, record) in sequenced {

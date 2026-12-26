@@ -379,3 +379,62 @@ async fn a_quiet_subscriber_gets_membership_even_when_the_commit_answer_is_lost(
         broker.stop().await;
     }
 }
+
+/// The burn is journaled before its notice. A retry of notice publication
+/// sees an advanced cursor when only the storage acknowledgement was lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_quiet_subscriber_gets_the_durable_burn_notice_without_another_request() {
+    use rtk_broker::wire::{BurnSubmit, Notice};
+    use rtk_proto::{BurnRequest, Scope, Signed};
+    let _alone = ONE_AT_A_TIME.lock().await;
+    for backend in [Backend::Sqlite, Backend::Postgres] {
+        let Some(env) = Env::new(backend).await else {
+            continue;
+        };
+        let broker = env.start(Start::default()).await;
+        let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+        let mut reader = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+        let (space, _) = space_with(&mut owner, &mut [&mut reader]).await;
+        let sent = send_text(&mut owner, space, 1, b"explicit burn").await;
+        let target = sent.annotation.statement.message_ref();
+        let seq = target.seq.0;
+        assert_seqs(
+            &items_through(&mut reader, seq, WAIT).await,
+            &broker.key,
+            &[seq],
+        );
+        let _ = reader.next(QUIET).await;
+        let before = env.journal_head(Db::Authority, Scope::Space(space)).await;
+        let burn = BurnSubmit {
+            request: Signed::sign(
+                BurnRequest {
+                    target,
+                    requester: owner.id.device,
+                    requested_at: now(),
+                },
+                &owner.id.key,
+            )
+            .unwrap(),
+        };
+        let frame = owner.frame(&burn);
+        let _answer = lose_log_answer(&env, &mut owner, space, frame).await;
+        let got = items_through(&mut reader, seq + 1, WAIT).await;
+        assert_seqs(&got, &broker.key, &[seq + 1]);
+        let Item::Notice(delivery) = &got[0] else {
+            panic!("expected the burn notice")
+        };
+        assert!(
+            matches!(&delivery.notice, Notice::Burn(n) if n.seq == target.seq && n.header_digest == target.header_digest)
+        );
+        assert_eq!(
+            env.journal_head(Db::Authority, Scope::Space(space))
+                .await
+                .position,
+            before.position + 1
+        );
+        assert!(items_through(&mut reader, seq + 2, QUIET).await.is_empty());
+        reader.close().await;
+        owner.close().await;
+        broker.stop().await;
+    }
+}
