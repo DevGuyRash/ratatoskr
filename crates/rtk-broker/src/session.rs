@@ -2581,7 +2581,14 @@ where
                         // A retry delay takes precedence over other failures.
                         // Never let a later miss erase a transient failure.
                         held.refused |= refusal_floor(&error, NOT_FOUND_FLOOR).is_some();
-                        if matches!(error, BrokerError::Overloaded { .. })
+                        // The group must honor every partner's minimum (§15.2).
+                        if let (
+                            Some(BrokerError::Overloaded { retry_after }),
+                            BrokerError::Overloaded { retry_after: other },
+                        ) = (&mut failure, &error)
+                        {
+                            *retry_after = (*retry_after).max(*other);
+                        } else if matches!(error, BrokerError::Overloaded { .. })
                             || matches!(
                                 failure,
                                 None | Some(BrokerError::Refused(Outcome::NotFound))
