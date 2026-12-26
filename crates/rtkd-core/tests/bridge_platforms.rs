@@ -2708,8 +2708,16 @@ fn a_telegram_notice_names_its_sender_as_the_recipient_does() {
 fn a_matrix_notice_names_its_sender_as_the_recipient_does() {
     world::on_large_stack(|| notices(&MATRIX));
 }
-async fn notices(terms: &'static Terms) {
-    let _serial = SERIAL.lock().await;
+struct NoticeSetup {
+    base: Box<Base>,
+    bob: Daemon,
+    fake: ProviderFake,
+    custody: Custody,
+    add: rtk_api::dto::NotifyAddRequest,
+    _state: tempfile::TempDir,
+}
+
+async fn notice_setup(terms: &'static Terms) -> NoticeSetup {
     let base = Base::build_for(Arc::new(rtk_env::SystemClock), terms.platform).await;
     let ca = TestCa::new();
     let fake = ProviderFake::start(&ca, terms.provider).await;
@@ -2757,8 +2765,7 @@ async fn notices(terms: &'static Terms) {
         Provider::Matrix => "@bob:matrix.example",
         _ => terms.target,
     };
-    let worker = rtkd_core::notify_worker::NotifyWorker::start(bob.context.clone(), custody.gate());
-    let add = |sender_alias| rtk_api::dto::NotifyAddRequest {
+    let add = rtk_api::dto::NotifyAddRequest {
         platform: serde_json::from_value(terms.platform.name().into()).unwrap(),
         destinations: vec![rtk_api::dto::NotifySpace {
             space: base.space,
@@ -2766,11 +2773,114 @@ async fn notices(terms: &'static Terms) {
         }],
         mentions: false,
         replies: false,
-        sender_alias,
+        sender_alias: false,
         choice: rtk_api::dto::DigestChoice::EveryMessage,
         cadence: rtk_api::dto::DigestCadence::Immediate,
         credential: Some(credential),
         target: target.into(),
+    };
+    NoticeSetup {
+        base,
+        bob,
+        fake,
+        custody,
+        add,
+        _state: state,
+    }
+}
+
+struct HoldFirstUse {
+    gate: rtk_bridges::transport::SocketGate,
+    first: std::sync::atomic::AtomicBool,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl rtk_bridges::transport::Gate for HoldFirstUse {
+    async fn call(
+        &self,
+        call: rtk_custodian::protocol::GateCall,
+    ) -> rtk_bridges::Result<rtk_custodian::protocol::GateAnswer> {
+        if matches!(call, rtk_custodian::protocol::GateCall::Use(_))
+            && self.first.swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        self.gate.call(call).await
+    }
+}
+
+#[test]
+fn another_registration_posts_while_one_notice_waits_at_the_gate() {
+    world::on_large_stack(|| async {
+        let _serial = SERIAL.lock().await;
+        let NoticeSetup {
+            base,
+            bob,
+            fake,
+            custody,
+            mut add,
+            _state,
+        } = notice_setup(&DISCORD).await;
+        world::acknowledge_pending(&base.bob, base.space).await;
+        let other = "900000000000000004";
+        for target in [known::CHANNEL, other] {
+            add.target = target.into();
+            completed(bob.call::<ops::NotifyAdd>(&add).await.reply);
+        }
+        let message = base.says(&base.alice, &base.a, "both channels").await;
+        sdk::eventually(&base.bob.endpoint, || async {
+            base.bob.endpoint.message_facts(message).await.is_ok()
+        })
+        .await;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let worker = rtkd_core::notify_worker::NotifyWorker::start(
+            bob.context.clone(),
+            HoldFirstUse {
+                gate: custody.gate(),
+                first: true.into(),
+                entered: entered.clone(),
+                release: release.clone(),
+            },
+        );
+        tokio::time::timeout(PATIENCE, entered.notified())
+            .await
+            .unwrap();
+        // Shorter than the transport timeout: a serial worker cannot pass by timing out.
+        let independent = tokio::time::timeout(
+            Duration::from_secs(20),
+            awaited("the unblocked notice", || async {
+                !fake.posts().is_empty()
+            }),
+        )
+        .await;
+        release.notify_one();
+        worker.shutdown().await;
+        independent.expect("the other destination must post before release");
+        let mut targets: Vec<_> = fake.posts().into_iter().map(|post| post.to).collect();
+        targets.sort();
+        assert_eq!(targets, [known::CHANNEL, other]);
+        bob.close().await;
+        custody.close().await;
+    });
+}
+
+async fn notices(terms: &'static Terms) {
+    let _serial = SERIAL.lock().await;
+    let NoticeSetup {
+        base,
+        bob,
+        fake,
+        custody,
+        add: request,
+        _state,
+    } = notice_setup(terms).await;
+    let worker = rtkd_core::notify_worker::NotifyWorker::start(bob.context.clone(), custody.gate());
+    let add = |sender_alias| rtk_api::dto::NotifyAddRequest {
+        sender_alias,
+        ..request.clone()
     };
     // Bob's own name for Alice. A name that would not fit the schema is refused where he types it.
     let contact = |alias: &str| rtk_api::dto::ContactRequest {

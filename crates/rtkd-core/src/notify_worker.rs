@@ -1,8 +1,8 @@
 //! Notify delivery in the recipient's own endpoint process (PRD §17.6 "Notify", §25 E3
 //! notify-egress, §7.11 bound uses, §17.5 process roles).
 //!
-//! A bounded task visits each live registration of the endpoint's principal, one destination
-//! at a time, and runs `rtk-bridges`' sender for it. The platform credential is a custodian
+//! A bounded pool runs `rtk-bridges`' sender concurrently across registrations and in
+//! order within each registration. The platform credential is a custodian
 //! handle: every notice is a bound `bridge-platform` use of that handle, authorized here from
 //! the secret's creator policy and sent through the managed custodian's gate. A fault in one
 //! registration is logged and never stops the pass, the daemon or another registration.
@@ -30,8 +30,9 @@ use rtk_webhooks::workers::{WorkerLimits, Workers};
 use std::{collections::BTreeMap, future::Future, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
-/// How often registrations are visited. A due digest or an interrupted notice waits at most
-/// this long; the sender's own backoff governs retries after a refusal.
+/// All registrations belong to one principal. Admit no more than its transport limit.
+const PER_REGISTRANT: usize = 4;
+/// How often to look for more work when the previous scan has been admitted.
 const TICK: Duration = Duration::from_secs(5);
 const CLAUSE: &str = "bound:bridge-platform:";
 
@@ -55,7 +56,7 @@ impl NotifyWorker {
         let task = tokio::spawn(run(context, Arc::new(gate), stop.clone()));
         Self { stop, task }
     }
-    /// Stop admitting passes. A pass in progress finishes its current registration.
+    /// Stop admission and drain all destinations already in progress.
     pub async fn shutdown(self) {
         self.stop.cancel();
         let _ = self.task.await;
@@ -71,7 +72,7 @@ async fn run<G: Gate + 'static>(
     let workers = match Workers::new(WorkerLimits {
         total: 16,
         per_sink: 1,
-        per_registrant: 4,
+        per_registrant: PER_REGISTRANT,
         max_sinks: 256,
         requests_per_minute: 60,
         breaker_failures: 3,
@@ -85,55 +86,90 @@ async fn run<G: Gate + 'static>(
     };
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut active = BTreeMap::new();
     loop {
         tokio::select! {
             biased;
-            _ = stop.cancelled() => return,
+            _ = stop.cancelled() => break,
+            Some(done) = tasks.join_next_with_id(), if !tasks.is_empty() => {
+                finished(&mut active, done);
+                continue;
+            }
             _ = ticker.tick() => {}
         }
-        if let Err(error) = pass(&context, &uses, &workers, &stop).await {
-            // No endpoint, broker or carrier yet is the normal state of a starting daemon.
-            tracing::debug!(outcome = %error.outcome(), "notify pass skipped");
+        let scan = async {
+            let runtime = context.endpoint()?;
+            let client = runtime.sequencer().await?;
+            let (carrier, _) = runtime.ensure_solo().await?;
+            let records = crate::ops::notify::enabled::records(&context.state_dir).await?;
+            Ok::<_, Error>((runtime, client, carrier, records))
         }
+        .await;
+        let (runtime, client, carrier, records) = match scan {
+            Ok(scan) => scan,
+            Err(error) => {
+                // No endpoint, broker or carrier yet is normal during startup.
+                tracing::debug!(outcome = %error.outcome(), "notify pass skipped");
+                continue;
+            }
+        };
+        for record in records {
+            let id = record.view.registration;
+            // A slow sink may span ticks. Never scan its cursor or flight twice concurrently.
+            if record.owner != runtime.principal()
+                || record.removed
+                || active.values().any(|running| *running == id)
+            {
+                continue;
+            }
+            if tasks.len() == PER_REGISTRANT
+                && let Some(done) = tasks.join_next_with_id().await
+            {
+                finished(&mut active, done);
+            }
+            if stop.is_cancelled() {
+                break;
+            }
+            let context = context.clone();
+            let uses = uses.clone();
+            let workers = workers.clone();
+            let runtime = runtime.clone();
+            let client = client.clone();
+            let stopping = stop.clone();
+            let task = tasks.spawn(async move {
+                // The spaces in one registration share a single sink permit.
+                for destination in &record.view.destinations {
+                    if stopping.is_cancelled() {
+                        break;
+                    }
+                    if let Err(error) = deliver(
+                        &context, &uses, &workers, &runtime, client.clone(), carrier, id, destination,
+                    ).await {
+                        tracing::warn!(outcome = %error.outcome(), "notify registration pass failed");
+                    }
+                }
+            });
+            active.insert(task.id(), id);
+        }
+    }
+    while let Some(done) = tasks.join_next_with_id().await {
+        finished(&mut active, done);
     }
 }
 
-async fn pass<G: Gate + 'static>(
-    context: &Arc<DispatchContext>,
-    uses: &Arc<SecretUse<G>>,
-    workers: &Workers,
-    stop: &CancellationToken,
-) -> Result<()> {
-    let runtime = context.endpoint()?;
-    let client = runtime.sequencer().await?;
-    let (carrier, _) = runtime.ensure_solo().await?;
-    let owner = runtime.principal();
-    let records = crate::ops::notify::enabled::records(&context.state_dir).await?;
-    for record in records
-        .into_iter()
-        .filter(|record| record.owner == owner && !record.removed)
-    {
-        for destination in &record.view.destinations {
-            if stop.is_cancelled() {
-                return Ok(());
-            }
-            let attempt = deliver(
-                context,
-                uses,
-                workers,
-                &runtime,
-                client.clone(),
-                carrier,
-                record.view.registration,
-                destination,
-            )
-            .await;
-            if let Err(error) = attempt {
-                tracing::warn!(outcome = %error.outcome(), "notify registration pass failed");
-            }
+fn finished(
+    active: &mut BTreeMap<tokio::task::Id, rtk_types::RegistrationId>,
+    done: std::result::Result<(tokio::task::Id, ()), tokio::task::JoinError>,
+) {
+    let id = match done {
+        Ok((id, ())) => id,
+        Err(error) => {
+            tracing::warn!("notify registration task failed");
+            error.id()
         }
-    }
-    Ok(())
+    };
+    active.remove(&id);
 }
 
 #[allow(clippy::too_many_arguments)]
