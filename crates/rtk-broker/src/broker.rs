@@ -788,6 +788,14 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    /// Whether the hosted webhook pool is cooling down this registration (§15.3).
+    pub fn webhook_breaker_open(&self, id: rtk_types::RegistrationId) -> bool {
+        self.shared
+            .member_hooks
+            .workers()
+            .breaker_open(id, self.shared.now())
+    }
+
     /// The trusted hosted-service interface for durable lifecycle changes and replay.
     pub fn authority(&self) -> crate::router::Authority {
         crate::context::authority(&self.shared)

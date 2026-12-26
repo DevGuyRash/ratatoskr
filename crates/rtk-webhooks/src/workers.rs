@@ -37,6 +37,17 @@ pub struct Workers {
     limits: WorkerLimits,
 }
 impl Workers {
+    /// Observe a sink's cooldown without taking a permit or changing its rate window.
+    pub fn breaker_open(&self, id: RegistrationId, now: Timestamp) -> bool {
+        self.inner.lock().is_ok_and(|state| {
+            state
+                .sinks
+                .get(&id)
+                .and_then(|sink| sink.open_until)
+                .is_some_and(|until| now < until)
+        })
+    }
+
     pub fn new(limits: WorkerLimits) -> Result<Self> {
         if limits.total == 0
             || limits.per_sink == 0

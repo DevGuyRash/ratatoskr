@@ -299,6 +299,24 @@ impl Lack {
     }
 }
 
+/// Pool and circuit breaker settings used by the bridge role (§15.3).
+pub fn worker_limits(platform: rtk_bridges::Platform) -> WorkerLimits {
+    WorkerLimits {
+        total: 16,
+        // A telephone call is spoken to, and ended, while another caller is turned away.
+        per_sink: if platform == rtk_bridges::Platform::Voice {
+            4
+        } else {
+            1
+        },
+        per_registrant: 4,
+        max_sinks: 256,
+        requests_per_minute: 60,
+        breaker_failures: 3,
+        breaker_cooldown: DurationMs::from_mins(1),
+    }
+}
+
 async fn run<G: Gate + 'static>(
     context: Arc<DispatchContext>,
     gate: Arc<G>,
@@ -313,20 +331,7 @@ async fn run<G: Gate + 'static>(
             return;
         }
     };
-    let workers = match Workers::new(WorkerLimits {
-        total: 16,
-        // A telephone call is spoken to, and ended, while another caller is turned away.
-        per_sink: if platform == rtk_bridges::Platform::Voice {
-            4
-        } else {
-            1
-        },
-        per_registrant: 4,
-        max_sinks: 256,
-        requests_per_minute: 60,
-        breaker_failures: 3,
-        breaker_cooldown: DurationMs::from_mins(1),
-    }) {
+    let workers = match Workers::new(worker_limits(platform)) {
         Ok(workers) => workers,
         Err(error) => {
             tracing::error!(outcome = %error.outcome(), "bridge worker limits");

@@ -579,6 +579,7 @@ pub trait Running: Send + Sync {
                 + '_,
         >,
     >;
+    fn webhook_breaker_open(&self, id: rtk_types::RegistrationId) -> bool;
     fn authority(&self) -> rtk_broker::Authority;
     fn delivery_outcome(
         &self,
@@ -631,6 +632,9 @@ where
         Box::pin(Broker::checkpoint_journals(self))
     }
 
+    fn webhook_breaker_open(&self, id: rtk_types::RegistrationId) -> bool {
+        Broker::webhook_breaker_open(self, id)
+    }
     fn authority(&self) -> rtk_broker::Authority {
         Broker::authority(self)
     }
