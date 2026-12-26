@@ -73,6 +73,9 @@ impl DispatchContext {
             if !certified || round {
                 certified = state_custodian(&self, &endpoint, &custodian).await;
             }
+            if let Err(error) = repair_deliveries(&endpoint, &custodian).await {
+                tracing::warn!(target:"rtk_service",%error,"delivery repair waits");
+            }
             if let Err(error) = receive(&self, &endpoint, &custodian).await {
                 tracing::warn!(target: "rtk_service", %error, "received secrets wait");
             }
@@ -221,6 +224,104 @@ async fn withheld(context: &DispatchContext, custodian: &CustodianPeer) -> bool 
         && context.current_classes().await.custodian == CustodianClass::Sc3
 }
 
+/// Requests survive a restart. A missing original is an answer, while
+/// refreshing the device's certificate or the feed can be retried.
+async fn repair_deliveries(endpoint: &EndpointRuntime, peer: &CustodianPeer) -> Result<()> {
+    let sdk = endpoint.endpoint();
+    for request in sdk.secret_delivery_requests().await.map_err(domain)? {
+        super::ops::secret::require_native(endpoint)?;
+        let id = request.id;
+        let Some(next) = request.next else {
+            let Some(receipt) = request.receipt else {
+                continue;
+            };
+            let proof = if peer.stands_apart() {
+                let Ok(proof) = crate::ops::secret::recipients::evidence(
+                    endpoint,
+                    request.recipient,
+                    request.device,
+                )
+                .await
+                else {
+                    continue;
+                };
+                Some(Box::new(proof))
+            } else {
+                None
+            };
+            if crate::secret_ends::tell(peer, GateCall::Delivered { receipt, proof })
+                .await
+                .is_err()
+            {
+                continue;
+            }
+            sdk.forget_secret_delivery(id).await.map_err(domain)?;
+            continue;
+        };
+        let replacement = async {
+            sdk.require_secret_standing(request.gift)
+                .await
+                .map_err(domain)?;
+            let source = endpoint.kt_reader().await.ok();
+            let recipient = sdk
+                .secret_recipient_on(
+                    request.gift.space,
+                    request.recipient,
+                    Some(request.device),
+                    source.as_ref(),
+                )
+                .await
+                .map_err(domain)?;
+            if recipient.custodian_key != next
+                || sdk
+                    .custodian_statement_key(request.recipient, request.previous, source.as_ref())
+                    .await
+                    .map_err(domain)?
+                    != recipient.statement_key
+            {
+                return Err(Error::refused(
+                    Outcome::PolicyInputStale,
+                    "the new custodian certificate is not current",
+                ));
+            }
+            if request.recipient != request.gift.creator {
+                let payload = sdk.outgoing_secret(&request).await.map_err(domain)?;
+                let bundle = PolicyBundle::decode(&payload.policy).map_err(domain)?;
+                crate::ops::secret::recipients::floor(&bundle.policy, &recipient)?;
+            }
+            let proof = if peer.stands_apart() {
+                Some(Box::new(
+                    crate::ops::secret::recipients::evidence(
+                        endpoint,
+                        request.recipient,
+                        request.device,
+                    )
+                    .await?,
+                ))
+            } else {
+                None
+            };
+            match peer.gate(GateCall::Redeliver { id, next, proof }).await? {
+                GateAnswer::Redelivered(envelope) => Ok(envelope),
+                GateAnswer::Refused(outcome) => {
+                    Err(Error::refused(outcome, "repairing a secret envelope"))
+                }
+                _ => Err(Error::malformed("custodian redelivery reply")),
+            }
+        }
+        .await;
+        let envelope = match replacement {
+            Ok(envelope) => Some(envelope),
+            Err(error) if waits(&error.outcome()) => continue,
+            Err(_) => None,
+        };
+        if let Err(error) = sdk.answer_secret_delivery(request, envelope).await {
+            tracing::warn!(target:"rtk_service",%error,"answer to a late delivery waits");
+        }
+    }
+    Ok(())
+}
+
 async fn receive(
     context: &DispatchContext,
     endpoint: &EndpointRuntime,
@@ -238,6 +339,11 @@ async fn receive(
         let message = given.message;
         match accept(context, endpoint, custodian, given.gift, message).await {
             Ok(held) => {
+                if !at_first_use(endpoint, custodian, given.gift.creator)
+                    && let Err(error) = sdk.acknowledge_secret_delivery(message).await
+                {
+                    tracing::warn!(target:"rtk_service",%error,"receipt of the secret could not be queued");
+                }
                 tracing::info!(target: "rtk_service", handle = %held, "a received secret is in custody");
             }
             // Evidence or a peer that is not there now may be there at the next round.
@@ -459,6 +565,20 @@ async fn accept(
     {
         return Ok(handle);
     }
+    if payload
+        .envelopes
+        .iter()
+        .any(|e| e.custodian_key != identity.custodian_key)
+    {
+        sdk.request_secret_delivery(message, identity.custodian_key)
+            .await
+            .map_err(domain)?;
+        tracing::warn!(target:"rtk_service",%handle,"this gift reached a retired key. Its sender was asked to seal it again");
+        return Err(Error::refused(
+            Outcome::PolicyInputStale,
+            "waiting for the same gift at the new key",
+        ));
+    }
     // A rotation keeps the issuer this recipient already uses for the handle, and an acceptance
     // that was cut off the one the custodian may have pinned.
     let (issuer, root) = match &held {
@@ -498,6 +618,14 @@ async fn accept(
     if !at_first_use(endpoint, custodian, gift.creator) {
         match custodian.gate(GateCall::Accept { payload, facts }).await? {
             GateAnswer::Accepted(_) => {}
+            GateAnswer::Refused(Outcome::DecryptFailed)
+                if custodian.describe().await?.identity.custodian_key != identity.custodian_key =>
+            {
+                return Err(Error::refused(
+                    Outcome::PolicyInputStale,
+                    "the receiving key changed during handover",
+                ));
+            }
             GateAnswer::Refused(outcome) => {
                 // An issuer kept from before may be the one the custodian has pinned.
                 if new && !waits(&outcome) {

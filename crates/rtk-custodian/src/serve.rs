@@ -268,6 +268,14 @@ async fn serve_gate(
 pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
     let refused = |e: Error| GateAnswer::Refused(e.outcome);
     match call {
+        GateCall::Redeliver { id, next, proof } => custodian
+            .redeliver(id, next, proof.as_deref())
+            .await
+            .map_or_else(refused, GateAnswer::Redelivered),
+        GateCall::Delivered { receipt, proof } => custodian
+            .delivered(&receipt, proof.as_deref())
+            .await
+            .map_or_else(refused, |()| GateAnswer::Done),
         GateCall::PreflightReserve(call) => custodian
             .preflight_reserve(*call)
             .await

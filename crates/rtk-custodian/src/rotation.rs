@@ -211,6 +211,14 @@ impl Custodian {
                         }
                     }
                 }
+                for row in issuance.deliveries.values_mut() {
+                    row.staged = reseal(
+                        keys,
+                        &row.staged,
+                        &crate::ingest::staging(&row.policy),
+                        next,
+                    )?;
+                }
                 for issued in issuance.pending.values_mut() {
                     let policy = PolicyBundle::decode(&issued.payload.policy)?.policy;
                     for envelope in &mut issued.payload.envelopes {
@@ -231,7 +239,7 @@ impl Custodian {
             for (handle, import) in pending {
                 txn.put_pending(handle, import);
             }
-            if !issuance.pending.is_empty() {
+            if !issuance.pending.is_empty() || !issuance.deliveries.is_empty() {
                 *txn.issuance_mut() = issuance;
             }
             txn.meta_mut().custodian = next;

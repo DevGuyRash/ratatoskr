@@ -76,6 +76,7 @@ pub mod cells;
 mod commit;
 pub mod conformance;
 mod custodian;
+mod delivery;
 mod entropy;
 mod envelope;
 mod error;

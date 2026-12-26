@@ -1697,6 +1697,19 @@ async fn explain(
                     noted_view(&context, &endpoint, &payload.handle, None).await?,
                 );
             }
+            if let Some(outcome) = endpoint
+                .endpoint()
+                .secret_delivery_notice(handle)
+                .await
+                .map_err(domain)?
+            {
+                let text = if outcome == Outcome::NotFound {
+                    "This gift arrived after your custodian changed keys. The giver can no longer deliver it. Ask the giver for a new gift."
+                } else {
+                    "This gift arrived after your custodian changed keys. The giver has been asked to seal the same gift to the new key."
+                };
+                return crate::api::reported(operation, outcome, None, Some(text));
+            }
             return crate::api::reported(operation, Outcome::NotFound, None, None);
         }
         rtk_custodian::protocol::GateAnswer::Refused(outcome) => {

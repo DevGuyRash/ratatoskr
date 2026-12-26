@@ -238,29 +238,11 @@ impl Custodian {
         Ok(named)
     }
 
-    /// Check that `recipient` is what its principal's device certifies as its custodian now.
-    pub(crate) async fn named_recipient(
+    pub(crate) async fn certified_recipient(
         &self,
         recipient: &CustodianRecipient,
-        policy: &rtk_secrets::policy::UsePolicy,
-        space: rtk_types::SpaceId,
-        sender: rtk_types::PrincipalId,
-        evidence: &[KeyEvidence],
-    ) -> Result<rtk_crypto::X25519Public> {
-        let evidence = evidence
-            .iter()
-            .find(|evidence| {
-                let named = &evidence.named.statement;
-                named.principal == recipient.principal
-                    && named.device == recipient.device
-                    && named.custodian.is_some()
-            })
-            .ok_or_else(|| {
-                Error::new(
-                    Outcome::PolicyInputStale,
-                    "no evidence for a recipient custodian's key",
-                )
-            })?;
+        evidence: &KeyEvidence,
+    ) -> Result<(NamedDevice, rtk_crypto::X25519Public)> {
         let named = self.named_device(recipient.principal, evidence).await?;
         let current = named
             .custodian
@@ -285,6 +267,36 @@ impl Custodian {
             }
             _ => {}
         }
+        if named.device != recipient.device {
+            return Err(Error::policy("different recipient device"));
+        }
+        Ok((named, current))
+    }
+
+    /// Check that `recipient` is what its principal's device certifies as its custodian now.
+    pub(crate) async fn named_recipient(
+        &self,
+        recipient: &CustodianRecipient,
+        policy: &rtk_secrets::policy::UsePolicy,
+        space: rtk_types::SpaceId,
+        sender: rtk_types::PrincipalId,
+        evidence: &[KeyEvidence],
+    ) -> Result<rtk_crypto::X25519Public> {
+        let evidence = evidence
+            .iter()
+            .find(|evidence| {
+                let named = &evidence.named.statement;
+                named.principal == recipient.principal
+                    && named.device == recipient.device
+                    && named.custodian.is_some()
+            })
+            .ok_or_else(|| {
+                Error::new(
+                    Outcome::PolicyInputStale,
+                    "no evidence for a recipient custodian's key",
+                )
+            })?;
+        let (named, current) = self.certified_recipient(recipient, evidence).await?;
         if recipient.principal != policy.creator {
             let missing = || {
                 Error::new(

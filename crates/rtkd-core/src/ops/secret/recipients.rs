@@ -76,7 +76,7 @@ pub(super) async fn own_custodian(
 
 /// Whether `recipient` meets the custody floor of every use of
 /// `policy`: `unsupported-for-recipient` otherwise (§7.11: never to X0 or SC-3).
-fn floor(policy: &UsePolicy, recipient: &SecretRecipient) -> Result<()> {
+pub(crate) fn floor(policy: &UsePolicy, recipient: &SecretRecipient) -> Result<()> {
     let evidence = rtk_custodian::adapter::observed_capabilities(policy);
     for clause in &policy.uses {
         let path = RecipientPath {

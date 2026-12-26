@@ -400,6 +400,8 @@ impl Custodian {
             grants: parent.grants.clone(),
         };
         let envelope = envelope::seal(&value, &child, &call.request.recipient)?;
+        self.stage_delivery(&value, &child, std::slice::from_ref(&envelope))
+            .await?;
         let payload = SecretPayload {
             handle: rtk_types::SecretHandle::new(
                 child.handle,

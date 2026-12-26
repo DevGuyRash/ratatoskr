@@ -73,6 +73,7 @@ rtk-sdk.summary
 rtk-sdk.thread
 rtk-sdk.thread-retention/1
 rtk-sdk.withdrawal
+rtk.secret.delivery/1
 rtk.secret.offer-answer/2
 rtk.secret.offer/2
 webhook-declared

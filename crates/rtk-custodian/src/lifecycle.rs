@@ -158,6 +158,9 @@ impl Custodian {
         let now = self.now();
         let keys = &self.inner.keys;
         self.transact(|txn, _| {
+            txn.issuance_mut()
+                .deliveries
+                .retain(|_, row| row.policy.handle != handle || row.policy.generation > generation);
             if txn
                 .pending(&handle)
                 .is_some_and(|pending| pending.bundle.policy.generation <= generation)
@@ -209,7 +212,10 @@ impl Custodian {
         self.transact(|txn, _| {
             // Staging is independent of custody: a replacement can be waiting alongside a
             // held generation, even on a retry of an end already recorded for that generation.
-            let staged = txn.pending(&handle).is_some();
+            let deliveries = &mut txn.issuance_mut().deliveries;
+            let before = deliveries.len();
+            deliveries.retain(|_, row| row.policy.handle != handle);
+            let staged = before != deliveries.len() || txn.pending(&handle).is_some();
             if staged {
                 txn.remove_pending(handle);
             }

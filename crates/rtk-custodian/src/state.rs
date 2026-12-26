@@ -469,6 +469,8 @@ pub(crate) struct OpenRelease {
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct IssuanceState {
     pub book: rtk_secrets::issuance::IssuanceBook,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub deliveries: BTreeMap<[u8; 32], crate::delivery::Delivery>,
     pub pending: BTreeMap<SecretHandleId, IssuedSecret>,
 }
 #[derive(Clone, Serialize, Deserialize)]
