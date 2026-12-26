@@ -2905,12 +2905,23 @@ where
                     .store(origin.probationary, Ordering::Release);
                 return Ok(session.clone());
             }
-            // Only a session's own route can replace it. A distinct live session
-            // on an unrelated link still goes through the hub's duplicate check.
-            if existing.peers.contains(&peer) || session.expires <= shared.now() {
-                session.closer.close(Outcome::TimedOut);
-                proxied.remove(&device);
+            // The home serializes its own sessions. Its next request can arrive
+            // over another pinned route before the old route detects the loss.
+            // Only identical authenticated bindings may cross routes.
+            let same = session.caller.certificate == origin.certificate
+                && session.caller.credential == origin.credential;
+            if !same && !existing.peers.contains(&peer)
+                && session.expires > shared.now() && session.closer.reason().is_none()
+            {
+                return Err(BrokerError::refused(Outcome::NotAdmitted));
             }
+            if existing.home != home {
+                for old_peer in &existing.peers {
+                    federation.left(*old_peer, device, existing.home);
+                }
+            }
+            session.closer.close(Outcome::TimedOut);
+            proxied.remove(&device);
         }
     }
     for authority in &origin.authorities {
