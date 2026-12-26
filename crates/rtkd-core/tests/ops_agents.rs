@@ -753,6 +753,84 @@ impl Harness<'_> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_start_remembers_acknowledged_notices_and_counts_every_omission() {
+    let mut w = World::new().await;
+    w.start("[agent]\nwake_tier = \"B\"\nwake = \"normal\"\n", None)
+        .await;
+    let dir = w.file("codex");
+    std::fs::create_dir(&dir).unwrap();
+    assert!(
+        w.cli(&[
+            "--json",
+            "adapter",
+            "hooks",
+            "install",
+            "codex",
+            "--directory",
+            dir.to_str().unwrap()
+        ])
+        .status()
+        .unwrap()
+        .success()
+    );
+    let agent = Harness {
+        world: &w,
+        settings: dir.join("hooks.json"),
+    };
+    assert_eq!(agent.context("SessionStart"), None);
+    let endpoint = w.sender.endpoint();
+    let thread = endpoint.space_info(w.space).await.unwrap().main_thread;
+    let expiry = endpoint
+        .now()
+        .saturating_add(rtk_types::DurationMs::from_hours(1));
+    for i in 1..=65 {
+        let id = endpoint
+            .post_notice(
+                w.space,
+                thread,
+                format!("maintenance-{i}"),
+                "build".into(),
+                expiry,
+            )
+            .await
+            .unwrap();
+        w.sender
+            .sequencer()
+            .await
+            .unwrap()
+            .wait_accepted(id, governance::WAIT)
+            .await
+            .unwrap();
+        let message = endpoint.sent_ref(id).await.unwrap();
+        until(async || !w.not_arrived(message).await).await;
+        completed_or_queued(&w, message).await;
+        if i == 1 {
+            assert_eq!(agent.context("UserPromptSubmit"), None);
+            assert_eq!(agent.fire("Stop", json!({})), (Some(0), String::new()));
+            assert!(
+                agent
+                    .context("SessionStart")
+                    .unwrap()
+                    .contains("build: maintenance-1")
+            );
+        }
+    }
+    let text = agent.context("SessionStart").unwrap();
+    let notices = text
+        .split_once("Active notices:\n")
+        .unwrap()
+        .1
+        .split_once("Followed registers:")
+        .unwrap()
+        .0;
+    let shown = notices.matches("build: maintenance-").count();
+    assert!(
+        shown > 0 && notices.contains(&format!("- {} more, not shown for length", 65 - shown)),
+        "{text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn installed_hooks_brief_a_running_agent_at_its_turn_boundaries() {
     let mut w = World::new().await;
     w.start("[agent]\nwake_tier = \"B\"\nwake = \"normal\"\n", None)

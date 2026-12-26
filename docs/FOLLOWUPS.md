@@ -623,9 +623,10 @@ The daemon creates, lists, opens, revokes and explains handles (L0), snapshots a
 
 ## Gateway and delegates
 
+- **An inbox with many scattered waits can pause** (§17.4). The gateway keeps each reader’s cursor within 2,000 characters, reserving room for partial renewals. If the next withheld position would exceed that budget, polling and SSE stop before it. Keep the returned cursor and retry. The operator’s `closed` explanation reports observed stops for the space. A restart clears that diagnostic, while readers retain their positions.
+
 - **A header-only assistant may claim a request** (reading of PRD §13.5 against §17.4). §13.5 closes every right to act, and §17.4 has such an agent claim and return a result. A gateway's credential may carry `claim` and no other (`gateway_bearer_allowed` in `rtk-policy`).
 - **A gateway's credential lasts an hour at most** (PRD §3.9). The operator creates the next one. The PRD has no renewal.
-- **One absent author can hold up a delegate's `inbox`** (PRD §17.4; [when](../crates/rtk-gateway/README.md)). If an author's daemon has been away for more than an hour, a delegate that has not read their last message yet gets nobody's later messages until they are back. To do: put off that single message for at most 24 hours, as webhooks do.
 - **A gateway goes on taking in requests for work** after the last delegate that may claim them has ended. To do: a record of who may claim, so that it can stop.
 - **An assistant is examined only if it is named** (PRD §25 A1). Whoever leaves `assistant` out gets a credential for an agent that the gateway cannot tell from its own.
 - **A broker that lies can withhold a root rotation from a gateway that is in no space** (PRD §18.6). It keeps the old root and is told nothing. An honest server that was left on the old root refuses its members and says so in its log, and `rtk up` says that the server may be behind.

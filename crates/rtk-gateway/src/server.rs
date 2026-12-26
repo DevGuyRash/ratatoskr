@@ -1,4 +1,5 @@
 //! Bounded TLS REST, long-poll/SSE, MCP and A2A surfaces over the public SDK.
+use crate::cursor::{InboxCursor, PAGE_SIZE};
 use crate::{AuthStore, Authenticated, Declaration, Error, Result};
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
@@ -9,7 +10,9 @@ use rtk_sdk::services::{
     api::{self, OperationId, dto},
     env::Clock,
     net,
-    types::{DurationMs, HasOutcome, Outcome, PrincipalId, RequestId, Seq, ThreadId, WakeLevel},
+    types::{
+        DurationMs, HasOutcome, Outcome, PrincipalId, RequestId, Seq, SpaceId, ThreadId, WakeLevel,
+    },
 };
 use rtk_sdk::{BrokerClient, Endpoint};
 use std::{convert::Infallible, sync::Arc, time::Duration};
@@ -21,6 +24,7 @@ pub(crate) type Body = UnsyncBoxBody<Bytes, Infallible>;
 const MAX_CONNECTIONS: usize = 128;
 const RESPONSE_WAIT: Duration = Duration::from_secs(30);
 const MAX_BODY: usize = 2 * 1024 * 1024;
+
 /// What this gateway carries out for a delegate that calls tools (§17.4). Everything else answers
 /// `unsupported-for-reach-class`, so an agent is not offered it.
 const OPERATIONS: [OperationId; 6] = [
@@ -51,6 +55,8 @@ pub struct Gateway {
     /// What this gateway is telling the members of each space about itself. Held while a delegate
     /// is announced and registered, so that no list without it goes out in between.
     pub(crate) declarations: crate::inventory::Declarations,
+    /// Operator diagnostics only. No reader depends on this state to resume.
+    pub(crate) cursor_stops: tokio::sync::Mutex<std::collections::BTreeSet<SpaceId>>,
     /// Wakes the upkeep when the members have something new to be told.
     pub(crate) changed: tokio::sync::Notify,
 }
@@ -92,6 +98,7 @@ impl Gateway {
             pool,
             observer,
             declarations: Default::default(),
+            cursor_stops: Default::default(),
             changed: Default::default(),
             links: Default::default(),
         };
@@ -591,46 +598,69 @@ impl Gateway {
         if args.page.space.is_some_and(|s| s != registration.space) {
             return Err(Outcome::NotFound.into());
         }
-        let after = args
-            .page
-            .cursor
-            .as_deref()
-            .map(|c| c.parse::<u64>().map(Seq))
-            .transpose()
-            .map_err(|_| Error::from(Outcome::Malformed))?
-            .unwrap_or(Seq(0));
+        let mut cursor = InboxCursor::parse(args.page.cursor.as_deref())?;
+        let limit = (args.page.limit as usize).min(PAGE_SIZE);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(args.wait.as_millis());
         let mut changes = self.endpoint.changes();
+        let mut blocked = None;
         loop {
             let endpoint = self.endpoint.delegate(auth.context(random_request())?);
-            let (references, mut next) = endpoint
-                .read_page(
-                    registration.space,
-                    registration.threads.clone(),
-                    after,
-                    args.page.limit.min(128) as usize,
-                    args.mentioned,
-                    args.replied_to,
-                )
-                .await?;
+            let after = cursor.after;
+            let page = async |position, count| {
+                endpoint
+                    .read_page(
+                        registration.space,
+                        registration.threads.clone(),
+                        position,
+                        count,
+                        args.mentioned,
+                        args.replied_to,
+                    )
+                    .await
+            };
+            let (references, next) = page(after, limit).await?;
             let mut messages = Vec::new();
-            let mut consumed = after;
-            let mut awaited = None;
-            // Leave room for the response envelope and cursor. A bounded reference page
-            // must also stay within the public API's byte bound after JSON expansion.
             let mut bytes_left = dto::MAX_JSON_BYTES - 4096;
             let recipients = self.disclosure(&registration.services).await?;
-            for reference in references {
-                let mut read = endpoint.prepare_read(reference, recipients.clone()).await;
-                // Its author's `allow` ran out and is renewed when their daemon is back. A cursor past
-                // the message would lose it for good, so the page ends before it.
-                let lapsed =
-                    matches!(&read, Err(e) if e.outcome() == Outcome::PolicyStaleSyncRequired);
-                if lapsed {
-                    if endpoint.awaits_author(reference).await? {
-                        next = consumed;
-                        awaited = Some(reference);
+            // Rotate a bounded batch. Even a backlog of absent authors leaves a
+            // full scan page for new mail. Read-only probes don't wake other polls.
+            let (batch, more_batches) = cursor.retries();
+            let mut retries = batch.into_iter();
+            let mut fresh = references.into_iter();
+            while messages.len() < limit {
+                let reference = if let Some(seq) = retries.next() {
+                    cursor.tried = seq;
+                    let (held, _) = page(Seq(seq.0 - 1), 1).await?;
+                    let Some(reference) = held.into_iter().find(|r| r.seq == seq) else {
+                        cursor.remove(seq);
+                        continue;
+                    };
+                    reference
+                } else if let Some(reference) = fresh.next() {
+                    reference
+                } else {
+                    cursor.after = next;
+                    break;
+                };
+                // A failed prepare_read also wakes long polls. Probe known
+                // waits first so a full cursor can sleep until something changes.
+                if (reference.seq <= after || blocked == Some(reference.seq))
+                    && endpoint.awaits_author(reference).await?
+                {
+                    if reference.seq > after && !cursor.hold(reference.seq) {
                         break;
+                    }
+                    continue;
+                }
+                let mut read = endpoint.prepare_read(reference, recipients.clone()).await;
+                if matches!(&read, Err(e) if e.outcome() == Outcome::PolicyStaleSyncRequired) {
+                    if endpoint.awaits_author(reference).await? {
+                        if reference.seq > after && !cursor.hold(reference.seq) {
+                            self.cursor_stops.lock().await.insert(registration.space);
+                            blocked = Some(reference.seq);
+                            break;
+                        }
+                        continue;
                     }
                     // Nobody is waited for, or the renewal came just now.
                     read = endpoint.prepare_read(reference, recipients.clone()).await;
@@ -646,7 +676,6 @@ impl Gateway {
                             if messages.is_empty() {
                                 return Err(Outcome::Overloaded.into());
                             }
-                            next = consumed;
                             break;
                         }
                         bytes_left -= size;
@@ -662,35 +691,27 @@ impl Gateway {
                         ) => {}
                     Err(e) => return Err(e.into()),
                 }
-                consumed = reference.seq;
+                cursor.remove(reference.seq);
+                cursor.after = cursor.after.max(reference.seq);
             }
             if !messages.is_empty()
-                || next > after
+                || cursor.after > after
                 || args.wait == DurationMs::ZERO
                 || tokio::time::Instant::now() >= deadline
             {
                 return Ok(dto::InboxPage {
                     messages,
-                    next_cursor: Some(next.0.to_string()),
+                    next_cursor: Some(cursor.encode()),
                 });
             }
-            let Some(reference) = awaited else {
-                let _ = tokio::time::timeout_at(deadline, changes.changed()).await;
-                continue;
+            // A new message and a renewal both wake the poll. With more than
+            // one batch, revisit the next batch even without a fresh notification.
+            let wake = if more_batches {
+                deadline.min(tokio::time::Instant::now() + Duration::from_millis(250))
+            } else {
+                deadline
             };
-            // The read above counts as a change itself, and so does another delegate's. Reading again
-            // for each of them would never rest, so this asks without reading.
-            loop {
-                changes.mark_unchanged();
-                if !endpoint.awaits_author(reference).await?
-                    || !matches!(
-                        tokio::time::timeout_at(deadline, changes.changed()).await,
-                        Ok(Ok(()))
-                    )
-                {
-                    break;
-                }
-            }
+            let _ = tokio::time::timeout_at(wake, changes.changed()).await;
         }
     }
     async fn stream(
