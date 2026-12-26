@@ -514,3 +514,151 @@ async fn an_archived_message_names_the_delegate_that_wrote_it() {
         close_broker_client(client).await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn timed_key_disappears_on_both_devices_without_losing_text_or_sibling() {
+    use rtk_sdk::BlobTransport;
+    use rtk_types::{HasOutcome, Outcome};
+
+    let world = World::start(DurationMs::from_hours(12)).await;
+    let clock = &world.clock;
+    let [alice, bob] = world.members(7381).await;
+    let a = world.deployment.client(&alice).await;
+    let b = world.deployment.client(&bob).await;
+    let space = world.space((&alice, &a), &[&bob]).await;
+    world.join((&alice, &a), (&bob, &b), space).await;
+    alice
+        .endpoint
+        .acknowledge_membership(space, None)
+        .await
+        .unwrap();
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let mut compose = Compose::new(
+        space,
+        thread,
+        Payload::Text(TextPayload {
+            text: "keep this note".into(),
+            supersedes: None,
+        }),
+    );
+    let deadline = clock.now().saturating_add(DurationMs::from_secs(5));
+    let mut conflict = Compose::new(space, thread, compose.payload.clone());
+    conflict.retention = RetentionClass::new(DurationMs::from_secs(10), Some(WEEK));
+    let too_soon = alice
+        .endpoint
+        .prepare_attachment(
+            space,
+            std::io::Cursor::new(vec![1]),
+            "early".into(),
+            "text/plain".into(),
+            1,
+            a.as_ref(),
+        )
+        .await
+        .unwrap();
+    conflict
+        .attachments
+        .push(too_soon.expire_at(deadline, &a).await.unwrap());
+    assert_eq!(
+        alice.endpoint.send(conflict).await.unwrap_err().outcome(),
+        Outcome::BurnConflictsRetentionFloor
+    );
+    for (name, data) in [("first", b"brief"), ("second", b"other")] {
+        let file = alice
+            .endpoint
+            .prepare_attachment(
+                space,
+                std::io::Cursor::new(data.to_vec()),
+                name.into(),
+                "text/plain".into(),
+                5,
+                a.as_ref(),
+            )
+            .await
+            .unwrap();
+        compose.attachments.push(if name == "first" {
+            file.expire_at(deadline, &a).await.unwrap()
+        } else {
+            file
+        });
+    }
+    let hash = compose.attachments[0].info().ciphertext_hash;
+    let id = alice.endpoint.send(compose).await.unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.inbox_entry(message).await.unwrap().is_some()
+    })
+    .await;
+    // The custodian must pass over this entire signed body and still archive the next.
+    say((&alice, &a), space, "archive this", |_| {}).await;
+    archived(&bob, space, 1).await;
+    assert_eq!(texts(&bob, space).await, ["archive this"]);
+    clock.advance(DurationMs::from_millis(4999));
+    let (range, _) = bob
+        .endpoint
+        .read_attachment_range(message, 0, 0, 5, b.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(range.as_slice(), b"brief");
+    let copy = bob
+        .endpoint
+        .copy_stored_attachment(
+            message,
+            0,
+            space,
+            "other".into(),
+            "text/plain".into(),
+            5,
+            b.as_ref(),
+        )
+        .await;
+    assert_eq!(copy.err().unwrap().outcome(), Outcome::PolicyDenied);
+
+    clock.advance(DurationMs::from_millis(1));
+    assert_eq!(
+        b.get(space, hash, 0).await.unwrap_err().outcome(),
+        Outcome::NotFound
+    );
+    for (member, client) in [(&alice, a.as_ref()), (&bob, b.as_ref())] {
+        let view = member.endpoint.body(message).await.unwrap();
+        assert!(matches!(view.payload, Payload::Text(ref t) if t.text == "keep this note"));
+        assert_eq!(view.attachments.len(), 2);
+        assert_eq!(view.attachments[0].expires_at, Some(deadline));
+        assert!(view.attachments[0].erased);
+        assert!(!view.attachments[1].erased);
+        assert_eq!(
+            member
+                .endpoint
+                .read_attachment_range(message, 0, 0, 5, client)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::TargetBurned
+        );
+        assert_eq!(
+            member
+                .endpoint
+                .read_attachment(message, 0, 5, client)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::TargetBurned
+        );
+        assert_eq!(
+            member
+                .endpoint
+                .read_attachment(message, 1, 5, client)
+                .await
+                .unwrap()
+                .as_slice(),
+            b"other"
+        );
+    }
+    let dispatched = bob.endpoint.dispatch(message).await.unwrap();
+    assert!(
+        matches!(dispatched.message_value.payload(), rtk_proto::DispatchPayload::Content(Payload::Text(t)) if t.text == "keep this note")
+    );
+    close_broker_client(a).await;
+    close_broker_client(b).await;
+}

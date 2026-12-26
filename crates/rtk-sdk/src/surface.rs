@@ -185,6 +185,8 @@ impl Endpoint {
                 .into_iter()
                 .enumerate()
                 .map(|(index, attachment)| dto::AttachmentInfo {
+                    expires_at: None,
+                    erased: false,
                     index: u32::try_from(index).unwrap_or(u32::MAX),
                     name: attachment.name,
                     media_type: attachment.media_type,
@@ -433,6 +435,8 @@ fn attachments(held: Vec<crate::AttachmentInfo>) -> Vec<dto::AttachmentInfo> {
     held.into_iter()
         .enumerate()
         .map(|(index, attachment)| dto::AttachmentInfo {
+            expires_at: attachment.expires_at,
+            erased: attachment.erased,
             index: u32::try_from(index).unwrap_or(u32::MAX),
             name: attachment.name,
             media_type: attachment.media_type,

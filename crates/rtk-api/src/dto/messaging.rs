@@ -313,6 +313,9 @@ pub enum DmRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AttachmentInput {
+    /// Additional absolute deadline for a message attachment (§8.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Timestamp>,
     pub name: String,
     pub media_type: String,
     pub source: AttachmentSource,
@@ -575,6 +578,11 @@ pub struct SendResult {
 /// Attachment metadata; content is read by message reference and index.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AttachmentInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Timestamp>,
+    /// This endpoint has erased the key. No assertion about any other copy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub erased: bool,
     pub index: u32,
     pub name: String,
     pub media_type: String,

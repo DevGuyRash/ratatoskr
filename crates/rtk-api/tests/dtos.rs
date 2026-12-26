@@ -70,6 +70,7 @@ fn messaging_references_attachments_and_domain_requests_round_trip() {
     ] {
         let mut request = base.clone();
         request.attachments.push(AttachmentInput {
+            expires_at: Some(Timestamp::from_millis(12000)),
             name: "report.txt".into(),
             media_type: "text/plain".into(),
             source,

@@ -847,6 +847,12 @@ async fn paste(
             "a passphrase proposal is not a decryption factor; use the private passphrase handoff",
         ));
     }
+    if input.content.expires_at.is_some() {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "use the paste expiry",
+        ));
+    }
     const LIMIT: u64 = 700 * 1024;
     let intent = rtk_proto::tagged_digest(
         "ratatoskr.daemon.paste-intent/1",

@@ -178,7 +178,12 @@ pub(crate) fn held_opened(
     held: &MessageRecord,
 ) -> Result<(Zeroizing<Vec<u8>>, SealedBody)> {
     let bytes = held_plaintext(tx, held)?;
-    if crate::burn::redacted(tx, held.reference())? {
+    if crate::burn::redacted(tx, held.reference())?
+        || tx.exists(
+            crate::attachment::ERASED,
+            &seq_key(held.reference().space, held.reference().seq),
+        )?
+    {
         return Err(Outcome::TargetBurned.into());
     }
     let body = crate::store::stored_body(&bytes)?;
@@ -2581,6 +2586,25 @@ fn foreign_delivery(
             if name == space::ADMISSION_CONTROL);
     let at = annotation.statement.delivered_at;
     let judged = at_time(ctx, at, |ctx| {
+        if opened.body().has_timed_attachments() {
+            if clear {
+                return Err(Rejection::Step(3, Outcome::PolicyDenied));
+            }
+            let envelope =
+                crate::space_management::message_envelope(ctx.tx, record, &header.statement)
+                    .map_err(at_step(3))?;
+            for at in opened
+                .body()
+                .attachments
+                .iter()
+                .filter_map(|a| a.expires_at)
+            {
+                // A delayed draft can arrive with only the attachment marker left.
+                let sent = opened.annotation().statement.delivered_at;
+                crate::attachment::check_deadline(record, &envelope, at.max(sent), sent)
+                    .map_err(at_step(3))?;
+            }
+        }
         judge_item(ctx, record, opened, &sender, Boundary::Dispatch)
     });
     let validated = match judged.and_then(|judged| apply_consent(ctx, record, &sender, judged)) {

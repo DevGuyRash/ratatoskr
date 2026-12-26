@@ -819,6 +819,9 @@ impl ExternalSystem for ReportSystem {
                 // read, and opened against the commitment it was validated under, as the
                 // storage returns it.
                 let (_, body) = crate::receive::held_opened(ctx.tx, &held)?;
+                if body.has_timed_attachments() {
+                    return Err(Outcome::PolicyDenied.into());
+                }
                 let recipient = &recipient.statement;
                 let policy = ReportPolicy {
                     enabled: true,

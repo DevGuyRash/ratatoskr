@@ -175,6 +175,11 @@ async fn preflight_endpoint(
     let (preview, evaluated) = endpoint
         .preview_message(
             rtk_sdk::SendPreviewInput {
+                attachment_deadlines: send
+                    .attachments
+                    .iter()
+                    .filter_map(|a| a.expires_at)
+                    .collect(),
                 space: send.space,
                 thread: send.thread,
                 wake: send.wake,
