@@ -645,10 +645,16 @@ pub async fn journey(report: &mut Report) {
     );
     // Slack ends a connection after some hours, and the next one is at another host.
     platform.fake.disconnect(false);
+    // What is said before that can still come over the old connection.
+    eventually("the next connection", || {
+        let connections = platform.fake.sessions().0;
+        (connections == 2)
+            .then_some(())
+            .ok_or(connections.to_string())
+    });
     let next = "hello over the next connection";
     platform.fake.slack_says("U0ANN", next, false);
     hears(next);
-    assert_eq!(platform.fake.sessions().0, 2);
     report.step("what somebody writes in the channel reaches the space as what its bridge asserts of them, once the operator configured the token that Slack's socket needs");
 
     // ---- Only root says which spaces the bridge serves ----
