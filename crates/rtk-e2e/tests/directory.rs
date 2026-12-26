@@ -186,6 +186,30 @@ async fn a_name_lists_nobody_and_a_controller_lists_edits_and_unlists() {
     )
     .await;
 
+    // A null class is a change, governed by the same hourly limit as a new value.
+    for field in ["wake_tier", "declared_reach", "declared_enforcement"] {
+        refused(
+            &daemon,
+            &["directory", "edit"],
+            json!({"card": {(field): null}}),
+            Outcome::Overloaded,
+        )
+        .await;
+    }
+
+    let cleared: ListingView = rtk(
+        &daemon,
+        &["directory", "edit"],
+        json!({"card":{"declared_disclosure":null}}),
+    )
+    .await;
+    assert_eq!(cleared.visibility, Discoverability::Listed);
+    let public = search(&daemon, "rust and go").await;
+    assert_eq!(public.len(), 1);
+    assert_eq!(public[0].availability, Some(availability));
+    assert!(public[0].label.is_none() && public[0].egress.is_none());
+    assert!(public[0].label_history.is_empty());
+
     let hidden: ListingView = rtk(&daemon, &["directory", "unlist"], json!({})).await;
     assert_eq!(hidden.visibility, Discoverability::Private);
     assert_eq!(search(&daemon, "").await, vec![]);
@@ -198,7 +222,11 @@ async fn a_name_lists_nobody_and_a_controller_lists_edits_and_unlists() {
     );
     let again: ListingView = rtk(&daemon, &["directory", "list"], json!({})).await;
     assert_eq!(again.visibility, Discoverability::Listed);
-    assert_eq!(search(&daemon, "ada").await.len(), 1);
+    let public = search(&daemon, "ada").await;
+    assert_eq!(public.len(), 1);
+    assert_eq!(public[0].availability, Some(availability));
+    assert!(public[0].label.is_none() && public[0].egress.is_none());
+    assert!(public[0].label_history.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
