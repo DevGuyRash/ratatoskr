@@ -36,10 +36,10 @@ impl User {
             std::fs::Permissions::from_mode(0o700),
         )
         .unwrap();
-        // A release carries no debug information, and with it this build is over a package's limit.
+        // A release carries no debug information. With it or the symbols this build is over a package's limit.
         let rtkd = home.path().join("rtkd");
         let stripped = Command::new("strip")
-            .arg("--strip-debug")
+            .arg("--strip-all")
             .arg("-o")
             .arg(&rtkd)
             .arg(rtk_testkit::bin_path("rtkd", "rtkd"))

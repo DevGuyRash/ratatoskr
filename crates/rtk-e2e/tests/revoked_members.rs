@@ -1,6 +1,6 @@
 //! A revocation takes its device out of every space (PRD §4.7), with the shipped programs alone. A
-//! member that may remove the device does it by itself, whoever revoked it and from where. Only then
-//! can somebody join who never met the revoked member (§4.3).
+//! member's daemon removes the device by itself, whoever revoked it and from where, also where that
+//! member may remove nobody else. Only then can somebody join who never met the revoked member (§4.3).
 #![cfg(target_os = "linux")]
 #[path = "support/org_daemons.rs"]
 mod org_daemons;
@@ -305,7 +305,7 @@ async fn an_expelled_member_is_removed_once_where_two_may_do_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_revoked_member_stays_and_is_named_until_somebody_who_may_remove_it_is_back() {
+async fn a_revoked_member_is_taken_out_while_everybody_who_administers_the_space_is_away() {
     // Alice runs the organization and its broker and is not in the space.
     let alice = Daemon::start_person().await;
     done(&alice, &["up"]).await;
@@ -318,25 +318,12 @@ async fn a_revoked_member_stays_and_is_named_until_somebody_who_may_remove_it_is
     drop(bob.process.take());
 
     expel(&alice, carol_up.principal).await;
-    let leaving = eventually("Dave's daemon says who has to leave", async || {
-        let view = view(&dave, space).await;
-        match view.leaving.as_slice() {
-            [member] => Ok(*member),
-            _ => Err::<_, Value>(json!(view)),
-        }
-    })
-    .await;
-    assert_eq!(leaving.principal, carol_up.principal);
-    assert_eq!(leaving.device, carol_up.device);
-    assert_eq!(leaving.reason, RevokedReason::Expelled);
-    // Dave may not remove anybody, so his daemon does not try.
-    tokio::time::sleep(Duration::from_secs(70)).await;
-    assert!(roster(&dave, space).await.1.contains(&carol_up.device));
+    // Dave may remove nobody who was not revoked.
+    removed(&dave, space, carol_up.device).await;
+    assert!(view(&dave, space).await.leaving.is_empty());
 
     bob.restart().await;
     attach(&bob, &endpoint).await;
     removed(&bob, space, carol_up.device).await;
-    removed(&dave, space, carol_up.device).await;
-    assert!(view(&dave, space).await.leaving.is_empty());
     a_stranger_joins(&alice, &bob, space).await;
 }
