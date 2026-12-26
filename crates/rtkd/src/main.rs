@@ -754,7 +754,8 @@ struct InstallArgs {
     /// A service's remote broker and its pinned trust.
     #[arg(long = "broker", value_name = "SERVICE=FILE")]
     brokers: Vec<String>,
-    /// The key-transparency trust of the organization a service enrolls in with `rtk enroll`.
+    /// The key-transparency log a service's remote broker hosts. Name it with every `--broker`: a
+    /// service without it can be introduced to nobody there.
     #[arg(long = "kt-trust", value_name = "SERVICE=FILE")]
     kt_trust: Vec<String>,
     /// The partner organizations a service trusts, as `rtkd org-root partners` signed them.
@@ -2300,9 +2301,14 @@ async fn run(
                     }
                     pause = (pause * 2).min(std::time::Duration::from_secs(60));
                 }
-                context.agents.attach().await;
             })
         });
+        let attached_agents = tokio::spawn(
+            context
+                .agents
+                .clone()
+                .keep_attached(context.lifecycle.shutdown.clone()),
+        );
         // Keep the principal's identity journal current and publish its state in KT.
         let maintenance = context.endpoint.clone().map(|runtime| {
             tokio::spawn(rtkd_core::identity::run_maintenance(
@@ -2481,6 +2487,7 @@ async fn run(
         let _ = archives.await;
         let _ = reminders.await;
         let _ = secrets.await;
+        let _ = attached_agents.await;
         if let Some(maintenance) = maintenance {
             let _ = maintenance.await;
         }
