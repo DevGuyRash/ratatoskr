@@ -95,6 +95,32 @@ fn direct_and_bridged_pair_quorums_exclude_bridge_alone() {
     };
     assert!(verify_succession(&statement, &votes[2..], &policy).is_err());
     verify_succession(&statement, &votes[..2], &policy).unwrap();
+    assert!(verify_succession(&statement, &votes[..1], &policy).is_err());
+    assert!(verify_succession(&statement, &votes[1..], &policy).is_err());
+
+    policy.quorum = SuccessionQuorum::Bridged {
+        counterpart: p(1),
+        represented: None,
+        bridge: p(3),
+    };
+    verify_succession(&statement, &votes[..1], &policy).unwrap();
+    assert!(verify_succession(&statement, &votes[2..], &policy).is_err());
+
+    // No two of the three roles may collapse to the same voter, even
+    // when every available device signed the same checkpoint.
+    for (counterpart, represented) in [(1, 1), (1, 3), (3, 2)] {
+        policy.quorum = SuccessionQuorum::Bridged {
+            counterpart: p(counterpart),
+            represented: Some(p(represented)),
+            bridge: p(3),
+        };
+        assert_eq!(
+            verify_succession(&statement, &votes, &policy)
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyDenied
+        );
+    }
 }
 #[test]
 fn post_anchor_and_equivocation_decisions_preserve_evidence_and_stop_minority() {
