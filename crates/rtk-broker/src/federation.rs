@@ -38,6 +38,9 @@
 //!   its own (§18.6), and relays it to its other peers along the same route rules, so a
 //!   sequencer behind a forwarding broker gets it too. A link coming up carries every revocation
 //!   the broker holds for the orgs the peer does not speak for.
+//!   Space-scoped secret ends instead use signed member notices on that
+//!   same priority lane. They replay by member cursor before ordinary
+//!   items, without giving a nonmember peer a copy of the journal.
 //! - **Handles.** A handle of a domain a peer hosts resolves through that peer's KT, by exact
 //!   match, and an unknown name gets the same not-found as any other (§18.1, §13.9).
 //! - **Introductions.** A sender's requests about an introduction to a principal of a peer's org go
@@ -444,6 +447,21 @@ struct Link {
     reset: tokio_util::sync::CancellationToken,
 }
 
+impl Link {
+    // Only sequencer notices go ahead. A request is still subject to
+    // session ordering and the space actor's authorization and rate limit.
+    fn lane(&self, message: &PeerMessage) -> &mpsc::Sender<PeerMessage> {
+        if let PeerMessage::Deliver { frame, .. } = message
+            && frame.is::<crate::wire::NoticeDeliver>()
+            && let Ok(notice) = frame.open::<crate::wire::NoticeDeliver>()
+            && matches!(notice.notice, crate::wire::Notice::SecretRevoked(_))
+        {
+            return &self.priority;
+        }
+        &self.normal
+    }
+}
+
 #[derive(Default)]
 struct LinkReady {
     incoming: std::sync::atomic::AtomicBool,
@@ -490,11 +508,26 @@ fn has_room(homes: &mut HashMap<DeviceId, Homes>) -> bool {
     homes.len() < RELAYS
 }
 
-/// A proxied session here and the device's home session it serves.
-#[derive(Clone)]
+type Urgent = (crate::wire::Recipient, Arc<crate::hub::LiveItem>);
+
+/// One subscription per device, even when its home session reaches us over several links.
 struct Proxied {
+    ends: mpsc::Sender<Urgent>,
+    peers: BTreeSet<BrokerId>,
     home: SessionId,
     session: Arc<Session>,
+}
+
+impl Proxied {
+    /// Keep serving while another route to the same home session remains.
+    fn disconnect(&mut self, peer: BrokerId) -> bool {
+        self.peers.remove(&peer);
+        if self.peers.is_empty() {
+            self.session.closer.close(Outcome::TargetUnavailable);
+            return false;
+        }
+        true
+    }
 }
 
 /// A device whose requests this broker relays toward a sequencer: the broker they came from
@@ -561,8 +594,8 @@ pub(crate) struct Federation {
     routes: Mutex<HashMap<SpaceId, (BrokerId, u8)>>,
     /// The devices whose requests this broker relays, by the next broker toward the sequencer.
     relayed: Mutex<HashMap<(BrokerId, DeviceId), Relay>>,
-    /// Proxied sessions of peer-homed devices, by peer and device.
-    proxied: Mutex<HashMap<(BrokerId, DeviceId), Proxied>>,
+    /// Proxied sessions of peer-homed devices.
+    proxied: Mutex<HashMap<DeviceId, Proxied>>,
     /// The home sessions of peers' devices, for as long as the link is up. At most [`RELAYS`] devices of each peer.
     homes: Mutex<HashMap<BrokerId, HashMap<DeviceId, Homes>>>,
     /// Serializes proxied-session creation.
@@ -860,11 +893,29 @@ impl Federation {
         self.link(peer).is_some()
     }
 
-    /// Queue `message` for `peer` on its ordinary lane, waiting for room; false when there is
+    /// A busy delivery pump may already be waiting for room on the ordinary
+    /// lane. Offer the signed notice separately, with the same route ID.
+    /// The regular subscription retains it for cursor replay in all cases.
+    pub(crate) fn hurry_end(
+        &self,
+        recipient: crate::wire::Recipient,
+        session: SessionId,
+        item: &Arc<crate::hub::LiveItem>,
+    ) {
+        let proxied = self.proxied.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = proxied
+            .get(&recipient.device)
+            .filter(|p| p.session.id == session)
+        {
+            let _ = p.ends.try_send((recipient, item.clone()));
+        }
+    }
+
+    /// Queue `message` for `peer`, waiting for room; false when there is
     /// no link.
     async fn send(&self, peer: BrokerId, message: PeerMessage) -> bool {
         match self.link(peer) {
-            Some(link) => link.normal.send(message).await.is_ok(),
+            Some(link) => link.lane(&message).send(message).await.is_ok(),
             None => false,
         }
     }
@@ -2038,6 +2089,11 @@ where
             biased;
             () = reset.cancelled() => break,
             Some(message) = priority_rx.recv() => {
+                if matches!(message, PeerMessage::Deliver { .. })
+                    && shared.journals.require_not_fail_closed().is_err()
+                {
+                    continue;
+                }
                 if !send_or_reset(&mut wire, &message, &reset).await { break }
             }
             Some(message) = normal_rx.recv() => {
@@ -2101,20 +2157,11 @@ where
     for known in homes.into_iter().flatten() {
         known.1.over.cancel();
     }
-    let ended: Vec<Proxied> = {
-        let mut proxied = federation.proxied.lock().unwrap_or_else(|e| e.into_inner());
-        let keys: Vec<_> = proxied
-            .keys()
-            .filter(|(p, _)| *p == peer)
-            .copied()
-            .collect();
-        keys.into_iter()
-            .filter_map(|key| proxied.remove(&key))
-            .collect()
-    };
-    for proxied in ended {
-        proxied.session.closer.close(Outcome::TargetUnavailable);
-    }
+    federation
+        .proxied
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|_, entry| entry.disconnect(peer));
     let homed: Vec<(DeviceId, SessionId)> = federation
         .forwarded
         .lock()
@@ -2478,7 +2525,7 @@ where
                     let relayed = onward.is_some_and(|onward| {
                         federation
                             .link(relay.from)
-                            .is_some_and(|link| link.normal.try_send(onward).is_ok())
+                            .is_some_and(|link| link.lane(&onward).try_send(onward).is_ok())
                     });
                     if !relayed {
                         // The relay cannot keep up (or the route is spent): the pairing ends
@@ -2505,22 +2552,26 @@ where
             }
         }
         PeerMessage::Ended { device, session } => {
+            // Cancel lookups before draining relays. Registration checks this token under
+            // the same homes lock, so a late lookup cannot put the relay back.
+            federation.left(peer, device, session);
             // As a forwarding broker: the pairing ended on one side of a relay, so it ends on
             // the other.
             for other in federation.end_relays(peer, device, session) {
                 federation.notify(other, PeerMessage::Ended { device, session });
             }
+            if rtk_env::failpoint!(&format!("broker.relay_ended.{device}")).is_err() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
             // As the sequencer: the device's home session ended, and so does its proxied one.
-            federation.left(peer, device, session);
-            let proxied = {
+            {
                 let mut proxied = federation.proxied.lock().unwrap_or_else(|e| e.into_inner());
-                match proxied.get(&(peer, device)) {
-                    Some(entry) if entry.home == session => proxied.remove(&(peer, device)),
-                    _ => None,
+                if let Some(entry) = proxied.get_mut(&device)
+                    && entry.home == session
+                    && !entry.disconnect(peer)
+                {
+                    proxied.remove(&device);
                 }
-            };
-            if let Some(proxied) = proxied {
-                proxied.session.closer.close(Outcome::TargetUnavailable);
             }
             // As the home broker: the device's proxied session ended at the sequencer, so its
             // session here ends and the device resumes from its cursors.
@@ -2544,6 +2595,18 @@ where
                     ?peer,
                     "refused an authority event for an org the peer does not speak for"
                 );
+                return true;
+            }
+            // Never relay a space end offered as a principal broadcast.
+            // Only its sequencer can sign a notice, for members alone.
+            if matches!(
+                &*event,
+                AuthorityEvent::Revocation {
+                    target: rtk_proto::RevocationTarget::Secret { .. }
+                        | rtk_proto::RevocationTarget::SecretThrough { .. },
+                    ..
+                }
+            ) {
                 return true;
             }
             return authority
@@ -2842,32 +2905,38 @@ where
     if over.is_cancelled() {
         return Err(BrokerError::refused(Outcome::TargetUnavailable));
     }
-    let existing = federation
-        .proxied
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&(peer, device))
-        .cloned();
-    if let Some(existing) = existing {
-        if existing.home == home
-            && existing.session.closer.reason().is_none()
-            && existing.session.expires > shared.now()
-        {
-            existing
-                .session
-                .probationary
-                .store(origin.probationary, Ordering::Release);
-            return Ok(existing.session);
-        }
-        federation
-            .proxied
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&(peer, device));
-        existing.session.closer.close(Outcome::TimedOut);
-    }
     if !federation.speaks_for(peer, origin.credential.statement.org) {
         return Err(BrokerError::refused(Outcome::NotAdmitted));
+    }
+    {
+        let mut proxied = federation.proxied.lock().unwrap_or_else(|e| e.into_inner());
+        if over.is_cancelled() {
+            return Err(BrokerError::refused(Outcome::TargetUnavailable));
+        }
+        if let Some(existing) = proxied.get_mut(&device) {
+            let session = &existing.session;
+            if existing.home == home
+                && session.closer.reason().is_none()
+                && session.expires > shared.now()
+            {
+                if session.caller.certificate != origin.certificate
+                    || session.caller.credential != origin.credential
+                {
+                    return Err(BrokerError::refused(Outcome::NotAdmitted));
+                }
+                existing.peers.insert(peer);
+                session
+                    .probationary
+                    .store(origin.probationary, Ordering::Release);
+                return Ok(session.clone());
+            }
+            // Only a session's own route can replace it. A distinct live session
+            // on an unrelated link still goes through the hub's duplicate check.
+            if existing.peers.contains(&peer) || session.expires <= shared.now() {
+                session.closer.close(Outcome::TimedOut);
+                proxied.remove(&device);
+            }
+        }
     }
     for authority in &origin.authorities {
         shared.renew_authority(authority.clone()).await?;
@@ -2882,21 +2951,29 @@ where
             origin.probationary,
         )
         .await?;
+    let (ends, queue) = mpsc::channel(LANE);
     federation
         .proxied
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(
-            (peer, device),
+            device,
             Proxied {
+                ends,
+                peers: [peer].into(),
                 home,
                 session: session.clone(),
             },
         );
+    shared.tracker.spawn(urgent_ends(
+        shared.clone(),
+        federation.clone(),
+        session.clone(),
+        queue,
+    ));
     shared.tracker.spawn(pump(
         shared.clone(),
         federation.clone(),
-        peer,
         home,
         session.clone(),
     ));
@@ -2908,13 +2985,87 @@ where
     Ok(session)
 }
 
+/// Both paths use the same authenticated subscription, checks and delivery
+/// identity. A duplicate is dropped at the receiving link (§18.7).
+async fn send_delivery<P, J>(
+    shared: &Shared<P, J>,
+    federation: &Federation,
+    session: &Session,
+    frame: &Frame,
+) -> bool {
+    let device = session.caller.device;
+    let Ok(bytes) = frame.encode() else {
+        return false;
+    };
+    let route = Route::new(
+        federation.id,
+        message_id(
+            "ratatoskr.federation.deliver",
+            &[device.as_bytes(), session.id.as_bytes(), &bytes],
+        ),
+    );
+    let deliver = PeerMessage::Deliver {
+        route,
+        device,
+        frame: frame.clone(),
+    };
+    let peer = federation
+        .proxied
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&device)
+        .filter(|entry| entry.session.id == session.id)
+        .and_then(|entry| entry.peers.first().copied());
+    let Some(peer) = peer else { return false };
+    tokio::select! {
+        sent = federation.send(peer, deliver) => sent,
+        () = session.closer.closed() => false,
+        () = shared.cancel.cancelled() => false,
+    }
+}
+
+/// Bounded per live proxied session. Do not wait for the space actor inside
+/// its fan-out task. The ordinary pump may itself be waiting on a full link.
+async fn urgent_ends<P, J>(
+    shared: Arc<Shared<P, J>>,
+    federation: Arc<Federation>,
+    session: Arc<Session>,
+    mut queue: mpsc::Receiver<Urgent>,
+) where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    loop {
+        let (recipient, item) = tokio::select! {
+            next = queue.recv() => match next {
+                Some(next) => next,
+                None => break,
+            },
+            () = session.closer.closed() => break,
+            () = shared.cancel.cancelled() => break,
+        };
+        let Some(frame) = item.frame_for(recipient) else {
+            continue;
+        };
+        if session.current(&shared, false).await.is_err() {
+            continue;
+        }
+        let checked =
+            crate::session::delivery_allowed(&shared, item.space, vec![item.seq], recipient).await;
+        if matches!(checked,Ok(allowed) if allowed == [true])
+            && !send_delivery(&shared, &federation, &session, frame).await
+        {
+            break;
+        }
+    }
+}
+
 /// Send a proxied session's deliveries to the device's home broker, waiting when its link is
 /// busy (the session then lags and catches up by cursor, like any slow session). When the
 /// session ends on its own (it expired, or its store reads failed) the home broker hears of it.
 async fn pump<P, J>(
     shared: Arc<Shared<P, J>>,
     federation: Arc<Federation>,
-    peer: BrokerId,
     home: SessionId,
     session: Arc<Session>,
 ) where
@@ -2935,25 +3086,9 @@ async fn pump<P, J>(
             Err(_) => break true,
         };
         for frame in &frames {
-            let Ok(bytes) = frame.encode() else { continue };
-            let route = Route::new(
-                federation.id,
-                message_id(
-                    "ratatoskr.federation.deliver",
-                    &[device.as_bytes(), session.id.as_bytes(), &bytes],
-                ),
-            );
-            let deliver = PeerMessage::Deliver {
-                route,
-                device,
-                frame: frame.clone(),
-            };
-            let sent = tokio::select! {
-                sent = federation.send(peer, deliver) => sent,
-                () = session.closer.closed() => false,
-            };
+            let sent = send_delivery(&shared, &federation, &session, frame).await;
             if !sent {
-                break 'serve false;
+                break 'serve true;
             }
         }
         if !frames.is_empty() {
@@ -2972,24 +3107,28 @@ async fn pump<P, J>(
             () = shared.cancel.cancelled() => break false,
         }
     };
-    {
+    let ended = {
         let mut proxied = federation.proxied.lock().unwrap_or_else(|e| e.into_inner());
         if proxied
-            .get(&(peer, device))
+            .get(&device)
             .is_some_and(|entry| entry.session.id == session.id)
         {
-            proxied.remove(&(peer, device));
+            proxied.remove(&device)
+        } else {
+            None
         }
-    }
+    };
     session.closer.close(Outcome::TimedOut);
     federation.sessions.end(&shared, &session);
-    if on_its_own {
-        federation.notify(
-            peer,
-            PeerMessage::Ended {
-                device,
-                session: home,
-            },
-        );
+    if on_its_own && let Some(ended) = ended {
+        for peer in ended.peers {
+            federation.notify(
+                peer,
+                PeerMessage::Ended {
+                    device,
+                    session: home,
+                },
+            );
+        }
     }
 }

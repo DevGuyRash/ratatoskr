@@ -118,7 +118,7 @@ pub fn bin_path_with_features(package: &str, bin: &str, features: &[&str]) -> Pa
     } else {
         let saved = layout.profile_dir.join(format!(
             "{bin}-{}{}",
-            features.replace(',', "-"),
+            features.replace([',', '/'], "-"),
             std::env::consts::EXE_SUFFIX
         ));
         save_executable(&path, &saved);

@@ -2063,6 +2063,7 @@ pub(crate) struct Retired {
 /// What the session has read and applied. A fresh read may reconcile an
 /// earlier uncertain send, but never a send admitted after that read.
 pub(crate) struct Reading {
+    pub after: Option<SpaceId>,
     pub applied: std::collections::BTreeMap<SpaceId, Seq>,
     pub before_read: std::collections::BTreeMap<SpaceId, u64>,
     pub reserved: BTreeSet<OutboxId>,
@@ -2079,11 +2080,12 @@ pub(crate) struct Reading {
 /// withdrawn consent may be what was not read (§8.8). Everything else that has an order, burns,
 /// endings and this device's own statements included, has it within one space. Only the loss of
 /// the broker's record of this device itself holds every space (§4.6).
-pub(crate) fn sendable(
+fn sendable(
     ctx: &mut Ctx<'_>,
     limit: usize,
     working: &Working,
     session: Option<&Reading>,
+    mut select: impl FnMut(&mut Ctx<'_>, SpaceId, OutboxId) -> Result<bool>,
 ) -> Result<Vec<(OutboxId, SendMessage)>> {
     if crate::recovery_evidence::require_ready(ctx).is_err()
         || crate::contradiction::device_lost(ctx.tx)?
@@ -2092,7 +2094,11 @@ pub(crate) fn sendable(
     }
     let mut out = Vec::new();
     let rotating = crate::device_rotation::under_way(ctx.tx)?;
-    let spaces = space::all(ctx.tx)?;
+    let mut spaces = space::all(ctx.tx)?;
+    if let Some(after) = session.and_then(|r| r.after) {
+        let next = spaces.partition_point(|s| s.space <= after);
+        spaces.rotate_left(next);
+    }
     let mut unread = BTreeSet::new();
     if session.is_some() {
         unread.extend(crate::sequencer::waiting(ctx)?);
@@ -2211,6 +2217,9 @@ pub(crate) fn sendable(
             let Some(message) = for_release(ctx, entry)? else {
                 continue;
             };
+            if !select(ctx, space.space, id)? {
+                continue;
+            }
             out.push((id, message));
             if out.len() >= limit {
                 return Ok(out);
@@ -2411,7 +2420,7 @@ impl Endpoint {
             return Err(Outcome::Overloaded.into());
         }
         self.run(move |ctx| {
-            let batch = sendable(ctx, limit, &Working::default(), None)?;
+            let batch = sendable(ctx, limit, &Working::default(), None, |_, _, _| Ok(true))?;
             for (id, _) in &batch {
                 crate::transmission::exported(ctx.tx, *id)?;
             }
@@ -2426,7 +2435,6 @@ impl Endpoint {
     /// returns what it prepared with that fault. Only spaces with an applied read send.
     pub(crate) async fn prepare_sends(
         &self,
-        limit: usize,
         window: usize,
         pending: Vec<crate::transmission::Admission>,
         mut reading: Reading,
@@ -2449,7 +2457,7 @@ impl Endpoint {
                     reread: Vec::new(),
                 };
                 let mut slots = window;
-                for admission in pending {
+                for admission in &pending {
                     if retired.ids.contains(&admission.id) {
                         continue;
                     }
@@ -2465,18 +2473,50 @@ impl Endpoint {
                 for (space, _) in &retired.reread {
                     reading.applied.remove(space);
                 }
-                let candidates = sendable(ctx, limit, &at, Some(&reading))?
-                    .into_iter()
-                    .filter(|(id, _)| !reading.reserved.contains(id) || retired.ids.contains(id))
-                    .take(slots);
-                let mut ready = Vec::new();
-                for (id, message) in candidates {
-                    at.space(message.header.statement.space);
-                    at.entry(Some(id));
-                    if let Some(admission) = crate::transmission::admit(ctx, id)? {
-                        ready.push((admission, message));
+                // Leave one place for home even across several silent partners.
+                // A single partner can use half, leaving room for another as well.
+                let mut used = std::collections::BTreeMap::new();
+                let mut away = 0;
+                let partner = |space| crate::sequencer::partner(ctx.tx, space);
+                for admission in pending {
+                    if !retired.ids.contains(&admission.id)
+                        && let Some(peer) = partner(admission.space)?
+                    {
+                        *used
+                            .entry(rtk_proto::BrokerId::from_key(&peer.key))
+                            .or_insert(0usize) += 1;
+                        away += 1;
                     }
                 }
+                let mut admissions = Vec::new();
+                let ready = sendable(ctx, slots, &at, Some(&reading), |ctx, space, id| {
+                    if reading.reserved.contains(&id) && !retired.ids.contains(&id) {
+                        return Ok(false);
+                    }
+                    let count = crate::sequencer::partner(ctx.tx, space)?.map(|peer| {
+                        used.entry(rtk_proto::BrokerId::from_key(&peer.key))
+                            .or_default()
+                    });
+                    if count
+                        .as_deref()
+                        .is_some_and(|n| *n >= window / 2 || away >= window - 1)
+                    {
+                        return Ok(false);
+                    }
+                    let Some(admission) = crate::transmission::admit(ctx, id)? else {
+                        return Ok(false);
+                    };
+                    admissions.push(admission);
+                    if let Some(count) = count {
+                        *count += 1;
+                        away += 1;
+                    }
+                    Ok(true)
+                })?;
+                let ready = admissions
+                    .into_iter()
+                    .zip(ready.into_iter().map(|(_, m)| m))
+                    .collect();
                 Ok((retired, ready))
             })();
             at.finished(prepared)
