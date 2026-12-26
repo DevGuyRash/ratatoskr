@@ -2983,7 +2983,7 @@
   },
   {
     "name": "reputation_inspect",
-    "description": "Read the signals this endpoint derived and those shown to the caller about itself, each with its evidence, age and answer.",
+    "description": "Read the observations that reached this device. Each names the observer, evidence, age and whether the subject answered. Coverage depends on existing direct spaces.",
     "inputSchema": {
       "$defs": {
         "PageRequest": {
@@ -3023,7 +3023,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.reputation.inspect/3:request",
+      "$id": "urn:ratatoskr:cli.json.reputation.inspect/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {

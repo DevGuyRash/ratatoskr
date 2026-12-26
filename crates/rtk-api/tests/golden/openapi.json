@@ -26477,6 +26477,10 @@
       "ReputationInput": {
         "description": "One local signal about a principal, with what it rests on (§13.3). It grants and removes no\nright, and no score is made of it.",
         "properties": {
+          "answered": {
+            "description": "The observer reports an answer. Only its intended readers get the response reference.",
+            "type": "boolean"
+          },
           "evidence": {
             "$ref": "#/components/schemas/MessageRef"
           },
@@ -26493,6 +26497,10 @@
           "observer": {
             "$ref": "#/components/schemas/DeviceId",
             "description": "The device whose endpoint observed it."
+          },
+          "observer_principal": {
+            "$ref": "#/components/schemas/PrincipalId",
+            "description": "Who observed it. Only observations that reached this endpoint are represented."
           },
           "response": {
             "anyOf": [
@@ -26517,12 +26525,14 @@
         },
         "required": [
           "subject",
+          "observer_principal",
           "observer",
           "evidence",
           "observation",
           "observed_at",
           "weight_permille",
-          "evidence_available"
+          "evidence_available",
+          "answered"
         ],
         "type": "object"
       },
@@ -65528,7 +65538,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.reputation.inspect/3"
+                          "const": "cli.json.reputation.inspect/4"
                         }
                       }
                     }
@@ -65551,9 +65561,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Read the signals this endpoint derived and those shown to the caller about itself, each with its evidence, age and answer.",
+        "summary": "Read the observations that reached this device. Each names the observer, evidence, age and whether the subject answered. Coverage depends on existing direct spaces.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.reputation.inspect/3",
+        "x-rtk-json-capability": "cli.json.reputation.inspect/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
