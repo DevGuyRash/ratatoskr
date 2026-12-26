@@ -246,12 +246,15 @@ impl BrokerClient {
     /// Replay the burn feeds of the spaces the own broker sequences. Those of a partner's are read
     /// with the rest of what its broker says ([`Self::follow_partners`]).
     pub async fn synchronize_burns(&self) -> Result<()> {
+        let scope = self.successor_space;
         let spaces = self
             .endpoint
-            .run(|ctx| {
+            .run(move |ctx| {
+                let (route, _) = crate::succession::Route::load(ctx, scope)?;
                 let mut spaces = Vec::new();
                 for record in crate::space::all(ctx.tx)? {
-                    if record.is_followed()
+                    if route.serves(record.space)
+                        && record.is_followed()
                         && crate::sequencer::partner(ctx.tx, record.space)?.is_none()
                     {
                         spaces.push(record.space);

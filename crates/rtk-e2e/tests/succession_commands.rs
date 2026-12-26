@@ -215,6 +215,12 @@ async fn journey(env: Env) {
         "--space",
         space,
     ];
+    let feed = state.join("member-feed.key");
+    let saved = state.join("member-feed.missing");
+    fs::rename(&feed, &saved).unwrap();
+    let (_, missing) = a.cli(&inspect, None).await;
+    assert!(missing.to_string().contains("member-feed.key"), "{missing}");
+    fs::rename(&saved, &feed).unwrap();
     let audit = state.join("audit.db");
     let away = state.join("audit.missing");
     fs::rename(&audit, &away).unwrap();

@@ -2197,6 +2197,7 @@ async fn automatic_time_burn(env: Env) {
     rtk_retention::integrity::verify_tombstone(
         &tombstone,
         &rtk_retention::integrity::BurnVerification {
+            prior_sequencers: &[],
             broker_key: &broker.key,
             devices: &devices,
             annotation: &annotation,

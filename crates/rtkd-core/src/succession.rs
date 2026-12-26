@@ -9,6 +9,9 @@ use std::path::Path;
 
 fn refusal(error: BrokerError) -> Error {
     let reason = match &error {
+        BrokerError::Failed("missing or changed member feed projection") => {
+            "Ask the storage operator to restore the original private member-feed.key. Replacing it would break the chain of burn and authority records."
+        }
         BrokerError::Failed("missing attachment inventory") => {
             "The operator must restore the original attachment inventory. A space created before inventories cannot move. Its members must start a new conversation."
         }

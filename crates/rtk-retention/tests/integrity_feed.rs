@@ -6,6 +6,34 @@ use rtk_types::{BurnTrigger::*, DurationMs, Generation, HasOutcome, Outcome, Seq
 use std::collections::BTreeSet;
 
 #[test]
+fn a_new_sequencer_can_burn_an_old_message_but_the_retired_signer_cannot() {
+    let f = Fixture::new([AtTime { at: day(1) }]);
+    let old = f.tombstone(
+        BurnAuthorization::TimeBased {
+            sequenced_at: time(0),
+            fired_at: day(1),
+        },
+        day(1),
+    );
+    let key = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::SeededRng::from_u64(81),
+        rtk_crypto::KeyClass::Broker,
+    );
+    let fresh = Signed::sign(old.statement.clone(), &key).unwrap();
+    let mut context = f.context();
+    let current = key.verifying_key();
+    context.broker_key = &current;
+    assert!(verify_tombstone(&fresh, &context).is_err());
+    let terms = [(Seq(1), f.broker_public)];
+    context.prior_sequencers = &terms;
+    verify_tombstone(&fresh, &context).unwrap();
+    assert!(verify_tombstone(&old, &context).is_err());
+    let wrong = [(Seq(0), f.broker_public)];
+    context.prior_sequencers = &wrong;
+    assert!(verify_tombstone(&fresh, &context).is_err());
+}
+
+#[test]
 fn all_seven_tombstone_authorizations_reject_forgery() {
     // 1. Time-based: bind both sequencer times and reject premature firing.
     let f = Fixture::new([AtTime { at: day(1) }]);

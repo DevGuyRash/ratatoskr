@@ -1976,6 +1976,11 @@ where
         {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
+        if policy.succession.is_some() {
+            shared
+                .keys
+                .retain_member_projection(&shared.state_directory)?;
+        }
         let creator_rights = policy.rights_of(caller.principal);
         if policy.generation != Generation(1)
             || !holds(&creator_rights, rights::ADMIN)
@@ -2042,6 +2047,12 @@ where
             // Only the original creation can attest that no attachment has
             // ever been sealed. An old space cannot infer this from a listing.
             if matches!(policy.lock, rtk_identity::MembershipLock::Pair { .. }) {
+                txn.put(
+                    StateTable::Registers,
+                    crate::succession::projection_key(),
+                    encode(&shared.keys.projection_id(self.space)?)?,
+                )
+                .await?;
                 txn.put(
                     StateTable::Registers,
                     crate::blob::inventory_key(),
@@ -4768,6 +4779,11 @@ where
             caller.principal,
             floor_update.as_ref().map(|(action, _)| action),
         )?;
+        if policy.succession.is_some() && shared.appointed.is_none() {
+            shared
+                .keys
+                .retain_member_projection(&shared.state_directory)?;
+        }
         // Retention comes with every published policy; only an administrator's sets it.
         let retention =
             retention.filter(|_| holds(&current.rights_of(caller.principal), rights::ADMIN));

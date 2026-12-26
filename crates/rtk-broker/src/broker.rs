@@ -410,6 +410,9 @@ where
             self.restored,
         )?;
         let storage = self.storage.as_ref().unwrap_or(&self.state_dir);
+        if self.storage.is_some() {
+            self.keys.recover_member_projection(storage)?;
+        }
         let blobs = crate::blob::BlobStore::new(storage.join("blobs"));
         let mut audit = crate::audit::AuditStore::open(crate::witnessing::audit_database(
             self.witnessing.as_ref(),
@@ -418,7 +421,7 @@ where
         let appointed = crate::succession::start(
             &journals,
             &self.leases,
-            self.keys.verifying_key(),
+            &self.keys,
             self.appointment,
             &mut audit,
             &blobs,

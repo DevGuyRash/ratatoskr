@@ -130,6 +130,7 @@ impl Message {
     }
     fn context(&self) -> BurnVerification<'_> {
         BurnVerification {
+            prior_sequencers: &[],
             broker_key: &self.broker_key,
             devices: &self.devices,
             annotation: &self.annotation,

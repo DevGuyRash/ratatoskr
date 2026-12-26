@@ -638,7 +638,8 @@ where
         .await
         .map(|running| Opened::Service(Box::new(running)));
     }
-    let keys = BrokerKeys::load_or_create(&config.signing_directory(), KT_KEY_NAME)?;
+    let mut keys = BrokerKeys::load_or_create(&config.signing_directory(), KT_KEY_NAME)?;
+    keys.recover_member_projection(&config.state.dir)?;
     let file = config.state.dir.join("audit.db");
     if !file.is_file() {
         return Err(BrokerError::Failed("missing original signed audit log"));
@@ -658,14 +659,8 @@ where
     }
     match job {
         Job::Inspect(space) => {
-            let proposal = crate::succession::inspect(
-                &journals,
-                space,
-                keys.verifying_key(),
-                &mut audit,
-                &blobs,
-            )
-            .await?;
+            let proposal =
+                crate::succession::inspect(&journals, space, &keys, &mut audit, &blobs).await?;
             // A fresh inspection does not change a vote over the same checkpoint.
             let offer = crate::succession::Offer {
                 checked_at: SystemClock.now(),
@@ -682,7 +677,7 @@ where
             crate::succession::start(
                 &journals,
                 &leases,
-                keys.verifying_key(),
+                &keys,
                 Some(decision),
                 &mut audit,
                 &blobs,

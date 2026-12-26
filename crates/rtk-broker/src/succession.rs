@@ -246,6 +246,24 @@ impl Appointment {
     }
 }
 
+pub(crate) fn projection_key() -> DedupKey {
+    state_key("succession.member-feed", &[])
+}
+
+async fn check_projection(
+    primary: &impl rtk_store::PrimaryStore,
+    space: SpaceId,
+    keys: &crate::BrokerKeys,
+) -> BrokerResult<()> {
+    let expected = encode(&keys.projection_id(space)?)?;
+    if primary.read_register(space, projection_key()).await? != Some(expected) {
+        return Err(BrokerError::Failed(
+            "missing or changed member feed projection",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn current_key() -> DedupKey {
     state_key("succession.current", &[])
 }
@@ -470,11 +488,13 @@ pub(crate) async fn inspect<
 >(
     journals: &Journals<P, J>,
     space: SpaceId,
-    key: VerifyingKey,
+    keys: &crate::BrokerKeys,
     audit: &mut crate::audit::AuditStore,
     blobs: &crate::blob::BlobStore,
 ) -> BrokerResult<Proposal> {
     check_companions(journals, space).await?;
+    check_projection(&journals.primary, space, keys).await?;
+    let key = keys.verifying_key();
     let (proposal, source) = checkpoint(
         &journals.primary,
         &journals.authority,
@@ -513,7 +533,7 @@ pub(crate) fn retired_key() -> DedupKey {
 pub(crate) async fn start<P, J>(
     journals: &Journals<P, J>,
     leases: &crate::Leases,
-    key: VerifyingKey,
+    keys: &crate::BrokerKeys,
     requested: Option<Appointment>,
     audit: &mut crate::audit::AuditStore,
     blobs: &crate::blob::BlobStore,
@@ -529,6 +549,7 @@ where
             Ok(None)
         };
     }
+    let key = keys.verifying_key();
     let broker = BrokerId::from_key(&key);
     let scopes = journals.authority.scopes().await?;
     let mut restricted = None;
@@ -566,6 +587,7 @@ where
             });
         if pending.is_some() || request.is_some() || current.is_some() {
             check_companions(journals, space).await?;
+            check_projection(&journals.primary, space, keys).await?;
             restricted = Some(space);
             let history = files(journals, space).await?;
             if pending.is_none() && current.is_some() {

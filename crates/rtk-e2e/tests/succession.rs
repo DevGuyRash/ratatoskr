@@ -517,6 +517,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     b.sees(space, one, &["one"]).await;
     let tip = b.say(space, "two").await;
     a.sees(space, tip, &["one", "two"]).await;
+    a.client.synchronize_burns().await.unwrap();
     a.client.stop().await.unwrap();
     b.client.stop().await.unwrap();
     let audit = first.audit_records(scope, 1).await.unwrap();
@@ -633,6 +634,13 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     appointment.votes[1] = b.vote(&proposal).await;
     // Even both signatures do not establish a source space in empty stores.
     let empty = World::new().await;
+    // Supply even the original projection file. It cannot establish membership.
+    std::fs::create_dir_all(empty.env.path("first")).unwrap();
+    std::fs::copy(
+        env.path("first/member-feed.key"),
+        empty.env.path("first/member-feed.key"),
+    )
+    .unwrap();
     let absent = empty.start(SECOND, Some(appointment.clone())).await;
     assert_eq!(absent.err().unwrap().outcome(), Outcome::PolicyDenied);
     assert_eq!(empty.authority.head(scope).await.unwrap().position, 0);
@@ -769,6 +777,11 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
             second.verifying_key()
         );
         seat.connect(&world, space, second.local_addr()).await;
+        seat.client.synchronize_burns().await.unwrap();
+        assert_ne!(
+            seat.member.endpoint.space_info(space).await.unwrap().state,
+            rtk_sdk::SpaceState::Contradicted
+        );
     }
     let former = rtk_kt::sign_operator_statement(
         rtk_broker::operator_statement(&common::operator()),
