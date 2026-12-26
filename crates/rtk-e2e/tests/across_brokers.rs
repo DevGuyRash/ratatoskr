@@ -49,7 +49,8 @@ impl Org {
         self.daemon.restart().await;
         let request = UpRequest {
             broker: Some(self.remote.clone()),
-            display_name: None,
+            // Same display name and operator label, independent orgs.
+            display_name: Some("Operations".into()),
         };
         let up = completed(self.daemon.call::<ops::Up>(&request).await);
         self.principal = up.principal.to_string();
@@ -101,6 +102,12 @@ impl Org {
                 Some(code) => {
                     let rendered = line["rendered"].as_str().unwrap();
                     assert!(rendered.contains(&self.org), "{rendered}");
+                    for file in partners {
+                        let text = std::fs::read_to_string(file).unwrap();
+                        let partner = rtk_sdk::provision::Connection::from_toml(&text).unwrap();
+                        let org = partner.broker.anchor.org.to_string();
+                        assert!(rendered.contains(&org), "{rendered}");
+                    }
                     writeln!(typed, "CONFIRM {code}").unwrap();
                 }
                 None => printed = line,
@@ -169,10 +176,16 @@ impl Org {
         .await;
         assert_eq!(held["sender"], from.principal.as_str(), "{held}");
         assert_eq!(held["org"], from.org.as_str(), "{held}");
+        let who = held["who"].as_str().unwrap();
+        assert!(
+            who.contains(&from.principal) && who.contains(&from.org),
+            "{held}"
+        );
         let proposal = held["proposal"].as_str().unwrap();
         let shown = self.reply(&["confirm", proposal]).await;
         let decision = shown["reason"].as_str().unwrap();
         assert!(decision.contains("of another organization"), "{decision}");
+        assert!(decision.contains(who), "{decision}");
         let (_, code) = decision.rsplit_once("Code: ").unwrap();
         let said = self.reply(&["confirm", proposal, "--code", code]).await;
         assert_eq!(said["outcome"], "durably-queued", "{said}");
@@ -494,6 +507,20 @@ async fn somebody_of_another_server_asks_to_join() {
     let asked = asks_to_join(&bob, space).await;
     assert_eq!(asked["status"], "completed", "{asked}");
     let request = asked["result"]["request"].as_str().unwrap();
+    let page = PageRequest {
+        space: Some(space),
+        ..Default::default()
+    };
+    let requester = eventually("the join list identifies the requester", || async {
+        let requests = completed(alice.daemon.call::<ops::JoinList>(&page).await);
+        requests
+            .items
+            .into_iter()
+            .find(|item| item.request.to_string() == request)
+    })
+    .await;
+    assert_eq!(requester.org.to_string(), bob.org);
+    assert!(requester.who.contains(&bob.principal) && requester.who.contains(&bob.org));
     let approval = JoinDecisionRequest {
         space: None,
         request: request.parse().unwrap(),

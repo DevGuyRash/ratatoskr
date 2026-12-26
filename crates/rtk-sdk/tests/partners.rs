@@ -266,6 +266,63 @@ async fn a_group_invitation_waits_for_the_home_of_a_stranger() {
     assert_eq!(alice.endpoint.sent_introductions().await.unwrap(), pending);
 }
 
+/// Two partner bridges can bring the same display name on the same platform.
+/// The confirmation itself must identify the principal and its home.
+#[tokio::test]
+async fn equal_platform_names_keep_their_organizations_at_confirmation() {
+    let home = system_pki();
+    let (east, west) = (home.separate_org(9), home.separate_org(11));
+    let alice = Member::enroll(&home, 1, PrincipalKind::Human).await;
+    alice
+        .endpoint
+        .trust_partners(Some(home.partners(vec![file(&east), file(&west)])))
+        .await
+        .unwrap();
+    for (org, other, seed) in [(&east, &west, 2), (&west, &east, 3)] {
+        let bridge = Member::enroll(org, seed, PrincipalKind::Human).await;
+        assert_eq!(outcome_of(&alice, &bridge).await, None);
+        let kind = SpaceKind::BridgedPair {
+            bridge: bridge.principal,
+            platform: "slack".into(),
+            platform_user: "Operations".into(),
+            linked_principal: None,
+            counterpart: alice.principal,
+        };
+        let space = bridge
+            .endpoint
+            .create_space(org.template(SpaceTemplate::Team), kind)
+            .await
+            .unwrap();
+        let invitation = bridge
+            .endpoint
+            .invite(space, alice.principal)
+            .await
+            .unwrap();
+        let decision = rtk_sdk::TypedDecision::AirlockAsk(Box::new(rtk_sdk::AirlockDecision {
+            space,
+            inviter: alice.endpoint.who(bridge.principal).await.unwrap(),
+            direct: false,
+            invitation_digest: rtk_proto::tagged_digest("ratatoskr.sdk.invitation", &invitation)
+                .unwrap(),
+            policy: invitation.statement.policy,
+        }));
+        let proposal = rtk_sdk::make_proposal(
+            alice.principal,
+            &decision,
+            home.now(),
+            invitation.statement.expires,
+        )
+        .unwrap();
+        let text = rtk_sdk::render_proposal(&proposal).unwrap().text;
+        assert!(
+            text.contains("Operations") && text.contains(&bridge.principal.to_string()),
+            "{text}"
+        );
+        assert!(text.contains(&org.org.to_string()), "{text}");
+        assert!(!text.contains(&other.org.to_string()), "{text}");
+    }
+}
+
 /// A name leads to one org: no partner has the domain of the own one, or of another partner.
 #[tokio::test]
 async fn a_domain_belongs_to_one_org() {

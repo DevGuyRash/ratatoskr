@@ -522,6 +522,9 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             } = &airlock.policy.kind
             {
                 let shown = crate::platform_display(platform)?;
+                if !airlock.inviter.same_org {
+                    text.push_str(&format!("The invitation comes from {}.\n", airlock.inviter));
+                }
                 // The person's answers cross only if they agree to that, and this is where they do.
                 text.push_str(&format!(
                     "{platform_user:?} on {shown} asks to talk with you through bridge {bridge}, in space {}. The bridge operator and {shown} read everything here.\n\
