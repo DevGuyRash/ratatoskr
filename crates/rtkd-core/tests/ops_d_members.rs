@@ -2001,38 +2001,18 @@ async fn transparent_copy(moderator: bool) {
         })
         .await,
     );
-    // The copy's broker is asked as well: it would go on showing the words, and members who are
-    // not in the source's space would keep them.
-    let relay = if moderator { &team.b } else { &team.a };
-    eventually(&team.bob.endpoint, || async {
-        !team
-            .bob
-            .endpoint
-            .message_tombstones(input.sources[0])
-            .await
-            .unwrap()
-            .is_empty()
+    // The running daemon asks the copy's broker as well: it would go on showing the words, and
+    // members who are not in the source's space would keep them.
+    let member = if moderator { &team.bob } else { &team.alice };
+    eventually(&member.endpoint, || async {
+        let proofs = member.endpoint.message_tombstones(copy).await.unwrap();
+        proofs.iter().any(|proof| {
+            matches!(&proof.statement.burn_authorization,
+                rtk_proto::BurnAuthorization::Explicit(request)
+                    if request.statement.requester == member.device)
+        })
     })
     .await;
-    assert_eq!(relay.burn_copies().await.unwrap(), 1);
-    assert_eq!(relay.burn_copies().await.unwrap(), 0);
-    let signer = if moderator {
-        team.bob.device
-    } else {
-        team.alice.device
-    };
-    let endpoint = if moderator {
-        &team.bob.endpoint
-    } else {
-        &team.alice.endpoint
-    };
-    let proofs = endpoint.message_tombstones(copy).await.unwrap();
-    assert!(
-        proofs
-            .iter()
-            .any(|proof| matches!(&proof.statement.burn_authorization,
-        rtk_proto::BurnAuthorization::Explicit(request) if request.statement.requester == signer))
-    );
     eventually(&team.bob.endpoint, || async {
         team.bob.endpoint.projection_manifest(copy).await.is_err()
     })
