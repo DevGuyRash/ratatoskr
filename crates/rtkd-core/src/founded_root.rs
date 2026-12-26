@@ -18,7 +18,7 @@ use crate::{
     org_root::{self, Reissue},
     secret_confirmation::DeviceInput,
 };
-use rtk_crypto::{FileKeyStore, KeyClass, KeyStore, OsRng, SigningKey};
+use rtk_crypto::{FileKeyStore, KeyClass, KeyStore, OsRng, SigningKey, VerifyingKey};
 use rtk_identity::{IdentityAuthorityKeyCertificate, RootCompromiseStatement};
 use rtk_proto::{PrincipalKind, Signed};
 use rtk_sdk::local_broker::TrustAnchor;
@@ -89,7 +89,12 @@ async fn founder(state: &Path) -> Result<(EndpointRuntime, SigningKey, TrustAnch
     }
     // The key store admits one process: a daemon still running here keeps this from opening it.
     let runtime = EndpointRuntime::open(state).await?;
-    let anchor = runtime.broker_anchor().await?;
+    let mut anchor = runtime.broker_anchor().await?;
+    if let Some(connection) = crate::connection::pinned(state)?
+        && connection.broker.anchor.root == anchor.root
+    {
+        anchor.namespace = connection.broker.anchor.namespace;
+    }
     let root = runtime
         .identity_keys()?
         .signing_key(ROOT_KEY)
@@ -102,6 +107,168 @@ async fn founder(state: &Path) -> Result<(EndpointRuntime, SigningKey, TrustAnch
             )
         })?;
     Ok((runtime, root, anchor))
+}
+
+/// Pin the first signer set locally. A client already provisioned without
+/// signers has to compare the complete pin out of band before following rotations.
+pub async fn certify(state: &Path, keys: Vec<VerifyingKey>, threshold: Option<u8>) -> Result<()> {
+    let (runtime, _, mut anchor) = founder(state).await?;
+    let live = runtime
+        .endpoint()
+        .org_root(anchor.org)
+        .await
+        .map_err(domain)?;
+    if anchor.signers.is_some() || live.key() != anchor.root || live.is_compromised() {
+        return Err(Error::denied(
+            "change pinned signers by rotating a healthy root",
+        ));
+    }
+    let set = org_root::next_signers(&anchor, keys, threshold)?;
+    let names = set
+        .keys
+        .iter()
+        .map(org_root::fingerprint)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let shown = format!(
+        "Root {} of organization {} will require {} of these signers for rotation:\n{}\nExisting members must verify this first pin out of band.",
+        org_root::fingerprint(&anchor.root),
+        anchor.org,
+        set.threshold,
+        names
+    );
+    anchor.signers = Some(set);
+    anchor.org_root().map_err(domain)?;
+    let mut pin = replacement(state)?.unwrap_or_else(|| org_root::anchor_pin(&anchor));
+    pin.anchor = anchor;
+    org_root::confirmed(&mut DeviceInput::stdin(), shown).await?;
+    commit(state, &pin)?;
+    org_root::print(&serde_json::json!({
+        "pin":org_root::text(&pin)?, "fingerprint":pin.fingerprint()?, "member_steps":MEMBER_STEPS
+    }))
+}
+
+fn commit(state: &Path, pin: &Reissue) -> Result<()> {
+    org_root::write(&state.join(FILE), &rtk_codec::to_vec(pin).map_err(domain)?)
+}
+
+// A proposed key must survive reopening the current installation to collect signatures.
+const PROPOSED: &str = "daemon-org-root.proposed";
+
+/// Propose a rotation under the signers pinned before it (§18.6).
+pub async fn rotate(state: &Path, keys: Vec<VerifyingKey>, threshold: Option<u8>) -> Result<()> {
+    let (runtime, old, anchor) = founder(state).await?;
+    let current = runtime
+        .endpoint()
+        .org_root(anchor.org)
+        .await
+        .map_err(domain)?;
+    if current.key() != anchor.root || current.is_compromised() {
+        return Err(Error::denied("the current root cannot rotate"));
+    }
+    let agreed_by = current
+        .signers()
+        .cloned()
+        .ok_or_else(|| Error::denied("first pin signers with org-root certify --state-dir"))?;
+    let signers = org_root::next_signers(&anchor, keys, threshold)?;
+    let new = SigningKey::generate(&mut OsRng, KeyClass::OrgRoot);
+    let now = runtime.endpoint().now();
+    let certificate = runtime
+        .endpoint()
+        .identity()
+        .await
+        .map_err(domain)?
+        .authority;
+    let recertified = IdentityAuthorityKeyCertificate::sign(
+        anchor.org,
+        certificate.key,
+        certificate.issued_at,
+        certificate.expiry.max(now.saturating_add(LIFETIME)),
+        &new,
+    )
+    .map_err(domain)?;
+    let rotation = rtk_identity::OrgRootRotation {
+        org: anchor.org,
+        old_root: anchor.root,
+        new_root: new.verifying_key(),
+        generation: anchor
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| Error::malformed("root generation"))?,
+        issued_at: now,
+        agreed_by,
+        signers,
+        authorities: vec![recertified],
+    };
+    let signed = rtk_identity::SignedOrgRootRotation::sign(rotation, &old, &new).map_err(domain)?;
+    org_root::confirmed(
+        &mut DeviceInput::stdin(),
+        org_root::rendered(&signed.rotation),
+    )
+    .await?;
+    runtime
+        .identity_keys()?
+        .put_signing_key(PROPOSED, &new)
+        .map_err(domain)?;
+    org_root::progress(&org_root::Rotation {
+        statement: rtk_identity::OrgRootStatement::Rotation { rotation: signed },
+        next: None,
+    })
+}
+
+/// Install only a complete successor to the local pin, with its private key held here.
+pub(crate) async fn install(state: &Path, input: &mut DeviceInput) -> Result<()> {
+    let carried: org_root::Rotation =
+        org_root::carried(input, "rotation", "signed root rotation").await?;
+    let (runtime, _, anchor) = founder(state).await?;
+    let mut pin = replacement(state)?.ok_or_else(|| Error::denied("no signer pin"))?;
+    if pin.rotations.last() != Some(&carried.statement) {
+        let rtk_identity::OrgRootStatement::Rotation { rotation: signed } = &carried.statement
+        else {
+            return Err(Error::malformed("root rotation"));
+        };
+        let observed = runtime
+            .endpoint()
+            .org_root(anchor.org)
+            .await
+            .map_err(domain)?;
+        let mut live = anchor.org_root().map_err(domain)?;
+        if observed.is_compromised()
+            || (observed.key() != anchor.root && observed.key() != signed.rotation.new_root)
+            || !live
+                .apply(&carried.statement, runtime.endpoint().now())
+                .map_err(domain)?
+            || signed.rotation.authorities.len() != 1
+            || signed.rotation.authorities[0].key != pin.authority()?.key
+        {
+            return Err(Error::denied("the rotation does not follow this root"));
+        }
+        let keys = runtime.identity_keys()?;
+        let new = keys
+            .signing_key(PROPOSED)
+            .map_err(domain)?
+            .filter(|key| key.verifying_key() == live.key())
+            .ok_or_else(|| Error::denied("the proposed root is not held here"))?;
+        let namespace = anchor
+            .namespace
+            .map(|name| sign_domain(anchor.org, live.generation(), &name.statement.domain, &new))
+            .transpose()?;
+        pin.anchor = TrustAnchor {
+            root: live.key(),
+            generation: live.generation(),
+            signers: live.signers().cloned(),
+            authorities: signed.rotation.authorities.clone(),
+            namespace,
+            ..anchor
+        };
+        pin.rotations.push(carried.statement);
+        keys.put_signing_key(NEXT_ROOT, &new).map_err(domain)?;
+        commit(state, &pin)?;
+        keys.remove(PROPOSED).map_err(domain)?;
+    }
+    org_root::print(
+        &serde_json::json!({"org":pin.anchor.org,"root":org_root::fingerprint(&pin.anchor.root),"generation":pin.anchor.generation}),
+    )
 }
 
 /// Declare the root of the org this stopped daemon founded compromised since `since`.
@@ -302,9 +469,10 @@ pub async fn replace(state: &Path, without: &[PrincipalId]) -> Result<()> {
             namespace,
             probationary: present.probationary,
             generation,
-            signers: None,
+            signers: present.signers,
         },
         credentials,
+        rotations: Vec::new(),
         expulsions: records
             .expulsions
             .into_iter()
@@ -338,10 +506,7 @@ pub async fn replace(state: &Path, without: &[PrincipalId]) -> Result<()> {
     }
     rtk_env::failpoint!("org-root.replace.before_commit")
         .map_err(|_| Error::refused(Outcome::Failed, "stopped before the new root was named"))?;
-    org_root::write(
-        &state.join(FILE),
-        &rtk_codec::to_vec(&reissue).map_err(domain)?,
-    )?;
+    commit(state, &reissue)?;
     org_root::print(&serde_json::json!({
         "pin": org_root::text(&reissue)?,
         "fingerprint": reissue.fingerprint()?,
@@ -374,7 +539,7 @@ fn leave_for_good(count: usize, own: &[&str]) -> String {
 
 /// Take `reissue` on at `endpoint`: its own credential and those it knows of others.
 pub(crate) async fn take_on(endpoint: &rtk_sdk::Endpoint, reissue: &Reissue) -> Result<()> {
-    if reissue.credentials.is_empty() {
+    if reissue.credentials.is_empty() && reissue.rotations.is_empty() {
         return Ok(());
     }
     endpoint

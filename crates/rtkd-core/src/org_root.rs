@@ -86,6 +86,9 @@ pub struct Reissue {
     /// Where the authority key was replaced too, the members' credentials signed with the new one.
     /// Empty where the org kept its authority key.
     pub credentials: Vec<Signed<rtk_proto::PrincipalCredential>>,
+    /// Rotations for members still on an earlier pin since the last replacement.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rotations: Vec<OrgRootStatement>,
     /// The expulsions the org signed before, signed with the new key as well (§4.7): the members
     /// have no other word on which they keep whoever was expelled out.
     pub expulsions: Vec<Signed<rtk_identity::Expulsion>>,
@@ -134,7 +137,8 @@ const PINNED: &str = "org-reissue.rce";
 pub struct Rotation {
     pub statement: OrgRootStatement,
     /// The org's trust under the new root.
-    pub next: OrgTrust,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<OrgTrust>,
 }
 
 pub(crate) fn text<T: Serialize>(value: &T) -> Result<String> {
@@ -142,7 +146,7 @@ pub(crate) fn text<T: Serialize>(value: &T) -> Result<String> {
 }
 
 /// Read one line of text a step printed: the text itself, or the JSON object it was printed in.
-async fn carried<T: DeserializeOwned + Serialize>(
+pub(crate) async fn carried<T: DeserializeOwned + Serialize>(
     input: &mut DeviceInput,
     field: &str,
     what: &'static str,
@@ -482,12 +486,12 @@ pub async fn renew(directory: &Path) -> Result<()> {
 }
 
 /// The signers named for the next rotation: the present ones unless others are given.
-fn next_signers(
-    current: &OrgTrust,
+pub(crate) fn next_signers(
+    current: &TrustAnchor,
     keys: Vec<VerifyingKey>,
     threshold: Option<u8>,
 ) -> Result<OrgSigners> {
-    let present = current.anchor.signers.as_ref();
+    let present = current.signers.as_ref();
     let keys = match (keys.is_empty(), present) {
         (false, _) => keys,
         (true, Some(present)) => present.keys.clone(),
@@ -522,7 +526,7 @@ pub async fn rotate(
             "this root was pinned without signers: it changes only by pinning another (`rtkd org-root replace`)",
         )
     })?;
-    let signers = next_signers(&current, signers, threshold)?;
+    let signers = next_signers(&current.anchor, signers, threshold)?;
     // Kept before anything names it: a rotation whose new root is lost would lock the org out.
     let new = made(next, ROOT, KeyClass::OrgRoot)?;
     let next = reissued(&current, &new, signers.clone())?;
@@ -541,12 +545,12 @@ pub async fn rotate(
         statement: OrgRootStatement::Rotation {
             rotation: SignedOrgRootRotation::sign(rotation, &old, &new).map_err(domain)?,
         },
-        next,
+        next: Some(next),
     };
     progress(&rotation)
 }
 
-fn rendered(rotation: &OrgRootRotation) -> String {
+pub(crate) fn rendered(rotation: &OrgRootRotation) -> String {
     format!(
         "Replace the root of org {}.\nOld root: {}\nNew root: {}\nThe next change will need the new root and {} of these {} signers:\n{}\nThese online authority keys sign for the org under the new root:\n{}\nEvery member and broker of the org will trust the new root alone.",
         rotation.org,
@@ -578,7 +582,7 @@ fn rendered(rotation: &OrgRootRotation) -> String {
 
 /// Print a rotation with how many signatures it still needs and, once it needs none, the
 /// statement to apply and the org's trust under the new root.
-fn progress(rotation: &Rotation) -> Result<()> {
+pub(crate) fn progress(rotation: &Rotation) -> Result<()> {
     let OrgRootStatement::Rotation {
         rotation: signed, ..
     } = &rotation.statement
@@ -599,12 +603,14 @@ fn progress(rotation: &Rotation) -> Result<()> {
     if missing == 0 {
         // Each line is one step's whole input: the daemon's, then the authority's and brokers'.
         print(&serde_json::json!({ "statement": text(&rotation.statement)? }))?;
-        print(&serde_json::json!({
-            "trust": text(&rotation.next)?,
-            "pin": text(&pinned_by(&rotation.next))?,
-            "fingerprint": pinned_by(&rotation.next).fingerprint()?,
-            "renew_before": lapses(&rotation.next),
-        }))?;
+        if let Some(next) = &rotation.next {
+            print(&serde_json::json!({
+                "trust": text(next)?,
+                "pin": text(&pinned_by(next))?,
+                "fingerprint": pinned_by(next).fingerprint()?,
+                "renew_before": lapses(next),
+            }))?;
+        }
     }
     Ok(())
 }
@@ -711,7 +717,7 @@ pub(crate) async fn declare(
 pub async fn replace(next: &Path, signers: Vec<VerifyingKey>, threshold: Option<u8>) -> Result<()> {
     let mut input = DeviceInput::stdin();
     let current: OrgTrust = carried(&mut input, "trust", "org trust").await?;
-    let signers = next_signers(&current, signers, threshold)?;
+    let signers = next_signers(&current.anchor, signers, threshold)?;
     let new = made(next, ROOT, KeyClass::OrgRoot)?;
     let next = reissued(&current, &new, signers)?;
     confirmed(
@@ -735,8 +741,13 @@ pub async fn replace(next: &Path, signers: Vec<VerifyingKey>, threshold: Option<
 
 /// What a client pins of `trust`.
 fn pinned_by(trust: &OrgTrust) -> Reissue {
+    anchor_pin(&trust.anchor)
+}
+
+pub(crate) fn anchor_pin(anchor: &TrustAnchor) -> Reissue {
     Reissue {
-        anchor: trust.anchor.clone(),
+        anchor: anchor.clone(),
+        rotations: Vec::new(),
         credentials: Vec::new(),
         expulsions: Vec::new(),
     }
@@ -769,6 +780,9 @@ pub async fn install(state: Option<&Path>, anchor: Option<&Path>) -> Result<()> 
             "fingerprint": pin.fingerprint()?,
         }));
     };
+    if anchor.is_none() && crate::founded_root::replaced_anchor(state)?.is_some() {
+        return crate::founded_root::install(state, &mut input).await;
+    }
     let trust: OrgTrust = carried(&mut input, "trust", "org trust").await?;
     // Nothing is written that the authority or a broker would refuse to start with.
     trust.anchor.org_root().map_err(domain)?;
@@ -825,7 +839,7 @@ fn pinned_in(path: &Path, anchor: &TrustAnchor) -> Result<bool> {
         return Ok(false);
     }
     // Pinned before, perhaps from a text that had lost its credentials on the way.
-    if provision.anchor.root == anchor.root {
+    if provision.anchor == *anchor {
         return Ok(true);
     }
     provision.anchor = anchor.clone();

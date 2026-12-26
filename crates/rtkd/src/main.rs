@@ -259,8 +259,13 @@ enum OrgRootStep {
     },
     /// Certify a new org's identity authority, described as JSON, and print the org's trust.
     Certify {
-        #[arg(long)]
-        key_dir: PathBuf,
+        #[arg(long, required_unless_present = "state_dir")]
+        key_dir: Option<PathBuf>,
+        /// Pin the first signer set of a stopped founder.
+        #[arg(long, conflicts_with = "key_dir")]
+        state_dir: Option<PathBuf>,
+        #[command(flatten)]
+        signers: NextSigners,
     },
     /// Certify the identity authority for another year. The root stays, and nobody pins anything
     /// again. Give what it prints to `install`.
@@ -272,11 +277,14 @@ enum OrgRootStep {
     /// Make the next root and sign the change with the present one.
     Rotate {
         /// The present root's directory.
-        #[arg(long)]
-        key_dir: PathBuf,
+        #[arg(long, required_unless_present = "state_dir")]
+        key_dir: Option<PathBuf>,
         /// The next root's directory.
-        #[arg(long)]
-        new_key_dir: PathBuf,
+        #[arg(long, required_unless_present = "state_dir")]
+        new_key_dir: Option<PathBuf>,
+        /// A stopped founder keeps both keys locally.
+        #[arg(long, conflicts_with_all = ["key_dir", "new_key_dir"])]
+        state_dir: Option<PathBuf>,
         #[command(flatten)]
         signers: NextSigners,
     },
@@ -1065,16 +1073,38 @@ fn execute(cli: Cli) -> Result<()> {
                     device,
                 } => rtkd_core::org_operator::revoke(&state_dir, &key_dir, principal, device).await,
                 OrgRootStep::Create { key_dir, signer } => org_root::create(&key_dir, signer),
-                OrgRootStep::Certify { key_dir } => org_root::certify(&key_dir).await,
+                OrgRootStep::Certify {
+                    key_dir,
+                    state_dir,
+                    signers,
+                } => match (key_dir, state_dir) {
+                    (Some(keys), _)
+                        if signers.signers.is_empty() && signers.threshold.is_none() =>
+                    {
+                        org_root::certify(&keys).await
+                    }
+                    (_, Some(state)) => {
+                        rtkd_core::founded_root::certify(&state, signers.keys()?, signers.threshold)
+                            .await
+                    }
+                    _ => Err(which("--key-dir with JSON or --state-dir with signers")),
+                },
                 OrgRootStep::Renew { key_dir } => org_root::renew(&key_dir).await,
                 OrgRootStep::Rotate {
                     key_dir,
                     new_key_dir,
+                    state_dir,
                     signers,
-                } => {
-                    org_root::rotate(&key_dir, &new_key_dir, signers.keys()?, signers.threshold)
-                        .await
-                }
+                } => match (state_dir, key_dir, new_key_dir) {
+                    (Some(state), _, _) => {
+                        rtkd_core::founded_root::rotate(&state, signers.keys()?, signers.threshold)
+                            .await
+                    }
+                    (_, Some(keys), Some(next)) => {
+                        org_root::rotate(&keys, &next, signers.keys()?, signers.threshold).await
+                    }
+                    _ => Err(which("--state-dir or both key directories")),
+                },
                 OrgRootStep::Sign { key_dir } => org_root::cosign(&key_dir).await,
                 OrgRootStep::Compromise {
                     key_dir,

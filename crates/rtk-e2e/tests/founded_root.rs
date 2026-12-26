@@ -412,3 +412,92 @@ async fn a_team_whose_operators_keys_were_stolen_goes_on_under_another_root() {
     }
     assert!(!members.contains(&intruder.principal.as_str()));
 }
+
+struct Signers {
+    keys: Vec<tempfile::TempDir>,
+}
+
+impl Signers {
+    fn certify(rtkd: &Path, state: &str) -> Self {
+        let keys: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let public: Vec<_> = keys
+            .iter()
+            .map(|dir| {
+                let made = step(
+                    rtkd,
+                    &[
+                        "create",
+                        "--signer",
+                        "--key-dir",
+                        dir.path().to_str().unwrap(),
+                    ],
+                    None,
+                    true,
+                    None,
+                )
+                .unwrap();
+                text(&made[0]["fingerprint"]).to_owned()
+            })
+            .collect();
+        let mut args = vec!["certify", "--state-dir", state, "--threshold", "2"];
+        for key in &public {
+            args.extend(["--signer", key]);
+        }
+        let pin = step(rtkd, &args, None, true, None).unwrap();
+        assert!(pin[0]["pin"].is_string());
+        // Once pinned, even the founder cannot reset the threshold this way.
+        assert!(step(rtkd, &args, None, true, None).is_err());
+        Self { keys }
+    }
+
+    fn rotate(&self, rtkd: &Path, state: &str) -> Value {
+        let proposal = step(rtkd, &["rotate", "--state-dir", state], None, true, None).unwrap();
+        let mut rotation = proposal[0].clone();
+        assert_eq!(rotation["signatures_missing"], 2);
+        for (i, key) in self.keys.iter().take(2).enumerate() {
+            let signed = step(
+                rtkd,
+                &["sign", "--key-dir", key.path().to_str().unwrap()],
+                Some(&rotation.to_string()),
+                true,
+                None,
+            )
+            .unwrap();
+            rotation = signed[0].clone();
+            assert_eq!(rotation["signatures_missing"], 1 - i);
+            let installed = step(
+                rtkd,
+                &["install", "--state-dir", state],
+                Some(&rotation.to_string()),
+                true,
+                None,
+            );
+            if i == 0 {
+                assert!(installed.is_err());
+            } else {
+                installed.unwrap();
+                return signed[1].clone();
+            }
+        }
+        unreachable!()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_founder_needs_the_pinned_signers_to_rotate() {
+    let mut founder = Daemon::start_person().await;
+    attach_own(&founder).await;
+    let before = done(&founder, &["org-root", "get"]).await;
+    let rtkd = founder.executable().to_owned();
+    let state = founder.state.path().to_str().unwrap().to_owned();
+    drop(founder.process.take());
+    let signers = Signers::certify(&rtkd, &state);
+    signers.rotate(&rtkd, &state);
+    founder.restart().await;
+    attach_own(&founder).await;
+    let after = done(&founder, &["org-root", "get"]).await;
+    assert_eq!(after["generation"], 1);
+    assert_ne!(after["root"], before["root"]);
+    assert_eq!(after["signer_threshold"], 2);
+    drop(founder);
+}

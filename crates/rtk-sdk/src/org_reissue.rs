@@ -167,6 +167,13 @@ impl Endpoint {
                 credential.statement.principal_id == identity.credential.statement.principal_id
             };
             if identity.authority.key == authority.key {
+                let root = crate::trust::root(ctx,identity.credential.statement.org)?;
+                if root.certified(&identity.authority) == &authority && identity.authority != authority {
+                    authority.verify(&root,authority.issued_at)?;
+                    take_on(ctx,identity.credential.clone(),&authority)?;
+                    identity.authority = authority;
+                    ctx.tx.put(kind::SINGLETON, IDENTITY, &identity)?;
+                }
                 return Ok(());
             }
             // A device whose org left it out keeps what it has: it is no member any more.
