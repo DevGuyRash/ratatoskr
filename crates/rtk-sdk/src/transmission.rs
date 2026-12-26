@@ -3,7 +3,7 @@ use crate::endpoint::Ctx;
 use crate::store::Tx;
 use crate::{OutboxId, Result};
 use rtk_delivery::RetryDecision;
-use rtk_types::{DurationMs, Outcome, Timestamp};
+use rtk_types::{DurationMs, Outcome, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 const RETRY: &str = "outbox-transmission-retry";
@@ -58,8 +58,34 @@ fn current(ctx: &Ctx<'_>, id: OutboxId) -> Result<Option<Retry>> {
     }
     Ok(Some(retry))
 }
-pub(crate) fn ready(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
-    Ok(current(ctx, id)?.is_none_or(|r| !r.exhausted && r.due <= ctx.now))
+// Reads and admissions on different connections share the same durable
+// order. A clock tick can contain any number of either.
+const GENERATION: &str = "outbox-admission-generation";
+
+pub(crate) fn generation(tx: &Tx<'_>, space: SpaceId) -> Result<u64> {
+    Ok(tx.get(GENERATION, space.as_bytes())?.unwrap_or(0))
+}
+
+pub(crate) enum Decision {
+    Send,
+    Wait,
+    Fail(Outcome),
+}
+
+/// Decide and, if justified, renew within the admission transaction.
+pub(crate) fn decision(ctx: &Ctx<'_>, entry: &crate::outbox::OutboxEntry, before_read: Option<u64>) -> Result<Decision> {
+    let id = entry.id;
+    let Some(retry) = current(ctx, id)? else { return Ok(Decision::Send) };
+    if retry.exhausted {
+        if let Some(reason) = final_refusal(ctx, id)? {
+            return Ok(Decision::Fail(reason));
+        }
+        if before_read != Some(generation(ctx.tx, entry.space)?) {
+            return Ok(Decision::Wait);
+        }
+        again(ctx, id)?;
+    }
+    Ok(if retry.due <= ctx.now { Decision::Send } else { Decision::Wait })
 }
 
 /// Persist admission before handing bytes to the transport. A crash before or after the
@@ -83,6 +109,8 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<bool> {
     if retry.exhausted || retry.due > ctx.now {
         return Ok(false);
     }
+    let next = generation(ctx.tx, entry.space)?.checked_add(1).ok_or(Outcome::Overloaded)?;
+    ctx.tx.put(GENERATION, entry.space.as_bytes(), &next)?;
     retry.attempts += 1;
     let refused = refusals(ctx.tx, id)?;
     policy.max_attempts = u32::MAX;
@@ -149,7 +177,7 @@ pub(crate) fn exhausted(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
 
 /// The broker does not have `id`: give the same bytes a new budget. They were handed to a transport
 /// before, so they stay what they are ([`may_have_left`]).
-pub(crate) fn again(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
+fn again(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
     let due = current(ctx, id)?.map_or(ctx.now, |previous| previous.due.max(ctx.now));
     clear(ctx.tx, id)?;
     // Keep the earlier uncertainty separate from the fresh attempt

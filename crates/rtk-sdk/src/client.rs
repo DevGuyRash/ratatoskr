@@ -1537,8 +1537,8 @@ struct Inflight {
     retry: BTreeSet<OutboxId>,
     /// Spaces whose catch-up has not ended yet, and how far this device had read each.
     catching_up: BTreeMap<SpaceId, Seq>,
-    /// No send in this space since its last completed, applied read.
-    fresh: BTreeSet<SpaceId>,
+    /// Last durable admission when this session began reading each space.
+    before_read: BTreeMap<SpaceId, u64>,
     /// The space each cursor read under way is about.
     reads: BTreeMap<u64, SpaceId>,
     /// Spaces this session resumed, and where the stay in each began: one that was left and joined again is resumed anew.
@@ -2038,7 +2038,7 @@ async fn resume<T: FrameTransport>(
                         space: record.space,
                         after,
                     },
-                    (record.cursor, record.joined_at),
+                    (record.cursor, record.joined_at, crate::transmission::generation(ctx.tx, record.space)?),
                     alone,
                 ));
             }
@@ -2056,7 +2056,8 @@ async fn resume<T: FrameTransport>(
     }
     // The first one says that this session listens, also when it names nothing.
     let first = !std::mem::replace(&mut inflight.resumed, true);
-    for (cursor, (held, joined_at), _) in &cursors {
+    for (cursor, (held, joined_at, generation), _) in &cursors {
+        inflight.before_read.insert(cursor.space, *generation);
         endpoint.read_to_end().remove(&cursor.space);
         inflight.catching_up.insert(cursor.space, *held);
         inflight.subscribed.insert(cursor.space, *joined_at);
@@ -2117,7 +2118,7 @@ async fn flush<T: FrameTransport>(
                     .filter(|(space, _)| !inflight.catching_up.contains_key(*space))
                     .map(|(space, joined)| (*space, *joined))
                     .collect(),
-                fresh: inflight.fresh.clone(),
+                before_read: inflight.before_read.clone(),
                 reserved: inflight.ids.clone(),
             },
         )
@@ -2153,7 +2154,6 @@ async fn flush<T: FrameTransport>(
                 return sends.failed((Some(space), Some(id)), error);
             }
         }
-        inflight.fresh.remove(&space);
         inflight.sends.insert(corr, id);
         inflight.ids.insert(id);
     }
@@ -2631,7 +2631,6 @@ async fn handle_frame(
             // As long as before, and not whole: the loss stands as it was found.
             report_regression(endpoint, status, space, held, Seq(broker)).await?;
         } else {
-            inflight.fresh.insert(space);
             endpoint.read_to_end().insert(space);
         }
     } else if frame.is::<Receipts>() {

@@ -1947,7 +1947,7 @@ pub(crate) struct PreparationFault {
 /// earlier uncertain send, but never a send admitted after that read.
 pub(crate) struct Reading {
     pub applied: std::collections::BTreeMap<SpaceId, Seq>,
-    pub fresh: BTreeSet<SpaceId>,
+    pub before_read: std::collections::BTreeMap<SpaceId, u64>,
     pub reserved: BTreeSet<OutboxId>,
 }
 
@@ -2034,22 +2034,17 @@ pub(crate) fn sendable(
         if space.state == space::SpaceState::Leaving {
             cancel_refused(ctx, space.space)?;
         }
-        if let Some(entry) = first_open(ctx, space.space)?
-            && !crate::transmission::ready(ctx, entry.id)?
-        {
-            if let Some(reason) = crate::transmission::final_refusal(ctx, entry.id)? {
-                fail_refused(ctx, entry, reason)?;
-                continue;
-            }
-            if !session.is_some_and(|read| {
-                read.fresh.contains(&space.space) && !read.reserved.contains(&entry.id)
-            }) || !crate::transmission::exhausted(ctx, entry.id)?
-            {
-                continue;
-            }
-            crate::transmission::again(ctx, entry.id)?;
-            if !crate::transmission::ready(ctx, entry.id)? {
-                continue;
+        if let Some(entry) = first_open(ctx, space.space)? {
+            use crate::transmission::Decision;
+            let before_read = session.filter(|r| !r.reserved.contains(&entry.id))
+                .and_then(|r| r.before_read.get(&space.space).copied());
+            match crate::transmission::decision(ctx, &entry, before_read)? {
+                Decision::Send => {}
+                Decision::Wait => continue,
+                Decision::Fail(reason) => {
+                    fail_refused(ctx, entry, reason)?;
+                    continue;
+                }
             }
         }
         prepare_space(ctx, space.space)?;

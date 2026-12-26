@@ -1127,3 +1127,38 @@ async fn an_unanswered_message_goes_again_into_a_later_epoch() {
         client.close().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review_another_old_connection_cannot_renew_an_unanswered_send() {
+    let clock = ManualClock::new(Timestamp::from_millis(1_800_000_000_000));
+    let pki = Pki::new(Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 9875, PrincipalKind::Human).await;
+    retry::set_retry_policy(&member, policy(1, DurationMs::from_secs(1)));
+    let ep = &member.endpoint;
+    let space = ep.create_space(
+        pki.template(rtk_policy::SpaceTemplate::Solo), SpaceKind::Solo,
+    ).await.unwrap();
+    let thread = ep.space_position(space).await.unwrap().main_thread;
+    let a = BrokerClient::start(ep.clone(), broker.connector());
+    let b = BrokerClient::start(ep.clone(), broker.connector());
+    for client in [&a, &b] {
+        client.connected(WAIT).await.unwrap();
+        client.read_through(space, WAIT).await.unwrap();
+    }
+    broker.overload_sends(100, true);
+    let id = ep.send_text(space, thread, "one try".into()).await.unwrap();
+    eventually(ep, || async { broker.send_attempts() >= 1 }).await;
+    clock.advance(DurationMs::from_secs(2));
+    // A new space makes both drivers run a pass. Its initial automatic cursor
+    // request follows that driver's flush on the same transport.
+    let other = ep.create_space(
+        pki.template(rtk_policy::SpaceTemplate::Solo), SpaceKind::Solo,
+    ).await.unwrap();
+    eventually(ep, || async { broker.readers(other) == 2 }).await;
+    assert_eq!(broker.send_attempts(), 1);
+    assert_eq!(ep.outbox_status(id).await.unwrap(),
+        OutboxStatus::Failed(Outcome::OutcomeUnknown { reason: None }));
+    a.close().await;
+    b.close().await;
+}
