@@ -525,6 +525,39 @@ async fn scenario(mut env: Env) {
         member.endpoint.inbox_entry(update).await.unwrap().is_some()
     })
     .await;
+    // A weekend of consecutive positions, between two readable updates.
+    // Keep the exact references from the sender, independently of inbox order.
+    let mut withheld = vec![asked, source];
+    for i in 0..300 {
+        let mut note = Compose::new(
+            space,
+            thread,
+            Payload::Text(TextPayload {
+                text: format!("Weekend note {i}"),
+                supersedes: None,
+            }),
+        );
+        note.derivative_policy.snapshot = DerivativeValue::Allow;
+        let id = sender.endpoint.send(note).await.unwrap();
+        sender_client.wait_accepted(id, WAIT).await.unwrap();
+        withheld.push(sender.endpoint.sent_ref(id).await.unwrap());
+    }
+    let mut last = Compose::new(
+        space,
+        thread,
+        Payload::Text(TextPayload {
+            text: "Monday update".into(),
+            supersedes: None,
+        }),
+    );
+    last.derivative_policy.snapshot = DerivativeValue::Allow;
+    let last = second.endpoint.send(last).await.unwrap();
+    second_client.wait_accepted(last, WAIT).await.unwrap();
+    let monday = second.endpoint.sent_ref(last).await.unwrap();
+    sdk::eventually(&member.endpoint, || async {
+        member.endpoint.inbox_entry(monday).await.unwrap().is_some()
+    })
+    .await;
     let other_thread = sender
         .endpoint
         .create_thread(space, "outside the registration thread".into())
@@ -554,7 +587,7 @@ async fn scenario(mut env: Env) {
     .await;
     member
         .endpoint
-        .apply_burn_feed(space, Vec::new(), pki.burn_head(space, update.seq))
+        .apply_burn_feed(space, Vec::new(), pki.burn_head(space, monday.seq))
         .await
         .unwrap();
     let key = http_signatures::HolderKey::generate(&mut rtk_crypto::OsRng);
@@ -1051,18 +1084,22 @@ async fn scenario(mut env: Env) {
     };
     let mut cursors = Vec::new();
     for watch in [false, true] {
-        let page = inbox_from(watch, serde_json::Value::Null, 0, 128).await;
-        let messages = page["messages"].as_array().unwrap();
-        assert_eq!(messages.len(), 1, "{page}");
-        assert_eq!(messages[0]["message"], serde_json::json!(update));
-        let still = inbox_from(
-            watch,
-            page["next_cursor"].clone(),
-            if watch { 0 } else { 200 },
-            1,
-        )
-        .await;
-        assert_eq!(still["next_cursor"], page["next_cursor"]);
+        let mut cursor = serde_json::Value::Null;
+        let mut visible = Vec::new();
+        for _ in 0..4 {
+            let page = inbox_from(watch, cursor, 0, 128).await;
+            cursor = page["next_cursor"].clone();
+            assert!(cursor.as_str().unwrap().len() <= 128, "{cursor}");
+            visible.extend(
+                page["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|m| m["message"].clone()),
+            );
+        }
+        assert_eq!(visible, [update, monday].map(|m| serde_json::json!(m)));
+        let still = inbox_from(watch, cursor, if watch { 0 } else { 200 }, 1).await;
         assert_eq!(still["messages"], serde_json::json!([]), "{still}");
         cursors.push((watch, still["next_cursor"].clone()));
     }
@@ -1072,14 +1109,24 @@ async fn scenario(mut env: Env) {
         .await
         .unwrap();
     sender_client.wait_accepted(renewed, WAIT).await.unwrap();
+    withheld.sort_by_key(|m| m.seq);
     for (watch, mut cursor) in cursors {
-        for expected in [asked, source] {
-            let page = inbox_from(watch, cursor, if watch { 0 } else { 30_000 }, 1).await;
+        let mut recovered = Vec::<rtk_types::MessageRef>::new();
+        for limit in [1, 128, 128, 128] {
+            let page = inbox_from(watch, cursor, if watch { 0 } else { 30_000 }, limit).await;
             let messages = page["messages"].as_array().unwrap();
-            assert_eq!(messages.len(), 1, "{page}");
-            assert_eq!(messages[0]["message"], serde_json::json!(expected));
+            assert!(
+                !messages.is_empty() && messages.len() <= limit as usize,
+                "{page}"
+            );
+            for message in messages {
+                recovered.push(serde_json::from_value(message["message"].clone()).unwrap());
+            }
             cursor = page["next_cursor"].clone();
+            assert!(cursor.as_str().unwrap().len() <= 128, "{cursor}");
         }
+        recovered.sort_by_key(|m| m.seq);
+        assert_eq!(recovered, withheld);
         let drained = inbox_from(watch, cursor, 0, 128).await;
         assert_eq!(drained["messages"], serde_json::json!([]), "{drained}");
     }
