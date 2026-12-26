@@ -360,6 +360,32 @@ fn retry_rejects_a_missing_draw_or_an_unused_suffix() {
     let expected = ["runtime.retry"];
     check_runtime_trace(&[record(vec![0, 5008])], &expected).unwrap();
     assert!(check_runtime_trace(&[record(vec![0])], &expected).is_err());
+    // With this valid policy and clock the live RNG cannot run out.
+    let mut short = record(vec![0]);
+    let malformed: rtk_delivery::Result<rtk_delivery::RetryDecision> =
+        Err(Outcome::Malformed.into());
+    short.decision = rtk_delivery::trace::encode(&malformed).unwrap();
+    assert!(matches!(
+        check_runtime_trace(&[short], &expected),
+        Err(Error::Trace {
+            index: 0,
+            kind: TraceFailure::Input
+        })
+    ));
+    // A clock preceding the start really does refuse without drawing.
+    let early = rtk_delivery::trace::Input::Retry {
+        policy,
+        failures: 1,
+        started: Timestamp::from_millis(1),
+        samples: vec![],
+    };
+    let refused = rtk_env::TraceRecord::new(
+        early.machine(),
+        rtk_codec::to_vec(&early).unwrap(),
+        rtk_delivery::trace::encode(&malformed).unwrap(),
+        Timestamp::UNIX_EPOCH,
+    );
+    check_runtime_trace(&[refused], &expected).unwrap();
     assert!(check_runtime_trace(&[record(vec![5008, 1])], &expected).is_err());
 }
 

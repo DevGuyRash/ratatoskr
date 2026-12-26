@@ -208,9 +208,15 @@ fn replay(record: &TraceRecord, wakes: &mut BTreeMap<SpaceId, Wakes>) -> Result<
             samples,
         } => {
             let mut draws = samples.into_iter();
-            let result =
-                rtk_delivery::retry_with_samples(policy, failures, at, started, || draws.next());
-            if draws.next().is_some() {
+            // Exhausting the recording is an input failure even if the recorded
+            // decision happens to match the machine's missing-sample error.
+            let mut missing = false;
+            let result = rtk_delivery::retry_with_samples(policy, failures, at, started, || {
+                let draw = draws.next();
+                missing |= draw.is_none();
+                draw
+            });
+            if missing || draws.next().is_some() {
                 return Err(Error::Malformed);
             }
             encode(&result)?
