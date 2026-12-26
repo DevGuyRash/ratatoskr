@@ -769,7 +769,10 @@ impl CustodianPeer {
     }
     /// Why this custodian's class is withheld, if it is. A remote custodian's SC-1 rests on its
     /// running on another machine than the agents (§17.5), and on what its principal published.
-    #[cfg(any(feature = "remote-custodian", all(any(unix, windows), feature = "notify")))]
+    #[cfg(any(
+        feature = "remote-custodian",
+        all(any(unix, windows), feature = "notify")
+    ))]
     pub(crate) fn withheld(&self) -> Option<&'static str> {
         match self {
             Self::Local(_) => None,

@@ -476,7 +476,7 @@ impl<'a> History<'a> {
         'again: loop {
             let mut history = start.clone();
             let mut waiting = Waiting::default();
-            for (index, entry) in read.iter().enumerate() {
+            for index in 0..read.len() {
                 let changed = history.try_and_drain(index, read, &mut waiting, contested);
                 if history.met(index, changed, contested)? {
                     continue 'again;

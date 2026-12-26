@@ -353,7 +353,8 @@ impl<S: PrimaryStore> PrimaryStore for Counting<S> {
         let page = self.inner.read_space_from(space, from, max).await?;
         let actor = *self.generation_task.lock().unwrap();
         let stall = self.page_stall.lock().unwrap().take_if(|s| {
-            !s.before && s.space == space
+            !s.before
+                && s.space == space
                 && s.from == from
                 && actor.is_none_or(|id| Some(id) == tokio::task::try_id())
         });
