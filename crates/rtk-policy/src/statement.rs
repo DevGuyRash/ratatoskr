@@ -154,7 +154,18 @@ fn manifest(verb: &str, manifest: &ConsentManifest) -> String {
 /// that no name can pass for a sentence of its own. A statement whose subject cannot be shown from
 /// it is refused, and so is a sealed consent without its opening.
 pub fn render_statement(statement: &ControllerStatement) -> Result<String, PolicyError> {
-    let body = match statement.body.opened() {
+    let body = render_statement_body(&statement.body)?;
+    Ok(format!(
+        "Controller statement for principal {}, dated {}.\n{body}",
+        statement.principal,
+        statement.signed_at.rfc3339()
+    ))
+}
+
+/// Render the decision before it is dated and signed. The caller shows
+/// the principal separately and binds both to its confirmation code.
+pub fn render_statement_body(body: &ControllerStatementBody) -> Result<String, PolicyError> {
+    let body = match body.opened() {
         ControllerStatementBody::ConsentNarrow(next) => manifest("Narrow", next),
         ControllerStatementBody::ConsentLoosen(next) => manifest("Loosen", next),
         ControllerStatementBody::ConsentReplace(next) => manifest("Replace", next),
@@ -264,9 +275,5 @@ pub fn render_statement(statement: &ControllerStatement) -> Result<String, Polic
             )
         }
     };
-    Ok(format!(
-        "Controller statement for principal {}, dated {}.\n{body}",
-        statement.principal,
-        statement.signed_at.rfc3339()
-    ))
+    Ok(body)
 }

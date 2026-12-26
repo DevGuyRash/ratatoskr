@@ -21,7 +21,7 @@ const PULL_APPROVAL: &str = "mention-pull-approval";
 /// The end of an agent's allowance and what its controllers signed.
 const PULL_DECISION: &str = "mention-pull-decision";
 /// How long an allowance lasts (§12.9: every one has an end).
-const PULL_LIFETIME: rtk_types::DurationMs = rtk_types::DurationMs::from_days(30);
+pub const PULL_LIFETIME: rtk_types::DurationMs = rtk_types::DurationMs::from_days(30);
 const APPEARED: &str = "thread-participant";
 /// Authenticated author/thread metadata, independent of content or mention text. Retaining
 /// this does not retain content after a burn: headers already retain author and thread.

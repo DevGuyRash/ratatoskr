@@ -674,7 +674,11 @@ fn the_owner_can_start_consent_anew_without_writing_a_manifest() {
     let preview = machine.rtk(None, &["consent", "reset"]);
     assert_eq!(preview["outcome"], "ceremony-required");
     let description = text(&preview, "reason");
-    assert!(description.contains("Ask about first contact from anyone"));
+    let (hints, decision) = description
+        .split_once("Decision covered by the code:")
+        .unwrap();
+    assert!(hints.contains("Local hints only"));
+    assert!(decision.contains("Ask about first contact from anyone"));
     assert!(description.contains("Deny secrets from anyone"));
     let code = description.rsplit_once("Code: ").unwrap().1;
     assert_eq!(
@@ -719,7 +723,11 @@ fn an_operator_reviews_what_their_agents_accept() {
             version.contains("operations executed on request: send"),
             "{version}"
         );
-        assert!(version.contains("another 89 days") || version.contains("another 90 days"));
+        let (hints, decision) = version.split_once("Decision covered by the code:").unwrap();
+        assert!(hints.contains("Local hints only"));
+        assert!(hints.contains("another 89 days") || hints.contains("another 90 days"));
+        assert!(decision.contains("operations executed on request: send"));
+        assert!(!decision.contains("days left"));
         let code = version.rsplit_once("Code: ").unwrap().1;
         let wrong = ["consent", "review", "--code", "aaaaaaaa"];
         assert_eq!(machine.refused(agent, &wrong), "policy-denied");
@@ -819,7 +827,12 @@ fn a_person_lets_a_mention_pull_their_agent_into_a_thread() {
     let shown = machine.shared_shell(Some("bob"), &allow);
     assert_eq!(shown["outcome"], "ceremony-required", "{shown}");
     let said = text(&shown, "reason");
-    assert!(said.contains(space) && said.contains(person), "{said}");
+    let (_, decision) = said.split_once("Decision covered by the code:").unwrap();
+    assert!(
+        decision.contains(space) && decision.contains(person),
+        "{said}"
+    );
+    assert!(decision.contains("30 days from confirmation"));
     let code = said.rsplit_once("Code: ").unwrap().1;
     let with = |code| [&allow[..], &["--code", code]].concat();
     let wrong = with("aaaaaaaa");

@@ -777,6 +777,19 @@ fn replace_consent(
     )
 }
 
+fn owner_shell(a: &api::Api) -> (rtkd_core::ops::DispatchContext, rtkd_core::api::ApiCaller) {
+    let mut context = (*a.context()).clone();
+    let token = context.tokens.mint(&mut rand_core::OsRng).unwrap();
+    context.agents = rtkd_core::api::AgentDirectory::new(token.id());
+    let caller = rtkd_core::api::ApiCaller {
+        uid: rtk_ipc::current_user_id(),
+        token: token.id(),
+        frontend: None,
+        administrator: false,
+    };
+    (context, caller)
+}
+
 /// §12.9: what one controller key signed waits out its objection window and then applies, however
 /// often the allowances were issued again meanwhile. A lost replacement would go on renewing an
 /// allowance that its controller withdrew.
@@ -798,6 +811,20 @@ async fn a_consent_replacement_outlives_every_renewal_in_its_window() {
     daemon.clock.advance(DurationMs::from_days(19));
     assert_eq!(round().await, decided);
 
+    let (shell, owner) = owner_shell(&a);
+    let review = async || {
+        shell
+            .consent_step(
+                owner,
+                rtkd_core::consent::Request {
+                    agent: None,
+                    step: rtkd_core::consent::Step::Review { code: None },
+                },
+            )
+            .await
+            .unwrap()
+    };
+    let before = review().await;
     // A day before that renewal, one key of two withdraws the contact allowance.
     let withdrawn = without_contact(&decided, decided.version);
     let change = replace_consent(&daemon, withdrawn, &[&daemon.working]);
@@ -805,12 +832,29 @@ async fn a_consent_replacement_outlives_every_renewal_in_its_window() {
         a.call::<ops::ConsentReplace>(&change).await,
         Outcome::DurablyQueued,
     );
+    let waiting = review().await;
+    assert_ne!(
+        before["reply"]["proposal_id"],
+        waiting["reply"]["proposal_id"]
+    );
+    assert!(
+        waiting["reply"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("unless vetoed")
+    );
     daemon.clock.advance(DurationMs::from_days(2));
     assert_eq!(
         round().await,
         decided,
         "nothing is renewed while a controller's statement is pending"
     );
+    // Time passing changes a hint but neither the rules nor the pending decision.
+    assert_eq!(
+        waiting["reply"]["proposal_id"],
+        review().await["reply"]["proposal_id"]
+    );
+    drop(shell);
     // A version issued all the same says what the controller decided about.
     let endpoint = daemon.runtime.endpoint();
     let again = endpoint
@@ -1458,15 +1502,7 @@ async fn late_refusal(reset: bool) {
         .await,
     );
     assert_eq!(trace.controller.unwrap().unread_consent, [id]);
-    let mut context = (*a.context()).clone();
-    let token = context.tokens.mint(&mut rand_core::OsRng).unwrap();
-    context.agents = rtkd_core::api::AgentDirectory::new(token.id());
-    let caller = rtkd_core::api::ApiCaller {
-        uid: rtk_ipc::current_user_id(),
-        token: token.id(),
-        frontend: None,
-        administrator: false,
-    };
+    let (context, caller) = owner_shell(&a);
     let review = context
         .consent_step(
             caller,
