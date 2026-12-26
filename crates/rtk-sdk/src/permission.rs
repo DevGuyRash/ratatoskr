@@ -42,11 +42,15 @@ struct Permission {
     exchange: Option<Exchange>,
     /// The space's admission agent gave it, so it rests on the rule (§13.2).
     by_rule: bool,
-    ordered: Option<Ordered>,
+    /// [`Ordered::Commit`].
+    ordered: Option<OutboxId>,
+    /// [`Ordered::Leave`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    leaving: bool,
 }
 /// The one removal of a person that does not end a yes to them: the yes ordered it itself, to take
 /// out a device of theirs that never joined, or it was under way before the yes was given.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Ordered {
     /// This commit of this device, and no other.
     Commit(OutboxId),
@@ -94,10 +98,11 @@ pub(crate) fn give(
         until: exchange.map_or(statement.expires, |of| of.until.min(statement.expires)),
         exchange,
         by_rule,
-        ordered,
+        ordered: None,
+        leaving: false,
     };
     let key = key(space, person, &space::invitation_digest(invitation)?);
-    ctx.tx.put(PERMISSION, &key, &permission)
+    ctx.tx.put(PERMISSION, &key, &permission.after(ordered))
 }
 
 /// `commit` is the step the yes that is `invitation` takes before anybody can answer it. Every other
@@ -114,8 +119,7 @@ pub(crate) fn order(
         return Ok(());
     };
     let ordered = Some(Ordered::Commit(commit));
-    ctx.tx
-        .put(PERMISSION, &key, &Permission { ordered, ..held })
+    ctx.tx.put(PERMISSION, &key, &held.after(ordered))
 }
 
 /// Whether this device could give the yes now, by what the space is and by what it knows: asked
@@ -217,7 +221,7 @@ pub(crate) fn open_until(
     let held: Option<Permission> = ctx.tx.get(PERMISSION, &key(space, person, invitation))?;
     Ok(held
         .filter(|held| ctx.now < held.until)
-        .map(|held| (held.until, held.ordered)))
+        .map(|held| (held.until, held.ordered())))
 }
 /// Whether that yes is for after a removal of `person` that is still to come.
 pub(crate) fn waits_for_removal(
@@ -247,6 +251,22 @@ pub(crate) enum Which<'a> {
     Person(PrincipalId),
 }
 impl Permission {
+    fn ordered(&self) -> Option<Ordered> {
+        let commit = self.ordered.map(Ordered::Commit);
+        commit.or(self.leaving.then_some(Ordered::Leave))
+    }
+    fn after(self, removal: Option<Ordered>) -> Self {
+        let (ordered, leaving) = match removal {
+            Some(Ordered::Commit(commit)) => (Some(commit), false),
+            Some(Ordered::Leave) => (None, true),
+            None => (None, false),
+        };
+        Self {
+            ordered,
+            leaving,
+            ..self
+        }
+    }
     fn is_of(&self, request: RequestId) -> bool {
         self.exchange.is_some_and(|of| of.request == request)
     }
@@ -404,7 +424,7 @@ pub(crate) fn follow_roster(
             .scan::<Permission>(PERMISSION, &of_person(space, person))?;
         ended_for(ctx, space, Some(person))?;
         for (key, held) in held {
-            let ordered = match held.ordered {
+            let ordered = match held.ordered() {
                 Some(Ordered::Commit(commit)) if own == Some(commit) => None,
                 Some(Ordered::Leave) if left => {
                     let inside = roster.iter().any(|member| member.principal == person);
@@ -412,8 +432,7 @@ pub(crate) fn follow_roster(
                 }
                 _ => continue,
             };
-            ctx.tx
-                .put(PERMISSION, &key, &Permission { ordered, ..held })?;
+            ctx.tx.put(PERMISSION, &key, &held.after(ordered))?;
         }
     }
     follow(ctx, space)
