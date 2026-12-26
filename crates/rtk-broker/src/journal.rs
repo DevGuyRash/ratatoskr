@@ -1392,6 +1392,9 @@ pub(crate) struct SpaceState {
     /// ([`Self::stamp`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) last_at: Option<Timestamp>,
+    /// Higher floor ordered by a signed control, until its envelope is published (§8.3).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) pending_floor: Option<(rtk_types::Generation, rtk_types::DurationMs)>,
 }
 
 impl SpaceState {
@@ -1418,6 +1421,9 @@ impl<'de> Deserialize<'de> for SpaceState {
             changes: crate::wire::compat::Newer<Option<AuthorityChanges>>,
             #[serde(default)]
             last_at: crate::wire::compat::Newer<Option<Timestamp>>,
+            #[serde(default)]
+            pending_floor:
+                crate::wire::compat::Newer<Option<(rtk_types::Generation, rtk_types::DurationMs)>>,
         }
         let fields: Fields = crate::wire::compat::fields(deserializer)?;
         Ok(Self {
@@ -1428,6 +1434,7 @@ impl<'de> Deserialize<'de> for SpaceState {
             noticed_through: fields.noticed_through,
             changes: fields.changes.0,
             last_at: fields.last_at.0,
+            pending_floor: fields.pending_floor.0,
         })
     }
 }
@@ -1475,6 +1482,7 @@ impl Default for SpaceState {
             noticed_through: 0,
             changes: None,
             last_at: None,
+            pending_floor: None,
         }
     }
 }

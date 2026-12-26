@@ -15,6 +15,7 @@ use rtk_proto::{BurnRequest, Cursor, Frame, SendAccepted, SessionResume, Signed}
 use rtk_types::{DurationMs, Generation, MessageRef, Outcome, Seq};
 
 on_both! {
+    a_floor_in_force_before_publication_survives_restart => pending_floor;
     sender_heads_recover_after_upgrade => sender_upgrade;
     concurrent_preparations_share_one_sender_position => sender_position;
     member_transport_recovers_the_cursor_and_preserves_burn_and_epoch_order => member_transport;
@@ -589,6 +590,39 @@ async fn who_burns(env: Env) {
     for client in [alice, bob, carol] {
         client.close().await;
     }
+    broker.stop().await;
+}
+
+async fn pending_floor(env: Env) {
+    let id = env.org.identity();
+    let broker = env.start(Start::default()).await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut alice).await;
+    let sent = send_text(&mut alice, space, 0, b"retain").await;
+    let floor = DurationMs::from_hours(1);
+    let control = Spec {
+        kind: rtk_types::Kind::Control,
+        op_class: rtk_types::OpClass::Control,
+        claim: Some((
+            rtk_proto::StateChange::RaiseRetentionFloor(floor),
+            Generation(0),
+        )),
+        ..Spec::text()
+    };
+    let change = message(&id, space, 0, &control, b"policy");
+    open_or_refusal::<SendAccepted>(&alice.call(&change).await).unwrap();
+    alice.close().await;
+    broker.stop().await;
+
+    let broker = env.start(Start::default()).await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &id).await;
+    let request = burn_of(&id, space, &sent);
+    assert_eq!(
+        open_or_refusal::<AuthorityAck>(&alice.call(&request).await).unwrap_err(),
+        Outcome::BurnConflictsRetentionFloor
+    );
+    send_text(&mut alice, space, 0, b"still live").await;
+    alice.close().await;
     broker.stop().await;
 }
 

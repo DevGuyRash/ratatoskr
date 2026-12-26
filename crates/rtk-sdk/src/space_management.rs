@@ -715,17 +715,18 @@ impl Endpoint {
                 group: group.clone(),
                 statement,
             };
-            let carrier = crate::outbox::queue(
-                ctx,
-                Compose::new(
-                    space,
-                    record.main_thread,
-                    Payload::Control(ControlPayload::Domain {
-                        name: CONTROL.into(),
-                        body: rtk_codec::to_vec(&change)?,
-                    }),
-                ),
-            )?;
+            let mut compose = Compose::new(
+                space,
+                record.main_thread,
+                Payload::Control(ControlPayload::Domain {
+                    name: CONTROL.into(),
+                    body: rtk_codec::to_vec(&change)?,
+                }),
+            );
+            if let Some(raise) = raised_floor(&record.policy, &change.policy)? {
+                compose.state_change = Some((raise, Generation(0)));
+            }
+            let carrier = crate::outbox::queue(ctx, compose)?;
             crate::outbox::note_change(ctx, space, carrier)?;
             let outbox = if group != record.group {
                 crate::outbox::require_lasting(ctx, &record, "space:admin")?;
@@ -1110,7 +1111,22 @@ pub(crate) fn check_send(record: &SpaceRecord, class: &HeaderBurnClass) -> Resul
     Ok(())
 }
 
-pub(crate) fn apply(ctx: &mut Ctx<'_>, space: SpaceId, author: &Author, body: &[u8]) -> Result<()> {
+fn raised_floor(
+    current: &SpacePolicy,
+    next: &SpacePolicy,
+) -> Result<Option<rtk_proto::StateChange>> {
+    let floor = next.envelope()?.retention.floor();
+    Ok((floor > current.envelope()?.retention.floor())
+        .then_some(rtk_proto::StateChange::RaiseRetentionFloor(floor)))
+}
+
+pub(crate) fn apply(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    author: &Author,
+    body: &[u8],
+    claim: Option<rtk_proto::StateChange>,
+) -> Result<()> {
     let change: Change = rtk_codec::from_slice(body)?;
     let mut record = space::load(ctx.tx, space)?;
     let sender = author.principal;
@@ -1120,6 +1136,9 @@ pub(crate) fn apply(ctx: &mut Ctx<'_>, space: SpaceId, author: &Author, body: &[
     let device = change.statement.statement.creator_device;
     author.made(&change.statement, sender, device)?;
     check_change(ctx, space, &change)?;
+    if raised_floor(&record.policy, &change.policy)? != claim {
+        return Err(Outcome::HeaderMismatch.into());
+    }
     let next = keep_governance(&record.policy, change.policy.clone());
     require_author(&record, &next, &change.group, sender, ctx.now)?;
     if change.group == record.group {

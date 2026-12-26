@@ -572,6 +572,7 @@ pub(crate) fn merge_e1_state(current: Option<Vec<u8>>, restored: Vec<u8>) -> Bro
         restored.roster_version = restored.roster_version.max(current.roster_version);
         restored.policy_generation = restored.policy_generation.max(current.policy_generation);
         restored.noticed_through = restored.noticed_through.max(current.noticed_through);
+        restored.pending_floor = restored.pending_floor.max(current.pending_floor);
         restored.last_at = restored.last_at.max(current.last_at);
         let latest = |changes: &AuthorityChanges| changes.last.0;
         restored.changes = [restored.changes, current.changes]
@@ -1860,6 +1861,7 @@ where
             noticed_through: 0,
             changes: None,
             last_at: None,
+            pending_floor: None,
         });
         let mut roster = match txn.get(StateTable::Registers, roster_key()).await? {
             Some(bytes) => decode::<Roster>(&bytes)?,
@@ -2025,6 +2027,24 @@ where
         {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
+        if let Some(StateChange::RaiseRetentionFloor(_)) = header.claimed_state_change {
+            if header.kind != Kind::Control
+                || header.op_class != OpClass::Control
+                || header.audience != Audience::ThreadSubscribers
+                || header.burn_class != Default::default()
+            {
+                return Err(BrokerError::refused(Outcome::HeaderMismatch));
+            }
+            if !holds(
+                &self.rights_at(
+                    caller.principal,
+                    state.last_at.map_or(now, |last| last.max(now)),
+                ),
+                rights::ADMIN,
+            ) {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+        }
         let role_rights = self.rights_of(caller.principal);
         let registry = &shared.registry;
         if let Some(guest) = self.guest(caller.principal) {
@@ -2073,6 +2093,7 @@ where
         }
         if let Some(change) = header.claimed_state_change
             && !closing
+            && !matches!(change, StateChange::RaiseRetentionFloor(_))
         {
             self.apply_claim(&mut txn, &caller, &header, change, now)
                 .await?;
@@ -2110,6 +2131,16 @@ where
         };
         advance_sender(&mut txn, state.next_seq, &message.header).await?;
         let mut next = state;
+        if let Some(StateChange::RaiseRetentionFloor(floor)) = header.claimed_state_change {
+            let prior = state.pending_floor.filter(|(generation, _)| {
+                self.retention_policy
+                    .is_none_or(|(published, _)| published <= *generation)
+            });
+            next.pending_floor = Some((
+                header.policy_generation,
+                prior.map_or(floor, |(_, old)| old.max(floor)),
+            ));
+        }
         let record = LogRecord::Message(MessageRecord {
             header: message.header,
             mls: message.mls,
@@ -2758,6 +2789,7 @@ where
             StateChange::Accept
             | StateChange::Dispute
             | StateChange::ResolveDispute
+            | StateChange::RaiseRetentionFloor(_)
             | StateChange::CloseSpace => {
                 return Ok(());
             }
@@ -4424,20 +4456,11 @@ where
                     .await?
                     .map(|bytes| decode::<(Generation, rtk_types::RetentionClass)>(&bytes))
                     .transpose()?;
-                let envelope = match current {
-                    Some((generation, retention)) => rtk_retention::policy::Envelope {
-                        retention: rtk_retention::policy::live_retention(
-                            retention,
-                            header.statement.retention_class,
-                        )
-                        .map_err(|e| BrokerError::from_outcome(&e))?,
-                        generation,
-                    },
-                    None => rtk_retention::policy::Envelope {
-                        retention: header.statement.retention_class,
-                        generation: header.statement.policy_generation,
-                    },
-                };
+                let envelope = retention::retention_envelope(
+                    &header.statement,
+                    current,
+                    self.state.pending_floor,
+                )?;
                 if now
                     < envelope
                         .floor_at(record.accepted_at())
