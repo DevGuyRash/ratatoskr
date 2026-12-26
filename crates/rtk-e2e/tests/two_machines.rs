@@ -1467,6 +1467,46 @@ fn step(machine: &Machine, args: &[&str]) -> String {
     output
 }
 
+/// Send a file through the CLI. The receiver must find the exact message in the
+/// shared space, then read the bytes through its own broker (§7.9, §18.7).
+fn send_file(sender: &Machine, space: &str, name: &str, bytes: &[u8]) {
+    let mut key = [0; 16];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut key);
+    let send = json!({
+        "space": space, "text": name,
+        "idempotency_key": rtk_types::RequestId::from_bytes(key),
+        "attachments": [{
+            "name": "notes.txt", "media_type": "text/plain",
+            "source": {"kind": "inline", "data": data_encoding::BASE64.encode(bytes)}
+        }]
+    });
+    let sent = sender.rtk(&["send", "--args", &send.to_string()]);
+    assert!(
+        sent["reply"]["status"] == "completed" || sent["reply"]["outcome"] == "durably-queued",
+        "{sent}"
+    );
+}
+
+fn read_file(receiver: &Machine, space: &str, name: &str, bytes: &[u8]) {
+    let query = json!({"query": name, "space": space, "page": {"space": space, "limit": 10}});
+    let reference = receiver.wait_for(
+        &["message", "search", "--args", &query.to_string()],
+        |found| {
+            let mut matches = found["items"]
+                .as_array()?
+                .iter()
+                .filter(|entry| entry["text"] == name);
+            let message = matches.next()?["message"].clone();
+            assert!(matches.next().is_none(), "file duplicated after reconnect");
+            Some(message)
+        },
+    );
+    let range = json!({"message": reference, "index": 0, "offset": 0, "length": bytes.len()});
+    let chunk = receiver.done(&["attachment", "read", "--args", &range.to_string()]);
+    assert_eq!(chunk["complete"], true);
+    assert_eq!(chunk["data"], data_encoding::BASE64.encode(bytes));
+}
+
 /// Two operators peer their servers and list each other's organization (§18.1), with nothing but
 /// the commands and the files they send each other. Then a person of one writes to a person of the
 /// other by their name there.
@@ -1569,6 +1609,42 @@ fn people_of_two_servers_talk_once_their_operators_peered() {
     hears(&nils, "greetings from example.org");
     say(&nils, &space, "greetings from example.net");
     hears(&petra, "greetings from example.net");
+    // Only the sequencer stays online. Confirm local acceptance while the
+    // other side is down, and let the other side catch up without resending.
+    let [home, away] = running;
+    away.stop();
+    let notes = b"while the other server was away";
+    send_file(&petra, &space, "morning notes", notes);
+    hears(&petra, "morning notes");
+    say(&petra, &space, "second message during the outage");
+    hears(&petra, "second message during the outage");
+    let away = there.run();
+    hears(&nils, "second message during the outage");
+    read_file(&nils, &space, "morning notes", notes);
+
+    // In the other direction the upload crosses the peer link. The
+    // sequencer must keep the ciphertext through its own restart.
+    let reply = b"the reply from another organization";
+    send_file(&nils, &space, "evening notes", reply);
+    hears(&petra, "evening notes");
+    home.stop();
+    step(
+        &here.machine,
+        &[
+            "server",
+            "certificate",
+            "--dir",
+            here.directory.to_str().unwrap(),
+        ],
+    );
+    let home = here.run();
+    say(&petra, &space, "the sequencer is back");
+    hears(&nils, "the sequencer is back");
+    say(&nils, &space, "after certificate renewal");
+    hears(&petra, "after certificate renewal");
+    read_file(&petra, &space, "evening notes", reply);
+
+    let running = [home, away];
     // End trust on both sides. A machine that is off gets the new list
     // before its daemon runs again, including each operator's own machine.
     petra_daemon.stop();
