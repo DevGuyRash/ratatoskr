@@ -421,10 +421,21 @@ impl Proof {
         let copy = tempfile::tempdir_in(&self.directory).unwrap().keep();
         rtk_ipc::ensure_secure_socket_dir(&copy).unwrap();
         // A pipe's marker is open to nobody while the pipe is there.
-        run(Command::new(system("robocopy.exe"))
+        let mut backup = Command::new(system("robocopy.exe"));
+        backup
             .args([&data().join("services"), &copy])
             .args(["/E", "/B", "/COPY:DT", "/DCOPY:T", "/XJ", "/XF", "*.sock"])
-            .args(["/R:1", "/W:1", "/NP", "/NJH", "/NJS"]));
+            .args(["/R:1", "/W:1", "/NP", "/NJH", "/NJS"]);
+        let (status, out, err) = run(&mut backup);
+        assert_eq!(status.code(), Some(1), "backup: {status} {out}{err}");
+        // A list-only pass reports zero only when nothing remains to copy,
+        // nothing is extra and there are no mismatches or errors.
+        let (status, out, err) = run(backup.arg("/L"));
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "backup comparison: {status} {out}{err}"
+        );
         let mut copies = Vec::new();
         files(&copy, &mut copies);
         let kept: Vec<_> = copies
@@ -436,9 +447,18 @@ impl Proof {
                 (place, file)
             })
             .collect();
-        for name in ["keys.rce", "machine.key"] {
-            let found = kept.iter().filter(|(place, _)| place.ends_with(name));
-            assert!(found.count() >= 2, "{name}: {kept:?}");
+        for directory in [
+            Service::Endpoint.state().join("endpoint"),
+            Service::Endpoint.custodian_state().join("custodian"),
+        ] {
+            for name in ["keys.rce", "machine.key"] {
+                let expected = directory.join(name);
+                assert!(
+                    kept.iter().any(|(place, _)| place == &expected),
+                    "missing {}",
+                    expected.display()
+                );
+            }
         }
         kept
     }
@@ -453,18 +473,34 @@ fn nothing_is_there() {
     }
 }
 
-/// Make the account `name`, in the group of that SID.
-fn person(name: &str, password: &str, group: &str) {
-    must(
-        powershell()
-            .args([
-                "-Command",
-                "$ErrorActionPreference = 'Stop'; New-LocalUser -Name $env:RTK_NAME -Password (ConvertTo-SecureString $env:RTK_PASSWORD -AsPlainText -Force) | Out-Null; Add-LocalGroupMember -SID $env:RTK_GROUP -Member $env:RTK_NAME",
-            ])
-            .env("RTK_NAME", name)
-            .env("RTK_PASSWORD", password)
-            .env("RTK_GROUP", group),
+fn check_people() {
+    let users = must(powershell().args([
+        "-Command",
+        "$ErrorActionPreference = 'Stop'; Get-LocalUser | ForEach-Object { $_.Name }",
+    ]));
+    for name in [OPERATOR, OTHER, ADMINISTRATOR] {
+        assert!(
+            !users.lines().any(|user| user.eq_ignore_ascii_case(name)),
+            "account already exists: {name}"
+        );
+    }
+}
+
+fn person(name: &str, password: &str, group: &str, created: &mut Vec<String>) {
+    let (status, sid, _) = run(powershell()
+        .args(["-Command", "$ErrorActionPreference = 'Stop'; (New-LocalUser -Name $env:RTK_NAME -Password (ConvertTo-SecureString $env:RTK_PASSWORD -AsPlainText -Force)).SID.Value"])
+        .env("RTK_NAME", name)
+        .env("RTK_PASSWORD", password));
+    assert!(
+        status.success() && !sid.trim().is_empty(),
+        "could not create {name}"
     );
+    let sid = sid.trim();
+    created.push(sid.to_owned());
+    must(powershell()
+        .args(["-Command", "$ErrorActionPreference = 'Stop'; Add-LocalGroupMember -SID $env:RTK_GROUP -Member (Get-LocalUser -SID $env:RTK_SID)"])
+        .env("RTK_SID", sid)
+        .env("RTK_GROUP", group));
 }
 
 fn prove() {
@@ -479,6 +515,7 @@ fn prove() {
     }
     // An installation somebody uses is never touched: this ends before anything changes.
     nothing_is_there();
+    check_people();
     // Below a directory every account can reach, which the checkout need not be.
     let directory = tempfile::Builder::new()
         .prefix("rtk-proof-")
@@ -506,8 +543,11 @@ fn prove() {
         steps: Vec::new(),
         started: Instant::now(),
     };
-    let passed =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| steps(&mut proof))).is_ok();
+    let mut created = Vec::new();
+    let passed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        steps(&mut proof, &mut created)
+    }))
+    .is_ok();
     if !passed {
         for service in services() {
             let (_, state, _) = run(Command::new(system("sc.exe")).args(["queryex", &service]));
@@ -525,9 +565,19 @@ fn prove() {
             let _ = run(Command::new(installed()).args(["install", "--system", "--uninstall"]));
         }
     }
-    for name in [OPERATOR, OTHER, ADMINISTRATOR] {
-        quiet("net.exe", &["user", name, "/delete"]);
+    let mut cleaned = true;
+    for sid in created {
+        cleaned &= run(powershell()
+            .args([
+                "-Command",
+                "$ErrorActionPreference = 'Stop'; Remove-LocalUser -SID $env:RTK_SID",
+            ])
+            .env("RTK_SID", sid))
+        .0
+        .success();
     }
+    assert!(cleaned, "could not remove all proof accounts");
+    check_people();
     assert!(passed, "the proof did not pass");
     let file = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .parent()
@@ -541,7 +591,7 @@ fn prove() {
     );
 }
 
-fn steps(proof: &mut Proof) {
+fn steps(proof: &mut Proof, created: &mut Vec<String>) {
     let administrators = "S-1-5-32-544";
     let users = "S-1-5-32-545";
     for (name, group) in [
@@ -549,7 +599,7 @@ fn steps(proof: &mut Proof) {
         (OTHER, users),
         (ADMINISTRATOR, administrators),
     ] {
-        person(name, &proof.password, group);
+        person(name, &proof.password, group, created);
     }
     let release = Release::new(proof.program("release"));
     let rtkd = proof.program("rtkd.exe");
@@ -708,7 +758,14 @@ fn steps(proof: &mut Proof) {
     proof.step("the service manager starts a killed custodian again, and it still has the secret");
 
     // ---- Upgrades ----
+    let previous = rtk_crypto::sha256(&fs::read(installed()).unwrap());
     let failed = proof.install(&release.options(2, &system("whoami.exe"), true));
+    let restored = fs::read(installed()).map(|bytes| rtk_crypto::sha256(&bytes));
+    assert_eq!(
+        restored.as_ref().ok(),
+        Some(&previous),
+        "rollback from installed rtkd: {failed}, file: {restored:?}"
+    );
     assert!(
         failed["reply"]["reason"]
             .as_str()
@@ -757,6 +814,24 @@ fn steps(proof: &mut Proof) {
         &proof.rtk(OPERATOR, &["install", "--system", "--uninstall"]),
         "policy-denied",
     );
+    // While another installer owns both files, removal must report the lock
+    // before it even attempts to open the unreadable receipt.
+    {
+        let exclusive = |path| {
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(path)
+                .unwrap()
+        };
+        let _lock = exclusive(data().join("installer").join("lock"));
+        let _receipt = exclusive(data().join("install.json"));
+        let busy = proof.install(&["--uninstall".into()]);
+        assert_eq!(
+            busy["reply"]["reason"], "another installer is running",
+            "{busy}"
+        );
+    }
     result(proof.install(&["--uninstall".into()]));
     nothing_is_there();
     proof.step("removal leaves no service, key or file");

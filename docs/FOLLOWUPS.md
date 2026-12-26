@@ -146,7 +146,7 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 - **A system install on Windows separates nothing until a release is signed for it.** The class waits for the release signers' conformance record of the exact build, and none was made yet. Until then the program reports SC-3 and says why. The proof is `rtk-e2e` `system_install_windows`, on a machine of GitHub's (`windows_install` in `ci.yml`), and it has not passed yet.
 - **The Windows system install has no agent confinement** (X2, PRD §17.5), no veiled uses, and no `--root` for an image.
 - **The registration of a user service** on Windows and macOS was compiled and never run.
-- **Nothing has run on macOS or on AArch64,** the [system install](#macos-system-install) included.
+- The [macOS system install](#macos-system-install) ran partway on ARM64.
 
 ## Setting up a server
 
@@ -520,7 +520,7 @@ Open:
 
 ## macOS system install
 
-[The guide](../crates/rtkd-core/README.md#macos-system-install) says what it keeps from your agents and what still reaches the keys. **No Mac has run it yet.** `rtk-e2e`'s `system_install_macos` is to try it on a Mac of GitHub's (`macos` in `ci.yml`), and has not passed.
+The first GitHub runner allowed every administrator to use sudo without a password. The workflow now reserves that exception for the job account. [The installation guide](../crates/rtkd-core/README.md#macos-system-install) explains the assumptions. A complete run with System Integrity Protection enabled remains outstanding.
 
 Open:
 

@@ -372,12 +372,16 @@ fn replace(path: &Path, bytes: &[u8], readers: &[&str]) -> Result<()> {
     acl::administer(file.path(), &readers)?;
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
-    if path == executable() && path.exists() {
-        // This may be the program that runs now, whose file can be moved and not replaced.
+    // Rollback can replace the stopped candidate directly. The retired image may
+    // still be running this installer, so leave it alone unless a move is necessary.
+    if let Err(error) = file.persist(path) {
+        if path != executable() || !path.try_exists()? {
+            return Err(error.error.into());
+        }
         remove(&retired())?;
         fs::rename(path, retired())?;
+        error.file.persist(path).map_err(|error| error.error)?;
     }
-    file.persist(path).map_err(|error| error.error)?;
     Ok(())
 }
 /// For everyone to read, as every file of the installation without a secret is.
@@ -1056,10 +1060,14 @@ fn put_in_place(
 pub fn uninstall(root: &Path) -> Result<()> {
     only_this_computer(root)?;
     let manager = administrator()?;
-    let mut removing =
-        read_receipt()?.ok_or_else(|| Error::refused(Outcome::NotFound, "installation"))?;
+    // Avoid creating an empty installation on a machine with nothing to remove.
+    if !receipt().try_exists()? {
+        return Err(Error::refused(Outcome::NotFound, "installation"));
+    }
     directories()?;
     let lock = lock()?;
+    let mut removing =
+        read_receipt()?.ok_or_else(|| Error::refused(Outcome::NotFound, "installation"))?;
     for path in removing.files.keys().chain(removing.previous.keys()) {
         let Some(bytes) = optional(acl::read_administered(path, MAX_EXECUTABLE))? else {
             continue;

@@ -4,9 +4,10 @@
 //! It installs `rtkd` on the machine it runs on, the way an administrator does, plays the operator,
 //! an agent of the operator's own account and another person against it, and removes it again. No
 //! machine that somebody uses should take part: it refuses one that has an installation, and only
-//! runs where `RTK_PROVE_ON_THIS_MAC=1` says that it may and `sudo` asks for no password, as on
-//! GitHub's macOS machines. Elsewhere on macOS it fails, unless `RTK_ALLOW_SKIP_GUEST=1` says that this
-//! run leaves the separation unproven. On another system there is nothing for it to do.
+//! runs with `RTK_PROVE_ON_THIS_MAC=1`. Only the job account should have passwordless sudo.
+//! The test operator must need a password. Results with System Integrity Protection off do
+//! not cover a Mac with it enabled. Skipping with `RTK_ALLOW_SKIP_GUEST=1` leaves separation
+//! unproven. On another system there is nothing for it to do.
 //!
 //! A passing run writes `system-install-proof-macos.json` to the target directory: the exact build it
 //! proved and the steps it passed. `release-records sign` and `rtkd release` take it to sign that
