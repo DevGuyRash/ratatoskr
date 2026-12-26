@@ -29,6 +29,8 @@ struct World {
     alice: Identity,
     peer_org: Org,
     peer: FakePeer,
+    other: TestBroker,
+    bob: Identity,
 }
 
 async fn world(env: &Env) -> World {
@@ -46,12 +48,40 @@ async fn world(env: &Env) -> World {
         kt: peer_kt([peer_org.id]),
         handle_domains: BTreeSet::new(),
     };
-    let trust = vec![env.org.anchor.clone(), peer_org.anchor.clone()];
+    let home = Org::new(false);
+    let other = Site::other(env, &ca, "b.peers.test", home.id, "b.example").await;
+    let bob = home.identity();
+    let trust = vec![
+        env.org.anchor.clone(),
+        peer_org.anchor.clone(),
+        home.anchor.clone(),
+    ];
     let options = Start {
-        trust: Some(trust),
+        trust: Some(trust.clone()),
         ..Start::default()
     };
-    let broker = site.start(env, vec![pin], options).await;
+    let broker = site
+        .start(env, vec![pin, other.as_peer(&ca)], options)
+        .await;
+    let other_id = other.id();
+    let other = other
+        .start(
+            env,
+            vec![site.as_peer(&ca)],
+            Start {
+                trust: Some(trust),
+                ..Start::default()
+            },
+        )
+        .await;
+    wait_peered(&broker, other_id).await;
+    other
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(bob.principal),
+            kt_entry_of(bob.principal, &bob.credential, &[&bob.certificate]),
+        )
+        .await;
     let peer = FakePeer::connect(&site, &ca, &cert, key, None).await;
     wait_peered(&broker, peer.id).await;
 
@@ -79,6 +109,8 @@ async fn world(env: &Env) -> World {
         alice,
         peer_org,
         peer,
+        other,
+        bob,
     }
 }
 
@@ -109,8 +141,16 @@ async fn revoked_by_a_peer(env: Env) {
     let forged = revocation(&world.peer, 1, &world.peer_org, world.alice.principal);
     world.peer.send(&forged).await;
     // One of its own people after it: the link stood, and both were judged.
-    let own = PrincipalId::from_bytes(random16());
-    let genuine = revocation(&world.peer, 2, &world.peer_org, own);
+    let stolen = world.bob.principal;
+    let mut also_forged = revocation(&world.peer, 2, &world.peer_org, stolen);
+    if let PeerMessage::Authority { credential, .. } = &mut also_forged {
+        let mut claim = credential.statement.clone();
+        claim.home_nonce = world.bob.credential.statement.home_nonce;
+        **credential = world.peer_org.sign_credential(claim);
+    }
+    world.peer.send(&also_forged).await;
+    let own = world.peer_org.identity().principal;
+    let genuine = revocation(&world.peer, 3, &world.peer_org, own);
     world.peer.send(&genuine).await;
     let authority = world.broker.running.authority();
     tokio::time::timeout(WAIT, async {
@@ -126,9 +166,16 @@ async fn revoked_by_a_peer(env: Env) {
     .expect("the peer revokes its own people");
     let target = RevocationTarget::Principal(world.alice.principal);
     assert!(!authority.revoked(target).await.unwrap());
+    assert!(
+        !authority
+            .revoked(RevocationTarget::Principal(stolen))
+            .await
+            .unwrap()
+    );
     create_space(&mut alice).await;
     alice.close().await;
     drop(world.peer);
+    world.other.stop().await;
     world.broker.stop().await;
 }
 
@@ -141,37 +188,63 @@ async fn relayed_by_a_peer(env: Env) {
         after: Seq(0),
         max: 16,
     };
-    let origin = Origin {
-        certificate: world.alice.certificate.clone(),
-        credential: world
-            .peer_org
-            .credential(world.alice.principal, PrincipalKind::Human),
-        probationary: false,
-        authorities: Vec::new(),
-    };
-    let request = PeerMessage::Request {
-        id: 7,
-        route: route(&world.peer, 1),
-        space,
-        session: SessionId::from_bytes(random16()),
-        origin: Box::new(origin),
-        frame: Frame::wrap(5, &read).unwrap(),
-    };
-    world.peer.send(&request).await;
-    let answer = tokio::time::timeout(WAIT, async {
-        loop {
-            if let Some(PeerMessage::Response { id: 7, frames }) = world.peer.recv(WAIT).await {
-                return frames;
+    // Only a member gets the specific refusal of a private-space read.
+    // The roster holds Bob's public certificate but no credential or home.
+    add_members(&mut alice, space, 0, &[&world.bob]).await;
+    let fake = world.peer_org.device_of(world.bob.principal);
+    let mut forged = fake.credential.statement.clone();
+    forged.home_nonce = world.bob.credential.statement.home_nonce;
+    let claims = [
+        (
+            world.alice.certificate.clone(),
+            world
+                .peer_org
+                .credential(world.alice.principal, PrincipalKind::Human),
+            Outcome::NotAdmitted,
+        ),
+        (
+            world.bob.certificate.clone(),
+            fake.credential,
+            Outcome::TargetUnavailable,
+        ),
+        (
+            world.bob.certificate.clone(),
+            world.peer_org.sign_credential(forged),
+            Outcome::SignatureInvalid,
+        ),
+    ];
+    for (message, (certificate, credential, expected)) in (1u8..).zip(claims) {
+        let origin = Origin {
+            certificate,
+            credential,
+            probationary: false,
+            authorities: Vec::new(),
+        };
+        let request = PeerMessage::Request {
+            id: 7,
+            route: route(&world.peer, message),
+            space,
+            session: SessionId::from_bytes(random16()),
+            origin: Box::new(origin),
+            frame: Frame::wrap(5, &read).unwrap(),
+        };
+        world.peer.send(&request).await;
+        let answer = tokio::time::timeout(WAIT, async {
+            loop {
+                if let Some(PeerMessage::Response { id: 7, frames }) = world.peer.recv(WAIT).await {
+                    return frames;
+                }
             }
-        }
-    })
-    .await
-    .expect("the request is answered");
-    assert_eq!(answer.len(), 1);
-    assert_eq!(refused(&answer[0]), Outcome::NotAdmitted);
+        })
+        .await
+        .expect("the request is answered");
+        assert_eq!(answer.len(), 1);
+        assert_eq!(refused(&answer[0]), expected);
+    }
     // It took nothing from her either: her own session goes on.
     create_space(&mut alice).await;
     alice.close().await;
     drop(world.peer);
+    world.other.stop().await;
     world.broker.stop().await;
 }

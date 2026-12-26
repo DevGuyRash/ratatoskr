@@ -115,6 +115,7 @@ pub async fn invite(state: &Path, directory: &Path, out: &Path) -> Result<()> {
         .authority;
     let action = rtk_authority::IssueTicket {
         plan: rtk_authority::EnrollmentPlan {
+            home_nonce: None,
             principal,
             kind: rtk_proto::PrincipalKind::Human,
             controllers: None,

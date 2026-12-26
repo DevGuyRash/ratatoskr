@@ -47,7 +47,7 @@ Every feature in these sections has an owner. Rows where the choice was a judgme
 
 | Feature ID | Name | Owning crate | Other crates touched | How an E2E or integration test proves it |
 |---|---|---|---|---|
-| ID-4.1-PRINCIPAL | Principal and principal credential | rtk-identity | rtk-proto, rtk-crypto, rtk-authority, rtk-sdk, rtk-kt | Integration: an enrolled agent's credential verifies to its issuer chain and appears in KT; a tampered credential is refused at session start. |
+| ID-4.1-PRINCIPAL | Principal and principal credential | rtk-identity | rtk-proto, rtk-crypto, rtk-authority, rtk-sdk, rtk-kt | Integration: an enrolled agent's credential verifies to its issuer chain and appears in KT; a tampered credential is refused at session start. A partner cannot claim another org's principal even on first contact (`rtk-sdk/tests/partners.rs`). |
 | ID-4.1-DEVCERT | Device and device certificate | rtk-identity | rtk-proto, rtk-crypto, rtk-sdk, rtk-broker | E2E: a device certificate signed by a non-member device is refused at admission and at session establishment. |
 | ID-4.1-CUSTKEY | Custodian key certification | rtk-identity | rtk-custodian, rtk-proto, rtk-kt, rtk-sdk | E2E: sealing to a custodian key without an inclusion proof at a fresh KT head is refused; a certified key accepts it. |
 | ID-4.1-CTRLKEY | Controller key class and controller set | rtk-identity | rtk-crypto, rtk-proto, rtk-kt | Integration: a device-key signature presented as a controller statement fails domain separation; a single-key set's card reads seizable in the PRD's words. |

@@ -25,6 +25,10 @@ fn domain(error: impl HasOutcome) -> Error {
 /// Spaces with people of another server's organization (§18.1) are not offered yet: their journey
 /// from beginning to end has not passed (`docs/FOLLOWUPS.md`).
 pub(crate) fn offered() -> Result<()> {
+    #[cfg(feature = "test-support")]
+    if std::env::var_os("RTK_E2E_PARTNERS").is_some() {
+        return Ok(());
+    }
     Err(Error::absent(
         "sharing spaces with another organization's server is not in this version yet: its test from beginning to end has not passed",
     ))

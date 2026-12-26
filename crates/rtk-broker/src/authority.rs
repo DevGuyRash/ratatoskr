@@ -99,6 +99,10 @@ where
 {
     shared.journals.require_not_fail_closed()?;
     let status = &submit.status.statement;
+    // A foreign principal's probation comes with its authenticated home session.
+    if crate::identity_admission::Vouched::abroad(shared, status.org) {
+        return Err(BrokerError::refused(Outcome::NotAdmitted));
+    }
     let now = shared.now();
     if status.version == 0 || status.issued_at > now {
         return Err(BrokerError::refused(Outcome::PolicyInputStale));

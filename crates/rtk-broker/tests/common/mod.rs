@@ -94,6 +94,7 @@ pub struct Org {
     pub id: OrgId,
     pub root: SigningKey,
     authority: SigningKey,
+    openings: std::sync::Mutex<std::collections::BTreeMap<PrincipalId, [u8; 16]>>,
     pub anchor: TrustAnchor,
 }
 
@@ -201,13 +202,19 @@ impl Org {
             id,
             root,
             authority,
+            openings: Default::default(),
             anchor,
         }
     }
 
     /// A new principal with one self-admitted device.
     pub fn identity(&self) -> Identity {
-        self.device_of(PrincipalId::from_bytes(random16()))
+        // A scripted home answering a validation knows the first device ID,
+        // so use those random bytes as the public opening in this fixture.
+        let nonce = random16();
+        let principal = PrincipalCredential::id_for_home(self.id, nonce);
+        self.openings.lock().unwrap().insert(principal, nonce);
+        self.make_device(principal, DeviceId::from_bytes(nonce), ClientClass::Native)
     }
 
     /// Another device of `principal`.
@@ -226,7 +233,15 @@ impl Org {
     /// A new principal's device of `class`: an org-managed agent, whose device certificate the
     /// org's enrollment service signs (§4.2), so the broker authenticates it without a KT entry.
     pub fn device_of_class(&self, principal: PrincipalId, class: ClientClass) -> Identity {
-        let device = DeviceId::from_bytes(random16());
+        self.make_device(principal, DeviceId::from_bytes(random16()), class)
+    }
+
+    fn make_device(
+        &self,
+        principal: PrincipalId,
+        device: DeviceId,
+        class: ClientClass,
+    ) -> Identity {
         let key = SigningKey::generate(&mut OsRng, KeyClass::Device);
         Identity {
             principal,
@@ -246,6 +261,7 @@ impl Org {
     ) -> Signed<PrincipalCredential> {
         Signed::sign(
             PrincipalCredential {
+                home_nonce: self.openings.lock().unwrap().get(&principal).copied(),
                 principal_id: principal,
                 kind,
                 org: self.id,
@@ -268,6 +284,7 @@ impl Org {
     ) -> Signed<PrincipalCredential> {
         Signed::sign(
             PrincipalCredential {
+                home_nonce: self.openings.lock().unwrap().get(&principal).copied(),
                 principal_id: principal,
                 kind: PrincipalKind::Agent,
                 org: self.id,

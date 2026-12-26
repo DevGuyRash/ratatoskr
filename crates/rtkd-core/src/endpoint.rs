@@ -596,11 +596,11 @@ impl EndpointRuntime {
             .as_ref()
             .is_none_or(|provision| provision.anchor.root == root.verifying_key());
         if own_org && endpoint.identity().await.is_err() {
-            let principal = PrincipalId::from_bytes(
-                rtk_crypto::sha256(endpoint.device().as_bytes())[..16]
-                    .try_into()
-                    .map_err(|_| Error::malformed("principal id"))?,
-            );
+            let mut nonce = [0; 16];
+            rand_core::RngCore::try_fill_bytes(&mut OsRng, &mut nonce).map_err(|_| {
+                Error::refused(rtk_types::Outcome::Failed, "principal identity entropy")
+            })?;
+            let principal = PrincipalCredential::id_for_home(org, nonce);
             let (mut ticket, token) = EnrollmentTicket::issue_default(
                 TicketIssuer::Org(org),
                 org,
@@ -637,6 +637,7 @@ impl EndpointRuntime {
                 .collect::<Result<Vec<_>>>()?;
             let credential = Signed::sign(
                 PrincipalCredential {
+                    home_nonce: Some(nonce),
                     principal_id: principal,
                     kind: who.kind(),
                     org,

@@ -81,6 +81,9 @@ impl<T: Serialize> Statement for OperatorCommand<T> {
 /// Immutable ticket-bound credential fields reviewed by the admitting party.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnrollmentPlan {
+    /// For a federated principal, the public nonce used in PrincipalCredential::id_for_home.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_nonce: Option<[u8; 16]>,
     pub principal: PrincipalId,
     pub kind: PrincipalKind,
     /// Absent on a human invitation; the first device supplies its own keys in the ceremony.
@@ -619,7 +622,9 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         Ok(c.action.clone())
     }
     pub(crate) fn validate_plan(&self, plan: &EnrollmentPlan) -> Result<()> {
-        if plan.credential_expiry <= self.clock.now()
+        if plan.home_nonce.is_some_and(|nonce| {
+            plan.principal != PrincipalCredential::id_for_home(self.config.org, nonce)
+        }) || plan.credential_expiry <= self.clock.now()
             || plan.credential_expiry > self.config.authority.expiry
         {
             return Err(denied());
@@ -1001,6 +1006,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             });
         }
         let plan = EnrollmentPlan {
+            home_nonce: record.plan.home_nonce,
             principal: record.plan.principal,
             kind: PrincipalKind::Human,
             controllers: Some(ControllerSet::new(
@@ -1180,6 +1186,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         }
         let credential = self
             .sign(PrincipalCredential {
+                home_nonce: plan.home_nonce,
                 principal_id: plan.principal,
                 kind: plan.kind,
                 org: self.config.org,

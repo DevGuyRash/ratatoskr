@@ -39,8 +39,26 @@ impl Statement for JournalPermission {
 /// Historical authentication of the permission, signed by the principal's home broker.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValidatedAdmission {
+    /// From the home's current KT entry. The opening lets the sequencer
+    /// check which home can vouch for this principal before admitting it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_nonce: Option<[u8; 16]>,
     pub certificate: Signed<DeviceCertificate>,
     pub permission: Signed<JournalPermission>,
+}
+
+impl ValidatedAdmission {
+    pub(crate) fn check_home(&self, org: OrgId) -> BrokerResult<()> {
+        let claim = &self.permission.statement;
+        if claim.org != org
+            || claim.principal != self.certificate.statement.principal
+            || claim.device != self.certificate.statement.device
+        {
+            return Err(BrokerError::refused(Outcome::SignatureInvalid));
+        }
+        rtk_proto::PrincipalCredential::check_home(claim.principal, org, self.home_nonce)
+            .map_err(BrokerError::refused)
+    }
 }
 
 impl Statement for ValidatedAdmission {
@@ -216,17 +234,22 @@ where
     crate::space::run_compute(shared, move || {
         let value = permission.verify(&certificate.statement.device_key)?;
         let device = &certificate.statement;
+        let entry = kt
+            .entry(value.principal)?
+            .ok_or_else(BrokerError::not_found)?;
+        let first = entry
+            .credentials
+            .first()
+            .ok_or_else(BrokerError::not_found)?;
         if value.principal != device.principal
             || value.device != device.device
             || value.sequencer != peer
             || value.expires <= now
-            || !kt.entry(value.principal)?.is_some_and(|entry| {
-                entry.devices.contains(device)
-                    && !entry.credentials.is_empty()
-                    && entry
-                        .credentials
-                        .iter()
-                        .all(|credential| credential.org == value.org)
+            || !entry.devices.contains(device)
+            || entry.credentials.iter().any(|credential| {
+                credential.org != value.org
+                    || credential.principal_id != value.principal
+                    || credential.home_nonce != first.home_nonce
             })
         {
             return Err(BrokerError::not_found());
@@ -239,6 +262,7 @@ where
         }
         Ok(Signed::sign(
             ValidatedAdmission {
+                home_nonce: first.home_nonce,
                 certificate: certificate.clone(),
                 permission: permission.clone(),
             },
@@ -259,6 +283,9 @@ pub(crate) fn permits(
 ) -> BrokerResult<()> {
     let admission = receipt.verify(peer)?;
     let validation = admission.validation.verify(home)?;
+    if home != peer {
+        validation.check_home(validation.permission.statement.org)?;
+    }
     let permission = validation
         .permission
         .verify(&validation.certificate.statement.device_key)?;

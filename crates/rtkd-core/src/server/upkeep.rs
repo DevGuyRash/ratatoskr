@@ -165,9 +165,13 @@ pub async fn check(layout: &Layout) -> Result<(Connection, Vec<Finding>)> {
         let names: Vec<_> = partners
             .iter()
             .map(|(_, partner)| {
-                partner
-                    .domain()
-                    .unwrap_or("an organization without a domain")
+                format!(
+                    "{} ({})",
+                    partner
+                        .domain()
+                        .unwrap_or("an organization without a domain"),
+                    partner.broker.anchor.org
+                )
             })
             .collect();
         let chain = layout.broker().join("peering/tls.pem");

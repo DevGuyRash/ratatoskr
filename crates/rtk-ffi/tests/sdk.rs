@@ -566,6 +566,7 @@ fn fresh_device_enrolls_through_handles_and_reopens_its_real_sqlite_store() {
         certificate_signer: proof.device_key,
         credential: Signed::sign(
             PrincipalCredential {
+                home_nonce: None,
                 principal_id: principal,
                 kind: PrincipalKind::Human,
                 org: pki.org,

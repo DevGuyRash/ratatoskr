@@ -69,7 +69,7 @@ async fn a_round_reads_at_most_64_member_pages_in_turn_and_the_next_resumes_afte
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_peer_homed_members_receipts_verify_with_the_key_the_broker_names_for_its_org() {
+async fn a_peer_directory_cannot_reassign_the_local_members_journals() {
     let pki = system_pki();
     let broker = pki.sqlite_broker();
     let (reader, client, others) = members(&pki, &broker).await;
@@ -86,34 +86,28 @@ async fn a_peer_homed_members_receipts_verify_with_the_key_the_broker_names_for_
         }
         held
     };
-    // A peer of the broker homes the members' org: their journals' receipts are the peer's.
+    // A directory is a routing hint. It cannot appoint a different signer for the
+    // local org, even if it names just one peer and that peer signs every receipt.
     let peer = SigningKey::generate(&mut rtk_crypto::SeededRng::from_u64(9305), KeyClass::Broker);
     broker.set_peers(vec![rtk_broker::wire::PeerKey {
         key: peer.verifying_key(),
         orgs: vec![pki.org],
     }]);
-    broker.sign_identity_logs_with(peer.clone());
+    broker.sign_identity_logs_with(peer);
+    reader
+        .endpoint
+        .sync_member_identities(&client)
+        .await
+        .unwrap();
+    assert_eq!(pages().await, 0);
+    broker.sign_identity_logs_with(pki.broker.clone());
     reader
         .endpoint
         .sync_member_identities(&client)
         .await
         .unwrap();
     assert_eq!(pages().await, 64);
-    // Receipts signed with the broker's own key, or with a key it does not name for the org,
-    // are refused: nothing more is held.
-    for signer in [
-        pki.broker.clone(),
-        SigningKey::generate(&mut rtk_crypto::SeededRng::from_u64(9306), KeyClass::Broker),
-    ] {
-        broker.sign_identity_logs_with(signer);
-        reader
-            .endpoint
-            .sync_member_identities(&client)
-            .await
-            .unwrap();
-        assert_eq!(pages().await, 64);
-    }
-    // With no peer named for the org, the members' journals are the broker's own again.
+    // A failed read consumed nothing and ordinary maintenance keeps reading.
     broker.set_peers(Vec::new());
     broker.sign_identity_logs_with(pki.broker.clone());
     reader

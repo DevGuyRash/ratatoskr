@@ -275,16 +275,21 @@ pub(crate) fn issue_bearer(
         }
         _ => return Err(Outcome::PolicyDenied.into()),
     };
-    let principal = PrincipalId::from_bytes(ctx.random::<16>());
-    let (ticket, token) = EnrollmentTicket::issue(
+    let (mut ticket, token) = EnrollmentTicket::issue(
         TicketIssuer::Principal(identity.certificate.statement.principal),
         identity.credential.statement.org,
-        Some(principal),
+        None,
         mode,
         ctx.now,
         lifetime.unwrap_or(rtk_types::defaults::TICKET_LIFETIME),
         ctx.rng,
     )?;
+    // The ticket ID is random and public. Use a separate opening so the ticket ID
+    // itself never has to be published in the directory.
+    ticket.principal = Some(PrincipalCredential::id_for_home(
+        ticket.org,
+        opening(&ticket),
+    ));
     let ticket = match operator {
         Some(operator) => ticket.operated_by(operator)?,
         None => ticket,
@@ -292,6 +297,12 @@ pub(crate) fn issue_bearer(
     let claim_key = claim_key(ctx)?.public_key();
     ctx.tx.put(kind::ENROLLMENT_TICKET, &ticket.id.0, &ticket)?;
     Ok((ticket, token, claim_key))
+}
+
+fn opening(ticket: &EnrollmentTicket) -> [u8; 16] {
+    let mut nonce = [0; 16];
+    nonce.copy_from_slice(&rtk_crypto::sha256(&ticket.id.0)[..16]);
+    nonce
 }
 
 /// The recovery signer that `principal`'s first device presents with the ticket, as its binding.
@@ -621,6 +632,7 @@ impl Endpoint {
             let (ticket, principal, enrolled) = enrollable(ctx, &claim, at)?;
             let credential = Signed::sign(
                 PrincipalCredential {
+                    home_nonce: Some(opening(&ticket)),
                     principal_id: principal,
                     kind: match (ticket.mode, &ticket.custody) {
                         (EnrollmentMode::HumanFirstDevice, _) => PrincipalKind::Human,

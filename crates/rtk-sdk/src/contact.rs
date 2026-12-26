@@ -910,7 +910,8 @@ impl Endpoint {
             Ok(match facts::load(ctx.tx, principal)? {
                 Some(facts) => {
                     let org = facts.credential.statement.org;
-                    crate::partner::find(ctx.tx, org)?.map(|_| org)
+                    crate::partner::check_home(&ctx.inner.trust, &facts.credential.statement)?;
+                    crate::partner::log_of(ctx.tx, &ctx.inner.trust, org)?.partner()
                 }
                 None => None,
             })
@@ -1042,10 +1043,14 @@ impl Endpoint {
             Some((org, source)) => (Some(org), source),
             None => (None, kt.clone()),
         };
-        let request = rtk_codec::to_vec(&rtk_kt::LookupIdentifier::Handle(name))?;
+        let identifier = rtk_kt::LookupIdentifier::Handle(name);
+        let request = rtk_codec::to_vec(&identifier)?;
         let proof = crate::transparency::look_up(&kt.network, &kt.broker, request)
             .await?
             .ok_or(SdkError::Outcome(Outcome::TargetUnavailable))?;
+        if proof.lookup.identifier != identifier {
+            return Err(Outcome::SignatureInvalid.into());
+        }
         self.learn_principal(client, org, proof)
             .await
             .map_err(nowhere)?;
@@ -1060,12 +1065,24 @@ impl Endpoint {
         org: Option<OrgId>,
         proof: facts::KtProof,
     ) -> Result<()> {
-        let principal = proof.lookup.entry.principal;
+        let (principal, proof) = self
+            .run(move |ctx| {
+                let log = match org {
+                    Some(org) => crate::partner::log_of(ctx.tx, &ctx.inner.trust, org)?,
+                    None => crate::partner::OrgLog::own(&ctx.inner.trust),
+                };
+                let principal = log.lookup_entry(ctx, &proof)?.principal;
+                Ok((principal, proof))
+            })
+            .await?;
         let cards = cards_at(client, org, principal).await?;
         let mut facts = self
             .run_changed(move |ctx| {
                 for (_, card) in cards.cards {
                     let card = rtk_codec::from_slice::<IntroductionCard>(&card)?;
+                    if org.is_some_and(|home| home != card.principal.org()) {
+                        return Err(Outcome::SignatureInvalid.into());
+                    }
                     if verdict(accept_card(ctx, card, principal))?.is_ok() {
                         break;
                     }
@@ -2100,9 +2117,18 @@ impl Endpoint {
             // Of somebody never met, only a log tells whose they are.
             Some(kt) if !known => match self.proof_of_stranger(kt, recipient).await {
                 Ok((log, _)) => log.partner(),
-                Err(error) if crate::receive::item_error(&error) => None,
+                // A deployment with no partners can introduce its own members
+                // through their signed cards even before the first lookup.
+                Err(SdkError::Outcome(Outcome::NotAdmitted)) => None,
                 Err(error) => return Err(error),
             },
+            None if !known
+                && self
+                    .run(|ctx| Ok(!crate::partner::orgs(ctx.tx)?.is_empty()))
+                    .await? =>
+            {
+                return Err(Outcome::PolicyInputStale.into());
+            }
             _ => self.homed_at(recipient).await?,
         };
         let cards = cards_at(client, org, recipient).await?;
@@ -2125,18 +2151,28 @@ impl Endpoint {
         let keys = self
             .run_changed(move |ctx| {
                 let mut keys = BTreeMap::new();
+                let mut mismatch = false;
                 for (device, card) in outside {
                     let accepted = verdict(
                         rtk_codec::from_slice::<IntroductionCard>(&card)
                             .map_err(SdkError::from)
-                            .and_then(|card| accept_card(ctx, card, recipient)),
+                            .and_then(|card| {
+                                if org.is_some_and(|home| home != card.principal.org()) {
+                                    return Err(Outcome::SignatureInvalid.into());
+                                }
+                                accept_card(ctx, card, recipient)
+                            }),
                     )?;
                     match accepted {
                         Ok((signed, key)) if signed == device => {
                             keys.insert(device, key);
                         }
+                        Err(Outcome::SignatureInvalid) => mismatch = true,
                         _ => tracing::debug!(%device, "introduction card refused"),
                     }
+                }
+                if mismatch && keys.is_empty() {
+                    return Err(Outcome::SignatureInvalid.into());
                 }
                 // Nobody is asked about a space that would not take them.
                 if !keys.is_empty() && !space::takes(ctx, space, recipient)? {

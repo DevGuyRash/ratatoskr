@@ -751,7 +751,8 @@ impl Member {
         .unwrap();
         let proof = endpoint.enrollment_proof(&ticket, &token).unwrap();
         let claim = ticket.redeem(&token, &proof, now).unwrap();
-        let principal = PrincipalId::from_bytes(rand16(&mut rng));
+        let nonce = rand16(&mut rng);
+        let principal = PrincipalCredential::id_for_home(pki.org, nonce);
         let mut template = ticket
             .certificate_template(
                 &claim,
@@ -778,6 +779,7 @@ impl Member {
         };
         let credential = Signed::sign(
             PrincipalCredential {
+                home_nonce: Some(nonce),
                 principal_id: principal,
                 kind,
                 org: pki.org,

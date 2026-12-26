@@ -100,7 +100,12 @@ pub(crate) fn open(
             .map_err(mapped)?;
     let content: TicketContent = rtk_codec::from_slice(&ticket.content)?;
     let declaration = content.declaration().clone();
-    if declaration.link != link || declaration.creator != principal || declaration.device != device
+    if declaration
+        .enrollment_org
+        .is_some_and(|org| org != hint.creator().org())
+        || declaration.link != link
+        || declaration.creator != principal
+        || declaration.device != device
     {
         return Err(Outcome::NotAdmitted.into());
     }

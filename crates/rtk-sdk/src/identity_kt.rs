@@ -544,25 +544,7 @@ fn fresh_entry(
     principal: rtk_types::PrincipalId,
 ) -> Result<KtEntry> {
     let log = crate::partner::log_of_principal(ctx.tx, &ctx.inner.trust, principal)?;
-    let trust = &log.kt;
-    let freshness = rtk_kt::evaluate_freshness(
-        &proof.checkpoint,
-        None,
-        &[],
-        &trust.witnesses,
-        ctx.now,
-        rtk_types::defaults::KT_MAX_STALENESS,
-        &trust.origin,
-        &trust.log_key,
-    )?;
-    Ok(rtk_kt::principal_entry_at_fresh_head(
-        &freshness,
-        &proof.lookup,
-        trust.vrf,
-        principal,
-        ctx.now,
-    )?
-    .clone())
+    Ok(log.principal_entry(ctx, principal, proof)?.clone())
 }
 
 impl crate::Endpoint {
@@ -585,6 +567,16 @@ impl crate::Endpoint {
         principal: rtk_types::PrincipalId,
         source: Option<&crate::KtSource>,
     ) -> Result<crate::KtProof> {
+        if let Some(source) = source
+            && self
+                .run(move |ctx| {
+                    Ok(crate::facts::load(ctx.tx, principal)?.is_none()
+                        && !crate::partner::orgs(ctx.tx)?.is_empty())
+                })
+                .await?
+        {
+            return Ok(self.proof_of_stranger(source, principal).await?.1);
+        }
         let read = match source {
             Some(source) => {
                 let source = self.log_source(source, principal).await?;
@@ -609,11 +601,6 @@ impl crate::Endpoint {
                 Some(proof) => proof,
                 None => held_proof(ctx, principal)?,
             };
-            let log = crate::partner::log_of_principal(ctx.tx, &ctx.inner.trust, principal)?;
-            if crate::verification::kt_conflict(ctx.tx, &log, &proof.checkpoint, ctx.now)?.is_some()
-            {
-                return Err(rtk_kt::KtError::Contradicted.into());
-            }
             fresh_entry(ctx, &proof, principal)?;
             Ok(proof)
         })

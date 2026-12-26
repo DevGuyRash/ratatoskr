@@ -648,6 +648,9 @@ impl Sessions {
         {
             return Err(BrokerError::refused(Outcome::NotAdmitted));
         }
+        if origin.is_some() {
+            verified.require_home().map_err(BrokerError::refused)?;
+        }
         verify_certificate(shared, &certificate, &verified, now, origin.is_some()).await?;
         if shared
             .is_revoked(statement.principal, statement.device)
@@ -953,6 +956,11 @@ where
     let credential = credential.clone();
     run_compute(shared, move || {
         let held = &credential.statement;
+        // Preserve the mismatch verdict. Trying all authority certificates
+        // below would turn it into a generic lack of admission.
+        if held.home_nonce.is_some() {
+            held.require_home().map_err(BrokerError::refused)?;
+        }
         let listed = kt
             .entry(held.principal_id)?
             .into_iter()
@@ -2701,8 +2709,8 @@ where
             let peer = shared
                 .federation
                 .as_ref()
-                .and_then(|federation| federation.home_of(across.org))
-                .ok_or_else(BrokerError::not_found)?;
+                .ok_or_else(BrokerError::not_found)?
+                .route_to_home(across.org)?;
             let nowhere = crate::introduction::NO_SPACE;
             forward(shared, peer, nowhere, session, frame, caller.probationary).await
         }
