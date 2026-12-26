@@ -704,6 +704,15 @@ async fn a_space_that_cannot_be_read_holds_only_its_own_messages() {
 /// to copies there (§8.8). Spaces that have nothing to do with it go on meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_copy_waits_until_its_source_space_was_read() {
+    copy_waits(SpaceTemplate::Team, rtk_types::Confidentiality::Sealed).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transparent_copy_waits_for_its_private_source() {
+    copy_waits(SpaceTemplate::Forum, rtk_types::Confidentiality::Transparent).await;
+}
+
+async fn copy_waits(template: SpaceTemplate, confidentiality: rtk_types::Confidentiality) {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
     let alice = Member::enroll(&pki, 7585, PrincipalKind::Human).await;
@@ -716,7 +725,7 @@ async fn a_copy_waits_until_its_source_space_was_read() {
     // Alice may copy out of the space, and Bob allows copies of messages from Bob.
     let source = alice
         .endpoint
-        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .create_space(pki.template(template), SpaceKind::Group)
         .await
         .unwrap();
     common::join(&pki, &alice, &a, &bob, source).await;
@@ -729,6 +738,7 @@ async fn a_copy_waits_until_its_source_space_was_read() {
     rights.extend(["project", "declassify"].map(|right| rtk_policy::Right::new(right).unwrap()));
     let rules = rtk_sdk::AuthorityRules {
         rights: Some(rights),
+        host_exports: confidentiality == rtk_types::Confidentiality::Transparent,
         ..Default::default()
     };
     let granted = alice
@@ -779,11 +789,11 @@ async fn a_copy_waits_until_its_source_space_was_read() {
         .endpoint
         .fork_space(
             vec![message],
-            pki.template(SpaceTemplate::Team),
+            pki.template(template),
             rtk_sdk::space_management::CreationOptions {
                 name: "copy".into(),
                 policy: None,
-                confidentiality: rtk_types::Confidentiality::Sealed,
+                confidentiality,
                 discoverability: rtk_types::Discoverability::Private,
                 retention: None,
                 group: rtk_mls::GroupPolicy::default(),

@@ -1768,8 +1768,8 @@ pub(crate) fn for_release(
     {
         let body = crate::store::stored_body(&bytes)?;
         let record = space::load(ctx.tx, entry.space)?;
-        for source in &body.lineage.derived_from {
-            if crate::receive::waiting_at_cursor(ctx.tx, source.space)? {
+        for source in crate::derivation::source_spaces(ctx, &body)? {
+            if crate::receive::waiting_at_cursor(ctx.tx, source)? {
                 return Ok(None);
             }
         }
@@ -2057,7 +2057,7 @@ pub(crate) fn sendable(
         let next = next_open(ctx, &record)?;
         working.entry(next.as_ref().map(|entry| entry.id));
         if let Some(entry) = &next
-            && crate::derivation::copied_from(ctx.tx, entry, &unread)?
+            && crate::derivation::copied_from(ctx, entry, &unread)?
         {
             continue;
         }
