@@ -12,9 +12,9 @@ use rtk_testkit::TestCa;
 use rtk_types::KeyCustody;
 use std::sync::Arc;
 
-pub struct Deployment {
+pub struct Deployment<P = SqlitePrimaryStore, J = SqliteJournalStore> {
     pub pki: sdk::Pki,
-    pub broker: rtk_broker::Broker<SqlitePrimaryStore, SqliteJournalStore>,
+    pub broker: rtk_broker::Broker<P, J>,
     pub ca: TestCa,
     pub port: u16,
     /// The one address inside this host the broker may send a webhook to.
@@ -129,20 +129,43 @@ impl Deployment {
     }
     /// As [`Self::start`], with every endpoint, the broker and the test PKI reading `clock`.
     pub async fn start_on(clock: Arc<dyn rtk_env::Clock>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        Self::with_stores(
+            clock,
+            SqlitePrimaryStore::open(dir.path().join("primary.db")).unwrap(),
+            SqliteJournalStore::open(dir.path().join("authority.db")).unwrap(),
+            SqliteJournalStore::open(dir.path().join("evidence.db")).unwrap(),
+            dir,
+        )
+        .await
+    }
+}
+
+impl<P, J> Deployment<P, J>
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Clone + 'static,
+    J: rtk_store::JournalStore + Clone + 'static,
+{
+    pub async fn with_stores(
+        clock: Arc<dyn rtk_env::Clock>,
+        primary: P,
+        authority: J,
+        evidence: J,
+        dir: tempfile::TempDir,
+    ) -> Self {
         let mut pki = sdk::Pki::new(clock);
         let seed = SEED;
         let keys = BrokerKeys::from_seed(&seed, "bridges-test").unwrap();
         // The members pin exactly the broker that serves them.
         pki.broker = broker_signer(&seed);
         assert_eq!(pki.broker.verifying_key(), keys.verifying_key());
-        let dir = tempfile::tempdir().unwrap();
         let ca = TestCa::new();
         let leases = Leases::single(keys.broker_id());
         let hook_port = rtk_testkit::free_port();
         let broker = BrokerBuilder::new(
-            SqlitePrimaryStore::open(dir.path().join("primary.db")).unwrap(),
-            SqliteJournalStore::open(dir.path().join("authority.db")).unwrap(),
-            SqliteJournalStore::open(dir.path().join("evidence.db")).unwrap(),
+            primary,
+            authority,
+            evidence,
             keys,
             leases,
             pki.clock.clone(),

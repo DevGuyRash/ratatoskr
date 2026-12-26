@@ -36,6 +36,40 @@ pub async fn broker(pki: &Pki) -> Option<(PgBroker, PgCluster)> {
 
 /// The TLS stores without a test broker, for a real WSS server.
 pub async fn stores() -> Option<(PostgresPrimaryStore, PostgresJournalStore, PgCluster)> {
+    let (cluster, tls) = tls_cluster().await?;
+    let primary_db = cluster.create_database().await;
+    let journal_db = cluster.create_database().await;
+    let primary = PostgresPrimaryStore::from_pool(pool(cluster.config(&primary_db), &tls))
+        .await
+        .unwrap();
+    let journal =
+        PostgresJournalStore::from_pool(pool(cluster.config(&journal_db), &tls), &primary)
+            .await
+            .unwrap();
+    Some((primary, journal, cluster))
+}
+
+/// The real broker has separate authority and evidence journals (§19).
+pub async fn broker_stores() -> Option<(
+    PostgresPrimaryStore,
+    PostgresJournalStore,
+    PostgresJournalStore,
+    PgCluster,
+)> {
+    let (cluster, tls) = tls_cluster().await?;
+    let primary_db = cluster.create_database().await;
+    let primary = PostgresPrimaryStore::from_pool(pool(cluster.config(&primary_db), &tls))
+        .await
+        .unwrap();
+    let authority_db = cluster.create_database().await;
+    let evidence_db = cluster.create_database().await;
+    let open = |db: &str| PostgresJournalStore::from_pool(pool(cluster.config(db), &tls), &primary);
+    let authority = open(&authority_db).await.unwrap();
+    let evidence = open(&evidence_db).await.unwrap();
+    Some((primary, authority, evidence, cluster))
+}
+
+async fn tls_cluster() -> Option<(PgCluster, Arc<rustls::ClientConfig>)> {
     let mut cluster = match PgCluster::start().await {
         Ok(cluster) => cluster,
         Err(skip) => {
@@ -67,17 +101,8 @@ pub async fn stores() -> Option<(PostgresPrimaryStore, PostgresJournalStore, PgC
         .write_all(b"\nssl=on\nssl_min_protocol_version='TLSv1.3'\n")
         .unwrap();
     cluster.restart("primary").await;
-    let primary_db = cluster.create_database().await;
-    let journal_db = cluster.create_database().await;
     let tls = Arc::new(ca.client_config());
-    let primary = PostgresPrimaryStore::from_pool(pool(cluster.config(&primary_db), &tls))
-        .await
-        .unwrap();
-    let journal =
-        PostgresJournalStore::from_pool(pool(cluster.config(&journal_db), &tls), &primary)
-            .await
-            .unwrap();
-    Some((primary, journal, cluster))
+    Some((cluster, tls))
 }
 
 fn pool(mut config: Config, tls: &Arc<rustls::ClientConfig>) -> Pool {

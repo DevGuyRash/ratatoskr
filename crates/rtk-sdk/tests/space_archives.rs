@@ -31,8 +31,8 @@ use std::sync::Arc;
 
 const WEEK: DurationMs = DurationMs::from_days(7);
 
-struct World {
-    deployment: Deployment,
+struct World<P = rtk_store::SqlitePrimaryStore, J = rtk_store::SqliteJournalStore> {
+    deployment: Deployment<P, J>,
     clock: Arc<ManualClock>,
     /// Every enrolled member's endpoint.
     endpoints: std::sync::Mutex<Vec<rtk_sdk::Endpoint>>,
@@ -50,6 +50,13 @@ impl World {
             endpoints: Default::default(),
         }
     }
+}
+
+impl<P, J> World<P, J>
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Clone + 'static,
+    J: rtk_store::JournalStore + Clone + 'static,
+{
     async fn members<const N: usize>(&self, seed: u64) -> [Member; N] {
         let mut members = Vec::new();
         for n in 0..N as u64 {
@@ -885,8 +892,38 @@ async fn reproducible_request_rejects_short_lived_attachment() {
 /// Use two independent deadlines so an already gone file cannot return.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_hold_between_two_file_deadlines_protects_only_the_live_file() {
+    hold_between_deadlines(World::start(DurationMs::from_hours(12)).await).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hold_between_two_file_deadlines_on_postgresql() {
+    let Some((primary, authority, evidence, _cluster)) = sdk::pg::broker_stores().await else {
+        return;
+    };
+    let start = SystemClock.now().as_millis() - DurationMs::from_hours(12).as_millis();
+    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(start)));
+    let deployment = Deployment::with_stores(
+        clock.clone(),
+        primary,
+        authority,
+        evidence,
+        tempfile::tempdir().unwrap(),
+    )
+    .await;
+    hold_between_deadlines(World {
+        deployment,
+        clock,
+        endpoints: Default::default(),
+    })
+    .await;
+}
+
+async fn hold_between_deadlines<P, J>(world: World<P, J>)
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Clone + 'static,
+    J: rtk_store::JournalStore + Clone + 'static,
+{
     use rtk_types::{HasOutcome, Outcome};
-    let world = World::start(DurationMs::from_hours(12)).await;
     let [alice, bob] = world.members(7411).await;
     let a = world.deployment.client(&alice).await;
     let b = world.deployment.client(&bob).await;
