@@ -337,7 +337,14 @@ pub(crate) fn dispatch_receipt(
     Ok(Signed::sign(receipt, ctx.inner.keys().signing())?)
 }
 
-fn receipt_key(message: MessageRef, receipt: &Receipt) -> Result<Vec<u8>> {
+/// Local and forwarded receipts share one row per message, issuer and kind.
+/// Use the signed observation time. On a tie keep the first verified observation,
+/// since a replay carries no evidence of which attempt came later.
+fn newer_receipt_key(
+    tx: &Tx<'_>,
+    message: MessageRef,
+    receipt: &Receipt,
+) -> Result<Option<Vec<u8>>> {
     let mut key = seq_key(message.space, message.seq);
     match receipt.issuer() {
         rtk_proto::Issuer::Device(device) => key.extend_from_slice(device.as_bytes()),
@@ -350,18 +357,18 @@ fn receipt_key(message: MessageRef, receipt: &Receipt) -> Result<Vec<u8>> {
             .and_then(|index| u8::try_from(index).ok())
             .ok_or(SdkError::Outcome(Outcome::Malformed))?,
     );
-    Ok(key)
+    let held: Option<Signed<Receipt>> = tx.get(RECEIPT_SEEN, &key)?;
+    Ok(held
+        .is_none_or(|held| held.statement.observed_at() < receipt.observed_at())
+        .then_some(key))
 }
 
-/// Keep a receipt for `explain`. The latest of one kind from one device stands: a message
-/// dispatched again after a failed run reports the last attempt.
+/// Keep a locally issued receipt for `explain`.
 pub(crate) fn keep_receipt(tx: &Tx<'_>, receipt: &Signed<Receipt>) -> Result<()> {
-    if let ReceiptSubject::Message(message) = receipt.statement.subject() {
-        tx.put(
-            RECEIPT_SEEN,
-            &receipt_key(*message, &receipt.statement)?,
-            receipt,
-        )?;
+    if let ReceiptSubject::Message(message) = receipt.statement.subject()
+        && let Some(key) = newer_receipt_key(tx, *message, &receipt.statement)?
+    {
+        tx.put(RECEIPT_SEEN, &key, receipt)?;
     }
     Ok(())
 }
@@ -386,12 +393,9 @@ pub(crate) fn receive_receipts(ctx: &mut Ctx<'_>, receipts: Vec<Signed<Receipt>>
         if !own {
             continue;
         }
-        // One that came while this device was connected comes once more when it is back.
-        let key = receipt_key(*message, &receipt.statement)?;
-        let held: Option<Signed<Receipt>> = ctx.tx.get(RECEIPT_SEEN, &key)?;
-        if held.as_ref() == Some(&receipt) {
+        let Some(row) = newer_receipt_key(ctx.tx, *message, &receipt.statement)? else {
             continue;
-        }
+        };
         let device = match receipt.statement.issuer() {
             rtk_proto::Issuer::Broker(id) => {
                 let key = crate::sequencer::key(ctx, message.space)?;
@@ -399,7 +403,7 @@ pub(crate) fn receive_receipts(ctx: &mut Ctx<'_>, receipts: Vec<Signed<Receipt>>
                     && id == rtk_proto::BrokerId::from_key(&key)
                     && receipt.verify(&key).is_ok()
                 {
-                    keep_receipt(ctx.tx, &receipt)?;
+                    ctx.tx.put(RECEIPT_SEEN, &row, &receipt)?;
                 }
                 continue;
             }
@@ -411,7 +415,7 @@ pub(crate) fn receive_receipts(ctx: &mut Ctx<'_>, receipts: Vec<Signed<Receipt>>
         };
         let member = roster.iter().find(|member| member.device == device);
         if issued_by_member(ctx, *message, device, member, &receipt)? {
-            keep_receipt(ctx.tx, &receipt)?;
+            ctx.tx.put(RECEIPT_SEEN, &row, &receipt)?;
             crate::contact::heard(ctx, message.space, device, message.seq)?;
         } else {
             tracing::warn!(target: "rtk_sdk", "dropped a receipt no member of its space signed");
