@@ -753,7 +753,13 @@ pub async fn journey(report: &mut Report) {
     platform.fake.slack_says("U0ANN", late, false);
     std::thread::sleep(Duration::from_secs(30));
     assert!(!platform.mirrored().contains(&after));
-    assert!(heard(late).is_err());
+    let direct = "still talking after detachment";
+    endpoint.say(&space, direct);
+    hears(direct);
+    let inbox = result(friend.ask(&["inbox"]));
+    let messages = inbox["messages"].as_array().unwrap();
+    assert!(messages.iter().any(|message| message["text"] == direct));
+    assert!(!messages.iter().any(|message| message["text"] == late));
     let listed = endpoint.done(&["bridge", "list"], &json!({ "space": space, "limit": 10 }));
     assert_eq!(listed["items"], json!([]), "{listed}");
     report.step("a detached bridge carries nothing more either way");
