@@ -192,12 +192,12 @@ pub(crate) struct InForce {
 }
 
 /// The first code that counts for the principal of `held`, by `journal` as far as it was read in
-/// order: the one it names, where none is held here. A device of the principal goes
-/// by the journal also where it made another code or was told of one: it sees what the others accept,
-/// and its owner can object to a recovery with a code that is not theirs. The alert about that code
-/// stays until they accept it. One case is left out: a device that made a code and already changed it
-/// when it first reads another one before it keeps its own, because what it changed may not be
-/// journaled yet. Members accept a recovery with the other code then, and this device does not show it.
+/// order: the one it names, where none is held here. A device of the principal goes by the journal
+/// also where it made another code or was told of one: it sees what the others accept, and its owner
+/// can object to a recovery with a code that is not theirs. The alert about that code stays until they
+/// accept it. One case is left out: a device that made a code and already changed it when it first
+/// reads another one before it keeps its own, because what it changed may not be journaled yet.
+/// Members accept a recovery with the other code then, and this device does not show it.
 pub(crate) fn in_force(
     ctx: &Ctx<'_>,
     held: &PrincipalFacts,
