@@ -1133,7 +1133,8 @@ where
     let mut owner = Client::connect(seed.addr, &env.ca, &id).await;
     let space = create_space(&mut owner).await;
     let recipient = env.org.identity();
-    let epoch = if case == Overlap::Acknowledgment {
+    let needs_reader = matches!(case, Overlap::Acknowledgment | Overlap::Delivery | Overlap::View);
+    let epoch = if needs_reader {
         add_members(&mut owner, space, 0, &[&recipient]).await;
         1
     } else {
@@ -1166,7 +1167,7 @@ where
     )
     .unwrap();
     let target = original.annotation.statement.message_ref();
-    let last = if case == Overlap::Acknowledgment {
+    let last = if needs_reader {
         target.seq
     } else {
         let seconds = if case == Overlap::Publication {
@@ -1274,7 +1275,7 @@ where
     if matches!(case, Overlap::Delivery | Overlap::View) {
         // The publishing broker sees a future ceiling. At the reader's clock
         // the same ceiling already withholds the body.
-        let mut reader = Client::connect(scanner.addr, &env.ca, &id).await;
+        let mut reader = Client::connect(scanner.addr, &env.ca, &recipient).await;
         let read = rtk_proto::CursorRead {
             space,
             after: Seq(target.seq.0 - 1),
@@ -1291,19 +1292,19 @@ where
             let receipt = Receipt::new(
                 ReceiptKind::DispatchAttempted,
                 ReceiptSubject::Message(target),
-                Issuer::Device(id.device),
+                Issuer::Device(recipient.device),
                 clock.now(),
             )
             .unwrap();
             let request = ReadClaimRequest {
-                principal: id.principal,
-                receipt: Signed::sign(receipt, &id.key).unwrap(),
+                principal: recipient.principal,
+                receipt: Signed::sign(receipt, &recipient.key).unwrap(),
             };
             let frame = reader.corr_frame(rtk_proto::Frame {
                 cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
                 op: READ_CLAIM.into(),
                 corr: 0,
-                body: rtk_codec::to_vec(&Signed::sign(request, &id.key).unwrap()).unwrap(),
+                body: rtk_codec::to_vec(&Signed::sign(request, &recipient.key).unwrap()).unwrap(),
             });
             let pause = primary.hold_next_authority_append(space);
             tokio::join!(
