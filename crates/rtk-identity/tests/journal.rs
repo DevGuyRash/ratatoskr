@@ -3456,3 +3456,13 @@ fn a_void_code_can_neither_remove_the_decider_nor_hand_over() {
     assert!(history.set.device(c.phone).unwrap().is_active());
     assert_eq!(history.set.recovery_key(), Some(c.codes[0].verifying_key()));
 }
+
+/// §4.5. A carried history and a locally held one have the same rotation reserve.
+#[test]
+fn device_lists_allow_one_extra_key_per_device() {
+    use rtk_identity::history::DeviceLists;
+    assert!(!DeviceLists::too_long(3, 1, 0, 4097));
+    assert!(!DeviceLists::too_long(4096, 4096, 4096, 8192));
+    assert!(DeviceLists::too_long(4096, 4096, 4096, 8193));
+    assert!(DeviceLists::too_long(4097, 0, 0, 0));
+}

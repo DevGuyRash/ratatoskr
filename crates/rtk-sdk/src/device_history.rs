@@ -126,7 +126,7 @@ pub(crate) fn take_card(
         return Err(Outcome::PolicyInputStale.into());
     }
     let (said, known) = (told_in(&card), told_in(&held));
-    let lists = held.lists();
+    let lists = held.device_lists();
     let here = Known::of(&lists);
     let new: Vec<_> = (said.into_iter())
         .filter(|told| !here.has(&lists, &told.change))
@@ -134,7 +134,7 @@ pub(crate) fn take_card(
     if !new.is_empty() {
         card.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
     }
-    let shown_lists = card.lists();
+    let shown_lists = card.device_lists();
     let shown = Known::of(&shown_lists);
     let less = known
         .iter()
@@ -150,7 +150,7 @@ pub(crate) fn take_card(
         derive(ctx, principal, through, new.clone())?;
     }
     let held = facts::load(ctx.tx, principal)?.ok_or(Outcome::NotAdmitted)?;
-    let lists = held.lists();
+    let lists = held.device_lists();
     let here = Known::of(&lists);
     if (less || !new.is_empty()) && !new.iter().any(|told| here.has(&lists, &told.change)) {
         return Err(Outcome::PolicyInputStale.into());
@@ -329,7 +329,7 @@ fn told_in(facts: &PrincipalFacts) -> Vec<Told> {
 
 /// Whether `facts` have what `change` changes, by it or by another change.
 fn has(facts: &PrincipalFacts, change: &DeviceSetChange) -> bool {
-    let lists = facts.lists();
+    let lists = facts.device_lists();
     Known::of(&lists).has(&lists, change)
 }
 

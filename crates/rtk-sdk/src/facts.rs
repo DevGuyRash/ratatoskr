@@ -750,7 +750,7 @@ impl PrincipalFacts {
             .device_set_with_trust(tx, at, trust)
     }
 
-    pub(crate) fn lists(&self) -> DeviceLists {
+    pub(crate) fn device_lists(&self) -> DeviceLists {
         DeviceLists {
             chain: self.chain.clone(),
             removals: self.removals.clone(),
@@ -771,7 +771,7 @@ impl PrincipalFacts {
     /// Refuse `change`, which this device is about to make, where nobody would count it
     /// ([`DeviceLists::has_room`]).
     pub(crate) fn require_room(&self, change: &DeviceSetChange) -> Result<()> {
-        if self.lists().has_room(change) {
+        if self.device_lists().has_room(change) {
             return Ok(());
         }
         tracing::warn!(target: "rtk_sdk", principal = %self.principal(), "an identity went through so many changes that it takes no more of this kind; only its organization can issue it anew");
@@ -1344,7 +1344,7 @@ fn record_verified(
                 .skip(old.recovery_changes.len())
                 .any(|r| {
                     r.after_certificates < old.chain.len()
-                        || !old.lists().code_may_change_at(
+                        || !old.device_lists().code_may_change_at(
                             r.after_certificates,
                             r.rotation.statement.rotated_at,
                         )
