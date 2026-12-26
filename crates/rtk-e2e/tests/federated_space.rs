@@ -5,8 +5,11 @@
 #![cfg(unix)]
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
+#[path = "../../rtk-sdk/tests/common/gifts.rs"]
+mod gifts;
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod sdk;
+use sdk::{Member, WAIT, eventually};
 
 use common::peers::{FakePeer, PeerCa, Site, wait_peered};
 use common::{Backend, Env, Start};
@@ -1469,5 +1472,179 @@ async fn a_slow_server_leaves_no_space_waiting() {
         }
     }
     assert!(!endpoint.partners_due().await.unwrap());
+    world.close([alice, bob]).await;
+}
+
+/// §7.11, §18.6. Submit directly so that the maker sends no secret word.
+/// No refresh of the partner feed between the commit and the observation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_secret_end_crosses_the_link_live_and_on_member_resume() {
+    use rtk_broker::wire::{RevokeSubmit, SecretRevocationAck};
+    use rtk_proto::{RevocationId, RevocationTarget};
+    use rtk_sdk::{SecretEnd, SecretStanding};
+    use rtk_types::Generation;
+    let mut world = World::peered().await;
+    let clock = sdk::OffClock::default();
+    world.b_pki.clock = std::sync::Arc::new(clock.clone());
+    let (alice, mut bob, space) = together(&world, true).await;
+    let (payload, gift) = gifts::sealed(&alice.member, space, 1, 1, &[&bob.member]).await;
+    gifts::post((&alice.member, &alice.client), space, payload).await;
+    let head = alice
+        .member
+        .endpoint
+        .space_info(space)
+        .await
+        .unwrap()
+        .cursor;
+    sdk::eventually(&bob.member.endpoint, || async {
+        bob.member.endpoint.space_info(space).await.unwrap().cursor >= head
+    })
+    .await;
+    bob.client.follow_partners().await.unwrap();
+    bob.member
+        .endpoint
+        .require_secret_standing(gift)
+        .await
+        .unwrap();
+    let submit = async |seat: &Seat, id: u8, through: Option<Generation>| {
+        let handle = gift.handle;
+        let target = match through {
+            Some(through) => RevocationTarget::SecretThrough {
+                space,
+                handle,
+                through,
+            },
+            None => RevocationTarget::Secret { space, handle },
+        };
+        let answer: SecretRevocationAck = seat
+            .client
+            .request(
+                &RevokeSubmit {
+                    id: RevocationId::from_bytes([id; 16]),
+                    target,
+                    compromised_since: None,
+                    requested_at: seat.member.endpoint.now(),
+                },
+                WAIT,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(answer, SecretRevocationAck::Committed { .. }));
+        answer
+    };
+    // This member's home broker cannot sign for the space. Even a genuine
+    // annotation cannot be attached to a broader revocation over a gap.
+    let end = rtk_broker::endpoint_feeds::RevokedSecret {
+        space,
+        handle: gift.handle,
+        issuer: gift.creator,
+        through: None,
+    };
+    let notice = rtk_broker::wire::Notice::SecretRevoked(end);
+    let proposed = rtk_proto::DeliveryAnnotation {
+        space,
+        seq: rtk_types::Seq(head.0 + 10),
+        generation: Generation(1),
+        delivered_at: bob.member.endpoint.now(),
+        wake_granted: rtk_types::WakeLevel::None,
+        header_digest: notice.digest().unwrap(),
+        epoch: 1,
+        franking_tag: rtk_crypto::FrankingTag([0; 32]),
+    };
+    for (key, body) in [
+        (&world.b_pki.broker, notice),
+        (
+            &world.a_pki.broker,
+            rtk_broker::wire::Notice::SecretRevoked(rtk_broker::endpoint_feeds::RevokedSecret {
+                through: Some(Generation(1)),
+                ..end
+            }),
+        ),
+    ] {
+        let signed = rtk_proto::Signed::sign(proposed.clone(), key).unwrap();
+        let delivery = rtk_broker::wire::NoticeDeliver::new(signed, body, None);
+        assert!(
+            bob.member
+                .endpoint
+                .apply_initial_broker_notice(delivery)
+                .await
+                .is_err()
+        );
+    }
+    // A different issuer cannot close this handle or consume its dedup key.
+    submit(&bob, 1, None).await;
+    say(
+        &alice.member,
+        &alice.client,
+        space,
+        "after the other issuer",
+    )
+    .await;
+    has(&bob, space, &["after the other issuer"]).await;
+    bob.member
+        .endpoint
+        .require_secret_standing(gift)
+        .await
+        .unwrap();
+    let first = submit(&alice, 2, Some(Generation(1))).await;
+    sdk::eventually(&bob.member.endpoint, || async {
+        gifts::standing(&bob.member, gift).await == SecretStanding::Ended(SecretEnd::Replaced)
+    })
+    .await;
+    assert_eq!(first, submit(&alice, 3, Some(Generation(1))).await);
+    let (payload, next) = gifts::sealed(&alice.member, space, 1, 2, &[&bob.member]).await;
+    gifts::post((&alice.member, &alice.client), space, payload).await;
+    let head = alice
+        .member
+        .endpoint
+        .space_info(space)
+        .await
+        .unwrap()
+        .cursor;
+    sdk::eventually(&bob.member.endpoint, || async {
+        bob.member.endpoint.space_info(space).await.unwrap().cursor >= head
+    })
+    .await;
+    bob.client.follow_partners().await.unwrap();
+    bob.member
+        .endpoint
+        .require_secret_standing(next)
+        .await
+        .unwrap();
+    bob.client.close().await;
+    let broker = world.b.take().unwrap();
+    let address = broker.addr;
+    broker.stop().await;
+    submit(&alice, 4, None).await;
+    clock.set(301_000);
+    assert_eq!(
+        bob.member
+            .endpoint
+            .require_secret_standing(next)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    clock.set(0);
+    world.starts(1, address).await;
+    // No in-memory queue survives at the sequencer either.
+    let sequencer = world.a.take().unwrap();
+    let original = sequencer.addr;
+    sequencer.stop().await;
+    world.starts(0, original).await;
+    bob.client = client(&world.env, &world.b_pki, &bob.member, world.bobs().addr);
+    bob.client.connected(WAIT).await.unwrap();
+    bob.client.flush();
+    sdk::eventually(&bob.member.endpoint, || async {
+        gifts::standing(&bob.member, next).await
+            == SecretStanding::Ended(SecretEnd::Revoked { burned: false })
+    })
+    .await;
+    bob.client.follow_partners().await.unwrap();
+    assert!(matches!(
+        gifts::standing(&bob.member, next).await,
+        SecretStanding::Ended(SecretEnd::Revoked { .. })
+    ));
     world.close([alice, bob]).await;
 }

@@ -1159,8 +1159,33 @@ where
             } => {
                 let result = match self.writable().await {
                     Ok(lease) => {
-                        crate::authority::commit_secret(&self.shared, lease, &credential, event)
-                            .await
+                        let committed = crate::authority::commit_secret(
+                            &self.shared,
+                            lease,
+                            &credential,
+                            event,
+                        )
+                        .await;
+                        if matches!(
+                            committed,
+                            Ok(crate::wire::SecretRevocationAck::Committed { .. })
+                        ) {
+                            // The journal already decided. A lost caller no longer
+                            // cancels publishing, and losing the second write is
+                            // never a refusal of the first. Retry by issuer and
+                            // target or recover via noticed_through on restart.
+                            self.command_session = None;
+                            let published = self.publish_notices().await;
+                            if self.fenced(published).await.is_err() {
+                                Err(BrokerError::refused(Outcome::OutcomeUnknown {
+                                    reason: None,
+                                }))
+                            } else {
+                                committed
+                            }
+                        } else {
+                            committed
+                        }
                     }
                     Err(error) => Err(error),
                 };
@@ -5383,6 +5408,10 @@ where
                             None => Notice::Policy(Box::new(policy)),
                         })
                     }
+                    rtk_proto::AuthorityEvent::Revocation { target, .. } => {
+                        crate::authority::secret_end(scope, target, &data)
+                            .map(Notice::SecretRevoked)
+                    }
                     rtk_proto::AuthorityEvent::Burn(notice) => {
                         // A burn applied by a replay is decided too.
                         self.burns.burn(notice.seq);
@@ -5579,6 +5608,13 @@ async fn fanout_task<P, J>(
                         continue;
                     }
                 };
+                if matches!(&*item.record, LogRecord::Notice(n) if matches!(n.notice, Notice::SecretRevoked(_)))
+                    && let Some(federation) = &shared.federation
+                {
+                    for (recipient, subscriber) in subscribers.values() {
+                        federation.hurry_end(*recipient, subscriber.session, &item);
+                    }
+                }
                 subscribers.retain(|_, (_, subscriber)| subscriber.offer(&item));
                 drained.fetch_add(1, Ordering::AcqRel);
             }
