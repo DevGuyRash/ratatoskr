@@ -5111,6 +5111,9 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
     match &pending.invitation {
         Some(original) if original != &invitation => return Err(Outcome::PolicyDenied.into()),
         None if previous.is_none() => return Err(Outcome::NotAdmitted.into()),
+        None if commit.readmitted != Some(ctx.inner.device) => {
+            return Err(Outcome::HeaderMismatch.into());
+        }
         None if right != AdmissionRight::Invite || statement.link.is_some() => {
             return Err(Outcome::PolicyDenied.into());
         }

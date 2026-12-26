@@ -95,6 +95,8 @@ Whether a bridge is attached decides who may post a space's words elsewhere, and
 
 When a principal's last device leaves, its rights entry goes, the grants to it are revoked, and what a role or an authority snapshot conferred on it by name lapses: if it is admitted again it has the member's default rights until a role editor or the policy issuer names it again. What a snapshot took from it stays taken. A device that is readmitted with a fresh leaf (§4.6) never leaves: one commit, on the consent it signed, replaces its old leaf, so its principal keeps its standing. The key it issued capabilities under ends with the old leaf, and it certifies one anew. Its admission is open until another holder confirms it, like any newcomer's.
 
+**A return after restore (§4.6, §7.7).** The sequencer signs the replaced device ID in the delivery annotation of the single-device replacement commit. The returning device requires this evidence in the Welcome and includes it under its signature in checkpoints from that stay. Peers check the sequencer signature, space, device, position and epoch. Contradictory claims still stop the space. A member alone cannot manufacture a readmission receipt. When the two claims span a certified return, the device could have lost the earlier history and the signer is disputed. The receipt proves a replacement was sequenced, not why it was requested. Conflicting claims from one stay still count as evidence against that member.
+
 ## Cases
 
 Holders are A (committer), B, D; C is the newcomer. Tests are in `crates/rtk-sdk/tests/newcomer.rs` unless another file is named.

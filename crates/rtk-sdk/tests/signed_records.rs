@@ -366,6 +366,7 @@ fn notice(
     rtk_broker::wire::NoticeDeliver::new(
         Signed::sign(
             rtk_proto::DeliveryAnnotation {
+                readmitted: None,
                 space,
                 seq,
                 generation: rtk_types::Generation(1),

@@ -621,6 +621,60 @@ async fn a_restored_sole_inviter_waits_for_an_authorized_device() {
     close_broker_client(c).await;
 }
 
+/// §4.6, §7.7. The broker and device lost a suffix of history. A member
+/// still holds the device's comparison from the lost epoch. A real readmission
+/// separates those claims, but does not excuse two claims on the new leaf.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conflicting_comparisons_across_a_proven_return_are_disputed() {
+    use rtk_crypto::KeyStore;
+    let world = Deployment::start().await;
+    let alice = member(&world, 7154).await;
+    let mut bob = member(&world, 7155).await;
+    introduce(&alice, &bob).await;
+    let a = world.client(&alice).await;
+    let b = world.client(&bob).await;
+    let group = space(&world, &alice, &a, &[(&bob, &b)], false).await;
+    let mut old = bob.endpoint.comparison(group).await.unwrap();
+    let key = bob
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    // Model the comparison from the missing suffix, one commit past the snapshot.
+    old.checkpoint.statement.epoch += 1;
+    old.checkpoint.statement.position.0 += 1;
+    old.checkpoint.statement.epoch_authenticator = [7; 32];
+    old.checkpoint = Signed::sign(old.checkpoint.statement, &key).unwrap();
+
+    let b = restore(&world, &mut bob, b, group).await;
+    returned((&bob, &b), &[(&alice, &a)], &[group]).await;
+    let mut current = bob.endpoint.comparison(group).await.unwrap();
+    assert_eq!(
+        current.checkpoint.statement.epoch,
+        old.checkpoint.statement.epoch
+    );
+    alice.endpoint.compare_peer(current.clone()).await.unwrap();
+    let conflict = alice.endpoint.compare_peer(old).await.unwrap();
+    let rtk_kt::VerificationState::Contradicted { evidence } = conflict else {
+        panic!("the two histories must stop the space");
+    };
+    assert_eq!(evidence.attributed_party(), None);
+    assert_eq!(state(&alice, group).await, SpaceState::Contradicted);
+    let trouble = alice.endpoint.trouble(group).await.unwrap();
+    assert!(trouble.disputed_with.contains(&bob.principal));
+    assert!(trouble.contradiction.unwrap().0.response.is_none());
+
+    // The disputed claim is the most recent one. It cannot mask a second
+    // conflict with the earlier claim from this same admission.
+    current.checkpoint.statement.epoch_authenticator[0] ^= 1;
+    current.checkpoint = Signed::sign(current.checkpoint.statement, &key).unwrap();
+    alice.endpoint.compare_peer(current).await.unwrap();
+    assert!(matches!(alice.endpoint.fork_response(group).await.unwrap(),
+        rtk_sdk::ForkResponse::MemberReinitialize { member, .. } if member == bob.principal));
+    close_broker_client(a).await;
+    close_broker_client(b).await;
+}
+
 /// Whom the broker named to readmit a device, as the device keeps it.
 #[derive(serde::Serialize)]
 struct Named {

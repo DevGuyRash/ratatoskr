@@ -1162,6 +1162,7 @@ where
     ) -> rtk_proto::SignedAnnotation {
         Signed::sign(
             DeliveryAnnotation {
+                readmitted: None,
                 space,
                 seq,
                 generation: Generation(1),
@@ -1456,7 +1457,7 @@ where
     /// Sequence a raw send as if a session of `device` had submitted it (a hostile or
     /// non-SDK sender). Returns the broker's answer.
     pub async fn sequence_raw(&self, device: DeviceId, send: SendMessage) -> Frame {
-        self.sequence(None, device, 0, send).await
+        self.sequence(None, device, 0, send, None).await
     }
 
     async fn ensure_space(&self, state: &mut State, space: SpaceId) -> Result<(), StoreError> {
@@ -1916,6 +1917,7 @@ where
         }
         // A commit that says whom it adds and removes is sequenced like any other: who may make it
         // the members decide, and the real broker's checks have their own tests.
+        let mut readmitted = None;
         let frame = if frame.is::<rtk_broker::wire::MembershipCommit>() {
             let commit: rtk_broker::wire::MembershipCommit = frame.open().ok()?;
             let kept = self.inner.kept.lock().unwrap().clone();
@@ -1924,6 +1926,7 @@ where
                 let outcome = Outcome::PolicyDenied;
                 return Some(vec![Frame::wrap(frame.corr, &Refused { outcome }).unwrap()]);
             }
+            readmitted = rtk_broker::wire::readmitted_device(&commit.adds, &commit.removes);
             let send = SendMessage {
                 header: commit.header,
                 mls: commit.mls,
@@ -1984,7 +1987,9 @@ where
                 }
             }
             let (header, mls) = (send.header.clone(), send.mls.clone());
-            let reply = self.sequence(Some(session), device, frame.corr, send).await;
+            let reply = self
+                .sequence(Some(session), device, frame.corr, send, readmitted)
+                .await;
             if reply.is::<SendAccepted>()
                 && self
                     .inner
@@ -2541,6 +2546,7 @@ where
         device: DeviceId,
         corr: u64,
         send: SendMessage,
+        readmitted: Option<DeviceId>,
     ) -> Frame {
         let refuse = |outcome| Frame::wrap(corr, &Refused { outcome }).unwrap();
         let header = send.header.statement.clone();
@@ -2680,6 +2686,7 @@ where
                 .is_ok();
         let annotation = Signed::sign(
             DeliveryAnnotation {
+                readmitted,
                 space: header.space,
                 seq: acceptance.seq,
                 generation: acceptance.generation,

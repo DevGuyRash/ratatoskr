@@ -1973,6 +1973,10 @@ async fn readmission(env: Env) {
     assert_eq!(named(&mut owner).await.unwrap(), [holder_id.principal]);
     let swapped = holder.call(&swap(holder_id, owner_id, 1, 2)).await;
     let swapped: SendAccepted = open_or_refusal(&swapped).unwrap();
+    assert_eq!(
+        swapped.annotation.statement.readmitted,
+        Some(owner_id.device)
+    );
     let again = holder.call(&swap(holder_id, owner_id, 2, 2)).await;
     assert_eq!(
         refused(&again),
@@ -1993,6 +1997,10 @@ async fn readmission(env: Env) {
     let first = owner.response(corr).await.expect("an answer");
     let welcome: rtk_broker::wire::WelcomeDeliver = open_or_refusal(&first).unwrap();
     assert_eq!(welcome.annotation.statement.seq, at);
+    assert_eq!(
+        welcome.annotation.statement.readmitted,
+        Some(owner_id.device)
+    );
     let end = loop {
         let frame = owner.response(corr).await.expect("the read completes");
         if let Ok(end) = frame.open::<rtk_proto::CursorEnd>() {
