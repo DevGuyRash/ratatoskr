@@ -592,7 +592,7 @@ fn tell(ctx: &mut Ctx<'_>, signal: &ReputationSignal) -> Result<()> {
             .map(|member| member.principal)
             .collect();
     let mut spaces = crate::space::all(ctx.tx)?;
-    spaces.sort_by_key(|record| (record.opened_at, record.space));
+    spaces.sort_by_key(crate::space::SpaceRecord::direct_order);
     let mut reached = std::collections::BTreeSet::new();
     for record in spaces.into_iter().rev() {
         if crate::blocks::is_shared(ctx, &record)? {

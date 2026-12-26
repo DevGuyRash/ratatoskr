@@ -1630,6 +1630,74 @@ async fn crossed_direct_opens_converge_despite_late_welcomes() {
                 assert_eq!(from.endpoint.space_info(id).await.unwrap().members.len(), 2);
             }
         }
+        // Bob received the older Welcome last. His observation must still travel
+        // over the same pair that opening a direct conversation would reuse.
+        let owner = Member::enroll(&pki, 9843, PrincipalKind::Human).await;
+        introduce(&owner, &alice).await;
+        introduce(&owner, &bob).await;
+        let c = BrokerClient::start(owner.endpoint.clone(), broker.connector());
+        c.connected(WAIT).await.unwrap();
+        let space = owner
+            .endpoint
+            .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+            .await
+            .unwrap();
+        join(&pki, &owner, &c, &alice, space).await;
+        join(&pki, &owner, &c, &bob, space).await;
+        let epoch = owner.endpoint.space_info(space).await.unwrap().epoch;
+        eventually(&alice.endpoint, || async {
+            alice.endpoint.space_info(space).await.unwrap().epoch == epoch
+        })
+        .await;
+        common::confirm_growth(&alice, space).await;
+        common::confirm_growth(&bob, space).await;
+        let id = bob
+            .endpoint
+            .report_defect(
+                space,
+                None,
+                rtk_proto::DefectReport {
+                    target: "engine".into(),
+                    steps: vec!["start".into()],
+                    observed: "stopped".into(),
+                    expected: "running".into(),
+                    severity: rtk_proto::Severity::High,
+                    fingerprint: "engine-17".into(),
+                },
+                false,
+                rtk_types::RequestId::from_bytes([17; 16]),
+                [17; 32],
+            )
+            .await
+            .unwrap();
+        b.wait_accepted(id, WAIT).await.unwrap();
+        let evidence = bob.endpoint.sent_ref(id).await.unwrap();
+        eventually(&alice.endpoint, || async {
+            alice
+                .endpoint
+                .reputation_observations(Some(space))
+                .await
+                .unwrap()
+                .iter()
+                .any(|v| v.signal.evidence == evidence)
+        })
+        .await;
+        for pair in [first, second] {
+            let mut copies = 0;
+            for row in alice.endpoint.history(pair).await.unwrap() {
+                if let Ok(body) = alice.endpoint.body(row.message).await
+                    && let rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                        name,
+                        ..
+                    }) = &body.payload
+                    && name == "rtk-sdk.observation/1"
+                {
+                    copies += 1;
+                }
+            }
+            assert_eq!(copies, usize::from(pair == expected));
+        }
+        c.close().await;
         a.close().await;
         b.close().await;
     }

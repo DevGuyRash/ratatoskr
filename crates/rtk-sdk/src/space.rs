@@ -810,6 +810,11 @@ pub(crate) fn direct_peer(record: &SpaceRecord, me: PrincipalId) -> Option<Princ
 }
 
 impl SpaceRecord {
+    /// Both peers see the sequenced join time, even when Welcomes arrive out of order.
+    pub(crate) fn direct_order(&self) -> (Option<Timestamp>, SpaceId) {
+        (self.paired_at, self.space)
+    }
+
     /// The name its members gave it, or what kind of space it is.
     pub fn shown_name(&self) -> String {
         match self.policy.name.as_str() {
@@ -1796,7 +1801,7 @@ impl Endpoint {
                 .collect();
             // Arrival order differs across devices. Tied and legacy conversations
             // without a shared timestamp have the same ID ordering everywhere.
-            open.sort_by_key(|record| (record.paired_at, record.space));
+            open.sort_by_key(SpaceRecord::direct_order);
             let Some(facts) = facts::load(ctx.tx, peer)? else {
                 return Ok(open.pop().map(|record| record.space));
             };
