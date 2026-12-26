@@ -192,7 +192,7 @@ pub(super) async fn dispatch(
                         .map_err(domain)?
                     {
                         endpoint
-                            .sequencer()
+                            .sequencer_for(input.message.space)
                             .await?
                             .claim_view(input.message)
                             .await
@@ -265,7 +265,7 @@ pub(super) async fn dispatch(
         }
         (OperationId::MessageModerate, Request::MessageModerate(input)) => {
             endpoint
-                .sequencer()
+                .sequencer_for(input.message.space)
                 .await?
                 .moderate_post(input.message, input.hidden)
                 .await
@@ -429,7 +429,7 @@ pub(super) async fn dispatch(
             }
         }
         (OperationId::ApprovalRevoke, Request::ApprovalRevoke(input)) => {
-            let client = endpoint.sequencer().await?;
+            let client = endpoint.sequencer_for(input.message.space).await?;
             let stopped = endpoint
                 .endpoint()
                 .revoke_approval(input.message, &client)
@@ -476,7 +476,7 @@ pub(super) async fn dispatch(
                 .map_err(domain)?;
             let unconfirmed =
                 crate::secret_ends::burning(&context, &endpoint, input.message).await?;
-            let client = endpoint.sequencer().await?;
+            let client = endpoint.sequencer_for(input.message.space).await?;
             let accepted = client.burn(signed).await.map_err(domain)?;
             // The burn has committed. A failed read cannot turn it into a refusal or grant
             // access to ledger entries the caller could not read before the burn.
@@ -601,6 +601,10 @@ async fn reshare(
             .map_err(domain)?;
         messages.push(announcement);
     }
+    let space = messages
+        .first()
+        .ok_or_else(|| Error::malformed("reshare messages"))?
+        .space;
     let queued = endpoint
         .endpoint()
         .reshare(
@@ -622,7 +626,7 @@ async fn reshare(
             Some("the copies are queued; they are sent when the broker is reachable"),
         )
     };
-    let Ok(client) = endpoint.sequencer().await else {
+    let Ok(client) = endpoint.sequencer_for(space).await else {
         return pending();
     };
     client.flush();
@@ -653,11 +657,17 @@ async fn cross_post(
     runtime: &EndpointRuntime,
     context: &DispatchContext,
 ) -> Result<Value> {
+    let source = input
+        .sources
+        .first()
+        .ok_or_else(|| Error::malformed("cross-post sources"))?
+        .space;
+    let client = runtime.sequencer_for(source).await?;
     cross_post_endpoint(
         operation,
         input,
         runtime.endpoint(),
-        runtime.sequencer().await?,
+        client,
         &context.changes,
     )
     .await

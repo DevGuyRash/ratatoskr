@@ -722,7 +722,7 @@ async fn create_native(
         .map_err(domain)?;
     frontend(context, info.label)?;
     let origin = broker_origin(endpoint, context).await?;
-    let client = endpoint.sequencer().await?;
+    let client = endpoint.sequencer_for(native.space).await?;
     if native.level == rtk_types::LinkLevel::L0 {
         client
             .ensure_admission_key(native.space)

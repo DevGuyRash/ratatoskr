@@ -548,7 +548,7 @@ async fn search(
         .transpose()
         .map_err(|_| Error::malformed("search cursor"))?;
     let found = endpoint
-        .sequencer()
+        .sequencer_for(input.space)
         .await?
         .search_posts(
             input.space,
@@ -962,7 +962,7 @@ async fn ask_to_leave(endpoint: &EndpointRuntime, space: rtk_types::SpaceId) -> 
         .request_space_leave(space)
         .await
         .map_err(domain)?;
-    let Ok(client) = endpoint.sequencer().await else {
+    let Ok(client) = endpoint.sequencer_for(space).await else {
         return Ok(());
     };
     client.flush();
@@ -1109,7 +1109,7 @@ async fn remove(
         let since = endpoint.endpoint().admitted_at(space, device).await;
         members.push((device, since.map_err(domain)?));
     }
-    let client = endpoint.sequencer().await?;
+    let client = endpoint.sequencer_for(space).await?;
     // This decision is the later one: an open invitation does not bring them back.
     endpoint
         .endpoint()
@@ -1247,7 +1247,7 @@ async fn close(
         .is_none()
     {
         let outbox = sdk.close_space(space).await.map_err(domain)?;
-        if let Ok(client) = endpoint.sequencer().await {
+        if let Ok(client) = endpoint.sequencer_for(space).await {
             client.flush();
             match client
                 .wait_accepted(outbox, std::time::Duration::from_secs(20))

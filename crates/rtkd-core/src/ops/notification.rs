@@ -85,7 +85,7 @@ pub(super) async fn dispatch(
             }
         }
         (OperationId::QuorumArrange, Request::QuorumArrange(input)) => {
-            let client = runtime.sequencer().await?;
+            let client = runtime.sequencer_for(input.space).await?;
             let record = endpoint
                 .arrange_quorum(
                     &client,

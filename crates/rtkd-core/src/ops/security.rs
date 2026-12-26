@@ -113,17 +113,15 @@ pub(super) async fn synchronize(
             "the evidence journal of {space} was not read ({why}): what other executors did there since it last was is not included"
         )
     };
-    let client = match runtime.sequencer().await {
-        Ok(client) => client,
-        Err(error) => {
-            return spaces
-                .iter()
-                .map(|space| missing(space, error.outcome()))
-                .collect();
-        }
-    };
     let mut unread = Vec::new();
     for space in spaces {
+        let client = match runtime.sequencer_for(*space).await {
+            Ok(client) => client,
+            Err(error) => {
+                unread.push(missing(space, error.outcome()));
+                continue;
+            }
+        };
         match tokio::time::timeout_at(deadline, client.synchronize_evidence(*space)).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => unread.push(missing(space, error.outcome())),
@@ -314,7 +312,7 @@ async fn live_handles(
     let mut handles = Vec::new();
     let mut after = None;
     let read = async {
-        let client = runtime.sequencer().await?;
+        let client = runtime.sequencer_for(space).await?;
         loop {
             let page = client
                 .link_list(space, after, 256, "https://locator.invalid".into())
