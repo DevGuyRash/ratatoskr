@@ -106,7 +106,7 @@ pub enum SdkError {
     NotifyRefused(NotifyRefused),
 }
 
-const MAY_BE_BEHIND: &str = "This device missed something in the space that may have changed what it may do there. It asks the other members for a copy, or to let it in again. Try again when one who read it has been online.";
+const MAY_BE_BEHIND: &str = "This device missed something in the space that may have changed what it may do there. It asks the other members for a copy, or to let it in again. Try again when one who read it has been online. After a week it no longer waits for that.";
 
 /// Which rule keeps notices of a space from a platform (§12.9, §17.6), as the principal whose own
 /// notices they are reads it.
