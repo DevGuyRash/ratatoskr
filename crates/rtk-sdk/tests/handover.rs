@@ -391,7 +391,7 @@ async fn bundled_result_waits_for_erased_claim_proofs_and_survives_replay_once()
             && reader
                 .body(progress)
                 .await
-                .is_err_and(|e| e.outcome() == Outcome::TargetBurned)
+                .is_err_and(|e| e.outcome() == Outcome::BurnedBeforeDelivery)
     })
     .await;
     let check = async || {
@@ -421,7 +421,7 @@ async fn bundled_result_waits_for_erased_claim_proofs_and_survives_replay_once()
         for erased in [claim, progress] {
             assert_eq!(
                 reader.body(erased).await.unwrap_err().outcome(),
-                Outcome::TargetBurned
+                Outcome::BurnedBeforeDelivery
             );
             assert!(reader.inbox_entry(erased).await.unwrap().is_none());
         }
