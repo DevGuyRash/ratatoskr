@@ -979,13 +979,13 @@ fn an_installed_first_device_finishes_offline_until_the_code_is_written_down() {
     assert!(machine.state.join("endpoint-bootstrap.rce").is_file());
     drop(page);
     running.stop();
-    std::fs::remove_file(machine.invitation()).unwrap();
 
     // Closing without acknowledging the sheet must leave the same release available.
     let mut unread = Enrolling::start(enroll_command(&machine));
     drop(unread.client.stdin.take());
     let (_, first) = unread.line_with("Recovery code");
     assert!(!unread.client.wait().unwrap().success());
+    std::fs::remove_file(machine.invitation()).unwrap();
     let written = Enrolling::start(enroll_command(&machine)).finish();
     assert!(written == first);
     let done = enroll_command(&machine).output().unwrap();
