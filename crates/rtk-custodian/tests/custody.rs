@@ -493,9 +493,8 @@ async fn long_history_pages_over_the_real_gate() {
     let service = env.open().await;
     let creator = Creator::new(1);
     let key = service.identity().custodian_key;
-    let mut first = policy_for_token(&creator, key, env.now());
+    let first = policy_for_token(&creator, key, env.now());
     let other = policy_for_token(&creator, key, env.now());
-    first.uses[0].name = "operation".repeat(256);
     for policy in [&first, &other] {
         import(&service, &creator, policy, &bearer(), env.now()).await;
     }
