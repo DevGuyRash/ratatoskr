@@ -474,12 +474,21 @@ fn apply_event(
                 record.statement.reconciler,
                 &record,
             )?)?;
+            // An ordinary resolution must follow the attempt in this authenticated
+            // journal. A surviving copy on this endpoint cannot fill that gap.
+            if record.statement.ceremony.is_none() {
+                let shown: Option<[u8; 32]> = ctx
+                    .tx
+                    .get(SHOWN, &outcome_key(space, record.statement.attempt_id))?;
+                let nonce: [u8; 32] = ctx.tx.get(NONCE, space.as_bytes())?.ok_or_else(gap)?;
+                if shown != Some(nonce) {
+                    return crate::effect::record_former_decision(ctx, space, &record);
+                }
+            }
             // Reconciliation authority is current policy, unlike the historical fact that an
             // attempt happened. A retired reconciler cannot resolve an effect, but must not
             // prevent the authenticated journal from completing (§10.3–10.4, §19).
-            if let Err(error) =
-                crate::effect::record_reconciliation(ctx, space, &rtk_codec::to_vec(&record)?)
-            {
+            if let Err(error) = crate::effect::apply_reconciliation(ctx, space, &record) {
                 match error.outcome() {
                     Outcome::NotAdmitted | Outcome::PolicyDenied => {
                         // Whoever decided may not decide any more, but it was decided: a token

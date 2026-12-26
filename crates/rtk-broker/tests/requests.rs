@@ -31,6 +31,7 @@ use rtk_types::{
 use rtk_wake::QuorumDecision;
 
 on_both! {
+    a_reconciliation_must_match_the_evidence_at_append => reconcile_evidence;
     only_completed_external_content_deliveries_are_declassifications => exports;
     a_commit_yields_only_to_a_change_of_authority => overtaken_commit;
     a_change_of_authority_counts_by_what_its_sender_could_do_then => overtaken_by_former_editors;
@@ -1447,6 +1448,10 @@ async fn quorums(env: Env) {
         QuorumDecision::Fired
     );
 
+    let met = state(&mut second, &claimed).await.unwrap();
+    let unmet = state(&mut second, &unclaimed).await.unwrap();
+    assert_eq!(unmet.arrived, [ids[2].principal].into());
+
     // One member's conditions leave room for the others', and decided ones make room in time.
     let later = rtk_env::Clock::now(&*clock).saturating_add(DurationMs::from_hours(1));
     let more = |id| QuorumWatch {
@@ -1472,6 +1477,16 @@ async fn quorums(env: Env) {
         ..more(18)
     };
     state(&mut second, &after).await.unwrap();
+
+    // Registering another watch reclaimed the old slots while the watcher was away.
+    assert_eq!(state(&mut second, &claimed).await.unwrap(), met);
+    assert_eq!(state(&mut second, &unclaimed).await.unwrap(), unmet);
+    let another = QuorumWatch {
+        deadline: after.deadline,
+        ..watch(19, QuorumTarget::Message(message), 1)
+    };
+    state(&mut owner, &another).await.unwrap();
+    assert_eq!(state(&mut owner, &both).await.unwrap(), fired);
 
     // A burn takes the count with it: nobody can ask who acknowledged the message.
     let burn = rtk_proto::Signed::sign(
@@ -2864,5 +2879,126 @@ async fn exports(env: Env) {
         assert_eq!(count(broker.audited(space).await), expected);
     }
     client.close().await;
+    broker.stop().await;
+}
+
+/// §10.2 and §20.1. The same authorized caller can resolve an ordinary unknown,
+/// but a missing attempt or an earlier decision changes what the journal requires.
+async fn reconcile_evidence(env: Env) {
+    use rtk_proto::{
+        AttemptAck, AttemptAppend, CeremonyChannel, CeremonyClass, CeremonyConfirmation,
+        CeremonyDecision, EvidenceEvent, Proposal, ReconciliationCeremony, ReconciliationRecord,
+        Resolution, Signed,
+    };
+    let broker = env.start(Start::default()).await;
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut member]).await;
+    let request = request_and_claim(&mut owner, space, EffectClass::E3).await;
+    let append = attempt(&id, space, request, Generation(1), EffectClass::E3);
+    let EvidenceEvent::Attempt(a) = &append.event else {
+        unreachable!()
+    };
+    let attempt_id = a.record().statement.attempt_id;
+    let time = now();
+    let token = ReconciliationRecord {
+        attempt_id,
+        request_id: request,
+        effect_id: a.record().statement.effect_id,
+        resolution: Resolution::Abandoned,
+        reconciler: id.device,
+        time,
+        next_attempt_epoch: None,
+        ceremony: None,
+    };
+    let submit = async |client: &mut Client, record: ReconciliationRecord| {
+        let event = EvidenceEvent::Reconciliation(Signed::sign(record, &id.key).unwrap());
+        open_or_refusal::<AttemptAck>(&client.call(&AttemptAppend { space, event }).await)
+    };
+    assert_eq!(
+        submit(&mut owner, token.clone()).await.unwrap_err(),
+        Outcome::PolicyDenied
+    );
+    open_or_refusal::<AttemptAck>(&owner.call(&append).await).unwrap();
+
+    let confirm = |previous: Option<Resolution>| {
+        let proposal = Proposal {
+            id: rtk_types::ProposalId::from_bytes(random16()),
+            class: CeremonyClass::AcknowledgeEvidenceGap,
+            principal: id.principal,
+            created_at: time,
+            expiry: time.saturating_add(DurationMs::from_hours(1)),
+            decision: Vec::new(),
+        };
+        let replaces = if previous.is_some() {
+            "This replaces the previous decision of abandoned.\n"
+        } else {
+            ""
+        };
+        let text = format!(
+            "Request {request} in space {space} is outcome-unknown: evidence-gap. The record of what was attempted for it is incomplete or was already decided about, so nobody can tell from it whether its effect happened.\nThe latest attempt on record here is {attempt_id}.\nRecord that it happened? It will not be run again.\n{replaces}Proposal {}; decide before {}.\n",
+            proposal.id,
+            proposal.expiry.rfc3339()
+        );
+        let confirmation = Signed::sign(
+            CeremonyConfirmation {
+                proposal: proposal.id,
+                class: proposal.class,
+                decision: CeremonyDecision::Confirm,
+                channel: CeremonyChannel::SeparateDevice,
+                device: id.device,
+                confirmed_at: time,
+                rendered: rtk_proto::rendered_digest(&proposal, &text).unwrap(),
+            },
+            &id.key,
+        )
+        .unwrap();
+        ReconciliationRecord {
+            resolution: Resolution::ConfirmedDone,
+            ceremony: Some(Box::new(ReconciliationCeremony {
+                created_at: time,
+                expiry: proposal.expiry,
+                confirmation,
+                previous,
+            })),
+            ..token.clone()
+        }
+    };
+    let concurrent = confirm(None);
+    let ack = submit(&mut owner, token.clone()).await.unwrap();
+    assert!(ack.reconciliation.is_some());
+    assert!(
+        submit(&mut owner, token.clone())
+            .await
+            .unwrap()
+            .deduplicated
+    );
+    assert_eq!(
+        submit(&mut owner, concurrent).await.unwrap_err(),
+        Outcome::PolicyInputStale
+    );
+    let confirmed = confirm(Some(Resolution::Abandoned));
+    let mut changed = confirmed.clone();
+    changed.resolution = Resolution::Abandoned;
+    assert_eq!(
+        submit(&mut owner, changed).await.unwrap_err(),
+        Outcome::PolicyDenied
+    );
+    assert!(
+        submit(&mut owner, confirmed)
+            .await
+            .unwrap()
+            .reconciliation
+            .is_some()
+    );
+    let mut reversal = token;
+    reversal.time = time.saturating_add(DurationMs::from_secs(1));
+    assert_eq!(
+        submit(&mut owner, reversal).await.unwrap_err(),
+        Outcome::PolicyDenied
+    );
+    member.close().await;
+    owner.close().await;
     broker.stop().await;
 }

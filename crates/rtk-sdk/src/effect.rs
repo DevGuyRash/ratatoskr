@@ -1105,9 +1105,9 @@ impl EffectRunner {
         client: &BrokerClient,
         space: SpaceId,
         event: EvidenceEvent,
-    ) -> Result<(JournalResult, Option<Seq>)> {
+    ) -> Result<(JournalResult, Option<rtk_proto::AttemptAck>)> {
         match client.append_evidence(space, event).await {
-            Ok(ack) => Ok((JournalResult::DurableApplied, Some(Seq(ack.position)))),
+            Ok(ack) => Ok((JournalResult::DurableApplied, Some(ack))),
             Err(SdkError::Outcome(Outcome::Fenced)) => Ok((JournalResult::Fenced, None)),
             Err(SdkError::Outcome(Outcome::JournalUnavailable)) => {
                 Ok((JournalResult::Unavailable, None))
@@ -1883,10 +1883,16 @@ impl EffectRunner {
                     if whole && !needs_person(ctx, space, request, attempt)? {
                         return Ok(Ok(()));
                     }
+                    let previous = decisions(ctx, space, request)?
+                        .into_iter()
+                        .filter(|record| record.attempt_id == attempt.unwrap_or(NO_ATTEMPT))
+                        .max_by_key(|record| record.time)
+                        .map(|record| record.resolution);
                     let (proposal, new) = crate::ceremony::require_once(
                         ctx,
                         crate::ceremony::TypedDecision::ReconcileEvidenceGap(
                             crate::ceremony::GapResolution {
+                                previous,
                                 space,
                                 request,
                                 attempt,
@@ -1923,7 +1929,7 @@ impl EffectRunner {
         proposal: rtk_types::ProposalId,
         confirmation: Signed<rtk_proto::CeremonyConfirmation>,
     ) -> Result<()> {
-        let decided = {
+        let (decided, _) = {
             let confirmation = confirmation.clone();
             self.endpoint
                 .run(move |ctx| gap_decision(ctx, proposal, &confirmation))
@@ -1933,11 +1939,11 @@ impl EffectRunner {
         let _ = client.synchronize_evidence(decided.space).await;
         let _guard = self.lock(decided.space, decided.request).await;
         let latest = self.latest_attempt(decided.space, decided.request).await?;
-        let note = self
+        let (note, ceremony) = self
             .endpoint
             .run_changed(move |ctx| {
                 // Another confirmation may have completed it while this one waited.
-                let decided = gap_decision(ctx, proposal, &confirmation)?;
+                let (decided, pending) = gap_decision(ctx, proposal, &confirmation)?;
                 if !holds_reconcile(ctx, decided.space)? {
                     return Err(Outcome::PolicyDenied.into());
                 }
@@ -1947,9 +1953,18 @@ impl EffectRunner {
                     return Ok(Err(SdkError::Outcome(Outcome::PolicyInputStale)));
                 }
                 let note = ctx.tx.get_secret(GAP_NOTE, proposal.as_bytes())?;
-                Ok(Ok(note.map_or_else(String::new, |note| {
+                let note = note.map_or_else(String::new, |note| {
                     String::from_utf8_lossy(&note).into_owned()
-                })))
+                });
+                Ok(Ok((
+                    note,
+                    Box::new(rtk_proto::ReconciliationCeremony {
+                        previous: decided.previous,
+                        created_at: pending.created_at,
+                        expiry: pending.expiry,
+                        confirmation,
+                    }),
+                )))
             })
             .await??;
         self.settle(
@@ -1959,7 +1974,7 @@ impl EffectRunner {
             decided.attempt,
             decided.resolution,
             note,
-            Some(proposal),
+            Some(ceremony),
         )
         .await
     }
@@ -2000,7 +2015,7 @@ impl EffectRunner {
         attempt: Option<AttemptId>,
         resolution: Resolution,
         note: String,
-        decided: Option<rtk_types::ProposalId>,
+        ceremony: Option<Box<rtk_proto::ReconciliationCeremony>>,
     ) -> Result<()> {
         let held = self.request_record(space, request).await?;
         let me = self.endpoint.device();
@@ -2039,8 +2054,12 @@ impl EffectRunner {
             .filter(|r| r.statement.resolution == Resolution::ConfirmedNotDone)
             .count() as u64;
         let now = self.endpoint.now();
+        let decided = ceremony
+            .as_ref()
+            .map(|proof| proof.confirmation.statement.proposal);
         let record = Signed::sign(
             ReconciliationRecord {
+                ceremony,
                 attempt_id,
                 effect_id: effect,
                 request_id: request,
@@ -2098,9 +2117,12 @@ impl EffectRunner {
             now,
         )?;
         let dedup = event.dedup_key()?;
-        let (journaled, _) = self.append(client, space, event).await?;
+        let (journaled, ack) = self.append(client, space, event).await?;
         machine.journal_result(dedup, journaled)?;
-        let body = rtk_codec::to_vec(&record)?;
+        let signature = ack
+            .and_then(|ack| ack.reconciliation)
+            .ok_or(Outcome::JournalUnavailable)?;
+        let body = rtk_codec::to_vec(&(record, signature))?;
         self.endpoint
             .run_changed(move |ctx| {
                 record_reconciliation(ctx, space, &body)?;
@@ -2184,7 +2206,7 @@ fn gap_decision(
     ctx: &Ctx<'_>,
     proposal: rtk_types::ProposalId,
     confirmation: &Signed<rtk_proto::CeremonyConfirmation>,
-) -> Result<crate::ceremony::GapResolution> {
+) -> Result<(crate::ceremony::GapResolution, rtk_proto::Proposal)> {
     use crate::ceremony::{self, TypedDecision};
     let pending =
         ceremony::pending(ctx.tx, proposal)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
@@ -2192,7 +2214,7 @@ fn gap_decision(
         return Err(Outcome::Malformed.into());
     };
     ceremony::complete_own(ctx, &pending, confirmation, ceremony::Separation::Required)?;
-    Ok(decided)
+    Ok((decided, pending))
 }
 
 /// The current journal must account for all known attempts, including
@@ -2252,6 +2274,15 @@ fn needs_person(
     {
         return Ok(true);
     }
+    contradicts(ctx, space, request, attempt)
+}
+
+fn contradicts(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    attempt: AttemptId,
+) -> Result<bool> {
     let definite =
         |outcome: &Signed<OutcomeRecord>| outcome.statement.status != OutcomeStatus::Unknown;
     if let Some(log) = read_log(ctx, &log_key(space, request))?
@@ -2274,6 +2305,19 @@ fn needs_person(
     // A resolution that names no attempt covers the effect as a whole, and one that ended the
     // effect covers what was attempted later. Only a re-run that `confirmed-not-done` allowed for
     // an earlier attempt is a new question. It counts whether or not its author may still decide.
+    let decided = decisions(ctx, space, request)?;
+    Ok(decided.iter().any(|earlier| {
+        earlier.attempt_id == attempt
+            || earlier.attempt_id == NO_ATTEMPT
+            || earlier.resolution != Resolution::ConfirmedNotDone
+    }))
+}
+
+fn decisions(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+) -> Result<Vec<ReconciliationRecord>> {
     let mut decided = resolutions(ctx, space, request)?;
     decided.extend(
         ctx.tx
@@ -2281,11 +2325,7 @@ fn needs_person(
             .into_iter()
             .map(|(_, record)| record),
     );
-    Ok(decided.iter().any(|earlier| {
-        earlier.attempt_id == attempt
-            || earlier.attempt_id == NO_ATTEMPT
-            || earlier.resolution != Resolution::ConfirmedNotDone
-    }))
+    Ok(decided)
 }
 
 /// Resolutions the journal holds whose authors may no longer decide here. They settle nothing.
@@ -2316,26 +2356,83 @@ const GAP_NOTE: &str = "evidence-gap-note";
 /// Record a reconciler's resolution received in the space. The reconciler must hold
 /// `reconcile` there and the record must verify under its device key.
 pub(crate) fn record_reconciliation(ctx: &Ctx<'_>, space: SpaceId, body: &[u8]) -> Result<()> {
-    let record: Signed<ReconciliationRecord> = rtk_codec::from_slice(body)?;
+    let (record, signature): (Signed<ReconciliationRecord>, rtk_crypto::Signature) =
+        rtk_codec::from_slice(body)?;
+    let commit = Signed {
+        statement: rtk_proto::ReconciliationCommit {
+            space,
+            event: EvidenceEvent::Reconciliation(record.clone()).dedup_key()?,
+        },
+        signature,
+    };
+    commit.verify(&crate::sequencer::key(ctx, space)?)?;
+    apply_reconciliation(ctx, space, &record)
+}
+
+/// Called only with a broker receipt or from authenticated journal replay.
+pub(crate) fn apply_reconciliation(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    record: &Signed<ReconciliationRecord>,
+) -> Result<()> {
     let reconciler = record.statement.reconciler;
     let principal = crate::facts::principal_of(ctx.tx, reconciler)?
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    crate::facts::sent(ctx, principal, reconciler, &record)?;
+    crate::facts::sent(ctx, principal, reconciler, record)?;
     let held = space::load(ctx.tx, space)?;
     if !held.policy.holds_at(principal, "reconcile", ctx.now) {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
+    let decision = &record.statement;
+    if crate::request::load(ctx.tx, space, decision.request_id)?.is_some()
+        && decision.effect_id != crate::outbound::effect_id(ctx.tx, space, decision.request_id)?
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    if let Some(proof) = &decision.ceremony {
+        let device = proof.confirmation.statement.device;
+        let facts = crate::facts::load(ctx.tx, principal)?.ok_or(Outcome::NotAdmitted)?;
+        let key = crate::evidence::historical_signer_in(&facts, device, &proof.confirmation)?;
+        decision
+            .verify_ceremony(space, &key)
+            .map_err(|_| SdkError::Outcome(Outcome::PolicyDenied))?;
+        crate::ceremony::separated_device_at(
+            ctx,
+            principal,
+            device,
+            proof.confirmation.statement.confirmed_at,
+        )
+        .map_err(|error| match error {
+            SdkError::Outcome(Outcome::SeparationRequired) => {
+                SdkError::Outcome(Outcome::PolicyDenied)
+            }
+            other => other,
+        })?;
+    }
     let mut storage = log_key(space, record.statement.request_id);
     storage.extend_from_slice(record.statement.attempt_id.as_bytes());
     storage.extend_from_slice(&record.statement.time.as_millis().to_be_bytes());
+    // A replay of the same record is not a contradiction. Still fold it into the
+    // disclosure ledger, which may have learned of the attempt only during replay.
+    if decision.ceremony.is_none()
+        && ctx
+            .tx
+            .get::<Signed<ReconciliationRecord>>(kind::RECONCILIATION, &storage)?
+            .as_ref()
+            != Some(record)
+        && (decision.attempt_id == NO_ATTEMPT
+            || contradicts(ctx, space, decision.request_id, decision.attempt_id)?)
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
     crate::coordination::reconciled(
         ctx,
         space,
         record.statement.request_id,
         record.statement.resolution,
     )?;
-    ctx.tx.put(kind::RECONCILIATION, &storage, &record)?;
-    crate::label_state::record_event(ctx, space, &EvidenceEvent::Reconciliation(record))
+    ctx.tx.put(kind::RECONCILIATION, &storage, record)?;
+    crate::label_state::record_event(ctx, space, &EvidenceEvent::Reconciliation(record.clone()))
 }
 
 /// Record an executor's sealed attempt copy, keyed by its effect.
@@ -2869,7 +2966,7 @@ impl<S: ExternalSystem> Run<'_, S> {
             .ok_or(SdkError::Invalid("journal without an attempt"))?;
         let dedup = event.dedup_key()?;
         let (journaled, position) = self.runner.append(self.client, log.space, event).await?;
-        log.record_position = position;
+        log.record_position = position.map(|ack| Seq(ack.position));
         machine.journal_result(dedup, journaled)?;
         // The commit point: the approvals the append carried are consumed with it.
         let (space, request, approvals) = (log.space, log.request, log.approvals.clone());

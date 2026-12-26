@@ -4245,6 +4245,35 @@ where
                 Some(bytes) => decode(&bytes)?,
                 None => Default::default(),
             };
+        // Bind the saved result to the owner and every field of the original question.
+        // Store only positions in its ordered participant set. A burn removes the presence
+        // row, so the saved positions can no longer answer a question about that message.
+        let decision_key = |owner: PrincipalId, watch: &crate::quorum::QuorumWatch| {
+            encode(&(owner, watch)).map(|bytes| state_key("quorum-decision", &bytes))
+        };
+        if now >= asked.deadline
+            && !presence.watches.contains_key(&asked.id)
+            && !presence.watches.is_empty()
+            && let Some(bytes) = txn
+                .get(
+                    StateTable::Registers,
+                    decision_key(caller.principal, &asked)?,
+                )
+                .await?
+        {
+            let (decision, counted): (_, Vec<bool>) = decode(&bytes)?;
+            return Ok(crate::quorum::QuorumState {
+                space: self.space,
+                id: asked.id,
+                decision,
+                arrived: asked
+                    .participants
+                    .iter()
+                    .zip(counted)
+                    .filter_map(|(p, yes)| yes.then_some(*p))
+                    .collect(),
+            });
+        }
         if let Some(watch) = presence.watches.get(&asked.id) {
             if watch.owner != caller.principal || watch.asked != asked {
                 return Err(BrokerError::refused(Outcome::CasConflict));
@@ -4255,7 +4284,21 @@ where
             {
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
-            if !presence.has_room(caller.principal, now) {
+            for (watch, decision) in presence.retire(now) {
+                let counted: Vec<_> = watch
+                    .asked
+                    .participants
+                    .iter()
+                    .map(|p| watch.condition.arrived().contains(p))
+                    .collect();
+                txn.put(
+                    StateTable::Registers,
+                    decision_key(watch.owner, &watch.asked)?,
+                    encode(&(decision, counted))?,
+                )
+                .await?;
+            }
+            if !presence.has_room(caller.principal) {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
             let known = match &asked.target {
@@ -4285,6 +4328,16 @@ where
                 return Err(BrokerError::not_found());
             }
             presence.watch(caller.principal, asked.clone(), now)?;
+            // A new question already past its deadline has no history to preserve.
+            // Do not let backdated registrations generate unlimited retired records.
+            if now >= asked.deadline {
+                return Ok(crate::quorum::QuorumState {
+                    space: self.space,
+                    id: asked.id,
+                    decision: crate::quorum::QuorumDecision::ExpiredUnmet,
+                    arrived: BTreeSet::new(),
+                });
+            }
         }
         let watch = presence
             .watches
@@ -5765,6 +5818,7 @@ where
         // A new attempt needs the live claim under the fence: held by this executor, at this
         // generation, and unexpired (§10.3, §14.2). The store's claim mirror carries no expiry.
         let mut live_claim = None;
+        let mut reconciliation = None;
         let attempt_id = match &event {
             EvidenceEvent::Attempt(attempt) => {
                 let record = &attempt.record().statement;
@@ -5795,6 +5849,21 @@ where
                     None,
                     now,
                 )?;
+                if let Some(proof) = &resolution.statement.ceremony {
+                    let confirmer = self
+                        .roster
+                        .members
+                        .get(&proof.confirmation.statement.device)
+                        .filter(|entry| entry.principal == caller.principal)
+                        .ok_or_else(|| BrokerError::refused(Outcome::PolicyDenied))?;
+                    resolution
+                        .statement
+                        .verify_ceremony(self.space, &confirmer.key())
+                        .map_err(|_| BrokerError::refused(Outcome::PolicyDenied))?;
+                } else if shared.journals.mode() != crate::ServingMode::Serving {
+                    return Err(BrokerError::refused(Outcome::PolicyDenied));
+                }
+                reconciliation = Some(resolution.statement.clone());
                 shared
                     .journals
                     .admit_reconciler(self.space, lease, caller.device, caller.key)
@@ -5825,6 +5894,10 @@ where
             .commit_evidence(self.space, lease, &event, move |tx| {
                 Box::pin(async move {
                     validate()?;
+                    if let Some(record) = reconciliation {
+                        return crate::journal::check_reconciliation(tx, &record, clock.now())
+                            .await;
+                    }
                     let Some((request, generation)) = live_claim else {
                         return Ok(());
                     };
@@ -5862,7 +5935,22 @@ where
             rtk_store::AppendOutcome::Committed(head) => (head.position, false),
             rtk_store::AppendOutcome::Deduplicated(entry) => (entry.position(), true),
         };
+        let reconciliation = if matches!(&event, EvidenceEvent::Reconciliation(_)) {
+            Some(
+                Signed::sign(
+                    rtk_proto::ReconciliationCommit {
+                        space: self.space,
+                        event: event.dedup_key()?,
+                    },
+                    shared.keys.signing(),
+                )?
+                .signature,
+            )
+        } else {
+            None
+        };
         Ok(AttemptAck {
+            reconciliation,
             attempt_id,
             position,
             deduplicated,

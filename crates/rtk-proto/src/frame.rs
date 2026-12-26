@@ -258,7 +258,7 @@ pub struct AttemptAppend {
 /// The broker's acknowledgment that an evidence append is durable: the commit point after which
 /// an executor may make the external call. Refusals (`fenced`, `journal-unavailable`) come as
 /// [`Refused`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct AttemptAck {
     /// The attempt acknowledged.
     pub attempt_id: AttemptId,
@@ -266,6 +266,30 @@ pub struct AttemptAck {
     pub position: u64,
     /// Whether the append had already landed (a retry with the same dedup key).
     pub deduplicated: bool,
+    /// For a reconciliation, the broker's signature on its ReconciliationCommit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reconciliation: Option<rtk_crypto::Signature>,
+}
+
+impl<'de> Deserialize<'de> for AttemptAck {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            attempt_id: AttemptId,
+            position: u64,
+            deduplicated: bool,
+            #[serde(default)]
+            reconciliation: crate::compat::Newer<Option<rtk_crypto::Signature>>,
+        }
+        let fields: Fields = crate::compat::fields(deserializer)?;
+        Ok(Self {
+            attempt_id: fields.attempt_id,
+            position: fields.position,
+            deduplicated: fields.deduplicated,
+            reconciliation: fields.reconciliation.0,
+        })
+    }
 }
 
 /// A typed refusal of the request with the same `corr`.

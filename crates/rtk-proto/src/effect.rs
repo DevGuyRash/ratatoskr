@@ -243,10 +243,97 @@ pub enum Resolution {
     Abandoned,
 }
 
+/// Settling a request that is `outcome-unknown: evidence-gap`, as its reconciler (§10.2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct GapResolution {
+    /// The space.
+    pub space: SpaceId,
+    /// The request.
+    pub request: RequestId,
+    /// The latest attempt on record, which the decision is about; `None` when there is none.
+    pub attempt: Option<rtk_types::AttemptId>,
+    /// What is recorded about it.
+    pub resolution: Resolution,
+    /// The prior decision on this attempt that the person is asked to replace.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous: Option<Resolution>,
+}
+
+impl<'de> Deserialize<'de> for GapResolution {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            space: SpaceId,
+            request: RequestId,
+            attempt: Option<AttemptId>,
+            resolution: Resolution,
+            #[serde(default)]
+            previous: crate::compat::Newer<Option<Resolution>>,
+        }
+        let f: Fields = crate::compat::fields(deserializer)?;
+        Ok(Self {
+            space: f.space,
+            request: f.request,
+            attempt: f.attempt,
+            resolution: f.resolution,
+            previous: f.previous.0,
+        })
+    }
+}
+
+impl GapResolution {
+    /// The CER-7d text, shared by the presenting client and journal verifiers (§20.1).
+    pub fn render(&self, id: rtk_types::ProposalId, expiry: Timestamp) -> String {
+        let mut text = format!(
+            "Request {} in space {} is outcome-unknown: evidence-gap. The record of what was \
+                 attempted for it is incomplete or was already decided about, so nobody can tell \
+                 from it whether its effect happened.\n{}\n{}\n",
+            self.request,
+            self.space,
+            self.attempt.map_or_else(
+                || "No attempt is on record here.".to_owned(),
+                |attempt| format!("The latest attempt on record here is {attempt}."),
+            ),
+            match self.resolution {
+                Resolution::ConfirmedDone => "Record that it happened? It will not be run again.",
+                Resolution::ConfirmedNotDone =>
+                    "Record that it did not happen? It may then be run once more, which repeats the effect if it did happen.",
+                Resolution::Abandoned =>
+                    "Abandon it? It will not be run again, and whether it happened stays unknown.",
+            }
+        );
+        if let Some(previous) = self.previous {
+            let previous = match previous {
+                Resolution::ConfirmedDone => "confirmed-done",
+                Resolution::ConfirmedNotDone => "confirmed-not-done",
+                Resolution::Abandoned => "abandoned",
+            };
+            text.push_str(&format!(
+                "This replaces the previous decision of {previous}.\n"
+            ));
+        }
+        text.push_str(&format!(
+            "Proposal {id}; decide before {}.\n",
+            expiry.rfc3339()
+        ));
+        text
+    }
+}
+
+/// Proof of the human decision. The rest of the rendering is reconstructed from the
+/// record and its journal scope, so no untyped proposal bytes enter the journal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconciliationCeremony {
+    pub created_at: Timestamp,
+    pub expiry: Timestamp,
+    pub confirmation: Signed<crate::CeremonyConfirmation>,
+    pub previous: Option<Resolution>,
+}
+
 /// A reconciler's record, signed by the reconciler's device. Decoding refuses a record that fails
 /// [`ReconciliationRecord::validate`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "RawReconciliationRecord")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ReconciliationRecord {
     /// The attempt resolved.
     pub attempt_id: AttemptId,
@@ -263,9 +350,48 @@ pub struct ReconciliationRecord {
     /// The `attempt_epoch` a deliberate re-run uses: present for `confirmed-not-done` and for no
     /// other resolution.
     pub next_attempt_epoch: Option<u64>,
+    /// Required for a gap or contradiction. Ordinary decisions retain their original encoding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ceremony: Option<Box<ReconciliationCeremony>>,
 }
 
 impl ReconciliationRecord {
+    /// Verify the separated confirmation under the reconciler principal's confirming
+    /// device key, at settlement time even when reading history much later.
+    pub fn verify_ceremony(
+        &self,
+        space: SpaceId,
+        key: &rtk_crypto::VerifyingKey,
+    ) -> Result<(), ProtoError> {
+        let invalid = || ProtoError::Invalid("reconciliation: missing or mismatched ceremony");
+        let proof = self.ceremony.as_ref().ok_or_else(invalid)?;
+        let c = proof.confirmation.verify(key)?;
+        let gap = GapResolution {
+            space,
+            request: self.request_id,
+            attempt: (self.attempt_id != AttemptId::from_bytes([0; 16])).then_some(self.attempt_id),
+            resolution: self.resolution,
+            previous: proof.previous,
+        };
+        if c.class != crate::CeremonyClass::AcknowledgeEvidenceGap
+            || c.decision != crate::CeremonyDecision::Confirm
+            || c.channel == crate::CeremonyChannel::SharedShell
+            || c.confirmed_at < proof.created_at
+            || c.confirmed_at >= proof.expiry
+            || self.time < proof.created_at
+            || self.time >= proof.expiry
+            || c.rendered
+                != crate::ceremony::digest(
+                    c.proposal,
+                    c.class,
+                    &gap.render(c.proposal, proof.expiry),
+                )?
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     /// Check the record's own invariants (§10.2, §10.3 rule 37): the epoch increases only when a
     /// reconciler records `confirmed-not-done`, so that resolution names a next epoch above 0 (the
     /// first attempt's) and `confirmed-done` and `abandoned` name none. That it is exactly one
@@ -287,6 +413,7 @@ impl ReconciliationRecord {
 
 /// The decoded form before [`ReconciliationRecord::validate`] runs.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawReconciliationRecord {
     attempt_id: AttemptId,
     effect_id: EffectId,
@@ -295,12 +422,13 @@ struct RawReconciliationRecord {
     reconciler: DeviceId,
     time: Timestamp,
     next_attempt_epoch: Option<u64>,
+    #[serde(default)]
+    ceremony: crate::compat::Newer<Option<Box<ReconciliationCeremony>>>,
 }
 
-impl TryFrom<RawReconciliationRecord> for ReconciliationRecord {
-    type Error = ProtoError;
-
-    fn try_from(raw: RawReconciliationRecord) -> Result<Self, Self::Error> {
+impl<'de> Deserialize<'de> for ReconciliationRecord {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw: RawReconciliationRecord = crate::compat::fields(deserializer)?;
         let record = ReconciliationRecord {
             attempt_id: raw.attempt_id,
             effect_id: raw.effect_id,
@@ -309,8 +437,9 @@ impl TryFrom<RawReconciliationRecord> for ReconciliationRecord {
             reconciler: raw.reconciler,
             time: raw.time,
             next_attempt_epoch: raw.next_attempt_epoch,
+            ceremony: raw.ceremony.0,
         };
-        record.validate()?;
+        record.validate().map_err(serde::de::Error::custom)?;
         Ok(record)
     }
 }
@@ -499,6 +628,23 @@ impl TryFrom<RawAttemptEvent> for AttemptEvent {
 
     fn try_from(raw: RawAttemptEvent) -> Result<Self, Self::Error> {
         AttemptEvent::new(raw.record, raw.disclosure, raw.approvals)
+    }
+}
+
+/// The broker attests that this exact signed reconciliation passed its journal fence.
+/// A sealed notification alone cannot establish that a role acted before a gap or decision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconciliationCommit {
+    pub space: SpaceId,
+    pub event: crate::DedupKey,
+}
+
+impl Statement for ReconciliationCommit {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new(
+            "ratatoskr.reconciliation.commit",
+            rtk_crypto::KeyClass::Broker,
+        )
     }
 }
 

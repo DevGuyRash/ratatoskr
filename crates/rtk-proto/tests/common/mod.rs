@@ -501,6 +501,7 @@ pub fn reconciliation_record() -> ReconciliationRecord {
         resolution: Resolution::ConfirmedNotDone,
         reconciler: other_device(),
         time: at(4_000),
+        ceremony: None,
         next_attempt_epoch: Some(1),
     }
 }
