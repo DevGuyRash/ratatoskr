@@ -1160,19 +1160,13 @@ async fn receive_export(
     paths: &[std::path::PathBuf],
     sequences: usize,
 ) {
-    let state = tempfile::tempdir().unwrap();
-    copy_state(bob.state.path(), state.path());
-    let receiver = Daemon::resume(state).await;
     let reference = |input: &RequestSubmitRequest| RequestRef {
         space: input.space,
         request: input.request,
     };
     for input in requests {
         assert!(matches!(
-            receiver
-                .call::<ops::RequestGet>(&reference(input))
-                .await
-                .reply,
+            bob.call::<ops::RequestGet>(&reference(input)).await.reply,
             Reply::Reported {
                 outcome: Outcome::NotFound,
                 ..
@@ -1199,15 +1193,15 @@ async fn receive_export(
         );
         consumed += import.len() - 3;
         assert!((1..=256).contains(&(import.len() - 3)));
-        let (code, reply) = receiver.cli(&import, None).await;
+        let (code, reply) = bob.cli(&import, None).await;
         assert!(code.success(), "{reply}");
         let result: BundleResult = completed(serde_json::from_value(reply).unwrap());
         assert_eq!(result.rejected, 0, "{result:?}");
         assert!(
             result.accepted + result.history > 0,
-            "the submitted request must travel"
+            "the submitted request must travel: {result:?}"
         );
-        let (code, reply) = receiver.cli(&import, None).await;
+        let (code, reply) = bob.cli(&import, None).await;
         assert!(code.success(), "{reply}");
         let replay: BundleResult = completed(serde_json::from_value(reply).unwrap());
         assert_eq!(result, replay);
@@ -1215,7 +1209,7 @@ async fn receive_export(
 
     assert_eq!(consumed, paths.len());
     for input in requests {
-        let detail = completed(receiver.call::<ops::RequestGet>(&reference(input)).await);
+        let detail = completed(bob.call::<ops::RequestGet>(&reference(input)).await);
         assert_eq!(detail.status.request, input.request);
         let Some(ReadableMessage::Readable { message }) = detail.request else {
             panic!("missing request body")
@@ -1240,22 +1234,73 @@ async fn receive_export(
     }
 }
 
+/// A daemon's own road to its broker, which can be cut for good.
+struct Road {
+    cut: tokio_util::sync::CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+impl Road {
+    /// The endpoint at the road's near end, which leads to `remote`.
+    async fn to(remote: &str) -> (Self, String) {
+        let url: http::Uri = remote.parse().unwrap();
+        let far = url.authority().unwrap().to_string();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let near = listener.local_addr().unwrap().to_string();
+        let endpoint = remote.replace(&far, &near);
+        let cut = tokio_util::sync::CancellationToken::new();
+        let over = cut.clone();
+        let task = tokio::spawn(async move {
+            let mut travellers = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let (mut incoming, _) = accepted.unwrap();
+                        let far = far.clone();
+                        travellers.spawn(async move {
+                            let mut outgoing = tokio::net::TcpStream::connect(far).await?;
+                            tokio::io::copy_bidirectional(&mut incoming, &mut outgoing).await
+                        });
+                    }
+                    _ = travellers.join_next(), if !travellers.is_empty() => {}
+                    () = over.cancelled() => break,
+                }
+            }
+            travellers.shutdown().await;
+        });
+        (Self { cut, task }, endpoint)
+    }
+    async fn cut(self) {
+        self.cut.cancel();
+        self.task.await.unwrap();
+    }
+}
+
+/// How an export leaves Alice's machine.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Export {
+    Files,
+    Images,
+    Terminal,
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cli_bundle_export_and_import_preserve_files_and_replay_progress() {
     use std::os::unix::fs::PermissionsExt;
     support::binary("rtk-cli", "rtk").await;
     let (mut pair, _) = paired("\n[operational]\nbundle-max-items=1\n", 0, true).await;
+    let (road, near) = Road::to(&pair.remote).await;
+    let provision = pair.bob.state.path().join("remote-broker.rce");
+    let mut provision: rtkd_core::endpoint::RemoteBrokerProvision =
+        rtk_codec::from_slice(&std::fs::read(provision).unwrap()).unwrap();
+    provision.endpoint = near.clone();
+    pair.bob.provision_remote(&provision);
+    pair.bob.restart().await;
+    up(&pair.bob, &near).await;
     pair.bob_joins().await;
     pair.alice_says("before export", 190).await;
     pair.bob_reads("before export").await;
-    let after = pair
-        .message(&pair.bob, "before export")
-        .await
-        .unwrap()
-        .seq
-        .0
-        .to_string();
-    drop(pair.bob.process.take());
+    let read = pair.message(&pair.bob, "before export").await.unwrap();
+    let mut after = read.seq.0.to_string();
     let daemon = &pair.alice;
     let threads = completed(
         daemon
@@ -1265,132 +1310,130 @@ async fn cli_bundle_export_and_import_preserve_files_and_replay_progress() {
             })
             .await,
     );
-    let mut requests = Vec::new();
-    for tag in [193u8, 195] {
-        let input = RequestSubmitRequest {
-            independently_reproducible_evidence: false,
-            space: pair.space,
-            thread: threads.items[0].thread,
-            request: RequestId::from_bytes([tag; 16]),
-            operation: "send".into(),
-            args: serde_json::json!({"text":format!("work {tag}")}),
-            capability_ref: None,
-            parent_request: None,
-            deadline: rtk_env::Clock::now(&rtk_env::SystemClock)
-                .saturating_add(DurationMs::from_mins(10)),
-            wake: rtk_types::WakeLevel::None,
-            targets: vec![],
-            idempotency_key: RequestId::from_bytes([tag + 1; 16]),
-        };
-        completed(daemon.call::<ops::RequestSubmit>(&input).await);
-        requests.push(input);
-    }
-    // Neither scanned export nor the binary files can be helped by live delivery.
-    drop(pair._broker);
+    // From here on nothing but the exports reaches Bob. His daemon keeps running: one that starts
+    // uses its keys only once its broker confirmed that they are no older copy (PRD §4.6).
+    road.cut().await;
     let root = tempfile::tempdir().unwrap();
     let space = pair.space.to_string();
-    for qr in [false, true] {
-        let dir = root.path().join(if qr { "qr" } else { "files" });
-        let mut args = vec![
-            "bundle",
-            "export",
-            "--space",
-            &space,
-            "--after",
-            &after,
-            "--output-dir",
-            dir.to_str().unwrap(),
-        ];
-        if qr {
+    for (number, form) in (0u8..).zip([Export::Files, Export::Images, Export::Terminal]) {
+        let mut requests = Vec::new();
+        for tag in [193 + 4 * number, 195 + 4 * number] {
+            let input = RequestSubmitRequest {
+                independently_reproducible_evidence: false,
+                space: pair.space,
+                thread: threads.items[0].thread,
+                request: RequestId::from_bytes([tag; 16]),
+                operation: "send".into(),
+                args: serde_json::json!({"text":format!("work {tag}")}),
+                capability_ref: None,
+                parent_request: None,
+                deadline: rtk_env::Clock::now(&rtk_env::SystemClock)
+                    .saturating_add(DurationMs::from_mins(10)),
+                wake: rtk_types::WakeLevel::None,
+                targets: vec![],
+                idempotency_key: RequestId::from_bytes([tag + 1; 16]),
+            };
+            completed(daemon.call::<ops::RequestSubmit>(&input).await);
+            requests.push(input);
+        }
+        let dir = root.path().join(format!("export-{number}"));
+        let mut args = vec!["bundle", "export", "--space", &space, "--after", &after];
+        if form != Export::Files {
             args.push("--qr");
         }
-        let (code, result) = daemon.cli(&args, None).await;
-        assert!(code.success(), "{result}");
-        let page: Page<CompletedTransfer> = completed(serde_json::from_value(result).unwrap());
-        assert!(page.next_cursor.is_none());
-        let transfers = page.items;
-        assert!(!transfers.is_empty());
-        let mut paths: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|p| p.extension().is_some_and(|ext| ext == "rtk"))
-            .collect();
-        paths.sort();
-        assert_eq!(paths.len(), transfers.len());
-        let mut sequences = Vec::new();
-        for (index, (path, t)) in paths.iter().zip(&transfers).enumerate() {
-            let metadata = std::fs::metadata(path).unwrap();
-            assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
-            assert_eq!(metadata.len(), t.size);
-            if qr {
-                let part = rtk_proto::QrPart::decode(&std::fs::read(path).unwrap()).unwrap();
-                if sequences.last() != Some(&part.sequence()) {
-                    sequences.push(part.sequence());
-                    assert_eq!(part.index(), 0);
-                }
-                assert_eq!(
-                    path,
-                    &dir.join(format!(
-                        "sequence-{:06}-part-{:03}-of-{:03}.rtk",
-                        sequences.len(),
-                        part.index() + 1,
-                        part.total()
-                    ))
-                );
-            } else {
-                assert_eq!(path, &dir.join(format!("{:06}.rtk", index + 1)));
-            }
-        }
-        let original = std::fs::read(&paths[0]).unwrap();
-        assert!(!original.windows(4).any(|w| w == b"work"));
-        assert!(!daemon.cli(&args, None).await.0.success());
-        assert_eq!(std::fs::read(&paths[0]).unwrap(), original);
-        if qr {
-            let (code, printed) = daemon
-                .cli_human(&[
-                    "bundle", "export", "--space", &space, "--after", &after, "--qr",
-                ])
-                .await;
+        let (paths, sequences) = if form == Export::Terminal {
+            let (code, printed) = daemon.cli_human(&args).await;
             assert!(code.success(), "{printed}");
-            assert_eq!(sequences.len(), 2, "the export must split");
             assert!(printed.starts_with("sequence-000001-part-001-of-"));
             assert!(
                 printed
                     .lines()
                     .any(|line| line.starts_with("sequence-000002-part-001-of-"))
             );
-            let terminal = scan_terminal(&printed, root.path());
-            receive_export(&pair.bob, &requests, &terminal, 2).await;
-        }
-        let paths = if qr {
-            paths
-                .into_iter()
-                .map(|path| {
-                    let svg = path.with_extension("svg");
-                    assert_eq!(
-                        std::fs::metadata(&svg).unwrap().permissions().mode() & 0o777,
-                        0o600
-                    );
-                    let png = path.with_extension("png");
-                    let converted = std::process::Command::new("rsvg-convert")
-                        .arg("--output")
-                        .arg(&png)
-                        .arg(&svg)
-                        .output()
-                        .expect("QR integration test requires rsvg-convert (librsvg2-bin)");
-                    assert!(converted.status.success(), "{converted:?}");
-                    let scan = scan_symbol(&png);
-                    let raw = std::fs::read(&path).unwrap();
-                    let expected = format!("RTK1:{}", data_encoding::BASE64URL_NOPAD.encode(&raw));
-                    assert_eq!(scan.trim_ascii_end(), expected.as_bytes());
-                    let text = path.with_extension("txt");
-                    std::fs::write(&text, scan).unwrap();
-                    text
-                })
-                .collect::<Vec<_>>()
+            (scan_terminal(&printed, root.path()), 2)
         } else {
-            paths
+            args.extend(["--output-dir", dir.to_str().unwrap()]);
+            let (code, result) = daemon.cli(&args, None).await;
+            assert!(code.success(), "{result}");
+            let page: Page<CompletedTransfer> = completed(serde_json::from_value(result).unwrap());
+            assert!(page.next_cursor.is_none());
+            let transfers = page.items;
+            assert!(!transfers.is_empty());
+            let mut paths: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|p| p.extension().is_some_and(|ext| ext == "rtk"))
+                .collect();
+            paths.sort();
+            assert_eq!(paths.len(), transfers.len());
+            let mut sequences = Vec::new();
+            for (index, (path, t)) in paths.iter().zip(&transfers).enumerate() {
+                let metadata = std::fs::metadata(path).unwrap();
+                assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+                assert_eq!(metadata.len(), t.size);
+                if form == Export::Images {
+                    let part = rtk_proto::QrPart::decode(&std::fs::read(path).unwrap()).unwrap();
+                    if sequences.last() != Some(&part.sequence()) {
+                        sequences.push(part.sequence());
+                        assert_eq!(part.index(), 0);
+                    }
+                    assert_eq!(
+                        path,
+                        &dir.join(format!(
+                            "sequence-{:06}-part-{:03}-of-{:03}.rtk",
+                            sequences.len(),
+                            part.index() + 1,
+                            part.total()
+                        ))
+                    );
+                } else {
+                    assert_eq!(path, &dir.join(format!("{:06}.rtk", index + 1)));
+                }
+            }
+            let original = std::fs::read(&paths[0]).unwrap();
+            assert!(!original.windows(4).any(|w| w == b"work"));
+            assert!(!daemon.cli(&args, None).await.0.success());
+            assert_eq!(std::fs::read(&paths[0]).unwrap(), original);
+            if form == Export::Images {
+                assert_eq!(sequences.len(), 2, "the export must split");
+                paths = paths.iter().map(|path| scan_image(path)).collect();
+            }
+            (paths, sequences.len())
         };
-        receive_export(&pair.bob, &requests, &paths, sequences.len()).await;
+        receive_export(&pair.bob, &requests, &paths, sequences).await;
+        let last = RequestRef {
+            space: pair.space,
+            request: requests[1].request,
+        };
+        let taken = completed(pair.bob.call::<ops::RequestGet>(&last).await);
+        let Some(ReadableMessage::Readable { message }) = taken.request else {
+            panic!("missing request body")
+        };
+        after = message.message.seq.0.to_string();
     }
+}
+
+/// What an independent reader finds in the image beside the exported part at `path`, as a file.
+fn scan_image(path: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let svg = path.with_extension("svg");
+    assert_eq!(
+        std::fs::metadata(&svg).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let png = path.with_extension("png");
+    let converted = std::process::Command::new("rsvg-convert")
+        .arg("--output")
+        .arg(&png)
+        .arg(&svg)
+        .output()
+        .expect("QR integration test requires rsvg-convert (librsvg2-bin)");
+    assert!(converted.status.success(), "{converted:?}");
+    let scan = scan_symbol(&png);
+    let raw = std::fs::read(path).unwrap();
+    let expected = format!("RTK1:{}", data_encoding::BASE64URL_NOPAD.encode(&raw));
+    assert_eq!(scan.trim_ascii_end(), expected.as_bytes());
+    let text = path.with_extension("txt");
+    std::fs::write(&text, scan).unwrap();
+    text
 }
