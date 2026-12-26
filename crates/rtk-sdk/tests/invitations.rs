@@ -1376,6 +1376,59 @@ async fn an_invitation_made_while_a_removal_is_under_way_counts() {
     team.close().await;
 }
 
+/// Bob asks to leave, and Alice invites him again while her device takes him out. Carol's device
+/// carries his leave out first: it is the removal Alice's invitation came after, so Bob returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_invitation_made_while_somebody_leaves_counts_whoever_takes_them_out() {
+    let _serial = FAILPOINTS.lock().await;
+    let mut team = Team::new(7501, 3).await;
+    for who in [BOB, CAROL] {
+        team.invite(ALICE, who).await;
+        team.until("the join", async || team.is_in(who).await).await;
+        team.settled(ALICE, who).await;
+    }
+    team.pass(ALICE).await.unwrap();
+    let alice = team.members[ALICE].endpoint.clone();
+    let bob = team.members[BOB].principal;
+
+    let nobody = Held::failing();
+    let left = team.members[BOB].endpoint.request_space_leave(team.space);
+    left.await.unwrap();
+    team.clients[BOB].flush();
+    sdk::eventually(&alice, || async {
+        alice.is_departing(team.space, bob).await.unwrap()
+    })
+    .await;
+    // Her device is about to take him out, and the broker does not hear it.
+    close_broker_client(team.clients.remove(ALICE)).await;
+    sdk::eventually(&alice, || async {
+        !alice.outbox_batch(8).await.unwrap().is_empty()
+    })
+    .await;
+    team.invite(ALICE, BOB).await;
+    // He is inside still, and that is not what the invitation is about.
+    let status = team.status(ALICE, BOB).await;
+    assert_eq!(status, Some(IntroductionStatus::Pending));
+    drop(nobody);
+    let carol = &team.members[CAROL].endpoint;
+    sdk::eventually(carol, || async { team.size(CAROL).await == 2 }).await;
+
+    let client = connect(&team.world, &team.members[ALICE]).await;
+    team.clients.insert(ALICE, client);
+    team.until("Bob's return", async || {
+        assert!(
+            !matches!(
+                team.status(ALICE, BOB).await,
+                Some(IntroductionStatus::Ended(_))
+            ),
+            "nothing ended the invitation"
+        );
+        team.is_in(BOB).await && team.size(ALICE).await == 3
+    })
+    .await;
+    team.close().await;
+}
+
 /// Alice and Bob both invited Carol. Alice, who administers the space, withdraws hers, and with it
 /// ends Bob's: Carol is in by neither, and Bob reads who ended it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
