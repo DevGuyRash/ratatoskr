@@ -309,16 +309,33 @@ where
 
     /// Show endpoints a journal of its own signing that never had what `left_out` names.
     pub async fn show_a_journal_without(&self, space: SpaceId, left_out: rtk_types::RequestId) {
+        self.omit(space, |request, _| request == left_out).await;
+    }
+
+    pub async fn omit(
+        &self,
+        space: SpaceId,
+        missing: impl Fn(rtk_types::RequestId, Option<rtk_types::AttemptId>) -> bool,
+    ) {
         let mut head = rtk_proto::JournalHead::genesis(Scope::Space(space));
         let mut entries = Vec::new();
         for entry in self.evidence_entries(space).await {
-            let request = match EvidenceEvent::from_body(entry.body()).unwrap() {
-                EvidenceEvent::Attempt(event) => event.record().statement.request_id,
-                EvidenceEvent::Outcome(outcome) => outcome.statement.request_id,
-                EvidenceEvent::Reconciliation(record) => record.statement.request_id,
-                EvidenceEvent::ApprovalConsumption(consumption) => consumption.request_id,
+            let (request, attempt) = match EvidenceEvent::from_body(entry.body()).unwrap() {
+                EvidenceEvent::Attempt(event) => (
+                    event.record().statement.request_id,
+                    Some(event.record().statement.attempt_id),
+                ),
+                EvidenceEvent::Outcome(outcome) => (
+                    outcome.statement.request_id,
+                    Some(outcome.statement.attempt_id),
+                ),
+                EvidenceEvent::Reconciliation(record) => (
+                    record.statement.request_id,
+                    Some(record.statement.attempt_id),
+                ),
+                EvidenceEvent::ApprovalConsumption(consumption) => (consumption.request_id, None),
             };
-            if request != left_out {
+            if !missing(request, attempt) {
                 let entry = rtk_proto::JournalEntry::after(
                     &head,
                     entry.generation(),

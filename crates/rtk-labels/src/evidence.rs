@@ -188,6 +188,7 @@ pub const REVIEW_GATED: &[&str] = &[
     "link.l3",
     "webhook.ping",
     "store.postgres.fenced",
+    rtk_types::capabilities::STORE_E1,
     "call.sframe",
 ];
 
@@ -360,6 +361,7 @@ const OPTIONAL_SECURITY_RELEVANT: &[&str] = &[
     "identity.device-code",
     "call.sframe",
     "store.postgres.fenced",
+    rtk_types::capabilities::STORE_E1,
 ];
 
 fn is_security_relevant(id: &CapabilityId) -> bool {

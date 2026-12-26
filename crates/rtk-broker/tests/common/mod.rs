@@ -1492,6 +1492,7 @@ pub struct Client {
     incoming: tokio::sync::mpsc::Receiver<Frame>,
     reader: tokio::task::JoinHandle<()>,
     pub id: Identity,
+    pub offered: rtk_proto::CapabilityOffer,
     pub session: SessionId,
     /// When the session has to be established again.
     pub expires: Timestamp,
@@ -1648,6 +1649,7 @@ impl Client {
             incoming,
             reader,
             id: id.clone(),
+            offered: challenge.statement.offer,
             session: ready.session,
             expires: ready.expires,
             session_key,

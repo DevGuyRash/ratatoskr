@@ -38,3 +38,4 @@ space.transparent | space-required | active | bounds: [] | A transparent space: 
 store.postgres.fenced | optional | active | bounds: [] | PostgreSQL primary storage under the §19 fencing construction: the sequencer lease row locked first and every sequenced write checked against it (§19, §25 C3).
 template.team | optional | active | bounds: [] | The built-in team space template (§6.15).
 webhook.ping | optional | active | bounds: [dedup-retention rule: at least 7 days, and at least the longest declared retry and redrive horizon plus the maximum tolerated clock skew] | Ping webhooks: content-free event metadata in the §17.3 fields, E3 duplicate-tolerant, deduplicated by event ID (§17.3).
+store.e1 | optional | active | bounds: [] | The primary currently supports transactional internal effects with E1 durability. Each E1 operation rechecks availability at execution (§10.2, §19).
