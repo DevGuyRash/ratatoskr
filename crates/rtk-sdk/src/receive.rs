@@ -1779,6 +1779,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
     crate::newcomer::after_item(ctx, statement.space)?;
     crate::acknowledgment::settle(ctx, statement.space)?;
     crate::request_close::settle(ctx, statement.space)?;
+    crate::derivation::finish_item(ctx, message)?;
     crate::verification::after_item(ctx, statement.space)?;
     Ok(Step::Applied)
 }

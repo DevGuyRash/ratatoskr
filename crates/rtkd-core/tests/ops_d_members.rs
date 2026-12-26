@@ -1729,6 +1729,15 @@ async fn approve(
 /// cannot do it at all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cross_post_into_a_transparent_space_is_declassified_and_marked_for_good() {
+    transparent_copy(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_moderator_of_the_destination_carries_a_verified_burn_without_the_projector() {
+    transparent_copy(true).await;
+}
+
+async fn transparent_copy(moderator: bool) {
     // A burn takes the real broker: the one in memory knows none.
     let team = Team::native().await;
     let sealed = team
@@ -1951,6 +1960,40 @@ async fn a_cross_post_into_a_transparent_space_is_declassified_and_marked_for_go
     let told = notes().await;
     assert_eq!(told.len(), 1);
     assert!(told[0].seq > copy.seq, "there is no note before the copy");
+    if moderator {
+        let mut rights = team
+            .alice
+            .endpoint
+            .authority_view(forum, team.bob.principal)
+            .await
+            .unwrap()
+            .rights;
+        rights.insert(Right::new("burn").unwrap());
+        let grant = team
+            .alice
+            .endpoint
+            .publish_authority(
+                forum,
+                team.bob.principal,
+                AuthorityRules {
+                    rights: Some(rights),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let seq = team.a.wait_accepted(grant, WAIT).await.unwrap();
+        eventually(&team.bob.endpoint, || async {
+            team.bob.endpoint.space_info(forum).await.unwrap().cursor >= seq
+        })
+        .await;
+        team.alice
+            .endpoint
+            .align_broker_rights(&team.a, forum)
+            .await
+            .unwrap();
+        assert_eq!(team.b.burn_copies().await.unwrap(), 0);
+    }
     completed(
         a.call::<ops::Burn>(&BurnRequest {
             message: input.sources[0],
@@ -1960,8 +2003,36 @@ async fn a_cross_post_into_a_transparent_space_is_declassified_and_marked_for_go
     );
     // The copy's broker is asked as well: it would go on showing the words, and members who are
     // not in the source's space would keep them.
-    assert_eq!(team.a.burn_copies().await.unwrap(), 1);
-    assert_eq!(team.a.burn_copies().await.unwrap(), 0);
+    let relay = if moderator { &team.b } else { &team.a };
+    eventually(&team.bob.endpoint, || async {
+        !team
+            .bob
+            .endpoint
+            .message_tombstones(input.sources[0])
+            .await
+            .unwrap()
+            .is_empty()
+    })
+    .await;
+    assert_eq!(relay.burn_copies().await.unwrap(), 1);
+    assert_eq!(relay.burn_copies().await.unwrap(), 0);
+    let signer = if moderator {
+        team.bob.device
+    } else {
+        team.alice.device
+    };
+    let endpoint = if moderator {
+        &team.bob.endpoint
+    } else {
+        &team.alice.endpoint
+    };
+    let proofs = endpoint.message_tombstones(copy).await.unwrap();
+    assert!(
+        proofs
+            .iter()
+            .any(|proof| matches!(&proof.statement.burn_authorization,
+        rtk_proto::BurnAuthorization::Explicit(request) if request.statement.requester == signer))
+    );
     eventually(&team.bob.endpoint, || async {
         team.bob.endpoint.projection_manifest(copy).await.is_err()
     })
