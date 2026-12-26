@@ -157,7 +157,7 @@ impl Custodian {
     pub async fn retire(&self, handle: SecretHandleId, generation: Generation) -> Result<()> {
         let now = self.now();
         let keys = &self.inner.keys;
-        self.transact(|txn, _| {
+        self.transact(|txn, durable| {
             if txn
                 .pending(&handle)
                 .is_some_and(|pending| pending.bundle.policy.generation <= generation)
@@ -172,6 +172,7 @@ impl Custodian {
             if let Some(record) = txn.handle_mut(&handle) {
                 record.envelope = None;
             }
+            txn.close_ended_debits(self, &durable.state)?;
             txn.record(
                 keys,
                 UseLedgerEntry {
@@ -205,7 +206,7 @@ impl Custodian {
     async fn lifecycle(&self, handle: SecretHandleId, event: LedgerEvent) -> Result<()> {
         let now = self.now();
         let keys = &self.inner.keys;
-        self.transact(|txn, _| {
+        self.transact(|txn, durable| {
             // Staging is independent of custody: a replacement can be waiting alongside a
             // held generation, even on a retry of an end already recorded for that generation.
             let staged = txn.pending(&handle).is_some();
@@ -257,6 +258,7 @@ impl Custodian {
                     record.revoked = true;
                 }
             }
+            txn.close_ended_debits(self, &durable.state)?;
             txn.record(
                 keys,
                 UseLedgerEntry {

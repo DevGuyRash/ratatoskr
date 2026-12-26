@@ -859,6 +859,36 @@ async fn an_e3_use_resumes_after_a_crash_without_a_second_spend_or_call() {
         );
         assert_eq!(orders(), 3);
     }
+
+    // A fifth admission spends before sending. A burn rules out the retry
+    // that would otherwise complete the record.
+    crash_in_child(
+        dir.path(),
+        "crash_child",
+        &ChildCall::Use(Box::new(attempt(journaled()))),
+        "custodian.use.after_admit",
+    )
+    .await;
+    let custodian = open().await;
+    custodian.burn(policy.handle).await.unwrap();
+    drop(custodian);
+    let custodian = open().await;
+    let entries = custodian.ledger(policy.handle, 0).await.unwrap();
+    let last: Vec<_> = entries
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry.statement.stamp,
+                Some(rtk_secrets::budget::SpendStamp::Partitioned { ordinal: 5, .. })
+            )
+        })
+        .collect();
+    assert_eq!(last.len(), 1);
+    assert_eq!(
+        last[0].statement.outcome,
+        Some(Outcome::SecretUseDenied { reason: None })
+    );
+    assert_eq!(orders(), 3);
 }
 
 /// The custodian database files of `dir`, copied as an operator's snapshot of a stopped (here,
