@@ -655,7 +655,14 @@ fn check_mechanisms(
     if matches!(payload, Payload::State(_)) {
         crate::withdrawal::require_named(tx, "register")?;
     }
-    if !refs.is_empty() {
+    let locator_control = match payload {
+        Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) => {
+            name == crate::ops::LOCATOR_KEY_CONTROL
+                || crate::request_lifecycle::control_cites_locator(name, body)
+        }
+        _ => false,
+    };
+    if !refs.is_empty() || locator_control {
         crate::withdrawal::require_named(tx, "locator")?;
     }
     Ok(())

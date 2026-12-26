@@ -50,7 +50,11 @@ fn cited_message(ctx: &Ctx<'_>, item: &AcceptanceEvidence) -> Result<Option<Mess
         AcceptanceEvidence::Locator(locator) => {
             let target = match crate::ops::open_locator(ctx, locator) {
                 Ok(target) => target,
-                Err(SdkError::Outcome(Outcome::NotVisible)) => return Ok(None),
+                // A historical signature survives withdrawal. The citation now has no
+                // resolvable target, which is not evidence of a burn.
+                Err(SdkError::Outcome(
+                    Outcome::NotVisible | Outcome::CapabilityWithdrawn { .. },
+                )) => return Ok(None),
                 Err(error) => return Err(error),
             };
             if target.seq.0 == 0
@@ -274,20 +278,29 @@ pub(crate) fn record(
 /// request with an acceptance contract that it states or answers (§8.4).
 pub(crate) fn evidence_in(ctx: &Ctx<'_>, message: MessageRef) -> Result<Vec<String>> {
     let mut lines = Vec::new();
-    for (_, accepted) in ctx
-        .tx
-        .scan::<Accepted>(ACCEPTED, message.space.as_bytes())?
-    {
-        let statement = &accepted.signed.statement;
-        for item in &statement.evidence {
-            if cited_message(ctx, item)? != Some(message) {
-                continue;
-            }
-            lines.push(format!(
-                "evidence that {} accepted the result of request {}",
-                statement.authority, statement.request
-            ));
+    // Acceptances are filed under the request space, which need not be the
+    // evidence space. Compare the full message reference across all held pages.
+    let mut after = None;
+    loop {
+        let page = ctx
+            .tx
+            .scan_after::<Accepted>(ACCEPTED, &[], after.as_deref(), 64)?;
+        if page.is_empty() {
             break;
+        }
+        for (key, accepted) in page {
+            after = Some(key);
+            let statement = &accepted.signed.statement;
+            for item in &statement.evidence {
+                if cited_message(ctx, item)? != Some(message) {
+                    continue;
+                }
+                lines.push(format!(
+                    "evidence that {} accepted the result of request {}",
+                    statement.authority, statement.request
+                ));
+                break;
+            }
         }
     }
     let held = crate::receive::held(ctx.tx, message)?;

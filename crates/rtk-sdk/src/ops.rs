@@ -833,7 +833,7 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
-            LOCATOR_KEY_CONTROL => {
+            LOCATOR_KEY_CONTROL if locators_enabled(ctx.tx)? => {
                 // Every key is kept; a key becomes the one new locators use when it is the
                 // space's first, or a `space:admin` holder rotated to it (§6.12).
                 let first = current_locator_key(ctx.tx, record.space)?.is_none();
@@ -3204,6 +3204,15 @@ pub enum LocatorResolution {
     Space(SpaceId),
 }
 
+// Optional key maintenance must not prevent unrelated space creation or admission.
+fn locators_enabled(tx: &Tx<'_>) -> Result<bool> {
+    match crate::withdrawal::require_named(tx, "locator") {
+        Ok(()) => Ok(true),
+        Err(SdkError::Outcome(Outcome::CapabilityWithdrawn { .. })) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// Create and distribute a new locator key for a space; members keep every key it has had.
 fn new_locator_key(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<OutboxId> {
     crate::withdrawal::require_named(ctx.tx, "locator")?;
@@ -3233,11 +3242,17 @@ fn new_locator_key_body(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Zeroizing<V
 /// The locator key a space is created with (§6.12): its members receive it with their
 /// admission, so every member seals locators under one current key.
 pub(crate) fn initial_locator_key(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
-    new_locator_key_body(ctx, space).map(|_| ())
+    if locators_enabled(ctx.tx)? {
+        new_locator_key_body(ctx, space)?;
+    }
+    Ok(())
 }
 
 /// After an admission, send the current locator key again so the newcomer holds it (§6.12).
 pub(crate) fn redistribute_locator_key(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    if !locators_enabled(ctx.tx)? {
+        return Ok(());
+    }
     let Some((id, key)) = current_locator_key(ctx.tx, space)? else {
         return Ok(());
     };
@@ -3320,6 +3335,7 @@ pub fn web_locator(text: &str, home_broker: &str) -> Result<String> {
 }
 
 pub(crate) fn open_locator(ctx: &Ctx<'_>, locator: &Locator) -> Result<LocatorTarget> {
+    crate::withdrawal::require_named(ctx.tx, "locator")?;
     let not_visible = || SdkError::Outcome(Outcome::NotVisible);
     // Find the key by ID in any space this endpoint is a member of.
     let keys: Vec<(Vec<u8>, LocatorKeyId)> = ctx.tx.scan(kind::LOCATOR_KEY, &[])?;
@@ -3342,7 +3358,6 @@ pub(crate) fn open_locator(ctx: &Ctx<'_>, locator: &Locator) -> Result<LocatorTa
 }
 
 fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<LocatorResolution> {
-    crate::withdrawal::require_named(ctx.tx, "locator")?;
     let not_visible = || SdkError::Outcome(Outcome::NotVisible);
     let locator = locator::parse(text).map_err(|_| not_visible())?;
     let target = open_locator(ctx, &locator)?;
