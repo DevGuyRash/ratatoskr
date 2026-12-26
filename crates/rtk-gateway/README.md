@@ -1,8 +1,8 @@
 # Reference gateway
 
-`rtk-gateway` is a separately versioned HTTPS endpoint built through `rtk-sdk` and its public service re-exports. It holds its own MLS device state and starts its own custodian process over authenticated Unix IPC. It has no dependency on a running daemon or on the `rtkd-core` crate. `tests/dependency_boundary.rs` checks the shipped dependency graph.
+`rtk-gateway` is a separately versioned HTTPS endpoint built through `rtk-sdk` and its public service re-exports. It holds its own MLS device state and uses its own custodian through authenticated local IPC or a pinned remote connection. It has no dependency on a running daemon or on the `rtkd-core` crate. `tests/dependency_boundary.rs` checks the shipped dependency graph.
 
-Encryption ends at the declared gateway operator. Responses can also be read by the delegate's fetch service, model provider and their logs. These services are outside Ratatoskr's control. Delegates are GD and their external tools are X0; the gateway does not wake them. The current process construction earns SC-3 and refuses S2 secret use with `unsupported-for-recipient`. The complete R1 contract remains **unproven in this build**; see the limitations below.
+Encryption ends at the declared gateway operator. Responses can also be read by the delegate's fetch service, model provider and their logs. These services are outside Ratatoskr's control. Delegates are GD and their external tools are X0; the gateway does not wake them. The local child earns SC-3 and refuses S2 secret use with `unsupported-for-recipient`. The complete R1 contract remains **unproven in this build**; see the limitations below.
 
 ## Installing it
 
@@ -49,6 +49,10 @@ An operator does this with the shipped programs alone. `crates/rtk-e2e/tests/gat
 
 **A gateway on the host's side.** The broker's signed operator statement names who operates the host. A gateway whose operator or infrastructure is one of those parties is host-operated (PRD §3.4, path 4). A host-confidential space does not admit it, even if an approver says yes. The same holds for a service that declares nothing. Elsewhere it lowers the space's label, and publishing it needs the space's permission for host exports.
 
+For remote custody, provision a dedicated [remote use API connection](../rtkd-core/README.md#custodian-on-another-machine) for the gateway. Put the fields of its `[custodian]` section in the optional `custodian` object of `gateway.json`. Use absolute paths for `ca`, `client_certificate` and `client_key`. The gateway operator holds all secret values used for delegates. The declaration must cover the custodian's operator and infrastructure too.
+
+The gateway checks the peer's signed statement, pinned keys and machine marks, certifies the custodian in the device's identity journal and waits for publication in key transparency before reporting SC-1. The startup line and the space inventory show the class. The delegate's external tools remain X0. No setting selects a class.
+
 Under a daemon the gateway is a separate program with its own state and custodian. `rtk gateway start` takes the declared operator and infrastructure, the listen address and, as `custodian`, the device that `declare` printed. All four have to match.
 
 ## Examined assistants
@@ -59,7 +63,7 @@ An assistant leaves `not yet examined` through an examination record: a JSON `Ex
 
 A delegate that can sign is provisioned in the configuration: `delegates` lists its registration, with its Ed25519 key as holder and signature key, and a private file with its capability. `links` lists L3 links: the signed creation and the `Authorization` value that `rtk link create` gave their creator, each in a file (`{"creation": "link.json", "credential": "link.credential"}`; the second must be private). They are taken up at the next start. An entry that has expired or was revoked is skipped with a warning; the others are served. Grokbot, Muse and Dots registrations need a current, release-verified classification pass. All three begin `not yet examined` at the R0/X0/no-wake construction floor.
 
-TLS is mandatory and uses `rtk-net`'s TLS 1.3 configuration. There is no TLS verification bypass towards the broker either. The listener bounds connections, HTTP bodies, handshake/header/body waits, and long polls. Losing the required custodian stops the gateway. The child also exits when its inherited parent pipe closes.
+TLS is mandatory and uses `rtk-net`'s TLS 1.3 configuration. There is no TLS verification bypass towards the broker either. The listener bounds connections, HTTP bodies, handshake/header/body waits, and long polls. Losing the local child stops the gateway. The child exits when its inherited parent pipe closes. When a configured remote peer cannot be reached, operations that require it fail closed. There is no fallback to a local custodian.
 
 ## HTTP contracts
 
@@ -82,7 +86,7 @@ L3 links use a separate generated 128-bit credential issued by `rtk-links`, also
 
 `tests/process.rs` drives real gateway and custodian processes against a real TLS broker on SQLite and PostgreSQL. It exercises generated L3 credentials, once reads, ordinary bearer reads/posts, signed claims/results, delegation isolation, replay across restart, SSE, MCP, A2A, the S2 custody floor and URL credential rejection. Public-interface tests cover classification, authentication, declaration and custodian behavior. These are partial contract tests, not qualification of a hosted assistant's tools. Core manifests continue to own R0/R2 evidence; no Grokbot, Muse or Dots pass is asserted.
 
-A bearer credential carries `read`, `send` and `claim`; the ceiling of §13.5 closes everything else. A deposit in an L3 drop box is in the clear to this gateway, which seals it to the box's receiver; a box for secrets is refused at L3. Positive S2 use requires a qualifying custody/use construction, beyond this SC-3 user process. This gap prevents a full R1 success claim. Message-send attachments, quotes, mentions, references and custom retention/burn settings are not exposed by this gateway binding and return `unsupported-for-reach-class`. Joining needs a space that takes requests to join.
+A bearer credential carries `read`, `send` and `claim`; the ceiling of §13.5 closes everything else. A deposit in an L3 drop box is in the clear to this gateway, which seals it to the box's receiver; a box for secrets is refused at L3. A remote SC-1 custodian can be certified, but delegate handle grants and execution through the shared endpoint gate are still unavailable. This gap prevents a full R1 success claim. Message-send attachments, quotes, mentions, references and custom retention/burn settings are not exposed by this gateway binding and return `unsupported-for-reach-class`. Joining needs a space that takes requests to join.
 
 Release threshold signatures, release-log inclusion and an independent §22.4 review record require the release authority. This implementation does not manufacture those records or upgrade evidence status from partial tests. Its interfaces are public: `Gateway`, `AuthStore`, `DelegateRegistration`, `Declaration`, `CustodianProcess`, classification records, `Gateway::install_link`, and the configuration/launcher module. All authorization, encryption, retention, link lifecycle and custodian decisions remain in their owning services.
 

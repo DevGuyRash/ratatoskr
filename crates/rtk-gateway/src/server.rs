@@ -227,7 +227,7 @@ impl Gateway {
             .render();
             let mut text = String::from_utf8_lossy(page.body()).into_owned();
             text.push_str("\nGateway API: POST /v1/operations/message.read with {\"message\": <MessageRef>}; POST /v1/operations/message.send with space, thread, text and idempotency_key. Claim and return work with /v1/operations/claim and /v1/operations/result. Poll /v1/operations/inbox, stream /v1/operations/inbox.watch, or use MCP at /mcp. Pass next_cursor back unchanged with the same filters, even on empty pages. A `withheld.` prefix means some mail awaits permission. Renewed mail can arrive after newer mail. Obtain a scoped credential from the operator; put it only in Authorization: Bearer. See /openapi.json for exact JSON schemas. R0 receives no content. No gateway delegate is woken. External tools remain X0.\n");
-            text.push_str(&format!("\nOperator: {}. Infrastructure: {}. The gateway operator, your fetch/model services and their logs can read responses. These services are outside Ratatoskr's control.\n",self.declaration.operator,self.declaration.infrastructure));
+            text.push_str(&format!("\nOperator: {}. Infrastructure: {}. The gateway operator holds the secret values used for delegates. The gateway operator, your fetch/model services and their logs can read responses. These services are outside Ratatoskr's control.\n",self.declaration.operator,self.declaration.infrastructure));
             return Ok(response(
                 200,
                 "text/plain; charset=utf-8",
@@ -404,11 +404,13 @@ impl Gateway {
                 value(page)
             }
             api::Request::SecretUse(_args) => {
-                // This build always runs an SC-3 custodian and exposes X0 remote tools.
-                // §7.11 forbids S2 uses on either construction, before handle evaluation.
+                // An eligible custodian alone grants no handle to a delegate (§7.11).
+                if self.custodian.class() != rtk_sdk::services::types::CustodianClass::Sc3 {
+                    return Err(Outcome::NotFound.into());
+                }
                 Err(Error::new(
                     Outcome::UnsupportedForRecipient,
-                    "gateway user-install custody and remote-tool enforcement do not meet the S2 floor",
+                    "SC-3 custody cannot serve S2 uses. External tools remain X0",
                 ))
             }
             api::Request::Claim(args) => {

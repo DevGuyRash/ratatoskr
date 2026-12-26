@@ -6,6 +6,8 @@ mod sdk;
 use common::*;
 #[path = "support/link_fixture.rs"]
 mod link_fixture;
+#[path = "support/remote.rs"]
+mod remote;
 #[cfg(feature = "acme")]
 #[path = "support/tls_renewal.rs"]
 mod tls_renewal;
@@ -86,6 +88,12 @@ async fn start(config: &Path) -> tokio::process::Child {
 #[cfg(not(windows))]
 use start_standalone as start;
 async fn start_standalone(config: &Path) -> tokio::process::Child {
+    start_with_class(config, rtk_types::CustodianClass::Sc3).await
+}
+async fn start_with_class(
+    config: &Path,
+    expected: rtk_types::CustodianClass,
+) -> tokio::process::Child {
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk-gateway"))
         .arg("run")
         .arg(config)
@@ -105,7 +113,24 @@ async fn start_standalone(config: &Path) -> tokio::process::Child {
     assert!(n > 0, "gateway failed to start: {:?}", child.try_wait());
     let ready: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert!(ready["listening"].is_string());
+    assert_eq!(ready["enforcement"], "X0");
+    assert_eq!(ready["operator_holds_secret_values"], true);
+    assert_eq!(ready["custodian"], serde_json::json!(expected));
     child
+}
+async fn stop_standalone(state: &Path, mut child: tokio::process::Child) {
+    use rtk_sdk::services::api::{Request, dto};
+    let answer = rtk_gateway::control::call(state, &Request::GatewayStop(dto::Empty {}))
+        .await
+        .unwrap();
+    assert_eq!(answer["reply"]["status"], "completed");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(30), child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
 }
 async fn stop(mut child: tokio::process::Child) {
     #[cfg(windows)]
@@ -726,6 +751,7 @@ async fn scenario(mut env: Env) {
         );
     }
     client.close().await;
+    let remote = Box::pin(remote::Remote::start(&pki, &member.endpoint)).await;
     let state = sdk::process::snapshot(&member, pki.now());
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -771,6 +797,7 @@ async fn scenario(mut env: Env) {
     private(&path("server.key"), cert.key_pem().as_bytes());
     private(&path("delegate.token"), &token.0);
     let mut config = GatewayConfig {
+        custodian: None,
         acme: None,
         state: state.path().to_owned(),
         listen: format!("127.0.0.1:{port}").parse().unwrap(),
@@ -2142,6 +2169,29 @@ async fn scenario(mut env: Env) {
         let mut host = host;
         host.kill().await.unwrap();
     }
+    // Switching the connection to a real pinned peer cannot earn SC-1 until
+    // the authority has published that device's certificate and statement digest.
+    config.custodian = Some(remote.config.clone());
+    config.delegates.clear();
+    json(&path("config.json"), &config);
+    let pending = start_standalone(&path("config.json")).await;
+    stop_standalone(state.path(), pending).await;
+    broker
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(member.principal),
+            remote.entry.clone(),
+        )
+        .await;
+    let qualified = start_with_class(&path("config.json"), rtk_types::CustodianClass::Sc1).await;
+    let page = http(&network, format!("{origin}/"), None, None, None).await;
+    let text = String::from_utf8(page.body.to_vec()).unwrap();
+    assert!(
+        text.contains("operator holds the secret values")
+            && text.contains("External tools remain X0")
+    );
+    stop_standalone(state.path(), qualified).await;
+    remote.close().await;
     third_client.close().await;
     second_client.close().await;
     sender_client.close().await;
