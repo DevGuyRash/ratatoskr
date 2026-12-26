@@ -47,6 +47,8 @@ fn load(tx: &Tx<'_>) -> Result<Option<Record>> {
 impl BrokerClient {
     /// Receive a content-free ping for this broker (§11.4). Only an admitted
     /// ping reads the device's cursors. No ping can dispatch a message.
+    /// Try the remaining spaces after a failed read, returning the first
+    /// failure at the end. The timeout bounds the whole pass.
     pub async fn receive_push_ping(&self, timeout: std::time::Duration) -> Result<PingDecision> {
         let decision = self
             .endpoint
@@ -61,10 +63,25 @@ impl BrokerClient {
             return Ok(decision);
         }
         tokio::time::timeout(timeout, async {
-            for space in self.endpoint.spaces().await? {
-                self.read_through(space, timeout).await?;
+            // Keep reading a pending departure through its removal commit.
+            // Once applied, the retained history no longer grants cursor access.
+            let spaces = self
+                .endpoint
+                .run(|ctx| {
+                    Ok(crate::space::all(ctx.tx)?
+                        .into_iter()
+                        .filter(|record| record.state != crate::SpaceState::Removed)
+                        .map(|record| record.space)
+                        .collect::<Vec<_>>())
+                })
+                .await?;
+            let mut first_error = None;
+            for space in spaces {
+                if let Err(error) = self.read_through(space, timeout).await {
+                    first_error.get_or_insert(error);
+                }
             }
-            Ok(decision)
+            first_error.map_or(Ok(decision), Err)
         })
         .await
         .map_err(|_| crate::SdkError::Outcome(Outcome::TimedOut))?
