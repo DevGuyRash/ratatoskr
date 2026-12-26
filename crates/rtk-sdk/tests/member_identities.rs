@@ -170,3 +170,197 @@ async fn a_page_moves_a_members_position_on_only_through_progress_its_journal_br
     assert!(reads[3..6].iter().all(|(.., after)| *after == 1));
     assert_eq!(held().await, 64);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn empty_signed_progress_is_another_turn_even_on_the_last_page() {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let (reader, client, others) = members(&pki, &broker).await;
+    broker.serve_journal_pages(JournalPage::EmptyProgress);
+    broker.take_log_requests();
+    reader
+        .endpoint
+        .sync_member_identities(&client)
+        .await
+        .unwrap();
+    let reads = broker.take_log_requests();
+    assert_eq!(reads.len(), 64);
+    for (index, read) in reads.iter().enumerate() {
+        assert_eq!(read.after, (index / others.len()) as u64);
+    }
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bad_route_costs_one_turn_and_the_next_survives_reopen() {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let mut reader = Member::enroll(&pki, 9411, PrincipalKind::Agent).await;
+    let other = Member::enroll(&pki, 9412, PrincipalKind::Agent).await;
+    introduce(&reader, &other).await;
+    let peer = BrokerClient::start(other.endpoint.clone(), broker.connector());
+    peer.connected(WAIT).await.unwrap();
+    let mut client = BrokerClient::start(reader.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let mut spaces = Vec::new();
+    for _ in 0..6 {
+        let space = reader
+            .endpoint
+            .create_space(
+                pki.template(rtk_policy::SpaceTemplate::Swarm),
+                rtk_sdk::SpaceKind::Group,
+            )
+            .await
+            .unwrap();
+        join(&pki, &reader, &client, &other, space).await;
+        spaces.push(space);
+    }
+    spaces.sort();
+    broker.take_log_requests();
+    broker.serve_journal_pages(JournalPage::Inflated { through: 9000 });
+    for space in &spaces[..2] {
+        reader
+            .endpoint
+            .sync_member_identities(&client)
+            .await
+            .unwrap();
+        let reads = broker.take_log_requests();
+        assert_eq!(reads.len(), 1);
+        assert_eq!((reads[0].space, reads[0].after), (Some(*space), 0));
+        client.close().await;
+        reader.reopen(&pki).await;
+        client = BrokerClient::start(reader.endpoint.clone(), broker.connector());
+        client.connected(WAIT).await.unwrap();
+    }
+    broker.serve_journal_pages(JournalPage::Genuine);
+    reader
+        .endpoint
+        .sync_member_identities(&client)
+        .await
+        .unwrap();
+    let reads = broker.take_log_requests();
+    assert_eq!(reads.len(), 64);
+    for (after, read) in reads.iter().enumerate() {
+        assert_eq!((read.space, read.after), (Some(spaces[2]), after as u64));
+    }
+    client.close().await;
+    peer.close().await;
+}
+
+/// 64 members have already sent notices, but every one of their journal
+/// pages fails verification. The last principal sent no notice at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_round_of_unread_notices_cannot_starve_the_next_member() {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let mut reader = Member::enroll(&pki, 9510, PrincipalKind::Agent).await;
+    let client = BrokerClient::start(reader.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let mut members = Vec::new();
+    for seed in 9600..9665 {
+        members.push(Member::enroll(&pki, seed, PrincipalKind::Agent).await);
+    }
+    members.sort_by_key(|member| member.principal);
+    let last = members.last().unwrap().principal;
+    let mut waiting = Vec::new();
+    let mut target = None;
+    for mut member in members {
+        let other = member.link_device(&pki, member.seed + 1000).await;
+        introduce(&reader, &member).await;
+        let peer = BrokerClient::start(member.endpoint.clone(), broker.connector());
+        peer.connected(WAIT).await.unwrap();
+        let space = reader
+            .endpoint
+            .create_space(
+                pki.template(rtk_policy::SpaceTemplate::Swarm),
+                rtk_sdk::SpaceKind::Group,
+            )
+            .await
+            .unwrap();
+        join(&pki, &reader, &client, &member, space).await;
+        let change = rtk_identity::DeviceSetChange::Removed {
+            removal: other
+                .endpoint
+                .sign_device_removal(member.device)
+                .await
+                .unwrap(),
+            signer: other.endpoint.device_key(),
+        };
+        let notice = recovery::journaled(
+            &pki,
+            1,
+            pki.now(),
+            rtk_identity::IdentityRecord::DeviceSet(change),
+        );
+        if member.principal == last {
+            target = Some((space, member.device, notice));
+        } else {
+            let control = rtk_proto::ControlPayload::Domain {
+                name: "rtk-sdk.identity".into(),
+                body: rtk_codec::to_vec(&notice).unwrap(),
+            };
+            let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
+            let sent = member
+                .endpoint
+                .send(rtk_sdk::Compose::new(
+                    space,
+                    thread,
+                    rtk_proto::Payload::Control(control),
+                ))
+                .await
+                .unwrap();
+            peer.wait_accepted(sent, WAIT).await.unwrap();
+            eventually(&reader.endpoint, || async {
+                !reader.endpoint.departures(space).await.unwrap().is_empty()
+            })
+            .await;
+            waiting.push((space, member.device));
+        }
+        peer.close().await;
+    }
+    let (space, device, notice) = target.unwrap();
+    broker.serve_journal_pages(JournalPage::EmptyUnsigned { through: 1 });
+    broker.take_log_requests();
+    reader.endpoint.maintain_members(&client).await.unwrap();
+    let failed = broker.take_log_requests();
+    assert_eq!(failed.len(), 64);
+    let principals: std::collections::BTreeSet<_> = failed.iter().map(|r| r.principal).collect();
+    assert_eq!(principals.len(), 64);
+    assert!(!principals.contains(&last));
+    client.close().await;
+    reader.reopen(&pki).await;
+    let client = BrokerClient::start(reader.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    broker.keep_journal(vec![notice]);
+    reader.endpoint.maintain_members(&client).await.unwrap();
+    let resumed = broker.take_log_requests();
+    assert!(resumed.len() <= 64);
+    assert_eq!(
+        resumed
+            .iter()
+            .filter(|r| r.principal == last && r.after == 0)
+            .count(),
+        1
+    );
+    assert!(
+        !reader
+            .endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .devices
+            .contains(&device)
+    );
+    for (space, device) in waiting {
+        assert!(
+            reader
+                .endpoint
+                .space_info(space)
+                .await
+                .unwrap()
+                .devices
+                .contains(&device)
+        );
+    }
+    client.close().await;
+}

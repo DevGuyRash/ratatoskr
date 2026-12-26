@@ -146,6 +146,9 @@ pub(crate) struct Inner {
     pub opened: std::sync::OnceLock<Box<dyn Fn(SpaceId) + Send + Sync>>,
     /// One sender at a time for each commit that `commit_native_change` sends.
     pub commit_locks: SharedLocks<crate::OutboxId>,
+    /// One member reader across endpoint clones. Only daemon maintenance may queue behind it.
+    pub member_reader: tokio::sync::Mutex<()>,
+    pub member_maintenance: tokio::sync::Mutex<()>,
     /// Wake state that lasts across dispatches.
     pub wake: Mutex<crate::dispatch::WakeRuntime>,
     /// The spaces whose agent was told that they are public and has not written there since. After
@@ -722,6 +725,8 @@ impl Endpoint {
                 #[cfg(feature = "test-support")]
                 opened: Default::default(),
                 commit_locks: Default::default(),
+                member_reader: Default::default(),
+                member_maintenance: Default::default(),
                 wake: Mutex::new(crate::dispatch::WakeRuntime::new(config.wake)),
                 told_public: Default::default(),
                 quorum: Default::default(),
