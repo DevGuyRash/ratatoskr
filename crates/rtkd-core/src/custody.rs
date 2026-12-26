@@ -128,6 +128,11 @@ impl StagedCodes {
 
 /// Refuse `operation` because a use lacks the creator's grant. `ceremony-required` names the
 /// `proposal` that somebody can confirm (§20.1); where none waits, the use is denied.
+#[cfg(any(
+    test,
+    feature = "notify",
+    all(target_os = "linux", feature = "egress-proxy")
+))]
 pub(crate) fn ungranted(
     operation: rtk_api::OperationId,
     proposal: Option<rtk_types::ProposalId>,
@@ -138,6 +143,11 @@ pub(crate) fn ungranted(
     let reason = Some("creator pass-through grant");
     crate::api::reported(operation, Outcome::CeremonyRequired, proposal, reason)
 }
+#[cfg(any(
+    test,
+    feature = "notify",
+    all(target_os = "linux", feature = "egress-proxy")
+))]
 fn no_grant() -> Error {
     Error::refused(
         Outcome::SecretUseDenied { reason: None },
@@ -759,6 +769,7 @@ impl CustodianPeer {
     }
     /// Why this custodian's class is withheld, if it is. A remote custodian's SC-1 rests on its
     /// running on another machine than the agents (§17.5), and on what its principal published.
+    #[cfg(feature = "remote-custodian")]
     pub(crate) fn withheld(&self) -> Option<&'static str> {
         match self {
             Self::Local(_) => None,
@@ -769,6 +780,7 @@ impl CustodianPeer {
         }
     }
     /// What the person is told when this custodian refused a use with `outcome`.
+    #[cfg(any(feature = "notify", all(target_os = "linux", feature = "egress-proxy")))]
     pub(crate) fn refusal(&self, outcome: Outcome) -> Error {
         match (self, outcome) {
             #[cfg(feature = "remote-custodian")]
