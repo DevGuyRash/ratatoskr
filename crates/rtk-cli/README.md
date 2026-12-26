@@ -218,7 +218,11 @@ A message can no longer be reported once the reporter's copy has burned. `rtk re
 
 ## Offline bundles
 
-Use `rtk bundle export --space "$space" --output-dir trip` to write the signed bundle files in transport order. The directory must be new. The client creates it privately and writes numbered files beginning with `000001.rtk`. Use `--after N` to start after a sequence number, `--include-outbox` to include prepared offline sends, or `--qr` to write encoded QR parts. The files contain ciphertext and visible transport metadata. Keep them private.
+Use `rtk bundle export --space "$space" --output-dir trip` to write the signed bundle files in transport order. The directory must be new. The client creates it privately and writes numbered files beginning with `000001.rtk`. Use `--after N` to start after a sequence number, `--include-outbox` to include prepared offline sends, or `--qr` to write printable PNGs beside the numbered binary parts. The files contain ciphertext and visible transport metadata. Keep them private.
+
+For a newcomer, export on the device that admitted them after they answered the invitation and the sequencer accepted the Add. Omit `--after` or choose a position before the Add. The export includes the outstanding encrypted Welcome before the messages that depend on it. No separate invitation file is needed.
+
+Printing with `--qr` requires the external `qrencode` program with PNG support. Print each PNG with its white border intact. Save each scanner result as a separate text file, keeping the `RTK1:` prefix, and run `rtk bundle import --file scans/*.txt` in numbered order. Supply one complete sequence at a time (up to 256 parts). The CLI accepts scanner text and binary parts. It does not operate a camera.
 
 Run `rtk bundle import --file trip/*.rtk` on the receiving endpoint. It verifies the manifest, reports each refusal and resumes from durable progress on a repeated import. A connected endpoint can carry the original device's signed sends to its sequencer. An offline importer can retry those items after reconnecting. A legacy outbound item without a signature covering the entire send is refused. The original `--args` interface still accepts staged transfer IDs for import and returns them for export without `--output-dir`.
 

@@ -1015,3 +1015,11 @@ The C ABI reuses the workspace's `serde`/`serde_json` for a closed, size-bounded
 - **Alternatives considered:** MSVC stores private symbols outside the PE executable, so Unix nm cannot verify this boundary. Matching mangled names by hand would depend on the compiler's encoding.
 - **Attack surface:** privileged position — none, test only. Unsafe/native — no native dependency. Reachable code — demangling the local build's link map. Publisher count — existing Rust project dependency. Maintenance health and ownership — maintained in the rust-lang project.
 - **Features:** default features disabled, test builds on MSVC only.
+
+### External QR programs
+
+- **Version · license:** Tested separately with qrencode 4.1.1 (GPL) and ZBar's zbarimg 0.23.95. Neither is linked or distributed with the workspace.
+- **Why:** The CLI invokes qrencode only for printable bundle export (§5.1). The CLI integration test uses zbarimg as an independent reader.
+- **Alternatives considered:** No encoder was locked. A handwritten encoder would duplicate the QR standard. The existing data-encoding dependency handles scanner text.
+- **Attack surface:** These are native executables installed and maintained by the operator. Use a trusted executable search path. The encoder receives a bounded base64url part on standard input with a cleared environment and writes directly to a private file. It sees transport metadata and ciphertext. Missing or failing rendering refuses the export.
+- **Features:** PNG output with medium error correction. No image decoder or camera access in the product.

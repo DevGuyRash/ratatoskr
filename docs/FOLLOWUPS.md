@@ -356,6 +356,8 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 
 ## Messages, burning and retention
 
+- **Offline Welcomes depend on the invitation exchange** (PRD §5.1). The admitting device retains the encrypted handoff for new introductions. It cannot reconstruct a handoff already submitted before this change. In a large space where introductions overflow into a broker blob, an invitee missing those cards still needs the online exchange to fetch them. The file alone cannot supply that blob.
+
 - **A bundle from somebody who changed their device key cannot be read by a member who has not heard of the new key** (PRD §5.1, §4.5; `open` in `rtk-sdk/src/bundle.rs`). The file is signed with the new key, and what proves that key lies inside it, encrypted for the space. The import is refused as a bad signature. *By hand:* let another member export the bundle, or connect once.
 - **Where the broker's copy outlives the members' copies.** The broker cannot see who closes a request sealed from it: by a named authority, by force, by cancelling its descendants or from another device. Members delete under `on-operational-close` and `on-dispute-close`, and the ciphertext stays until the retention ceiling. A copy shared with a newcomer goes with its original at the members, and stays at the broker until its own deadline.
 - **A copy posted elsewhere** outlives a burn of its source when no device of whoever posted it comes back, until its own limits or somebody's burn end it ([derived copies](notes/derived-copies.md)).

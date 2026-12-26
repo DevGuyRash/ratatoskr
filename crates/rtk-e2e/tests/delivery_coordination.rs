@@ -1130,6 +1130,32 @@ async fn cli_bundle_export_and_import_preserve_files_and_replay_progress() {
         assert!(!original.windows(4).any(|w| w == b"work"));
         assert!(!daemon.cli(&args, None).await.0.success());
         assert_eq!(std::fs::read(&paths[0]).unwrap(), original);
+        let paths = if qr {
+            paths
+                .into_iter()
+                .map(|path| {
+                    let png = path.with_extension("png");
+                    assert_eq!(
+                        std::fs::metadata(&png).unwrap().permissions().mode() & 0o777,
+                        0o600
+                    );
+                    let scan = std::process::Command::new("zbarimg")
+                        .args(["--quiet", "--raw"])
+                        .arg(&png)
+                        .output()
+                        .expect("zbarimg reads the printed symbol");
+                    assert!(scan.status.success(), "{scan:?}");
+                    let raw = std::fs::read(&path).unwrap();
+                    let expected = format!("RTK1:{}", data_encoding::BASE64URL_NOPAD.encode(&raw));
+                    assert_eq!(scan.stdout.trim_ascii_end(), expected.as_bytes());
+                    let text = path.with_extension("txt");
+                    std::fs::write(&text, scan.stdout).unwrap();
+                    text
+                })
+                .collect::<Vec<_>>()
+        } else {
+            paths
+        };
         let mut import = vec!["bundle", "import", "--file"];
         import.extend(paths.iter().map(|p| p.to_str().unwrap()));
         let (code, reply) = daemon.cli(&import, None).await;

@@ -1652,7 +1652,7 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
 
 #[derive(Subcommand, Debug)]
 pub enum BundleCommand {
-    /// Save signed bundles or encoded QR parts in their transport order.
+    /// Save signed bundles or printable QR codes and their parts in transport order.
     Export {
         #[arg(long, conflicts_with_all = ["space", "after", "include_outbox", "qr"])]
         args: Option<String>,
@@ -1668,7 +1668,7 @@ pub enum BundleCommand {
         #[arg(long)]
         output_dir: Option<PathBuf>,
     },
-    /// Import signed bundles or encoded QR parts in the order supplied.
+    /// Import signed bundles, encoded QR parts or scanner text files in the order supplied.
     Import {
         #[arg(long, conflicts_with = "file")]
         args: Option<String>,
@@ -1717,7 +1717,7 @@ fn bundle_invocation(command: BundleCommand) -> Result<Invocation, SurfaceError>
                 .into_iter()
                 .map(|path| crate::transfer::Upload {
                     id: crate::transfer::transfer_id(),
-                    source: crate::transfer::Source::File(path),
+                    source: crate::transfer::Source::Bundle(path),
                 })
                 .collect();
             let args = BundleImportRequest {
@@ -5267,7 +5267,10 @@ where
                 } else {
                     result.clone()
                 };
-                crate::transfer::export(&client, directory, &transfers, call_timeout).await
+                let qr = operation == OperationId::BundleExport
+                    && serde_json::from_slice::<BundleExportRequest>(&invocation.arguments)
+                        .is_ok_and(|request| request.qr);
+                crate::transfer::export(&client, directory, &transfers, call_timeout, qr).await
             }
         {
             value = reported(operation, outcome, Some("cannot write to a new directory"));

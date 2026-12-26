@@ -34,6 +34,7 @@ pub struct Upload {
 pub enum Source {
     Bytes(Zeroizing<Vec<u8>>),
     File(PathBuf),
+    Bundle(PathBuf),
 }
 
 fn completed(body: &[u8]) -> Result<Value, Outcome> {
@@ -65,8 +66,8 @@ pub async fn upload(
             )
             .await
         }
-        Source::File(path) => {
-            let input = tokio::fs::File::open(path)
+        Source::File(path) | Source::Bundle(path) => {
+            let mut input = tokio::fs::File::open(path)
                 .await
                 .map_err(|_| Outcome::NotFound)?;
             let meta = input
@@ -80,6 +81,28 @@ pub async fn upload(
                 return Err(Outcome::BoundViolated {
                     parameter: rtk_types::Param::BundleMaxSize,
                 });
+            }
+            // A scanner writes one text payload per file, optionally newline terminated.
+            if matches!(&upload.source, Source::Bundle(_)) && meta.len() <= MAX_SCAN as u64 {
+                let mut bytes = vec![0; meta.len() as usize];
+                input
+                    .read_exact(&mut bytes)
+                    .await
+                    .map_err(|_| Outcome::Malformed)?;
+                if let Some(scan) = bytes.strip_prefix(QR_PREFIX.as_bytes()) {
+                    bytes = data_encoding::BASE64URL_NOPAD
+                        .decode(scan.trim_ascii_end())
+                        .map_err(|_| Outcome::Malformed)?;
+                    rtk_proto::QrPart::decode(&bytes).map_err(|err| err.outcome())?;
+                }
+                return write(
+                    client,
+                    upload.id,
+                    bytes.as_slice(),
+                    bytes.len() as u64,
+                    timeout,
+                )
+                .await;
             }
             write(client, upload.id, input, meta.len(), timeout).await
         }
@@ -173,12 +196,57 @@ pub async fn discard(client: &SurfaceClient, id: TransferId, timeout: Duration) 
     }
 }
 
+const QR_PREFIX: &str = "RTK1:";
+const MAX_SCAN: usize = QR_PREFIX.len() + (rtk_proto::MAX_QR_PART_LEN * 4).div_ceil(3) + 2;
+
+/// Keep ciphertext off the command line. The encoder receives a bounded text
+/// part on stdin and writes directly to an already private file.
+async fn render(part: &[u8], file: tokio::fs::File, timeout: Duration) -> Result<(), Outcome> {
+    use std::process::Stdio;
+    let text = format!("{QR_PREFIX}{}", data_encoding::BASE64URL_NOPAD.encode(part));
+    let mut child = tokio::process::Command::new("qrencode")
+        .args(["-8", "-s", "8", "-l", "M", "-o", "-"])
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(file.into_std().await))
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| Outcome::TargetUnavailable)?;
+    let encode = async {
+        let mut input = child.stdin.take().ok_or(Outcome::TargetUnavailable)?;
+        input
+            .write_all(text.as_bytes())
+            .await
+            .map_err(|_| Outcome::TargetUnavailable)?;
+        drop(input);
+        if child
+            .wait()
+            .await
+            .map_err(|_| Outcome::TargetUnavailable)?
+            .success()
+        {
+            Ok(())
+        } else {
+            Err(Outcome::TargetUnavailable)
+        }
+    };
+    let result = tokio::time::timeout(timeout, encode)
+        .await
+        .unwrap_or(Err(Outcome::TimedOut));
+    if result.is_err() {
+        let _ = child.kill().await;
+    }
+    result
+}
+
 /// Write only into a new directory. A failed part never leaves a truncated file behind.
 pub async fn export(
     client: &SurfaceClient,
     directory: &Path,
     result: &Value,
     timeout: Duration,
+    qr: bool,
 ) -> Result<(), Outcome> {
     let transfers: Vec<CompletedTransfer> =
         serde_json::from_value(result.clone()).map_err(|_| Outcome::Malformed)?;
@@ -209,8 +277,27 @@ pub async fn export(
                 .open(&path)
                 .await
                 .map_err(|_| Outcome::TargetUnavailable)?;
-            written.push(path);
-            download(client, transfer.upload, transfer.size, timeout, &mut file).await?;
+            written.push(path.clone());
+            if qr {
+                if transfer.size > rtk_proto::MAX_QR_PART_LEN as u64 {
+                    return Err(Outcome::Malformed);
+                }
+                let mut part = Vec::new();
+                download(client, transfer.upload, transfer.size, timeout, &mut part).await?;
+                rtk_proto::QrPart::decode(&part).map_err(|err| err.outcome())?;
+                file.write_all(&part)
+                    .await
+                    .map_err(|_| Outcome::TargetUnavailable)?;
+                let png = path.with_extension("png");
+                let image = options
+                    .open(&png)
+                    .await
+                    .map_err(|_| Outcome::TargetUnavailable)?;
+                written.push(png);
+                render(&part, image, timeout).await?;
+            } else {
+                download(client, transfer.upload, transfer.size, timeout, &mut file).await?;
+            }
             file.sync_all()
                 .await
                 .map_err(|_| Outcome::TargetUnavailable)?;
