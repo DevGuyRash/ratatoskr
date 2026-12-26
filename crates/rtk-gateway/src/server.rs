@@ -600,11 +600,10 @@ impl Gateway {
         let mut restarted = false;
         loop {
             let endpoint = self.endpoint.delegate(auth.context(random_request())?);
-            let revision = self
-                .endpoint
-                .gateway_consent_revision(registration.space)
-                .await?;
-            cursor.refresh(revision);
+            // Only a decision we actually passed can invalidate the retry order.
+            if cursor.changed(&self.endpoint, registration.space).await? {
+                cursor.restart();
+            }
             let before = cursor.clone();
             let after = cursor.after;
             let page = async |position, count| {
@@ -645,12 +644,16 @@ impl Gateway {
                     break;
                 };
                 // Probing waits without a write lets long polls sleep.
-                if reference.seq <= after && endpoint.awaits_author(reference).await? {
+                if reference.seq <= after
+                    && let Some(wait) = self.endpoint.waiting_consent(reference).await?
+                {
+                    cursor.skip(wait);
                     continue;
                 }
                 let mut read = endpoint.prepare_read(reference, recipients.clone()).await;
                 if matches!(&read, Err(e) if e.outcome() == Outcome::PolicyStaleSyncRequired) {
-                    if endpoint.awaits_author(reference).await? {
+                    if let Some(wait) = self.endpoint.waiting_consent(reference).await? {
+                        cursor.skip(wait);
                         if reference.seq > after {
                             cursor.hold(reference.seq);
                         }
@@ -691,18 +694,13 @@ impl Gateway {
             }
             // A renewal between two probes can otherwise release the tail of
             // a batch before its head. No part of this page has gone on the wire.
-            if (before.pending() || cursor.pending())
-                && self
-                    .endpoint
-                    .gateway_consent_revision(registration.space)
-                    .await?
-                    != revision
-            {
+            if cursor.changed(&self.endpoint, registration.space).await? {
                 if restarted {
                     return Err(Outcome::PolicyInputStale.into());
                 }
                 restarted = true;
                 cursor = before;
+                cursor.restart();
                 continue;
             }
             if !messages.is_empty()

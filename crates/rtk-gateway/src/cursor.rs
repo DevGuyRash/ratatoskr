@@ -1,6 +1,6 @@
 //! Reader-local continuation for gateway polling and SSE (§17.4).
 //! Only the gateway sees the pending positions. One bitmap covers 64 neighbors.
-use rtk_sdk::services::types::{Outcome, RequestId, Seq};
+use rtk_sdk::services::types::{Outcome, PrincipalId, RequestId, Seq, SpaceId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -38,7 +38,7 @@ impl Continuation {
 pub(super) struct InboxCursor {
     pub after: Seq,
     pub tried: Seq,
-    revision: u64,
+    skipped: BTreeMap<PrincipalId, u64>,
     blocks: BTreeMap<u64, u64>,
 }
 
@@ -63,11 +63,29 @@ impl InboxCursor {
         self.after = seq;
     }
 
-    pub fn refresh(&mut self, revision: u64) {
-        if self.revision != revision {
-            self.tried = Seq(0);
-            self.revision = revision;
+    pub fn skip(&mut self, (author, generation): (PrincipalId, u64)) {
+        self.skipped.entry(author).or_insert(generation);
+    }
+
+    pub async fn changed(
+        &self,
+        endpoint: &rtk_sdk::Endpoint,
+        space: SpaceId,
+    ) -> crate::Result<bool> {
+        if self.skipped.is_empty() {
+            return Ok(false);
         }
+        let projections = endpoint
+            .consent_projections(space, self.skipped.keys().copied().collect())
+            .await?;
+        Ok(self.skipped.iter().any(|(&author, &generation)| {
+            projections.highest_cg(author, space) != Some(generation)
+        }))
+    }
+
+    pub fn restart(&mut self) {
+        self.tried = Seq(0);
+        self.skipped.clear();
     }
 
     pub fn remove(&mut self, seq: Seq) {
@@ -115,10 +133,10 @@ mod tests {
             cursor.hold(Seq(i * 10000));
         }
         cursor.tried = Seq(1_280_000);
-        cursor.refresh(0);
+
         assert_eq!(cursor.retries().0[0], Seq(1_290_000));
         cursor.remove(Seq(10000));
-        cursor.refresh(1);
+        cursor.restart();
         assert_eq!(cursor.retries().0[0], Seq(20000));
     }
 
