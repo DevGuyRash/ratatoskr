@@ -4824,7 +4824,6 @@ where
             encode(&(owner, watch)).map(|bytes| state_key("quorum-decision", &bytes))
         };
         if now >= asked.deadline
-            && !presence.watches.contains_key(&asked.id)
             && !presence.watches.is_empty()
             && let Some(bytes) = txn
                 .get(

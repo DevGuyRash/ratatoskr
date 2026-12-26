@@ -1611,6 +1611,16 @@ async fn quorums(env: Env) {
     // Registering another watch reclaimed the old slots while the watcher was away.
     assert_eq!(state(&mut second, &claimed).await.unwrap(), met);
     assert_eq!(state(&mut second, &unclaimed).await.unwrap(), unmet);
+    // An independent member has no access to the first member's local watch IDs.
+    let reused = QuorumWatch {
+        deadline: after.deadline,
+        ..more(3)
+    };
+    assert_eq!(
+        state(&mut owner, &reused).await.unwrap().decision,
+        QuorumDecision::Pending
+    );
+    assert_eq!(state(&mut second, &claimed).await.unwrap(), met);
     let another = QuorumWatch {
         deadline: after.deadline,
         ..watch(19, QuorumTarget::Message(message), 1)
