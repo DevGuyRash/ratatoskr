@@ -530,16 +530,7 @@ fn approval_check(
     let Ok(args) = receive::verdict(crate::request::args(ctx.tx, space, asked.request_id))? else {
         return Ok(ApprovalRequestCheck::RequestNotHeld);
     };
-    let same = request.op == asked.op
-        && *args == asked.args
-        && asked.request_generation == crate::ceremony::REQUEST_GENERATION
-        && receive::verdict(crate::ceremony::operation_scope(
-            &request.op,
-            &args,
-            request.message(),
-        ))?
-        .is_ok_and(|scope| scope == asked.scope);
-    Ok(if same {
+    Ok(if crate::approval::asks_for(&request, &args, asked)? {
         ApprovalRequestCheck::MatchesRequest
     } else {
         ApprovalRequestCheck::DiffersFromRequest

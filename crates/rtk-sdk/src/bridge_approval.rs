@@ -27,7 +27,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use rtk_delivery::OutboundKind;
 use rtk_labels::inventory::{Destination, DestinationKind, Placement};
 use rtk_proto::{
-    Approval, ApprovalRequestPayload, ApprovalScope, BridgeMode, DeviceCertificate, Signed,
+    Approval, ApprovalRequestPayload, ApprovalScope, Audience, BridgeMode, DeviceCertificate,
+    Signed,
 };
 use rtk_types::{
     DeviceId, E3Stance, Generation, MessageRef, Outcome, PrincipalId, RegistrationId, RequestId,
@@ -39,6 +40,7 @@ use crate::approval::{self, CeremonyEvidence, Decision, Held, HeldApproval};
 use crate::ceremony;
 use crate::error::Result;
 use crate::ops::ApprovalRequest;
+use crate::receive::MessageRecord;
 use crate::space::{self, SpaceRecord};
 use crate::state_control::Author;
 use crate::store::{Tx, kind};
@@ -294,6 +296,13 @@ impl Standing for BridgeAttachment {
     }
 }
 
+/// Whether `asked` covers future messages: a registration the whole space decides about, with no
+/// request behind it (§6.9).
+pub(crate) fn is_standing(asked: &ApprovalRequestPayload) -> bool {
+    matches!(asked.op.as_str(), OP | EGRESS_OP)
+        && matches!(asked.scope, ApprovalScope::Standing { .. })
+}
+
 /// Whether `asked` is what its own arguments state, for a registration whose approval no request
 /// message stands behind: they name the request, the scope and who asks. `None` for any other
 /// operation.
@@ -464,8 +473,12 @@ pub(crate) fn record_ask(
     )
 }
 
-/// The approval request `message` carries, if it asks for a human's decision.
-fn read_ask(ctx: &crate::endpoint::Ctx<'_>, message: MessageRef) -> Result<ApprovalRequest> {
+/// The approval request `message` carries, and the message. Whoever this device can tell is no party
+/// to the request asks about it in vain: an answer would go where they want, and not to who waits.
+pub(crate) fn read_question(
+    ctx: &crate::endpoint::Ctx<'_>,
+    message: MessageRef,
+) -> Result<(MessageRecord, ApprovalRequest)> {
     crate::dispatch::retention_gate(ctx, message)?.map_err(SdkError::Outcome)?;
     let held = crate::receive::message(ctx.tx, message.space, message.seq)?
         .filter(|held| held.reference() == message && held.has_content())
@@ -481,12 +494,18 @@ fn read_ask(ctx: &crate::endpoint::Ctx<'_>, message: MessageRef) -> Result<Appro
     else {
         return Err(Outcome::Malformed.into());
     };
-    // Only a decision a human confirms is prepared this way: nothing here may turn into a signed
-    // approval on the asking caller's word.
-    if !ctx.inner.registry.resolve(&ask.op).ceremony_required {
+    // The server decides which header stands under an ID, so it may refuse an asker and never says
+    // who hears anything.
+    if !is_standing(&ask)
+        && let Some(request) = crate::safety::header_record(ctx, message.space, ask.request_id)?
+        && let Audience::Principals(asked) = &request.header.statement.audience
+        && held.sender != request.sender
+        && !asked.contains(&held.sender)
+    {
         return Err(Outcome::PolicyDenied.into());
     }
-    Ok(ApprovalRequest {
+    let request = ApprovalRequest {
+        question: Some(message),
         space: message.space,
         thread: held.header.statement.thread,
         request: ask.request_id,
@@ -494,7 +513,22 @@ fn read_ask(ctx: &crate::endpoint::Ctx<'_>, message: MessageRef) -> Result<Appro
         op: ask.op,
         args: ask.args,
         scope: ask.scope,
-    })
+    };
+    Ok((held, request))
+}
+
+/// [`read_question`], if it asks for a human's decision.
+fn read_ask(
+    ctx: &crate::endpoint::Ctx<'_>,
+    message: MessageRef,
+) -> Result<(MessageRecord, ApprovalRequest)> {
+    let asked = read_question(ctx, message)?;
+    // Only a decision a human confirms is prepared this way: nothing here may turn into a signed
+    // approval on the asking caller's word.
+    if !ctx.inner.registry.resolve(&asked.1.op).ceremony_required {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(asked)
 }
 
 /// The registry operation registering an egress webhook is.
@@ -602,11 +636,9 @@ impl Endpoint {
     /// it, gets `policy-denied`: their answer would not count.
     pub async fn approval_ask(&self, message: MessageRef) -> Result<ApprovalRequest> {
         self.run_changed(move |ctx| {
-            let ask = read_ask(ctx, message)?;
+            let (asked, ask) = read_ask(ctx, message)?;
             approval::may_decide(ctx, &space::load(ctx.tx, message.space)?)?;
-            let asked = crate::receive::message(ctx.tx, message.space, message.seq)?;
-            let me = ctx.principal()?;
-            if asked.is_none_or(|asked| asked.sender == me) {
+            if asked.sender == ctx.principal()? {
                 return Err(Outcome::PolicyDenied.into());
             }
             Ok(ask)
@@ -623,6 +655,7 @@ impl Endpoint {
         self.run(move |ctx| {
             let record = space::load(ctx.tx, space)?;
             Ok(ApprovalRequest {
+                question: None,
                 space,
                 thread: record.main_thread,
                 request: attachment.request_id(),
@@ -650,7 +683,7 @@ impl Endpoint {
             let mut open = Vec::new();
             for (_, ask) in asks {
                 // One that burned, or that asks for no human's decision, asks for nothing now.
-                let Ok(request) = read_ask(ctx, ask.message) else {
+                let Ok((asked, request)) = read_ask(ctx, ask.message) else {
                     continue;
                 };
                 let askable = match request.op.as_str() {
@@ -664,7 +697,8 @@ impl Endpoint {
                         .is_none_or(|held| held.result.is_none() && ctx.now < held.deadline),
                 } && ask.requester != me
                     && request.request_generation == ceremony::REQUEST_GENERATION;
-                if !askable || approval::decided(ctx, &record, request.request, me)? {
+                let asked = &asked.header.statement.audience;
+                if !askable || approval::decided(ctx, &record, &request, asked, me)? {
                     continue;
                 }
                 let shown = crate::ops::human_approval(

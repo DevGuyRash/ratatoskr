@@ -258,7 +258,7 @@ pub(crate) fn record_header(
     }
     Ok(())
 }
-fn header_record(
+pub(crate) fn header_record(
     ctx: &Ctx<'_>,
     space: SpaceId,
     request: RequestId,
