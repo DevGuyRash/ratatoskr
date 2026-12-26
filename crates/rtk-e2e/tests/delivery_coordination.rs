@@ -1092,6 +1092,45 @@ async fn cli_claims_expire_at_the_sequencers_deadline_and_cannot_be_revived() {
     assert_eq!(value["operation"], "claim.release");
 }
 
+fn scan_symbol(image: &std::path::Path) -> Vec<u8> {
+    let scan = std::process::Command::new("zbarimg")
+        .args(["--quiet", "--raw"])
+        .arg(image)
+        .output()
+        .expect("QR integration test requires zbarimg (zbar-tools)");
+    assert!(scan.status.success(), "{scan:?}");
+    scan.stdout
+}
+
+/// Rasterize the first terminal symbol as portable graymap pixels for the same
+/// independent reader that checks the printable export.
+fn scan_terminal(output: &str, directory: &std::path::Path) {
+    let rows: Vec<_> = output
+        .lines()
+        .skip(1)
+        .map_while(|line| line.strip_prefix("\x1b[30;107m")?.strip_suffix("\x1b[0m"))
+        .collect();
+    assert!(!rows.is_empty(), "{output}");
+    let width = rows[0].chars().count() * 6;
+    let mut pixels = format!("P5\n{width} {}\n255\n", rows.len() * 12).into_bytes();
+    for row in rows {
+        for half in ['▀', '▄'] {
+            let line: Vec<u8> = row
+                .chars()
+                .flat_map(|c| [if c == '█' || c == half { 0 } else { 255 }; 6])
+                .collect();
+            assert_eq!(line.len(), width);
+            pixels.extend(line.repeat(6));
+        }
+    }
+    let image = directory.join("terminal.pgm");
+    std::fs::write(&image, pixels).unwrap();
+    let scan = scan_symbol(&image);
+    let payload = scan.trim_ascii_end().strip_prefix(b"RTK1:").unwrap();
+    let part = data_encoding::BASE64URL_NOPAD.decode(payload).unwrap();
+    assert_eq!(rtk_proto::QrPart::decode(&part).unwrap().index(), 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_bundle_export_and_import_preserve_files_and_replay_progress() {
     use std::os::unix::fs::PermissionsExt;
@@ -1130,26 +1169,36 @@ async fn cli_bundle_export_and_import_preserve_files_and_replay_progress() {
         assert!(!original.windows(4).any(|w| w == b"work"));
         assert!(!daemon.cli(&args, None).await.0.success());
         assert_eq!(std::fs::read(&paths[0]).unwrap(), original);
+        if qr {
+            let (code, printed) = daemon
+                .cli_human(&["bundle", "export", "--space", &space, "--qr"])
+                .await;
+            assert!(code.success(), "{printed}");
+            scan_terminal(&printed, root.path());
+        }
         let paths = if qr {
             paths
                 .into_iter()
                 .map(|path| {
-                    let png = path.with_extension("png");
+                    let svg = path.with_extension("svg");
                     assert_eq!(
-                        std::fs::metadata(&png).unwrap().permissions().mode() & 0o777,
+                        std::fs::metadata(&svg).unwrap().permissions().mode() & 0o777,
                         0o600
                     );
-                    let scan = std::process::Command::new("zbarimg")
-                        .args(["--quiet", "--raw"])
+                    let png = path.with_extension("png");
+                    let converted = std::process::Command::new("rsvg-convert")
+                        .arg("--output")
                         .arg(&png)
+                        .arg(&svg)
                         .output()
-                        .expect("zbarimg reads the printed symbol");
-                    assert!(scan.status.success(), "{scan:?}");
+                        .expect("QR integration test requires rsvg-convert (librsvg2-bin)");
+                    assert!(converted.status.success(), "{converted:?}");
+                    let scan = scan_symbol(&png);
                     let raw = std::fs::read(&path).unwrap();
                     let expected = format!("RTK1:{}", data_encoding::BASE64URL_NOPAD.encode(&raw));
-                    assert_eq!(scan.stdout.trim_ascii_end(), expected.as_bytes());
+                    assert_eq!(scan.trim_ascii_end(), expected.as_bytes());
                     let text = path.with_extension("txt");
-                    std::fs::write(&text, scan.stdout).unwrap();
+                    std::fs::write(&text, scan).unwrap();
                     text
                 })
                 .collect::<Vec<_>>()

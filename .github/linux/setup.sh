@@ -9,7 +9,7 @@ if (( $(df --output=avail -BG . | tail -1 | tr -dc 0-9) < 45 )); then
 fi
 sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
 echo 'create_main_cluster = false' | sudo tee -a /etc/postgresql-common/createcluster.conf
-sudo apt-get install -y --no-install-recommends postgresql-18 qemu-system-x86 cpio bubblewrap age lld kmod qrencode zbar-tools
+sudo apt-get install -y --no-install-recommends postgresql-18 qemu-system-x86 cpio bubblewrap age lld kmod librsvg2-bin zbar-tools
 # One test compares a derivation with OpenSSL's, which knows Argon2 from 3.2 on; Ubuntu has 3.0. Only the
 # program is taken from Homebrew, which the image brings along; nothing is built against it.
 brew=/home/linuxbrew/.linuxbrew/bin/brew
