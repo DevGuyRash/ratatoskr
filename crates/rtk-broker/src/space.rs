@@ -132,7 +132,9 @@ pub(crate) enum Command {
         message: SendMessage,
         /// A parent sequenced by another broker, already proven.
         parent: Option<ParentAncestry>,
-        reply: oneshot::Sender<BrokerResult<SendAccepted>>,
+        /// None checks the submission and returns only a prior receipt.
+        decision: Option<crate::metadata::Decision>,
+        reply: oneshot::Sender<BrokerResult<Option<SendAccepted>>>,
     },
     /// What `caller`, or anyone, may read of a transparent space here.
     Reading {
@@ -283,6 +285,8 @@ pub(crate) struct Subscribed {
 #[derive(Clone)]
 pub(crate) struct SpaceHandle {
     tx: mpsc::Sender<Command>,
+    /// At most one evaluation through acceptance per covered space.
+    pub(crate) evaluation: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl SpaceHandle {
@@ -351,7 +355,10 @@ where
         return handle.clone();
     }
     let (tx, rx) = mpsc::channel(shared.limits.space_mailbox);
-    let handle = SpaceHandle { tx };
+    let handle = SpaceHandle {
+        tx,
+        evaluation: Default::default(),
+    };
     spaces.insert(space, handle.clone());
     let shared_task = shared.clone();
     shared.tracker.spawn(async move {
@@ -539,7 +546,8 @@ fn refuse(command: Command, error: BrokerError) {
         Command::Session { command, .. } => refuse(*command, error),
         Command::IdentityMembership { reply, .. } => drop(reply.send(Err(error))),
         Command::Create { reply, .. } => drop(reply.send(Err(error))),
-        Command::Send { reply, .. } | Command::Commit { reply, .. } => drop(reply.send(Err(error))),
+        Command::Send { reply, .. } => drop(reply.send(Err(error))),
+        Command::Commit { reply, .. } => drop(reply.send(Err(error))),
         Command::Reading { reply, .. } => drop(reply.send(Err(error))),
         Command::ModeratePost { reply, .. } => drop(reply.send(Err(error))),
         Command::Exists { reply } => drop(reply.send(Err(error))),
@@ -1286,9 +1294,10 @@ where
                 caller,
                 message,
                 parent,
+                decision,
                 reply,
             } => {
-                let result = self.send(caller, message, parent).await;
+                let result = self.send(caller, message, parent, decision).await;
                 let result = self.fenced(result).await;
                 let _ = reply.send(result);
             }
@@ -1922,13 +1931,14 @@ where
         caller: Caller,
         message: SendMessage,
         proven_parent: Option<ParentAncestry>,
-    ) -> BrokerResult<SendAccepted> {
+        decision: Option<crate::metadata::Decision>,
+    ) -> BrokerResult<Option<SendAccepted>> {
         self.member_write(&caller).await?;
         let lease = self.writable().await?;
         let shared = self.shared.clone();
         let header = message.header.statement.clone();
         let digest = message.header.digest()?;
-        let mut now = self.now();
+        let now = self.now();
         let mut retention_next = self.retention_deadline(&header, now)?;
         let (epoch, body) = self.read_content(&caller, &message).await?;
         let key = SendKey {
@@ -1938,32 +1948,21 @@ where
             idempotency_key: header.idempotency_key,
         };
         let dedup = send_dedup_key(&key)?;
-        let mut decision = crate::metadata::Decision::default();
-        let mut pending = shared.metadata.as_ref().filter(|p| p.covers(self.space));
-        let (mut txn, state) = loop {
-            // An accepted retry has no new decision or reducer step. Never
-            // keep the writer while executing a guest. Re-check the fence,
-            // session, membership and dedup under the final transaction.
-            let session = self.command_session.clone();
-            let mut txn = self.begin(lease).await?;
-            let state = self.sync(&mut txn).await?;
-            self.member(&caller)?;
-            if let Some(prior) = txn.get_dedup(dedup).await? {
-                drop(txn);
-                let prior: Acceptance = decode(&prior)?;
-                if prior.header_digest != digest {
-                    return Err(BrokerError::refused(Outcome::HeaderMismatch));
-                }
-                return self.accepted(prior.seq, true).await;
-            }
-            let Some(extension) = pending.take() else {
-                break (txn, state);
-            };
+        let mut txn = self.begin(lease).await?;
+        let state = self.sync(&mut txn).await?;
+        self.member(&caller)?;
+        if let Some(prior) = txn.get_dedup(dedup).await? {
             drop(txn);
-            self.command_session = session;
-            decision = extension.decide(header.clone()).await?;
-            now = self.now();
-            retention_next = self.retention_deadline(&header, now)?;
+            let prior: Acceptance = decode(&prior)?;
+            if prior.header_digest != digest {
+                return Err(BrokerError::refused(Outcome::HeaderMismatch));
+            }
+            return self.accepted(prior.seq, true).await.map(Some);
+        }
+        let Some(decision) = decision else {
+            // Release both the actor and its writer while the caller runs
+            // the guest. The commit pass repeats all checks under the fence.
+            return Ok(None);
         };
         if let Some(limit) = decision.per_minute {
             crate::metadata::debit(&mut txn, caller.principal, now, limit).await?;
@@ -2084,7 +2083,7 @@ where
             SequencerDecision::Accepted(acceptance) => acceptance,
             SequencerDecision::Deduplicated(prior) => {
                 drop(txn);
-                return self.accepted(prior.seq, true).await;
+                return self.accepted(prior.seq, true).await.map(Some);
             }
             SequencerDecision::Overloaded { retry_after, .. } => {
                 return Err(BrokerError::Overloaded { retry_after });
@@ -2188,7 +2187,7 @@ where
             decision.cursor_unwoken,
         )
         .await;
-        reply
+        reply.map(Some)
     }
 
     /// Read as much of a message's content as its form lets the broker read: the epoch it was

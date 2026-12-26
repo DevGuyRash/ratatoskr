@@ -1,4 +1,4 @@
-//! The requests of one connection that may wait for another broker (PRD §4.9, §18.1). The connection
+//! Connection requests that may wait for another broker or policy (PRD §4.9, §16.1, §18.1). The connection
 //! answers its other requests, and delivers, while these wait.
 //!
 //! Requests about one space, one person's journal or one org keep their order: each such [`Lane`] has
@@ -161,9 +161,9 @@ impl Lanes {
         });
     }
 
-    /// The lane of a request that may need another broker. A space needs none while the device follows it
-    /// here and is a member. Nothing is looked up about any other space: whether it is private here or
-    /// missing must not show in how long the connection's next answers take (§13.9).
+    /// A request may wait on federation or an operator policy. Whether an
+    /// unfollowed space is private here or missing must never show in how
+    /// long the connection's next answers take (§13.9).
     async fn lane<P, J>(
         &self,
         server: &Arc<Server<P, J>>,
@@ -174,8 +174,16 @@ impl Lanes {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
-        let federation = server.shared.federation.as_ref()?;
-        let abroad = |org| federation.home_of(org).is_some();
+        let federation = server.shared.federation.as_ref();
+        let policy = server.shared.metadata.as_ref();
+        if federation.is_none() && policy.is_none() {
+            return None;
+        }
+        let sequenced = crate::session::is_sequenced(frame.cap.as_str(), &frame.op);
+        if federation.is_none() && !sequenced && self.lanes.is_empty() {
+            return None;
+        }
+        let abroad = |org| federation.is_some_and(|f| f.home_of(org).is_some());
         let spaces = match (frame.cap.as_str(), frame.op.as_str()) {
             (caps::SIGNATURE_BINDING, wire::ops::INTRODUCTION_ACROSS) => {
                 let org = frame.open::<wire::IntroductionAcross>().ok()?.org;
@@ -217,11 +225,18 @@ impl Lanes {
         };
         for space in spaces {
             // What follows a request in a lane stays behind it, also where this broker has the space.
+            let follows = session.follows(space).await;
+            // Never reveal which unfollowed identifiers have a policy by
+            // the order of responses. A local guest wait belongs to the
+            // same bounded per-space lane as a remote wait.
+            let evaluate = policy.is_some_and(|p| sequenced && (!follows || p.covers(space)));
             if self.lanes.contains_key(&Lane::Space(space))
-                || !session.follows(space).await
-                || member_of(&server.shared, &session.caller, space)
-                    .await
-                    .is_err()
+                || evaluate
+                || (federation.is_some()
+                    && (!follows
+                        || member_of(&server.shared, &session.caller, space)
+                            .await
+                            .is_err()))
             {
                 return Some(Lane::Space(space));
             }

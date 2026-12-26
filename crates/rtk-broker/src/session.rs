@@ -1966,12 +1966,12 @@ where
 
 /// Hand the actor a message or a commit to sequence. An actor that ends without answering, as when
 /// the broker shuts down, may have stored it.
-async fn sequence(
+async fn sequence<T>(
     session: &Arc<Session>,
     retry: DurationMs,
     space: crate::space::SpaceHandle,
-    build: impl FnOnce(oneshot::Sender<BrokerResult<rtk_proto::SendAccepted>>) -> Command,
-) -> BrokerResult<rtk_proto::SendAccepted> {
+    build: impl FnOnce(oneshot::Sender<BrokerResult<T>>) -> Command,
+) -> BrokerResult<T> {
     let (reply, response) = oneshot::channel();
     let command = Command::Session {
         session: session.clone(),
@@ -1983,6 +1983,55 @@ async fn sequence(
         error => error,
     })?;
     response.await.map_err(|_| unanswered())?
+}
+
+/// A guest must never block its space actor. Other subscriptions may
+/// need that actor to authorize an earlier frame in the same delivery page.
+async fn send_message<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    session: &Arc<Session>,
+    caller: Caller,
+    message: SendMessage,
+    parent: Option<rtk_delivery::ParentAncestry>,
+) -> BrokerResult<rtk_proto::SendAccepted>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
+    let header = &message.header.statement;
+    let space = handle(shared, header.space);
+    let _evaluation;
+    let decision = if let Some(policy) = shared.metadata.as_ref().filter(|p| p.covers(header.space))
+    {
+        // Even if busy, check membership and prior acceptance before
+        // returning overload. A non-member learns nothing about traffic.
+        let reservation = space.evaluation.try_lock();
+        let prior = sequence(session, retry, space.clone(), |reply| Command::Send {
+            caller: caller.clone(),
+            message: message.clone(),
+            parent,
+            decision: None,
+            reply,
+        })
+        .await?;
+        if let Some(accepted) = prior {
+            return Ok(accepted);
+        }
+        _evaluation = reservation.map_err(|_| BrokerError::Overloaded { retry_after: retry })?;
+        policy.decide(header.clone()).await?
+    } else {
+        crate::metadata::Decision::default()
+    };
+    sequence(session, retry, space.clone(), |reply| Command::Send {
+        caller,
+        message,
+        parent,
+        decision: Some(decision),
+        reply,
+    })
+    .await?
+    .ok_or_else(unanswered)
 }
 
 /// The answer to a request that may have taken effect without anybody hearing of it (§10.1, §19). It is
@@ -2157,14 +2206,7 @@ where
             };
             check_header(shared, &caller, &message.header).await?;
             crate::endpoint_state::observe(shared, &caller, message.device_generation).await?;
-            let space = handle(shared, message.header.statement.space);
-            let accepted = sequence(session, retry, space, |reply| Command::Send {
-                caller,
-                message,
-                parent: None,
-                reply,
-            })
-            .await?;
+            let accepted = send_message(shared, session, caller, message, None).await?;
             Ok(vec![Frame::wrap(0, &accepted)?])
         }
         (caps::SIGNATURE_BINDING, wire::ops::SEND_CHILD) => {
@@ -2173,14 +2215,7 @@ where
             check_header(shared, &caller, &message.header).await?;
             crate::endpoint_state::observe(shared, &caller, message.device_generation).await?;
             let parent = verify_parent(shared, &message.header.statement, child.parent).await?;
-            let space = handle(shared, message.header.statement.space);
-            let accepted = sequence(session, retry, space, |reply| Command::Send {
-                caller,
-                message,
-                parent: Some(parent),
-                reply,
-            })
-            .await?;
+            let accepted = send_message(shared, session, caller, message, Some(parent)).await?;
             Ok(vec![Frame::wrap(0, &accepted)?])
         }
         (caps::SIGNATURE_BINDING, wire::ops::SPACE_SEARCH) => {

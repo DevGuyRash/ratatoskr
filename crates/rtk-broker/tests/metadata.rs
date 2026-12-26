@@ -96,22 +96,27 @@ async fn delivery(env: Env) {
     let seq = add_members(&mut owner, space, 0, &[&member.id]).await;
     resume(&mut member, space, 0).await;
     items_through(&mut member, seq, WAIT).await;
-    let mut other = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
-    let (elsewhere, added) = space_with(&mut other, &mut []).await;
+    resume(&mut owner, space, 0).await;
+    items_through(&mut owner, seq, WAIT).await;
+    let (elsewhere, added) = space_with(&mut owner, &mut []).await;
     let spec = Spec::text().wake(WakeLevel::Urgent, [member.id.principal]);
     let send = message(&owner.id, space, 1, &spec, b"routed");
-    let (reply, ()) = tokio::join!(owner.call(&send), async {
-        tokio::time::timeout(WAIT, running).await.unwrap().unwrap();
-        let independent = tokio::time::timeout(WAIT, send_text(&mut other, elsewhere, 1, b"other"))
-            .await
-            .unwrap();
-        assert_eq!(independent.annotation.statement.seq.0, added + 1);
-        assert_eq!(
-            items(&mut other, 1, WAIT).await[0].body().unwrap(),
-            b"other"
-        );
-        release.send(()).unwrap();
-    });
+    let frame = owner.frame(&send);
+    let corr = frame.corr;
+    owner.send_frames(vec![frame]).await;
+    tokio::time::timeout(WAIT, running).await.unwrap().unwrap();
+    // The same socket must still carry both requests and deliveries while
+    // the only policy worker is occupied.
+    let independent = tokio::time::timeout(WAIT, send_text(&mut owner, elsewhere, 1, b"other"))
+        .await
+        .unwrap();
+    assert_eq!(independent.annotation.statement.seq.0, added + 1);
+    assert_eq!(
+        items(&mut owner, 1, WAIT).await[0].body().unwrap(),
+        b"other"
+    );
+    release.send(()).unwrap();
+    let reply = owner.response(corr).await.unwrap();
     let first: SendAccepted = open_or_refusal(&reply).unwrap();
     assert!(first.wake.is_some());
     let got = items(&mut member, 1, WAIT).await;
