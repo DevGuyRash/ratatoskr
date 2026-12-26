@@ -103,7 +103,7 @@ pub(crate) enum Command {
     Deliver {
         recipient: Recipient,
         seqs: Vec<Seq>,
-        reply: oneshot::Sender<BrokerResult<Vec<bool>>>,
+        reply: oneshot::Sender<BrokerResult<Vec<crate::wire::ViewClass>>>,
     },
     MemberTransport {
         device: DeviceId,
@@ -473,11 +473,7 @@ where
                     _ => break,
                 }
             }
-            let targets = requests.iter().map(|(_, seq)| *seq).collect();
-            let result = match actor.expire_content(Some(targets)).await {
-                Ok(()) => actor.deliver_batch(&requests).await,
-                Err(error) => Err(error),
-            };
+            let result = actor.deliver_batch(&requests).await;
             let result = actor.fenced(result).await;
             match result {
                 Ok(results) => {
@@ -5113,13 +5109,18 @@ where
         Ok(ack(&outcome))
     }
 
-    async fn deliver_batch(&mut self, requests: &[(Recipient, Seq)]) -> BrokerResult<Vec<bool>> {
+    async fn deliver_batch(
+        &mut self,
+        requests: &[(Recipient, Seq)],
+    ) -> BrokerResult<Vec<crate::wire::ViewClass>> {
         self.shared.journals.require_not_fail_closed()?;
         // This branch bypasses `handle`: settle committed authority work before any release
         // decision and publish its notices, just as other state-dependent commands do.
         if self.shared.journals.needs_repair(Scope::Space(self.space)) {
             self.refresh().await?;
         }
+        let targets = requests.iter().map(|(_, seq)| *seq).collect();
+        let hidden = self.expire_content(Some(targets)).await?;
         let lease = self.writable().await?;
         let mut tx = self.begin(lease).await?;
         // Every viewer still gets a separate authorization. Only the signed
@@ -5131,7 +5132,7 @@ where
                 .or_insert_with(Vec::new)
                 .push((index, recipient));
         }
-        let mut results = vec![false; requests.len()];
+        let mut results = vec![crate::wire::ViewClass::Skip; requests.len()];
         let mut dirty = false;
         for (seq, recipients) in viewers {
             let Some(ciphertext) = tx.ciphertext(seq).await? else {
@@ -5164,12 +5165,16 @@ where
                 if class == crate::wire::ViewClass::Skip {
                     continue;
                 }
+                if hidden.contains(&seq) {
+                    results[index] = crate::wire::ViewClass::Header;
+                    continue;
+                }
                 if class != crate::wire::ViewClass::Header
                     && let Some(history) = &mut delivery
                 {
                     changed |= history.delivered.insert(recipient.device);
                 }
-                results[index] = true;
+                results[index] = class;
             }
             // The fence serializes read/merge/write, even for duplicate holders.
             // Store one monotonic set per sequence instead of a row per viewer.
@@ -5195,6 +5200,13 @@ where
             self.refresh().await?;
         }
         self.member_write(caller).await?;
+        if self
+            .expire_content(Some([message.seq].into()))
+            .await?
+            .contains(&message.seq)
+        {
+            return Err(BrokerError::refused(Outcome::NotVisible));
+        }
         let lease = self.writable().await?;
         match self.delivery_state(message, caller.device).await? {
             Some(rtk_retention::copy::CopyState::Delivered) => {}

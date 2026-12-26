@@ -375,19 +375,21 @@ where
 
     /// A handoff checks only its requested rows; maintenance visits the full retained log.
     /// Both paths use the same sequenced burn decision and journal commit (PRD §8.5).
+    /// During delivery, return positions retained under a floor as headers only.
     pub(super) async fn expire_content(
         &mut self,
         targets: Option<BTreeSet<Seq>>,
-    ) -> BrokerResult<()> {
+    ) -> BrokerResult<BTreeSet<Seq>> {
+        let mut hidden = BTreeSet::new();
         if !self.exists() {
-            return Ok(());
+            return Ok(hidden);
         }
         let shared = self.shared.clone();
         let now = self.now();
         let now = self.state.last_at.map_or(now, |last| last.max(now));
         let full_scan = targets.is_none();
         if full_scan && self.retention_next.is_none_or(|at| at > now) {
-            return Ok(());
+            return Ok(hidden);
         }
         self.retention_policy = shared
             .journals
@@ -503,7 +505,12 @@ where
                     (decision, _) => {
                         // A trigger that fired inside the floor deletes at the floor (§8.3).
                         let pending = match decision {
-                            BurnDecision::Hide { cause, .. } => Some(cause),
+                            BurnDecision::Hide { cause, .. } => {
+                                if !full_scan {
+                                    hidden.insert(item.seq);
+                                }
+                                Some(cause)
+                            }
                             _ => None,
                         };
                         let at = rtk_retention::policy::next_deadline(
@@ -606,6 +613,6 @@ where
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&self.space);
         }
-        Ok(())
+        Ok(hidden)
     }
 }
