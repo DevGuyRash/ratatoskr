@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 /// The most conditions on one message or request, of all members and of one.
 const MAX_WATCHES: usize = 256;
 const MAX_WATCHES_OF_ONE: usize = 8;
-/// How long after its deadline a decided condition can still be read.
+/// How long after its deadline a decided condition occupies a watch slot.
 const KEPT: DurationMs = DurationMs::from_days(1);
 /// The most members one condition names.
 pub(crate) const MAX_PARTICIPANTS: usize = 1024;
@@ -106,13 +106,19 @@ impl Presence {
         new
     }
 
-    /// Whether `owner` may set another condition here: a member has places of its own, so none
-    /// can use them up for the others. Conditions decided long ago give theirs back.
-    pub fn has_room(&mut self, owner: PrincipalId, now: Timestamp) -> bool {
-        self.watches.retain(|_, watch| {
-            watch.condition.evaluate(now) == QuorumDecision::Pending
-                || now < watch.asked.deadline.saturating_add(KEPT)
-        });
+    /// Retire the full condition but preserve the decision and the members counted at it.
+    pub fn retire(&mut self, now: Timestamp) -> impl Iterator<Item = (Watch, QuorumDecision)> + '_ {
+        self.watches
+            .extract_if(.., move |_, watch| {
+                now >= watch.asked.deadline.saturating_add(KEPT)
+            })
+            .map(move |(_, mut watch)| {
+                let decision = watch.condition.evaluate(now);
+                (watch, decision)
+            })
+    }
+
+    pub fn has_room(&self, owner: PrincipalId) -> bool {
         let own = self.watches.values().filter(|watch| watch.owner == owner);
         own.count() < MAX_WATCHES_OF_ONE && self.watches.len() < MAX_WATCHES
     }

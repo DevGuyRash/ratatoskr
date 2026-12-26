@@ -271,6 +271,15 @@ impl WitnessPolicy {
     /// §7.6 installation check. A list that cannot form an independent quorum must
     /// never become a local pin. Actual checkpoints still need fresh cosignatures.
     pub fn validate_pins(&self) -> Result<(), KtError> {
+        self.validate_minimum(usize::from(self.k))
+    }
+
+    /// A public genesis needs three independent operators even when two can sign a head.
+    pub fn validate_genesis_pins(&self) -> Result<(), KtError> {
+        self.validate_minimum(3.max(usize::from(self.k)))
+    }
+
+    fn validate_minimum(&self, minimum: usize) -> Result<(), KtError> {
         self.validate()?;
         let mut names = BTreeSet::new();
         let mut keys = BTreeSet::new();
@@ -280,7 +289,7 @@ impl WitnessPolicy {
                 return Err(KtError::WitnessListInvalid);
             }
         }
-        if self.count_matching(|_| true) < usize::from(self.k) {
+        if self.count_matching(|_| true) < minimum {
             return Err(KtError::WitnessListInvalid);
         }
         Ok(())

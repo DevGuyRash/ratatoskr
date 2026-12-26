@@ -108,6 +108,9 @@ pub(crate) struct Admission {
 /// an anchor names.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct State {
+    /// Later devices inherit the original pair opening, even on readmission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    paired_at: Option<Timestamp>,
     policy: SpacePolicy,
     statement: Signed<PolicyStatement>,
     /// Policy changes sequenced and waiting for the commit that carries their group policy.
@@ -141,8 +144,8 @@ struct Handoff {
     /// The identity facts of principals who signed a document in the state and left since: the
     /// newcomer could not check their signatures without them. Each authenticates itself.
     departed: Vec<PrincipalFacts>,
-    /// What the space's label rests on, for a newcomer whose invitation could not show it: it
-    /// names members, and rosters are for members (§13.9).
+    /// Label inputs at admission, including the newcomer's own sequenced declaration.
+    /// Older personal invitations carried only an invitation-time snapshot.
     labels: Option<crate::LabelStateSnapshot>,
     /// How the roots of its members' orgs came to be the ones they are: a newcomer may have been
     /// installed before. Each authenticates itself.
@@ -349,6 +352,7 @@ fn capture(ctx: &Ctx<'_>, space: SpaceId) -> Result<State> {
         }
     }
     Ok(State {
+        paired_at: record.paired_at,
         pending: crate::space_management::pending_changes(ctx.tx, space)?,
         audits,
         andons: crate::andon::held(ctx.tx, space)?,
@@ -474,6 +478,20 @@ pub(crate) fn epoch_started(
     }
     crate::secret_standing::roster_changed(ctx, space, seq, &group.members, adds)?;
     let mut record = space::load(ctx.tx, space)?;
+    // Every existing device observes the same sequenced Add. A replacement
+    // leaf or a further device of either party never reopens a conversation.
+    if record.paired_at.is_none()
+        && let Some(peer) = space::direct_peer(&record, committer.principal)
+        && group.members.iter().any(|member| member.principal == peer)
+        && group
+            .members
+            .iter()
+            .filter(|member| member.principal == peer)
+            .all(|member| adds.contains(&member.device))
+        && !removes.iter().any(|member| member.principal == peer)
+    {
+        record.paired_at = Some(at);
+    }
     settle(
         &crate::join_link::holders(&record.policy, &group.members),
         &mut open,
@@ -524,22 +542,17 @@ pub(crate) fn handoff(
     space: SpaceId,
     commit: Seq,
     newcomer: DeviceId,
-    by_link: bool,
 ) -> Result<Vec<u8>> {
     let state = capture(ctx, space)?;
     #[cfg(feature = "test-support")]
     let state = falsified(ctx, space, state)?;
-    let present: BTreeSet<PrincipalId> = space::roster(ctx, space)?
-        .into_iter()
-        .map(|member| member.principal)
-        .collect();
+    let roster = space::roster(ctx, space)?;
+    let present: BTreeSet<PrincipalId> = roster.iter().map(|member| member.principal).collect();
     let mut departed = Vec::new();
     for principal in signers(ctx, &state)?.difference(&present) {
         departed.extend(crate::facts::load(ctx.tx, *principal)?);
     }
-    let labels = by_link
-        .then(|| crate::label_state::snapshot(ctx, space))
-        .transpose()?;
+    let labels = Some(crate::label_state::snapshot(ctx, space, &roster)?);
     let roots = crate::trust::rotations(ctx, space)?;
     let signed = Signed::sign(
         Handoff {
@@ -635,6 +648,7 @@ pub(crate) fn accept(
     let revoked = state.policy.all_revoked();
     crate::governance::remember_revoked(ctx, revoked.map(|(id, until)| (id.clone(), *until)))?;
     let mut record = space::load(ctx.tx, space)?;
+    record.paired_at = state.paired_at;
     record.policy = state.policy.clone();
     record.policy_statement = state.statement.clone();
     space::store(ctx.tx, &record)?;

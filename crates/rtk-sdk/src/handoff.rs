@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 const ROUTE: &str = "ingest-route";
 const EVENT: &str = "ingest-event";
+const ACCEPTED: &str = "ingest-accepted";
 /// The operator-configured verifier for one ingest registration. The verifier signs only after
 /// provider authentication succeeds; content can never supply a typed request or wake grant.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +78,25 @@ impl VerifiedSecret {
     }
 }
 impl Endpoint {
+    /// Recent authenticated events accepted into this device's outbox (§21.1).
+    pub async fn ingest_acceptances(
+        &self,
+        registration: RegistrationId,
+        space: SpaceId,
+    ) -> Result<Vec<Timestamp>> {
+        self.run(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
+                return Err(Outcome::NotVisible.into());
+            }
+            Ok(ctx
+                .tx
+                .get(ACCEPTED, &rtk_codec::to_vec(&(space, registration))?)?
+                .unwrap_or_default())
+        })
+        .await
+    }
+
     /// Check a previously authenticated event's committed receipt before fetching its files
     /// again. The verifier must first reject conflicting provider bytes for this event ID.
     pub async fn ingest_receipt(
@@ -258,6 +278,11 @@ fn queue_ingest(
     compose.mentions = resolved;
     let id = crate::outbox::queue(ctx, compose)?;
     ctx.tx.put(EVENT, &key, &(digest, id))?;
+    let history_key = rtk_codec::to_vec(&(route.space, value.registration))?;
+    let mut history: Vec<Timestamp> = ctx.tx.get(ACCEPTED, &history_key)?.unwrap_or_default();
+    history.push(ctx.now);
+    history.drain(..history.len().saturating_sub(128));
+    ctx.tx.put(ACCEPTED, &history_key, &history)?;
     Ok(id)
 }
 fn secret(

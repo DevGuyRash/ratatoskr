@@ -1,15 +1,15 @@
-//! Connection requests that may wait for another broker or policy (PRD §4.9, §16.1, §18.1). The connection
-//! answers its other requests, and delivers, while these wait.
+//! Session scheduling (PRD §4.9, §15.1–2, §16.1, §18.1). An actor, policy or partner
+//! can take time to answer without stopping requests about other spaces.
 //!
 //! Requests about one space, one person's journal or one org keep their order: each such [`Lane`] has
 //! one request under way. What a connection may have waiting is bounded, and a request beyond that is
 //! answered `overloaded`. All of it ends with the connection.
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
-use rtk_proto::{Frame, caps, ops as core_ops};
+use rtk_proto::{BrokerId, Frame, caps, ops as core_ops};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
 use rtk_types::{DurationMs, OrgId, PrincipalId, SpaceId};
 use tokio::task::JoinSet;
@@ -17,12 +17,15 @@ use tokio::task::JoinSet;
 use crate::config::Limits;
 use crate::error::{BrokerError, BrokerResult};
 use crate::server::Server;
-use crate::session::{Session, dispatch, member_of, only_asks, refusal, spaces_of};
+use crate::session::{Session, dispatch, only_asks, refusal, spaces_of};
 use crate::wire;
 
-/// Lanes a connection may have at once.
-const LANES: usize = 64;
-/// Requests that may wait in all of them, besides the one under way in each.
+/// Keep the existing window at one partner, with another half-window for
+/// local work, route discovery and other partners. Charge a route only once
+/// it is known, never wait for the actor or the lookup during placement.
+const PER_PEER: usize = 64;
+const RUNNING: usize = PER_PEER + PER_PEER / 2;
+/// Additional waiting requests, together at most one request body.
 const WAITING: usize = 256;
 /// Request bodies of the largest size that the answers may come to together until they are taken. A read
 /// that finds no room then is to be asked again.
@@ -35,9 +38,38 @@ enum Lane {
     Org(OrgId),
 }
 
+/// Session permits are keyed by configured brokers, never by untrusted space IDs.
+/// Completion and cancellation both return the permit.
+#[derive(Default)]
+pub(crate) struct PeerSlots(Mutex<HashMap<BrokerId, Arc<tokio::sync::Semaphore>>>);
+
+impl PeerSlots {
+    pub(crate) fn take(
+        &self,
+        peer: BrokerId,
+        limits: &Limits,
+    ) -> BrokerResult<tokio::sync::OwnedSemaphorePermit> {
+        let mut slots = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        slots
+            .entry(peer)
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(PER_PEER)))
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| overloaded(limits))
+    }
+
+    pub(crate) fn full(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|s| s.available_permits() == 0)
+    }
+}
+
 /// Where a request went.
 pub(crate) enum Placed {
-    /// The connection can answer directly without waiting on a peer or policy.
+    /// Connection-wide work, including closing the session, stays in order here.
     Here(Frame),
     /// In a lane. Its answer comes from [`Lanes::answers`].
     Waits,
@@ -45,11 +77,15 @@ pub(crate) enum Placed {
     Full(Frame),
 }
 
+pub(crate) fn overloaded(limits: &Limits) -> BrokerError {
+    BrokerError::Overloaded {
+        retry_after: DurationMs::from_millis(limits.retry_after_ms),
+    }
+}
+
 /// The answer to the request `corr` that says to ask again.
 fn later(limits: &Limits, corr: u64) -> Frame {
-    let mut later = refusal(&BrokerError::Overloaded {
-        retry_after: DurationMs::from_millis(limits.retry_after_ms),
-    });
+    let mut later = refusal(&overloaded(limits));
     later.corr = corr;
     later
 }
@@ -60,17 +96,17 @@ fn bytes(frames: &[Frame]) -> usize {
 
 #[derive(Default)]
 pub(crate) struct Lanes {
-    /// What waits behind the request under way in each lane.
-    lanes: HashMap<Lane, VecDeque<Frame>>,
-    waiting: usize,
+    active: HashSet<Lane>,
+    waiting: VecDeque<(Vec<Lane>, Frame)>,
+    queued: HashSet<Lane>,
     waiting_bytes: usize,
-    running: JoinSet<(Lane, Vec<Frame>)>,
+    running: JoinSet<(Vec<Lane>, Vec<Frame>)>,
     /// The bytes of the answers that were not taken yet.
     answered: Arc<AtomicUsize>,
 }
 
 impl Lanes {
-    pub(crate) async fn place<P, J>(
+    pub(crate) fn place<P, J>(
         &mut self,
         server: &Arc<Server<P, J>>,
         session: &Arc<Session>,
@@ -80,24 +116,29 @@ impl Lanes {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
-        let Some(lane) = self.lane(server, session, &frame).await else {
+        let Some(lanes) = lanes_for(&frame, server.shared.federation.as_deref()) else {
             return Placed::Here(frame);
         };
         let limits = &server.shared.limits;
-        if let Some(behind) = self.lanes.get_mut(&lane) {
-            let bytes = self.waiting_bytes.saturating_add(frame.body.len());
-            if self.waiting < WAITING && bytes <= limits.max_body_bytes {
-                self.waiting += 1;
-                self.waiting_bytes = bytes;
-                behind.push_back(frame);
-                return Placed::Waits;
-            }
-        } else if self.lanes.len() < LANES {
-            self.lanes.insert(lane, VecDeque::new());
-            self.run(server, session, lane, frame);
+        if self.ready(&lanes) {
+            self.run(server, session, lanes, frame);
             return Placed::Waits;
         }
-        Placed::Full(later(limits, frame.corr))
+        let bytes = self.waiting_bytes.saturating_add(frame.body.len());
+        if self.waiting.len() >= WAITING || bytes > limits.max_body_bytes {
+            return Placed::Full(later(limits, frame.corr));
+        }
+        self.waiting_bytes = bytes;
+        self.queued.extend(lanes.iter().copied());
+        self.waiting.push_back((lanes, frame));
+        Placed::Waits
+    }
+
+    fn ready(&self, lanes: &[Lane]) -> bool {
+        self.running.len() < RUNNING
+            && lanes
+                .iter()
+                .all(|key| !self.active.contains(key) && !self.queued.contains(key))
     }
 
     /// The answers to the next request that is done, whose lane then goes on; `None` while nothing is
@@ -111,18 +152,29 @@ impl Lanes {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
-        let Ok((lane, answers)) = self.running.join_next().await? else {
+        let Ok((lanes, answers)) = self.running.join_next().await? else {
             return Some(Err(BrokerError::Failed("a request's task")));
         };
         self.answered.fetch_sub(bytes(&answers), Ordering::Relaxed);
-        match self.lanes.get_mut(&lane).and_then(VecDeque::pop_front) {
-            Some(next) => {
-                self.waiting -= 1;
-                self.waiting_bytes -= next.body.len();
-                self.run(server, session, lane, next);
-            }
-            None => {
-                self.lanes.remove(&lane);
+        for lane in lanes {
+            self.active.remove(&lane);
+        }
+        // A resume, receipt batch or feed may touch several spaces. Reserve
+        // all of them in arrival order, including while waiting for another
+        // one. Disjoint work can pass without acquiring locks out of order.
+        if !self.waiting.is_empty() {
+            self.queued.clear();
+            for _ in 0..self.waiting.len() {
+                let Some((keys, frame)) = self.waiting.pop_front() else {
+                    break;
+                };
+                if self.ready(&keys) {
+                    self.waiting_bytes -= frame.body.len();
+                    self.run(server, session, keys, frame);
+                } else {
+                    self.queued.extend(keys.iter().copied());
+                    self.waiting.push_back((keys, frame));
+                }
             }
         }
         Some(Ok(answers))
@@ -132,12 +184,13 @@ impl Lanes {
         &mut self,
         server: &Arc<Server<P, J>>,
         session: &Arc<Session>,
-        lane: Lane,
+        lanes: Vec<Lane>,
         frame: Frame,
     ) where
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
+        self.active.extend(lanes.iter().copied());
         let (server, session) = (server.clone(), session.clone());
         let answered = self.answered.clone();
         self.running.spawn(async move {
@@ -157,92 +210,52 @@ impl Lanes {
                 answered.fetch_sub(bytes(&answers), Ordering::Relaxed);
                 answers = instead;
             }
-            (lane, answers)
+            (lanes, answers)
         });
     }
+}
 
-    /// A request may wait on federation or an operator policy. Whether an
-    /// unfollowed space is private here or missing must never show in how
-    /// long the connection's next answers take (§13.9).
-    async fn lane<P, J>(
-        &self,
-        server: &Arc<Server<P, J>>,
-        session: &Session,
-        frame: &Frame,
-    ) -> Option<Lane>
-    where
-        P: PrimaryStore + JournalApplier + Clone + 'static,
-        J: JournalStore + Clone + 'static,
-    {
-        let federation = server.shared.federation.as_ref();
-        let policy = server.shared.metadata.as_ref();
-        if federation.is_none() && policy.is_none() {
-            return None;
+/// Only inspect the request here. In particular neither membership nor policy
+/// coverage can affect placement of a private or unknown space (§13.9).
+fn lanes_for(
+    frame: &Frame,
+    federation: Option<&crate::federation::Federation>,
+) -> Option<Vec<Lane>> {
+    let abroad = |org| federation.is_some_and(|f| f.home_of(org).is_some());
+    let spaces = match (frame.cap.as_str(), frame.op.as_str()) {
+        // Creation is always local, so it is deliberately absent from spaces_of.
+        (caps::SIGNATURE_BINDING, wire::ops::SPACE_CREATE) => {
+            vec![frame.open::<wire::SpaceCreate>().ok()?.space]
         }
-        let sequenced = crate::session::is_sequenced(frame.cap.as_str(), &frame.op);
-        if federation.is_none() && !sequenced && self.lanes.is_empty() {
-            return None;
+        (caps::SIGNATURE_BINDING, wire::ops::INTRODUCTION_ACROSS) => {
+            let org = frame.open::<wire::IntroductionAcross>().ok()?.org;
+            return abroad(org).then_some(vec![Lane::Org(org)]);
         }
-        let abroad = |org| federation.is_some_and(|f| f.home_of(org).is_some());
-        let spaces = match (frame.cap.as_str(), frame.op.as_str()) {
-            (caps::SIGNATURE_BINDING, wire::ops::INTRODUCTION_ACROSS) => {
-                let org = frame.open::<wire::IntroductionAcross>().ok()?.org;
-                return abroad(org).then_some(Lane::Org(org));
-            }
-            (caps::SIGNATURE_BINDING, core_ops::SESSION_RESUME) => {
-                let resume: rtk_proto::SessionResume = frame.open().ok()?;
-                resume.cursors.iter().map(|cursor| cursor.space).collect()
-            }
-            (caps::SIGNATURE_BINDING, core_ops::RECEIPTS) => {
-                let receipts: rtk_proto::Receipts = frame.open().ok()?;
-                let space = |receipt: rtk_proto::Signed<rtk_proto::Receipt>| match receipt
-                    .statement
-                    .subject()
-                {
-                    rtk_proto::ReceiptSubject::Message(message) => Some(message.space),
-                    _ => None,
-                };
-                receipts.receipts.into_iter().filter_map(space).collect()
-            }
-            // The home of whoever a commit adds is asked whether it knows the device.
-            (caps::SIGNATURE_BINDING, wire::ops::COMMIT) => {
-                let commit: wire::MembershipCommit = frame.open().ok()?;
-                let space = commit.header.statement.space;
-                let mut permissions = commit.permissions.iter();
-                if permissions.any(|permission| abroad(permission.statement.org)) {
-                    return Some(Lane::Space(space));
-                }
-                vec![space]
-            }
-            (wire::AUTHORITY_CAP, wire::ops::IDENTITY_LOG) => {
-                let read: wire::IdentityLogRead = frame.open().ok()?;
-                if read.authority.is_none() && read.org.is_some_and(abroad) {
-                    return Some(Lane::Journal(read.principal));
-                }
-                spaces_of(frame)?
-            }
-            _ => spaces_of(frame)?,
-        };
-        for space in spaces {
-            // What follows a request in a lane stays behind it, also where this broker has the space.
-            let follows = session.follows(space).await;
-            // Never reveal which unfollowed identifiers have a policy by
-            // the order of responses. A local guest wait belongs to the
-            // same bounded per-space lane as a remote wait.
-            let evaluate = policy.is_some_and(|p| sequenced && (!follows || p.covers(space)));
-            if self.lanes.contains_key(&Lane::Space(space))
-                || evaluate
-                || (federation.is_some()
-                    && (!follows
-                        || member_of(&server.shared, &session.caller, space)
-                            .await
-                            .is_err()))
+        (caps::SIGNATURE_BINDING, core_ops::SESSION_RESUME) => {
+            let resume: rtk_proto::SessionResume = frame.open().ok()?;
+            resume.cursors.iter().map(|cursor| cursor.space).collect()
+        }
+        (caps::SIGNATURE_BINDING, core_ops::RECEIPTS) => {
+            let receipts: rtk_proto::Receipts = frame.open().ok()?;
+            let space = |receipt: rtk_proto::Signed<rtk_proto::Receipt>| match receipt
+                .statement
+                .subject()
             {
-                return Some(Lane::Space(space));
-            }
+                rtk_proto::ReceiptSubject::Message(message) => Some(message.space),
+                _ => None,
+            };
+            receipts.receipts.into_iter().filter_map(space).collect()
         }
-        None
-    }
+        (wire::AUTHORITY_CAP, wire::ops::IDENTITY_LOG) => {
+            let read: wire::IdentityLogRead = frame.open().ok()?;
+            if read.authority.is_none() && read.org.is_some_and(abroad) {
+                return Some(vec![Lane::Journal(read.principal)]);
+            }
+            spaces_of(frame)?
+        }
+        _ => spaces_of(frame)?,
+    };
+    (!spaces.is_empty()).then(|| spaces.into_iter().map(Lane::Space).collect())
 }
 
 /// A client receiving live answers on poll/events can leave a request with the
@@ -274,7 +287,7 @@ impl HttpLanes {
                     tokio::select! {
                         Some((frame, reply)) = rx.recv() => {
                             if session.ended(owner.shared.now()).is_some() {return;}
-                            let _ = reply.send(lanes.place(&owner, &session, frame).await);
+                            let _ = reply.send(lanes.place(&owner, &session, frame));
                         }
                         Some(answers) = lanes.answers(&owner, &session) => {
                             let Ok(answers) = answers else {

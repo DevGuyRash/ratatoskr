@@ -1194,6 +1194,20 @@ impl ConfigStore {
         .map_err(|e| Error::refused(rtk_types::HasOutcome::outcome(&e), "evidence worker"))?
     }
     pub async fn replace(&self, text: String) -> Result<rtk_api::dto::ConfigResult> {
+        self.update(move |_| DaemonConfig::from_toml(&text)).await
+    }
+
+    /// Save only the route verified by up, retaining concurrent configuration changes.
+    pub(crate) async fn select_broker(&self, endpoint: String) -> Result<()> {
+        self.update(move |config| config.clone().with_broker_endpoint(&endpoint))
+            .await
+            .map(drop)
+    }
+
+    async fn update(
+        &self,
+        change: impl FnOnce(&DaemonConfig) -> Result<DaemonConfig> + Send + 'static,
+    ) -> Result<rtk_api::dto::ConfigResult> {
         let this = self.clone();
         // The bounded pool owns an admitted write even if its HTTP caller disconnects. The
         // atomic rename is the commit point; a read after an uncertain reply resolves it.
@@ -1201,11 +1215,11 @@ impl ConfigStore {
             .clone()
             .submit(move || {
                 use std::io::Write;
-                let next = DaemonConfig::from_toml(&text)?;
-                let toml = next.to_toml()?;
                 let mut current = this.current.lock().map_err(|_| {
                     Error::refused(rtk_types::Outcome::Failed, "configuration lock")
                 })?;
+                let next = change(&current.config)?;
+                let toml = next.to_toml()?;
                 if next.consent() != current.config.consent() {
                     return Err(Error::denied(
                         "only the operator changes [consent], in the daemon.toml file (PRD §12.9)",

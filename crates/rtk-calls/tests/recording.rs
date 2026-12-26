@@ -67,7 +67,7 @@ fn two_places_can_record_more_than_sixty_four_senders_and_a_return() {
             _ => vec![u64::from(id - 1)],
         };
         assert_eq!(bytes.len(), ticks.len() * 1928);
-        for (chunk, tick) in bytes.chunks_exact(1928).zip(ticks) {
+        for (chunk, tick) in bytes.as_chunks::<1928>().0.iter().zip(ticks) {
             assert_eq!(chunk[..8], (tick * 960).to_le_bytes());
             assert_eq!(chunk[8..], [id, 0].repeat(960));
         }

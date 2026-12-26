@@ -295,6 +295,26 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
     crate::api::completed(
         operation,
         rtk_api::dto::DaemonStatus {
+            mirror_waits: {
+                #[cfg(feature = "notify")]
+                if context.state_dir.join("bridge-role/bridge.db").is_file() {
+                    crate::bridge_role::store(context)?
+                        .mirror_waits()
+                        .await
+                        .map_err(domain)?
+                        .into_iter()
+                        .map(|(registration, since, outcome)| rtk_api::dto::MirrorWait {
+                            registration,
+                            since,
+                            outcome,
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+                #[cfg(not(feature = "notify"))]
+                Vec::new()
+            },
             reply_review: match &context.endpoint {
                 Some(endpoint) => endpoint.endpoint().reply_review().await.map_err(domain)?,
                 None => None,

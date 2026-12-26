@@ -1436,6 +1436,9 @@ pub(crate) fn space_state_key() -> rtk_proto::DedupKey {
 pub(crate) struct SpaceState {
     /// The next sequence number (mirrors the store's own counter; checked on every append).
     pub(crate) next_seq: rtk_types::Seq,
+    /// Sequence of the last wake checkpoint, changed atomically with its contents.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) wake_seq: Option<rtk_types::Seq>,
     /// The space's current MLS epoch.
     pub(crate) epoch: u64,
     /// The roster version: bumped by every membership commit.
@@ -1478,6 +1481,8 @@ impl<'de> Deserialize<'de> for SpaceState {
             changes: crate::wire::compat::Newer<Option<AuthorityChanges>>,
             #[serde(default)]
             last_at: crate::wire::compat::Newer<Option<Timestamp>>,
+            #[serde(default)]
+            wake_seq: crate::wire::compat::Newer<Option<rtk_types::Seq>>,
         }
         let fields: Fields = crate::wire::compat::fields(deserializer)?;
         Ok(Self {
@@ -1488,6 +1493,7 @@ impl<'de> Deserialize<'de> for SpaceState {
             noticed_through: fields.noticed_through,
             changes: fields.changes.0,
             last_at: fields.last_at.0,
+            wake_seq: fields.wake_seq.0,
         })
     }
 }
@@ -1535,6 +1541,7 @@ impl Default for SpaceState {
             noticed_through: 0,
             changes: None,
             last_at: None,
+            wake_seq: None,
         }
     }
 }
@@ -1876,6 +1883,76 @@ async fn record_export<T: ApplyTxn>(
     Ok(())
 }
 
+/// A token can settle only a known, undecided attempt. Check while holding the
+/// append fence so two submissions cannot both observe an undecided attempt.
+pub(crate) async fn check_reconciliation<T: ApplyTxn>(
+    tx: &mut T,
+    record: &rtk_proto::ReconciliationRecord,
+    now: Timestamp,
+) -> Result<(), StoreError> {
+    let attempt = record.attempt_id.as_bytes();
+    let refused = || StoreError::Refused(Outcome::PolicyDenied);
+    let previous = tx
+        .get(reconciliation_key(record))
+        .await?
+        .map(|bytes| rtk_codec::from_slice::<rtk_proto::Resolution>(&bytes))
+        .transpose()
+        .map_err(store_invalid)?;
+    let original = tx
+        .get(state_key("attempt", attempt))
+        .await?
+        .map(|bytes| rtk_codec::from_slice::<AttemptSummary>(&bytes))
+        .transpose()
+        .map_err(store_invalid)?;
+    if let Some(original) = &original
+        && (original.request != record.request_id || original.effect_id != record.effect_id)
+    {
+        return Err(refused());
+    }
+    if let Some(proof) = &record.ceremony {
+        if proof.previous != previous || now >= proof.expiry {
+            return Err(StoreError::Refused(Outcome::PolicyInputStale));
+        }
+        let used = state_key(
+            "reconciliation-confirmation",
+            &store_encode(&proof.confirmation)?,
+        );
+        if tx.get(used).await?.is_some() {
+            return Err(refused());
+        }
+        return Ok(());
+    }
+    if original.is_none()
+        || previous.is_some()
+        || tx.get(evidence_gap_id(record.request_id)).await?.is_some()
+        || tx
+            .get(state_key(
+                "reconciliation-ended",
+                record.request_id.as_bytes(),
+            ))
+            .await?
+            .is_some()
+    {
+        return Err(refused());
+    }
+    if let Some(bytes) = tx.get(state_key("outcome", attempt)).await? {
+        let (status, _): (rtk_proto::OutcomeStatus, Option<rtk_types::Seq>) =
+            rtk_codec::from_slice(&bytes).map_err(store_invalid)?;
+        if status != rtk_proto::OutcomeStatus::Unknown {
+            return Err(refused());
+        }
+    }
+    Ok(())
+}
+
+fn reconciliation_key(record: &rtk_proto::ReconciliationRecord) -> rtk_proto::DedupKey {
+    if record.attempt_id == rtk_types::AttemptId::from_bytes([0; 16]) {
+        state_key("reconciliation-whole", record.request_id.as_bytes())
+    } else {
+        state_key("reconciliation", record.attempt_id.as_bytes())
+    }
+}
+
 /// The evidence apply handler: record broker-visible attempt metadata, outcomes, reconciler
 /// resolutions (which clear an evidence-gap mark) and approval consumptions.
 fn apply_evidence<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> ApplyFuture<'a> {
@@ -1939,8 +2016,27 @@ fn apply_evidence<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> Ap
             }
             EvidenceEvent::Reconciliation(resolution) => {
                 let record = &resolution.statement;
+                if let Some(proof) = &record.ceremony {
+                    tx.put(
+                        state_key(
+                            "reconciliation-confirmation",
+                            &store_encode(&proof.confirmation)?,
+                        ),
+                        Vec::new(),
+                    )
+                    .await?;
+                }
+                if record.resolution != rtk_proto::Resolution::ConfirmedNotDone
+                    || record.attempt_id == rtk_types::AttemptId::from_bytes([0; 16])
+                {
+                    tx.put(
+                        state_key("reconciliation-ended", record.request_id.as_bytes()),
+                        Vec::new(),
+                    )
+                    .await?;
+                }
                 tx.put(
-                    state_key("reconciliation", record.attempt_id.as_bytes()),
+                    reconciliation_key(record),
                     store_encode(&record.resolution)?,
                 )
                 .await?;

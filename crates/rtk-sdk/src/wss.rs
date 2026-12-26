@@ -18,6 +18,7 @@ pub const EXPORTER_LABEL: &[u8] = b"EXPORTER-ratatoskr-session";
 /// A broker transport, preferring a binary WebSocket.
 pub struct WssTransport {
     binding: Binding,
+    unclosed: Option<Previous>,
     max_frame_len: usize,
 }
 
@@ -38,6 +39,12 @@ impl FrameTransport for WssTransport {
             Binding::Socket(socket) => socket,
             Binding::Https(http) => return http.send(frame).await,
         };
+        if let Some(previous) = &self.unclosed
+            && !frame.is::<rtk_proto::ClientHello>()
+        {
+            previous.require_expired()?;
+            self.unclosed = None;
+        }
         let bytes = if SessionBatch::is(&frame) {
             frame.body
         } else {
@@ -135,10 +142,17 @@ impl Connector for WssConnector {
     }
 
     async fn connect(&mut self) -> Result<(WssTransport, Option<[u8; 32]>)> {
-        if let Some(previous) = &self.previous {
-            previous.close(&self.network, self.limits).await?;
-            self.previous = None;
-        }
+        // If the HTTP route disappeared, allow a WSS hello, but gate proof
+        // on the previous session's expiry. A failed hello retains cleanup.
+        let unclosed = match &self.previous {
+            Some(previous) if previous.close(&self.network, self.limits).await.is_err() => {
+                Some(previous.clone())
+            }
+            _ => {
+                self.previous = None;
+                None
+            }
+        };
         let mut exporter = [0u8; 32];
         let binding = match self
             .network
@@ -154,7 +168,8 @@ impl Connector for WssConnector {
                 Binding::Socket(Box::new(socket))
             }
             Err(error)
-                if error.first_byte_written
+                if unclosed.is_none()
+                    && error.first_byte_written
                     && matches!(
                         error.kind,
                         rtk_net::ErrorKind::Transport | rtk_net::ErrorKind::Deadline
@@ -175,6 +190,7 @@ impl Connector for WssConnector {
         Ok((
             WssTransport {
                 binding,
+                unclosed,
                 max_frame_len: self.limits.response_bytes,
             },
             Some(exporter),

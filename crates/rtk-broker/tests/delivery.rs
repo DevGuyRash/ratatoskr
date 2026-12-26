@@ -42,6 +42,159 @@ on_both! {
     a_burst_past_the_fan_out_limit_gets_overloaded => fan_out_limit;
 }
 
+/// §15.1: a later publication to the same space waits for the held read.
+/// An independent actor must commit and deliver before we let the read go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_local_read_orders_only_its_space() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (broker, primary, _) = counting::start(&env, Start::default()).await;
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let slow = create_space(&mut owner).await;
+    let other = create_space(&mut owner).await;
+    let (fast, added) = space_with(&mut owner, &mut []).await;
+    let head = send_text(&mut owner, slow, 0, b"before")
+        .await
+        .annotation
+        .statement
+        .seq;
+    let (entered, release) = primary.hold_page(slow, Seq(head.0 + 1));
+    let read = owner.frame(&rtk_proto::CursorRead {
+        space: slow,
+        after: head,
+        max: 10,
+    });
+    let reading = owner.send_frames(vec![read]).await[0];
+    tokio::time::timeout(WAIT, entered).await.unwrap().unwrap();
+    // A two-space operation must wait for the second space too, and a
+    // subsequent request in its first space cannot overtake it.
+    let both = owner.frame(&SessionResume {
+        cursors: vec![
+            Cursor {
+                space: other,
+                after: Seq(0),
+            },
+            Cursor {
+                space: slow,
+                after: head,
+            },
+        ],
+    });
+    let probe = owner.frame(&rtk_proto::CursorRead {
+        space: other,
+        after: Seq(0),
+        max: 0,
+    });
+    let later = owner.frame(&message(&id, slow, 0, &Spec::text(), b"later"));
+    let queued = owner.send_frames(vec![both, probe, later]).await;
+    let accepted = send_text(&mut owner, fast, 1, b"independent").await;
+    assert_eq!(accepted.annotation.statement.seq, Seq(added + 1));
+    assert_eq!(
+        items(&mut owner, 1, WAIT).await[0].body().unwrap(),
+        b"independent"
+    );
+    for &corr in &queued {
+        rtk_testkit::assert_pending(owner.response(corr)).await;
+    }
+    release.send(()).unwrap();
+    let end: rtk_proto::CursorEnd = owner.response(reading).await.unwrap().open().unwrap();
+    assert_eq!((end.space, end.through), (slow, head));
+    owner
+        .response(queued[0])
+        .await
+        .unwrap()
+        .open::<Accepted>()
+        .unwrap();
+    let end: rtk_proto::CursorEnd = owner.response(queued[1]).await.unwrap().open().unwrap();
+    assert_eq!(end.space, other);
+    let sent: SendAccepted = owner.response(queued[2]).await.unwrap().open().unwrap();
+    assert_eq!(sent.annotation.statement.seq, Seq(head.0 + 1));
+    owner.close().await;
+    broker.stop().await;
+}
+
+/// The connection owns the delivery page too. Holding that page must
+/// neither stop a new send on the socket nor lose the page when it resumes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_catch_up_page_does_not_block_the_socket() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (broker, primary, _) = counting::start(&env, Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let slow = create_space(&mut owner).await;
+    let fast = create_space(&mut owner).await;
+    let first = send_text(&mut owner, slow, 0, b"catch up").await;
+    let (entered, release) = primary.hold_page(slow, Seq(1));
+    resume(&mut owner, slow, 0).await;
+    tokio::time::timeout(WAIT, entered).await.unwrap().unwrap();
+    let sent = send_text(&mut owner, fast, 0, b"while reading").await;
+    assert_eq!(sent.annotation.statement.space, fast);
+    release.send(()).unwrap();
+    let got = items_through(&mut owner, first.annotation.statement.seq.0, WAIT).await;
+    assert_eq!(got.last().unwrap().body().unwrap(), b"catch up");
+    owner.close().await;
+    broker.stop().await;
+}
+
+/// A plain server supports the same live opt-in as a federating one.
+/// Hold the actor at its authority append, with both sends in the same POST.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_local_actor_does_not_block_a_live_https_batch() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (broker, primary, _) = counting::start(&env, Start::default()).await;
+    let id = env.org.identity();
+    let mut client = Https::new(broker.addr, &env.ca);
+    client.establish(&id).await.unwrap();
+    let [slow, fast] = [(); 2].map(|_| rtk_types::SpaceId::from_bytes(random16()));
+    let create = |space| rtk_broker::wire::SpaceCreate {
+        space,
+        epoch: 0,
+        policy: rtk_broker::SpacePolicy::new_private(id.principal),
+    };
+    let send = |space, body: &[u8]| message(&id, space, 0, &Spec::text(), body);
+    let setup = client
+        .frames(vec![
+            Frame::wrap(1, &create(slow)).unwrap(),
+            Frame::wrap(2, &create(fast)).unwrap(),
+            Frame::wrap(3, &send(slow, b"before")).unwrap(),
+        ])
+        .await;
+    let first: SendAccepted = setup[2].open().unwrap();
+    let (entered, release) = primary.hold_next_authority_append(slow);
+    let requests = vec![
+        Frame::wrap(4, &burn_of(&id, slow, &first)).unwrap(),
+        Frame::wrap(5, &send(slow, b"later")).unwrap(),
+        Frame::wrap(6, &send(fast, b"independent")).unwrap(),
+    ];
+    let body = rtk_codec::to_vec(&requests).unwrap();
+    tokio::time::timeout(WAIT, async {
+        let reply = client.authed("POST", "/v1/frames?live=1", body).await;
+        assert_eq!(reply.status, 200);
+        assert!(
+            rtk_codec::from_slice::<Vec<Frame>>(&reply.body)
+                .unwrap()
+                .is_empty()
+        );
+        entered.await.unwrap();
+        let early = client.poll(5000).await;
+        assert_eq!(early.len(), 1);
+        assert_eq!(early[0].corr, 6);
+        let sent: SendAccepted = early[0].open().unwrap();
+        assert_eq!(sent.annotation.statement.space, fast);
+        release.send(()).unwrap();
+        let mut late = Vec::new();
+        while late.len() < 2 {
+            late.extend(client.poll(500).await);
+        }
+        assert_eq!([late[0].corr, late[1].corr], [4, 5]);
+        late[0].open::<AuthorityAck>().unwrap();
+        let sent: SendAccepted = late[1].open().unwrap();
+        assert_eq!(sent.annotation.statement.space, slow);
+    })
+    .await
+    .expect("the other space can publish before the burn finishes");
+    broker.stop().await;
+}
+
 /// Bob is removed while he is away, and added again before he is back. He reads what was said up to
 /// his removal and learns of it, and nothing from between his stays; then the same session reads
 /// his new one. The other spaces he names beside it are not refused for it.

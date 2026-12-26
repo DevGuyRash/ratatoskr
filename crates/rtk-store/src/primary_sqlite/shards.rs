@@ -237,6 +237,7 @@ impl SqliteShardRouter {
             let database = Database::open_existing(&location, migrate)?;
             Ok::<_, StoreError>(SqlitePrimaryStore {
                 database,
+                reservations: Reservations::File(location.clone()),
                 path: Some(location),
                 weights: Arc::default(),
             })
@@ -535,7 +536,9 @@ impl SqlitePrimaryStore {
         // A fixed database lock order also covers concurrent moves in opposite directions.
         let source_lock = || {
             let target_for_check = target.clone();
+            let reservations = self.reservations.clone();
             self.database.isolated_session(Scope::Space(space), move |db| {
+                reservations.check(Scope::Space(space))?;
                 let prior: Option<(String, String)> = db.query_row("SELECT phase,target FROM space_moves WHERE space_id=?1", [space.as_bytes()], |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(sqlite_error)?;
                 if matches!(prior, Some((ref phase, ref recorded)) if phase == "retired" && recorded == &target_for_check) {
                     return Ok(());
@@ -544,9 +547,13 @@ impl SqlitePrimaryStore {
             })
         };
         let target_lock = || {
+            let reservations = destination.reservations.clone();
             destination
                 .database
-                .isolated_session(Scope::Space(space), |_| Ok(()))
+                .isolated_session(Scope::Space(space), move |_| {
+                    reservations.check(Scope::Space(space))?;
+                    reservations.check_restore_change()
+                })
         };
         let (mut locked, mut incoming) = if source < target {
             let locked = source_lock().await?;

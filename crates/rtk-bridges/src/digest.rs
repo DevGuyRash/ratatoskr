@@ -247,12 +247,17 @@ impl Registration {
     pub async fn finish_flight(&self, delivered: bool, now: Timestamp) -> Result<()> {
         let flight_key = key("notify-flight", &self.config.id)?;
         let digest_key = key("digest", &self.config.id)?;
+        let history_key = key("notify-delivered", &self.config.id)?;
         self.store
             .transaction(move |tx| {
                 let Some(flight) = get::<Option<Flight>>(tx, &flight_key)?.flatten() else {
                     return Ok(());
                 };
                 if delivered {
+                    let mut history: Vec<Timestamp> = get(tx, &history_key)?.unwrap_or_default();
+                    history.push(now);
+                    history.drain(..history.len().saturating_sub(128));
+                    put(tx, &history_key, &history)?;
                     let mut p: Pending = get(tx, &digest_key)?.unwrap_or_default();
                     p.items.retain(|a| !flight.ids.contains(&a.message));
                     p.since = (!p.items.is_empty()).then_some(now);
@@ -262,6 +267,15 @@ impl Registration {
             })
             .await
     }
+    /// The most recent acknowledged notices, recorded with release of the batch (§21.1).
+    pub async fn delivered_notices(&self) -> Result<Vec<Timestamp>> {
+        Ok(self
+            .store
+            .get(key("notify-delivered", &self.config.id)?)
+            .await?
+            .unwrap_or_default())
+    }
+
     pub async fn retry(&self) -> Result<Retry> {
         Ok(self
             .store

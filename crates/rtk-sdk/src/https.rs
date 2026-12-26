@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{
-    Arc, OnceLock,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicU64, Ordering},
 };
 use std::time::Duration;
@@ -19,6 +19,7 @@ use rtk_net::{Connection, Destination, HttpRequest, Limits, Network, SendProgres
 use rtk_proto::{
     Frame, HttpRequestProof, ProtoError, SessionClose, SessionId, Signed, TransportError,
 };
+use rtk_types::Timestamp;
 use tokio::sync::mpsc;
 
 use crate::{Endpoint, Result, SdkError, WssConnector, client::SessionBatch};
@@ -26,6 +27,9 @@ use crate::{Endpoint, Result, SdkError, WssConnector, client::SessionBatch};
 struct Auth {
     key: SigningKey,
     session: SessionId,
+    issued_at: Timestamp,
+    proof_expires: Timestamp,
+    ready_expires: OnceLock<Timestamp>,
     clock: Arc<dyn rtk_env::Clock>,
     nonce: AtomicU64,
 }
@@ -74,13 +78,17 @@ tokio::task_local! {
 pub(crate) async fn prove(
     endpoint: &Endpoint,
     key: &SigningKey,
-    session: SessionId,
+    challenge: &rtk_proto::BrokerChallenge,
+    proof_expires: Timestamp,
     transport: &mut impl rtk_proto::FrameTransport,
     frame: Frame,
 ) -> Result<(), TransportError> {
     let auth = Arc::new(Auth {
         key: key.clone(),
-        session,
+        session: challenge.session,
+        issued_at: challenge.issued_at,
+        proof_expires,
+        ready_expires: OnceLock::new(),
         clock: endpoint.clock(),
         nonce: AtomicU64::new(0),
     });
@@ -92,12 +100,38 @@ pub(crate) async fn prove(
 #[derive(Clone)]
 pub(crate) struct Previous {
     base: String,
-    auth: Arc<OnceLock<Arc<Auth>>>,
+    auth: Arc<Mutex<Option<Arc<Auth>>>>,
 }
 
 impl Previous {
+    fn auth(&self) -> Option<Arc<Auth>> {
+        self.auth.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// A WebSocket upgrade alone establishes no device session. Before sending
+    /// the device proof, use the fresh, verified broker challenge as the clock.
+    /// If ready was lost, the signed proof still caps the broker's lifetime.
+    pub(crate) fn require_expired(&self) -> Result<(), TransportError> {
+        let now = PROVING
+            .try_with(|auth| auth.issued_at)
+            .map_err(|_| TransportError::Closed)?;
+        let mut previous = self.auth.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(auth) = previous.as_ref() {
+            let expires = auth
+                .ready_expires
+                .get()
+                .copied()
+                .unwrap_or(auth.proof_expires);
+            if now < expires {
+                return Err(TransportError::Closed);
+            }
+        }
+        *previous = None;
+        Ok(())
+    }
+
     pub(crate) async fn close(&self, network: &Network, limits: Limits) -> Result<()> {
-        let Some(auth) = self.auth.get() else {
+        let Some(auth) = self.auth() else {
             return Ok(());
         };
         let close = Frame::wrap(0, &SessionClose { reason: None })?;
@@ -150,7 +184,7 @@ impl Fallback {
         prove.export_keying_material(exporter, crate::EXPORTER_LABEL, None)?;
         let previous = Previous {
             base,
-            auth: Arc::new(OnceLock::new()),
+            auth: Arc::default(),
         };
         let probe = network.clone();
         let upgrade = Box::pin(async move {
@@ -193,13 +227,14 @@ impl Fallback {
             let auth = PROVING
                 .try_with(Arc::clone)
                 .map_err(|_| TransportError::Closed)?;
-            self.previous
-                .auth
-                .set(auth)
-                .map_err(|_| TransportError::Closed)?;
+            let mut slot = self.previous.auth.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_some() {
+                return Err(TransportError::Closed.into());
+            }
+            *slot = Some(auth);
         }
         let base = &self.previous.base;
-        let auth = self.previous.auth.get();
+        let auth = self.previous.auth();
         let response = if SessionBatch::is(&frame) {
             let signed = SessionBatch::open(&frame)?;
             let auth = auth.ok_or(TransportError::Closed)?;
@@ -242,7 +277,16 @@ impl Fallback {
             if reply.status != StatusCode::OK {
                 return Err(TransportError::Closed.into());
             }
-            vec![Frame::decode(&reply.body, self.limits.response_bytes)?]
+            let answer = Frame::decode(&reply.body, self.limits.response_bytes)?;
+            if let Some(auth) = auth
+                && let Ok(ready) = answer.open::<rtk_proto::SessionReady>()
+                && ready.session == auth.session
+            {
+                let _ = auth
+                    .ready_expires
+                    .set(ready.expires.min(auth.proof_expires));
+            }
+            vec![answer]
         };
         // Do not let a peer build an unbounded response queue while commands keep
         // winning select. Reconnecting resumes from the last applied cursor.
@@ -284,7 +328,7 @@ impl Live {
     fn new(network: Network, previous: Previous, limits: Limits) -> Self {
         let (tx, frames) = mpsc::channel(1);
         let reader: BoxFuture<'static, Result<()>> = Box::pin(async move {
-            let auth = previous.auth.get().ok_or(TransportError::Closed)?;
+            let auth = previous.auth().ok_or(TransportError::Closed)?;
             let wait = (limits.absolute.as_millis() / 2).max(1);
             let path = format!("/v1/poll?wait_ms={wait}");
             loop {

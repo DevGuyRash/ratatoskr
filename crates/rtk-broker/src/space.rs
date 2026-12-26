@@ -43,8 +43,7 @@ use rtk_types::{
     OpClass, Outcome, PrincipalId, RequestId, Seq, SpaceId, Timestamp, WakeLevel,
 };
 use rtk_wake::{
-    WakeBudget, WakeBudgetLedger, WakeCoalescer, WakeCycleDetector, WakeGrantInput, WakeRequest,
-    grant_wake,
+    WakeBudgetLedger, WakeCoalescer, WakeCycleDetector, WakeGrantInput, WakeRequest, grant_wake,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
@@ -188,6 +187,10 @@ pub(crate) enum Command {
     Rights {
         caller: Caller,
         reply: oneshot::Sender<BrokerResult<BTreeSet<rtk_policy::Right>>>,
+    },
+    CurrentPolicy {
+        caller: Caller,
+        reply: oneshot::Sender<BrokerResult<crate::retention_policy::Current>>,
     },
     Receipts {
         caller: Caller,
@@ -554,6 +557,7 @@ fn refuse(command: Command, error: BrokerError) {
         Command::Subscribe { reply, .. } => drop(reply.send(Err(error))),
         Command::Member { reply, .. } => drop(reply.send(Err(error))),
         Command::GrantFence { reply, .. } => drop(reply.send(Err(error))),
+        Command::CurrentPolicy { reply, .. } => drop(reply.send(Err(error))),
         Command::Rights { reply, .. } => drop(reply.send(Err(error))),
         Command::Receipts { reply, .. } | Command::Denied { reply, .. } => {
             drop(reply.send(Err(error)));
@@ -587,6 +591,9 @@ struct RequestRecord {
 /// Evidence replay cannot roll back membership/policy progress already restored from authority.
 pub(crate) fn merge_e1_state(current: Option<Vec<u8>>, restored: Vec<u8>) -> BrokerResult<Vec<u8>> {
     let mut restored: SpaceState = decode(&restored)?;
+    // E1 replay restores no wake checkpoint. Keep the version belonging
+    // to the actual primary, even when the evidence journal is ahead.
+    restored.wake_seq = None;
     if let Some(current) = current {
         let current: SpaceState = decode(&current)?;
         restored.next_seq = restored.next_seq.max(current.next_seq);
@@ -595,6 +602,7 @@ pub(crate) fn merge_e1_state(current: Option<Vec<u8>>, restored: Vec<u8>) -> Bro
         restored.policy_generation = restored.policy_generation.max(current.policy_generation);
         restored.noticed_through = restored.noticed_through.max(current.noticed_through);
         restored.last_at = restored.last_at.max(current.last_at);
+        restored.wake_seq = current.wake_seq;
         let latest = |changes: &AuthorityChanges| changes.last.0;
         restored.changes = [restored.changes, current.changes]
             .into_iter()
@@ -602,6 +610,12 @@ pub(crate) fn merge_e1_state(current: Option<Vec<u8>>, restored: Vec<u8>) -> Bro
             .max_by_key(latest);
     }
     encode(&restored)
+}
+
+#[derive(Default)]
+struct ClaimChange {
+    exhaustion: Option<(DeviceId, rtk_proto::Denial)>,
+    closed_external: Option<RequestId>,
 }
 
 /// A request's claim state under the space's fence (§14.2).
@@ -711,6 +725,32 @@ fn claim_key(request: RequestId) -> rtk_proto::DedupKey {
     state_key("claim", request.as_bytes())
 }
 
+/// Written atomically with a holder's removal. A card signed again with the
+/// same admission key cannot reopen intake (§13.9).
+fn withdrawn_key() -> rtk_proto::DedupKey {
+    state_key("withdrawn-admission-key", &[])
+}
+
+fn suspended(policy: &SpacePolicy, withdrawn: Option<Vec<u8>>) -> BrokerResult<bool> {
+    let Some(bytes) = withdrawn else {
+        return Ok(false);
+    };
+    let old: rtk_crypto::X25519Public = decode(&bytes)?;
+    Ok(policy
+        .card
+        .as_ref()
+        .and_then(|card| card.statement.admission_key.as_ref())
+        .is_none_or(|current| *current == old))
+}
+
+pub(crate) async fn admission_suspended(
+    primary: &impl PrimaryStore,
+    space: SpaceId,
+    policy: &SpacePolicy,
+) -> BrokerResult<bool> {
+    suspended(policy, primary.read_register(space, withdrawn_key()).await?)
+}
+
 fn join_pending_key(request: RequestId) -> rtk_proto::DedupKey {
     state_key("join-pending", request.as_bytes())
 }
@@ -733,6 +773,10 @@ fn join_pending_index_key() -> rtk_proto::DedupKey {
     state_key("join-pending-index", &[])
 }
 
+fn wake_history_key() -> rtk_proto::DedupKey {
+    state_key("wake-history-v1", &[])
+}
+
 fn grant_head_key() -> rtk_proto::DedupKey {
     state_key("grant-authority-head", &[])
 }
@@ -745,7 +789,7 @@ fn holder_device(lease: SequencerLease) -> DeviceId {
     DeviceId::from_bytes(id)
 }
 
-// A space has one writer. All targets of a send see the same tentative state,
+// The sequencing fence admits one writer at a time. All targets of a send see the same tentative state,
 // but only a committed message can cover a later wake (§11.5).
 struct PendingWakes {
     budgets: WakeBudgetLedger,
@@ -771,6 +815,11 @@ struct Actor<P, J> {
     budgets: WakeBudgetLedger,
     coalescer: WakeCoalescer,
     cycles: WakeCycleDetector,
+    // Separate from self.state: authority reloads can advance that without
+    // replacing these three cached machines.
+    cached_wake_seq: Option<Seq>,
+    wake_trace_started: bool,
+    unresolved: Option<(rtk_proto::DedupKey, Acceptance, PendingWakes)>,
     deposed: bool,
     /// The burns decided here, which no queued frame of a burned item gets past.
     burns: Arc<crate::hub::Burns>,
@@ -785,6 +834,20 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    fn restore_wakes(
+        shared: &Shared<P, J>,
+        space: SpaceId,
+        history: rtk_wake::WakeHistory,
+    ) -> (WakeBudgetLedger, WakeCoalescer, WakeCycleDetector, bool) {
+        let input = crate::wake_trace::Start::new(space, &shared.limits, history);
+        let sink = shared.trace.get();
+        if let Some(sink) = sink {
+            input.record(sink.as_ref(), shared.now());
+        }
+        let (budgets, coalescer, cycles) = input.restore();
+        (budgets, coalescer, cycles, sink.is_some())
+    }
+
     /// Load a space: its policy from the applied authority journal, its roster and state under
     /// its fence. A space without a policy does not exist; it may still be created.
     async fn load(shared: Arc<Shared<P, J>>, space: SpaceId) -> BrokerResult<Self> {
@@ -813,7 +876,7 @@ where
                 return Err(BrokerError::refused(Outcome::Fenced));
             }
         }
-        let (state, roster) = if policy.is_some() {
+        let (state, roster, history) = if policy.is_some() {
             let mut tx = shared
                 .journals
                 .primary
@@ -832,10 +895,30 @@ where
                     .await?
                     .map(|bytes| decode::<Roster>(&bytes))
                     .transpose()?;
+            let history = rtk_store::ApplyTxn::get_sequenced(
+                &mut tx,
+                StateTable::Registers,
+                wake_history_key(),
+            )
+            .await?
+            .map(|bytes| decode::<rtk_wake::WakeHistory>(&bytes))
+            .transpose()?;
             drop(tx);
-            (state.unwrap_or_default(), roster.unwrap_or_default())
+            let state = state.unwrap_or_default();
+            if state.wake_seq.is_some() && history.is_none() {
+                return Err(BrokerError::Failed("missing wake checkpoint"));
+            }
+            (
+                state,
+                roster.unwrap_or_default(),
+                history.unwrap_or_default(),
+            )
         } else {
-            (SpaceState::default(), Roster::default())
+            (
+                SpaceState::default(),
+                Roster::default(),
+                rtk_wake::WakeHistory::default(),
+            )
         };
         let limits = shared.limits;
         let retention_next = retention::stored_deadline(&shared, space).await?;
@@ -853,22 +936,8 @@ where
             fanout_rx,
             drained.clone(),
         ));
-        let window = DurationMs::from_millis(limits.wake_budget_window_ms);
-        if let Some(sink) = shared.trace.get() {
-            let input = crate::wake_trace::Start {
-                space,
-                sender: limits.wake_sender_budget,
-                recipient: limits.wake_recipient_budget,
-                window,
-                coalesce: DurationMs::from_millis(limits.wake_window_ms),
-            };
-            sink.record(rtk_env::TraceRecord::new(
-                "runtime.wake.start",
-                rtk_codec::to_vec(&input).unwrap_or_default(),
-                rtk_codec::to_vec(&()).unwrap_or_default(),
-                shared.now(),
-            ));
-        }
+        let (budgets, coalescer, cycles, wake_trace_started) =
+            Self::restore_wakes(&shared, space, history);
         let mut actor = Self {
             command_session: None,
             space,
@@ -889,12 +958,12 @@ where
             consumed: 0,
             fanout,
             subscribers: 0,
-            budgets: WakeBudgetLedger::new(
-                WakeBudget::new(limits.wake_sender_budget, window),
-                WakeBudget::new(limits.wake_recipient_budget, window),
-            ),
-            coalescer: WakeCoalescer::new(DurationMs::from_millis(limits.wake_window_ms)),
-            cycles: WakeCycleDetector::default(),
+            budgets,
+            coalescer,
+            cycles,
+            cached_wake_seq: state.wake_seq,
+            wake_trace_started,
+            unresolved: None,
             deposed: false,
             burns: Arc::default(),
             retention_next,
@@ -1167,6 +1236,7 @@ where
             | Command::Subscribe { caller, .. }
             | Command::Member { caller, .. }
             | Command::GrantFence { caller, .. }
+            | Command::CurrentPolicy { caller, .. }
             | Command::Rights { caller, .. }
             | Command::Receipts { caller, .. }
             | Command::Denied { caller, .. }
@@ -1414,6 +1484,16 @@ where
                 let result = self.grant_fence(caller, applied).await;
                 let _ = reply.send(self.fenced(result).await);
             }
+            Command::CurrentPolicy { caller, reply } => {
+                let current = self
+                    .member(&caller)
+                    .map(|_| crate::retention_policy::Current {
+                        space: self.space,
+                        policy: self.policy.clone(),
+                        retention: self.retention_policy.map(|(_, class)| class),
+                    });
+                let _ = reply.send(current);
+            }
             Command::Rights { caller, reply } => {
                 // In a closed space what is there can be read and burned, and what was under way
                 // settled. No other right is of use: no link, gateway or hook of it is created
@@ -1542,16 +1622,27 @@ where
                         .suppresses(rtk_proto::CardSubject::Space(self.space))
                     && self.closure.is_none()
                 {
-                    self.policy
-                        .card
-                        .as_ref()
-                        .ok_or_else(BrokerError::not_found)
-                        .and_then(|card| {
-                            Ok(Accepted {
-                                seq: None,
-                                data: Some(encode(card)?),
-                            })
-                        })
+                    match admission_suspended(
+                        &self.shared.journals.primary,
+                        self.space,
+                        &self.policy,
+                    )
+                    .await
+                    {
+                        Err(error) => Err(error),
+                        Ok(true) => Err(BrokerError::not_found()),
+                        Ok(false) => self
+                            .policy
+                            .card
+                            .as_ref()
+                            .ok_or_else(BrokerError::not_found)
+                            .and_then(|card| {
+                                Ok(Accepted {
+                                    seq: None,
+                                    data: Some(encode(card)?),
+                                })
+                            }),
+                    }
                 } else {
                     Err(BrokerError::not_found())
                 };
@@ -1739,10 +1830,26 @@ where
     /// Re-read the space's state under the fence and reload what changed underneath this actor
     /// (another holder of the same lease serializes behind the same lock, INV-STO-9).
     async fn sync(&mut self, txn: &mut P::Txn) -> BrokerResult<SpaceState> {
+        self.resolve_wakes(txn).await?;
         let state: SpaceState = match txn.get(StateTable::Registers, space_state_key()).await? {
             Some(bytes) => decode(&bytes)?,
             None => return Err(BrokerError::not_found()),
         };
+        // Every checkpoint advances wake_seq in the same transaction. The
+        // already fenced space-state read validates the cache on local sends.
+        if state.wake_seq != self.cached_wake_seq {
+            let bytes = txn
+                .get(StateTable::Registers, wake_history_key())
+                .await?
+                .ok_or(BrokerError::Failed("missing wake checkpoint"))?;
+            (
+                self.budgets,
+                self.coalescer,
+                self.cycles,
+                self.wake_trace_started,
+            ) = Self::restore_wakes(&self.shared, self.space, decode(&bytes)?);
+            self.cached_wake_seq = state.wake_seq;
+        }
         if state.roster_version != self.state.roster_version {
             self.roster = match txn.get(StateTable::Registers, roster_key()).await? {
                 Some(bytes) => decode(&bytes)?,
@@ -1921,6 +2028,7 @@ where
             noticed_through: 0,
             changes: None,
             last_at: None,
+            wake_seq: None,
         });
         let mut roster = match txn.get(StateTable::Registers, roster_key()).await? {
             Some(bytes) => decode::<Roster>(&bytes)?,
@@ -2157,13 +2265,16 @@ where
             self.check_request(&mut txn, &caller, &header, &role_rights, now, proven_parent)
                 .await?;
         }
-        let exhaustion = if let Some(change) = header.claimed_state_change
+        let ClaimChange {
+            exhaustion,
+            closed_external,
+        } = if let Some(change) = header.claimed_state_change
             && !closing
         {
             self.apply_claim(&mut txn, &caller, &header, change, now)
                 .await?
         } else {
-            None
+            ClaimChange::default()
         };
         if self
             .track_request(
@@ -2258,6 +2369,9 @@ where
             crate::posts::sequenced(&mut txn, message, body).await?;
         }
         next.next_seq = Seq(acceptance.seq.0 + 1);
+        if pending_wakes.is_some() {
+            next.wake_seq = Some(acceptance.seq);
+        }
         if header.op_class == OpClass::Control
             && self.guest(caller.principal).is_none()
             && self.policy.may_change_authority(caller.principal)
@@ -2290,6 +2404,16 @@ where
             )
             .await?;
         }
+        if let Some(pending) = &pending_wakes {
+            let history = rtk_wake::WakeHistory::capture(
+                &pending.budgets,
+                &pending.coalescer,
+                &pending.cycles,
+                now,
+            );
+            txn.put(StateTable::Registers, wake_history_key(), encode(&history)?)
+                .await?;
+        }
         txn.put_dedup(dedup, encode(&acceptance)?).await?;
         self.queue_pointers(&mut txn, &record, acceptance.seq, caller.device)
             .await?;
@@ -2297,6 +2421,23 @@ where
         rtk_env::failpoint!("broker.before_send_commit")
             .map_err(|_| BrokerError::refused(Outcome::Failed))?;
         if let Err(error) = txn.commit().await {
+            if matches!(error, rtk_store::StoreError::CommitUnknown) {
+                let has_pending = pending_wakes.is_some();
+                self.unresolved = pending_wakes.map(|pending| (dedup, acceptance, pending));
+                if self.unresolved.is_some()
+                    && let Ok(mut probe) =
+                        shared.journals.primary.sequenced(self.space, lease).await
+                {
+                    // If the store is still unavailable, sync retries under the
+                    // next writer's fence before making another decision.
+                    let _ = self.resolve_wakes(&mut probe).await;
+                }
+                // Non-wake sends have no pending state. A failed probe gets
+                // another notification when the next fenced read resolves it.
+                if self.unresolved.is_some() || !has_pending {
+                    let _ = self.fanout.send(Fanout::CatchUp).await;
+                }
+            }
             // An ambiguous commit may already have persisted an earlier deadline. If
             // recovery also fails, force a scan rather than retaining the stale cache.
             self.retention_next = Some(now);
@@ -2307,14 +2448,12 @@ where
             return Err(error.into());
         }
         if let Some(pending) = pending_wakes {
-            self.budgets = pending.budgets;
-            self.coalescer = pending.coalescer;
-            self.cycles = pending.cycles;
-            if let Some(sink) = self.shared.trace.get() {
-                for record in pending.records {
-                    sink.record(record);
-                }
-            }
+            self.install_wakes(acceptance.seq, pending);
+        }
+        if let Some(request) = closed_external {
+            // The closure is already durable. Failure here only makes restore more
+            // conservative, and cannot turn an accepted message into a refusal.
+            let _ = self.observe_closure(lease, request).await;
         }
         if let Some((sender, denial)) = exhaustion {
             self.shared.hub.send(sender, &Frame::wrap(0, &denial)?);
@@ -2324,8 +2463,12 @@ where
             self.closure = closure;
             self.list();
         }
-        rtk_env::failpoint!("broker.after_send_commit")
-            .map_err(|_| BrokerError::refused(Outcome::OutcomeUnknown { reason: None }))?;
+        if rtk_env::failpoint!("broker.after_send_commit").is_err() {
+            let _ = self.fanout.send(Fanout::CatchUp).await;
+            return Err(BrokerError::refused(Outcome::OutcomeUnknown {
+                reason: None,
+            }));
+        }
         self.state = next;
         // The audit driver replays this durable header (or its burn proof) by stable
         // source identity. Its separate storage cannot turn an accepted send into a failure.
@@ -2853,7 +2996,7 @@ where
         header: &rtk_proto::PublicHeader,
         change: StateChange,
         now: Timestamp,
-    ) -> BrokerResult<Option<(DeviceId, rtk_proto::Denial)>> {
+    ) -> BrokerResult<ClaimChange> {
         let request = header.subject_request();
         let Some(request_record) = txn
             .get(StateTable::Registers, request_key(request))
@@ -2984,7 +3127,7 @@ where
                     ClaimState::Held(claim)
                         if claim.accepts(caller.device, header.claim_generation, now) =>
                     {
-                        Ok(None)
+                        Ok(ClaimChange::default())
                     }
                     _ => Err(BrokerError::refused(Outcome::Fenced)),
                 };
@@ -3001,7 +3144,7 @@ where
             | StateChange::Dispute
             | StateChange::ResolveDispute
             | StateChange::CloseSpace => {
-                return Ok(None);
+                return Ok(ClaimChange::default());
             }
         }
         record.last_generation = coordinator.next_generation();
@@ -3031,25 +3174,6 @@ where
         txn.put(StateTable::Registers, claim_key(request), encode(&record)?)
             .await?;
         let effect_class = request_record.effect_class.unwrap_or(EffectClass::E1);
-        // Journal appends take this same fence. A strictly later witnessed
-        // position proves the request was already closed. Without an observation
-        // leave it uncertain rather than making closure depend on journal uptime.
-        if closed
-            && effect_class != EffectClass::E1
-            && let Ok(head) = self
-                .shared
-                .journals
-                .evidence
-                .head(Scope::Space(self.space))
-                .await
-        {
-            txn.put(
-                StateTable::Registers,
-                rtk_store::closed_after_id(request),
-                head.position.to_be_bytes().to_vec(),
-            )
-            .await?;
-        }
         let executor = record.claim.map_or(caller.device, |claim| claim.holder);
         let executor_key = self
             .roster
@@ -3074,7 +3198,27 @@ where
             closed_at: record.closed_at,
         })
         .await?;
-        Ok(report)
+        Ok(ClaimChange {
+            exhaustion: report,
+            closed_external: (closed && effect_class != EffectClass::E1).then_some(request),
+        })
+    }
+
+    /// A strictly later witnessed position proves this request was already closed.
+    /// Observe *after* closure, outside the shard writer. An intervening append can
+    /// only move the boundary later. A crash before the marker leaves a possible gap.
+    async fn observe_closure(&self, lease: SequencerLease, request: RequestId) -> BrokerResult<()> {
+        let journals = &self.shared.journals;
+        let head = journals.evidence.head(Scope::Space(self.space)).await?;
+        let mut txn = journals.primary.sequenced(self.space, lease).await?;
+        txn.put(
+            StateTable::Registers,
+            rtk_store::closed_after_id(request),
+            head.position.to_be_bytes().to_vec(),
+        )
+        .await?;
+        txn.commit().await?;
+        Ok(())
     }
 
     /// A request addressed to principals that opted into a broker-enforced dispatch filter is
@@ -3154,6 +3298,54 @@ where
             .map_err(BrokerError::from)
     }
 
+    fn install_wakes(&mut self, seq: Seq, pending: PendingWakes) {
+        // A sink attached after actor load needs the state *before* its first
+        // committed grant, including any earlier unobserved wakes.
+        if !self.wake_trace_started
+            && let Some(first) = pending.records.first()
+            && let Some(sink) = self.shared.trace.get()
+        {
+            let history = rtk_wake::WakeHistory::capture(
+                &self.budgets,
+                &self.coalescer,
+                &self.cycles,
+                first.at,
+            );
+            crate::wake_trace::Start::new(self.space, &self.shared.limits, history)
+                .record(sink.as_ref(), first.at);
+            self.wake_trace_started = true;
+        }
+        self.cached_wake_seq = Some(seq);
+        self.budgets = pending.budgets;
+        self.coalescer = pending.coalescer;
+        self.cycles = pending.cycles;
+        if let Some(sink) = self.shared.trace.get() {
+            for record in pending.records {
+                sink.record(record);
+            }
+        }
+    }
+
+    async fn resolve_wakes(&mut self, txn: &mut P::Txn) -> BrokerResult<()> {
+        if let Some((key, expected, _)) = &self.unresolved {
+            let stored = txn
+                .get_dedup(*key)
+                .await?
+                .map(|bytes| decode::<Acceptance>(&bytes))
+                .transpose()?;
+            let committed = stored.as_ref() == Some(expected);
+            if let Some((_, acceptance, pending)) = self.unresolved.take()
+                && committed
+            {
+                self.install_wakes(acceptance.seq, pending);
+                // Cursor delivery uses only committed records, and skips items
+                // already delivered to a live session.
+                let _ = self.fanout.send(Fanout::CatchUp).await;
+            }
+        }
+        Ok(())
+    }
+
     /// Compute each woken principal's grant (§11.2) from the sender's role rights, wake budgets,
     /// coalescing, the loop detector and any broker-enforced consent ceiling. The grant goes in
     /// each recipient's annotation; the sender's receipt names the reduction, never the rule.
@@ -3185,6 +3377,9 @@ where
                 None,
             ));
         }
+        // Attachment can race the awaits below. Observe all targets of this
+        // send together or begin with the next send.
+        let tracing = self.shared.trace.get().is_some();
         let mut pending = PendingWakes {
             budgets: self.budgets.clone(),
             coalescer: self.coalescer.clone(),
@@ -3241,7 +3436,7 @@ where
                 message_seq: Some(next_seq),
                 cycles: &pending.cycles,
             })?;
-            if self.shared.trace.get().is_some() {
+            if tracing {
                 let input = crate::wake_trace::Grant {
                     space: self.space,
                     sender: caller.principal,
@@ -3909,6 +4104,21 @@ where
                     Some(crate::wire::JournalAdmission::Admitted(Box::new(receipt)));
             }
         }
+        if let Some(public) = self
+            .policy
+            .card
+            .as_ref()
+            .and_then(|card| card.statement.admission_key.as_ref())
+            && removed.difference(&added).any(|device| {
+                self.roster.members.get(device).is_some_and(|member| {
+                    let held = self.rights_of(member.principal);
+                    holds(&held, rights::ADMIT) || holds(&held, rights::INVITE)
+                })
+            })
+        {
+            txn.put(StateTable::Registers, withdrawn_key(), encode(public)?)
+                .await?;
+        }
         txn.put(StateTable::Registers, roster_key(), encode(&roster)?)
             .await?;
         for device in &removed {
@@ -4213,6 +4423,35 @@ where
                 Some(bytes) => decode(&bytes)?,
                 None => Default::default(),
             };
+        // Bind the saved result to the owner and every field of the original question.
+        // Store only positions in its ordered participant set. A burn removes the presence
+        // row, so the saved positions can no longer answer a question about that message.
+        let decision_key = |owner: PrincipalId, watch: &crate::quorum::QuorumWatch| {
+            encode(&(owner, watch)).map(|bytes| state_key("quorum-decision", &bytes))
+        };
+        if now >= asked.deadline
+            && !presence.watches.contains_key(&asked.id)
+            && !presence.watches.is_empty()
+            && let Some(bytes) = txn
+                .get(
+                    StateTable::Registers,
+                    decision_key(caller.principal, &asked)?,
+                )
+                .await?
+        {
+            let (decision, counted): (_, Vec<bool>) = decode(&bytes)?;
+            return Ok(crate::quorum::QuorumState {
+                space: self.space,
+                id: asked.id,
+                decision,
+                arrived: asked
+                    .participants
+                    .iter()
+                    .zip(counted)
+                    .filter_map(|(p, yes)| yes.then_some(*p))
+                    .collect(),
+            });
+        }
         if let Some(watch) = presence.watches.get(&asked.id) {
             if watch.owner != caller.principal || watch.asked != asked {
                 return Err(BrokerError::refused(Outcome::CasConflict));
@@ -4223,7 +4462,21 @@ where
             {
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
-            if !presence.has_room(caller.principal, now) {
+            for (watch, decision) in presence.retire(now) {
+                let counted: Vec<_> = watch
+                    .asked
+                    .participants
+                    .iter()
+                    .map(|p| watch.condition.arrived().contains(p))
+                    .collect();
+                txn.put(
+                    StateTable::Registers,
+                    decision_key(watch.owner, &watch.asked)?,
+                    encode(&(decision, counted))?,
+                )
+                .await?;
+            }
+            if !presence.has_room(caller.principal) {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
             let known = match &asked.target {
@@ -4253,6 +4506,16 @@ where
                 return Err(BrokerError::not_found());
             }
             presence.watch(caller.principal, asked.clone(), now)?;
+            // A new question already past its deadline has no history to preserve.
+            // Do not let backdated registrations generate unlimited retired records.
+            if now >= asked.deadline {
+                return Ok(crate::quorum::QuorumState {
+                    space: self.space,
+                    id: asked.id,
+                    decision: crate::quorum::QuorumDecision::ExpiredUnmet,
+                    arrived: BTreeSet::new(),
+                });
+            }
         }
         let watch = presence
             .watches
@@ -5270,6 +5533,24 @@ where
             if !value.asked_by(&caller) && !value.approved_by(&caller) {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
+            if value.asked_by(&caller)
+                && value.phase == JoinPhase::AwaitApproval
+                && value.sealed.is_empty()
+                && !value.readmission
+                && rtk_links::tickets::reservation_ended(
+                    &self.shared.journals.primary,
+                    self.space,
+                    request,
+                    now,
+                )
+                .await
+                .map_err(|error| BrokerError::from_outcome(&error))?
+            {
+                return Ok(Accepted {
+                    seq: None,
+                    data: Some(b"ratatoskr.join.declined".to_vec()),
+                });
+            }
             return Ok(Accepted {
                 seq: None,
                 data: value.responses.get(&caller.device).cloned(),
@@ -5419,7 +5700,12 @@ where
             return Err(BrokerError::refused(Outcome::CasConflict));
         }
         // A device the roster holds is `rejoining`; another device of a member asks like anybody.
-        if (!rejoining && self.policy.join_mode == rtk_proto::JoinMode::InviteOnly)
+        if (!rejoining
+            && (self.policy.join_mode == rtk_proto::JoinMode::InviteOnly
+                || suspended(
+                    &self.policy,
+                    txn.get(StateTable::Registers, withdrawn_key()).await?,
+                )?))
             || !if rejoining {
                 self.shared.limiter.allow_identity(
                     "readmission",
@@ -5718,6 +6004,7 @@ where
         // A new attempt needs the live claim under the fence: held by this executor, at this
         // generation, and unexpired (§10.3, §14.2). The store's claim mirror carries no expiry.
         let mut live_claim = None;
+        let mut reconciliation = None;
         let attempt_id = match &event {
             EvidenceEvent::Attempt(attempt) => {
                 let record = &attempt.record().statement;
@@ -5748,6 +6035,21 @@ where
                     None,
                     now,
                 )?;
+                if let Some(proof) = &resolution.statement.ceremony {
+                    let confirmer = self
+                        .roster
+                        .members
+                        .get(&proof.confirmation.statement.device)
+                        .filter(|entry| entry.principal == caller.principal)
+                        .ok_or_else(|| BrokerError::refused(Outcome::PolicyDenied))?;
+                    resolution
+                        .statement
+                        .verify_ceremony(self.space, &confirmer.key())
+                        .map_err(|_| BrokerError::refused(Outcome::PolicyDenied))?;
+                } else if shared.journals.mode() != crate::ServingMode::Serving {
+                    return Err(BrokerError::refused(Outcome::PolicyDenied));
+                }
+                reconciliation = Some(resolution.statement.clone());
                 shared
                     .journals
                     .admit_reconciler(self.space, lease, caller.device, caller.key)
@@ -5778,6 +6080,10 @@ where
             .commit_evidence(self.space, lease, &event, move |tx| {
                 Box::pin(async move {
                     validate()?;
+                    if let Some(record) = reconciliation {
+                        return crate::journal::check_reconciliation(tx, &record, clock.now())
+                            .await;
+                    }
                     let Some((request, generation)) = live_claim else {
                         return Ok(());
                     };
@@ -5815,7 +6121,22 @@ where
             rtk_store::AppendOutcome::Committed(head) => (head.position, false),
             rtk_store::AppendOutcome::Deduplicated(entry) => (entry.position(), true),
         };
+        let reconciliation = if matches!(&event, EvidenceEvent::Reconciliation(_)) {
+            Some(
+                Signed::sign(
+                    rtk_proto::ReconciliationCommit {
+                        space: self.space,
+                        event: event.dedup_key()?,
+                    },
+                    shared.keys.signing(),
+                )?
+                .signature,
+            )
+        } else {
+            None
+        };
         Ok(AttemptAck {
+            reconciliation,
             attempt_id,
             position,
             deduplicated,
@@ -6017,6 +6338,7 @@ where
 
 /// What the actor hands the fan-out.
 pub(crate) enum Fanout {
+    CatchUp,
     Item(Box<Committed>),
     Subscribe(Recipient, Subscriber),
     Unsubscribe(SessionId),
@@ -6048,6 +6370,9 @@ async fn fanout_task<P, J>(
     let mut subscribers: BTreeMap<SessionId, (Recipient, Subscriber)> = BTreeMap::new();
     while let Some(command) = rx.recv().await {
         match command {
+            Fanout::CatchUp => {
+                subscribers.retain(|_, (_, subscriber)| subscriber.cursor());
+            }
             Fanout::Subscribe(recipient, subscriber) => {
                 subscribers.insert(subscriber.session, (recipient, subscriber));
             }

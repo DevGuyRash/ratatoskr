@@ -900,8 +900,15 @@ impl Base {
             _ => ("team", "channel"),
         };
         let bridge_dir = tempfile::tempdir().unwrap();
+        let role = bridge_dir.path().join("bridge-role");
+        std::fs::create_dir(&role).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&role, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let store = BridgeStore::new(
-            rtk_store::EndpointStore::open(bridge_dir.path().join("bridge.db")).unwrap(),
+            rtk_store::EndpointStore::open(role.join("bridge.db")).unwrap(),
             pki.pool.clone(),
         );
         let bridge = Arc::new(Bridge::new(

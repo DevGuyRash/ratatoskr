@@ -352,9 +352,14 @@ where
 {
     fn handle(&self, request: ServiceRequest) -> crate::Pending<'_, Vec<Frame>> {
         Box::pin(async move {
-            let release = tokio::time::Instant::now() + std::time::Duration::from_millis(25);
-            let result = self.process(&request).await;
-            tokio::time::sleep_until(release).await;
+            let operation = self.process(&request);
+            let result = match request.frame.op.as_str() {
+                READ | INSPECT => crate::links::lookup_frame(operation, Outcome::NotFound).await,
+                POST | STANDING => {
+                    crate::links::lookup_frame(operation, Outcome::TargetUnavailable).await
+                }
+                _ => operation.await,
+            };
             match result {
                 Ok(frame) => vec![frame],
                 Err(error) => Frame::wrap(

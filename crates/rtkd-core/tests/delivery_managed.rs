@@ -92,6 +92,22 @@ async fn agent_tokens_cannot_administer_budgets_or_force_close_even_their_own_re
             .unwrap(),
         Outcome::PolicyDenied,
     );
+    outcome(
+        agent
+            .call::<ops::BudgetApply>(
+                &BudgetRequest {
+                    command: Rce::new(&BudgetCommand::ConfirmGenerationEnded {
+                        ledger: BudgetId([34; 16]),
+                        request,
+                    })
+                    .unwrap(),
+                },
+                Duration::from_secs(30),
+            )
+            .await
+            .unwrap(),
+        Outcome::PolicyDenied,
+    );
     // Uncontrolled spend is the agent's own unverified report, never budget configuration.
     let command = BudgetCommand::SelfReport {
         ledger: BudgetId([34; 16]),

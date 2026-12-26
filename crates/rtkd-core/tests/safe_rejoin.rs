@@ -305,3 +305,113 @@ async fn an_installation_that_does_not_open_says_what_is_in_the_way() {
         .await
         .unwrap();
 }
+
+/// A snapshot has neither the writer's outbox nor the revision made after it.
+/// The readmitted administrator can finish publication from the handed state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restored_administrator_publishes_another_devices_decision() {
+    use rtk_types::Discoverability::Unlisted;
+    let mut f = governance::Fixture::with_members(2).await;
+    let space = f.space;
+    let alice = f.members[0].clone();
+    let a = alice.sequencer().await.unwrap();
+    let bob = f.members.last().unwrap();
+    let grant = alice
+        .endpoint()
+        .extend_authority(
+            &a,
+            space,
+            bob.principal(),
+            [rtk_policy::Right::new("space:admin").unwrap()].into(),
+        )
+        .await
+        .unwrap();
+    let granted = a.wait_accepted(grant, governance::WAIT).await.unwrap();
+    eventually(async || {
+        (bob.endpoint().space_info(space).await.ok()?.cursor >= granted).then_some(())
+    })
+    .await;
+    let bob = f.members.pop().unwrap();
+    let dir = f.dirs[1].path();
+    let bob = restore::restore(bob, dir, &f.address, async |bob| {
+        let thread = bob.endpoint().space_info(space).await.unwrap().main_thread;
+        let sent = bob
+            .endpoint()
+            .send_text(space, thread, "after snapshot".into())
+            .await
+            .unwrap();
+        bob.sequencer()
+            .await
+            .unwrap()
+            .wait_accepted(sent, governance::WAIT)
+            .await
+            .unwrap();
+        let sdk = alice.endpoint();
+        let before = sdk.managed_policy(space).await.unwrap();
+        let (id, _) = sdk
+            .change_space_policy(
+                space,
+                before.generation,
+                rtk_sdk::space_management::PolicyChange {
+                    discoverability: Some(Unlisted),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let seq = a.wait_accepted(id, governance::WAIT).await.unwrap();
+        eventually(async || {
+            (bob.endpoint().space_info(space).await.ok()?.cursor >= seq).then_some(())
+        })
+        .await;
+        eventually(async || {
+            sdk.published_visibility_differs(space)
+                .await
+                .ok()?
+                .then_some(())
+        })
+        .await;
+    })
+    .await;
+    let owner = api::Api::start(f.dirs[0].path(), alice.clone()).await;
+    let restored = api::Api::start(dir, bob.clone()).await;
+    let owner_upkeep = tokio::spawn(owner.context().run_readmission());
+    let restored_upkeep = tokio::spawn(restored.context().run_readmission());
+    let b = bob.sequencer().await.unwrap();
+    eventually(async || {
+        let sdk = bob.endpoint();
+        if sdk.space_info(space).await.ok()?.state != SpaceState::Active
+            || sdk.managed_policy(space).await.ok()?.policy.discoverability != Unlisted
+        {
+            return None;
+        }
+        sdk.publish_finished_changes(&b).await.ok()?;
+        (!alice
+            .endpoint()
+            .published_visibility_differs(space)
+            .await
+            .ok()?)
+        .then_some(())
+    })
+    .await;
+    // Alice's own maintenance finds the same settings, and does not publish twice.
+    let read = rtk_broker::retention_policy::Read { space };
+    let published: rtk_broker::retention_policy::Current =
+        a.request(&read, governance::WAIT).await.unwrap();
+    assert_eq!(published.policy.visibility, Unlisted);
+    assert_eq!(
+        alice.endpoint().publish_finished_changes(&a).await.unwrap(),
+        0
+    );
+    let again: rtk_broker::retention_policy::Current =
+        a.request(&read, governance::WAIT).await.unwrap();
+    assert_eq!(again.policy.generation, published.policy.generation);
+    owner.context().lifecycle.shutdown.cancel();
+    restored.context().lifecycle.shutdown.cancel();
+    owner_upkeep.await.unwrap();
+    restored_upkeep.await.unwrap();
+    owner.close().await;
+    restored.close().await;
+    drop((a, b, bob, alice));
+    f.close().await;
+}

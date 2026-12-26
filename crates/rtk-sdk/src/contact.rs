@@ -473,7 +473,12 @@ fn open(
     bytes: &[u8],
     shown: Option<facts::KtProof>,
 ) -> Result<(DeviceId, X25519Public, JoinHandoff)> {
-    let sealed: SealedStep = rtk_codec::from_slice(bytes)?;
+    // A bundle can carry the complete card set. The network still bounds its own frames.
+    let limits = rtk_codec::Limits {
+        max_size: rtk_proto::MAX_BUNDLE_LEN,
+        ..Default::default()
+    };
+    let sealed: SealedStep = rtk_codec::from_slice_with_limits(bytes, limits)?;
     let Some(share) = sealed.shares.get(&ctx.inner.device) else {
         // Another device of this principal opens it, or nobody ever will.
         let mut other = false;
@@ -500,7 +505,7 @@ fn open(
             .map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
     ));
     let bytes = key.open(&AeadNonce(sealed.nonce), &aad, &sealed.body)?;
-    let mut step: Step = rtk_codec::from_slice(&bytes)?;
+    let mut step: Step = rtk_codec::from_slice_with_limits(&bytes, limits)?;
     if let Some(proof) = shown {
         step.card.principal.shown_by(proof);
     }
@@ -1689,12 +1694,19 @@ impl Endpoint {
                             .run(move |ctx| {
                                 let to = [(device, key)].into();
                                 let seq = welcome.commit.statement.seq;
+                                let portable = if welcome.stored.is_some() {
+                                    let full =
+                                        crate::identity_card::portable(ctx, welcome.clone())?;
+                                    Some(seal(ctx, id, recipient, &to, JoinHandoff::Welcome(full))?)
+                                } else {
+                                    None
+                                };
                                 let sealed =
                                     seal(ctx, id, recipient, &to, JoinHandoff::Welcome(welcome))?;
                                 ctx.tx.put(
                                     SEALED_WELCOME,
                                     &admitted_key(space, device),
-                                    &(seq, id, &sealed),
+                                    &(seq, id, portable.as_ref().unwrap_or(&sealed)),
                                 )?;
                                 Ok(sealed)
                             })

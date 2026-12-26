@@ -340,6 +340,10 @@ pub(crate) struct Session {
     _database: Database,
 }
 impl Session {
+    pub fn rollback(&mut self) {
+        self.sender.take();
+    }
+
     pub async fn call<T: Send + 'static>(
         &mut self,
         operation: impl FnOnce(&Connection) -> StoreResult<T> + Send + 'static,

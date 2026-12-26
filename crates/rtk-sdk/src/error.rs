@@ -79,6 +79,11 @@ pub enum SdkError {
     /// The high-risk rights of this device are withheld (§4.6): `policy-denied`, and why.
     #[error("policy-denied: {0}")]
     Withheld(Withheld),
+    /// A second local begin cannot acquire the same handling slot (§10.1).
+    #[error(
+        "Work on this request has already begun. Use `rtk handling get` with the same space and request to see its state."
+    )]
+    HandlingBegun,
     /// A server dated its own answer further from this device's clock than two clocks may differ:
     /// `policy-input-stale`, and why.
     #[error("policy-input-stale: {}", CLOCKS_APART)]
@@ -203,6 +208,7 @@ impl HasOutcome for SdkError {
             SdkError::SpaceIsPublic | SdkError::OrganizationTemplateUnavailable => {
                 Outcome::PolicyDenied
             }
+            SdkError::HandlingBegun => Outcome::CasConflict,
             SdkError::Withheld(_) => Outcome::PolicyDenied,
             SdkError::ClocksApart | SdkError::DatedAhead => Outcome::PolicyInputStale,
             SdkError::NotifyRefused(_) => Outcome::PolicyDenied,
@@ -218,7 +224,7 @@ impl HasOutcome for SdkError {
 
     fn explanation(&self) -> Option<String> {
         match self {
-            SdkError::OrganizationTemplateUnavailable => Some(self.to_string()),
+            SdkError::HandlingBegun | SdkError::OrganizationTemplateUnavailable => Some(self.to_string()),
             SdkError::ReplyStopped(_) => Some("Check reply_review in rtk daemon status with your controller. Return a result without reply_to if only the work needs closing.".into()),
             SdkError::Withheld(why) => Some(why.to_string()),
             SdkError::Store(error) => error.explanation(),

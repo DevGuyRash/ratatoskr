@@ -601,7 +601,7 @@ async fn receiver<G: Gate + 'static>(
 }
 
 /// The store every attachment of this bridge lives in, one per state directory.
-fn store(context: &DispatchContext) -> Result<BridgeStore> {
+pub(crate) fn store(context: &DispatchContext) -> Result<BridgeStore> {
     static STORES: std::sync::OnceLock<
         std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, BridgeStore>>,
     > = std::sync::OnceLock::new();

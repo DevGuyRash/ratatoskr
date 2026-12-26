@@ -8013,6 +8013,17 @@
           "additionalProperties": false,
           "description": "Plaintext attachment for endpoint encryption. The caller reads files and uploads bytes.",
           "properties": {
+            "expires_at": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Timestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Additional absolute deadline for a message attachment (§8.2)."
+            },
             "media_type": {
               "type": "string"
             },
@@ -14779,7 +14790,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.security.answer/2:request",
+      "$id": "urn:ratatoskr:cli.json.security.answer/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "description": "One question of the §20 table. The answer is `rtk_labels::SecurityAnswer`.",
       "oneOf": [
@@ -15123,6 +15134,17 @@
           "additionalProperties": false,
           "description": "Plaintext attachment for endpoint encryption. The caller reads files and uploads bytes.",
           "properties": {
+            "expires_at": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Timestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Additional absolute deadline for a message attachment (§8.2)."
+            },
             "media_type": {
               "type": "string"
             },
@@ -23373,6 +23395,17 @@
           "additionalProperties": false,
           "description": "Plaintext attachment for endpoint encryption. The caller reads files and uploads bytes.",
           "properties": {
+            "expires_at": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Timestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Additional absolute deadline for a message attachment (§8.2)."
+            },
             "media_type": {
               "type": "string"
             },
@@ -30913,7 +30946,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.burn/4:request",
+      "$id": "urn:ratatoskr:cli.json.burn/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Request burn with the canonical authorization; no deletion is claimed by this DTO.",

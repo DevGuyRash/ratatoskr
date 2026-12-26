@@ -31,6 +31,7 @@ fn frames_carry_typed_bodies_under_their_capability_and_operation() {
     let ack = Frame::wrap(
         8,
         &AttemptAck {
+            reconciliation: None,
             attempt_id: attempt(),
             position: 1,
             deduplicated: false,

@@ -696,6 +696,7 @@ impl EndpointRuntime {
             *runtime.monitor.lock().await = Some(crate::monitoring::Monitor::start(
                 runtime.endpoint.clone(),
                 config,
+                state_dir,
             )?);
         }
         Ok(runtime)
@@ -1051,6 +1052,11 @@ impl EndpointRuntime {
         if let Some(monitor) = self.monitor.lock().await.take() {
             monitor.shutdown().await;
         }
+    }
+
+    /// Stop background work and retire the remote session when the daemon exits.
+    pub async fn shutdown(&self) {
+        self.stop_monitoring().await;
         // The remote broker survives a daemon restart. Retire the live session
         // before dropping the driver, including on the socketless HTTPS binding.
         let client = self
@@ -1626,7 +1632,8 @@ impl EndpointRuntime {
                 addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
             }],
         };
-        let started = crate::monitoring::Monitor::start(self.endpoint.clone(), config)?;
+        let started =
+            crate::monitoring::Monitor::start(self.endpoint.clone(), config, &self.state_dir)?;
         started.observed().await;
         *monitor = Some(started);
         Ok(())
@@ -1682,6 +1689,7 @@ impl EndpointRuntime {
                 ca: Vec::new(),
                 internal_destinations: Vec::new(),
             },
+            None,
             provisioned_network(&destinations, roots, None)?,
         );
         // An unreachable witness must not keep the session from opening.
@@ -1881,18 +1889,24 @@ impl EndpointRuntime {
                 Some(child) => child.try_wait()?.is_none(),
                 None => true,
             };
+            if running && session.remote.is_none() {
+                return Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "an embedded broker is already running",
+                ));
+            }
             if running
                 && session
                     .remote
                     .as_ref()
-                    .is_none_or(|route| route.endpoint == endpoint)
+                    .is_some_and(|route| route.endpoint == endpoint)
             {
                 let connected = session
                     .client
                     .connected(std::time::Duration::from_secs(15))
                     .await;
                 // A sequencer on the LAN may have moved since this session found it (§5.1).
-                if connected.is_ok() || session.remote.is_none() || lan.is_none() {
+                if connected.is_ok() || lan.is_none() {
                     let context = crate::renewal::unanswered(&session.client);
                     return connected.map_err(|error| assembly(error, context));
                 }

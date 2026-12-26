@@ -2522,10 +2522,14 @@ async fn a_start_is_compared_with_a_server_whose_clock_is_a_little_ahead() {
             assert_eq!(error.outcome(), Outcome::PolicyInputStale);
             assert!(error.explanation().unwrap().contains("clocks"));
         }
+        let observed = Some((DurationMs::from_millis(300_001), true));
+        assert_eq!(endpoint.clock_difference(), observed);
         let replayed = compare([0; 32], ahead).await.unwrap_err();
+        assert_eq!(endpoint.clock_difference(), observed);
         assert_eq!(replayed.outcome(), Outcome::PolicyInputStale);
         assert_eq!(replayed.explanation(), None);
         assert_eq!(compare(challenge.nonce, ahead).await.unwrap(), state);
+        assert_eq!(endpoint.clock_difference(), None);
     }
 }
 

@@ -780,6 +780,106 @@ async fn summaries_are_readable_and_searchable_with_author_consent_and_burn_with
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owner_confirmation_survives_restart_and_only_releases_concurrency() {
+    use rtk_delivery::{
+        BudgetCommand as C, BudgetId, BudgetMode, BudgetView, CostInput, CredentialControl,
+        PriceTable,
+    };
+    async fn apply(daemon: &Daemon, command: C) -> BudgetView {
+        completed(
+            daemon
+                .call::<ops::BudgetApply>(&BudgetRequest {
+                    command: Rce::new(&command).unwrap(),
+                })
+                .await,
+        )
+        .decode()
+        .unwrap()
+    }
+    let mut daemon = Daemon::start_person().await;
+    let up = UpRequest {
+        broker: None,
+        display_name: None,
+    };
+    let space = completed(daemon.call::<ops::Up>(&up).await).solo.space;
+    let thread = completed(
+        daemon
+            .call::<ops::ThreadList>(&PageRequest {
+                space: Some(space),
+                cursor: None,
+                limit: 10,
+            })
+            .await,
+    )
+    .items[0]
+        .thread;
+    let first = request(&daemon, space, thread, 211).await.request;
+    let ledger = BudgetId([240; 16]);
+    apply(
+        &daemon,
+        C::Create {
+            ledger,
+            mode: BudgetMode::Strict,
+            control: CredentialControl::Controlled,
+            ceiling: 30,
+            concurrency: 1,
+        },
+    )
+    .await;
+    apply(
+        &daemon,
+        C::Prices {
+            ledger,
+            prices: PriceTable {
+                version: Generation(1),
+                input_price: 1,
+                output_price: 2,
+            },
+        },
+    )
+    .await;
+    let reserve = |request| C::Reserve {
+        ledger,
+        space,
+        request,
+        input: CostInput {
+            max_input: Some(4),
+            max_output: Some(3),
+            provider_output_cap: true,
+            tool_cost: Some(0),
+        },
+    };
+    apply(&daemon, reserve(first)).await;
+    apply(
+        &daemon,
+        C::Ambiguous {
+            ledger,
+            request: first,
+        },
+    )
+    .await;
+    let confirm = C::ConfirmGenerationEnded {
+        ledger,
+        request: first,
+    };
+    let receipt = apply(&daemon, confirm.clone())
+        .await
+        .generation_ended
+        .unwrap();
+    daemon.restart().await;
+    completed(daemon.call::<ops::Up>(&up).await);
+    let view = apply(&daemon, confirm).await;
+    assert_eq!(view.generation_ended, Some(receipt));
+    assert_eq!((view.settled, view.disputed, view.headroom), (10, 10, 20));
+    let second = request(&daemon, space, thread, 213).await.request;
+    let view = apply(&daemon, reserve(second)).await;
+    assert_eq!(
+        (view.reserved, view.settled, view.disputed, view.headroom),
+        (10, 10, 10, 10)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_budget_slices_survive_restart_and_uncontrolled_spend_has_no_finite_bound() {
     use rtk_delivery::{BudgetCommand as C, BudgetId, BudgetMode, BudgetView, CredentialControl};
     let mut daemon = Daemon::start().await;

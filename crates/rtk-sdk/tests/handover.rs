@@ -226,6 +226,7 @@ async fn dispatch_consent_refusal_is_not_a_fenced_decline() {
             &[
                 ConsentAction::Contact,
                 ConsentAction::Admission,
+                ConsentAction::Dispatch,
                 ConsentAction::Wake,
             ],
         )

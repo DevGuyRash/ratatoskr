@@ -1049,6 +1049,20 @@
       "AttachmentInfo": {
         "description": "Attachment metadata; content is read by message reference and index.",
         "properties": {
+          "erased": {
+            "description": "This endpoint has erased the key. No assertion about any other copy.",
+            "type": "boolean"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "index": {
             "format": "uint32",
             "maximum": 4294967295,
@@ -1080,6 +1094,17 @@
         "additionalProperties": false,
         "description": "Plaintext attachment for endpoint encryption. The caller reads files and uploads bytes.",
         "properties": {
+          "expires_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Additional absolute deadline for a message attachment (§8.2)."
+          },
           "media_type": {
             "type": "string"
           },
@@ -2677,6 +2702,17 @@
       },
       "BurnAnswer": {
         "properties": {
+          "disclosures": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DisclosureAnswer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The message's disclosure ledger and the limits of deletion (§7.10, §8.10)."
+          },
           "evidence_lost": {
             "description": "The evidence that would go with the message, one line each.",
             "items": {
@@ -2806,6 +2842,17 @@
               "$ref": "#/components/schemas/BurnCopyView"
             },
             "type": "array"
+          },
+          "disclosures": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DisclosureAnswer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The message's disclosure ledger and limits of deletion, when readable here."
           },
           "generation": {
             "$ref": "#/components/schemas/Generation"
@@ -7718,6 +7765,13 @@
       },
       "EvidenceResult": {
         "properties": {
+          "extension_runtimes": {
+            "description": "Derived separately from the signed manifest for the daemon's selected hosts.",
+            "items": {
+              "$ref": "#/components/schemas/ExtensionRuntimeEvidence"
+            },
+            "type": "array"
+          },
           "manifest": {
             "$ref": "#/components/schemas/EvidenceManifest",
             "description": "Native evidence owner model, including exact build/configuration and uncovered cases."
@@ -8780,6 +8834,25 @@
         "required": [
           "space",
           "namespace"
+        ],
+        "type": "object"
+      },
+      "ExtensionRuntimeEvidence": {
+        "properties": {
+          "capability": {
+            "type": "string"
+          },
+          "evidence": {
+            "type": "string"
+          },
+          "runtime": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "capability",
+          "runtime",
+          "evidence"
         ],
         "type": "object"
       },
@@ -29697,6 +29770,18 @@
               "Group"
             ],
             "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "ExtensionRuntime": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "ExtensionRuntime"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -41438,7 +41523,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.burn/4"
+                          "const": "cli.json.burn/5"
                         }
                       }
                     }
@@ -41463,7 +41548,7 @@
         },
         "summary": "Request an authorized burn without asserting third-party deletion.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.burn/4",
+        "x-rtk-json-capability": "cli.json.burn/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -70891,7 +70976,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.security.answer/2"
+                          "const": "cli.json.security.answer/3"
                         }
                       }
                     }
@@ -70916,7 +71001,7 @@
         },
         "summary": "Answer one security question of PRD §20 from the endpoint's real state: a typed decision, its normative wording and whatever could not be established.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.security.answer/2",
+        "x-rtk-json-capability": "cli.json.security.answer/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",

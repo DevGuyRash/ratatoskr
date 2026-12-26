@@ -530,11 +530,30 @@ async fn a_space_can_forbid_notify_even_when_the_recipient_allows_its_posture() 
 /// may happen in the space before the deadline, an hour away here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_quorum_wake_outlasts_a_busy_sequencer() {
+    poll_quorum(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_quorum_poll_honors_the_sequencers_fired_decision() {
+    poll_quorum(true).await;
+}
+
+async fn poll_quorum(late: bool) {
     use rtk_wake::QuorumDecision::{Fired, Pending};
-    let t = Team::new(Arc::new(SystemClock), 471).await;
+    let clock = ManualClock::new(SystemClock.now());
+    let time: Arc<dyn Clock> = if late {
+        Arc::new(clock.clone())
+    } else {
+        Arc::new(SystemClock)
+    };
+    let t = Team::new(time, 471).await;
     let message = t.alice_sends(text(t.space, t.thread, "please read")).await;
-    t._broker
-        .answer_quorums([Ok(Pending), Err(Outcome::Overloaded), Ok(Fired)]);
+    if late {
+        t._broker.answer_quorums([Ok(Pending), Ok(Fired)]);
+    } else {
+        t._broker
+            .answer_quorums([Ok(Pending), Err(Outcome::Overloaded), Ok(Fired)]);
+    }
     let spec = |targets: BTreeSet<PrincipalId>| rtk_sdk::QuorumWakeSpec {
         space: t.space,
         id: rtk_types::RequestId::from_bytes([1; 16]),
@@ -560,6 +579,9 @@ async fn a_quorum_wake_outlasts_a_busy_sequencer() {
         .await
         .unwrap();
     assert_eq!(arranged.progress, rtk_sdk::QuorumProgress::Pending);
+    if late {
+        clock.advance(DurationMs::from_days(2));
+    }
     eventually(&t.alice.endpoint, || async {
         let quorums = t.alice.endpoint.quorums(Some(t.space)).await.unwrap();
         matches!(quorums[0].progress, rtk_sdk::QuorumProgress::Fired(_))

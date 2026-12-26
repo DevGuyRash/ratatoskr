@@ -1523,14 +1523,9 @@ async fn handshake<T: FrameTransport>(
             }));
         }
     }
-    let (own, broker) = (endpoint.now().as_millis(), statement.issued_at.as_millis());
-    let ahead = i64::try_from(own).unwrap_or(i64::MAX) - i64::try_from(broker).unwrap_or(i64::MAX);
-    if broker_key == endpoint.inner.trust.broker {
-        endpoint
-            .inner
-            .clock_ahead
-            .store(ahead, std::sync::atomic::Ordering::Relaxed);
-    }
+    endpoint
+        .inner
+        .observe_clock(&broker_key, statement.issued_at);
     let proof = SessionProof {
         device: endpoint.device(),
         session: statement.session,
@@ -1543,7 +1538,8 @@ async fn handshake<T: FrameTransport>(
     crate::https::prove(
         endpoint,
         &key,
-        statement.session,
+        &statement,
+        proof.statement.expires,
         &mut transport,
         Frame::wrap(
             0,

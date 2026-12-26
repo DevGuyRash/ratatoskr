@@ -2005,6 +2005,13 @@ where
     }
 
     async fn evidence(&self, corr: u64, append: AttemptAppend) -> Frame {
+        let reconciliation = matches!(&append.event, EvidenceEvent::Reconciliation(_)).then(|| {
+            self.signs(rtk_proto::ReconciliationCommit {
+                space: append.space,
+                event: append.event.dedup_key().unwrap(),
+            })
+            .signature
+        });
         let attempt_id = match &append.event {
             EvidenceEvent::Attempt(a) => a.record().statement.attempt_id,
             EvidenceEvent::Outcome(o) => o.statement.attempt_id,
@@ -2077,6 +2084,7 @@ where
             Ok(AppendOutcome::Committed(head)) => Frame::wrap(
                 corr,
                 &AttemptAck {
+                    reconciliation,
                     attempt_id,
                     position: head.position,
                     deduplicated: false,
@@ -2086,6 +2094,7 @@ where
             Ok(AppendOutcome::Deduplicated(entry)) => Frame::wrap(
                 corr,
                 &AttemptAck {
+                    reconciliation,
                     attempt_id,
                     position: entry.position(),
                     deduplicated: true,

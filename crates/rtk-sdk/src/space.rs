@@ -794,9 +794,11 @@ pub(crate) struct SpaceRecord {
     pub erasure_pending: bool,
     /// The newest invitation used to admit this device, for its policy.
     pub invitation: Option<Signed<Invitation>>,
-    /// When this endpoint created or joined the space: `rtk dm` reuses the pair's most
-    /// recent direct space.
+    /// Local start of the wait for newcomer state confirmation.
     pub opened_at: Timestamp,
+    /// Sequencer time of the Add that brought the pair together (§6.11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_at: Option<Timestamp>,
     /// The creator's statement of the policy, passed on in every invitation.
     pub policy_statement: Signed<PolicyStatement>,
 }
@@ -812,6 +814,11 @@ pub(crate) fn direct_peer(record: &SpaceRecord, me: PrincipalId) -> Option<Princ
 }
 
 impl SpaceRecord {
+    /// Both peers see the sequenced join time, even when Welcomes arrive out of order.
+    pub(crate) fn direct_order(&self) -> (Option<Timestamp>, SpaceId) {
+        (self.paired_at, self.space)
+    }
+
     /// The name its members gave it, or what kind of space it is.
     pub fn shown_name(&self) -> String {
         match self.policy.name.as_str() {
@@ -1067,7 +1074,7 @@ pub(crate) fn check_policy(
 /// consent manifest is evaluated against.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Invitation {
-    /// Inviter-authenticated prior ranges and admission facts; expiry never erases them.
+    /// Legacy invitation-time inputs. New invitations hand them over only with the Welcome.
     pub label_snapshot: crate::LabelStateSnapshot,
     /// The space.
     pub space: SpaceId,
@@ -1796,7 +1803,9 @@ impl Endpoint {
                     record.state == SpaceState::Active && direct_peer(record, me) == Some(peer)
                 })
                 .collect();
-            open.sort_by_key(|record| (record.opened_at, record.space));
+            // Arrival order differs across devices. Tied and legacy conversations
+            // without a shared timestamp have the same ID ordering everywhere.
+            open.sort_by_key(SpaceRecord::direct_order);
             let Some(facts) = facts::load(ctx.tx, peer)? else {
                 return Ok(open.pop().map(|record| record.space));
             };
@@ -2724,6 +2733,7 @@ pub(crate) fn materialize(ctx: &mut Ctx<'_>, planned: ProposedSpace) -> Result<S
         erasure_pending: false,
         invitation: None,
         opened_at: ctx.now,
+        paired_at: None,
         policy_statement: planned.statement,
     };
     store(ctx.tx, &record)?;
@@ -3123,7 +3133,6 @@ fn invite_by(
     }
     check_note(note.as_deref())?;
     let mut policy = record.policy.clone();
-    let mut label_snapshot = Default::default();
     if link.is_some() {
         // Whoever redeemed a link is a stranger until it joins, and a roster is for members
         // (§13.9). It gets the space's own terms, which their author signed without any member's
@@ -3139,10 +3148,9 @@ fn invite_by(
             .rights
             .entry(invitee)
             .or_insert_with(|| expected_rights(&record.policy, invitee));
-        label_snapshot = crate::label_state::snapshot(ctx, space)?;
     }
     let invitation = Invitation {
-        label_snapshot,
+        label_snapshot: Default::default(),
         space,
         inviter: me,
         inviter_device: ctx.inner.device,
@@ -4664,7 +4672,7 @@ pub(crate) fn link_grant(
     crate::identity_card::require_carried(
         ctx,
         staged.record.space,
-        &offer.invitation,
+        offer,
         mls,
         &staged.introduced,
     )?;
@@ -4800,7 +4808,7 @@ fn admit_device(
             replaces,
         },
     )?;
-    crate::identity_card::hold(ctx, space, commit, &offer.invitation, mls, &introduced)?;
+    crate::identity_card::hold(ctx, space, commit, &offer, mls, &introduced)?;
     let right = right_name(admission.committer.statement.right);
     outbox::commit_rests_on(ctx, &record, commit, right, Some(until))?;
     record.pending_commit = Some(commit);
@@ -5164,6 +5172,7 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
         policy_statement: invitation.statement.policy_statement.clone(),
         invitation: Some(invitation),
         opened_at: ctx.now,
+        paired_at: None,
     };
     store(ctx.tx, &record)?;
     crate::let_in::joined(ctx, space, rejoined && !returns)?;
@@ -5179,7 +5188,17 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
         &welcome.state,
     );
     ctx.now = local_now;
-    let labels = accepted?.unwrap_or_else(|| statement.label_snapshot.clone());
+    let labels = accepted?;
+    if labels.is_some() && !statement.label_snapshot.declarations.is_empty() {
+        // A newer snapshot supersedes the invitation but cannot excuse a forged declaration.
+        crate::label_state::check_snapshot(
+            ctx,
+            space,
+            &statement.label_snapshot,
+            commit.delivered_at,
+        )?;
+    }
+    let labels = labels.as_ref().unwrap_or(&statement.label_snapshot);
     crate::secret_standing::joined(ctx, space, commit_seq)?;
     let record = load(ctx.tx, space)?;
     crate::transparent::joined(ctx, space, known.as_ref(), &record.policy)?;
@@ -5191,7 +5210,7 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
     let members = crate::endpoint::with_mls_read(ctx, |p, v| {
         Ok(Group::from_space(space).info(p, v)?.members)
     })?;
-    crate::label_state::accept_snapshot(ctx, space, &labels, commit.delivered_at, &members)?;
+    crate::label_state::accept_snapshot(ctx, space, labels, commit.delivered_at, &members)?;
     if right == AdmissionRight::StandIn
         && !admission_policy(&record, &members, commit.delivered_at).stands_in(statement.invitee)
     {
@@ -5381,8 +5400,7 @@ pub(crate) fn commit_accepted(
             &removes,
         )?;
         if let (Some(mut welcome), [newcomer]) = (release, adds.as_slice()) {
-            let by_link = welcome.invitation.statement.link.is_some();
-            welcome.state = crate::newcomer::handoff(ctx, space, seq, *newcomer, by_link)?;
+            welcome.state = crate::newcomer::handoff(ctx, space, seq, *newcomer)?;
             ctx.tx.put(kind::WELCOME, &entry.id.0, &welcome)?;
         }
     }

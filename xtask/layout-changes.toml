@@ -19,3 +19,4 @@
 "card.rs rtk-proto::Card.egress: EgressSummary -> Option<EgressSummary> default skip_serializing_if=Option::is_none with=present" = "present reads and writes a declared EgressSummary directly, preserving the signed-card golden bytes."
 "card.rs rtk-proto::Card.label: ConfidentialityLabel -> Option<ConfidentialityLabel> default skip_serializing_if=Option::is_none with=present" = "present reads and writes a declared ConfidentialityLabel directly, preserving the signed-card golden bytes."
 "lib.rs rtk-store-pg::Durability: removed type AsyncOnly nothing, SynchronousQuorum nothing" = "Re-exported from rtk-store with both released unit variants unchanged."
+"preflight.rs rtk-explain::EffectReport.declared: added EffectClass without a known default and omission pair" = "Serialize-only preview of a proposed action. The release never reads this report back."

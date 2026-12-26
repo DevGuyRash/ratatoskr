@@ -350,6 +350,49 @@ pub(crate) fn records(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Signed<Gatewa
         })
         .collect()
 }
+/// Rebind only this device's signed, still unsealed declaration. An org signature
+/// covers the original digest and cannot be renewed by the device (§7.5).
+pub(crate) fn prepare(
+    ctx: &Ctx<'_>,
+    record: &crate::space::SpaceRecord,
+    bytes: &[u8],
+) -> Result<Option<Vec<u8>>> {
+    let signed: Signed<GatewayInventory> = rtk_codec::from_slice(bytes)?;
+    let keys = ctx.inner.keys();
+    let key = keys.verifying_key();
+    signed.verify(&key)?;
+    let mut inventory = signed.statement;
+    let verified = SequencedDeclaration::verify(inventory.declaration.clone(), &key, Seq(0), None)
+        .map_err(|e| SdkError::from(e.outcome()))?;
+    let d = verified.declaration();
+    if d.device != ctx.inner.device || d.member != ctx.principal()? || d.space != record.space {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let renew = verified.freshness(record.policy.generation, ctx.now.max(d.issued_at))
+        != rtk_labels::inventory::DeclarationFreshness::Current;
+    if renew {
+        if inventory.org_attestation.is_some() {
+            return Err(Outcome::PolicyInputStale.into());
+        }
+        inventory.declaration = Signed::sign(
+            EgressDeclaration {
+                policy_generation: record.policy.generation,
+                issued_at: ctx.now,
+                ..inventory.declaration.statement
+            },
+            keys.signing(),
+        )?;
+    }
+    crate::egress::check_publication(ctx, record.space, &inventory.declaration)?;
+    if !renew {
+        return Ok(None);
+    }
+    Ok(Some(rtk_codec::to_vec(&Signed::sign(
+        inventory,
+        keys.signing(),
+    )?)?))
+}
+
 pub(crate) fn apply(
     ctx: &Ctx<'_>,
     space: SpaceId,

@@ -215,6 +215,8 @@ pub fn domain(error: impl HasOutcome) -> Error {
     }
 }
 
+const CLOCK_HINT: &str = "The last broker reply showed the clocks more than a minute apart. Check both clocks and run `rtk daemon status`. If the clocks are right, wait for the device to catch up.";
+
 /// What a person can do about `outcome` where whoever refused said nothing more. It holds for every
 /// operation, so one that knows better says so itself.
 fn plainly(outcome: &Outcome) -> &'static str {
@@ -752,7 +754,20 @@ async fn dispatch_scoped(
             apart(move || diagnostics::dispatch(operation, request, context))
         }
     };
-    let result = result.await;
+    let result = result.await.map_err(|error| {
+        // A stale input can have other causes. Keep specific refusals and give the
+        // measured difference as additional context only for the generic diagnosis.
+        if error.outcome() == Outcome::PolicyInputStale
+            && error.reason() == Some(plainly(&Outcome::PolicyInputStale))
+            && joins
+                .endpoint
+                .as_ref()
+                .is_some_and(|host| host.endpoint().clock_difference().is_some())
+        {
+            return Error::refused(Outcome::PolicyInputStale, CLOCK_HINT);
+        }
+        error
+    });
     if operation != Preflight {
         joins.resume_joins().await;
     }

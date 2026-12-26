@@ -36,6 +36,13 @@ pub enum Input {
         effect: EffectId,
         maximum: DefensibleCost,
     },
+    ReserveTree {
+        ledger: BudgetLedger,
+        attempt: AttemptId,
+        effect: EffectId,
+        maximum: DefensibleCost,
+        path: Vec<crate::BudgetSlot>,
+    },
     Register(Vec<(Seq, bool)>),
     Retry {
         policy: RetryPolicy,
@@ -50,7 +57,7 @@ impl Input {
         match self {
             Self::Sequence { .. } => "runtime.sequence",
             Self::Acquire { .. } => "runtime.claim",
-            Self::Reserve { .. } => "runtime.reserve",
+            Self::Reserve { .. } | Self::ReserveTree { .. } => "runtime.reserve",
             Self::Register(_) => "runtime.register",
             Self::Retry { .. } => "runtime.retry",
         }

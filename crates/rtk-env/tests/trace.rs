@@ -239,3 +239,25 @@ proptest! {
         let _ = parse_line(&text, 1);
     }
 }
+
+#[test]
+fn restarted_runs_keep_each_earlier_trace_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wake.jsonl");
+    for index in 0..3 {
+        let sink =
+            JsonLinesSink::create_run(&path, |candidate| std::fs::File::create_new(candidate))
+                .unwrap();
+        sink.record(record(index));
+        sink.check().unwrap();
+    }
+    for (index, name) in ["wake.jsonl", "wake.1.jsonl", "wake.2.jsonl"]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(
+            read_json_lines(dir.path().join(name)).unwrap(),
+            [record(index as u32)]
+        );
+    }
+}
