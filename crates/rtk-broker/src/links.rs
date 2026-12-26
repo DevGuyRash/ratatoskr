@@ -39,6 +39,12 @@ use std::sync::{Arc, OnceLock, Weak};
 /// The capabilities ordinary links travel under (§4.1): one per level, so a session that did
 /// not negotiate a level cannot create or manage links of it.
 const CAPABILITIES: [&str; 3] = ["link.l0", "link.l1", "link.l2"];
+
+/// A ticket names its serving broker, not a space to locate or relay.
+pub(crate) fn is_redemption(frame: &Frame) -> bool {
+    frame.op == rtk_links::tickets::REDEEM && CAPABILITIES.contains(&frame.cap.as_str())
+}
+
 const OPS: [&str; 10] = [
     endpoint::CREATE,
     endpoint::GET,

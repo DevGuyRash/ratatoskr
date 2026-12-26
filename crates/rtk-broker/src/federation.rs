@@ -2384,6 +2384,8 @@ where
                     Some(None) => return,
                     None => {
                         let crosses = crate::introduction::crosses(&frame);
+                        #[cfg(feature = "gateway-links")]
+                        let crosses = crosses || crate::links::is_redemption(&frame);
                         let frames = if crosses
                             || crate::space::exists(&shared, space).await.unwrap_or(false)
                         {

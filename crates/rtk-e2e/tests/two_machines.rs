@@ -1235,6 +1235,37 @@ fn a_team_space_spans_two_machines() {
     running.stop();
 }
 
+fn add_phone(operator: &Machine) -> second_device::SecondDevice {
+    let phone = second_device::SecondDevice::new(&operator.disk.path().join("phone"), None);
+    let invitation = operator.done(&["enroll", "--add-device"]);
+    let admit = phone.join(&rtkd(), &invitation);
+    let admitted = operator.done(&admit.each_ref().map(String::as_str));
+    phone.finish(&rtkd(), &admitted);
+    phone
+}
+
+fn approve_ticket(
+    operator: &Machine,
+    phone: &second_device::SecondDevice,
+    link: &str,
+    who: &str,
+    code: &str,
+) {
+    let waiting = operator.wait_for(&["link", "get", link], |view| {
+        let waiting = view.pointer(who)?;
+        waiting["proposal"].is_string().then(|| waiting.clone())
+    });
+    assert_eq!(waiting["code"], code, "both sides show one code");
+    let ask = json!({"proposal": waiting["proposal"]}).to_string();
+    let proposal = operator.done(&["proposal", "get", "--args", &ask]);
+    let (_, confirmation) = phone.confirm(&rtkd(), "confirm", &proposal.to_string());
+    let confirmed = operator.rtk(&["confirm", "--args", &confirmation]);
+    assert_eq!(
+        confirmed["reply"]["outcome"], "durably-queued",
+        "{confirmed}"
+    );
+}
+
 /// The operator lets people in by links alone (§13.5, §13.8): a new agent and a new person become
 /// somebody of the organization, and the agent then comes into a team space as a guest. Each time
 /// the operator compares a code and says yes on a device their agents cannot reach.
@@ -1243,29 +1274,12 @@ fn a_link_brings_an_agent_a_person_and_a_guest_onto_a_server() {
     let server = Server::set_up(rtk_testkit::free_port());
     let running = server.run();
     let operator = &server.machine;
-    let phone = second_device::SecondDevice::new(&operator.disk.path().join("phone"), None);
-    let invitation = operator.done(&["enroll", "--add-device"]);
-    let admit = phone.join(&rtkd(), &invitation);
-    let admitted = operator.done(&admit.each_ref().map(String::as_str));
-    phone.finish(&rtkd(), &admitted);
+    let phone = add_phone(operator);
     let create = ["space", "create", "--name", "Team"];
     let team = operator.wait_for(&create, |made| made["space"].as_str().map(str::to_owned));
 
-    // What the creator does with whoever redeemed `link`: the code is the one that they were told.
     let say_yes = |link: &str, who: &str, code: &str| {
-        let waiting = operator.wait_for(&["link", "get", link], |view| {
-            let waiting = view.pointer(who)?;
-            waiting["proposal"].is_string().then(|| waiting.clone())
-        });
-        assert_eq!(waiting["code"], code, "both sides show one code");
-        let ask = json!({"proposal": waiting["proposal"]}).to_string();
-        let proposal = operator.done(&["proposal", "get", "--args", &ask]);
-        let (_, confirmation) = phone.confirm(&rtkd(), "confirm", &proposal.to_string());
-        let confirmed = operator.rtk(&["confirm", "--args", &confirmation]);
-        assert_eq!(
-            confirmed["reply"]["outcome"], "durably-queued",
-            "{confirmed}"
-        );
+        approve_ticket(operator, &phone, link, who, code);
     };
     let link = |terms: &[&str]| {
         let made = operator.done(&[&["invite", team.as_str(), "--link"], terms].concat());
@@ -1512,6 +1526,66 @@ fn read_file(receiver: &Machine, space: &str, name: &str, bytes: &[u8]) {
     assert_eq!(chunk["data"], data_encoding::BASE64.encode(bytes));
 }
 
+/// The public box and the reservation belong to the creator's server.
+/// The redeeming person stays connected to their own (§13.5, §13.8, §18.7).
+fn partner_guest(host: &Machine, guest: &Machine, other: &Server) {
+    let phone = add_phone(host);
+    let team = host.done(&["space", "create", "--name", "Visiting"]);
+    let space = team["space"].as_str().unwrap();
+    let made = host.done(&["invite", space, "--link"]);
+    let link = made["link"].as_str().unwrap();
+    let redeem = |user: &Machine| {
+        std::fs::write(user.invitation(), made["share_url"].as_str().unwrap()).unwrap();
+        let at = format!("@{}", user.invitation().display());
+        user.rtk(&["join", &at])["reply"].take()
+    };
+    let (unlisted, daemon, _, _) = other.enroll_person();
+    assert_eq!(redeem(&unlisted)["outcome"], "target-mismatch");
+    daemon.stop();
+    let joined = redeem(guest);
+    assert_eq!(joined["status"], "completed", "{joined}");
+    let view = &joined["result"];
+    assert_eq!(view["guest_of"]["space_name"], "Visiting");
+    assert_eq!(redeem(guest)["result"]["request"], view["request"]);
+    approve_ticket(
+        host,
+        &phone,
+        link,
+        "/join/redeemers/0",
+        view["code"].as_str().unwrap(),
+    );
+    let proposal = guest.wait_for(&["airlock", "list"], |airlock| {
+        let invitation = airlock["held"]
+            .as_array()?
+            .iter()
+            .find(|held| held["space"] == space)?;
+        invitation["proposal"].as_str().map(str::to_owned)
+    });
+    let shown = guest.rtk(&["confirm", &proposal]);
+    let decision = shown["reply"]["reason"].as_str().unwrap();
+    assert!(
+        decision.contains("metadata for the entire space"),
+        "{decision}"
+    );
+    let (_, code) = decision.rsplit_once("Code: ").unwrap();
+    let accepted = guest.rtk(&["confirm", &proposal, "--code", code]);
+    assert_eq!(accepted["reply"]["outcome"], "durably-queued", "{accepted}");
+    let query = json!({"space": space}).to_string();
+    guest.wait_for(&["space", "get", "--args", &query], |view| {
+        (view["space"] == space).then_some(())
+    });
+    say(guest, space, "one guest from another server");
+    hears(host, "one guest from another server");
+    say(host, space, "hello to our visitor");
+    hears(guest, "hello to our visitor");
+    assert_eq!(redeem(&other.machine)["outcome"], "not-found");
+    host.done(&["link", "revoke", link, "--remove-guests"]);
+    host.wait_for(&["link", "get", link], |view| {
+        (view["join"]["guests"] == json!([])).then_some(())
+    });
+    assert_eq!(redeem(&other.machine)["outcome"], "not-found");
+}
+
 /// Two operators peer their servers and list each other's organization (§18.1), with nothing but
 /// the commands and the files they send each other. Then a person of one writes to a person of the
 /// other by their name there.
@@ -1624,6 +1698,8 @@ fn people_of_two_servers_talk_once_their_operators_peered() {
     hears(&nils, "greetings from example.org");
     say(&nils, &space, "greetings from example.net");
     hears(&petra, "greetings from example.net");
+    partner_guest(&here.machine, &nils, &there);
+
     // Only the sequencer stays online. Confirm local acceptance while the
     // other side is down, and let the other side catch up without resending.
     let [home, away] = running;

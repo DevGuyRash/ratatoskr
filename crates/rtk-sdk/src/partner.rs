@@ -72,6 +72,26 @@ pub(crate) fn find(tx: &Tx<'_>, org: OrgId) -> Result<Option<Connection>> {
     tx.get(kind::PARTNER_ORG, org.as_bytes())
 }
 
+/// Match a public URL to just one installed partner. Different roots may
+/// share a log origin, so only the pinned broker address counts here.
+pub(crate) fn broker_at(
+    tx: &Tx<'_>,
+    origin: &str,
+) -> Result<Option<crate::provision::RemoteBrokerProvision>> {
+    let mut found = None;
+    for (_, partner) in tx.scan::<Connection>(kind::PARTNER_ORG, &[])? {
+        let destination = rtk_net::Destination::parse(&partner.broker.origin())?;
+        if destination.origin().as_str() != origin {
+            continue;
+        }
+        if found.is_some() {
+            return Err(Outcome::TargetMismatch.into());
+        }
+        found = Some(partner.broker);
+    }
+    Ok(found)
+}
+
 /// Whether `principal` is of an org this endpoint trusts no longer. Somebody it holds nothing of is
 /// judged elsewhere.
 pub(crate) fn parted(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<bool> {
@@ -295,6 +315,14 @@ impl Endpoint {
             Ok(Ok(partners))
         })
         .await
+    }
+
+    /// The pinned broker serving a partner's guest tickets (§18.7).
+    pub async fn partner_broker_at(
+        &self,
+        origin: String,
+    ) -> Result<Option<crate::provision::RemoteBrokerProvision>> {
+        self.run(move |ctx| broker_at(ctx.tx, &origin)).await
     }
 
     /// Where `principal`'s entry is read: at the log of the partner it belongs to, over that

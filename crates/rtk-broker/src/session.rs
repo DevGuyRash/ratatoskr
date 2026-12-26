@@ -3047,6 +3047,40 @@ where
             let selected = rtk_types::capabilities::lookup(&cap)
                 .is_some_and(|def| def.kind() == rtk_types::CapabilityKind::MandatorySecurity)
                 || session.selection.contains(&frame.cap);
+            // An invited guest presents a device-signed redemption via its
+            // own negotiated session to exactly one partner (§13.5, §18.7).
+            // A proxy has no optional capabilities by default. Only this
+            // operation can use the serving broker's offered link level.
+            #[cfg(feature = "gateway-links")]
+            let selected = if crate::links::is_redemption(&frame) {
+                let signed: Signed<rtk_links::tickets::TicketSubmission> = decode(&frame.body)?;
+                let target = signed.verify(&caller.key)?.partner;
+                match (session.origin, target) {
+                    (None, Some((org, peer))) if selected => {
+                        let pinned = shared.federation.as_ref().and_then(|f| f.home_of(org));
+                        if pinned != Some(peer) {
+                            return Err(BrokerError::not_found());
+                        }
+                        held.abroad = true;
+                        return forward(
+                            shared,
+                            peer,
+                            crate::introduction::NO_SPACE,
+                            session,
+                            frame,
+                            caller.probationary,
+                        )
+                        .await;
+                    }
+                    (Some(_), Some((_, peer))) if peer == shared.broker_id() => {
+                        shared.offer.ids.contains(&frame.cap)
+                    }
+                    (Some(_), _) => return Err(BrokerError::not_found()),
+                    (None, _) => selected,
+                }
+            } else {
+                selected
+            };
             let service = router.route(&frame.cap, &op);
             match service {
                 Some(service) if selected => {

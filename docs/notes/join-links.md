@@ -122,3 +122,9 @@ A link always names what it opens, and the creator chooses: `--guest` (every thr
 - What a stranger sees before it joins, in the ticket box and in the invitation, names nobody but the link's creator and whoever signed the space's terms (§13.9). The label's grounds, the rights and everybody else come with the Welcome.
 - The label a space has actually earned is each endpoint's own reckoning. So members refuse an unapproved link by the policy's label, and its creator by the earned one too. A creator that ignores this makes the space open-sealed, which every member then shows.
 - Nothing expires a guest. It stays until it leaves or is removed.
+
+## Guest tickets between partners
+
+A guest opens the public box using the exact origin, certificate authority and addresses in the installed partner list. The creator’s authenticated organization must match that origin. The guest’s device signs the destination organization and broker together with the redemption. A retry checks that the same partner is still installed. The home broker forwards that operation only to its direct peer for that organization. Both servers handle the submission, which includes the ticket credential and the redeemer’s identity card. The URL fragment and passphrase stay on the opening device.
+
+The creator’s server checks the device and reserves the ticket in the same store used for local guests. The creator compares the code and decides under the same rules. Invitation, consent, offer and Welcome use the space’s existing exchange. The creator’s server accounts for every use, expiry and revocation. This route is only for guest admissions. Device enrollment retains its own flow.

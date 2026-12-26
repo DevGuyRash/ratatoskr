@@ -107,9 +107,27 @@ pub(crate) fn open(
     Ok((declaration, ticket.credential, content))
 }
 
+/// An opened ticket goes back to the home of the creator proved by the
+/// signed box. Check again on retry, including after a change of partner list.
+fn destination(
+    ctx: &Ctx<'_>,
+    origin: &str,
+    creator: PrincipalId,
+) -> Result<Option<(OrgId, rtk_proto::BrokerId)>> {
+    let home = crate::partner::log_of_principal(ctx.tx, &ctx.inner.trust, creator)?.partner();
+    match (home, crate::partner::broker_at(ctx.tx, origin)?) {
+        (None, None) => Ok(None),
+        (Some(org), Some(broker)) if org == broker.anchor.org => {
+            Ok(Some((org, rtk_proto::BrokerId::from_key(&broker.broker))))
+        }
+        _ => Err(Outcome::TargetMismatch.into()),
+    }
+}
+
 /// A ticket box this device opened and authenticated, before anything is redeemed.
 pub struct OpenedJoinTicket {
     origin: String,
+    partner: Option<(OrgId, rtk_proto::BrokerId)>,
     credential: TicketCredential,
     /// What the creator declared to the space.
     pub declaration: Declaration,
@@ -118,6 +136,8 @@ pub struct OpenedJoinTicket {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Redeemed {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    partner: Option<(OrgId, rtk_proto::BrokerId)>,
     declaration: Declaration,
     origin: String,
     redemption: Signed<Redemption>,
@@ -327,6 +347,7 @@ impl Endpoint {
                 return Err(Outcome::NotAdmitted.into());
             }
             Ok(OpenedJoinTicket {
+                partner: destination(ctx, &origin, declaration.creator)?,
                 origin,
                 credential,
                 declaration,
@@ -406,6 +427,7 @@ impl Endpoint {
                 &Redeemed {
                     declaration,
                     origin: ticket.origin,
+                    partner: ticket.partner,
                     redemption,
                     key_package: package,
                     space_name: ticket.space_name,
@@ -804,10 +826,12 @@ impl BrokerClient {
                 let credential = TicketCredential::parse(credential).map_err(mapped)?;
                 // The creator judges this card once, and bars for good whom it does not prove.
                 let claim = rtk_codec::to_vec(&IdentityCard::own_proven(ctx)?)?;
-                Ok((
-                    held.declaration.level,
-                    TicketSubmission::new(&credential, held.redemption, claim),
-                ))
+                let mut submission = TicketSubmission::new(&credential, held.redemption, claim);
+                if destination(ctx, &held.origin, held.declaration.creator)? != held.partner {
+                    return Err(Outcome::TargetMismatch.into());
+                }
+                submission.partner = held.partner;
+                Ok((held.declaration.level, submission))
             })
             .await?;
         let frame = self

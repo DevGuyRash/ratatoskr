@@ -4,7 +4,7 @@
 
 ## How it works
 
-Each device talks to its own broker and to no other. A space is sequenced by the broker of the org it was made in. The other org's broker hands its members' requests over the peer link and hands the answers back. It cannot sign in the sequencer's place, and an endpoint checks every item of the space under the sequencer's key.
+Each device keeps its authenticated session at its own broker. It can fetch a public ticket box or log proof from a partner. A space is sequenced by the broker of the org it was made in. The other org's broker hands its members' requests over the peer link and hands the answers back. It cannot sign in the sequencer's place, and an endpoint checks every item of the space under the sequencer's key.
 
 1. **An invitation crosses.** The inviter's broker hands each step to the broker that homes the recipient's org (`introduction.across`). That broker keeps the introduction like any other, with its own limits and refusals. The recipient answers at the own broker.
 2. **The recipient joins.** The invitation names the sequencer and is signed by the inviting device. The endpoint takes the key of that broker from its own list of partners. A broker the list does not name is refused as `not-admitted` before anybody is asked.
@@ -38,7 +38,7 @@ Both servers peer, and both organizations install each other's connection file i
 ## What is left
 
 - **Introductions reach only a direct peer.** A space works through a forwarding broker, an invitation does not: the forwarding broker knows no such recipient.
-- **A link made at another org's server is refused** with `target-mismatch` (`rtkd-core/src/ops/link.rs`).
+- A guest ticket must come from the local server or exactly one installed partner. A different origin is refused with `target-mismatch`. [How guest tickets cross the peer link](join-links.md#guest-tickets-between-partners).
 - **The directory lists what the own broker serves.** Somebody who knows a space at a partner can ask to join it.
 - **A partner that changes its broker's key** ends the spaces joined under the old one. They stay readable.
 - **The list counts from the start of a session.** A partner taken off it while a session runs is followed until the next one.

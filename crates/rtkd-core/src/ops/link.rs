@@ -399,14 +399,26 @@ pub(super) async fn join(
     context: &Arc<DispatchContext>,
 ) -> Result<(rtk_sdk::JoinProgress, rtk_sdk::LinkRedemption)> {
     let (url, passphrase, network) = redeemable(&input, endpoint, context).await?;
-    // The broker the link is on also carries the exchange, so this endpoint has to be its client.
-    let origin = rtk_links::urls::OpenUrl::parse(&url).map_err(domain)?;
-    if origin.destination().origin().as_str() != broker_origin(endpoint, context).await? {
-        return Err(Error::refused(
-            Outcome::TargetMismatch,
-            "a join link is redeemed at the broker that serves it",
-        ));
-    }
+    // Fetch only the public box at the exact pinned origin. The SDK checks
+    // the creator and sends the redemption over the authenticated peer link.
+    let parsed = rtk_links::urls::OpenUrl::parse(&url).map_err(domain)?;
+    let origin = parsed.destination().origin().as_str();
+    let network = if origin == broker_origin(endpoint, context).await? {
+        network
+    } else {
+        let broker = endpoint
+            .endpoint()
+            .partner_broker_at(origin.to_owned())
+            .await
+            .map_err(domain)?
+            .ok_or_else(|| {
+                Error::refused(
+                    Outcome::TargetMismatch,
+                    "a join link needs this organization's broker or an installed partner",
+                )
+            })?;
+        crate::endpoint::pinned_network(parsed.destination(), broker.ca, broker.addresses, None)?
+    };
     let ticket = endpoint
         .endpoint()
         .open_join_ticket(&url, passphrase, &network)
