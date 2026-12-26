@@ -322,7 +322,8 @@ const THIRD: [u8; 32] = [92; 32];
 async fn only_both_members_can_move_the_intact_direct_space() {
     journey(World::new().await, false).await;
     interrupted_posts().await;
-    conflict_after_voting().await;
+    conflict_at_vote(false).await;
+    conflict_at_vote(true).await;
     interrupted_removal().await;
     long_tail().await;
     for expire_before_transfer in [true, false] {
@@ -480,7 +481,7 @@ async fn interrupted_removal() {
 
 /// §7.7, §18.4. A second signature at the same position changes no cursor
 /// or length. It must still stop a saved appointment, also after restart.
-async fn conflict_after_voting() {
+async fn conflict_at_vote(already_voted: bool) {
     let world = World::new().await;
     let first = world.start(world.env.seed, None).await.unwrap();
     let mut a = Seat::new(&world.env, &world.pki, &first, 9261).await;
@@ -500,12 +501,17 @@ async fn conflict_after_voting() {
     a.client.stop().await.unwrap();
     first.shutdown().await;
     let proposal = world.propose(space, SECOND).await.unwrap();
-    let vote = a.vote(&proposal).await;
-    assert_eq!(
-        e.succession_vote(space).await.unwrap().unwrap().statement,
-        vote.statement
-    );
-    assert!(e.succession_routes().await.unwrap().contains(&space));
+    let prior = if already_voted {
+        let vote = a.vote(&proposal).await;
+        assert_eq!(
+            e.succession_vote(space).await.unwrap().unwrap().statement,
+            vote.statement
+        );
+        assert!(e.succession_routes().await.unwrap().contains(&space));
+        Some(vote)
+    } else {
+        None
+    };
 
     let row = world
         .primary
@@ -542,6 +548,65 @@ async fn conflict_after_voting() {
         e.fork_response(space).await.unwrap(),
         rtk_sdk::ForkResponse::BrokerSuccession { .. }
     ));
+    let Some(vote) = prior else {
+        // Before any vote this evidence belongs in the appointment.
+        // The common checkpoint must end before the disputed position,
+        // even if the last retained row agrees with the inspection.
+        let inspected = rtk_proto::Signed::sign(
+            rtk_broker::succession::Offer {
+                checked_at: world.pki.now(),
+                epoch: e.space_info(space).await.unwrap().epoch,
+                generations: Default::default(),
+                proposal,
+            },
+            &signer(&SECOND),
+        )
+        .unwrap();
+        let history = e.succession_history(inspected.clone()).await.unwrap();
+        assert!(history.statement.conflict.is_some());
+        let (plan, review) = e
+            .appoint_fresh(inspected.clone(), vec![history.clone()], None)
+            .await
+            .unwrap();
+        assert_eq!(plan.fork, Some(seq));
+        assert_eq!(plan.statement.anchor.seq, Seq(seq.0 - 1));
+        let id = review.unwrap_err();
+        let pending = e.proposal(id).await.unwrap();
+        assert!(
+            pending
+                .text
+                .contains(&format!("conflicting records at position {}", seq.0))
+        );
+        let yes = e
+            .confirm_proposal(
+                pending.proposal,
+                CeremonyDecision::Confirm,
+                CeremonyChannel::SeparateDevice,
+            )
+            .await
+            .unwrap();
+        e.confirm_fresh(id, yes).await.unwrap();
+        let ballot = e
+            .appoint_fresh(inspected.clone(), vec![history], None)
+            .await
+            .unwrap()
+            .1
+            .unwrap();
+        e.certify_fresh(rtk_broker::succession::fresh::Certificate {
+            offer: inspected,
+            ballots: vec![ballot],
+        })
+        .await
+        .unwrap();
+        a.member.reopen(&world.pki).await;
+        let e = &a.member.endpoint;
+        assert_eq!(e.appointed_space(space).await.unwrap().0, plan);
+        assert!(matches!(
+            e.fork_response(space).await.unwrap(),
+            rtk_sdk::ForkResponse::BrokerSuccession { .. }
+        ));
+        return;
+    };
     assert_eq!(
         e.succession_vote(space).await.unwrap_err().outcome(),
         Outcome::Fenced

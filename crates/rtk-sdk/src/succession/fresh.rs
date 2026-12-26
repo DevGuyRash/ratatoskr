@@ -57,13 +57,17 @@ fn local(ctx: &mut Ctx<'_>, signed: &Signed<Offer>) -> Result<Local> {
     let source = proposal.space;
     let record = space::load(ctx.tx, source)?;
     let proof = crate::contradiction::broker_proof(ctx.tx, source)?;
+    // Proof of one disagreement says nothing about later records still
+    // waiting behind a gap, including restrictions and burn notices.
+    if ctx.tx.any_with_prefix(kind::AHEAD, source.as_bytes())? {
+        return Err(HistoryGap::Buffered.into());
+    }
     if !(record.is_operational() || (record.state == SpaceState::Contradicted && proof.is_some()))
         || !matches!(
             record.policy.kind,
             space::SpaceKind::Direct { .. } | space::SpaceKind::Group
         )
         || crate::contradiction::device_lost(ctx.tx)?
-        || ctx.tx.any_with_prefix(kind::AHEAD, source.as_bytes())? && proof.is_none()
     {
         return Err(Outcome::Fenced.into());
     }
