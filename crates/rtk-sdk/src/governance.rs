@@ -1961,7 +1961,12 @@ fn bridge_signer(ctx: &Ctx<'_>, statement: &SignedControllerStatement) -> Result
     }
     let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, ctx.inner.device, ctx.now)?
         .ok_or(Outcome::SeparationRequired)?;
-    let signed = signers(ctx, &current_controller_set(ctx)?, statement)?;
+    // Applying a journal entry already runs inside settle. Replay only
+    // the controller facts here, without applying the entry again.
+    let set = crate::identity_journal::state_of(ctx, ctx.principal()?)?
+        .controller_set
+        .ok_or(Outcome::SeparationRequired)?;
+    let signed = signers(ctx, &set, statement)?;
     if !posture.controllers.iter().any(|location| {
         !location.on_agent_host
             && matches!(
