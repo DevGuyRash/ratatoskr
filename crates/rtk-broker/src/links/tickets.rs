@@ -46,6 +46,8 @@ where
             .await
             .map_err(refused)?;
         if declaration.verb == LinkVerb::JoinGuest {
+            // A prior reservation may have answered without a new store commit.
+            rtk_links::serving::begin_effect();
             let (reply, response) = tokio::sync::oneshot::channel();
             crate::space::handle(shared, declaration.space).submit(
                 crate::space::Command::OpenJoinExchange {
@@ -73,37 +75,31 @@ where
         restore: &rtk_store::RestoreDecision,
         signer: &BrokerSigner<'_>,
     ) -> BrokerResult<Vec<u8>> {
-        let release = tokio::time::Instant::now() + std::time::Duration::from_millis(25);
-        let answer = async {
-            let submission = verified::<TicketSubmission>(request)?;
-            let redemption = &submission.redemption.statement;
-            let caller = &request.caller;
-            if redemption.principal != caller.principal
-                || redemption.device != caller.device
-                || redemption.public_key != caller.key
-                || !shared.limiter.allow_identity(
-                    "links.redeem",
-                    caller,
-                    shared.rates.link_fetches,
-                    &shared.rates,
-                    shared.now(),
-                )
-            {
-                return Err(BrokerError::not_found());
-            }
-            let space = self.space_of(shared, redemption.link).await?;
-            self.warm(shared, space).await?;
-            let store = super::store(shared, space, restore)?;
-            let row = store
-                .inspect(redemption.link)
-                .await
-                .map_err(|error| BrokerError::from_outcome(&error))?;
-            self.redeem_ticket(shared, &store, signer, &row, submission, IpClass::Unknown)
-                .await
+        let submission = verified::<TicketSubmission>(request)?;
+        let redemption = &submission.redemption.statement;
+        let caller = &request.caller;
+        if redemption.principal != caller.principal
+            || redemption.device != caller.device
+            || redemption.public_key != caller.key
+            || !shared.limiter.allow_identity(
+                "links.redeem",
+                caller,
+                shared.rates.link_fetches,
+                &shared.rates,
+                shared.now(),
+            )
+        {
+            return Err(BrokerError::not_found());
         }
-        .await;
-        tokio::time::sleep_until(release).await;
-        answer
+        let space = self.space_of(shared, redemption.link).await?;
+        self.warm(shared, space).await?;
+        let store = super::store(shared, space, restore)?;
+        let row = store
+            .inspect(redemption.link)
+            .await
+            .map_err(|error| BrokerError::from_outcome(&error))?;
+        self.redeem_ticket(shared, &store, signer, &row, submission, IpClass::Unknown)
+            .await
     }
 
     /// The store for what a link's creator finishes, which it can after it left the space. The store
@@ -121,20 +117,6 @@ where
     /// The ops of the device that created a ticket. The store answers for that device's links only.
     /// Those that ask for no membership take as long whatever they find.
     pub(super) async fn ticket_op(
-        &self,
-        shared: &Arc<Shared<P, J>>,
-        request: &ServiceRequest,
-        restore: &rtk_store::RestoreDecision,
-        signer: &BrokerSigner<'_>,
-    ) -> BrokerResult<Vec<u8>> {
-        let release = tokio::time::Instant::now() + std::time::Duration::from_millis(25);
-        let answer = self.ticket_op_inner(shared, request, restore, signer).await;
-        if matches!(request.frame.op.as_str(), CONSUME | ANSWER) {
-            tokio::time::sleep_until(release).await;
-        }
-        answer
-    }
-    async fn ticket_op_inner(
         &self,
         shared: &Arc<Shared<P, J>>,
         request: &ServiceRequest,
@@ -160,7 +142,6 @@ where
                 let store = self.creators_store(shared, grant.space, restore).await?;
                 let link: LinkId = grant.redemption.link;
                 let row = store.inspect(link).await.map_err(refused)?;
-                // Before the store's own floor, so that a stranger meets only the one above.
                 if row.declaration().device != caller.device {
                     return Err(BrokerError::not_found());
                 }

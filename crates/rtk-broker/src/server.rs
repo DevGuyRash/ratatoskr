@@ -1668,6 +1668,9 @@ fn is_private_address(ip: IpAddr) -> bool {
     }
 }
 
+/// One budget for queueing, actor startup and fenced storage (§13.4).
+pub(crate) const LINK_LOOKUP: Duration = Duration::from_millis(250);
+
 /// A link fetch, `GET` or `POST` on `/l/<id>` (§13.4), answered by the link service in the
 /// links worker pool. The broker owns the URL rules (a short URL-safe ID; no query, since a
 /// link URL never carries a credential), the per-address rate limit, the response headers
@@ -1764,16 +1767,29 @@ where
     let place = format!("{ip}/{id}");
     // A stalled link service, or an answer that is long in coming, never holds the request past
     // shutdown. What a `POST` brought may have been taken by then.
+    let deadline = tokio::time::Instant::now() + LINK_LOOKUP;
+    let job = shared.pools.get(crate::pool::PoolClass::Links).run_before(
+        place.as_bytes(),
+        Some(deadline),
+        service.serve(fetch),
+    );
     let mut answer = tokio::select! {
-        answer = shared
-            .pools
-            .get(crate::pool::PoolClass::Links)
-            .run(place.as_bytes(), service.serve(fetch)) => answer,
+        answer = async {
+            if post {
+                // Only the service knows when it handed off an irreversible POST.
+                job.await
+            } else {
+                tokio::time::timeout_at(deadline, job).await.unwrap_or(Ok(LinkAnswer::NotFound))
+            }
+        } => answer,
         () = shared.cancel.cancelled() => Ok(match posted {
             true => service.interrupted(),
             false => LinkAnswer::NotFound,
         }),
     };
+    if matches!(answer, Ok(LinkAnswer::NotFound | LinkAnswer::Busy)) {
+        crate::session::hold_refusal(deadline).await;
+    }
     while let Ok(LinkAnswer::Later {
         answer: later,
         meanwhile,

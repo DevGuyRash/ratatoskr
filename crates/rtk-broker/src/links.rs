@@ -256,19 +256,15 @@ where
 
     /// Make the space's actor exist and hold its lease without any caller (public fetches).
     async fn warm(&self, shared: &Arc<Shared<P, J>>, space: SpaceId) -> BrokerResult<()> {
-        shared.journals.require_not_fail_closed()?;
-        let (reply, response) = tokio::sync::oneshot::channel();
-        crate::space::handle(shared, space).submit(
-            crate::space::Command::Exists { reply },
-            rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms),
-        )?;
-        if !response
-            .await
-            .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))??
-        {
+        if !self.served_space(shared, space).await? {
             return Err(BrokerError::not_found());
         }
         Ok(())
+    }
+
+    async fn served_space(&self, shared: &Arc<Shared<P, J>>, space: SpaceId) -> BrokerResult<bool> {
+        shared.journals.require_not_fail_closed()?;
+        crate::space::exists(shared, space).await
     }
 
     async fn process(&self, request: &ServiceRequest) -> BrokerResult<Frame> {
@@ -780,6 +776,23 @@ where
     })
 }
 
+/// Cover the whole authenticated lookup, including rights and actor startup.
+/// The store marks any handoff to commit. A timeout is never a verdict on a
+/// deposit that may have been submitted earlier.
+pub(crate) async fn lookup_frame(
+    operation: impl Future<Output = BrokerResult<Frame>>,
+    timeout: Outcome,
+) -> BrokerResult<Frame> {
+    let release = tokio::time::Instant::now() + crate::server::LINK_LOOKUP;
+    let answer = rtk_links::serving::lookup_until(release, operation)
+        .await
+        .unwrap_or_else(|| Err(BrokerError::refused(timeout)));
+    if answer.is_err() {
+        crate::session::hold_refusal(release).await;
+    }
+    answer
+}
+
 impl<P, J> FrameService for Handler<P, J>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -787,7 +800,19 @@ where
 {
     fn handle(&self, request: ServiceRequest) -> crate::Pending<'_, Vec<Frame>> {
         Box::pin(async move {
-            match self.process(&request).await {
+            use rtk_links::tickets;
+            let operation = self.process(&request);
+            let result = match request.frame.op.as_str() {
+                endpoint::GET
+                | endpoint::LIST
+                | endpoint::INVENTORY
+                | tickets::POLL
+                | tickets::REDEEM
+                | tickets::CONSUME
+                | tickets::ANSWER => lookup_frame(operation, Outcome::NotFound).await,
+                _ => operation.await,
+            };
+            match result {
                 Ok(frame) => vec![frame],
                 Err(error) => Frame::wrap(
                     request.frame.corr,
@@ -808,21 +833,27 @@ where
     J: JournalStore + Clone + 'static,
 {
     fn serve(&self, request: crate::router::LinkRequest) -> crate::Pending<'_, LinkAnswer> {
+        // Start before the pool queues this future. The server pads refusals after
+        // releasing the worker. A deposit timeout is no verdict on an earlier try.
+        let deadline = tokio::time::Instant::now() + crate::server::LINK_LOOKUP;
         Box::pin(async move {
-            // Every outcome waits for the same floor, so an unknown identifier, a hidden one
-            // and a live one cannot be told apart by the time the answer takes (§13.4 rule 4).
-            let release = tokio::time::Instant::now() + std::time::Duration::from_millis(25);
-            // Only a deposit has a body and an authorization: a ticket's credential is in the body.
-            let answer =
-                if request.post && !request.body.is_empty() && request.authorization.is_some() {
+            let deposit =
+                request.post && !request.body.is_empty() && request.authorization.is_some();
+            rtk_links::serving::lookup_until(deadline, async {
+                if deposit {
                     deposits::told(self.public_deposit(request).await)
                 } else {
                     self.public_fetch(request)
                         .await
                         .unwrap_or(LinkAnswer::NotFound)
-                };
-            tokio::time::sleep_until(release).await;
-            answer
+                }
+            })
+            .await
+            .unwrap_or(if deposit {
+                LinkAnswer::Busy
+            } else {
+                LinkAnswer::NotFound
+            })
         })
     }
 
