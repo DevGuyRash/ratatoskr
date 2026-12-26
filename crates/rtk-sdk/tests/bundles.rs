@@ -123,7 +123,7 @@ async fn a_bundle_round_trip_applies_every_item_once_through_the_pipeline() {
     assert_eq!(first.freshness, None, "a current bundle is accepted as is");
     for message in &sent {
         let entry = bob.endpoint.inbox_entry(*message).await.unwrap().unwrap();
-        assert_eq!(entry.state, InboxState::Pending);
+        assert_eq!(entry.state, InboxState::InboxOnly);
     }
     assert_eq!(text_of(&bob, sent[2]).await, "offline 2");
 
@@ -389,7 +389,7 @@ async fn a_crash_mid_import_resumes_without_re_applying_any_item() {
             "each item is applied exactly once"
         );
         let entry = bob.endpoint.inbox_entry(*message).await.unwrap().unwrap();
-        assert_eq!(entry.state, InboxState::Pending);
+        assert_eq!(entry.state, InboxState::InboxOnly);
     }
     assert_eq!(text_of(&bob, sent[1]).await, "offline 1");
 }

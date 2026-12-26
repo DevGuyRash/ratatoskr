@@ -364,6 +364,7 @@ fn apply_item(
         receive::Sequenced::Delivery {
             deliver: Box::new(deliver),
             freshness: freshness.cloned(),
+            bundled: true,
         },
     )? {
         receive::Taken::Applied(reports) => Ok(reports
@@ -499,6 +500,7 @@ impl Endpoint {
                                 receive::Sequenced::Delivery {
                                     deliver: Box::new(deliver),
                                     freshness,
+                                    bundled: true,
                                 },
                             )?;
                         }
@@ -559,7 +561,7 @@ impl Endpoint {
             let mut released = 0;
             for (_, mut entry) in entries {
                 if entry.state == InboxState::Held(Outcome::OfflineStale) {
-                    entry.state = InboxState::Pending;
+                    entry.state = InboxState::InboxOnly;
                     dispatch::store_entry(ctx.tx, &entry)?;
                     released += 1;
                 }
