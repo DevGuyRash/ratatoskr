@@ -1732,7 +1732,7 @@ where
                 handle.cursor_reads.insert(read.space);
                 (handle.principal, handle.selected_e1)
             };
-            {
+            let departed = {
                 let mut told = self.inner.told.lock().unwrap();
                 let info = told.entry(read.space).or_default();
                 info.readers.insert(session);
@@ -1742,34 +1742,11 @@ where
                 if info.silent_reads {
                     return Some(Vec::new());
                 }
-            }
-            if self
-                .inner
-                .told
-                .lock()
-                .unwrap()
-                .get(&read.space)
-                .is_some_and(|told| told.silent_reads)
-            {
-                return Some(Vec::new());
-            }
-            if self
-                .inner
-                .told
-                .lock()
-                .unwrap()
-                .get_mut(&read.space)
-                .is_some_and(|t| std::mem::take(&mut t.omit_next_read))
-            {
-                return None;
-            }
-            let departed = self
-                .inner
-                .told
-                .lock()
-                .unwrap()
-                .get(&read.space)
-                .and_then(|t| t.departed);
+                if std::mem::take(&mut info.omit_next_read) {
+                    return None;
+                }
+                info.departed
+            };
             if departed.is_some_and(|(who, until)| who == device && read.after >= until) {
                 let outcome = Outcome::NotFound;
                 return Some(vec![Frame::wrap(frame.corr, &Refused { outcome }).ok()?]);
