@@ -950,12 +950,14 @@ pub async fn lookup_until<T>(
     deadline: tokio::time::Instant,
     operation: impl std::future::Future<Output = T>,
 ) -> Option<T> {
+    // Each wrapper would hold the operation twice, as its argument and as what it awaits. A nested
+    // serving call then takes more of its thread's stack than there is.
+    let mut operation = Box::pin(operation);
     if EFFECT.try_with(|_| ()).is_ok() {
         return Some(operation.await);
     }
     EFFECT
         .scope(std::cell::Cell::new(false), async {
-            tokio::pin!(operation);
             tokio::select! {
                 biased;
                 () = tokio::time::sleep_until(deadline) => {
@@ -976,6 +978,7 @@ pub async fn lookup_until<T>(
 pub(crate) async fn uniform<T>(
     operation: impl std::future::Future<Output = Result<T>>,
 ) -> Result<T> {
+    let operation = Box::pin(operation);
     if EFFECT.try_with(|_| ()).is_ok() {
         return operation.await;
     }
