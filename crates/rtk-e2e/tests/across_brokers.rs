@@ -88,7 +88,6 @@ impl Org {
             .arg(&list)
             .args(partners)
             .env_clear()
-            .env("RTK_E2E_PARTNERS", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -294,6 +293,8 @@ impl Site {
 
 /// Two ordinary deployments, whose operators then peer their brokers.
 async fn orgs() -> (Org, Org) {
+    // Build before starting the clocks on introductions and space cards.
+    support::binary("rtk-cli", "rtk").await;
     let mut sites = Vec::new();
     let mut started = Vec::new();
     // Alice makes groups, for which her controller keys are elsewhere. Bob decides where he sits.
@@ -322,7 +323,6 @@ async fn orgs() -> (Org, Org) {
             broker: None,
             env,
         };
-        org.daemon.enable_partner_test().await;
         org.start().await;
         orgs.push(org);
     }
