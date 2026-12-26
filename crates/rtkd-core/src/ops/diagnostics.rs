@@ -178,14 +178,6 @@ async fn preflight_endpoint(
     let rtk_api::dto::PreflightAction::Send(send) = input.action else {
         return unavailable(operation, "preflight action mismatch");
     };
-    let quote = if send.quote.is_some() {
-        Some(
-            send.reply_to
-                .ok_or_else(|| Error::malformed("quote requires reply target"))?,
-        )
-    } else {
-        None
-    };
     let (preview, evaluated) = endpoint
         .preview_message(
             rtk_sdk::SendPreviewInput {
@@ -202,11 +194,11 @@ async fn preflight_endpoint(
                     triggers: rtk_types::BurnClass::new(burn.triggers),
                     hide_until_floor: burn.hide_until_floor,
                 }),
-                quote,
+                reply_to: send.reply_to,
+                quote: send.quote.map(super::message::quote).transpose()?,
             },
             send.text,
             super::message::mentions(send.mentions, send.role_mentions),
-            send.reply_to,
             send.automatic,
             send.retention,
         )

@@ -28,7 +28,8 @@ pub struct SendPreviewInput {
     pub wake: WakeLevel,
     pub wake_targets: BTreeSet<rtk_types::PrincipalId>,
     pub burn: Option<HeaderBurnClass>,
-    pub quote: Option<MessageRef>,
+    pub reply_to: Option<MessageRef>,
+    pub quote: Option<rtk_proto::Quote>,
 }
 
 impl Endpoint {
@@ -154,7 +155,8 @@ impl Endpoint {
         .await
     }
     /// Evaluate send's space, posting-right, wake-shape and retention gates without queuing,
-    /// allocating identifiers, making a claim, opening content or recording a disclosure.
+    /// allocating identifiers, consuming a view or recording a disclosure. Quoted excerpts
+    /// are checked against the held body without returning its contents.
     /// Recipient-local consent is deliberately absent: the surface must report it unknown.
     pub async fn preflight_send(&self, input: SendPreviewInput) -> Result<SendPreview> {
         self.inspect(move |ctx| {
@@ -169,7 +171,6 @@ impl Endpoint {
         input: SendPreviewInput,
         text: String,
         mentions: Vec<rtk_proto::Mention>,
-        reply: Option<MessageRef>,
         automatic: Option<bool>,
         retention: Option<rtk_types::RetentionClass>,
     ) -> Result<(SendPreview, EndpointPreview)> {
@@ -185,7 +186,6 @@ impl Endpoint {
                 TextFacts {
                     text,
                     mentions,
-                    reply,
                     automatic,
                     retention,
                 },
@@ -211,7 +211,6 @@ impl Endpoint {
 struct TextFacts {
     text: String,
     mentions: Vec<rtk_proto::Mention>,
-    reply: Option<MessageRef>,
     automatic: Option<bool>,
     retention: Option<rtk_types::RetentionClass>,
 }
@@ -228,6 +227,7 @@ fn send_in(
         wake,
         wake_targets,
         burn,
+        reply_to,
         quote,
     } = input;
 
@@ -270,18 +270,21 @@ fn send_in(
     );
     compose.mentions = facts.mentions;
     compose.wake_targets = wake_targets;
-    compose.reply_to = facts.reply;
+    compose.reply_to = reply_to;
+    compose.quote = quote;
+    compose.retention = facts.retention;
     compose.automatic = facts.automatic;
     compose.burn = burn;
+    crate::ops::prepare_quote(ctx, &mut compose)?;
     crate::ops::prepare_reply(ctx, &compose)?;
     crate::mention::prepare(ctx, &mut compose)?;
-    let class = crate::outbox::chosen_burn(ctx, &record, &compose)?;
-    let envelope = crate::outbox::send_envelope(ctx, &record, to, facts.retention)?;
+    let (class, _) = crate::outbox::inherited_burn(ctx, &record, &compose)?;
+    let envelope = crate::outbox::send_envelope(ctx, &record, to, compose.retention)?;
     let delivery = Delivery {
         mentions: compose.mentions,
-        reply_to: facts.reply,
+        reply_to,
         burn: Some(class.clone()),
-        retention: facts.retention,
+        retention: compose.retention,
         ..Default::default()
     };
     let mut conflicts = Vec::new();
@@ -300,28 +303,6 @@ fn send_in(
     }
     if let Err(error) = rtk_retention::policy::check_send(&envelope, &class, ctx.now) {
         conflicts.push(rtk_types::HasOutcome::outcome(&error));
-    }
-    if let Some(quote) = quote {
-        let held = crate::receive::message(ctx.tx, quote.space, quote.seq)?
-            .filter(|held| held.reference() == quote)
-            .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-        let reply = rtk_retention::derivatives::SourceClass {
-            source: quote,
-            sequenced_at: ctx.now,
-            burn: class,
-            retention: envelope.retention,
-        };
-        let source = rtk_retention::derivatives::SourceClass {
-            source: quote,
-            sequenced_at: held.annotation.statement.delivered_at,
-            burn: held.header.statement.burn_class.clone(),
-            retention: held.header.statement.retention_class,
-        };
-        if let Err(error) =
-            rtk_retention::derivatives::check_quote_class(&reply, &source, &envelope)
-        {
-            conflicts.push(rtk_types::HasOutcome::outcome(&error));
-        }
     }
     let destinations = crate::gateway_inventory::records(ctx, space)?
         .into_iter()
