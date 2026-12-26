@@ -873,6 +873,7 @@ pub(crate) fn apply_sequenced(
             let entitled = record
                 .policy
                 .may_write_register(&write.register, sender, at);
+            let prior = register.current().map(|value| value.seq);
             let result = register.apply(
                 message.seq,
                 write.clone(),
@@ -891,26 +892,16 @@ pub(crate) fn apply_sequenced(
                         &rtk_codec::to_vec(&(record.space, &write.register))?,
                     )?
                     .unwrap_or(rtk_delivery::RegisterHistory::All);
-                if let rtk_delivery::RegisterHistory::LatestOnly(trigger) = mode {
-                    let mut machine = rtk_delivery::Register::with_history(&write.register, mode)?;
-                    for (seq, prior, burned) in &log.writes {
-                        machine.write(*seq, prior.value.clone(), None)?;
-                        if *burned {
-                            machine.burn(*seq)?;
-                        }
-                    }
-                    for (seq, _) in machine.replacement_burns() {
-                        if ctx
-                            .tx
-                            .exists("register-replacement-burn", &seq_key(record.space, *seq))?
-                        {
-                            continue;
-                        }
-                        ctx.tx.put(
-                            "register-replacement-burn",
-                            &seq_key(record.space, *seq),
-                            &(trigger, annotation.statement.delivered_at, message),
-                        )?;
+                if let (rtk_delivery::RegisterHistory::LatestOnly(trigger), Some(seq)) = (mode, prior)
+                    && !ctx.tx.exists("register-replacement-burn", &seq_key(record.space, seq))?
+                {
+                    ctx.tx.put(
+                        "register-replacement-burn",
+                        &seq_key(record.space, seq),
+                        &(trigger, annotation.statement.delivered_at, message),
+                    )?;
+                    if trigger == rtk_types::BurnTrigger::AfterAck {
+                        ctx.tx.put("register-replaced", &seq_key(record.space, message.seq), &seq)?;
                     }
                 }
             }

@@ -28,13 +28,14 @@ pub(crate) fn notice_key(target: MessageRef) -> BrokerResult<rtk_proto::DedupKey
     )?))
 }
 
-/// The recipient endpoints of the message at `seq`, if it burns once they acknowledged it.
+/// Register history is sealed. Collect acknowledgments for state writes too, since
+/// members may need them to retire the previous write (§6.13).
 pub(crate) fn recipients(record: &LogRecord, seq: Seq, roster: &Roster) -> BTreeSet<DeviceId> {
     let LogRecord::Message(message) = record else {
         return BTreeSet::new();
     };
     let header = &message.header.statement;
-    if !header
+    if header.kind != rtk_types::Kind::State && !header
         .burn_class
         .triggers
         .triggers()

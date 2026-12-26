@@ -401,6 +401,36 @@ async fn a_message_burns_once_every_recipient_acknowledged_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn latest_only_waits_for_every_recipient_of_the_replacement() {
+    let life = Life::new().await;
+    life.admit_newcomer().await;
+    let space = life.space();
+    let thread = life.thread().await;
+    let writer = life.f.members[0].endpoint();
+    let mode = writer.coordinate(space, rtk_delivery::CoordinationCommand::RegisterHistory {
+        register: "plan".into(),
+        history: rtk_delivery::RegisterHistory::LatestOnly(BurnTrigger::AfterAck),
+    }).await.unwrap();
+    life.accepted(0, mode).await;
+    let write = async |value: u8| {
+        let id = writer.write_register(space, thread, "plan".into(), vec![value], None).await.unwrap();
+        life.accepted(0, id).await
+    };
+    let first = write(1).await;
+    let second = write(2).await;
+    life.f.members[1].endpoint().acknowledge(second).await.unwrap();
+    for member in &life.f.members {
+        assert!(member.endpoint().body(first).await.is_ok());
+    }
+    life.f.members[2].endpoint().acknowledge(second).await.unwrap();
+    for member in &life.f.members {
+        until(async || member.endpoint().erasure(first).await.unwrap() != rtk_sdk::Erasure::Held).await;
+        assert_eq!(member.endpoint().register(space, "plan".into()).await.unwrap().unwrap().seq, second.seq);
+    }
+    life.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_request_and_its_inputs_burn_when_it_is_cancelled() {
     let life = Life::new().await;
     life.envelope(DurationMs::ZERO, Some(BurnTrigger::OnOperationalClose))

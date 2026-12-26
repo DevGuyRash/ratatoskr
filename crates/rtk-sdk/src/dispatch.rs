@@ -692,10 +692,8 @@ pub(crate) fn retention_gate(
             rtk_types::BurnTrigger::AfterDuration { after } => {
                 Some(replaced_at.saturating_add(after))
             }
-            rtk_types::BurnTrigger::AfterAck => ctx.tx.get::<rtk_types::Timestamp>(
-                "register-replacement-ack",
-                &seq_key(replacement.space, replacement.seq),
-            )?,
+            rtk_types::BurnTrigger::AfterAck => crate::acknowledgment::load(ctx.tx, replacement)?
+                .map(|ack| ack.at.min(ctx.now)),
             _ => None,
         };
         if let Some(at) = due {
@@ -1571,7 +1569,6 @@ impl Endpoint {
                     }
                 }
             }
-            ctx.tx.put("register-replacement-ack", &key, &ctx.now)?;
             crate::activation::clear_unread(ctx.tx, message.space, message.seq)?;
             queue_receipt(ctx, receipt)
         })
