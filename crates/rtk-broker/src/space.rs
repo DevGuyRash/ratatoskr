@@ -3807,7 +3807,6 @@ where
         if receipts.iter().any(|signed| matches!(signed.statement.subject(), ReceiptSubject::Message(reference) if reference.seq >= state.next_seq)) {
             return Err(BrokerError::refused(Outcome::Malformed));
         }
-        let mut observations = Vec::new();
         let mut delivered_through: Option<Seq> = None;
         let mut acknowledged = false;
         let mut reported: BTreeMap<DeviceId, Vec<Report>> = BTreeMap::new();
@@ -3829,19 +3828,19 @@ where
                     .await?;
                 }
                 if signed.statement.kind() == ReceiptKind::DeliveredToEndpoint && device != sender {
-                    use rtk_retention::audit::{AuditEvent, AuditKind, AuditSubject};
-                    observations.push((
-                        rtk_proto::tagged_digest(
-                            "ratatoskr.audit.delivered",
-                            &(reference, device),
-                        )?,
-                        AuditEvent {
-                            kind: AuditKind::Delivered,
-                            subject: AuditSubject::Message(*reference),
-                            actor: Some(device),
+                    let seen =
+                        rtk_proto::DedupKey(crate::audit::delivery_source(*reference, device)?);
+                    if txn.get(StateTable::Registers, seen).await?.is_none() {
+                        rtk_store::audit::Observation {
+                            action: rtk_store::audit::Action::Delivered(*reference),
+                            actor: device,
                             at: now,
-                        },
-                    ));
+                            generation: lease.generation,
+                        }
+                        .record(&mut txn)
+                        .await?;
+                        txn.put(StateTable::Registers, seen, vec![1]).await?;
+                    }
                 }
                 let reports = reported.entry(sender).or_default();
                 reports.push(signed.clone().into());
@@ -3914,7 +3913,6 @@ where
         if acknowledged {
             self.retention_next = Some(now);
         }
-        crate::audit::observed(&self.shared, space, lease.generation, observations).await?;
         for (sender, reports) in reported {
             for report in reports {
                 if let Report::Receipt(receipt) = report {
@@ -5095,33 +5093,7 @@ where
             let Some(recipient) = recipient else {
                 return Err(BrokerError::refused(Outcome::Malformed));
             };
-            let decision = || async {
-                use rtk_retention::audit::{AuditEvent, AuditKind, AuditSubject};
-                let source = rtk_proto::tagged_digest(
-                    "ratatoskr.audit.join-decision",
-                    &(self.space, request, recipient),
-                )?;
-                crate::audit::observed(
-                    &self.shared,
-                    self.space,
-                    lease.generation,
-                    vec![(
-                        source,
-                        AuditEvent {
-                            kind: AuditKind::JoinRequestDecided,
-                            subject: AuditSubject::Principal(recipient),
-                            actor: Some(caller.device),
-                            at: now,
-                        },
-                    )],
-                )
-                .await
-            };
             if value.handoffs.get(&caller.device) == Some(&(recipient, response.clone())) {
-                if !value.readmission && value.approver_device == Some(caller.device) {
-                    drop(txn);
-                    decision().await?;
-                }
                 return Ok(Accepted {
                     seq: None,
                     data: None,
@@ -5209,10 +5181,17 @@ where
             txn.put(StateTable::Registers, key, encode(&value)?).await?;
             txn.put(StateTable::Registers, index_key, encode(&active)?)
                 .await?;
-            txn.commit().await?;
             if deciding {
-                decision().await?;
+                rtk_store::audit::Observation {
+                    action: rtk_store::audit::Action::JoinDecision(request, recipient),
+                    actor: caller.device,
+                    at: now,
+                    generation: lease.generation,
+                }
+                .record(&mut txn)
+                .await?;
             }
+            txn.commit().await?;
             return Ok(Accepted {
                 seq: None,
                 data: None,

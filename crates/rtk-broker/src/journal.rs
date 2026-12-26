@@ -1537,6 +1537,8 @@ pub(crate) struct AttemptSummary {
     pub(crate) claim_generation: rtk_types::Generation,
     pub(crate) executor: DeviceId,
     pub(crate) effect_class: rtk_types::EffectClass,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    external_delivery: bool,
 }
 
 pub(crate) fn store_invalid(error: impl std::fmt::Display) -> StoreError {
@@ -1765,6 +1767,53 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
     })
 }
 
+/// §6.6, §9.3. An intent alone says nothing about completion. Match the signed
+/// result to the original executor's attempt before attributing an export.
+async fn record_export<T: ApplyTxn>(
+    tx: &mut T,
+    entry: &JournalEntry,
+    event: &EvidenceEvent,
+) -> Result<(), StoreError> {
+    let (attempt, request, effect, time, executor) = match event {
+        EvidenceEvent::Outcome(o) if o.statement.status == rtk_proto::OutcomeStatus::Done => {
+            let r = &o.statement;
+            (
+                r.attempt_id,
+                r.request_id,
+                r.effect_id,
+                r.time,
+                Some((r.executor, r.claim_generation)),
+            )
+        }
+        EvidenceEvent::Reconciliation(o)
+            if o.statement.resolution == rtk_proto::Resolution::ConfirmedDone =>
+        {
+            let r = &o.statement;
+            (r.attempt_id, r.request_id, r.effect_id, r.time, None)
+        }
+        _ => return Ok(()),
+    };
+    let Some(bytes) = tx.get(state_key("attempt", attempt.as_bytes())).await? else {
+        return Ok(());
+    };
+    let original: AttemptSummary = rtk_codec::from_slice(&bytes).map_err(store_invalid)?;
+    if original.external_delivery
+        && original.request == request
+        && original.effect_id == effect
+        && executor.is_none_or(|owner| owner == (original.executor, original.claim_generation))
+    {
+        rtk_store::audit::Observation {
+            action: rtk_store::audit::Action::ExternalDelivery(attempt),
+            actor: original.executor,
+            at: time,
+            generation: entry.generation(),
+        }
+        .apply(tx)
+        .await?;
+    }
+    Ok(())
+}
+
 /// The evidence apply handler: record broker-visible attempt metadata, outcomes, reconciler
 /// resolutions (which clear an evidence-gap mark) and approval consumptions.
 fn apply_evidence<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> ApplyFuture<'a> {
@@ -1783,6 +1832,7 @@ fn apply_evidence<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> Ap
                 .await;
         }
         let event = EvidenceEvent::from_body(entry.body()).map_err(store_invalid)?;
+        record_export(tx, entry, &event).await?;
         match &event {
             EvidenceEvent::Attempt(attempt) => {
                 let record = &attempt.record().statement;
@@ -1801,6 +1851,15 @@ fn apply_evidence<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> Ap
                     claim_generation: record.claim_generation,
                     executor: record.executor,
                     effect_class: record.effect_class,
+                    external_delivery: attempt.disclosure().is_some_and(|intent| {
+                        match &intent.statement.path {
+                            rtk_proto::DisclosurePath::Webhook => true,
+                            rtk_proto::DisclosurePath::Bridge(mode) => {
+                                matches!(mode.as_str(), "mirror" | "relay-sealed")
+                            }
+                            _ => false,
+                        }
+                    }),
                 };
                 tx.put(
                     state_key("attempt", record.attempt_id.as_bytes()),
