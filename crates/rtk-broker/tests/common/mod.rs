@@ -74,14 +74,14 @@ macro_rules! on_both {
                 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
                 async fn sqlite() {
                     if let Some(env) = $crate::common::Env::new($crate::common::Backend::Sqlite).await {
-                        super::$scenario(env).await;
+                        rtk_testkit::boxed(|| super::$scenario(env)).await;
                     }
                 }
 
                 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
                 async fn postgres() {
                     if let Some(env) = $crate::common::Env::new($crate::common::Backend::Postgres).await {
-                        super::$scenario(env).await;
+                        rtk_testkit::boxed(|| super::$scenario(env)).await;
                     }
                 }
             }

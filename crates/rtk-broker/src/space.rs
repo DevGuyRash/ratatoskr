@@ -5464,6 +5464,9 @@ where
             )
             .await?;
         self.policy = policy;
+        // Committed whatever becomes of the steps below. A burn is refused while this differs from
+        // what is stored.
+        self.state.policy_generation = self.policy.generation;
         if let Some((_, floor)) = floor_update {
             self.floor = floor;
         }
@@ -5473,7 +5476,6 @@ where
             // apply_authority durably schedules the same event-aware scan.
             self.retention_next = Some(Timestamp::UNIX_EPOCH);
         }
-        self.state.policy_generation = self.policy.generation;
         self.list();
         if retention.is_some() {
             // Scan inputs can change after the policy committed (§19).
