@@ -73,6 +73,9 @@ pub enum SdkError {
     /// The high-risk rights of this device are withheld (§4.6): `policy-denied`, and why.
     #[error("policy-denied: {0}")]
     Withheld(Withheld),
+    /// A statement about this principal's consent cannot be journaled from here (§12.9), and why.
+    #[error("{outcome}: {0}", outcome = .0.outcome())]
+    Consent(ConsentRefused),
     /// A server dated its own answer further from this device's clock than two clocks may differ:
     /// `policy-input-stale`, and why.
     #[error("policy-input-stale: {}", CLOCKS_APART)]
@@ -138,6 +141,49 @@ pub enum Withheld {
     Objected,
 }
 
+/// Why this device does not journal a signed statement about its principal's consent, as the person
+/// reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ConsentRefused {
+    /// It was signed as it reads.
+    #[error(
+        "This statement says in the open whom you refuse, and everybody who shares a space with you could read it on the server. Sign it once more with this version of `rtkd device sign`, which seals it."
+    )]
+    Readable,
+    /// It is sealed, and nobody told this device what it says.
+    #[error(
+        "This statement is sealed, and what it says is missing. Take the text exactly as `rtkd device sign` printed it."
+    )]
+    Closed,
+    /// An earlier one that is in effect cannot be read on this device.
+    #[error(
+        "An earlier change of your consent is in effect, and this device does not know what it says. It asks your other devices for that; those that share a note-to-self with it answer once they are online. If you still have the signed text of that change, give it to this device as you gave it to the other one. If neither is possible any more, start anew: sign a `consent-reset` with the rules you want and `\"follows\":{}`. It replaces everything decided before.",
+        json(.follows)
+    )]
+    Unread {
+        /// What a statement that starts anew has to name.
+        follows: Option<[u8; 32]>,
+    },
+}
+
+impl ConsentRefused {
+    fn outcome(&self) -> Outcome {
+        match self {
+            Self::Readable => Outcome::PolicyDenied,
+            Self::Closed => Outcome::Malformed,
+            Self::Unread { .. } => Outcome::PolicyInputStale,
+        }
+    }
+}
+
+/// `digest` as it stands in the JSON of a statement.
+fn json(digest: &Option<[u8; 32]>) -> String {
+    digest.map_or_else(
+        || "null".to_owned(),
+        |digest| format!("{digest:?}").replace(' ', ""),
+    )
+}
+
 impl SdkError {
     /// A typed refusal.
     pub fn outcome_error(outcome: Outcome) -> Self {
@@ -195,6 +241,7 @@ impl HasOutcome for SdkError {
             SdkError::CeremonyRequired(_) => Outcome::CeremonyRequired,
             SdkError::SpaceIsPublic => Outcome::PolicyDenied,
             SdkError::Withheld(_) => Outcome::PolicyDenied,
+            SdkError::Consent(why) => why.outcome(),
             SdkError::ClocksApart | SdkError::DatedAhead => Outcome::PolicyInputStale,
             SdkError::NotifyRefused(_) => Outcome::PolicyDenied,
         }
@@ -210,6 +257,7 @@ impl HasOutcome for SdkError {
     fn explanation(&self) -> Option<String> {
         match self {
             SdkError::Withheld(why) => Some(why.to_string()),
+            SdkError::Consent(why) => Some(why.to_string()),
             SdkError::Store(error) => error.explanation(),
             SdkError::Codec(error) => error.explanation(),
             SdkError::ClocksApart => Some(CLOCKS_APART.to_owned()),

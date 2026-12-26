@@ -39,6 +39,10 @@ pub struct BackupMetadata {
     /// This principal's external-key bindings (§4.11), as this endpoint installed them.
     pub bindings: Vec<crate::identity_bindings::StoredBinding>,
     pub consent: Option<rtk_proto::ConsentManifest>,
+    /// What this principal's sealed consent statements say. Its journal has the statements
+    /// themselves, so what is decided there counts again on a device that restores this.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub openings: Vec<rtk_proto::ConsentOpening>,
     pub consent_generation: u64,
     pub policy_generation: rtk_types::Generation,
     /// The last checkpoint each peer device was compared at, in every space.
@@ -467,6 +471,8 @@ impl Endpoint {
                     }
                 }
             }
+            // First, so that what the backup restricts is added to what the controllers decided.
+            crate::openings::take(ctx, &metadata.openings)?;
             let consent = restore_consent(ctx, metadata.consent)?;
             let came = restore_history(ctx, history, expires)?;
             let messages = came.values().sum::<u64>() as usize;
@@ -798,6 +804,7 @@ fn build(
         bindings: crate::identity_bindings::export(ctx)?,
         consent_generation: consent.as_ref().map_or(0, |m| m.version),
         consent,
+        openings: crate::openings::all(ctx)?,
         policy_generation: record.policy.generation,
         verification,
         at: ctx.now,

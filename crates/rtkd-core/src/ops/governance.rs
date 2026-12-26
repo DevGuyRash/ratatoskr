@@ -8,7 +8,7 @@ fn governance_refused(operation: OperationId, outcome: Outcome) -> Result<Value>
 fn statement_matches(operation: OperationId, body: &rtk_proto::ControllerStatementBody) -> bool {
     use rtk_proto::ControllerStatementBody;
     matches!(
-        (operation, body),
+        (operation, body.opened()),
         (
             OperationId::ConsentLoosen,
             ControllerStatementBody::ConsentLoosen(_)
@@ -17,6 +17,7 @@ fn statement_matches(operation: OperationId, body: &rtk_proto::ControllerStateme
         ) | (
             OperationId::ConsentReplace,
             ControllerStatementBody::ConsentReplace(_)
+                | ControllerStatementBody::ConsentReset { .. }
         ) | (
             OperationId::ConsentBridgeOptIn,
             ControllerStatementBody::BridgeOptIn { .. }
