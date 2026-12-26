@@ -83,7 +83,14 @@ fn connector(env: &Env, pki: &sdk::Pki, address: std::net::SocketAddr) -> rtk_sd
 
 impl World {
     async fn new(env: Env) -> Self {
-        let mut pki = sdk::system_pki();
+        Self::with_clocks(env, sdk::system_pki(), None).await
+    }
+
+    async fn with_clocks(
+        env: Env,
+        mut pki: sdk::Pki,
+        clock: Option<Arc<rtk_env::ManualClock>>,
+    ) -> Self {
         // The endpoints pin the key that the broker derives from its seed.
         let mut signing = zeroize::Zeroizing::new([0; 32]);
         rtk_crypto::hkdf_sha256(
@@ -94,7 +101,12 @@ impl World {
         )
         .unwrap();
         pki.broker = SigningKey::generate(&mut SeededRng::from_seed(*signing), KeyClass::Broker);
-        let broker = env.start(trusting(&pki)).await;
+        let mut start = trusting(&pki);
+        if let Some(clock) = clock {
+            start.clock = Some(clock);
+            start.limits.session_ttl_ms = 30_000;
+        }
+        let broker = env.start(start).await;
         let address = broker.addr;
         let mut people: Vec<Seat> = Vec::new();
         for seed in 9201..9204 {
@@ -994,4 +1006,67 @@ async fn a_wake_reaches_the_agent_over_each_binding() {
         assert_eq!(dispatch.level, WakeLevel::Normal);
         world.close().await;
     }
+}
+
+/// PRD §5 and §4.4. A missing frames route cannot acknowledge session.close.
+/// The device clock reaches expiry first. A premature proof would permanently
+/// quarantine the device, while insisting on HTTP cleanup would strand it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wss_returns_after_broker_expiry_when_the_https_route_is_gone() {
+    use rtk_sdk::ClientStatus;
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let blocked = Held::block("broker.block_upgrade");
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let now = common::now();
+    let broker = Arc::new(rtk_env::ManualClock::new(now));
+    let device = Arc::new(rtk_env::ManualClock::new(now));
+    let world = World::with_clocks(env, sdk::Pki::new(device.clone()), Some(broker.clone())).await;
+    let mut expected = vec!["0 is here", "1 is here", "2 is here"];
+    world.all_have(&[0, 1, 2], &expected).await;
+    let mut status = world.people[0].client.status();
+    let before = status.borrow_and_update().clone();
+    assert!(matches!(before, ClientStatus::Connected { .. }));
+    let _frames = Held::block("broker.block_frames");
+    let _hello = Held::block("broker.block_hello");
+    device.advance(DurationMs::from_secs(31));
+    drop(blocked);
+
+    // A queued send loses its HTTP route. Observe a retry while the old
+    // session is live, without forcing the client to reconnect.
+    let id = world.send(0, "queued during the outage").await;
+    tokio::time::timeout(PATIENCE, async {
+        let mut disconnected = 0;
+        while disconnected < 2 {
+            status.changed().await.unwrap();
+            match &*status.borrow_and_update() {
+                ClientStatus::Disconnected(_) => disconnected += 1,
+                ClientStatus::Connecting => {}
+                other => panic!("unexpected status before broker expiry: {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    // Move both clocks beyond the first persisted outbox retry as well.
+    device.advance(DurationMs::from_secs(10));
+    broker.advance(DurationMs::from_secs(41));
+    let _ = tokio::time::timeout(
+        PATIENCE,
+        status.wait_for(|now| matches!(now, ClientStatus::Connected { .. }) && now != &before),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    world.people[0]
+        .client
+        .wait_accepted(id, PATIENCE)
+        .await
+        .unwrap();
+    expected.push("queued during the outage");
+    world.all_have(&[0, 1, 2], &expected).await;
+    world.says(1, "back on the socket").await;
+    expected.push("back on the socket");
+    world.all_have(&[0, 1, 2], &expected).await;
+    world.close().await;
 }
