@@ -124,14 +124,21 @@ async fn shared(env: Env) {
         &mut [&mut laptop, &mut phone],
     )
     .await;
-    claim(&mut laptop, me, receipt(&laptop_id, twice))
-        .await
-        .unwrap();
     for client in [owner, laptop, phone] {
         client.close().await;
     }
     broker.stop().await;
+    let restored = older_primary(&env).await;
     let broker = env.start(Start::default()).await;
+    let mut laptop = Client::connect(broker.addr, &env.ca, &laptop_id).await;
+    claim(&mut laptop, me, receipt(&laptop_id, twice))
+        .await
+        .unwrap();
+    laptop.close().await;
+    broker.stop().await;
+    let broker = env
+        .start_with(&restored, env.seed, Start::default(), None)
+        .await;
     let mut laptop = Client::connect(broker.addr, &env.ca, &laptop_id).await;
     let mut phone = Client::connect(broker.addr, &env.ca, &phone_id).await;
     let second = claim(&mut phone, me, receipt(&phone_id, twice))

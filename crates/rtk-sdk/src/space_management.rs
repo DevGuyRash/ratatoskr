@@ -739,17 +739,21 @@ impl Endpoint {
                 group: group.clone(),
                 statement,
             };
-            let carrier = crate::outbox::queue(
-                ctx,
-                Compose::new(
-                    space,
-                    record.main_thread,
-                    Payload::Control(ControlPayload::Domain {
-                        name: CONTROL.into(),
-                        body: rtk_codec::to_vec(&change)?,
-                    }),
-                ),
-            )?;
+            let mut control = Compose::new(
+                space,
+                record.main_thread,
+                Payload::Control(ControlPayload::Domain {
+                    name: CONTROL.into(),
+                    body: rtk_codec::to_vec(&change)?,
+                }),
+            );
+            if change.policy.retention_floor != record.policy.retention_floor
+                || change.policy.retention_ceiling != record.policy.retention_ceiling
+            {
+                control.state_change =
+                    Some((rtk_proto::StateChange::RetentionPolicy, Generation(0)));
+            }
+            let carrier = crate::outbox::queue(ctx, control)?;
             crate::outbox::note_change(ctx, space, carrier)?;
             let outbox = if group != record.group {
                 crate::outbox::require_lasting(ctx, &record, "space:admin")?;
@@ -922,6 +926,9 @@ impl Endpoint {
                         .generation
                         .next()
                         .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+                }
+                if administers(&record.policy, ctx.principal()?, ctx.now) {
+                    policy.retention_through = Some(record.cursor);
                 }
                 let change = match unpublished(ctx, space)? {
                     Some((change, true)) => Some(change),

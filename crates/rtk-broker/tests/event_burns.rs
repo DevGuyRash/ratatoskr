@@ -15,6 +15,9 @@ use rtk_types::{
 use std::sync::Arc;
 
 on_both! {
+    expired_authority_cannot_burn_or_close => ends;
+    deletions_wait_for_the_sealed_hold_across_role_publication => hold;
+    a_clock_step_back_does_not_predate_the_message => rollback;
     evidence_burns_only_after_the_dispute_window => dispute_close;
     a_closed_space_takes_nothing_new_and_stays_closed => space_close;
     acknowledgments_burn_when_the_last_recipient_gave_one => after_ack;
@@ -224,6 +227,13 @@ async fn space_close(env: Env) {
         post(&mut owner, space, 1, &partial, |_| {}).await,
         Err(Outcome::HeaderMismatch)
     );
+    owner.close().await;
+    member.close().await;
+    broker.stop().await;
+    let restored = older_primary(&env).await;
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &guest).await;
     let closed = post(&mut owner, space, 1, &close_statement(), |_| {})
         .await
         .unwrap();
@@ -241,7 +251,9 @@ async fn space_close(env: Env) {
     member.close().await;
     broker.stop().await;
 
-    let broker = env.start(Start::default()).await;
+    let broker = env
+        .start_with(&restored, env.seed, Start::default(), None)
+        .await;
     let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
     for spec in [Spec::text(), close_statement()] {
         assert_eq!(
@@ -335,5 +347,181 @@ async fn after_ack(env: Env) {
     owner.close().await;
     one.close().await;
     two.close().await;
+    broker.stop().await;
+}
+
+async fn rollback(env: Env) {
+    use rtk_broker::wire::{AuthorityAck, BurnSubmit};
+    let start = now();
+    let clock = Arc::new(rtk_env::ManualClock::new(start));
+    let broker = env
+        .start(Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        })
+        .await;
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    clock.advance(DurationMs::from_secs(5));
+    let sent = send_text(&mut owner, space, 0, b"before rollback").await;
+    let (target, requested_at) = sequenced(&sent);
+    assert!(requested_at > start);
+    clock.set(start);
+    let request = Signed::sign(
+        rtk_proto::BurnRequest {
+            target,
+            requester: id.device,
+            requested_at,
+        },
+        &id.key,
+    )
+    .unwrap();
+    open_or_refusal::<AuthorityAck>(
+        &owner
+            .call(&BurnSubmit {
+                request: request.clone(),
+            })
+            .await,
+    )
+    .unwrap();
+    assert_eq!(
+        burns(&mut owner, &broker.key, target).await,
+        BurnAuthorization::Explicit(request)
+    );
+    owner.close().await;
+    broker.stop().await;
+}
+
+async fn ends(env: Env) {
+    use rtk_broker::wire::{BurnSubmit, SpaceCreate, SpaceCreated};
+    let clock = Arc::new(rtk_env::ManualClock::new(now()));
+    let broker = env
+        .start(Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        })
+        .await;
+    let id = env.org.identity();
+    let writer = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &writer).await;
+    let space = SpaceId::from_bytes(random16());
+    let mut policy = rtk_broker::SpacePolicy::new_private(id.principal);
+    let end = clock_now(&clock).saturating_add(DurationMs::from_secs(10));
+    policy.deletion_ends.insert(
+        id.principal,
+        [("burn".into(), end), ("space:admin".into(), end)].into(),
+    );
+    open_or_refusal::<SpaceCreated>(
+        &owner
+            .call(&SpaceCreate {
+                space,
+                epoch: 0,
+                policy,
+            })
+            .await,
+    )
+    .unwrap();
+    let joined = add_members(&mut owner, space, 0, &[&writer]).await;
+    resume(&mut member, space, 0).await;
+    items_through(&mut member, joined, WAIT).await;
+    let target = send_text(&mut member, space, 1, b"retained")
+        .await
+        .annotation
+        .statement
+        .message_ref();
+    clock.set(end);
+    let request = Signed::sign(
+        rtk_proto::BurnRequest {
+            target,
+            requester: id.device,
+            requested_at: end,
+        },
+        &id.key,
+    )
+    .unwrap();
+    assert_eq!(
+        refused(&owner.call(&BurnSubmit { request }).await),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(
+        post(&mut owner, space, 1, &close_statement(), |_| {}).await,
+        Err(Outcome::PolicyDenied)
+    );
+    assert_eq!(burned(&mut member, &broker.key, target).await, None);
+    owner.close().await;
+    member.close().await;
+    broker.stop().await;
+}
+
+async fn hold(env: Env) {
+    use rtk_broker::wire::{AuthorityAck, BurnSubmit, PolicyChange};
+    let broker = env.start(Start::default()).await;
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    let target = send_text(&mut owner, space, 0, b"held")
+        .await
+        .annotation
+        .statement
+        .message_ref();
+    let mut spec = close_statement();
+    spec.claim = Some((StateChange::RetentionPolicy, Generation(0)));
+    let marker = post(&mut owner, space, 0, &spec, |_| {})
+        .await
+        .unwrap()
+        .annotation
+        .statement
+        .seq;
+    let request = BurnSubmit {
+        request: Signed::sign(
+            rtk_proto::BurnRequest {
+                target,
+                requester: id.device,
+                requested_at: now(),
+            },
+            &id.key,
+        )
+        .unwrap(),
+    };
+    assert_eq!(
+        refused(&owner.call(&request).await),
+        Outcome::PolicyInputStale
+    );
+    let mut policy = rtk_broker::SpacePolicy::new_private(id.principal);
+    policy.generation = Generation(2);
+    open_or_refusal::<AuthorityAck>(
+        &owner
+            .call(&PolicyChange {
+                space,
+                policy: policy.clone(),
+            })
+            .await,
+    )
+    .unwrap();
+    assert_eq!(
+        refused(&owner.call(&request).await),
+        Outcome::PolicyInputStale
+    );
+    policy.generation = Generation(3);
+    policy.retention_through = Some(marker);
+    let change = rtk_broker::retention_policy::Change {
+        policy: PolicyChange { space, policy },
+        retention: rtk_types::RetentionClass::new(DurationMs::from_secs(60), None).unwrap(),
+    };
+    let frame = owner.corr_frame(Frame {
+        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: "retention.policy".into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&Signed::sign(change, &id.key).unwrap()).unwrap(),
+    });
+    open_or_refusal::<AuthorityAck>(&owner.call_frame(frame).await).unwrap();
+    assert_eq!(
+        refused(&owner.call(&request).await),
+        Outcome::BurnConflictsRetentionFloor
+    );
+    assert_eq!(burned(&mut owner, &broker.key, target).await, None);
+    owner.close().await;
     broker.stop().await;
 }

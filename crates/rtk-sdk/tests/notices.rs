@@ -2077,6 +2077,25 @@ async fn a_burn_that_waited_counts_although_its_author_lost_the_right_since() {
     // This broker's log does not have the notice, so what follows it stands one position later.
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     moderators(rtk_sdk::RoleMutation::Edit, 1, &[]).await;
+    // The later floor would forbid a new burn, but cannot undo this one.
+    let policy = alice.endpoint.managed_policy(space).await.unwrap();
+    let floor = rtk_types::DurationMs::from_secs(60);
+    let (hold, _) = alice
+        .endpoint
+        .change_space_policy(
+            space,
+            policy.generation,
+            rtk_sdk::space_management::PolicyChange {
+                retention: rtk_types::RetentionClass::new(
+                    floor,
+                    Some(rtk_types::DurationMs::from_secs(3600)),
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    a.wait_accepted(hold, WAIT).await.unwrap();
     for mut item in broker.log(space).await {
         if item.annotation.statement.seq >= noticed {
             item.annotation.statement.seq.0 += 1;
@@ -2090,6 +2109,14 @@ async fn a_burn_that_waited_counts_although_its_author_lost_the_right_since() {
         .await
         .unwrap()
         .rights;
+    assert_eq!(
+        bob.endpoint
+            .managed_policy(space)
+            .await
+            .unwrap()
+            .retention_floor,
+        floor
+    );
     assert!(!rights.contains(&burn), "Carol's role is gone here too");
     assert_eq!(state().await, waits);
 

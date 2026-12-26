@@ -595,6 +595,7 @@ pub(crate) fn merge_e1_state(current: Option<Vec<u8>>, restored: Vec<u8>) -> Bro
         restored.policy_generation = restored.policy_generation.max(current.policy_generation);
         restored.noticed_through = restored.noticed_through.max(current.noticed_through);
         restored.last_at = restored.last_at.max(current.last_at);
+        restored.pending_retention = current.pending_retention;
         let latest = |changes: &AuthorityChanges| changes.last.0;
         restored.changes = [restored.changes, current.changes]
             .into_iter()
@@ -733,7 +734,7 @@ fn join_pending_index_key() -> rtk_proto::DedupKey {
     state_key("join-pending-index", &[])
 }
 
-fn grant_head_key() -> rtk_proto::DedupKey {
+pub(crate) fn grant_head_key() -> rtk_proto::DedupKey {
     state_key("grant-authority-head", &[])
 }
 
@@ -1886,6 +1887,7 @@ where
             noticed_through: 0,
             changes: None,
             last_at: None,
+            pending_retention: None,
         });
         let mut roster = match txn.get(StateTable::Registers, roster_key()).await? {
             Some(bytes) => decode::<Roster>(&bytes)?,
@@ -2027,6 +2029,7 @@ where
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
         }
         // After dedup and before any effects. A retry keeps its original stamp.
+        let before_send = state;
         let accepted_at = state.stamp(now);
         if let Some(deadline) = header.retention_class.attachment_deadline() {
             let envelope = crate::retention::retention_envelope(&header, self.retention_policy)?;
@@ -2051,11 +2054,27 @@ where
         if closing
             && (header.kind != Kind::Control
                 || header.audience != rtk_proto::Audience::ThreadSubscribers
+                || header.budget_claim.is_some()
                 || header.burn_class != Default::default())
         {
             return Err(BrokerError::refused(Outcome::HeaderMismatch));
         }
-        if closing && !self.policy.may_close(caller.principal) {
+        let revising = header.claimed_state_change == Some(StateChange::RetentionPolicy);
+        if revising
+            && (header.kind != Kind::Control
+                || header.op_class != OpClass::Control
+                || header.audience != rtk_proto::Audience::ThreadSubscribers
+                || !holds(&self.rights_of(caller.principal), rights::ADMIN)
+                || !self
+                    .policy
+                    .unexpired(caller.principal, rights::ADMIN, accepted_at))
+        {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        if closing && state.pending_retention.is_some() {
+            return Err(BrokerError::refused(Outcome::PolicyInputStale));
+        }
+        if closing && !self.policy.may_close(caller.principal, accepted_at) {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
         let role_rights = self.rights_of(caller.principal);
@@ -2114,6 +2133,7 @@ where
         }
         let exhaustion = if let Some(change) = header.claimed_state_change
             && !closing
+            && !revising
         {
             self.apply_claim(&mut txn, &caller, &header, change, now)
                 .await?
@@ -2213,6 +2233,9 @@ where
             crate::posts::sequenced(&mut txn, message, body).await?;
         }
         next.next_seq = Seq(acceptance.seq.0 + 1);
+        if revising {
+            next.pending_retention = Some(acceptance.seq);
+        }
         if header.op_class == OpClass::Control
             && self.guest(caller.principal).is_none()
             && self.policy.may_change_authority(caller.principal)
@@ -2224,17 +2247,9 @@ where
             .await?;
         let closure = closing.then_some(Closure {
             statement: digest,
-            at: now,
+            at: accepted_at,
         });
-        if let Some(closure) = &closure {
-            txn.put(
-                StateTable::Registers,
-                crate::closure::key(),
-                encode(closure)?,
-            )
-            .await?;
-            // The messages that burn with the space are due now (§8.4). The deadline is stored with
-            // the closure, so a crash here cannot lose them.
+        if closing {
             retention_next = Some(now);
         }
         if retention_next != self.retention_next {
@@ -2246,12 +2261,54 @@ where
             .await?;
         }
         txn.put_dedup(dedup, encode(&acceptance)?).await?;
-        self.queue_pointers(&mut txn, &record, acceptance.seq, caller.device)
+        let recipients = self
+            .queue_pointers(&mut txn, &record, acceptance.seq, caller.device)
             .await?;
         machine.commit(request, &sequencer_decision)?;
         rtk_env::failpoint!("broker.before_send_commit")
             .map_err(|_| BrokerError::refused(Outcome::Failed))?;
-        if let Err(error) = txn.commit().await {
+        if let Some(closed) = closure {
+            // The staged append fixes the sequence and applies the usual queue limits. Only
+            // the journal may commit it, together with the decision to stop accepting work.
+            let event = crate::closure::prepare(
+                &mut txn,
+                crate::closure::Prepared {
+                    closed,
+                    item,
+                    recipients,
+                    acknowledgement: encode(&acceptance)?,
+                    next,
+                },
+                policy_decision.per_minute.map(|_| caller.principal),
+            )
+            .await?;
+            drop(txn);
+            shared
+                .journals
+                .commit_authority(lease, &event, move |tx| {
+                    Box::pin(async move {
+                        use rtk_store::{ApplyTxn, StoreError};
+                        let state = tx
+                            .get_sequenced(StateTable::Registers, space_state_key())
+                            .await?;
+                        if state
+                            .as_deref()
+                            .map(decode::<SpaceState>)
+                            .transpose()
+                            .map_err(crate::journal::store_invalid)?
+                            != Some(before_send)
+                            || tx
+                                .get_sequenced(StateTable::Registers, crate::closure::key())
+                                .await?
+                                .is_some()
+                        {
+                            return Err(StoreError::Refused(Outcome::PolicyInputStale));
+                        }
+                        Ok(())
+                    })
+                })
+                .await?;
+        } else if let Err(error) = txn.commit().await {
             // An ambiguous commit may already have persisted an earlier deadline. If
             // recovery also fails, force a scan rather than retaining the stale cache.
             self.retention_next = Some(now);
@@ -2945,7 +3002,8 @@ where
             StateChange::Accept
             | StateChange::Dispute
             | StateChange::ResolveDispute
-            | StateChange::CloseSpace => {
+            | StateChange::CloseSpace
+            | StateChange::RetentionPolicy => {
                 return Ok(None);
             }
         }
@@ -4434,6 +4492,15 @@ where
         // Retention comes with every published policy; only an administrator's sets it.
         let retention =
             retention.filter(|_| holds(&current.rights_of(caller.principal), rights::ADMIN));
+        if retention.is_some()
+            && self.state.pending_retention.is_some_and(|pending| {
+                policy
+                    .retention_through
+                    .is_none_or(|through| through < pending || through >= self.state.next_seq)
+            })
+        {
+            return Err(BrokerError::refused(Outcome::PolicyInputStale));
+        }
         if policy.card.is_some()
             && (current.visibility != policy.visibility || policy.card != current.card)
         {
@@ -4496,6 +4563,7 @@ where
             self.floor = floor;
         }
         if let Some(retention) = retention {
+            self.state.pending_retention = None;
             self.retention_policy = Some((self.policy.generation, retention));
             // The authority commit already changed the envelope. Even if deriving or
             // persisting its schedule fails, the live actor must service the new policy.
@@ -4605,7 +4673,7 @@ where
             None => return Err(BrokerError::refused(Outcome::NotVisible)),
         }
         let tx = self.begin(lease).await?;
-        crate::read_claim::record(tx, caller, message, request).await
+        crate::read_claim::record(&self.shared, lease, tx, caller, message, request).await
     }
 
     async fn delivery_state(
@@ -4669,6 +4737,9 @@ where
                 Err(BrokerError::refused(Outcome::PolicyDenied))
             };
         }
+        if !self.policy.unexpired(caller.principal, rights::BURN, now) {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
         authorize(
             &self.shared.registry,
             caller.principal,
@@ -4689,6 +4760,7 @@ where
         let lease = self.writable().await?;
         let shared = self.shared.clone();
         let now = self.now();
+        let now = self.state.last_at.map_or(now, |last| last.max(now));
         request.verify(&caller.key)?;
         let target = request.statement.target;
         if request.statement.requester != caller.device || target.space != self.space {
@@ -4725,6 +4797,9 @@ where
                     }
                 };
                 self.may_burn(&caller, &header.statement, now)?;
+                if self.state.pending_retention.is_some() {
+                    return Err(BrokerError::refused(Outcome::PolicyInputStale));
+                }
                 // The signed header carries the message's retention envelope (§6.3,
                 // §8.3). Refuse before journaling any suppression or publishing a notice.
                 let current = shared
@@ -4804,7 +4879,8 @@ where
         };
         let seq = notice.seq;
         let mut tx = self.begin(lease).await?;
-        let (inputs, mut history) = crate::delivery_outcome::for_burn(&mut tx, target).await?;
+        let (inputs, mut history) =
+            crate::delivery_outcome::for_burn(&mut tx, target, self.state).await?;
         if let Some(proof) = &burn_proof {
             history.wake_denied = wake_denied;
             history.sign_burn(
