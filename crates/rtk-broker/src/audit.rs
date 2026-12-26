@@ -16,6 +16,7 @@ struct SourceEvent {
 enum Stream {
     Authority,
     Messages,
+    Observations,
 }
 
 impl Stream {
@@ -23,6 +24,7 @@ impl Stream {
         match self {
             Self::Authority => "authority",
             Self::Messages => "messages",
+            Self::Observations => "observations",
         }
     }
 }
@@ -52,6 +54,13 @@ impl AuditStore {
         let db = EndpointStore::open(path)?;
         db.with_txn(|tx| {
             tx.execute_batch("CREATE TABLE IF NOT EXISTS audit_collection(scope BLOB PRIMARY KEY, authority INTEGER NOT NULL DEFAULT 1, messages INTEGER NOT NULL DEFAULT 1);").map_err(sql)?;
+            let migrated: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('audit_collection') WHERE name='observations')",
+                [], |row| row.get(0),
+            ).map_err(sql)?;
+            if !migrated {
+                tx.execute_batch("ALTER TABLE audit_collection ADD COLUMN observations INTEGER NOT NULL DEFAULT 1").map_err(sql)?;
+            }
             Ok(())
         })?;
         db.with_txn(|tx| { tx.execute_batch("CREATE TABLE IF NOT EXISTS audit_heads(scope BLOB PRIMARY KEY, value BLOB NOT NULL); CREATE TABLE IF NOT EXISTS audit_records(scope BLOB NOT NULL, position INTEGER NOT NULL, source BLOB UNIQUE NOT NULL, record BLOB NOT NULL, PRIMARY KEY(scope,position));").map_err(sql)?; Ok(()) })?;
@@ -301,31 +310,74 @@ impl AuditStore {
     }
 }
 
-/// Record observations outside the two replay streams. Stable source identities
-/// deduplicate lost responses without advancing either collection cursor.
-pub(crate) async fn observed<P, J>(
-    shared: &crate::context::Shared<P, J>,
+pub(crate) fn delivery_source(
+    message: rtk_types::MessageRef,
+    device: rtk_types::DeviceId,
+) -> BrokerResult<[u8; 32]> {
+    Ok(rtk_proto::tagged_digest(
+        "ratatoskr.audit.delivered",
+        &(message, device),
+    )?)
+}
+
+fn observed(
     space: rtk_types::SpaceId,
-    generation: Generation,
-    observations: Vec<([u8; 32], AuditEvent)>,
+    row: rtk_store::audit::Observation,
+    events: &mut Vec<SourceEvent>,
 ) -> BrokerResult<()> {
-    if observations.is_empty() {
-        return Ok(());
-    }
-    let audit = shared.audit.clone();
-    let keys = shared.keys.clone();
-    let events: Vec<_> = observations
-        .into_iter()
-        .map(|(source, event)| SourceEvent {
+    use rtk_retention::audit::{AuditKind as K, AuditSubject as S};
+    use rtk_store::audit::Action;
+    let mut push = |source, kind, subject| {
+        events.push(SourceEvent {
             source,
-            event,
-            generation,
+            event: AuditEvent {
+                kind,
+                subject,
+                actor: Some(row.actor),
+                at: row.at,
+            },
+            generation: row.generation,
         })
-        .collect();
-    crate::space::run_compute(shared, move || {
-        audit.append_page(Scope::Space(space), &events, None, keys.signing())
-    })
-    .await
+    };
+    match row.action {
+        Action::Delivered(message) => push(
+            delivery_source(message, row.actor)?,
+            K::Delivered,
+            S::Message(message),
+        ),
+        Action::JoinDecision(request, recipient) => push(
+            rtk_proto::tagged_digest(
+                "ratatoskr.audit.join-decision",
+                // A fresh exchange can reuse a request ID after the old one expires.
+                &(space, request, recipient, row.at),
+            )?,
+            K::JoinRequestDecided,
+            S::Principal(recipient),
+        ),
+        Action::LinkCreated {
+            link,
+            exports_content,
+        } => {
+            push(
+                rtk_proto::tagged_digest("ratatoskr.audit.link-created", &(space, link))?,
+                K::LinkCreated,
+                S::Link(link),
+            );
+            if exports_content {
+                push(
+                    rtk_proto::tagged_digest("ratatoskr.audit.link-export", &(space, link))?,
+                    K::Declassified,
+                    S::Link(link),
+                );
+            }
+        }
+        Action::ExternalDelivery(attempt) => push(
+            rtk_proto::tagged_digest("ratatoskr.audit.external-delivery", &(space, attempt))?,
+            K::Declassified,
+            S::Space(space),
+        ),
+    }
+    Ok(())
 }
 
 fn wake_denied(
@@ -594,6 +646,33 @@ where
                     }
                 }
                 commit_page(shared, scope, events, Stream::Messages, from.0).await?;
+            }
+            let audit = shared.audit.clone();
+            let mut next = crate::space::run_compute(shared, move || {
+                audit.collection_cursor(scope, Stream::Observations)
+            })
+            .await?;
+            loop {
+                let mut events = Vec::new();
+                for _ in 0..128 {
+                    shared.check_running()?;
+                    let Some(bytes) = shared
+                        .journals
+                        .primary
+                        .read_register(space, rtk_store::audit::key(next))
+                        .await?
+                    else {
+                        break;
+                    };
+                    observed(space, crate::wire::decode(&bytes)?, &mut events)?;
+                    next = next
+                        .checked_add(1)
+                        .ok_or_else(|| BrokerError::refused(rtk_types::Outcome::Overloaded))?;
+                }
+                if events.is_empty() {
+                    break;
+                }
+                commit_page(shared, scope, events, Stream::Observations, next).await?;
             }
         }
     }

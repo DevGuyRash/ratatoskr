@@ -195,6 +195,7 @@ async fn reports_while_away(env: Env) {
     open_or_refusal::<Accepted>(&bob.call(&denial).await).unwrap();
     bob.close().await;
     broker.stop().await;
+    env.before_first_audit();
 
     let broker = env.start(Start::default()).await;
     let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;

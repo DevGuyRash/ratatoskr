@@ -209,6 +209,18 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             sealed_declaration,
         )
         .await?;
+        rtk_store::audit::Observation {
+            action: rtk_store::audit::Action::LinkCreated {
+                link: id,
+                exports_content: row.declaration.verb == LinkVerb::View
+                    && row.declaration.level != LinkLevel::L0,
+            },
+            actor: row.declaration.device,
+            at: self.clock.now(),
+            generation: self.lease.generation,
+        }
+        .apply(&mut tx)
+        .await?;
         tx.commit().await?;
         Ok(())
     }
