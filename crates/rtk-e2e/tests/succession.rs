@@ -156,7 +156,7 @@ impl Seat {
             .unwrap()
     }
 
-    async fn connect(&mut self, world: &World, space: SpaceId, addr: SocketAddr) {
+    async fn connect<P, J>(&mut self, world: &World<P, J>, space: SpaceId, addr: SocketAddr) {
         self.client = BrokerClient::start_successor(
             self.member.endpoint.clone(),
             connector(&world.env, &world.pki, addr),
@@ -166,19 +166,29 @@ impl Seat {
     }
 }
 
-type Server = Broker<SqlitePrimaryStore, SqliteJournalStore>;
-
-struct World {
+struct World<P, J> {
     env: Env,
     pki: sdk::Pki,
-    primary: SqlitePrimaryStore,
-    authority: SqliteJournalStore,
-    evidence: SqliteJournalStore,
+    primary: P,
+    authority: J,
+    evidence: J,
 }
 
-impl World {
+impl World<SqlitePrimaryStore, SqliteJournalStore> {
     async fn new() -> Self {
         let env = Env::new(Backend::Sqlite).await.unwrap();
+        let db = Stores::main(&env);
+        Self::with_stores(
+            SqlitePrimaryStore::open(env.path(&db.primary)).unwrap(),
+            SqliteJournalStore::open(env.path(&db.authority)).unwrap(),
+            SqliteJournalStore::open(env.path(&db.evidence)).unwrap(),
+            env,
+        )
+    }
+}
+
+impl<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static> World<P, J> {
+    fn with_stores(primary: P, authority: J, evidence: J, env: Env) -> Self {
         let mut pki = sdk::system_pki();
         let mut signing = zeroize::Zeroizing::new([0; 32]);
         rtk_crypto::hkdf_sha256(
@@ -189,11 +199,10 @@ impl World {
         )
         .unwrap();
         pki.broker = SigningKey::generate(&mut SeededRng::from_seed(*signing), KeyClass::Broker);
-        let db = Stores::main(&env);
         Self {
-            primary: SqlitePrimaryStore::open(env.path(&db.primary)).unwrap(),
-            authority: SqliteJournalStore::open(env.path(&db.authority)).unwrap(),
-            evidence: SqliteJournalStore::open(env.path(&db.evidence)).unwrap(),
+            primary,
+            authority,
+            evidence,
             env,
             pki,
         }
@@ -203,7 +212,7 @@ impl World {
         &self,
         seed: [u8; 32],
         appointment: Option<Appointment>,
-    ) -> rtk_broker::BrokerResult<Server> {
+    ) -> rtk_broker::BrokerResult<Broker<P, J>> {
         let keys = BrokerKeys::from_seed(&seed, "rtk.broker.kt")?;
         let leases = Leases::single(keys.broker_id());
         let mut builder = BrokerBuilder::new(
@@ -225,6 +234,7 @@ impl World {
                 "third"
             }),
         )
+        .postgres(self.env.pg.is_some())
         .trust(trusting(&self.pki).trust.unwrap());
         if let Some(decision) = appointment {
             builder = builder.succeed(decision);
@@ -271,7 +281,29 @@ const THIRD: [u8; 32] = [92; 32];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_both_members_can_move_the_intact_direct_space() {
-    let world = World::new().await;
+    journey(World::new().await).await;
+    // Keep process-wide failure injection serial across both real backends.
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let pg = env.pg.as_ref().unwrap();
+    let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pg.pool(&pg.primary, 16))
+        .await
+        .unwrap();
+    let authority =
+        rtk_store_pg::PostgresJournalStore::from_pool(pg.pool(&pg.authority, 8), &primary)
+            .await
+            .unwrap();
+    let evidence =
+        rtk_store_pg::PostgresJournalStore::from_pool(pg.pool(&pg.evidence, 8), &primary)
+            .await
+            .unwrap();
+    journey(World::with_stores(primary, authority, evidence, env)).await;
+}
+
+async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static>(
+    world: World<P, J>,
+) {
     let World {
         env,
         pki,
@@ -452,7 +484,20 @@ async fn only_both_members_can_move_the_intact_direct_space() {
     drop(primary.sequenced(space, old).await.unwrap());
 
     // Simulate an unreadable row in the surviving storage, then restore access.
-    let missing = |flag: bool| {
+    let missing = async |flag: bool| {
+        if let Some(pg) = &env.pg {
+            let conn = pg.pool(&pg.primary, 1).get().await.unwrap();
+            assert_eq!(
+                conn.execute(
+                    "UPDATE space_log SET burned=$1 WHERE space_id=$2 AND seq=1",
+                    &[&flag, &space.as_bytes().as_slice()]
+                )
+                .await
+                .unwrap(),
+                1
+            );
+            return;
+        }
         let db = rusqlite::Connection::open(env.path(&Stores::main(env).primary)).unwrap();
         assert_eq!(
             db.execute(
@@ -463,14 +508,14 @@ async fn only_both_members_can_move_the_intact_direct_space() {
             1
         );
     };
-    missing(true);
+    missing(true).await;
     assert!(
         world
             .start(SECOND, Some(appointment.clone()))
             .await
             .is_err()
     );
-    missing(false);
+    missing(false).await;
     drop(primary.sequenced(space, old).await.unwrap());
     for (point, auth, proof) in [
         ("succession.after_primary", old, old),

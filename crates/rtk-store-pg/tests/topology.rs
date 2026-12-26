@@ -206,6 +206,24 @@ async fn synchronous_ack_waits_for_a_standby_and_independent_journal_is_observed
             .unwrap()
             .is_empty()
     );
+    // The same live E1 gate applies even when the move appends no ciphertext.
+    let replacement = BrokerId::from_bytes([41; 32]);
+    let transfer = primary.sequenced(space, lease).await.unwrap();
+    assert_eq!(
+        transfer
+            .transfer_space(replacement, rtk_types::Seq(3), vec![42])
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::CapabilityAbsent
+    );
+    for key in [
+        rtk_store::pending_transfer(),
+        rtk_store::designated_broker(),
+    ] {
+        assert_eq!(primary.read_register(space, key).await.unwrap(), None);
+    }
+    drop(primary.sequenced(space, lease).await.unwrap());
 }
 
 // PRD §19, H-REST-6. Only s1 can acknowledge this workload. Leave one more

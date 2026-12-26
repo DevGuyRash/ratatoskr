@@ -492,6 +492,8 @@ impl SequencedTxn for PgSequencedTxn {
         next: Seq,
         appointment: Vec<u8>,
     ) -> StoreResult<()> {
+        // Changing the writer is an E1 decision even without a message.
+        self.require_e1().await?;
         let generation = self.lease.generation.next().ok_or(StoreError::Fenced)?;
         if !self.items.is_empty() || self.lease.holder == holder {
             return Err(StoreError::Fenced);
