@@ -16,6 +16,8 @@ mod second_device;
 use moved_clock::MovedClock;
 use nix::sys::signal::Signal;
 use recovery_client::Client;
+use rtk_api::dto::Rce;
+use rtk_labels::inventory::CryptographicMembershipInventory;
 use second_device::SecondDevice;
 use serde_json::{Value, json};
 use std::fs::File;
@@ -131,6 +133,18 @@ impl Machine {
         let page = json!({"cursor": null, "limit": 50, "space": null}).to_string();
         let (reply, _) = self.rtk(agent, &["space", "list", "--args", &page]);
         reply["result"].to_string().contains(space)
+    }
+
+    /// Whoever is in `space`, as this member knows it.
+    fn members(&self, space: &str) -> Vec<String> {
+        let asked = json!({"space": space}).to_string();
+        let shown = self.done(None, &["space", "inventory", "--args", &asked]);
+        let roster: Rce<CryptographicMembershipInventory> =
+            serde_json::from_value(shown["roster"].clone()).unwrap();
+        let members = roster.decode().unwrap().members.into_iter();
+        members
+            .map(|member| member.certificate.principal.to_string())
+            .collect()
     }
 
     /// The message `words`, once this member holds it.
@@ -437,9 +451,13 @@ fn a_daemon_left_alone_does_every_ordinary_thing_as_after_its_start() {
             machine.belongs(Some(&name), &team).then_some(())
         });
         // Bob admits nobody, and he leaves and returns.
+        assert!(machine.members(&team).contains(&bob));
         let leave = json!({"space": team}).to_string();
         machine.rtk(Some("bob"), &["space", "leave", "--args", &leave]);
-        // Until his leave is through, he cannot be invited again.
+        // Whoever does not know yet that he left invites a member, and that ends with his leave.
+        machine.eventually(&today("Bob is out"), || {
+            (!machine.members(&team).contains(&bob)).then_some(())
+        });
         machine.eventually(&today("Bob is invited again"), || {
             let (reply, _) = machine.rtk(None, &["invite", &team, &bob]);
             (reply["status"] == "completed").then_some(())
