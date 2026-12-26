@@ -660,6 +660,21 @@ pub(crate) fn retention_gate(
     ctx: &Ctx<'_>,
     message: MessageRef,
 ) -> Result<std::result::Result<(), Outcome>> {
+    check_retention(ctx, message, false)
+}
+
+pub(crate) fn report_gate(
+    ctx: &Ctx<'_>,
+    message: MessageRef,
+) -> Result<std::result::Result<(), Outcome>> {
+    check_retention(ctx, message, true)
+}
+
+fn check_retention(
+    ctx: &Ctx<'_>,
+    message: MessageRef,
+    reporting: bool,
+) -> Result<std::result::Result<(), Outcome>> {
     let Some(held) = receive::message(ctx.tx, message.space, message.seq)? else {
         return Ok(Err(
             match facts::burn_notice(ctx.tx, message.space, message.seq)? {
@@ -676,7 +691,15 @@ pub(crate) fn retention_gate(
     }
     match held.status {
         MessageStatus::Burned => return Ok(Err(burned(ctx, &held)?)),
+        MessageStatus::Denied(_)
+            if reporting
+                && held.refused_at == Some(3)
+                && ctx.tx.exists(
+                    crate::reporting::EVIDENCE,
+                    &seq_key(message.space, message.seq),
+                )? => {}
         MessageStatus::Denied(_) | MessageStatus::Commit => return Ok(Err(Outcome::NotVisible)),
+        _ if reporting && !held.has_content() => return Ok(Err(Outcome::NotVisible)),
         _ => {}
     }
     if facts::burn_notice(ctx.tx, message.space, message.seq)?.is_some() {

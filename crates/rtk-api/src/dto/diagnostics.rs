@@ -105,6 +105,10 @@ pub struct DenialTrace {
     #[schemars(with = "Via<Outcome>")]
     pub outcome: Outcome,
     pub published_reason: Option<String>,
+    /// Backoff for further work when the accepted wake had to wait for activation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<DurationMs>>")]
+    pub retry_after: Option<DurationMs>,
     /// Who answers for it, where that is not this device.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meaning: Option<String>,

@@ -5686,6 +5686,17 @@
               "string",
               "null"
             ]
+          },
+          "retry_after": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DurationMs"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Backoff for further work when the accepted wake had to wait for activation."
           }
         },
         "required": [

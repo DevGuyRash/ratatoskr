@@ -1211,7 +1211,7 @@ async fn two_agents_of_one_daemon_share_its_activation_bound() {
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
     let agent = format!(
-        "wake_tier = \"D\"\nwake = \"normal\"\ncommand = [{script:?}]\nworkspace = {:?}\nconfined = false\nwake_window = \"0ms\"\n",
+        "wake_tier = \"D\"\nwake = \"urgent\"\ncommand = [{script:?}]\nworkspace = {:?}\nconfined = false\nwake_window = \"0ms\"\n",
         workspace.path()
     );
     std::fs::write(
@@ -1257,7 +1257,7 @@ async fn two_agents_of_one_daemon_share_its_activation_bound() {
             .activation
             .unwrap()
     };
-    let wake = async |space: SpaceId, principal: PrincipalId| {
+    let wake = async |space: SpaceId, principal: PrincipalId, level: WakeLevel| {
         let thread = endpoint.space_info(space).await.unwrap().main_thread;
         let mut compose = Compose::new(
             space,
@@ -1267,7 +1267,7 @@ async fn two_agents_of_one_daemon_share_its_activation_bound() {
                 supersedes: None,
             }),
         );
-        compose.wake = WakeLevel::Normal;
+        compose.wake = level;
         compose.wake_targets = [principal].into();
         let id = endpoint.send(compose).await.unwrap();
         sender
@@ -1277,13 +1277,36 @@ async fn two_agents_of_one_daemon_share_its_activation_bound() {
             .wait_accepted(id, governance::WAIT)
             .await
             .unwrap();
+        assert_eq!(endpoint.wake_granted(id).await.unwrap(), level);
+        endpoint.sent_ref(id).await.unwrap()
     };
     let log = || std::fs::read_to_string(workspace.path().join("log")).unwrap_or_default();
-    wake(fixture.space, first).await;
+    wake(fixture.space, first, WakeLevel::Normal).await;
     until(async || log() == "begin\n").await;
-    wake(other_space, second).await;
+    let delayed = wake(other_space, second, WakeLevel::Normal).await;
     until(async || state_of(second).await.state == ActivationState::Overloaded).await;
     assert_eq!(log(), "begin\n");
+    // Neither notification can depend on releasing the first process.
+    until(async || {
+        endpoint
+            .activation_overload(delayed)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    let later = wake(other_space, second, WakeLevel::Urgent).await;
+    until(async || endpoint.activation_overload(later).await.unwrap().is_some()).await;
+    assert_eq!(
+        endpoint
+            .activation_overload(delayed)
+            .await
+            .unwrap()
+            .unwrap()
+            .retry_after,
+        rtk_types::DurationMs::from_secs(1)
+    );
+    assert_eq!(endpoint.denial(delayed).await.unwrap(), None);
     assert_eq!(state_of(first).await.state, ActivationState::Running);
     std::fs::write(workspace.path().join("release"), "").unwrap();
     until(async || state_of(second).await.last.is_some()).await;
