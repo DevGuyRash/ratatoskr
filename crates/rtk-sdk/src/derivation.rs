@@ -2,7 +2,7 @@
 //! The adapter runs through EffectRunner: approval consumption and a disclosure intent are
 //! durably journaled before an idempotent destination outbox write can expose any content.
 use crate::endpoint::Ctx;
-use crate::store::{kind, seq_key};
+use crate::store::seq_key;
 use crate::{
     BrokerClient, CallResult, Compose, Disclosure, EffectPermit, Endpoint, ExternalDeclaration,
     ExternalResponse, ExternalSystem, LookupAnswer, OutboxId, Result, SdkError,
