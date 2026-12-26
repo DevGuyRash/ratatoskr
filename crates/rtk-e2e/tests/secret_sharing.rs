@@ -440,6 +440,63 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
     assert_eq!(grants(&b).await, expected);
     assert_eq!(grants(&person).await, expected);
 
+    // §7.11, §8.5. Cut either side of the server's burn commit. A refusal
+    // must leave both copies live. A lost answer must converge via the journal.
+    let cut = given(&person, &[(who(&b), 3)], None).await;
+    eventually("the burn test secret", || async {
+        b.remaining(cut).await == Some(3)
+    })
+    .await;
+    let message = message_of(&person, space, cut).await;
+    let gift = person
+        .endpoint()
+        .secret_given(cut)
+        .await
+        .unwrap()
+        .unwrap()
+        .gift;
+    let interrupted = async |point: &'static str| {
+        rtk_env::failpoints::set(point, rtk_env::failpoints::Action::Error);
+        let answer = person
+            .daemon
+            .call::<ops::Burn>(&BurnRequest {
+                message,
+                preserve_for_report: Some(false),
+            })
+            .await;
+        rtk_env::failpoints::remove(point);
+        assert!(matches!(answer.reply, Reply::Reported { .. }));
+    };
+    interrupted("broker.before_explicit_burn").await;
+    assert!(person.endpoint().sealed_secret(message).await.is_ok());
+    assert!(!matches!(
+        person.endpoint().secret_standing(gift).await.unwrap(),
+        rtk_sdk::SecretStanding::Ended(_)
+    ));
+    assert_eq!(b.remaining(cut).await, Some(3));
+    interrupted("broker.after_explicit_burn").await;
+    eventually(
+        "the journal to end the gift despite the lost answer",
+        || async {
+            b_custodian.explain(cut).await.unwrap().burned
+                && matches!(
+                    person.endpoint().secret_standing(gift).await.unwrap(),
+                    rtk_sdk::SecretStanding::Ended(rtk_sdk::SecretEnd::Revoked { burned: true })
+                )
+        },
+    )
+    .await;
+    assert_eq!(
+        b_custodian
+            .ledger(cut, 0)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|entry| entry.statement.event == rtk_custodian::LedgerEvent::Burn)
+            .count(),
+        1
+    );
+
     // ---- The person's burn and revocation end it everywhere (§7.11 "Revoke and burn") ----
     burn_by_daemon(&person, message_of(&person, space, handle).await).await;
     let ended = async |custodian: &rtk_custodian::Custodian, handle| {
@@ -450,6 +507,12 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
         held.burned || held.revoked
     })
     .await;
+    let first_end = person.client.revoke_secret(space, cut, None).await.unwrap();
+    assert_eq!(
+        person.client.revoke_secret(space, cut, None).await.unwrap(),
+        first_end,
+        "a lost publication answer must not append another end"
+    );
     let reply = revoke(&person, revoked).await;
     assert!(matches!(reply, Reply::Completed { .. }), "{reply:?}");
     eventually("the revocation", || ended(&c_custodian, revoked)).await;
