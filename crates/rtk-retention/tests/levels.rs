@@ -82,3 +82,18 @@ fn cited_attachment_must_last_through_dispute_close_even_under_a_longer_live_pol
         }
     }
 }
+
+#[test]
+fn attachment_holds_apply_in_time_order_and_never_restart_an_ended_file() {
+    use rtk_retention::policy::AttachmentFloors;
+    let at = Timestamp::from_millis;
+    let mut changes = AttachmentFloors::default();
+    changes.record(at(1499), D::from_millis(800));
+    changes.record(at(1799), D::from_millis(1000));
+    changes.record(at(2000), D::from_millis(3000));
+    assert_eq!(changes.lifetime(at(1000), at(1499), D::ZERO).0, at(1499));
+    assert_eq!(changes.lifetime(at(1000), at(1500), D::ZERO).0, at(2000));
+    assert_eq!(changes.lifetime(at(1000), at(2100), D::ZERO).0, at(4000));
+    changes.record(at(2101), D::ZERO);
+    assert_eq!(changes.lifetime(at(1000), at(2100), D::ZERO).0, at(2101));
+}

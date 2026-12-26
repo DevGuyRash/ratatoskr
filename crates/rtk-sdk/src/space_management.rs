@@ -1297,6 +1297,16 @@ pub(crate) fn apply(
     }
     let next = keep_governance(&record.policy, change.policy.clone());
     require_author(&record, &next, &change.group, sender, ctx.now)?;
+    // A raised floor protects the space from the ordered control onward.
+    // A relaxation bundled with a group change waits for its MLS commit.
+    if change.group == record.group || next.retention_floor > record.policy.retention_floor {
+        crate::attachment::floor_changed(
+            ctx,
+            space,
+            record.policy.retention_floor,
+            next.retention_floor,
+        )?;
+    }
     if change.group == record.group {
         crate::transparent::policy_changed(ctx, space, (&record.policy, &next), device)?;
         record.policy = next;
@@ -1462,6 +1472,14 @@ pub(crate) fn commit_applied(
             return Err(Outcome::PolicyInputStale.into());
         }
         let next = keep_governance(&record.policy, change.policy);
+        if next.retention_floor < record.policy.retention_floor {
+            crate::attachment::floor_changed(
+                ctx,
+                record.space,
+                record.policy.retention_floor,
+                next.retention_floor,
+            )?;
+        }
         crate::transparent::policy_changed(ctx, record.space, (&record.policy, &next), device)?;
         record.policy = next;
         record.group = change.group;

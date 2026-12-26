@@ -193,6 +193,39 @@ pub fn trigger_deadline(
     }
 }
 
+/// Ordered changes to the minimum lifetime of still-live timed files (§8.3).
+/// A change is effective at its sequencing time, even if the first read or
+/// physical sweep happens much later. Replaying a publication is idempotent.
+#[derive(Default, Serialize, Deserialize)]
+pub struct AttachmentFloors(std::collections::BTreeMap<Timestamp, DurationMs>);
+
+impl AttachmentFloors {
+    pub fn record(&mut self, at: Timestamp, floor: DurationMs) {
+        self.0.insert(at, floor);
+    }
+
+    /// Return the effective end and the earliest permitted explicit deletion.
+    pub fn lifetime(
+        &self,
+        sent: Timestamp,
+        original: Timestamp,
+        minimum: DurationMs,
+    ) -> (Timestamp, Timestamp) {
+        let mut floor = sent.saturating_add(minimum);
+        let mut end = original.max(floor);
+        for (&at, &raised) in self.0.range(sent..) {
+            if at >= end {
+                break;
+            }
+            floor = sent.saturating_add(raised.max(minimum));
+            // Releasing a hold may make the trigger due immediately,
+            // but cannot backdate deletion into the protected interval.
+            end = original.max(floor).max(at);
+        }
+        (end, floor)
+    }
+}
+
 /// Check the signed attachment limit at the sequencer's timestamp (§8.3).
 /// A later read or retry uses the original stamp, never its local clock.
 pub fn check_attachment_floor(class: RetentionClass, sequenced_at: Timestamp) -> Result<(), Error> {

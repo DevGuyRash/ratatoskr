@@ -3184,13 +3184,19 @@ where
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_GET) => {
             let get: crate::blob::BlobGet = frame.open()?;
             member_of(shared, &caller, get.space).await?;
-            let chunk = shared.blobs.get(&get, shared.now()).await?;
+            let chunk = shared
+                .blobs
+                .get(&shared.journals.primary, &get, shared.now())
+                .await?;
             Ok(vec![Frame::wrap(0, &chunk)?])
         }
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_EXPIRE) => {
             let expire: crate::blob::BlobExpire = frame.open()?;
             member_of(shared, &caller, expire.space).await?;
-            shared.blobs.expire(caller.device, &expire).await?;
+            shared
+                .blobs
+                .expire(&shared.journals.primary, caller.device, &expire)
+                .await?;
             Ok(vec![Frame::wrap(
                 0,
                 &wire::Accepted {
@@ -3211,7 +3217,15 @@ where
             {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
-            shared.blobs.delete(delete.space, &delete.blob).await?;
+            shared
+                .blobs
+                .delete(
+                    &shared.journals.primary,
+                    delete.space,
+                    &delete.blob,
+                    shared.now(),
+                )
+                .await?;
             Ok(vec![Frame::wrap(
                 0,
                 &wire::Accepted {

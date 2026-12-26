@@ -880,3 +880,130 @@ async fn reproducible_request_rejects_short_lived_attachment() {
         Outcome::BurnConflictsAcceptanceContract
     );
 }
+
+/// PRD §8.3. A hold protects both device keys and the broker's ciphertext.
+/// Use two independent deadlines so an already gone file cannot return.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hold_between_two_file_deadlines_protects_only_the_live_file() {
+    use rtk_types::{HasOutcome, Outcome};
+    let world = World::start(DurationMs::from_hours(12)).await;
+    let [alice, bob] = world.members(7411).await;
+    let a = world.deployment.client(&alice).await;
+    let b = world.deployment.client(&bob).await;
+    let space = world.space((&alice, &a), &[&bob]).await;
+    world.join((&alice, &a), (&bob, &b), space).await;
+    alice
+        .endpoint
+        .acknowledge_membership(space, None)
+        .await
+        .unwrap();
+    let start = world.clock.now();
+    let mut files = vec![];
+    for ms in [4999, 5001] {
+        let file = alice
+            .endpoint
+            .prepare_attachment(
+                space,
+                std::io::Cursor::new(b"brief".to_vec()),
+                format!("{ms}.txt"),
+                "text/plain".into(),
+                5,
+                a.as_ref(),
+            )
+            .await
+            .unwrap();
+        files.push(
+            file.expire_at(start.saturating_add(DurationMs::from_millis(ms)), &a)
+                .await
+                .unwrap(),
+        );
+    }
+    let seq = say((&alice, &a), space, "retain text", |compose| {
+        compose.attachments = files
+    })
+    .await;
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    let message = alice
+        .endpoint
+        .history(space)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.message.seq == seq)
+        .unwrap()
+        .message;
+    bob.endpoint
+        .read_attachment_range(message, 1, 0, 5, b.as_ref())
+        .await
+        .unwrap();
+    world.clock.advance(DurationMs::from_secs(5));
+    let generation = alice
+        .endpoint
+        .managed_policy(space)
+        .await
+        .unwrap()
+        .generation;
+    let change = || rtk_sdk::space_management::PolicyChange {
+        retention: RetentionClass::new(DurationMs::from_secs(10), Some(WEEK)),
+        ..Default::default()
+    };
+    assert_eq!(
+        bob.endpoint
+            .change_space_policy(space, generation, change())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let (id, _) = alice
+        .endpoint
+        .change_space_policy(space, generation, change())
+        .await
+        .unwrap();
+    let applied = a.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= applied
+    })
+    .await;
+    world.clock.advance(DurationMs::from_millis(1));
+    for (member, client) in [(&alice, a.as_ref()), (&bob, b.as_ref())] {
+        assert_eq!(
+            member
+                .endpoint
+                .read_attachment(message, 0, 5, client)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::TargetBurned
+        );
+        assert_eq!(
+            member
+                .endpoint
+                .read_attachment(message, 1, 5, client)
+                .await
+                .unwrap()
+                .as_slice(),
+            b"brief"
+        );
+        assert_eq!(
+            member
+                .endpoint
+                .read_attachment_range(message, 1, 0, 5, client)
+                .await
+                .unwrap()
+                .0
+                .as_slice(),
+            b"brief"
+        );
+    }
+    world.clock.advance(DurationMs::from_millis(4999));
+    for member in [&alice, &bob] {
+        let body = member.endpoint.body(message).await.unwrap();
+        assert!(body.attachments.iter().all(|file| file.erased));
+    }
+    close_broker_client(a).await;
+    close_broker_client(b).await;
+}

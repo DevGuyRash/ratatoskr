@@ -368,22 +368,25 @@ impl Endpoint {
             for item in &signed.statement.evidence {
                 let (available, burned) = match cited_message(ctx, item)? {
                     Some(target) => match crate::dispatch::retention_gate(ctx, target)? {
-                        Ok(()) => (
-                            crate::receive::message(ctx.tx, target.space, target.seq)?.is_some_and(
-                                |m| {
-                                    m.has_content()
-                                        && m.header
-                                            .statement
-                                            .retention_class
-                                            .attachment_deadline()
-                                            .is_none_or(|at| ctx.clock < at)
-                                },
-                            ) && !ctx.tx.exists(
-                                crate::attachment::ERASED,
-                                &crate::store::seq_key(target.space, target.seq),
-                            )?,
-                            false,
-                        ),
+                        Ok(()) => {
+                            let held = crate::receive::held(ctx.tx, target)?;
+                            let end = held
+                                .header
+                                .statement
+                                .retention_class
+                                .attachment_deadline()
+                                .map(|at| crate::attachment::effective(ctx.tx, target, at))
+                                .transpose()?;
+                            (
+                                held.has_content()
+                                    && end.is_none_or(|at| ctx.clock < at)
+                                    && !ctx.tx.exists(
+                                        crate::attachment::ERASED,
+                                        &crate::store::seq_key(target.space, target.seq),
+                                    )?,
+                                false,
+                            )
+                        }
                         Err(Outcome::TargetBurned | Outcome::BurnedBeforeDelivery) => (false, true),
                         Err(_) => (false, false),
                     },

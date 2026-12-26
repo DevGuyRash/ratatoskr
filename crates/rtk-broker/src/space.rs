@@ -2574,6 +2574,18 @@ where
             idempotency_key: header.idempotency_key,
         };
         let dedup = send_dedup_key(&key)?;
+        // Serialize the cut with physical deletion, including the interval
+        // between assigning the sequencing time and committing the change.
+        let blob_guard = if decision.is_some()
+            && (!message.timed_blobs.is_empty()
+                || matches!(
+                    header.claimed_state_change,
+                    Some(StateChange::RaiseRetentionFloor(_))
+                )) {
+            Some(shared.blobs.deadlines.lock().await)
+        } else {
+            None
+        };
         let input = if decision.is_some() {
             Accepting::Message(&header)
         } else {
@@ -2636,6 +2648,10 @@ where
                 accepted_at,
             )
             .map_err(|error| BrokerError::from_outcome(&error))?;
+        }
+        if message.timed_blobs.is_empty() != header.retention_class.attachment_deadline().is_none()
+        {
+            return Err(BrokerError::refused(Outcome::HeaderMismatch));
         }
         let closing = header.claimed_state_change == Some(StateChange::CloseSpace);
         if header.kind != Kind::Reaction
@@ -2787,11 +2803,44 @@ where
         advance_sender(&mut txn, state.next_seq, &message.header).await?;
         let mut next = state;
         next.retention_changed()?;
+        if !message.timed_blobs.is_empty() {
+            if closing {
+                return Err(BrokerError::refused(Outcome::HeaderMismatch));
+            }
+            let reference = MessageRef {
+                space: self.space,
+                seq: acceptance.seq,
+                header_digest: digest,
+            };
+            shared
+                .blobs
+                .bind(
+                    &mut txn,
+                    reference,
+                    &header,
+                    &message.timed_blobs,
+                    accepted_at,
+                )
+                .await?;
+        }
         if let Some(StateChange::RaiseRetentionFloor(floor)) = header.claimed_state_change {
-            next.pending_floor = Some((
-                acceptance.seq,
-                state.pending_floor.map_or(floor, |(_, old)| old.max(floor)),
-            ));
+            let key = crate::blob::floors_key();
+            let mut changes: rtk_retention::policy::AttachmentFloors = txn
+                .get(StateTable::Registers, key)
+                .await?
+                .as_deref()
+                .map(decode)
+                .transpose()?
+                .unwrap_or_default();
+            let raised = state.pending_floor.map_or(floor, |(_, old)| old.max(floor));
+            changes.record(
+                accepted_at,
+                self.retention_policy
+                    .map_or(raised, |(_, policy)| raised.max(policy.floor())),
+            );
+            txn.put(StateTable::Registers, key, encode(&changes)?)
+                .await?;
+            next.pending_floor = Some((acceptance.seq, raised));
         }
         let record = LogRecord::Message(MessageRecord {
             header: message.header,
@@ -2953,6 +3002,7 @@ where
             }
             return Err(error.into());
         }
+        drop(blob_guard);
         if let Some(pending) = pending_wakes {
             self.install_wakes(acceptance.seq, pending);
         }
@@ -5365,6 +5415,11 @@ where
         self.require_open()?;
         let lease = self.writable().await?;
         let shared = self.shared.clone();
+        let blob_guard = if retention.is_some() {
+            Some(shared.blobs.deadlines.lock().await)
+        } else {
+            None
+        };
         let now = self.now();
         let current = self.policy.clone();
         let policy = change.policy;
@@ -5423,6 +5478,7 @@ where
                 &event,
                 event.dedup_key()?,
                 crate::journal::AuthorityData {
+                    sequenced_at: retention.map(|_| self.state.time(now)),
                     retention,
                     ..Default::default()
                 },
@@ -5460,6 +5516,7 @@ where
                 },
             )
             .await?;
+        drop(blob_guard);
         self.policy = policy;
         if let Some((_, floor)) = floor_update {
             self.floor = floor;

@@ -1940,6 +1940,13 @@ pub(crate) fn sealed_view(
         }
         None => SealedBodyView::of(body, reply, reply_meta),
     };
+    for file in &mut view.attachments {
+        if let Some(at) = file.expires_at
+            && !file.erased
+        {
+            file.expires_at = Some(crate::attachment::effective(ctx.tx, message, at)?);
+        }
+    }
     if let Some(held) = receive::message(ctx.tx, message.space, message.seq)?
         && held.header.statement.burn_class.hide_until_floor
     {

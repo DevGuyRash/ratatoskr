@@ -1968,6 +1968,7 @@ where
                 return Some(vec![Frame::wrap(frame.corr, &Refused { outcome }).unwrap()]);
             }
             let send = SendMessage {
+                timed_blobs: Vec::new(),
                 header: commit.header,
                 mls: commit.mls,
                 device_generation: commit.device_generation,

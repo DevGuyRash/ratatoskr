@@ -1727,6 +1727,20 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
             let AuthorityEvent::PolicyGeneration { generation, .. } = &event else {
                 return Err(StoreError::Refused(Outcome::Malformed));
             };
+            if let Some(at) = data.sequenced_at {
+                let key = crate::blob::floors_key();
+                let mut changes: rtk_retention::policy::AttachmentFloors = tx
+                    .get_sequenced(StateTable::Registers, key)
+                    .await?
+                    .as_deref()
+                    .map(rtk_codec::from_slice)
+                    .transpose()
+                    .map_err(store_invalid)?
+                    .unwrap_or_default();
+                changes.record(at, retention.floor());
+                tx.put_sequenced(StateTable::Registers, key, store_encode(&changes)?)
+                    .await?;
+            }
             tx.put(
                 crate::retention_policy::key(),
                 store_encode(&(*generation, retention))?,

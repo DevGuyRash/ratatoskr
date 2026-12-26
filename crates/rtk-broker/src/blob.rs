@@ -15,7 +15,10 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::wire::{decode, encode, state_key};
 use rtk_proto::FrameBody;
+use rtk_retention::policy::AttachmentFloors;
+use rtk_store::{PrimaryStore, SequencedTxn, StateTable};
 use rtk_types::{DeviceId, Outcome, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 
@@ -114,7 +117,7 @@ frame_body!(BlobExpire, ops::BLOB_EXPIRE);
 /// Chunk files under a directory.
 pub(crate) struct BlobStore {
     dir: PathBuf,
-    deadlines: tokio::sync::Mutex<()>,
+    pub(crate) deadlines: tokio::sync::Mutex<()>,
 }
 
 const OWNER: &str = "owner";
@@ -145,12 +148,39 @@ async fn read_optional(path: &Path) -> BrokerResult<Option<Vec<u8>>> {
     }
 }
 
-/// Whether the blob in `dir` was given an end that has come.
-async fn ended(dir: &Path, now: Timestamp) -> BrokerResult<bool> {
-    Ok(read_optional(&dir.join(UNTIL))
+/// Written in the same fenced transaction as the accepted message. There
+/// is no key, filename or reference to untimed uploads in this index.
+#[derive(Serialize, Deserialize)]
+struct Binding {
+    message: rtk_types::MessageRef,
+    sent: Timestamp,
+    minimum: rtk_types::DurationMs,
+}
+fn binding_key(blob: &BlobName) -> rtk_proto::DedupKey {
+    state_key("timed-blob", blob)
+}
+pub(crate) fn floors_key() -> rtk_proto::DedupKey {
+    state_key("timed-blob-floors", b"")
+}
+
+async fn deadline(dir: &Path) -> BrokerResult<Option<Timestamp>> {
+    read_optional(&dir.join(UNTIL))
         .await?
-        .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
-        .is_some_and(|until| Timestamp::from_millis(u64::from_be_bytes(until)) <= now))
+        .map(|bytes| {
+            let value = bytes
+                .try_into()
+                .map_err(|_| BrokerError::Failed("invalid blob deadline"))?;
+            Ok(Timestamp::from_millis(u64::from_be_bytes(value)))
+        })
+        .transpose()
+}
+
+fn directory_id<const N: usize>(path: &Path) -> Option<[u8; N]> {
+    data_encoding::HEXLOWER
+        .decode(path.file_name()?.to_str()?.as_bytes())
+        .ok()?
+        .try_into()
+        .ok()
 }
 
 /// The directories in `dir`, none if there is no `dir` yet.
@@ -186,7 +216,11 @@ where
             () = shared.cancel.cancelled() => return,
             _ = interval.tick() => {}
         }
-        if let Err(error) = shared.blobs.sweep(shared.now()).await {
+        if let Err(error) = shared
+            .blobs
+            .sweep(&shared.journals.primary, shared.now())
+            .await
+        {
             tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "ended blobs not deleted");
         }
     }
@@ -283,9 +317,92 @@ impl BlobStore {
         write_atomic(&dir.join(SEALED), &seal.chunks.to_be_bytes()).await
     }
 
+    /// Validate every declared upload against the authenticated sender and
+    /// bind it once. The first deadline is also in the signed public header.
+    pub(crate) async fn bind(
+        &self,
+        tx: &mut impl SequencedTxn,
+        message: rtk_types::MessageRef,
+        header: &rtk_proto::PublicHeader,
+        blobs: &[BlobName],
+        sent: Timestamp,
+    ) -> BrokerResult<()> {
+        let mut first = None;
+        let mut unique = std::collections::BTreeSet::new();
+        for blob in blobs {
+            if !unique.insert(blob)
+                || self.owner(message.space, blob).await? != Some(header.sender_device)
+                || self.sealed(message.space, blob).await?.is_none()
+            {
+                return Err(BrokerError::not_found());
+            }
+            let until = deadline(&self.path(message.space, blob))
+                .await?
+                .ok_or_else(BrokerError::not_found)?;
+            if until <= sent {
+                return Err(BrokerError::refused(Outcome::TargetBurned));
+            }
+            first = Some(first.map_or(until, |at: Timestamp| at.min(until)));
+            let key = binding_key(blob);
+            if tx.get(StateTable::Registers, key).await?.is_some() {
+                return Err(BrokerError::refused(Outcome::CasConflict));
+            }
+            let binding = Binding {
+                message,
+                sent,
+                minimum: header.retention_class.floor(),
+            };
+            tx.put(StateTable::Registers, key, encode(&binding)?)
+                .await?;
+        }
+        if first != header.retention_class.attachment_deadline() {
+            return Err(BrokerError::refused(Outcome::HeaderMismatch));
+        }
+        Ok(())
+    }
+
+    async fn lifetime(
+        &self,
+        primary: &impl PrimaryStore,
+        space: SpaceId,
+        blob: &BlobName,
+        original: Timestamp,
+    ) -> BrokerResult<(Timestamp, Timestamp)> {
+        let Some(bytes) = primary.read_register(space, binding_key(blob)).await? else {
+            return Ok((original, Timestamp::UNIX_EPOCH));
+        };
+        let binding: Binding = decode(&bytes)?;
+        let changes: AttachmentFloors = primary
+            .read_register(space, floors_key())
+            .await?
+            .as_deref()
+            .map(decode)
+            .transpose()?
+            .unwrap_or_default();
+        Ok(changes.lifetime(binding.sent, original, binding.minimum))
+    }
+
+    async fn ended(
+        &self,
+        primary: &impl PrimaryStore,
+        space: SpaceId,
+        blob: &BlobName,
+        now: Timestamp,
+    ) -> BrokerResult<bool> {
+        let Some(until) = deadline(&self.path(space, blob)).await? else {
+            return Ok(false);
+        };
+        Ok(until <= now && self.lifetime(primary, space, blob, until).await?.0 <= now)
+    }
+
     /// Chunk `index` of a sealed blob that has not ended, with the blob's chunk count.
-    pub(crate) async fn get(&self, get: &BlobGet, now: Timestamp) -> BrokerResult<BlobChunk> {
-        if ended(&self.path(get.space, &get.blob), now).await? {
+    pub(crate) async fn get(
+        &self,
+        primary: &impl PrimaryStore,
+        get: &BlobGet,
+        now: Timestamp,
+    ) -> BrokerResult<BlobChunk> {
+        if self.ended(primary, get.space, &get.blob, now).await? {
             return Err(BrokerError::not_found());
         }
         let Some(chunks) = self.sealed(get.space, &get.blob).await? else {
@@ -315,7 +432,12 @@ impl BlobStore {
     }
 
     /// Note when the blob of `device` ends.
-    pub(crate) async fn expire(&self, device: DeviceId, expire: &BlobExpire) -> BrokerResult<()> {
+    pub(crate) async fn expire(
+        &self,
+        primary: &impl PrimaryStore,
+        device: DeviceId,
+        expire: &BlobExpire,
+    ) -> BrokerResult<()> {
         // Concurrent retries may shorten a deadline, never extend one already acknowledged.
         let _guard = self.deadlines.lock().await;
         if self.owner(expire.space, &expire.blob).await? != Some(device) {
@@ -323,26 +445,69 @@ impl BlobStore {
         }
         let until = expire.until.as_millis().to_be_bytes();
         let blob = self.path(expire.space, &expire.blob);
-        if ended(&blob, expire.until).await? {
+        if deadline(&blob)
+            .await?
+            .is_some_and(|until| until <= expire.until)
+        {
             return Ok(());
+        }
+        // Once sequenced, the original end is immutable. A second request
+        // must not shorten it underneath the space's legal hold.
+        if primary
+            .read_register(expire.space, binding_key(&expire.blob))
+            .await?
+            .is_some()
+        {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
         write_atomic(&blob.join(UNTIL), &until).await
     }
 
     /// Delete the blobs that have ended, in every space.
-    pub(crate) async fn sweep(&self, now: Timestamp) -> BrokerResult<()> {
+    pub(crate) async fn sweep(
+        &self,
+        primary: &impl PrimaryStore,
+        now: Timestamp,
+    ) -> BrokerResult<()> {
+        let mut failure = None;
         for space in entries(&self.dir).await? {
+            let Some(id) = directory_id(&space).map(SpaceId::from_bytes) else {
+                continue;
+            };
             for blob in entries(&space).await? {
-                if ended(&blob, now).await? {
-                    tokio::fs::remove_dir_all(blob).await.map_err(io)?;
+                let Some(hash) = directory_id(&blob) else {
+                    continue;
+                };
+                let _guard = self.deadlines.lock().await;
+                match self.ended(primary, id, &hash, now).await {
+                    Ok(true) => {
+                        if let Err(error) = tokio::fs::remove_dir_all(blob).await {
+                            failure = Some(io(error));
+                        }
+                    }
+                    Ok(false) => {}
+                    // An unreadable policy defers this deletion alone.
+                    Err(error) => failure = Some(error),
                 }
             }
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
 
     /// Delete a blob's chunks.
-    pub(crate) async fn delete(&self, space: SpaceId, blob: &BlobName) -> BrokerResult<()> {
+    pub(crate) async fn delete(
+        &self,
+        primary: &impl PrimaryStore,
+        space: SpaceId,
+        blob: &BlobName,
+        now: Timestamp,
+    ) -> BrokerResult<()> {
+        let _guard = self.deadlines.lock().await;
+        if let Some(until) = deadline(&self.path(space, blob)).await?
+            && self.lifetime(primary, space, blob, until).await?.1 > now
+        {
+            return Err(BrokerError::refused(Outcome::BurnConflictsRetentionFloor));
+        }
         match tokio::fs::remove_dir_all(self.path(space, blob)).await {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {

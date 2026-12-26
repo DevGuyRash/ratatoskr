@@ -42,6 +42,7 @@ on_both! {
     a_removed_device_learns_of_it_however_many_left_after_it => removed_before_many;
     what_recipients_report_waits_for_a_sender_that_is_away => reports_while_away;
     attachments_move_as_encrypted_chunks => attachments;
+    timed_blob_holds_need_authority_and_a_live_file => timed_blob_holds;
     a_burst_past_the_fan_out_limit_gets_overloaded => fan_out_limit;
 }
 
@@ -4113,5 +4114,147 @@ async fn a_stalled_actor_only_delays_members() {
     other.close().await;
     bob.close().await;
     alice.close().await;
+    broker.stop().await;
+}
+
+/// PRD §8.3. An unrelated upload with the very same deadline stays unbound.
+/// Test the sequenced control as well as the journaled policy publication.
+async fn timed_blob_holds(env: Env) {
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let start = || Start {
+        clock: Some(clock.clone()),
+        ..Default::default()
+    };
+    let broker = env.start(start()).await;
+    let owner = env.org.identity();
+    let other = env.org.identity();
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+    let mut b = Client::connect(broker.addr, &env.ca, &other).await;
+    let mut retained = Vec::new();
+    for (offset, authorized, publish) in [
+        (4999, true, false),
+        (4999, true, true),
+        (5001, true, false),
+        (4999, false, false),
+    ] {
+        let (space, _) = space_with(&mut a, &mut [&mut b]).await;
+        let until = clock.now().saturating_add(DurationMs::from_secs(5));
+        let mut uploads = vec![];
+        for _ in 0..2 {
+            let (chunks, file) =
+                rtk_crypto::seal_attachment(&mut rtk_crypto::OsRng, b"timed file").unwrap();
+            let blob = file.ciphertext_hash;
+            open_or_refusal::<Accepted>(
+                &a.call(&BlobPut {
+                    space,
+                    blob,
+                    index: 0,
+                    chunk: chunks[0].clone(),
+                })
+                .await,
+            )
+            .unwrap();
+            open_or_refusal::<Accepted>(
+                &a.call(&BlobSeal {
+                    space,
+                    blob,
+                    chunks: 1,
+                })
+                .await,
+            )
+            .unwrap();
+            open_or_refusal::<Accepted>(
+                &a.call(&rtk_broker::blob::BlobExpire { space, blob, until })
+                    .await,
+            )
+            .unwrap();
+            uploads.push(blob);
+        }
+        let header = altered_header(&owner, space, &Spec::text(), b"note", |h| {
+            h.retention_class = h.retention_class.with_attachment_deadline(Some(until));
+        });
+        let mut send = message_with(header, space, 1, b"note");
+        send.timed_blobs = vec![uploads[0]];
+        let accepted = open_or_refusal::<SendAccepted>(&a.call(&send).await).unwrap();
+        let floor = DurationMs::from_secs(60);
+        let held_until = accepted
+            .annotation
+            .statement
+            .delivered_at
+            .saturating_add(floor);
+        clock.advance(DurationMs::from_millis(offset));
+        if publish {
+            let mut policy = rtk_broker::SpacePolicy::new_private(owner.principal);
+            policy.generation = Generation(2);
+            let change = rtk_broker::retention_policy::Change {
+                through: None,
+                policy: rtk_broker::wire::PolicyChange { space, policy },
+                retention: rtk_types::RetentionClass::new(floor, None).unwrap(),
+            };
+            let frame = Frame {
+                cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+                op: "retention.policy".into(),
+                corr: 901,
+                body: rtk_codec::to_vec(&Signed::sign(change, &owner.key).unwrap()).unwrap(),
+            };
+            open_or_refusal::<AuthorityAck>(&a.call_frame(frame).await).unwrap();
+        } else {
+            let spec = Spec {
+                kind: rtk_types::Kind::Control,
+                op_class: rtk_types::OpClass::Control,
+                claim: Some((
+                    rtk_proto::StateChange::RaiseRetentionFloor(floor),
+                    Generation(0),
+                )),
+                ..Spec::text()
+            };
+            if authorized {
+                open_or_refusal::<SendAccepted>(
+                    &a.call(&message(&owner, space, 1, &spec, b"hold")).await,
+                )
+                .unwrap();
+            } else {
+                assert_eq!(
+                    refused(&b.call(&message(&other, space, 1, &spec, b"hold")).await),
+                    Outcome::PolicyDenied
+                );
+            }
+        }
+        clock.advance(DurationMs::from_millis(2));
+        let read = |blob| BlobGet {
+            space,
+            blob,
+            index: 0,
+        };
+        assert_eq!(refused(&a.call(&read(uploads[1])).await), Outcome::NotFound);
+        if authorized && offset < 5000 {
+            open_or_refusal::<BlobChunk>(&a.call(&read(uploads[0])).await).unwrap();
+            assert_eq!(
+                refused(
+                    &a.call(&BlobDelete {
+                        space,
+                        blob: uploads[0]
+                    })
+                    .await
+                ),
+                Outcome::BurnConflictsRetentionFloor
+            );
+            retained.push((read(uploads[0]), held_until));
+        } else {
+            assert_eq!(refused(&a.call(&read(uploads[0])).await), Outcome::NotFound);
+        }
+    }
+    a.close().await;
+    b.close().await;
+    broker.stop().await;
+    let broker = env.start(start()).await;
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+    for (read, end) in retained {
+        clock.set(rtk_types::Timestamp::from_millis(end.as_millis() - 1));
+        open_or_refusal::<BlobChunk>(&a.call(&read).await).unwrap();
+        clock.set(end);
+        assert_eq!(refused(&a.call(&read).await), Outcome::NotFound);
+    }
+    a.close().await;
     broker.stop().await;
 }

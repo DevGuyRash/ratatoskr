@@ -240,6 +240,20 @@ impl RawDevice {
                 .unwrap()
         });
         SendMessage {
+            timed_blobs: if signed
+                .statement
+                .retention_class
+                .attachment_deadline()
+                .is_some()
+            {
+                body.attachments
+                    .iter()
+                    .filter(|a| a.expires_at.is_some())
+                    .map(|a| a.sealed.ciphertext_hash)
+                    .collect()
+            } else {
+                Vec::new()
+            },
             header: signed,
             mls,
             device_generation: 1,
@@ -286,6 +300,7 @@ impl RawDevice {
                 .unwrap()
         });
         SendMessage {
+            timed_blobs: Vec::new(),
             header: signed,
             mls,
             device_generation: 1,
@@ -307,6 +322,7 @@ impl RawDevice {
                 .unwrap()
         });
         SendMessage {
+            timed_blobs: Vec::new(),
             header: signed,
             mls,
             device_generation: 1,
