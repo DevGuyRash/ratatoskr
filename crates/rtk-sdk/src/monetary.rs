@@ -3,7 +3,8 @@
 use crate::endpoint::{Ctx, Endpoint};
 use crate::{Result, SdkError};
 use rtk_delivery::{
-    BudgetCommand as Command, BudgetId, BudgetLedger, BudgetView, ModelCostBinding, PriceTable,
+    BudgetCommand as Command, BudgetId, BudgetLedger, BudgetSlot, BudgetView, ModelCostBinding,
+    PriceTable,
 };
 use rtk_types::{AttemptId, HasOutcome, Outcome, RequestId};
 const LEDGER: &str = "monetary-ledger";
@@ -35,7 +36,8 @@ fn outstanding(ctx: &Ctx<'_>, root: BudgetId) -> Result<u64> {
 
 // In the reservation transaction, touch only the path to the root after migration.
 // A failed ancestor check rolls back the entire path. Slices still own their money.
-fn change_slot(ctx: &Ctx<'_>, id: BudgetId, acquire: bool) -> Result<()> {
+fn slots(ctx: &Ctx<'_>, id: BudgetId) -> Result<Vec<BudgetSlot>> {
+    let mut path = Vec::new();
     let mut next = Some(id);
     let mut seen = std::collections::BTreeSet::new();
     while let Some(id) = next {
@@ -44,22 +46,26 @@ fn change_slot(ctx: &Ctx<'_>, id: BudgetId, acquire: bool) -> Result<()> {
         }
         let header: BudgetLedger = ctx.tx.get(LEDGER, &id.0)?.ok_or(Outcome::NotFound)?;
         next = header.parent();
-        let count = ctx.tx.get::<u64>(IN_FLIGHT, &id.0)?;
-        if acquire {
-            let used = match count {
-                Some(n) => n,
-                None => outstanding(ctx, id)?,
-            };
-            if used >= u64::from(header.concurrency_cap()) {
-                return Err(Outcome::BudgetDenied.into());
-            }
-            ctx.tx.put(IN_FLIGHT, &id.0, &(used + 1))?;
-        } else if let Some(used) = count {
-            let remaining = used
-                .checked_sub(1)
-                .ok_or_else(|| crate::store::corrupt("monetary concurrency underflow"))?;
-            ctx.tx.put(IN_FLIGHT, &id.0, &remaining)?;
-        }
+        let used = match ctx.tx.get::<u64>(IN_FLIGHT, &id.0)? {
+            Some(n) => n,
+            None => outstanding(ctx, id)?,
+        };
+        path.push(BudgetSlot {
+            ledger: id,
+            used,
+            cap: header.concurrency_cap(),
+        });
+    }
+    Ok(path)
+}
+
+fn release_slot(ctx: &Ctx<'_>, id: BudgetId) -> Result<()> {
+    for slot in slots(ctx, id)? {
+        let remaining = slot
+            .used
+            .checked_sub(1)
+            .ok_or_else(|| crate::store::corrupt("monetary concurrency underflow"))?;
+        ctx.tx.put(IN_FLIGHT, &slot.ledger.0, &remaining)?;
     }
     Ok(())
 }
@@ -248,10 +254,12 @@ impl Endpoint {
                     let reservation = maximum
                         .map(|maximum| {
                             let attempt = AttemptId::from_bytes(*request.as_bytes());
+                            let path = slots(ctx, id)?;
                             let trace = ctx.inner.trace.get().map(|sink| {
                                 (
                                     sink,
-                                    rtk_delivery::trace::Input::Reserve {
+                                    rtk_delivery::trace::Input::ReserveTree {
+                                        path: path.clone(),
                                         ledger: ledger.clone(),
                                         attempt,
                                         effect,
@@ -259,7 +267,13 @@ impl Endpoint {
                                     },
                                 )
                             });
-                            let result = ledger.reserve(attempt, effect, maximum, Ok(()), ctx.now);
+                            let result = ledger.reserve(
+                                attempt,
+                                effect,
+                                maximum,
+                                BudgetSlot::admit(&path),
+                                ctx.now,
+                            );
                             if let Some((sink, input)) = trace {
                                 sink.record(rtk_env::TraceRecord::new(
                                     input.machine(),
@@ -268,12 +282,13 @@ impl Endpoint {
                                     ctx.now,
                                 ));
                             }
-                            result
+                            let row = result?;
+                            for slot in path {
+                                ctx.tx.put(IN_FLIGHT, &slot.ledger.0, &(slot.used + 1))?;
+                            }
+                            Ok::<_, SdkError>(row)
                         })
                         .transpose()?;
-                    if reservation.is_some() {
-                        change_slot(ctx, id, true)?;
-                    }
                     ctx.tx.put(
                         BINDING,
                         &key,
@@ -339,12 +354,12 @@ impl Endpoint {
                             rtk_delivery::ReservationState::Reserved => {
                                 ledger.cancel(attempt, !started)?;
                                 if !started {
-                                    change_slot(ctx, id, false)?;
+                                    release_slot(ctx, id)?;
                                 }
                             }
                             rtk_delivery::ReservationState::Disputed if !started => {
                                 ledger.reconcile(attempt, 0)?;
-                                change_slot(ctx, id, false)?;
+                                release_slot(ctx, id)?;
                             }
                             _ => {}
                         }
@@ -473,7 +488,7 @@ impl Endpoint {
                 }
                 _ => return Err(Outcome::CasConflict.into()),
             }
-            change_slot(ctx, ledger, false)?;
+            release_slot(ctx, ledger)?;
             store(ctx, &mut ledger_state)?;
             view(&ledger_state)
         })
