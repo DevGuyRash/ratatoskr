@@ -976,9 +976,22 @@ async fn an_enrollment_whose_use_was_taken_is_finished_whatever_happens() {
                 principal
             );
         }
-        let made = bob.endpoint.enroll_redeemer(&taken[0], authority.clone());
-        let approval = made.await.unwrap();
-        bob_client.answer_enrollment(link, approval).await.unwrap();
+        // Days end the creator's session as well, and with it the answer on its way. The daemon
+        // gives the same answer again in its next pass.
+        let answered = async {
+            loop {
+                let made = bob.endpoint.enroll_redeemer(&taken[0], authority.clone());
+                let approval = made.await.unwrap();
+                match bob_client.answer_enrollment(link, approval).await {
+                    Err(rtk_sdk::SdkError::Outcome(
+                        Outcome::OutcomeUnknown { .. } | Outcome::TargetUnavailable,
+                    )) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                    answered => break answered,
+                }
+            }
+        };
+        let answered = tokio::time::timeout(WAIT, answered).await;
+        answered.expect(what).unwrap();
         bob.endpoint.drive_pending_joins(&bob_client).await.unwrap();
         let left = bob_client.approved_enrollments(authority).await.unwrap();
         assert!(left.is_empty(), "{what}: done");
