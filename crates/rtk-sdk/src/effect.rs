@@ -1702,7 +1702,58 @@ impl EffectRunner {
             .await
     }
 
-    /// Terminal evidence for a local outbound worker (§10.3, §10.6). An expired
+    /// Is a fresh plan safe for this device's single-holder carrier? Even
+    /// before a call, a journal gap or an attempt we cannot account for
+    /// prevents replacement. A live plan keeps its original request ID.
+    async fn replaceable_outbound(
+        &self,
+        event: crate::OutboundEvent,
+        request: RequestId,
+    ) -> Result<bool> {
+        let space = event.message.space;
+        let effect = event.effect_id(request)?;
+        let known = self.attempt_copies(effect, false).await?;
+        self.endpoint
+            .run(move |ctx| {
+                if crate::contradiction::lost(ctx.tx, space)? {
+                    return Err(Outcome::BrokerRecordRegressed.into());
+                }
+                let log = read_log(ctx, &log_key(space, request))?;
+                if let Some(log) = &log {
+                    if log.effect != effect {
+                        return Err(Outcome::TargetMismatch.into());
+                    }
+                    if log.evidence_gap || log.claim_generation != Generation(1) {
+                        return Ok(false);
+                    }
+                }
+                let held = crate::request::load(ctx.tx, space, request)?;
+                if let Some(held) = &held {
+                    if held.history_only
+                        || held.result.is_some()
+                        || held.header.statement.sender_device != ctx.inner.device
+                        || crate::outbound::effect_id(ctx.tx, space, request)? != effect
+                        || held
+                            .claim
+                            .is_some_and(|claim| claim.device != ctx.inner.device)
+                        || held.last_generation(ctx.tx)?.0 > 1
+                        || (held.deadline > ctx.now
+                            && held.claim.is_none_or(|claim| claim.expires() > ctx.now))
+                    {
+                        return Ok(false);
+                    }
+                } else if log.is_some() {
+                    return Ok(false);
+                }
+                Ok(known.iter().all(|record| {
+                    log.as_ref()
+                        .is_some_and(|log| log.attempts.contains(&record.statement.attempt_id))
+                }))
+            })
+            .await
+    }
+
+    /// Recovery evidence for a local outbound worker (§10.3, §10.6). An expired
     /// capability cannot undo a recorded call. This path grants no call permit
     /// and returns neither the arguments nor the external response.
     pub async fn settled_outbound(
@@ -1714,6 +1765,15 @@ impl EffectRunner {
         let space = event.message.space;
         let _guard = self.lock(space, request).await;
         let standing = self.standing(space, request).await?;
+        if standing == EffectStanding::NotDone {
+            if self.endpoint.broker_regressed() {
+                return Err(Outcome::BrokerRecordRegressed.into());
+            }
+            return Ok(self
+                .replaceable_outbound(event, request)
+                .await?
+                .then_some(standing));
+        }
         if !matches!(standing, EffectStanding::Done | EffectStanding::Ended) {
             return Ok(None);
         }

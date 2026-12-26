@@ -742,6 +742,18 @@ async fn direct_post_recovery() {
         s.member.endpoint.message_facts(asked).await.ok()
     })
     .await;
+    rtk_env::failpoints::set(
+        "bridge.outbound.submitted",
+        rtk_env::failpoints::Action::Error,
+    );
+    let planned = s.bridge.serve_dialogue(&registration).await;
+    rtk_env::failpoints::remove("bridge.outbound.submitted");
+    assert_eq!(planned.unwrap().deferred, Some(Outcome::JournalUnavailable));
+    assert_eq!(s.fake.count(), 0);
+    s.pass_time(&clock, DurationMs::from_mins(61)).await;
+    let released = s.bridge.serve_dialogue(&registration).await.unwrap();
+    assert!(released.deferred.is_some());
+    assert_eq!(s.fake.count(), 0);
     rtk_env::failpoints::set("bridge.direct.accepted", rtk_env::failpoints::Action::Error);
     let stopped = s.bridge.serve_dialogue(&registration).await;
     rtk_env::failpoints::remove("bridge.direct.accepted");

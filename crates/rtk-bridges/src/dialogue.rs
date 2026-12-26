@@ -847,19 +847,16 @@ impl<T: PlatformTransport> Bridge<T> {
                         return self.store.put(done_key, true).await;
                     }
                     self.store.put(flight_key, None::<RequestId>).await?;
-                    return Err(Outcome::Failed.into());
-                }
-                match Delivery::restore_in(registration, &runner, self.carrier, request).await {
-                    Ok(delivery) => (delivery, request),
-                    // Planned but never stored: nothing was sent.
-                    Err(Error(Outcome::NotFound)) => {
-                        self.store
-                            .put(flight_key.clone(), None::<RequestId>)
-                            .await?;
+                    // Retry the original dialogue step so even a lapsed link
+                    // challenge is generated afresh before planning.
+                    if standing == rtk_sdk::EffectStanding::NotDone {
                         return Err(Outcome::JournalUnavailable.into());
                     }
-                    Err(error) => return Err(error),
+                    return Err(Outcome::Failed.into());
                 }
+                let delivery =
+                    Delivery::restore_in(registration, &runner, self.carrier, request).await?;
+                (delivery, request)
             }
             None => {
                 let text = text.ok_or(Error(Outcome::JournalUnavailable))?;
