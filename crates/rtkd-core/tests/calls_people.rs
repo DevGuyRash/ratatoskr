@@ -388,21 +388,20 @@ async fn a_start_asks_after_the_starter_of_the_call_in_its_way() {
         let session = t.b.endpoint.call_session(request.announcement).await;
         session.unwrap().checked
     };
+    // Hold delivery to A so even a fast answer cannot hide the pending question from B.
+    t.gate.hold();
     assert!(reported(
         &b.call::<api_ops::CallEnd>(&request).await,
         Outcome::PolicyDenied
     ));
-    // A's daemon answers by itself, so waiting does not end the call.
-    let asked = t.b.device;
-    tokio::time::timeout(Duration::from_secs(20), async {
-        while t.sequenced_by(asked).await.is_empty() || checked().await.is_some() {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("asked and answered");
-    clock.advance(rtk_sdk::calls::SERVING_ANSWER);
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    common::eventually(&t.b.endpoint, || async { checked().await.is_some() }).await;
+    // Give A the last second to answer. Status runs B's call reconciliation while A is slow.
+    let remaining = DurationMs::from_secs(1);
+    clock.advance(rtk_sdk::calls::SERVING_ANSWER.saturating_sub(remaining));
+    assert!(status(&b, &request).await.call.active);
+    t.gate.release();
+    common::eventually(&t.b.endpoint, || async { checked().await.is_none() }).await;
+    clock.advance(remaining);
     assert!(status(&b, &request).await.call.active);
     a.crash().await;
     assert!(reported(
