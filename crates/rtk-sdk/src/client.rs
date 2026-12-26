@@ -1406,7 +1406,9 @@ type ReportKey = (&'static str, Vec<u8>);
 
 #[derive(Default)]
 struct Inflight {
-    sends: BTreeMap<u64, OutboxId>,
+    sends: BTreeMap<u64, (OutboxId, SpaceId)>,
+    /// Resume the scan after the last space admitted when the window was filled.
+    sent_through: Option<SpaceId>,
     ids: BTreeSet<OutboxId>,
     evidence: BTreeMap<u64, oneshot::Sender<Result<AttemptAck>>>,
     control: BTreeMap<u64, oneshot::Sender<Result<Frame>>>,
@@ -1905,8 +1907,8 @@ async fn flush<T: FrameTransport>(
 ) -> Result<Option<SessionEnd>> {
     let (redrives, ready, unqueued) = match endpoint
         .prepare_sends(
-            SEND_WINDOW * 2,
             SEND_WINDOW,
+            inflight.sent_through,
             inflight.ids.clone(),
             inflight.sends.values().copied().collect(),
             native.then(|| inflight.subscribed.keys().copied().collect()),
@@ -1918,7 +1920,7 @@ async fn flush<T: FrameTransport>(
         Err(fault) => return sends.failed((fault.space, fault.entry), fault.error),
     };
     for id in redrives {
-        inflight.sends.retain(|_, pending| *pending != id);
+        inflight.sends.retain(|_, (pending, _)| *pending != id);
         inflight.ids.remove(&id);
         inflight.retry.remove(&id);
     }
@@ -1944,7 +1946,8 @@ async fn flush<T: FrameTransport>(
                 return sends.failed((Some(space), Some(id)), error);
             }
         }
-        inflight.sends.insert(corr, id);
+        inflight.sends.insert(corr, (id, space));
+        inflight.sent_through = Some(space);
         inflight.ids.insert(id);
     }
     session.send(frames).await?;
@@ -2193,7 +2196,7 @@ async fn handle_frame(
         }
     } else if frame.is::<SendAccepted>() {
         let accepted: SendAccepted = frame.open()?;
-        if let Some(id) = inflight.sends.remove(&frame.corr) {
+        if let Some((id, _)) = inflight.sends.remove(&frame.corr) {
             let space = accepted.annotation.statement.space;
             let broker = endpoint
                 .run(move |ctx| crate::sequencer::key(ctx, space))
@@ -2231,7 +2234,7 @@ async fn handle_frame(
         } else {
             frame.open::<Refused>()?.outcome
         };
-        if let Some(id) = inflight.sends.remove(&frame.corr) {
+        if let Some((id, _)) = inflight.sends.remove(&frame.corr) {
             match refuse(endpoint, id, outcome).await {
                 Ok(true) => {
                     inflight.ids.remove(&id);
