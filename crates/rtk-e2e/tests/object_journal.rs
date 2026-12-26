@@ -490,27 +490,32 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
     let said = |id: &Identity, text: &[u8]| message(id, space, 1, &Spec::text(), text);
     let mut laptop = Client::connect(old.addr, &env.ca, &laptop_id).await;
     let before = laptop.call(&said(&laptop_id, b"to the old one")).await;
-    open_or_refusal::<rtk_proto::SendAccepted>(&before).unwrap();
-    laptop.close().await;
+    let seq = open_or_refusal::<rtk_proto::SendAccepted>(&before)
+        .unwrap()
+        .annotation
+        .statement
+        .seq
+        .0;
     let new = Process::spawn(&there, None, true).await;
     assert_eq!(new.mode, "Serving");
     // It ends the sessions it has, and whoever comes back can read there and send nothing.
-    tokio::time::timeout(Duration::from_secs(60), async {
-        loop {
-            let mut laptop = Client::connect(old.addr, &env.ca, &laptop_id).await;
-            let sent = laptop.call(&said(&laptop_id, b"too late")).await;
-            laptop.close().await;
-            match open_or_refusal::<rtk_proto::SendAccepted>(&sent) {
-                Err(outcome) => {
-                    assert_eq!(outcome, Outcome::Fenced);
-                    break;
-                }
-                Ok(_) => tokio::time::sleep(Duration::from_secs(1)).await,
-            }
-        }
-    })
-    .await
-    .expect("the old server learns that another one went on");
+    assert!(
+        laptop.ended(Duration::from_secs(60)).await.is_some(),
+        "the old server ends the original session"
+    );
+    let mut reader = Client::connect(old.addr, &env.ca, &laptop_id).await;
+    resume(&mut reader, space, seq - 1).await;
+    let read = items(&mut reader, 1, WAIT).await;
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0].space(), space);
+    assert_eq!(read[0].seq(), seq);
+    assert_eq!(read[0].body().unwrap(), b"to the old one");
+    let sent = reader.call(&said(&laptop_id, b"too late")).await;
+    assert_eq!(
+        open_or_refusal::<rtk_proto::SendAccepted>(&sent).unwrap_err(),
+        Outcome::Fenced
+    );
+    reader.close().await;
     old.stop().await;
     let (status, refused) = Process::refused(&config).await;
     assert!(!status.success());
