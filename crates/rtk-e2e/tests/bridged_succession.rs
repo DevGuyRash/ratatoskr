@@ -653,7 +653,16 @@ async fn elect(
                 .is_err()
         );
         s.base.reopen_parties().await;
-        ballots.push(ballot(s, &s.carol, space, file).await);
+        let insufficient = command(
+            s,
+            &s.carol,
+            &["space", "approve-successor", &id_text, "--offer", file],
+        )
+        .await;
+        assert_ne!(insufficient["outcome"], "ceremony-required");
+        let witnessed = env.path("counterpart.json");
+        fs::write(&witnessed, ballots[0].to_string()).unwrap();
+        ballots.push(ballot(s, &s.carol, space, witnessed.to_str().unwrap()).await);
         let p = &s.carol.endpoint;
         assert!(!p.spaces().await.unwrap().contains(&space));
         assert!(!p.succession_routes().await.unwrap().contains(&space));

@@ -111,7 +111,7 @@ pub(super) async fn dispatch(
                         .await
                         .map_err(|e| Error::refused(e.outcome(), CHECK))?;
                     report = Some(text(&proof)?);
-                    guidance = "Give this signed report as --offer to each voter. The counterpart must first inspect the original operator offer. This report is not a vote.".into();
+                    guidance = "Give this signed report as --offer to voters in the group. The counterpart must first inspect the original operator offer. This report is not a vote.".into();
                 }
             } else if let Ok(proof) = parse::<Signed<Continuity>>(raw, REPORT) {
                 if proof.statement.statement.space != space {
@@ -120,8 +120,7 @@ pub(super) async fn dispatch(
                 let offer = endpoint
                     .review_pair(proof)
                     .await
-                    .map_err(|e| Error::refused(e.outcome(), CHECK))?
-                    .ok_or_else(|| Error::malformed(CHECK))?;
+                    .map_err(|e| Error::refused(e.outcome(), CHECK))?;
                 let statement = endpoint
                     .inspect_succession(offer.clone())
                     .await
@@ -157,32 +156,34 @@ pub(super) async fn dispatch(
                 "Voting does not join this conversation.",
             ));
         }
-        let proof: Signed<Continuity> = match input.offers.first() {
-            Some(raw) => parse(raw, REPORT)?,
-            None => {
-                endpoint
-                    .pair_ballot(space)
-                    .await
-                    .map_err(domain)?
-                    .ok_or_else(|| Error::refused(Outcome::NotAdmitted, REPORT))?
-                    .continuity
+        let proof = if let Some(raw) = input.offers.first() {
+            let ballot: PairBallot = parse(
+                raw,
+                "Ask the counterpart for the file from rtk --json space successors after they approved this checkpoint.",
+            )?;
+            if ballot.continuity.statement.statement.space != space {
+                return Err(Error::malformed(REPORT));
             }
-        };
-        if proof.statement.statement.space != space {
-            return Err(Error::malformed(REPORT));
-        }
-        if !input.offers.is_empty() {
             endpoint
-                .review_pair(proof.clone())
+                .review_represented(ballot.clone())
                 .await
                 .map_err(|e| Error::refused(e.outcome(), REPORT))?;
-            inspected = Some(proof.statement.statement.new_broker);
-        }
+            inspected = Some(ballot.continuity.statement.statement.new_broker);
+            let proof = ballot.continuity.clone();
+            if input.approve {
+                decision = Some(endpoint.approve_represented(ballot, None).await);
+            }
+            proof
+        } else {
+            endpoint
+                .pair_ballot(space)
+                .await
+                .map_err(domain)?
+                .ok_or_else(|| Error::refused(Outcome::NotAdmitted, REPORT))?
+                .continuity
+        };
         plan = proof.statement.plan.clone();
         current = BrokerId::from_key(&proof.statement.previous);
-        if input.approve {
-            decision = Some(endpoint.approve_represented(proof, None).await);
-        }
     }
     match decision {
         Some(Err(rtk_sdk::SdkError::CeremonyRequired(proposal))) => {
@@ -207,6 +208,16 @@ pub(super) async fn dispatch(
         .transpose()?;
     if vote.is_some() {
         guidance = "Give the signed vote to the replacement operator and the bridge. A vote does not add a member or move any other space.".into();
+    }
+    if vote.is_some()
+        && plan.pair.as_ref().is_some_and(|rule| {
+            rule.counterpart == runtime.principal() && rule.represented.is_some()
+        })
+    {
+        report.clone_from(&vote);
+        guidance.push_str(
+            " Give this file to the represented person outside the group as their --offer.",
+        );
     }
     let successors = plan
         .brokers
