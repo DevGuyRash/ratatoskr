@@ -402,6 +402,13 @@ pub(crate) fn generation_seen(
     }
 }
 
+pub(crate) fn consent_revision(ctx: &Ctx<'_>, space: SpaceId) -> Result<u64> {
+    Ok(ctx
+        .tx
+        .get("consent-revision", space.as_bytes())?
+        .unwrap_or(0))
+}
+
 pub(crate) fn apply_consent(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -432,6 +439,12 @@ pub(crate) fn apply_consent(
         store.accept(old)?;
     }
     store.accept(value.clone())?;
+    // A reader partway through a retry pass must revisit earlier waits on renewal.
+    let revision = consent_revision(ctx, space)?
+        .checked_add(1)
+        .ok_or(Outcome::Overloaded)?;
+    ctx.tx
+        .put("consent-revision", space.as_bytes(), &revision)?;
     ctx.tx.put(CONSENT, &key, &value)
 }
 

@@ -195,6 +195,11 @@ impl DelegatedEndpoint {
 /// What a gateway does for the L3 links it serves (§13.5). A link's reader is no delegate: it holds
 /// the link's own credential, which GatewayStore checks.
 impl crate::Endpoint {
+    /// Local change counter for restarting a gateway's ordered retry scan (§17.4).
+    pub async fn gateway_consent_revision(&self, space: SpaceId) -> Result<u64> {
+        self.run(move |ctx| crate::derivation::consent_revision(ctx, space))
+            .await
+    }
     /// Current non-content inputs for GatewayStore. Final author, delegate and burn checks
     /// still run inside prepare_l3_read after the store authenticates the header credential.
     pub async fn link_facts(
@@ -351,12 +356,22 @@ impl crate::Endpoint {
         space: SpaceId,
         limit: usize,
     ) -> Result<Vec<GatewayDisclosure>> {
+        self.gateway_disclosures_after(space, None, limit).await
+    }
+    /// Continue an inspection of the local disclosure ledger in ledger ID order.
+    pub async fn gateway_disclosures_after(
+        &self,
+        space: SpaceId,
+        after: Option<LedgerId>,
+        limit: usize,
+    ) -> Result<Vec<GatewayDisclosure>> {
         if limit == 0 || limit > 128 {
             return Err(Outcome::Overloaded.into());
         }
         self.run(move |ctx| {
+            let after = after.map(|id| disclosure_key(space, id));
             ctx.tx
-                .scan_after::<GatewayDisclosure>(READS, space.as_bytes(), None, limit)?
+                .scan_after::<GatewayDisclosure>(READS, space.as_bytes(), after.as_deref(), limit)?
                 .into_iter()
                 .map(|(_, v)| {
                     v.intent
@@ -441,14 +456,16 @@ fn view(
     let mentions = crate::surface::scoped_mentions(ctx, &held, &view)?;
     crate::surface::held_view(ctx, &held, view, mentions)
 }
+fn disclosure_key(space: SpaceId, id: LedgerId) -> Vec<u8> {
+    [space.as_bytes().as_slice(), id.as_bytes()].concat()
+}
 fn persist(ctx: &Ctx<'_>, disclosure: GatewayDisclosure) -> Result<()> {
     crate::effect::record_disclosure(ctx, &disclosure.intent)?;
 
-    let key = [
-        disclosure.intent.statement.space.as_bytes().as_slice(),
-        disclosure.intent.statement.ledger_id.as_bytes(),
-    ]
-    .concat();
+    let key = disclosure_key(
+        disclosure.intent.statement.space,
+        disclosure.intent.statement.ledger_id,
+    );
     ctx.tx.put(READS, &key, &disclosure)
 }
 fn record(
