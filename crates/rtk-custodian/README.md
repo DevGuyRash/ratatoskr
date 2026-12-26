@@ -13,6 +13,8 @@ The sealed-secret custodian (PRD §7.11, §10.6, §15.1, §17.5, §22.3, §22.8,
 
 Opening also settles a charged release a crash left open (committed as `sealed` if it never committed, its reservation kept: over-charge, never under-charge) before any use runs.
 
+Before exposing a gate to a daemon, install the broker verifying key with `Custodian::pin_feed` or call `stand_apart` to refuse uses until it is pinned. Only direct, trusted library use without a daemon may supply its own freshness facts. The custodian issues a `Feed` challenge per delivery and checks each `ApplyFeed` reply against the pinned key and its durable cursors. A partial page cannot refresh a use. A new delivery binds the journal space inside its sealed envelope.
+
 `rtkd custodian` runs `serve::serve(custodian, ServeConfig, shutdown)`: the ingest socket (local creator) and the use socket (the gate), each an `rtk-ipc` listener checking the peer UID and a per-client token on every connection and the token's liveness on every call. One task per connection, owned by a `JoinSet` that shutdown cancels, at most `MAX_CONNECTIONS`. The supervisor binds each ingest token to its creating principal with `CreatorTokens::bind`.
 
 ## Ingest (the local creator)

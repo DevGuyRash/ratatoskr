@@ -220,6 +220,15 @@ impl BoundUses {
         crate::secret_ends::require_standing(&runtime, record.gift).await?;
         require_path(endpoint, record.space, clause, context.classes.enforcement).await?;
         self.hold(gate, handle, &record).await?;
+        if let Err(error) = crate::secret_reception::carry_feed(&runtime, gate, handle).await {
+            #[cfg(any(feature = "notify", all(target_os = "linux", feature = "egress-proxy")))]
+            if error.outcome() == Outcome::PolicyInputStale
+                && let Some(peer) = context.custodian.as_ref()
+            {
+                return Err(peer.refusal(Outcome::PolicyInputStale));
+            }
+            return Err(error);
+        }
         // Once: the lock it takes may be held while something waits for the broker.
         if !record.facts.held_before {
             secret_state::note_held(&context.state_dir, handle, record.policy.generation).await?;

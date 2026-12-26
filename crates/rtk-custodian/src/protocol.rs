@@ -596,6 +596,13 @@ pub struct ReserveProgress {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)] // one call per frame; boxing would buy nothing
 pub enum GateCall {
+    /// Obtain or repeat this delivery's challenge. Only a signed reply advances it.
+    Feed { handle: SecretHandleId },
+    ApplyFeed {
+        handle: SecretHandleId,
+        #[serde(with = "serde_bytes")]
+        snapshot: Vec<u8>,
+    },
     /// A sequenced use's checks without its use: every preceding check passes, then the passport
     /// waits for its spend-register winner (§7.11 `sequenced`). `Done` means a winner or an
     /// existing attempt is already held here; the use itself rechecks all of it.
@@ -741,7 +748,9 @@ impl GateCall {
     pub fn needs_class(&self) -> bool {
         !matches!(
             self,
-            Self::Inventory { .. }
+            Self::Feed { .. }
+                | Self::ApplyFeed { .. }
+                | Self::Inventory { .. }
                 | Self::Explain { .. }
                 | Self::ExplainPage { .. }
                 | Self::Ledger { .. }
@@ -763,6 +772,8 @@ impl GateCall {
 /// Answers on the use socket.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum GateAnswer {
+    /// The next authority page to carry, including for an empty feed.
+    Feed(rtk_proto::endpoint_feeds::FeedQuery),
     /// Private spend-register progress, and this passport's won slot once proven.
     ReserveProgress(ReserveProgress),
     /// A reservation signed by this custodian, to publish in the creating space.

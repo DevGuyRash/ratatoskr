@@ -147,6 +147,9 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
     .await?;
     restores.replaceable = false;
     custodian.stand_apart();
+    if let Some(key) = crate::service::feed_key(service)? {
+        custodian.pin_feed(key).map_err(super::domain)?;
+    }
     match crate::service::key_pins(service) {
         Ok(Some(pins)) => custodian.pin_keys(pins),
         Ok(None) => {}

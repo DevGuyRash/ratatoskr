@@ -82,6 +82,9 @@ impl DispatchContext {
                 if let Err(error) = refresh(&self, &endpoint).await {
                     tracing::info!(target: "rtk_service", %error, "the revocation feed waits");
                 }
+                if let Err(error) = refresh_held(&self, &endpoint, &custodian).await {
+                    tracing::info!(target:"rtk_service",outcome=%error.outcome(),"custodian feed refresh waits");
+                }
                 crate::secret_ends::next_round(&mut told);
             }
             if let Err(error) =
@@ -525,6 +528,69 @@ pub(crate) fn at_first_use(
     creator: PrincipalId,
 ) -> bool {
     creator == endpoint.principal() && matches!(custodian, CustodianPeer::Local(_))
+}
+
+async fn refresh_held(
+    context: &DispatchContext,
+    endpoint: &EndpointRuntime,
+    peer: &CustodianPeer,
+) -> Result<()> {
+    let created = secret_state::all_created(&context.state_dir)?;
+    let received = secret_state::all_received(&context.state_dir)?;
+    for handle in created
+        .iter()
+        .filter(|r| r.payload.is_some())
+        .map(|r| r.policy.handle)
+        .chain(
+            received
+                .iter()
+                .filter(|r| r.accepted && r.payload.is_some())
+                .map(|r| r.gift.handle),
+        )
+    {
+        if let Err(error) = carry_feed(endpoint, peer, handle).await
+            && error.outcome() != Outcome::NotFound
+        {
+            tracing::info!(target:"rtk_service",outcome=%error.outcome(),"a custodian journal page waits");
+        }
+    }
+    Ok(())
+}
+
+/// Neither an endpoint's own cursors nor its observation of an empty feed
+/// count for the custodian. It supplies every continuation, including after
+/// a lost response or a restart. A racing reader may have won that page.
+pub(crate) async fn carry_feed(
+    endpoint: &EndpointRuntime,
+    peer: &impl crate::bound_use::UseGate,
+    handle: SecretHandleId,
+) -> Result<()> {
+    let mut call = GateCall::Feed { handle };
+    let mut raced = false;
+    for _ in 0..=64 {
+        match peer.ask(call).await? {
+            GateAnswer::Done => return Ok(()),
+            GateAnswer::Feed(query) => {
+                let snapshot = endpoint
+                    .sequencer()
+                    .await?
+                    .custodian_feed(query)
+                    .await
+                    .map_err(domain)?;
+                call = GateCall::ApplyFeed { handle, snapshot };
+            }
+            GateAnswer::Refused(Outcome::PolicyInputStale) if !raced => {
+                raced = true;
+                call = GateCall::Feed { handle };
+            }
+            GateAnswer::Refused(o) => return Err(Error::refused(o, "custodian revocation feed")),
+            _ => return Err(Error::malformed("custodian feed reply")),
+        }
+    }
+    Err(Error::refused(
+        Outcome::PolicyInputStale,
+        "custodian revocation feed",
+    ))
 }
 
 /// Read the revocation feed, where a received secret still counts on it, or this device's word on one

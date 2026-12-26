@@ -286,6 +286,10 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
             .unwrap();
     }
     confer(&person, &person, space, &["secret:create", "secret:share"]).await;
+    // Exercise the remote carrier against the real sequencer.
+    b_custodian
+        .pin_feed(b.endpoint().sequencer_key(space).await.unwrap())
+        .unwrap();
     confer(&person, &b, space, &["secret:use", "secret:share"]).await;
     confer(&person, &c, space, &["secret:use"]).await;
     let who = |party: &Party| party.member.principal;
@@ -330,6 +334,29 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
         Err(Outcome::CapabilityAbsent),
         "nothing is handed onward in this version"
     );
+
+    // Read a complete page over both real transports. A concurrent daemon
+    // refresh may consume the challenge first.
+    let remote = b.daemon.context.custodian.as_ref().unwrap();
+    eventually(
+        "the custodian to verify the broker's complete page",
+        || async {
+            use rtk_custodian::protocol::GateAnswer;
+            let GateAnswer::Feed(query) = remote.gate(GateCall::Feed { handle }).await.unwrap()
+            else {
+                return false;
+            };
+            let snapshot = b.client.custodian_feed(query).await.unwrap();
+            matches!(
+                remote
+                    .gate(GateCall::ApplyFeed { handle, snapshot })
+                    .await
+                    .unwrap(),
+                GateAnswer::Done
+            )
+        },
+    )
+    .await;
 
     // The creator and both recipients see the grants. The fourth member sees
     // the later secret message and has therefore caught up through those controls.
@@ -492,7 +519,10 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
             .await
             .unwrap()
             .iter()
-            .filter(|entry| entry.statement.event == rtk_custodian::LedgerEvent::Burn)
+            .filter(|entry| matches!(
+                entry.statement.event,
+                rtk_custodian::LedgerEvent::Burn | rtk_custodian::LedgerEvent::Rotation
+            ))
             .count(),
         1
     );

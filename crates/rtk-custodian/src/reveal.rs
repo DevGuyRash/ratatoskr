@@ -171,6 +171,7 @@ impl Custodian {
                     .handle(&call.handle)
                     .cloned()
                     .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
+                self.check_feed(&record, self.now())?;
                 let signers = record.signers();
                 let (credential, root) =
                     record.credential(call.token.clone(), call.recipient, &call.facts.revoked)?;

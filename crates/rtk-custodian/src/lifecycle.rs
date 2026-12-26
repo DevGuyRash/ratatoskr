@@ -140,34 +140,13 @@ impl Custodian {
     /// changes nothing.
     pub async fn retire(&self, handle: SecretHandleId, generation: Generation) -> Result<()> {
         let now = self.now();
-        let keys = &self.inner.keys;
         self.transact(|txn, _| {
-            let Some(record) = txn.handle_mut(&handle).filter(|record| {
-                record.envelope.is_some() && record.bundle.policy.generation <= generation
-            }) else {
-                return Ok(());
-            };
-            record.envelope = None;
-            txn.record(
-                keys,
-                UseLedgerEntry {
-                    readers: Default::default(),
-                    scope: None,
-                    seq: 0,
-                    use_class: None,
-                    handle,
-                    event: LedgerEvent::Rotation,
-                    use_name: String::new(),
-                    destination: String::new(),
-                    stamp: None,
-                    at: now,
-                    outcome: None,
-                    reveal_equivalent: false,
-                    echo_detected: false,
-                    attempt: None,
-                    on_behalf_of: None,
-                },
-            )?;
+            if txn
+                .handle(&handle)
+                .is_some_and(|r| r.bundle.policy.generation <= generation)
+            {
+                self.end_held(txn, handle, LedgerEvent::Rotation, now)?;
+            }
             Ok(())
         })
         .await?;
@@ -180,7 +159,7 @@ impl Custodian {
         let now = self.now();
         let keys = &self.inner.keys;
         self.transact(|txn, _| {
-            let Some(record) = txn.handle_mut(&handle) else {
+            if txn.handle(&handle).is_none() {
                 // The staged value of a pending import is its only envelope here. An activated
                 // import not held yet has its envelope at its creator's endpoint: the revocation
                 // or burn is recorded as terminal, so that envelope is never accepted here.
@@ -212,49 +191,64 @@ impl Custodian {
                     },
                 )?;
                 return Ok(());
-            };
-            // Asked again, as its daemon may, it is over already and there is nothing to record.
-            if match event {
-                LedgerEvent::Burn => record.envelope.is_none(),
-                _ => record.revoked,
-            } {
-                return Ok(());
             }
-            match event {
-                LedgerEvent::Burn => {
-                    record.state.burn();
-                    record.envelope = None;
-                }
-                _ => {
-                    record.state.revoke();
-                    record.revoked = true;
-                }
-            }
-            txn.record(
-                keys,
-                UseLedgerEntry {
-                    readers: Default::default(),
-                    scope: None,
-                    seq: 0,
-                    use_class: None,
-                    handle,
-                    event: event.clone(),
-                    use_name: String::new(),
-                    destination: String::new(),
-                    stamp: None,
-                    at: now,
-                    outcome: None,
-                    reveal_equivalent: false,
-                    echo_detected: false,
-                    attempt: None,
-                    on_behalf_of: None,
-                },
-            )?;
-            Ok(())
+            self.end_held(txn, handle, event.clone(), now)
         })
         .await?;
         #[cfg(feature = "adapter-platform")]
         self.inner.platform_sessions.retire(handle).await?;
+        Ok(())
+    }
+
+    /// End a held secret and record it under the same anchored head as its feed cursor.
+    pub(crate) fn end_held(
+        &self,
+        txn: &mut crate::commit::Txn<'_>,
+        handle: SecretHandleId,
+        event: LedgerEvent,
+        now: rtk_types::Timestamp,
+    ) -> Result<()> {
+        let Some(record) = txn.handle_mut(&handle) else {
+            return Ok(());
+        };
+        // Asked again, as its daemon may, it is over already and there is nothing to record.
+        if match event {
+            LedgerEvent::Burn | LedgerEvent::Rotation => record.envelope.is_none(),
+            _ => record.revoked,
+        } {
+            return Ok(());
+        }
+        match event {
+            LedgerEvent::Rotation => record.envelope = None,
+            LedgerEvent::Burn => {
+                record.state.burn();
+                record.envelope = None;
+            }
+            _ => {
+                record.state.revoke();
+                record.revoked = true;
+            }
+        }
+        txn.record(
+            &self.inner.keys,
+            UseLedgerEntry {
+                readers: Default::default(),
+                scope: None,
+                seq: 0,
+                use_class: None,
+                handle,
+                event,
+                use_name: String::new(),
+                destination: String::new(),
+                stamp: None,
+                at: now,
+                outcome: None,
+                reveal_equivalent: false,
+                echo_detected: false,
+                attempt: None,
+                on_behalf_of: None,
+            },
+        )?;
         Ok(())
     }
 

@@ -157,6 +157,7 @@ impl Custodian {
             let current = txn
                 .handle(&twin_id)
                 .ok_or_else(|| Error::denied("twin missing"))?;
+            self.check_feed(current, self.now())?;
             current
                 .state
                 .live(&current.bundle.policy, now, prepared.revocation_as_of)?;

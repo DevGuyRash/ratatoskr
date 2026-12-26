@@ -79,6 +79,7 @@ mod custodian;
 mod entropy;
 mod envelope;
 mod error;
+mod feed;
 mod grant;
 #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
 mod hypervisor;

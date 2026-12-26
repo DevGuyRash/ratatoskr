@@ -4619,3 +4619,184 @@ async fn a_rate_refusal_identifies_the_limit_and_keeps_the_next_ordinal() {
     ));
     assert_eq!(world.orders_sent(), 2);
 }
+
+/// §3.9, §7.11. The gate always claims a current feed. Only a complete page
+/// continuing the custodian's own challenge and journal can open the gate.
+#[tokio::test]
+async fn a_carrier_cannot_renew_or_skip_the_custodians_revocation_feed() {
+    use rtk_crypto::{KeyClass, SigningKey, rand_core::OsRng};
+    use rtk_custodian::{
+        protocol::{GateAnswer, GateCall},
+        serve::answer_gate,
+    };
+    use rtk_proto::{EntryHash, FeedHead, Scope, Signed, endpoint_feeds::*};
+
+    let world = World::start(true).await;
+    let c = &world.custodian;
+    let broker = SigningKey::generate(&mut OsRng, KeyClass::Broker);
+
+    let (policy, _) = world
+        .secret(vec![create_order(world.fake.destination())], Some(10))
+        .await;
+    let handle = policy.handle;
+    let cell = Cell::register(c, world.env.now()).await;
+    let call = || {
+        cell.call(
+            &world.creator,
+            &policy,
+            "bound:acme-http:create_order",
+            &order(1),
+            journaled(),
+            None,
+            world.env.now(),
+        )
+    };
+    let ask = async || {
+        let GateAnswer::Feed(query) = answer_gate(c, GateCall::Feed { handle }).await else {
+            panic!("missing custodian challenge")
+        };
+        assert_eq!(query.spaces, vec![space()]);
+        assert_eq!(query.device, rtk_types::DeviceId::from_bytes([AGENT; 16]));
+        query
+    };
+    let page = |q: &FeedQuery, signer: &SigningKey, position, complete: bool, revoked_secrets| {
+        let head = FeedHead {
+            position,
+            hash: [4; 32],
+        };
+        let at = world.env.now();
+        let snapshot = FeedSnapshot {
+            nonce: q.nonce,
+            device: q.device,
+            spaces: q.spaces.clone(),
+            after: q.cursors.clone(),
+            cursors: vec![FeedCursor {
+                scope: Scope::Space(space()),
+                position,
+                hash: EntryHash([3; 32]),
+            }],
+            feeds: complete.then(|| {
+                Signed::sign(
+                    AuthorityFeeds {
+                        revocation_head: Some((head, at)),
+                        burn_head: Some((head, at)),
+                        revoked_tokens: vec![],
+                        tombstones: vec![],
+                        kt_head: None,
+                        kt_at: None,
+                    },
+                    signer,
+                )
+                .unwrap()
+            }),
+            revoked_secrets,
+            burns: vec![],
+            logs: vec![(space(), rtk_types::Seq(5))],
+        };
+        GateCall::ApplyFeed {
+            handle,
+            snapshot: rtk_codec::to_vec(&Signed::sign(snapshot, signer).unwrap()).unwrap(),
+        }
+    };
+    let stale = async || {
+        assert_eq!(
+            refusal(&c.use_secret(call()).await),
+            Outcome::PolicyInputStale
+        )
+    };
+    c.stand_apart();
+    stale().await;
+    c.pin_feed(broker.verifying_key()).unwrap();
+    stale().await;
+    let start = ask().await;
+    let other = SigningKey::generate(&mut OsRng, KeyClass::Broker);
+    assert!(matches!(
+        answer_gate(c, page(&start, &other, 1, true, vec![])).await,
+        GateAnswer::Refused(_)
+    ));
+    assert!(matches!(
+        answer_gate(c, page(&start, &broker, 1, false, vec![])).await,
+        GateAnswer::Feed(_)
+    ));
+    let next = ask().await;
+    assert_eq!(next.cursors[0].position, 1);
+    let mut skipped = next.clone();
+    skipped.cursors[0].position = 2;
+    assert!(matches!(
+        answer_gate(c, page(&skipped, &broker, 3, true, vec![])).await,
+        GateAnswer::Refused(_)
+    ));
+    stale().await;
+    let end = RevokedSecret {
+        space: space(),
+        handle,
+        issuer: policy.creator,
+        through: None,
+    };
+    let good = page(
+        &next,
+        &broker,
+        2,
+        true,
+        vec![RevokedSecret {
+            issuer: principal(AGENT),
+            ..end
+        }],
+    );
+    assert!(matches!(
+        answer_gate(c, good.clone()).await,
+        GateAnswer::Done
+    ));
+    assert!(matches!(
+        c.use_secret(call()).await.result,
+        UseResult::Done { .. }
+    ));
+    world.env.clock.advance(policy.revocation_freshness);
+    world.env.clock.advance(DurationMs::from_millis(1));
+    assert!(matches!(answer_gate(c, good).await, GateAnswer::Refused(_)));
+    stale().await;
+    let last = ask().await;
+    assert_eq!(last.cursors[0].position, 2);
+    assert!(matches!(
+        answer_gate(c, page(&last, &broker, 3, true, vec![end])).await,
+        GateAnswer::Done
+    ));
+    assert!(c.explain(handle).await.unwrap().revoked);
+    assert!(matches!(
+        c.use_secret(call()).await.result,
+        UseResult::Refused(_)
+    ));
+    assert_eq!(world.orders_sent(), 1);
+    drop(world.custodian);
+    let reopened = world.env.open().await;
+    reopened.pin_feed(broker.verifying_key()).unwrap();
+    assert!(reopened.explain(handle).await.unwrap().revoked);
+    assert_eq!(
+        reopened
+            .ledger(handle, 0)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|e| e.statement.event == LedgerEvent::Revocation)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_carrier_cannot_choose_another_spaces_feed_at_delivery() {
+    let world = World::start(true).await;
+    let c = &world.custodian;
+    let policy = policy(
+        &world.creator,
+        world.key(),
+        SecretKind::Token,
+        vec![create_order(world.fake.destination())],
+        Some(3),
+        world.env.now(),
+    );
+    let payload = import_payload(c, &world.creator, &policy, &bearer(), world.env.now()).await;
+    let mut facts = world.creator.facts(IngestOrigin::Import);
+    facts.space = rtk_types::SpaceId::from_bytes([7; 16]);
+    assert!(matches!(c.accept(payload,facts).await,Err(e) if e.outcome==Outcome::DecryptFailed));
+}

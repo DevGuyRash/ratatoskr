@@ -2253,7 +2253,7 @@ pub(crate) fn own_org(state: &Path) -> Result<Option<OrgId>> {
     load_org(&founded).map(Some)
 }
 
-fn load_remote_provision(state_dir: &Path) -> Result<Option<RemoteBrokerProvision>> {
+pub(crate) fn load_remote_provision(state_dir: &Path) -> Result<Option<RemoteBrokerProvision>> {
     let path = state_dir.join("remote-broker.rce");
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,

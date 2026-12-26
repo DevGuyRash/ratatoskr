@@ -2180,6 +2180,11 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
         context.cancellation.clone(),
     )
     .await?;
+    let broker = match crate::endpoint::load_remote_provision(&state)? {
+        Some(provision) => provision.broker,
+        None => rtk_sdk::local_broker::key(&state.join("broker")).map_err(domain)?,
+    };
+    custodian.pin_feed(broker).map_err(domain)?;
     let (failed, mut failures) = mpsc::unbounded_channel();
     let calls = Calls {
         custodian: custodian.clone(),

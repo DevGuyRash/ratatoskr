@@ -78,7 +78,9 @@ pub(crate) struct Inner {
     /// ([`Custodian::establish_conformance`]).
     conformance_withheld: std::sync::atomic::AtomicBool,
     /// It is installed apart from its endpoint ([`Custodian::stand_apart`]).
-    apart: std::sync::atomic::AtomicBool,
+    pub(crate) apart: std::sync::atomic::AtomicBool,
+    /// Installed by the process owner before serving the daemon.
+    pub feed_key: std::sync::OnceLock<rtk_crypto::VerifyingKey>,
     /// What root pinned to check named keys with ([`Custodian::pin_keys`]).
     pub pins: std::sync::RwLock<Option<crate::KeyPins>>,
     #[cfg(feature = "test-support")]
@@ -220,6 +222,7 @@ impl Custodian {
                     conformance_withheld: Default::default(),
                     apart: Default::default(),
                     pins: Default::default(),
+                    feed_key: Default::default(),
                     #[cfg(feature = "test-support")]
                     recipients_vouched: Default::default(),
                     cells,
@@ -275,6 +278,7 @@ impl Custodian {
             conformance_withheld: Default::default(),
             apart: Default::default(),
             pins: Default::default(),
+            feed_key: Default::default(),
             #[cfg(feature = "test-support")]
             recipients_vouched: Default::default(),
             cells,

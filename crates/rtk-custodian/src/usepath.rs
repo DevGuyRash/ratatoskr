@@ -361,6 +361,7 @@ impl Custodian {
                     .get(&request.handle)
                     .cloned()
                     .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
+                self.check_feed(&record, now)?;
                 let (cell_id, principal) = state
                     .cells
                     .iter()
@@ -740,6 +741,7 @@ impl Custodian {
                 .handle(&request.handle)
                 .cloned()
                 .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
+            self.check_feed(&record, self.now())?;
             let count_epoch = txn.meta().count_epoch;
             let command = epoch_count_command(request, count_epoch)?;
             // The winner this custodian proved for exactly this use's command, if any.
@@ -2532,6 +2534,7 @@ impl Custodian {
                 .handles
                 .get(&passport.statement.handle)
                 .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
+            self.check_feed(record, self.now())?;
             let preflight = state.preflights.get(&key);
             let cell = preflight
                 .and_then(|p| p.cell)
@@ -2564,6 +2567,7 @@ impl Custodian {
                     .handles
                     .get(&passport.statement.handle)
                     .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
+                self.check_feed(record, self.now())?;
                 let preflight = state.preflights.get(&key);
                 let cell = preflight
                     .and_then(|p| p.cell)
@@ -2601,6 +2605,7 @@ impl Custodian {
                 .handle(&passport.statement.handle)
                 .cloned()
                 .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
+            self.check_feed(&record, self.now())?;
             let preflight = txn.preflight(&key);
             let cell = preflight.and_then(|p| p.cell).and_then(|id| txn.cell(&id));
             let command = check_reserve_preflight(

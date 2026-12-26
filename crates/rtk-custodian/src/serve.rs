@@ -268,6 +268,11 @@ async fn serve_gate(
 pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
     let refused = |e: Error| GateAnswer::Refused(e.outcome);
     match call {
+        GateCall::Feed { handle } => custodian.feed_query(handle).await.unwrap_or_else(refused),
+        GateCall::ApplyFeed { handle, snapshot } => custodian
+            .apply_feed(handle, snapshot)
+            .await
+            .unwrap_or_else(refused),
         GateCall::PreflightReserve(call) => custodian
             .preflight_reserve(*call)
             .await

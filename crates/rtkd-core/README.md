@@ -256,7 +256,7 @@ This does not change the keys of the broker that the daemon runs itself. Whoever
 
 ## Bridge credentials
 
-A bridge's operator gives its principal a second device as above. `rtk --service bridge-slack up` attaches the broker and returns the bridge's own space, where it holds `secret:create` and `secret:use` and later journals its posts. `rtk --service bridge-slack secret put` streams the value from the operator's process to the bridge's custodian, the operator confirms its activation on the second device, and `rtk --service bridge-slack config set` names the handle under `[credentials]`. A user's notify credential goes to the endpoint's custodian the same way. The confirmation shows until when the credential may be used. The capability tokens under it last one hour (PRD §3.9) and are issued again without a new value or confirmation until then. Revoking the secret ends its uses within the revocation feed's bound, and a custodian that is cut off from the feed stops within the hour of its last token.
+A bridge's operator gives its principal a second device as above. `rtk --service bridge-slack up` attaches the broker and returns the bridge's own space, where it holds `secret:create` and `secret:use` and later journals its posts. `rtk --service bridge-slack secret put` streams the value from the operator's process to the bridge's custodian, the operator confirms its activation on the second device, and `rtk --service bridge-slack config set` names the handle under `[credentials]`. A user's notify credential goes to the endpoint's custodian the same way. The confirmation shows until when the credential may be used. The capability tokens under it last one hour (PRD §3.9) and are issued again without a new value or confirmation until then. Revoking the secret ends its uses within the revocation feed's bound, and a custodian cut off from the feed refuses uses once the policy’s freshness bound passes.
 
 The proof is `cargo test -p rtk-e2e --test system_install`; see the [end-to-end tests](../rtk-e2e/README.md#proofs-in-a-guest).
 
@@ -312,7 +312,7 @@ After every update of `rtkd` on the custodian's machine, give it the record of t
 - Both sides find that they run on different machines. A virtual machine or container host that the daemon's machine controls passes this check and separates nothing, so do not use one.
 - The daemon has read the digest of the custodian's statement in its principal's KT entry, which takes a minute or two after the start.
 
-Keep the clocks of both machines right. The custodian counts what the daemon knows of revocations for five minutes by its own clock, and refuses it when it is dated more than a minute ahead. If the clocks are further apart than that, a use can answer `policy-input-stale`, and its reason then names the clocks.
+Keep the clocks of both machines right. The custodian checks broker-signed pages against its own journal position and clock. A complete answer counts for the policy’s freshness interval (five minutes by default). A page dated more than a minute ahead is refused. Install the independently verified broker connection as `recipients.toml` alongside the remote custodian’s host file before starting the remote service. Without its broker pin a separate custodian refuses uses. If the clocks are further apart than that, a use can answer `policy-input-stale`, and its reason then names the clocks.
 
 ### Put a secret into it
 
@@ -353,7 +353,7 @@ The daemon that has this custodian then uses the secret with [`rtk secret use`](
 
 ### When the daemon's machine is stolen or taken over
 
-**Stop `rtkd remote-custodian serve` first, then replace the credential at the service that issued it.** Revoking alone is not enough: the custodian learns of a revocation only from the daemon it serves. Whoever holds that daemon's state directory can keep the news from it and go on using the secret, as its policy allows, until it expires. Instead of leaving `serve` off you can `admit` another daemon and start `serve` again, which shuts the old one out.
+**Stop `rtkd remote-custodian serve` first, then replace the credential at the service that issued it.** The daemon can withhold a revocation only until the last complete signed feed ages out, but it may still use a credential within policy during that interval. A dishonest broker can also conceal events. Instead of leaving `serve` off you can `admit` another daemon and start `serve` again, which shuts the old one out.
 
 The same holds on a machine that is still yours: every program of the daemon's account can read `remote-custodian/client.key` and the daemon's other keys, and call the custodian itself. It never gets the value. It can use the secret within its policy without the daemon's approvals or its stop, and it can delete what the custodian holds. So keep policies narrow and expiries short.
 

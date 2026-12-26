@@ -434,6 +434,11 @@ pub async fn serve(state: &Path, stop: impl Future<Output = ()>) -> Result<()> {
     let server = identity(&active.0, &active.1)?;
     let cancellation = CancellationToken::new();
     let Opened { custodian, .. } = open(state, cancellation.clone()).await?;
+    let path = files.join("recipients.toml");
+    if path.try_exists()? {
+        let pins = crate::connection::read(&path)?;
+        custodian.pin_feed(pins.broker.broker).map_err(domain)?;
+    }
     custodian.establish_conformance(false);
     let listener = tokio::net::TcpListener::bind(host.listen).await?;
     tracing::info!(target: "rtk_service", listen = %host.listen, "serving the custodian's use API");

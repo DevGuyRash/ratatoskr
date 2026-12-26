@@ -461,6 +461,32 @@ pub(crate) async fn take_feeds(
         .await
 }
 
+impl crate::BrokerClient {
+    /// Carry a custodian's own challenge to the home broker. Its response
+    /// belongs to that reader and never advances this endpoint's cursors.
+    pub async fn custodian_feed(
+        &self,
+        query: rtk_proto::endpoint_feeds::FeedQuery,
+    ) -> Result<Vec<u8>> {
+        let frame = self
+            .endpoint
+            .run(move |ctx| {
+                if query.device != ctx.inner.device
+                    || query.spaces.len() != 1
+                    || !feed_spaces(ctx, None)?.contains(&query.spaces[0])
+                {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                let cap = rtk_proto::caps::SIGNATURE_BINDING
+                    .parse()
+                    .map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
+                crate::client::domain_frame(ctx, cap, "endpoint.feeds".into(), query.clone())
+            })
+            .await?;
+        Ok(self.domain(frame).await?.body)
+    }
+}
+
 /// Read the feeds of one broker to their end. Returns whether a burn they named still waits for the
 /// burn feed's own replay.
 pub(crate) async fn read_feeds_of(
@@ -514,14 +540,13 @@ fn apply_feed_snapshot(
     snapshot: &rtk_proto::Signed<rtk_broker::endpoint_feeds::FeedSnapshot>,
 ) -> Result<FeedRound> {
     let sequencer = at.map_or(ctx.inner.trust.broker, |partner| partner.key);
-    let snapshot = snapshot.verify(&sequencer)?;
-    if snapshot.device != query.device
-        || snapshot.nonce != query.nonce
-        || snapshot.spaces != query.spaces
-        || snapshot.after != query.cursors
-    {
-        return Err(Outcome::SignatureInvalid.into());
-    }
+    let snapshot = rtk_proto::endpoint_feeds::verified(snapshot, query, &sequencer).inspect_err(
+        |outcome| {
+            if outcome == &Outcome::PolicyDenied {
+                tracing::warn!(target: "rtk_sdk", "authority feed forked; refused");
+            }
+        },
+    )?;
     if let Some((_, at)) = snapshot
         .feeds
         .as_ref()
@@ -546,25 +571,6 @@ fn apply_feed_snapshot(
     {
         return Ok(FeedRound::Raced);
     }
-    let mut scopes = std::collections::BTreeSet::new();
-    for cursor in &snapshot.cursors {
-        if !queried(cursor, &query.spaces) || cursor.position == 0 || !scopes.insert(cursor.scope) {
-            return Err(Outcome::SignatureInvalid.into());
-        }
-    }
-    // Each scope's journal only grows, and what was applied of it stays (§19). This is judged for
-    // each scope: the signed head covers whichever spaces were asked about, so it is lower after
-    // this device left one, and another one at the same position after it joined one instead.
-    for old in &query.cursors {
-        let new = snapshot.cursors.iter().find(|new| new.scope == old.scope);
-        if new.is_none_or(|new| new.position < old.position) {
-            return Err(Outcome::PolicyInputStale.into());
-        }
-        if new.is_some_and(|new| new.position == old.position && new.hash != old.hash) {
-            tracing::warn!(target: "rtk_sdk", scope = ?old.scope, "authority feed forked; refused");
-            return Err(Outcome::PolicyDenied.into());
-        }
-    }
     if let Some(feeds) = &snapshot.feeds {
         let feeds: rtk_proto::Signed<crate::AuthorityFeeds> =
             rtk_codec::from_slice(&rtk_codec::to_vec(feeds)?)?;
@@ -579,14 +585,6 @@ fn apply_feed_snapshot(
         if at.is_none() && both {
             crate::rejoin::feeds_read(ctx.tx)?;
         }
-        if snapshot
-            .logs
-            .iter()
-            .map(|(space, _)| space)
-            .ne(&query.spaces)
-        {
-            return Err(Outcome::SignatureInvalid.into());
-        }
         if let Some(at) = read_at {
             for (space, head) in &snapshot.logs {
                 crate::secret_standing::read_through(ctx, *space, at, *head)?;
@@ -594,9 +592,6 @@ fn apply_feed_snapshot(
         }
     }
     for revoked in &snapshot.revoked_secrets {
-        if !query.spaces.contains(&revoked.space) {
-            return Err(Outcome::SignatureInvalid.into());
-        }
         crate::secret_standing::revoked(
             ctx,
             revoked.space,
@@ -606,9 +601,6 @@ fn apply_feed_snapshot(
         )?;
     }
     for burn in &snapshot.burns {
-        if !query.spaces.contains(&burn.space) {
-            return Err(Outcome::SignatureInvalid.into());
-        }
         // As for the broker's burn notice: further disclosures of the message are held at
         // once; erasure itself still needs the authenticated tombstone (§8.6).
         ctx.tx.put(
@@ -617,7 +609,7 @@ fn apply_feed_snapshot(
             burn,
         )?;
     }
-    stored.retain(|cursor| !scopes.contains(&cursor.scope));
+    stored.retain(|cursor| !queried(cursor, &query.spaces));
     stored.extend(snapshot.cursors.iter().copied());
     stored.sort_by_key(|cursor| cursor.scope);
     ctx.tx.put(FEED_CURSORS, &cursors_of(at), &stored)?;

@@ -90,6 +90,9 @@ pub(crate) struct HandleRecord {
     pub state: UseState,
     /// The sequencer key of the space whose spend register holds a sequenced budget.
     pub sequencer: Option<VerifyingKey>,
+    /// Verified journal prefix for precisely this delivery (§7.11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feed: Option<crate::feed::Progress>,
     /// A sequenced budget's authenticated private spend-register prefix (§6.13, §7.11),
     /// persisted under the same anchored head as the use state.
     #[serde(default)]

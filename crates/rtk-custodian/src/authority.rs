@@ -306,6 +306,9 @@ impl Custodian {
                     .handles
                     .get(&handle)
                     .ok_or_else(|| Error::denied("handle no longer held"))?;
+                let now = self.now();
+                self.check_feed(record, now)?;
+                record.state.live(&record.bundle.policy, now, now)?;
                 Ok((
                     record
                         .envelope

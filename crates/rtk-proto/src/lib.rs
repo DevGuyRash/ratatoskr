@@ -119,6 +119,7 @@ mod clear;
 mod consent;
 mod custodian;
 mod effect;
+pub mod endpoint_feeds;
 mod error;
 mod frame;
 mod header;

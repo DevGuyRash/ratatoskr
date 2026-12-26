@@ -46,6 +46,7 @@ bin/rtkd remote-custodian init --state-dir $state --url "$(cat url)" --address 1
   --conformance records/conformance.rce > status.part
 mv status.part status
 until [ -e request ]; do sleep 0.1; done
+cp recipients.toml "$state/remote-custodian/recipients.toml"
 bin/rtkd remote-custodian admit --state-dir $state --code "$(cat code)" < request > answer.part
 mv answer.part answer
 bin/rtkd remote-custodian serve --state-dir $state &
@@ -273,6 +274,14 @@ impl Machine {
     }
     /// Carry the daemon's request there and the answer back, each with its code.
     pub fn connect(&self, rtkd: &Path, state: &Path) -> Value {
+        // The test operator provisions the guest before handing it the daemon request.
+        let pins = rtk_sdk::provision::Connection {
+            broker: rtk_codec::from_slice(&std::fs::read(state.join("remote-broker.rce")).unwrap())
+                .unwrap(),
+            kt: rtk_codec::from_slice(&std::fs::read(state.join("kt-trust.rce")).unwrap()).unwrap(),
+            witness_routes: Default::default(),
+        };
+        std::fs::write(self.path("recipients.toml"), pins.to_toml().unwrap()).unwrap();
         let request = step(rtkd, &["request"], state, None);
         std::fs::write(self.path("code"), request["code"].as_str().unwrap()).unwrap();
         std::fs::write(
