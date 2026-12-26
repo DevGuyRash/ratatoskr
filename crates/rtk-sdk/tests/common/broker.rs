@@ -57,6 +57,7 @@ struct SpaceLog {
 }
 
 struct SessionHandle {
+    cursor_reads: BTreeSet<SpaceId>,
     selected_e1: bool,
     device: DeviceId,
     principal: rtk_types::PrincipalId,
@@ -788,6 +789,17 @@ where
             .unwrap()
     }
 
+    /// Spaces explicitly read by this device since the last observation, excluding live delivery.
+    pub async fn take_cursor_reads(&self, device: DeviceId) -> BTreeSet<SpaceId> {
+        let mut state = self.inner.state.lock().await;
+        state
+            .sessions
+            .values_mut()
+            .filter(|handle| handle.device == device)
+            .flat_map(|handle| std::mem::take(&mut handle.cursor_reads))
+            .collect()
+    }
+
     /// Refuse the next `count` cursor reads of `space`, as while its sequencer is away.
     pub fn refuse_reads(&self, space: SpaceId, count: u64) {
         self.inner.unreadable.lock().unwrap().insert(space, count);
@@ -1324,6 +1336,7 @@ where
         self.inner.state.lock().await.sessions.insert(
             number,
             SessionHandle {
+                cursor_reads: BTreeSet::new(),
                 selected_e1: challenge
                     .statement
                     .selection
@@ -1470,12 +1483,11 @@ where
         if frame.is::<rtk_proto::CursorRead>() {
             let read: rtk_proto::CursorRead = frame.open().ok()?;
             let (principal, selected_e1) = {
-                let state = self.inner.state.lock().await;
-                state
-                    .sessions
-                    .get(&session)
-                    .map(|handle| (handle.principal, handle.selected_e1))
-            }?;
+                let mut state = self.inner.state.lock().await;
+                let handle = state.sessions.get_mut(&session)?;
+                handle.cursor_reads.insert(read.space);
+                (handle.principal, handle.selected_e1)
+            };
             let max = usize::try_from(read.max).ok()?;
             let refused = {
                 let mut unreadable = self.inner.unreadable.lock().unwrap();

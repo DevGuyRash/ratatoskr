@@ -861,6 +861,40 @@ async fn an_urgent_grant_overtakes_ordinary_work_without_losing_it() {
 async fn incoming_pings_spend_local_fetch_budget_even_when_a_read_fails() {
     use rtk_sdk::{PingDecision, WakeLimits};
     let mut t = Pair::new(9293).await;
+    // Put the departed space first, then a temporarily unavailable one,
+    // then the space with mail. The endpoint scans in space ID order.
+    let mut spaces = [t.space; 3];
+    for space in &mut spaces[1..] {
+        *space = t
+            .alice
+            .endpoint
+            .create_space(t.pki.template(SpaceTemplate::Team), SpaceKind::Group)
+            .await
+            .unwrap();
+        join(&t.pki, &t.alice, &t.a, &t.bob, *space).await;
+    }
+    spaces.sort();
+    let [left, unavailable, healthy] = spaces;
+    let removal = t
+        .alice
+        .endpoint
+        .remove_device(left, t.bob.device)
+        .await
+        .unwrap();
+    t.a.wait_accepted(removal, WAIT).await.unwrap();
+    eventually(&t.bob.endpoint, || async {
+        t.bob.endpoint.space_info(left).await.unwrap().state == rtk_sdk::SpaceState::Removed
+    })
+    .await;
+    t.space = healthy;
+    t.thread = t
+        .alice
+        .endpoint
+        .space_position(healthy)
+        .await
+        .unwrap()
+        .main_thread;
+
     t.b.close().await;
     let window = DurationMs::from_secs(60);
     t.bob
@@ -873,24 +907,50 @@ async fn incoming_pings_spend_local_fetch_budget_even_when_a_read_fails() {
             },
         )
         .await;
-    t.b = BrokerClient::start(t.bob.endpoint.clone(), t.broker.connector());
+    // Bootstrap holds subscription and automatic resume until flush. Only
+    // the admitted ping can bring these messages to Bob.
+    t.b = BrokerClient::start_bootstrap(t.bob.endpoint.clone(), t.broker.connector());
     t.b.connected(WAIT).await.unwrap();
-    let message = t.wakes("still pending").await;
-    t.broker.refuse_reads(t.space, 1);
+    let device = t.bob.device;
+    let bob = &t.bob.endpoint;
+    assert!(bob.spaces().await.unwrap().contains(&left));
+    let send = async |text: &str| {
+        let id = t
+            .alice
+            .endpoint
+            .send(t.text(text, WakeLevel::Normal))
+            .await
+            .unwrap();
+        t.a.wait_accepted(id, WAIT).await.unwrap();
+        let message = t.alice.endpoint.sent_ref(id).await.unwrap();
+        assert!(bob.inbox_entry(message).await.unwrap().is_none());
+        message
+    };
+    let first = send("during outage").await;
+    let expected_reads = BTreeSet::from([unavailable, healthy]);
+    let _ = t.broker.take_cursor_reads(device).await;
+    t.broker.refuse_reads(unavailable, 1);
     assert_eq!(
         t.b.receive_push_ping(WAIT).await.unwrap_err().outcome(),
         Outcome::TargetUnavailable
     );
+    assert_eq!(t.broker.take_cursor_reads(device).await, expected_reads);
+    assert_eq!(t.state(first).await, InboxState::Pending);
+
+    let second = send("after refill").await;
     assert_eq!(
         t.b.receive_push_ping(WAIT).await.unwrap(),
         PingDecision::RateLimited
     );
+    assert!(t.broker.take_cursor_reads(device).await.is_empty());
+    assert!(bob.inbox_entry(second).await.unwrap().is_none());
     t.clock.advance(window);
     assert_eq!(
         t.b.receive_push_ping(WAIT).await.unwrap(),
         PingDecision::Fetch
     );
-    assert_eq!(t.state(message).await, InboxState::Pending);
+    assert_eq!(t.broker.take_cursor_reads(device).await, expected_reads);
+    assert_eq!(t.state(second).await, InboxState::Pending);
     t.close().await;
 }
 
