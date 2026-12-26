@@ -311,6 +311,12 @@ async fn bundled_result_waits_for_erased_claim_proofs_and_survives_replay_once()
         .unwrap();
     w.client.wait_accepted(done, WAIT).await.unwrap();
     let result = worker.sent_ref(done).await.unwrap();
+    let text = worker
+        .send_text(space, thread, "unrelated conversation".into())
+        .await
+        .unwrap();
+    w.client.wait_accepted(text, WAIT).await.unwrap();
+    let later = worker.sent_ref(text).await.unwrap();
 
     // Check the real log has replaced both bodies before handing the file over.
     eventually(worker, || async {
@@ -351,7 +357,7 @@ async fn bundled_result_waits_for_erased_claim_proofs_and_survives_replay_once()
         .unwrap()
         .verify(&worker.device_key())
         .unwrap();
-    for target in [claim, progress, result] {
+    for target in [claim, progress, result, later] {
         let delivery = verified
             .items()
             .iter()
@@ -362,7 +368,10 @@ async fn bundled_result_waits_for_erased_claim_proofs_and_survives_replay_once()
                 _ => None,
             })
             .unwrap();
-        assert_eq!(delivery.mls.is_empty(), target != result);
+        assert_eq!(
+            delivery.mls.is_empty(),
+            target == claim || target == progress
+        );
     }
 
     let imported = reader.import_bundle(file.clone()).await.unwrap();
@@ -372,6 +381,13 @@ async fn bundled_result_waits_for_erased_claim_proofs_and_survives_replay_once()
             .iter()
             .any(|i| i.outcome == Some(Outcome::DependencyMissing))
     );
+    let later_index = verified.items().iter().position(|item|
+        matches!(item, BundleItem::Sequenced(d) if d.annotation.statement.message_ref()==later)).unwrap();
+    assert_eq!(
+        imported.items[later_index].waiting_for,
+        Some((space, claim.seq))
+    );
+    assert!(reader.body(later).await.is_err());
     let pending = reader
         .request_snapshot(space, request)
         .await
@@ -386,7 +402,8 @@ async fn bundled_result_waits_for_erased_claim_proofs_and_survives_replay_once()
     let client = world::connect(&w, &bob);
     client.connected(WAIT).await.unwrap();
     eventually(reader, || async {
-        reader.request_result(space, request).await.unwrap() == Some(ResultStatus::Completed)
+        reader.space_info(space).await.unwrap().cursor >= later.seq
+            && reader.request_result(space, request).await.unwrap() == Some(ResultStatus::Completed)
             && reader
                 .body(progress)
                 .await
@@ -413,6 +430,9 @@ async fn bundled_result_waits_for_erased_claim_proofs_and_survives_replay_once()
             panic!("result")
         };
         assert_eq!(body.output, b"finished");
+        assert!(
+            matches!(reader.body(later).await.unwrap().payload,Payload::Text(t) if t.text=="unrelated conversation")
+        );
         assert_eq!(
             reader.inbox_entry(result).await.unwrap().unwrap().state,
             InboxState::InboxOnly

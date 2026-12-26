@@ -80,12 +80,20 @@ pub struct ImportedItem {
     /// None when applied; `Some` with the typed reason otherwise. An item a previous import
     /// already processed is reported as it was then and changes nothing.
     pub outcome: Option<Outcome>,
+    /// Space and first missing position when this delivery was durably buffered.
+    pub waiting_for: Option<(SpaceId, Seq)>,
+    /// Content accepted as history or held offline-stale.
+    pub history: bool,
 }
 
 /// One processed item: applied (`None`) or why not.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Progress {
     outcome: Option<Outcome>,
+    #[serde(default)]
+    waiting_for: Option<Seq>,
+    #[serde(default)]
+    history: bool,
 }
 
 fn progress_key(bundle: &[u8; 32], index: usize) -> Vec<u8> {
@@ -94,21 +102,49 @@ fn progress_key(bundle: &[u8; 32], index: usize) -> Vec<u8> {
     key
 }
 
-/// A gap can mean the receiver kept the delivery, or that it was too far
-/// ahead to keep. Only a buffered or already consumed position is durable.
-/// Check old progress rows too, since earlier imports recorded both cases.
-fn missing_delivery(ctx: &Ctx<'_>, item: &BundleItem, outcome: Option<&Outcome>) -> Result<bool> {
-    let (BundleItem::Sequenced(delivery), Some(Outcome::DependencyMissing)) = (item, outcome)
-    else {
+impl Progress {
+    /// A gap can mean a buffered delivery or one that was too far ahead to keep.
+    /// Check old rows too: earlier imports recorded both as dependency-missing.
+    fn retained(&mut self, ctx: &Ctx<'_>, item: &BundleItem) -> Result<bool> {
+        if let BundleItem::Sequenced(delivery) = item
+            && self.outcome == Some(Outcome::DependencyMissing)
+        {
+            let at = &delivery.annotation.statement;
+            if let Some(record) = space::find(ctx.tx, at.space)?
+                && at.seq > record.cursor
+            {
+                if !ctx
+                    .tx
+                    .exists(kind::AHEAD, &crate::store::seq_key(at.space, at.seq))?
+                {
+                    return Ok(false);
+                }
+                self.waiting_for.get_or_insert(Seq(record.cursor.0 + 1));
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// The manifest warning covers the file. Count only content actually restricted
+/// by it, not a successful relay, a commit or a message already held live.
+fn restricted(ctx: &Ctx<'_>, item: &BundleItem, freshness: Option<&Outcome>) -> Result<bool> {
+    let BundleItem::Sequenced(delivery) = item else {
         return Ok(false);
     };
-    let at = &delivery.annotation.statement;
-    Ok(
-        space::find(ctx.tx, at.space)?.is_some_and(|record| at.seq > record.cursor)
-            && !ctx
-                .tx
-                .exists(kind::AHEAD, &crate::store::seq_key(at.space, at.seq))?,
-    )
+    let message = delivery.annotation.statement.message_ref();
+    Ok(match freshness {
+        Some(Outcome::BundleStale) => receive::message(ctx.tx, message.space, message.seq)?
+            .is_some_and(|held| {
+                held.reference() == message && held.status == MessageStatus::HistoryOnly
+            }),
+        Some(Outcome::OfflineStale) => {
+            dispatch::inbox_entry(ctx.tx, message)?.is_some_and(|entry| {
+                entry.message == message && entry.state == InboxState::Held(Outcome::OfflineStale)
+            })
+        }
+        _ => false,
+    })
 }
 
 pub(crate) fn zero_head() -> FeedHead {
@@ -513,17 +549,23 @@ impl Endpoint {
                     .await
                     .err()
                     .map(|e| e.outcome());
-                report.push(ImportedItem { index, outcome });
+                report.push(ImportedItem {
+                    index,
+                    outcome,
+                    waiting_for: None,
+                    history: false,
+                });
                 rtk_env::failpoint!("import.after_item")?;
                 continue;
             }
             let freshness = freshness.clone();
             let welcomes = welcomes.clone();
-            let outcome = self
+            let progress = self
                 .run_changed(move |ctx| {
                     let key = progress_key(&id, index);
-                    if let Some(progress) = ctx.tx.get::<Progress>(kind::IMPORT_PROGRESS, &key)?
-                        && !missing_delivery(ctx, &item, progress.outcome.as_ref())?
+                    if let Some(mut progress) =
+                        ctx.tx.get::<Progress>(kind::IMPORT_PROGRESS, &key)?
+                        && progress.retained(ctx, &item)?
                     {
                         // Older imports marked expired items complete without taking
                         // their header. Repair a missing position on replay, even if
@@ -546,7 +588,7 @@ impl Endpoint {
                                 },
                             )?;
                         }
-                        return Ok(progress.outcome);
+                        return Ok(progress);
                     }
                     let outcome = match apply_item(
                         ctx,
@@ -561,8 +603,12 @@ impl Endpoint {
                         Err(error) if receive::item_error(&error) => Some(error.outcome()),
                         Err(error) => return Err(error),
                     };
-                    if missing_delivery(ctx, &item, outcome.as_ref())? {
-                        return Ok(outcome);
+                    let mut progress = Progress {
+                        outcome,
+                        ..Default::default()
+                    };
+                    if !progress.retained(ctx, &item)? {
+                        return Ok(progress);
                     }
                     if matches!(
                         item,
@@ -570,23 +616,24 @@ impl Endpoint {
                             | BundleItem::SealedWelcome { .. }
                             | BundleItem::Secret(_)
                     ) && matches!(
-                        outcome,
+                        progress.outcome,
                         Some(Outcome::PolicyInputStale | Outcome::OfflineStale)
                     ) {
-                        return Ok(outcome);
+                        return Ok(progress);
                     }
-                    ctx.tx.put(
-                        kind::IMPORT_PROGRESS,
-                        &key,
-                        &Progress {
-                            outcome: outcome.clone(),
-                        },
-                    )?;
-                    Ok(outcome)
+                    progress.history =
+                        progress.outcome.is_none() && restricted(ctx, &item, freshness.as_ref())?;
+                    ctx.tx.put(kind::IMPORT_PROGRESS, &key, &progress)?;
+                    Ok(progress)
                 })
                 .await?;
             rtk_env::failpoint!("import.after_item")?;
-            report.push(ImportedItem { index, outcome });
+            report.push(ImportedItem {
+                index,
+                outcome: progress.outcome,
+                waiting_for: progress.waiting_for.map(|seq| (bundle_space, seq)),
+                history: progress.history,
+            });
         }
         Ok(BundleImport {
             bundle: id,
@@ -752,7 +799,7 @@ impl crate::BrokerClient {
         self.endpoint
             .run_changed(move |ctx| {
                 ctx.tx
-                    .put(kind::IMPORT_PROGRESS, &key, &Progress { outcome: None })
+                    .put(kind::IMPORT_PROGRESS, &key, &Progress::default())
             })
             .await
     }
