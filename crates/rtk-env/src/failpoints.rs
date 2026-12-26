@@ -218,14 +218,14 @@ pub fn eval(name: &str) -> Result<(), FailpointError> {
     }
 }
 
-type Pause = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
-static PAUSES: std::sync::OnceLock<std::sync::Mutex<BTreeMap<&'static str, Pause>>> =
+type AsyncPause = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+static ASYNC_PAUSES: std::sync::OnceLock<std::sync::Mutex<BTreeMap<&'static str, AsyncPause>>> =
     std::sync::OnceLock::new();
 
 /// Arrange one in-process rendezvous at a named async boundary (§15.4).
 /// Tests can signal entry and await release without blocking an executor thread.
 pub fn pause_once(name: &'static str, pause: impl Future<Output = ()> + Send + 'static) {
-    PAUSES
+    ASYNC_PAUSES
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -234,7 +234,7 @@ pub fn pause_once(name: &'static str, pause: impl Future<Output = ()> + Send + '
 
 /// Take the configured pause before polling it, so other callers keep moving.
 pub async fn rendezvous(name: &'static str) {
-    let Some(pauses) = PAUSES.get() else { return };
+    let Some(pauses) = ASYNC_PAUSES.get() else { return };
     let pause = pauses
         .lock()
         .unwrap_or_else(|e| e.into_inner())
