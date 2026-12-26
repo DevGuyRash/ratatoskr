@@ -650,6 +650,10 @@ struct Returned {
 
 impl Person {
     fn new() -> Self {
+        Self::link(false)
+    }
+
+    fn link(lose_reply: bool) -> Self {
         let rtkd = rtk_testkit::bin_path("rtkd", "rtkd");
         let mut home = Machine::new();
         home.done(None, &["up"]);
@@ -662,7 +666,15 @@ impl Person {
 
         let invitation = home.done(None, &["enroll", "--add-device"]);
         let admit = phone.join(&rtkd, &invitation);
-        let admitted = home.done(None, &admit.each_ref().map(String::as_str));
+        let admit = admit.each_ref().map(String::as_str);
+        if lose_reply {
+            drop(home.done(None, &admit));
+            home.stop();
+            home.clock.pass_days(21);
+            home.start(); // renew the 30-day credential and its authority certificate
+            home.clock.pass_days(10);
+        }
+        let admitted = home.done(None, &admit);
         let handover = text(&admitted, "handover");
         // The phone shows the code it made until the person has it on paper, and never after that.
         let finish = |confirm: bool| {
@@ -829,6 +841,14 @@ impl Person {
         assert_eq!(confirmed["outcome"], "durably-queued", "{confirmed}");
         self.home.done(None, &remove);
     }
+}
+
+/// §4.1, §4.3, §4.6. The phone saw no approval before the original credential expired.
+#[test]
+fn a_lost_link_reply_can_be_repeated_after_renewal() {
+    let mut person = Person::link(true);
+    person.decides(&person.phone);
+    person.home.stop();
 }
 
 /// Somebody loses the device that decides for them, and no other of theirs may take its place by
