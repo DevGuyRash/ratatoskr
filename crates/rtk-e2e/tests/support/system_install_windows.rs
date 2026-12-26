@@ -417,13 +417,12 @@ impl Proof {
     }
     /// A copy of everything the services keep, made with an administrator's right to make backups,
     /// which is what it takes: where each file lies, and its copy.
-    fn kept(&self) -> Vec<(PathBuf, PathBuf)> {
-        let copy = tempfile::tempdir_in(&self.directory).unwrap().keep();
-        rtk_ipc::ensure_secure_socket_dir(&copy).unwrap();
+    fn kept(copy: &Path) -> Vec<(PathBuf, PathBuf)> {
+        rtk_ipc::ensure_secure_socket_dir(copy).unwrap();
         // A pipe's marker is open to nobody while the pipe is there.
         let mut backup = Command::new(system("robocopy.exe"));
         backup
-            .args([&data().join("services"), &copy])
+            .args([data().join("services").as_path(), copy])
             .args(["/E", "/B", "/COPY:DT", "/DCOPY:T", "/XJ", "/XF", "*.sock"])
             .args(["/R:1", "/W:1", "/NP", "/NJH", "/NJS"]);
         let (status, out, err) = run(&mut backup);
@@ -437,13 +436,13 @@ impl Proof {
             "backup comparison: {status} {out}{err}"
         );
         let mut copies = Vec::new();
-        files(&copy, &mut copies);
+        files(copy, &mut copies);
         let kept: Vec<_> = copies
             .into_iter()
             .map(|file| {
                 let place = data()
                     .join("services")
-                    .join(file.strip_prefix(&copy).unwrap());
+                    .join(file.strip_prefix(copy).unwrap());
                 (place, file)
             })
             .collect();
@@ -651,7 +650,10 @@ fn steps(proof: &mut Proof, created: &mut Vec<String>) {
     let secret = proof.secret();
     proof.uses(&secret);
     proof.earns_sc2();
-    let kept = proof.kept();
+    // The proof workspace is shared with the test accounts. Provision a
+    // private directory for the backup before asking IPC to verify it.
+    let backup = rtk_testkit::private_tempdir().unwrap();
+    let kept = Proof::kept(backup.path());
     for (place, copy) in &kept {
         let bytes = fs::read(copy).unwrap();
         for value in [secret.value.as_bytes(), &secret.key()] {
@@ -666,6 +668,7 @@ fn steps(proof: &mut Proof, created: &mut Vec<String>) {
             assert!(bytes.len() > 32, "{}", place.display());
         }
     }
+    backup.close().unwrap();
     proof.step("the operator makes a secret with rtk, the person confirms it on a device of their own that an administrator admitted, the service's custodian uses it, and no file holds its value or the plain key");
 
     // ---- An agent under the operator's account, and another account ----

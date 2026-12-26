@@ -204,7 +204,20 @@ async fn preflight_endpoint(
         return unavailable(operation, "preflight action mismatch");
     };
     let runtime = context.endpoint()?;
-    let draft = super::message::draft(context, &runtime, send, true).await?;
+    let replay = || {
+        crate::api::reported(
+            operation,
+            Outcome::Unknown,
+            None,
+            Some("this retry reuses an existing submission. There is no new delivery to predict"),
+        )
+    };
+    let idempotency_key = send.idempotency_key;
+    let super::message::Submission::New(draft) =
+        super::message::draft(context, &runtime, send, true).await?
+    else {
+        return replay();
+    };
     let copying = !draft.copies.is_empty();
     let Some((preview, evaluated)) = runtime
         .endpoint()
@@ -213,18 +226,13 @@ async fn preflight_endpoint(
             draft.copies,
             super::message::MAX_ATTACHMENT_BYTES,
             draft.deadlines,
-            draft.idempotency_key,
+            idempotency_key,
             draft.intent,
         )
         .await
         .map_err(domain)?
     else {
-        return crate::api::reported(
-            operation,
-            Outcome::Unknown,
-            None,
-            Some("this retry reuses an existing submission whose final delivery is unknown"),
-        );
+        return replay();
     };
     let mut result = evaluated_preflight(&evaluated.report)?;
     if draft.has_attachments {
@@ -2286,8 +2294,7 @@ async fn preflight_other(
     let (kind, request_facts) = if let PreflightAction::Request(request) = &input.action {
         action.thread = Some(request.thread);
         action.wake_requested = request.wake;
-        let (audience, wake_targets) = super::request::routing(&request.targets);
-        let wake = rtk_wake::WakeRequest::new(request.wake, wake_targets).map_err(domain)?;
+        let (audience, wake) = super::request::routing(request)?;
         (
             ActionKind::Send(wake),
             Some((

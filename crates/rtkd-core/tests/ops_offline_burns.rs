@@ -100,6 +100,14 @@ impl Away {
     async fn expires_everywhere(&self, message: MessageRef) -> rtk_types::Generation {
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         let mut named = None;
+        let accepted = self
+            .endpoint(0)
+            .history_entry(message)
+            .await
+            .unwrap()
+            .unwrap()
+            .at;
+        let deadline = accepted.saturating_add(DurationMs::from_secs(60));
         for member in 0..3 {
             let endpoint = self.endpoint(member);
             until(async || self.status(member, message).await == Some(HistoryStatus::Burned)).await;
@@ -114,6 +122,11 @@ impl Away {
             else {
                 panic!("member {member} has no proof of a ceiling: {proofs:?}")
             };
+            assert!(proofs[0].statement.time >= deadline);
+            assert!(proofs[0].statement.time < deadline.saturating_add(DurationMs::from_secs(30)));
+            if let Some(other) = named {
+                assert_eq!(other, *policy_generation);
+            }
             named = Some(*policy_generation);
         }
         named.unwrap()
@@ -641,8 +654,34 @@ async fn a_ceiling_between_two_role_changes_still_burns() {
     for member in 1..3 {
         away.reads(member, gone).await;
     }
-    let latest = away.sent_under(gone).await;
-    assert_eq!(away.expires_everywhere(gone).await, latest);
+    // The independent source is the broker's ordered policy notice. Its
+    // rights-only change must preserve the one-minute ceiling.
+    use rtk_store::PrimaryStore;
+    let store =
+        rtk_store::SqlitePrimaryStore::open(away.f.dirs[0].path().join("broker/primary.db"))
+            .unwrap();
+    let rows = store
+        .read_space_from(space, earlier.seq, 128)
+        .await
+        .unwrap();
+    let published = rows
+        .iter()
+        .filter(|row| row.seq < gone.seq)
+        .rev()
+        .find_map(|row| {
+            let rtk_broker::wire::LogRecord::Notice(record) =
+                rtk_broker::wire::LogRecord::decode(&row.ciphertext).unwrap()
+            else {
+                return None;
+            };
+            match record.notice {
+                rtk_broker::wire::Notice::Policy(policy) => Some(policy.generation),
+                _ => None,
+            }
+        })
+        .expect("the helper role was published before the message");
+    assert!(published > in_force);
+    assert_eq!(away.expires_everywhere(gone).await, published);
     owner.close().await;
     away.f.close().await;
 }

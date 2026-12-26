@@ -19,9 +19,6 @@ use crate::endpoint::{Ctx, Endpoint};
 use crate::receive::{MessageRecord, MessageStatus};
 use crate::store::Tx;
 
-pub(crate) mod handoff;
-use handoff::Proof;
-
 const TIMELINE: &str = "request-timeline";
 const STATEMENT: &str = "request-close-statement";
 const REMAINING: &str = "request-remaining-workers";
@@ -47,23 +44,12 @@ pub(crate) fn record(
     sender: PrincipalId,
     retired_progress: bool,
 ) -> Result<()> {
-    apply(ctx, annotation, header, sender, retired_progress, None)
-}
-
-fn apply(
-    ctx: &mut Ctx<'_>,
-    annotation: &SignedAnnotation,
-    header: &SignedHeader,
-    sender: PrincipalId,
-    retired_progress: bool,
-    initial: Option<&std::collections::BTreeSet<DeviceId>>,
-) -> Result<()> {
     let statement = &header.statement;
     let (space, request) = (statement.space, statement.subject_request());
     let annotated = &annotation.statement;
     let at = annotated.delivered_at;
     let key = crate::request::key(space, request);
-    if initial.is_none() && burns_with_request(statement) {
+    if burns_with_request(statement) {
         ctx.tx.put(
             DEPENDENT,
             &dependent_key(space, request, annotated.seq),
@@ -80,18 +66,12 @@ fn apply(
     let parties = ctx.tx.get::<RequestParties>(PARTIES, &key)?;
     if statement.kind == Kind::Request && parties.is_none() {
         ctx.tx.put(PARTIES, &key, &RequestParties::new(author))?;
-        let pool = if let Some(pool) = initial {
-            pool.clone()
-        } else {
-            let members = crate::space::shown_roster(ctx, space)?;
-            rtk_delivery::ClaimCoordinator::pool(
-                &statement.audience,
-                members.into_iter().map(|m| (m.device, m.principal)),
-                |principal| policy.holds_at(principal, "claim", at),
-            )
-        };
-        ctx.tx.put(handoff::ORIGIN, &key, &(request, &pool))?;
-        handoff::remember(ctx.tx, annotation, header, sender)?;
+        let members = crate::space::shown_roster(ctx, space)?;
+        let pool = rtk_delivery::ClaimCoordinator::pool(
+            &statement.audience,
+            members.into_iter().map(|m| (m.device, m.principal)),
+            |principal| policy.holds_at(principal, "claim", at),
+        );
         ctx.tx.put(REMAINING, &key, &pool)?;
     }
     let (Some(change), Some(mut parties)) = (statement.claimed_state_change, parties) else {
@@ -107,7 +87,6 @@ fn apply(
         tracing::warn!(target: "rtk_sdk", %space, position = annotated.seq.0, "a change of a request by somebody who may not make it counts for nothing");
         return Ok(());
     }
-    handoff::remember(ctx.tx, annotation, header, sender)?;
     // On catch-up the claim and renewals can already be tombstones (§6.9).
     // Only project a transition that passed the same signer, authority, lease
     // and generation checks as the closure evidence. Never recreate the note.
@@ -153,9 +132,7 @@ fn apply(
             }
         }
         timeline.exhausted(annotated.header_digest, at);
-        if initial.is_none() {
-            crate::request::exhausted(ctx, statement, at)?;
-        }
+        crate::request::exhausted(ctx, statement, at)?;
     } else {
         timeline.record(change, annotated.header_digest, at);
     }
@@ -218,6 +195,32 @@ fn stands(ctx: &mut Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<bool> {
 
 pub(crate) fn known(tx: &Tx<'_>, space: SpaceId, request: RequestId) -> Result<bool> {
     tx.exists(PARTIES, &crate::request::key(space, request))
+}
+
+/// §6.7: an independent quote has no request. Bind its otherwise random ID to
+/// the sealed body (which includes a fresh franking key). A recipient can check
+/// this without exposing the target in the public header or trusting a flag.
+pub(crate) fn independent_id(body: &rtk_proto::SealedBody) -> Result<RequestId> {
+    let digest = rtk_crypto::sha256(&body.encode()?);
+    let mut id = [0; 16];
+    id.copy_from_slice(&digest[..16]);
+    Ok(RequestId::from_bytes(id))
+}
+
+pub(crate) fn needs_authority(header: &PublicHeader, body: &rtk_proto::SealedBody) -> Result<bool> {
+    if header.kind == Kind::Request || !burns_with_request(header) {
+        return Ok(false);
+    }
+    if body.quote.is_some()
+        && body.reply_to.is_some()
+        && header.parent_request.is_none()
+        && header.request_id == independent_id(body)?
+    {
+        return Ok(false);
+    }
+    Ok(body.quote.is_some()
+        || !body.attachments.is_empty()
+        || crate::outbox::carries_content(&body.payload)?)
 }
 
 pub(crate) fn burns_with_request(header: &PublicHeader) -> bool {
@@ -312,6 +315,7 @@ impl Endpoint {
     /// day for the log. A driver calls this now and then.
     pub async fn settle_due_burns(&self) -> Result<()> {
         self.run_changed(|ctx| {
+            crate::dispatch::settle_local(ctx)?;
             for record in crate::space::all(ctx.tx)? {
                 let _ = crate::burn_sync::settle(ctx, record.space)?;
                 dependents(ctx, record.space, record.space.as_bytes())?;
@@ -354,7 +358,7 @@ pub(crate) fn closure(
     tx: &Tx<'_>,
     held: &MessageRecord,
     tombstone: &Tombstone,
-) -> Result<Option<(RequestClosure, Vec<Proof>)>> {
+) -> Result<Option<(RequestClosure, Vec<MessageRecord>)>> {
     let header = &held.header.statement;
     let request = header.subject_request();
     let Some(timeline) =
@@ -383,19 +387,8 @@ pub(crate) fn closure(
                 return Ok(None);
             };
             match crate::receive::message(tx, header.space, seq)? {
-                Some(statement) => statements.push(Proof {
-                    annotation: statement.annotation,
-                    header: statement.header,
-                    sender: statement.sender,
-                }),
-                None => match tx
-                    .get::<Proof>(handoff::PROOF, &dependent_key(header.space, request, seq))?
-                {
-                    Some(proof) if proof.annotation.statement.header_digest == *digest => {
-                        statements.push(proof)
-                    }
-                    _ => return Ok(None),
-                },
+                Some(statement) => statements.push(statement),
+                None => return Ok(None),
             }
         }
         return Ok(Some((closure, statements)));

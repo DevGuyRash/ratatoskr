@@ -208,6 +208,10 @@ pub struct BackupHistoryView {
 pub struct AirlockView {
     pub held: Vec<AirlockItemView>,
     pub sent: Vec<SentIntroductionView>,
+    /// Missing requirements of incoming invitations during the airlock window, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<Via<Outcome>>")]
+    pub unsupported: Vec<Outcome>,
 }
 /// An invitation in the airlock. Everything its sender wrote is untrusted; nothing of it reaches
 /// a model.

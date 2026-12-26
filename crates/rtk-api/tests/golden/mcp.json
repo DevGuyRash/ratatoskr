@@ -7127,7 +7127,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.airlock.list/2:request",
+      "$id": "urn:ratatoskr:cli.json.airlock.list/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object"
     },

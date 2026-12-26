@@ -66,6 +66,8 @@ pub struct Counting<S> {
     standing_reads: Arc<Mutex<std::collections::BTreeMap<Scope, usize>>>,
     standing_stall: Arc<Mutex<Option<ScopeStall>>>,
     head_stall: Arc<Mutex<Option<ScopeStall>>>,
+    generation_task: Arc<Mutex<Option<tokio::task::Id>>>,
+    generation_stall: Arc<Mutex<Option<ScopeStall>>>,
     page_stall: Arc<Mutex<Option<PageStall>>>,
     register_stall: Arc<Mutex<Option<RegisterStall>>>,
     apply_stall: Arc<Mutex<Option<ApplyStall>>>,
@@ -84,6 +86,8 @@ impl<S> Counting<S> {
             standing_reads: Arc::default(),
             standing_stall: Arc::default(),
             head_stall: Arc::default(),
+            generation_task: Arc::default(),
+            generation_stall: Arc::default(),
             page_stall: Arc::default(),
             register_stall: Arc::default(),
             apply_stall: Arc::default(),
@@ -134,6 +138,18 @@ impl<S> Counting<S> {
 
     pub fn fail_next_register_read(&self, space: SpaceId) {
         *self.register_failure.lock().unwrap() = Some(space);
+    }
+
+    /// Pause after the lease generation has been chosen and before any
+    /// store advances, so a second broker can acquire the same generation.
+    pub fn hold_generation(
+        &self,
+        space: SpaceId,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        hold_scope(&self.generation_stall, Scope::Space(space))
     }
 
     pub fn hold_page(
@@ -292,13 +308,27 @@ impl<S: PrimaryStore> PrimaryStore for Counting<S> {
         self.inner.ensure_space(space)
     }
 
-    fn advance_generation(
+    async fn advance_generation(
         &self,
         space: SpaceId,
         generation: Generation,
         holder: BrokerId,
-    ) -> impl Future<Output = StoreResult<()>> + Send {
-        self.inner.advance_generation(space, generation, holder)
+    ) -> StoreResult<()> {
+        let stall = self
+            .generation_stall
+            .lock()
+            .unwrap()
+            .take_if(|pending| pending.scope == Scope::Space(space));
+        if let Some(stall) = stall {
+            // The audit collector can read the same page as the actor.
+            // Only the actor that acquired the lease should stop there.
+            *self.generation_task.lock().unwrap() = Some(tokio::task::id());
+            let _ = stall.observed.send(());
+            let _ = stall.released.await;
+        }
+        self.inner
+            .advance_generation(space, generation, holder)
+            .await
     }
 
     async fn read_space_from(
@@ -321,11 +351,12 @@ impl<S: PrimaryStore> PrimaryStore for Counting<S> {
             let _ = stall.released.await;
         }
         let page = self.inner.read_space_from(space, from, max).await?;
-        let stall = self
-            .page_stall
-            .lock()
-            .unwrap()
-            .take_if(|s| !s.before && s.space == space && s.from == from);
+        let actor = *self.generation_task.lock().unwrap();
+        let stall = self.page_stall.lock().unwrap().take_if(|s| {
+            !s.before && s.space == space
+                && s.from == from
+                && actor.is_none_or(|id| Some(id) == tokio::task::try_id())
+        });
         if let Some(stall) = stall {
             let _ = stall.observed.send(());
             let _ = stall.released.await;

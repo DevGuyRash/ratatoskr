@@ -1,8 +1,8 @@
 #![cfg(unix)]
 //! A team on several machines through the shipped programs alone (PRD §4.1 to §4.6, §7.6, §18.1,
 //! §19, §20.1): what `docs/operations.md` tells an operator to type, typed. Each machine is its own
-//! state directory and working directory. This test writes no state file itself: everything on a
-//! machine was made there by a command or carried to it as a person would carry it.
+//! state directory and working directory. The compatibility test removes a layout marker to
+//! represent an earlier development database. Other state comes from the shipped programs.
 #[path = "support/first_device.rs"]
 mod first_device;
 #[cfg(target_os = "linux")]

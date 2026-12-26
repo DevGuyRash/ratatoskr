@@ -81,7 +81,15 @@ impl Scenario {
     }
     /// As [`Self::new`], notifying through `platform`'s registration.
     async fn on(platform: Platform, mode: Mode, registrant_is_creator: bool) -> Self {
-        let world = deployment::Deployment::start().await;
+        Self::with_clock(platform, mode, registrant_is_creator, clock()).await
+    }
+    async fn with_clock(
+        platform: Platform,
+        mode: Mode,
+        registrant_is_creator: bool,
+        time: Arc<dyn rtk_env::Clock>,
+    ) -> Self {
+        let world = deployment::Deployment::start_on(time).await;
         let bob = world
             .member(9101, PrincipalKind::Human, KeyCustody::PrincipalHeld)
             .await;
@@ -543,4 +551,43 @@ async fn a_crash_after_the_attempt_record_resumes_the_same_notice_without_a_dupl
         .filter(|row| row.kind == rtk_types::Kind::Request)
         .count();
     assert_eq!(requests, 1, "the interrupted request itself was resumed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confirmed_notice_releases_its_batch_after_the_carrier_expires() {
+    let _serial = SERIAL.lock().await;
+    let time = Arc::new(rtk_env::ManualClock::new(clock().now()));
+    let s = Scenario::with_clock(Platform::Slack, immediate(), true, time.clone()).await;
+    s.peer_says("first batch").await;
+    rtk_env::failpoints::set("executor.pb4", rtk_env::failpoints::Action::Error);
+    let first = s
+        .sender(time.clone())
+        .pass(&s.registration, &s.aliases)
+        .await;
+    rtk_env::failpoints::remove("executor.pb4");
+    assert!(!first.unwrap().delivered);
+    assert_eq!(s.fake.count(), 1);
+    assert!(s.registration.flight().await.unwrap().is_some());
+    time.advance(DurationMs::from_mins(61));
+    for client in [&s.a, &s.b] {
+        sdk::eventually(&s.bob.endpoint, || async {
+            client.refresh_authority().await.is_ok()
+        })
+        .await;
+    }
+    let later = s.sender(time);
+    let recovered = later.pass(&s.registration, &s.aliases).await.unwrap();
+    assert!(recovered.delivered, "{recovered:?}");
+    assert!(s.registration.flight().await.unwrap().is_none());
+    assert!(s.registration.pending().await.unwrap().is_empty());
+    assert_eq!(s.fake.count(), 1);
+    s.peer_says("next batch").await;
+    assert!(
+        later
+            .pass(&s.registration, &s.aliases)
+            .await
+            .unwrap()
+            .delivered
+    );
+    assert_eq!(s.fake.count(), 2);
 }

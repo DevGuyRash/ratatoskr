@@ -146,7 +146,7 @@ where
     }
     // The timestamp precedes all observations: later concurrent commits remain within the
     // PRD freshness bound, and cannot be mislabeled as having preceded this snapshot.
-    let at = shared.now();
+    let mut at = shared.now();
     let mut logs = Vec::with_capacity(query.spaces.len());
     // A replacement answers only for the space it was appointed to.
     let mut scopes = if shared.appointed.is_some() {
@@ -161,7 +161,8 @@ where
     for space in &query.spaces {
         let scope = Scope::Space(*space);
         shared.journals.settle(scope).await?;
-        let head = member_head(shared, *space, caller.device).await?;
+        // Establish the common time before observing any signed head. On rollback
+        // a later space may already have witnessed a higher timestamp.
         let state: crate::journal::SpaceState = crate::wire::decode(
             &shared
                 .journals
@@ -170,8 +171,13 @@ where
                 .await?
                 .ok_or_else(BrokerError::not_found)?,
         )?;
-        logs.push((*space, Seq(state.next_seq.0.saturating_sub(1))));
-        scopes.insert(scope, Some(head));
+        at = state.time(at);
+    }
+    for space in &query.spaces {
+        let head = member_head(shared, *space, caller.device).await?;
+        let (through, _) = crate::space::observe(shared, *space, at).await?;
+        logs.push((*space, through));
+        scopes.insert(Scope::Space(*space), Some(head));
     }
     let mut after = BTreeMap::new();
     for cursor in &query.cursors {

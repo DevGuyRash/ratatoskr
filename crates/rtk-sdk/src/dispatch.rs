@@ -32,6 +32,7 @@ use crate::receive::{self, MessageStatus};
 use crate::space::{self, SpaceRecord, SpaceState};
 use crate::store::{Tx, kind, seq_key};
 
+const PENDING_LOCAL: &str = "pending-local-burn";
 const VIEW_PARTS: &str = "view-parts";
 
 /// Where an inbox entry stands.
@@ -471,6 +472,7 @@ fn mention_flag(
 /// A burn removed this message: its entry and flags go with it.
 pub(crate) fn burn_entry(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
     let key = seq_key(space, seq);
+    ctx.tx.delete(PENDING_LOCAL, &key)?;
     ctx.tx.delete(VIEW_PARTS, &key)?;
     ctx.tx.delete(kind::REPLIED_TO, &key)?;
     ctx.tx.delete(kind::ANSWERED, &key)?;
@@ -726,6 +728,77 @@ fn burned(ctx: &Ctx<'_>, held: &receive::MessageRecord) -> Result<Outcome> {
     } else {
         Outcome::TargetBurned
     })
+}
+
+pub(crate) enum LocalBurn {
+    Own,
+    Source,
+    Consumed,
+}
+
+/// Persist the recipient machine's decision before erasing anything. Derivative
+/// traversal owns its work list, so this step only operates on one copy.
+pub(crate) fn retire_one(ctx: &Ctx<'_>, message: MessageRef, cause: LocalBurn) -> Result<bool> {
+    use rtk_retention::policy::BurnDecision;
+    let held = receive::message(ctx.tx, message.space, message.seq)?
+        .filter(|held| held.reference() == message)
+        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    if !held.has_content() {
+        return Ok(false);
+    }
+    let key = seq_key(message.space, message.seq);
+    let me = ctx.principal()?;
+    let header = &held.header.statement;
+    let record = space::load(ctx.tx, message.space)?;
+    let envelope = crate::space_management::message_envelope(ctx.tx, &record, header)?;
+    let mut copy: RecipientCopy = ctx
+        .tx
+        .get(kind::COPY, &key)?
+        .unwrap_or_else(|| RecipientCopy::new(message, me, held.annotation.statement.delivered_at));
+    let facts = match cause {
+        LocalBurn::Own => TriggerFacts::own_copy(message, me, ctx.now, envelope.generation),
+        LocalBurn::Source => TriggerFacts::source_burn(message, me),
+        LocalBurn::Consumed => TriggerFacts::consumed(message, me, &header.burn_class)?,
+    };
+    let decision = copy.evaluate(&envelope, &header.burn_class, ctx.now, facts)?;
+    ctx.tx.put(kind::COPY, &key, &copy)?;
+    match decision.burn {
+        BurnDecision::Delete(_) => {
+            receive::burn_copy_only(ctx, message.space, message.seq)?;
+            Ok(true)
+        }
+        BurnDecision::Hide { .. } => {
+            let first = !ctx.tx.exists(PENDING_LOCAL, &key)?;
+            ctx.tx.put(PENDING_LOCAL, &key, &message)?;
+            Ok(first)
+        }
+        BurnDecision::Keep => Ok(false),
+    }
+}
+
+pub(crate) fn retire_local(ctx: &Ctx<'_>, message: MessageRef, cause: LocalBurn) -> Result<()> {
+    if retire_one(ctx, message, cause)? {
+        crate::derivation::burn_sources(ctx, message)?;
+    }
+    Ok(())
+}
+
+/// A raised floor can change again before deletion. Recheck the current envelope
+/// even when the owner never opens the hidden message again.
+pub(crate) fn settle_local(ctx: &Ctx<'_>) -> Result<()> {
+    let mut after = None;
+    loop {
+        let page = ctx
+            .tx
+            .scan_after::<MessageRef>(PENDING_LOCAL, &[], after.as_deref(), 64)?;
+        if page.is_empty() {
+            return Ok(());
+        }
+        for (key, message) in page {
+            let _ = retention_gate(ctx, message)?;
+            after = Some(key);
+        }
+    }
 }
 
 /// The retention decision in force for a held message now (§8.3–§8.5), at every boundary that
@@ -1232,7 +1305,7 @@ fn gate(
                     None => ReadClaims::new(message, me, &header.burn_class)?,
                 };
                 if claims.consumed() {
-                    receive::burn_copy(ctx, message.space, message.seq)?;
+                    retire_local(ctx, message, LocalBurn::Consumed)?;
                     return Ok(Gate::Settled(InboxState::BurnedBeforeDelivery));
                 }
                 claims.claim(ctx.inner.device)?;
@@ -1248,7 +1321,7 @@ fn gate(
             }
         };
         if claims.consumed() {
-            receive::burn_copy(ctx, message.space, message.seq)?;
+            retire_local(ctx, message, LocalBurn::Consumed)?;
             return Ok(Gate::Settled(InboxState::BurnedBeforeDelivery));
         }
         let roster = roster(ctx.tx, ctx.now, &ctx.inner.trust)?;
@@ -1265,6 +1338,12 @@ fn gate(
         )?;
         if decision.refusal.is_some() {
             ctx.tx.put(kind::COPY, &key, &copy)?;
+            if matches!(
+                decision.burn,
+                rtk_retention::policy::BurnDecision::Hide { .. }
+            ) {
+                return Ok(Gate::Settled(InboxState::Held(Outcome::NotVisible)));
+            }
             receive::burn_copy(ctx, message.space, message.seq)?;
             return Ok(Gate::Settled(InboxState::BurnedBeforeDelivery));
         }
@@ -1281,6 +1360,12 @@ fn gate(
         )?;
         if decision.refusal.is_some() {
             ctx.tx.put(kind::COPY, &key, &copy)?;
+            if matches!(
+                decision.burn,
+                rtk_retention::policy::BurnDecision::Hide { .. }
+            ) {
+                return Ok(Gate::Settled(InboxState::Held(Outcome::NotVisible)));
+            }
             receive::burn_copy(ctx, message.space, message.seq)?;
             return Ok(Gate::Settled(InboxState::BurnedBeforeDelivery));
         }
@@ -1729,7 +1814,7 @@ impl Endpoint {
                 ctx.tx.delete(VIEW_PARTS, &key)?;
                 ctx.tx.put(kind::CLAIM, &key, &claims)?;
                 if exhausted {
-                    receive::burn_copy(ctx, message.space, message.seq)?;
+                    retire_local(ctx, message, LocalBurn::Consumed)?;
                     if let Some(mut entry) = inbox_entry(ctx.tx, message)? {
                         entry.state = InboxState::Dispatched(WakeLevel::None);
                         store_entry(ctx.tx, &entry)?;

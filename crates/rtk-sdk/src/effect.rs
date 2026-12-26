@@ -56,7 +56,7 @@ use crate::store::kind;
 
 mod settlement;
 pub use settlement::Shown;
-pub(crate) use settlement::{EXTENSION_TARGET, receive_extension_target};
+pub(crate) use settlement::{EXTENSION_TARGET_CONTROL, receive_extension_target};
 
 /// What the deployment declares about an external system (§10.2): only a system that keeps
 /// idempotency keys durably, offers lookup by key and retains keys longer than every retry
@@ -1702,6 +1702,42 @@ impl EffectRunner {
             .await
     }
 
+    /// Terminal evidence for a local outbound worker (§10.3, §10.6). An expired
+    /// capability cannot undo a recorded call. This path grants no call permit
+    /// and returns neither the arguments nor the external response.
+    pub async fn settled_outbound(
+        &self,
+        client: &BrokerClient,
+        event: crate::OutboundEvent,
+        request: RequestId,
+    ) -> Result<Option<EffectStanding>> {
+        let space = event.message.space;
+        let _guard = self.lock(space, request).await;
+        let standing = self.standing(space, request).await?;
+        if !matches!(standing, EffectStanding::Done | EffectStanding::Ended) {
+            return Ok(None);
+        }
+        let mut log = self.log(space, request).await?;
+        if log.effect != event.effect_id(request)? {
+            return Err(Outcome::TargetMismatch.into());
+        }
+        // Finish an interrupted PB4 append even if execution has since expired.
+        if let Some(outcome) = log.outcome.clone() {
+            self.ensure_outcome(client, &mut log, &outcome).await?;
+        }
+        // While the request is usable, let the normal runner publish a missing
+        // result (PB5) or return the original typed refusal.
+        let now = self.endpoint.now();
+        if (log.result.is_none() || standing == EffectStanding::Ended)
+            && log.lease_expires > now
+            && self.request_record(space, request).await?.deadline > now
+            && crate::receive::verdict(self.outbound_arguments(space, request).await)?.is_ok()
+        {
+            return Ok(None);
+        }
+        Ok(Some(standing))
+    }
+
     /// Where the request's effect stands by this endpoint's own records: its attempt log and the
     /// resolutions it holds. No broker is asked, so it answers while none can be reached.
     pub async fn standing(&self, space: SpaceId, request: RequestId) -> Result<EffectStanding> {
@@ -1952,6 +1988,21 @@ impl EffectRunner {
                     ctx.tx.delete(GAP_NOTE, proposal.as_bytes())?;
                     return Ok(Err(SdkError::Outcome(Outcome::PolicyInputStale)));
                 }
+                // Capture the declaration in the transaction that checked the ceremony.
+                // Its signature and lifetime must also verify at the confirmation time.
+                let posture = crate::posture::signed(
+                    ctx.tx,
+                    &ctx.inner.trust,
+                    confirmation.statement.device,
+                    ctx.now,
+                )?
+                .ok_or(Outcome::SeparationRequired)?;
+                check_confirmation_posture(
+                    ctx,
+                    pending.principal,
+                    &confirmation.statement,
+                    &posture,
+                )?;
                 let note = ctx.tx.get_secret(GAP_NOTE, proposal.as_bytes())?;
                 let note = note.map_or_else(String::new, |note| {
                     String::from_utf8_lossy(&note).into_owned()
@@ -1959,6 +2010,7 @@ impl EffectRunner {
                 Ok(Ok((
                     note,
                     Box::new(rtk_proto::ReconciliationCeremony {
+                        posture: Some(rtk_codec::to_vec(&posture)?.into()),
                         previous: decided.previous,
                         created_at: pending.created_at,
                         expiry: pending.expiry,
@@ -2369,6 +2421,21 @@ pub(crate) fn record_reconciliation(ctx: &Ctx<'_>, space: SpaceId, body: &[u8]) 
     apply_reconciliation(ctx, space, &record)
 }
 
+fn check_confirmation_posture(
+    ctx: &Ctx<'_>,
+    principal: rtk_types::PrincipalId,
+    confirmation: &rtk_proto::CeremonyConfirmation,
+    signed: &Signed<crate::MemberPosture>,
+) -> Result<()> {
+    let posture = crate::posture::presented(
+        ctx,
+        signed,
+        (principal, confirmation.device),
+        confirmation.confirmed_at,
+    )?;
+    crate::ceremony::check_separation(ctx, &posture)
+}
+
 /// Called only with a broker receipt or from authenticated journal replay.
 pub(crate) fn apply_reconciliation(
     ctx: &Ctx<'_>,
@@ -2396,18 +2463,16 @@ pub(crate) fn apply_reconciliation(
         decision
             .verify_ceremony(space, &key)
             .map_err(|_| SdkError::Outcome(Outcome::PolicyDenied))?;
-        crate::ceremony::separated_device_at(
-            ctx,
-            principal,
-            device,
-            proof.confirmation.statement.confirmed_at,
-        )
-        .map_err(|error| match error {
-            SdkError::Outcome(Outcome::SeparationRequired) => {
-                SdkError::Outcome(Outcome::PolicyDenied)
-            }
-            other => other,
-        })?;
+        let bytes = proof.posture.as_deref().ok_or(Outcome::PolicyDenied)?;
+        let posture =
+            rtk_codec::from_slice(bytes).map_err(|_| SdkError::Outcome(Outcome::PolicyDenied))?;
+        check_confirmation_posture(ctx, principal, &proof.confirmation.statement, &posture)
+            .map_err(|error| match error {
+                SdkError::Outcome(Outcome::SeparationRequired) => {
+                    SdkError::Outcome(Outcome::PolicyDenied)
+                }
+                other => other,
+            })?;
     }
     let mut storage = log_key(space, record.statement.request_id);
     storage.extend_from_slice(record.statement.attempt_id.as_bytes());
@@ -3019,7 +3084,7 @@ impl<S: ExternalSystem> Run<'_, S> {
                 log.space,
                 log.thread,
                 Payload::Control(ControlPayload::Domain {
-                    name: EXTENSION_TARGET.into(),
+                    name: EXTENSION_TARGET_CONTROL.into(),
                     body: rtk_codec::to_vec(&(attempt, contract.destination))?,
                 }),
             );

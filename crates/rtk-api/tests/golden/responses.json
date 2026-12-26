@@ -10885,7 +10885,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.airlock.list/2"
+    "schema": "cli.json.airlock.list/3"
   },
   "airlock.decline": {
     "operation": "airlock.decline",

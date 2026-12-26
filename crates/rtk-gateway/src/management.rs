@@ -264,6 +264,7 @@ fn join_view(progress: rtk_sdk::JoinProgress) -> dto::RequestView {
             _ => dto::RequestStateView::OperationallyClosed,
         },
         accepted: progress.status == JoinStatus::Admitted,
+        wake: None,
         waiting: progress.waiting,
         outcome: match progress.status {
             JoinStatus::Pending | JoinStatus::Admitted => None,

@@ -540,10 +540,10 @@ pub(crate) fn apply_sequenced(
             crate::secret_consent::hold(ctx, message)?;
         }
         Payload::Control(ControlPayload::Domain { name, body: bytes }) => match name.as_str() {
-            crate::secret_consent::OFFER if !own && !history_only => {
+            crate::secret_consent::OFFER_CONTROL if !own && !history_only => {
                 crate::secret_consent::answer(ctx, record, annotation, sender, bytes)?;
             }
-            crate::secret_consent::ANSWER if !own && !history_only => {
+            crate::secret_consent::ANSWER_CONTROL if !own && !history_only => {
                 crate::secret_consent::answered(
                     ctx,
                     record.space,
@@ -622,7 +622,7 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
-            crate::egress::LINK_CREATED if !history_only => {
+            crate::egress::LINK_CREATED_CONTROL if !history_only => {
                 crate::egress::record_link_declaration(
                     ctx,
                     record.space,
@@ -631,7 +631,7 @@ pub(crate) fn apply_sequenced(
                     bytes,
                 )?;
             }
-            crate::external::INGEST_DECLARED => {
+            crate::external::INGEST_DECLARED_CONTROL => {
                 crate::external::record_ingest(ctx, record, sender, bytes)?;
             }
             crate::links::REVOKED_CONTROL => {
@@ -648,7 +648,7 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
-            crate::egress::REATTEST => {
+            crate::egress::REATTEST_CONTROL => {
                 crate::egress::apply_reattestation(ctx, record.space, sender, bytes)?;
             }
             crate::gateway_inventory::CONTROL => {
@@ -723,7 +723,7 @@ pub(crate) fn apply_sequenced(
                 let device = header.statement.sender_device;
                 crate::space_archive::receive_page(ctx, record, (device, sender), bytes)?;
             }
-            crate::effect::EXTENSION_TARGET if !history_only => {
+            crate::effect::EXTENSION_TARGET_CONTROL if !history_only => {
                 crate::effect::receive_extension_target(
                     ctx,
                     record.space,
@@ -2720,39 +2720,7 @@ impl Endpoint {
     /// `hide-until-floor` (§8.3).
     pub async fn burn_own_copy(&self, message: MessageRef) -> Result<()> {
         self.run_changed(move |ctx| {
-            let held = receive::message(ctx.tx, message.space, message.seq)?
-                .filter(|held| held.reference() == message)
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            if !held.has_content() {
-                return Ok(());
-            }
-            let me = ctx.principal()?;
-            let record = space::load(ctx.tx, message.space)?;
-            let header = &held.header.statement;
-            let envelope = crate::space_management::message_envelope(ctx.tx, &record, header)?;
-            let key = seq_key(message.space, message.seq);
-            let sequenced_at = held.annotation.statement.delivered_at;
-            let mut copy = ctx.tx.get(kind::COPY, &key)?.unwrap_or_else(|| {
-                rtk_retention::copy::RecipientCopy::new(message, me, sequenced_at)
-            });
-            let decision = copy.evaluate(
-                &envelope,
-                &header.burn_class,
-                ctx.now,
-                rtk_retention::policy::TriggerFacts::own_copy(
-                    message,
-                    copy.principal(),
-                    ctx.now,
-                    envelope.generation,
-                ),
-            )?;
-            ctx.tx.put(kind::COPY, &key, &copy)?;
-            match decision.burn {
-                rtk_retention::policy::BurnDecision::Delete(_) => {
-                    receive::burn_copy(ctx, message.space, message.seq)
-                }
-                _ => Ok(()),
-            }
+            crate::dispatch::retire_local(ctx, message, crate::dispatch::LocalBurn::Own)
         })
         .await
     }
@@ -2760,8 +2728,7 @@ impl Endpoint {
     /// Burn this endpoint's own copy of a message (§8.2): its plaintext, flags and index
     /// entries go here and nowhere else.
     pub async fn burn_local(&self, message: MessageRef) -> Result<()> {
-        self.run_changed(move |ctx| receive::burn_copy(ctx, message.space, message.seq))
-            .await
+        self.burn_own_copy(message).await
     }
 
     /// Create a locator for a held message (§6.12): `AEAD(locator_key, {space, kind, seq,

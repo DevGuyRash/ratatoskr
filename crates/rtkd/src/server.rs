@@ -585,6 +585,11 @@ async fn serve(dir: &Path) -> Result<()> {
         ));
     }
     layout.require_own_broker()?;
+    rtk_broker::BrokerConfig::load(&layout.broker_configuration())
+        .map_err(rtkd_core::ops::domain)?
+        .check_primary_layout()
+        .await
+        .map_err(rtkd_core::ops::domain)?;
     // Members read what a copy knows. A second operator would act for the organization with it.
     let whole = standing == Standing::Whole;
     // Such a copy would find its journals complete and take the place of a server that still runs.
