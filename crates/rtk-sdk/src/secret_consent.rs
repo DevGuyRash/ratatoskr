@@ -355,6 +355,31 @@ fn states(stated: &rtk_identity::DeviceCustodian, found: &SecretRecipient) -> bo
         && stated.statement_key == found.statement_key
 }
 
+// Both the envelope and the ledger signer must be vouched for by a
+// still-active device, with the key it holds now.
+fn certified<'a>(
+    ctx: &Ctx<'_>,
+    records: &'a rtk_identity::CustodyRecords,
+    active: &BTreeSet<DeviceId>,
+    found: &SecretRecipient,
+) -> Result<Option<&'a rtk_identity::DeviceCustodian>> {
+    let Some(stated) = records
+        .custodians
+        .get(&found.device)
+        .filter(|stated| active.contains(&found.device) && states(stated, found))
+    else {
+        return Ok(None);
+    };
+    let key = crate::facts::device_key(
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        found.principal,
+        found.device,
+    )?;
+    Ok(stated.certificate.verify(&key).ok().map(|_| stated))
+}
+
 impl Endpoint {
     /// The custodian to seal a secret for `principal` to in `space` (§7.11): the strongest its KT
     /// entry publishes for one of its devices there, other than this device, and that device signed
@@ -392,19 +417,7 @@ impl Endpoint {
                 }
                 let (records, active) = crate::identity_journal::custody(ctx, principal)?;
                 for found in there {
-                    let Some(stated) = records
-                        .custodians
-                        .get(&found.device)
-                        .filter(|stated| active.contains(&found.device) && states(stated, &found))
-                    else {
-                        continue;
-                    };
-                    // With the key the device has now: one that was stolen and replaced since could
-                    // still sign what a broker then puts before the replacement.
-                    let trust = &ctx.inner.trust;
-                    let key =
-                        crate::facts::device_key(ctx.tx, ctx.now, trust, principal, found.device)?;
-                    if stated.certificate.verify(&key).is_ok() {
+                    if certified(ctx, &records, &active, &found)?.is_some() {
                         return Ok(found);
                     }
                 }
@@ -432,22 +445,35 @@ impl Endpoint {
         custodian: X25519Public,
         source: Option<&KtSource>,
     ) -> Result<VerifyingKey> {
-        self.proven_kt_entry(principal, source)
-            .await?
-            .attributes
-            .into_iter()
-            .find_map(|attribute| match attribute {
-                KtAttribute::CustodianConformance {
-                    custodian_key,
-                    statement_key,
-                    earlier,
-                    ..
-                } if custodian_key == custodian || earlier.contains(&custodian) => {
-                    Some(statement_key)
+        let entry = self.proven_kt_entry(principal, source).await?;
+        self.run(move |ctx| {
+            let (records, active) = crate::identity_journal::custody(ctx, principal)?;
+            for found in custodians(&entry) {
+                let Some(stated) = certified(ctx, &records, &active, &found)? else {
+                    continue;
+                };
+                let predecessor = stated.earlier.contains(&custodian)
+                    && entry.attributes.iter().any(|attribute| {
+                        let KtAttribute::CustodianConformance {
+                            custodian_key,
+                            statement_key,
+                            earlier,
+                            ..
+                        } = attribute
+                        else {
+                            return false;
+                        };
+                        *custodian_key == found.custodian_key
+                            && *statement_key == found.statement_key
+                            && earlier.contains(&custodian)
+                    });
+                if found.custodian_key == custodian || predecessor {
+                    return Ok(found.statement_key);
                 }
-                _ => None,
-            })
-            .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))
+            }
+            Err(Outcome::PolicyInputStale.into())
+        })
+        .await
     }
 
     /// State that `root` signs the policies of the secret this principal makes from `nonce`, and
