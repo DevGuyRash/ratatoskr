@@ -489,6 +489,8 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
     assert_eq!(old.mode, "Serving");
     let said = |id: &Identity, text: &[u8]| message(id, space, 1, &Spec::text(), text);
     let mut laptop = Client::connect(old.addr, &env.ca, &laptop_id).await;
+    // The new server has not seen what the old one still accepts, so this follows the message before.
+    let to_new = said(&laptop_id, b"to the new one");
     let before = laptop.call(&said(&laptop_id, b"to the old one")).await;
     let seq = open_or_refusal::<rtk_proto::SendAccepted>(&before)
         .unwrap()
@@ -522,7 +524,7 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
     assert!(refused.contains("went on without it"), "{refused}");
     // The refused start took nothing from the server that goes on.
     let mut laptop = Client::connect(new.addr, &env.ca, &laptop_id).await;
-    send_text(&mut laptop, space, 1, b"to the new one").await;
+    open_or_refusal::<rtk_proto::SendAccepted>(&laptop.call(&to_new).await).unwrap();
     open_or_refusal::<AuthorityAck>(
         &laptop
             .call(&revoke(&env.org.device_of(laptop_id.principal)))
