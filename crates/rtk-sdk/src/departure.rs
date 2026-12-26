@@ -42,7 +42,7 @@ const ROUND: Duration = Duration::from_secs(20);
 /// Why a device has to leave a space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DepartureReason {
-    /// Its principal removed it from its own devices.
+    /// Its principal or the organization removed this particular device.
     DeviceRemoved,
     /// The org of its principal expelled that principal.
     Expelled,
