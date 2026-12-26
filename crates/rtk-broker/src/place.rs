@@ -11,9 +11,9 @@
 //! its journals complete. A claim that does not fit is left as it is, so a disk that comes back to
 //! its machine is whole again.
 //!
-//! The broker inside a person's own daemon makes no claim: nothing moves such an installation as a
-//! whole, so its owner could not avoid the closure (§5.1). Instead its SQLite writers keep separate
-//! progress records. Only a strictly newer observation counts as evidence of a restore.
+//! A personal broker is bound to the machine, but its folder can move (§4.4, §5.1).
+//! Its SQLite writers keep separate progress records. Only a strictly newer observation
+//! counts as evidence of a restore.
 //!
 //! What a place claim cannot tell: a snapshot or an image of a whole system, which carries the machine's ID
 //! with it, wherever it runs; an image or a snapshot of a disk or a file system that was put back into
@@ -216,6 +216,44 @@ pub fn hold(directory: &Path) -> io::Result<Option<Held>> {
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(error)) => Err(error),
     }
+}
+
+/// Check the public machine binding before starting any of the installation's services.
+/// A new installation has no broker yet. Its first broker launch records the binding.
+pub fn check_embedded_machine(directory: &Path) -> crate::BrokerResult<()> {
+    embedded_machine(directory, false)
+}
+
+/// Direct broker starts check the same binding even when explicitly restoring a backup.
+/// This is independent of the restore declaration, which can later be cleared.
+pub(crate) fn embedded_machine(directory: &Path, bind: bool) -> crate::BrokerResult<()> {
+    let path = directory.join("embedded-machine");
+    let current = || {
+        rtk_crypto::MachineId::detect()
+            .map(|id| id.binding())
+            .map_err(crate::BrokerError::from_outcome)
+    };
+    let mut file = match File::open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if bind {
+                crate::witnessing::persist(&path, &current()?)?;
+            }
+            return Ok(());
+        }
+        Err(_) => {
+            return Err(crate::BrokerError::Failed(
+                "read personal broker machine binding",
+            ));
+        }
+    };
+    let mut saved = [0; 32];
+    file.read_exact(&mut saved)
+        .map_err(|_| crate::BrokerError::Failed("short personal broker machine binding"))?;
+    if saved != current()? {
+        return Err(crate::BrokerError::OtherMachine);
+    }
+    Ok(())
 }
 
 /// §5.1. Keep the observations alongside the installation, outside DIR/broker and DIR itself.

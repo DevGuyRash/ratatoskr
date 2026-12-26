@@ -250,6 +250,9 @@ async fn launch_with(
     created.map_err(|e| BrokerError::Config(format!("cannot create the state directory: {e}")))?;
     let held = hold(directory).await?;
     config.check_primary_layout().await?;
+    if config.state.embedded {
+        place::embedded_machine(directory, true)?;
+    }
     let mut copied = standing(config, restored)?;
     let statement = operator_statement(&config.operator);
     if !statement.storage().qualified() {

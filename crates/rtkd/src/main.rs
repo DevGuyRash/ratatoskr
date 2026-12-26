@@ -1968,6 +1968,13 @@ async fn run(
     let state_dir = state_dir.canonicalize()?;
     // Before anything of it reaches the network.
     let _operator = rtkd_core::server::hold_operator(&state_dir)?;
+    #[cfg(feature = "broker")]
+    rtk_broker::place::check_embedded_machine(&state_dir.join("broker")).map_err(|error| {
+        Error::Explained {
+            outcome: error.outcome(),
+            reason: error.to_string(),
+        }
+    })?;
     rtkd_core::endpoint::EndpointRuntime::check_layout(&state_dir)?;
     if installed.is_some() {
         config.require_installed()?;
