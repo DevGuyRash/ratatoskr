@@ -377,6 +377,43 @@ impl Endpoint {
             .report)
     }
 
+    /// The label is for the primary space. Bind every destination's registration
+    /// decision to the same read transaction without recording a growth proposal.
+    pub async fn preview_notify(
+        &self,
+        spaces: Vec<SpaceId>,
+        platform: String,
+        operation: rtk_policy::OperationRequest,
+        kind: rtk_explain::preflight::ActionKind,
+    ) -> Result<EndpointPreview> {
+        self.inspect(move |ctx| {
+            let primary = *spaces.first().ok_or(Outcome::Malformed)?;
+            let mut positions = Vec::with_capacity(spaces.len());
+            for space in spaces {
+                let record = crate::space::load(ctx.tx, space)?;
+                crate::consent::check_notify(ctx, &record, platform.clone())?;
+                if let Some(proposal) = crate::space::changes(ctx, &record)?.proposal {
+                    return Err(SdkError::CeremonyRequired(proposal.id));
+                }
+                positions.push((
+                    space,
+                    record.cursor,
+                    record.membership_generation,
+                    record.acknowledged_generation,
+                    rtk_crypto::sha256(&rtk_codec::to_vec(&record.policy)?),
+                ));
+            }
+            let mut preview =
+                evaluate_in(ctx, primary, operation, kind, None, Delivery::default())?;
+            preview.report.snapshot_id.0 = rtk_crypto::sha256(&rtk_codec::to_vec(&(
+                preview.report.snapshot_id.0,
+                positions,
+            ))?);
+            Ok(preview)
+        })
+        .await
+    }
+
     /// A new request has an intended audience and acceptance contract, but no signed
     /// approvals tied to its future sequenced message reference.
     pub async fn preview_operation(
