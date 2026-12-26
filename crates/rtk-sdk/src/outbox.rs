@@ -2299,12 +2299,12 @@ impl Endpoint {
         &self,
         limit: usize,
         window: usize,
-        pending: Vec<OutboxId>,
+        pending: Vec<crate::transmission::Admission>,
         reading: Reading,
     ) -> std::result::Result<
         (
             Vec<OutboxId>,
-            Vec<(OutboxId, SendMessage)>,
+            Vec<(crate::transmission::Admission, SendMessage)>,
             Option<PreparationFault>,
         ),
         PreparationFault,
@@ -2315,30 +2315,39 @@ impl Endpoint {
             let prepared = (|| {
                 // Redrive intent and admission share the fence: no later pass can discard
                 // the acknowledgment of a send this pass admitted (PRD §10.1).
-                let redrives = crate::transmission::take_redrives(ctx)?;
-                let slots = window
-                    .saturating_sub(pending.iter().filter(|id| !redrives.contains(id)).count());
+                let mut retired = crate::transmission::take_redrives(ctx)?;
+                let mut slots = window;
+                for admission in pending {
+                    if retired.contains(&admission.id) {
+                        continue;
+                    }
+                    if admission.pending(ctx)? {
+                        slots = slots.saturating_sub(1);
+                    } else {
+                        retired.push(admission.id);
+                    }
+                }
                 if slots == 0 {
-                    return Ok((redrives, Vec::new()));
+                    return Ok((retired, Vec::new()));
                 }
                 let candidates = sendable(ctx, limit, &at, Some(&reading))?
                     .into_iter()
-                    .filter(|(id, _)| !reading.reserved.contains(id) || redrives.contains(id))
+                    .filter(|(id, _)| !reading.reserved.contains(id) || retired.contains(id))
                     .take(slots);
                 let mut ready = Vec::new();
                 for (id, message) in candidates {
                     at.space(message.header.statement.space);
                     at.entry(Some(id));
-                    if crate::transmission::admit(ctx, id)? {
-                        ready.push((id, message));
+                    if let Some(admission) = crate::transmission::admit(ctx, id)? {
+                        ready.push((admission, message));
                     }
                 }
-                Ok((redrives, ready))
+                Ok((retired, ready))
             })();
             at.finished(prepared)
         })
         .await
-        .map(|(redrives, ready)| (redrives, ready, working.take_unqueued()))
+        .map(|(retired, ready)| (retired, ready, working.take_unqueued()))
         .map_err(|error| {
             let (space, entry) = working.get();
             PreparationFault {

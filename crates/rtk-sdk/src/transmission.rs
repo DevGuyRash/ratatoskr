@@ -88,14 +88,36 @@ pub(crate) fn decision(ctx: &Ctx<'_>, entry: &crate::outbox::OutboxEntry, before
     Ok(if retry.due <= ctx.now { Decision::Send } else { Decision::Wait })
 }
 
+/// A silent connection must eventually release its slots. Only the
+/// durable retry policy decides whether those bytes can go out again.
+pub(crate) const RESPONSE_LIMIT: DurationMs = DurationMs::from_secs(30);
+
+#[derive(Clone, Copy)]
+pub(crate) struct Admission {
+    pub id: OutboxId,
+    space: SpaceId,
+    generation: u64,
+    until: Timestamp,
+}
+
+impl Admission {
+    pub fn latest(self, tx: &Tx<'_>) -> Result<bool> {
+        Ok(generation(tx, self.space)? == self.generation)
+    }
+
+    pub fn pending(self, ctx: &Ctx<'_>) -> Result<bool> {
+        Ok(ctx.now < self.until && self.latest(ctx.tx)? && ctx.tx.exists(RETRY, &self.id.0)?)
+    }
+}
+
 /// Persist admission before handing bytes to the transport. A crash before or after the
 /// write keeps the same immutable header/idempotency key and cannot reset the attempt cap.
-pub(crate) fn admit(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<bool> {
+pub(crate) fn admit(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<Option<Admission>> {
     let entry = crate::store::kept(crate::outbox::load(ctx.tx, id)?, "outbox entry", || {
         Ok(false)
     })?;
     if !matches!(entry.state, crate::outbox::EntryState::Prepared { .. }) {
-        return Ok(false);
+        return Ok(None);
     }
     let mut policy = crate::handling::policy(ctx)?;
     // Poison quarantine is for failed handlers after acceptance, not network uncertainty.
@@ -107,7 +129,7 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<bool> {
         exhausted: false,
     });
     if retry.exhausted || retry.due > ctx.now {
-        return Ok(false);
+        return Ok(None);
     }
     let next = generation(ctx.tx, entry.space)?.checked_add(1).ok_or(Outcome::Overloaded)?;
     ctx.tx.put(GENERATION, entry.space.as_bytes(), &next)?;
@@ -128,7 +150,10 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<bool> {
     // Peeks and offline export do not start a network attempt. Once admitted,
     // an ambiguous send must retain exactly these bytes until a definite refusal.
     ctx.tx.delete(crate::outbox::STALE, &id.0)?;
-    Ok(true)
+    Ok(Some(Admission {
+        id, space: entry.space, generation: next,
+        until: ctx.now.saturating_add(RESPONSE_LIMIT).min(retry.started.saturating_add(policy.horizon)),
+    }))
 }
 
 /// Whether a session has an unanswered attempt for `id`. A redrive

@@ -86,6 +86,7 @@ struct State {
 /// What a broker that lost or changed part of a space's record says instead of what it sequenced.
 #[derive(Default)]
 struct Told {
+    omit_next_read: bool,
     readers: BTreeSet<u64>,
     departed: Option<(DeviceId, Seq)>,
     unrelated_end: bool,
@@ -864,6 +865,10 @@ where
         }
     }
 
+    pub fn omit_next_read(&self, space: SpaceId) {
+        self.inner.told.lock().unwrap().entry(space).or_default().omit_next_read = true;
+    }
+
     pub fn readers(&self, space: SpaceId) -> usize {
         self.inner.told.lock().unwrap().get(&space).map_or(0, |t| t.readers.len())
     }
@@ -1488,6 +1493,10 @@ where
                     .map(|handle| (handle.principal, handle.selected_e1))
             }?;
             self.inner.told.lock().unwrap().entry(read.space).or_default().readers.insert(session);
+            if self.inner.told.lock().unwrap().get_mut(&read.space)
+                .is_some_and(|t| std::mem::take(&mut t.omit_next_read)) {
+                return None;
+            }
             let departed = self.inner.told.lock().unwrap().get(&read.space).and_then(|t| t.departed);
             if departed.is_some_and(|(who, until)| who == device && read.after >= until) {
                 let outcome = Outcome::NotFound;
