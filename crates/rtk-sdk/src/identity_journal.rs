@@ -1456,7 +1456,8 @@ fn member_reads(ctx: &mut Ctx<'_>) -> Result<VecDeque<MemberRead>> {
             .next()
             .copied()
             .unwrap_or(first);
-        let direct = !route.0 && journal_key(ctx, principal).is_ok_and(|key| key == ctx.inner.trust.broker);
+        let direct =
+            !route.0 && journal_key(ctx, principal).is_ok_and(|key| key == ctx.inner.trust.broker);
         reads.push_back(MemberRead {
             principal,
             route,

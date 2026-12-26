@@ -1133,7 +1133,10 @@ where
     let mut owner = Client::connect(seed.addr, &env.ca, &id).await;
     let space = create_space(&mut owner).await;
     let recipient = env.org.identity();
-    let needs_reader = matches!(case, Overlap::Acknowledgment | Overlap::Delivery | Overlap::View);
+    let needs_reader = matches!(
+        case,
+        Overlap::Acknowledgment | Overlap::Delivery | Overlap::View
+    );
     let epoch = if needs_reader {
         add_members(&mut owner, space, 0, &[&recipient]).await;
         1

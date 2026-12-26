@@ -641,7 +641,9 @@ impl Endpoint {
                     return Ok(None);
                 };
                 if departure.reason == DepartureReason::AttachmentEnded
-                    && crate::newcomer::confirmation(ctx, space)? != crate::StateConfirmation::Confirmed {
+                    && crate::newcomer::confirmation(ctx, space)?
+                        != crate::StateConfirmation::Confirmed
+                {
                     return Err(rtk_types::Outcome::PolicyInputStale.into());
                 }
                 space::remove_device(ctx, space, departure.device).map(Some)

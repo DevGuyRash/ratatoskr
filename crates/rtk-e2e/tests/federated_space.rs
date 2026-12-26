@@ -412,12 +412,14 @@ async fn seated_with<C: rtk_sdk::Connector>(
 }
 
 async fn list_b(world: &World, bob: &sdk::Member) {
-    list_member(world.bobs(),bob).await;
+    list_member(world.bobs(), bob).await;
 }
 
 async fn list_member(broker: &common::TestBroker, bob: &sdk::Member) {
     let identity = bob.endpoint.identity().await.unwrap();
-    broker.running.kt_append(
+    broker
+        .running
+        .kt_append(
             rtk_kt::LookupIdentifier::Principal(bob.principal),
             rtk_kt::KtEntry {
                 principal: bob.principal,
