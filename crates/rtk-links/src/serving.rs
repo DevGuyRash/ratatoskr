@@ -417,6 +417,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             tx.put(gate_key(request.link), encode(&row.serving_gate())?)
                 .await?;
         }
+        begin_effect();
         tx.commit().await?;
         Ok(pages::response(
             200,
@@ -503,6 +504,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             .compute
             .submit(move || Signed::sign(crate::gateway::ReadPermit { request, at: now }, &key))?
             .await??;
+        begin_effect();
         tx.commit().await?;
         Ok(permit)
     }
@@ -914,12 +916,55 @@ pub(crate) fn gate_key(id: LinkId) -> DedupKey {
     key(b"ratatoskr.link.serving-gate/1", id)
 }
 
-/// Covers fact lookup, validation, storage and every hidden result with one response floor.
+tokio::task_local! {
+    // One request, including nested serving calls. No state passes to other tasks.
+    static EFFECT: std::cell::Cell<bool>;
+}
+
+/// Stop timing out the lookup before handing off a commit or a request that might
+/// consume a use. A late acknowledgement is never evidence of a missing link.
+pub fn begin_effect() {
+    let _ = EFFECT.try_with(|effect| effect.set(true));
+}
+
+/// Bound a single link lookup (§13.4, §13.9), starting before index lookup and actor
+/// startup. The binding owns response padding. Nested store calls share this deadline.
+/// Only wrap reads and serving calls that mark their first irreversible step.
+pub async fn lookup_until<T>(
+    deadline: tokio::time::Instant,
+    operation: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    if EFFECT.try_with(|_| ()).is_ok() {
+        return Some(operation.await);
+    }
+    EFFECT
+        .scope(std::cell::Cell::new(false), async {
+            tokio::pin!(operation);
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(deadline) => {
+                    if EFFECT.with(std::cell::Cell::get) {
+                        Some(operation.await)
+                    } else {
+                        None
+                    }
+                }
+                result = &mut operation => Some(result),
+            }
+        })
+        .await
+}
+
+/// A standalone store call owns the response boundary. A binding that started
+/// earlier holds the outer answer instead, including paths that never reach a store.
 pub(crate) async fn uniform<T>(
     operation: impl std::future::Future<Output = Result<T>>,
 ) -> Result<T> {
+    if EFFECT.try_with(|_| ()).is_ok() {
+        return operation.await;
+    }
     let release = tokio::time::Instant::now() + std::time::Duration::from_millis(25);
-    let result = operation.await;
+    let result = lookup_until(release, operation).await;
     tokio::time::sleep_until(release).await;
-    result
+    result.unwrap_or_else(|| Err(Error::hidden()))
 }

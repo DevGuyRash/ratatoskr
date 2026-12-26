@@ -440,6 +440,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         write(&mut tx, waiting_key(self.space), &waiting).await?;
         write(&mut tx, holder_key(exchange), &holder).await?;
         write(&mut tx, state_key(request.link), &state).await?;
+        crate::serving::begin_effect();
         tx.commit().await?;
         Ok(holder.answer())
     }
@@ -579,6 +580,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         write(&mut tx, row_key(id), &row).await?;
         tx.put(gate_key(id), encode(&row.serving_gate())?).await?;
         settle(&mut tx, self.space, exchange).await?;
+        crate::serving::begin_effect();
         tx.commit().await?;
         Ok(())
     }
@@ -607,6 +609,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         if holder.reply.is_none() {
             holder.reply = Some(answer.reply);
             write(&mut tx, holder_key(exchange), &holder).await?;
+            crate::serving::begin_effect();
             tx.commit().await?;
         }
         Ok(())
