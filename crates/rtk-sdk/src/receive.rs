@@ -2866,12 +2866,12 @@ fn take_opened(
                 )
                 && !matches!(record.policy.reporting(), crate::Reporting::Off)
             {
-                let body = crate::store::stored_body(&plaintext)?;
+                let body = crate::store::stored_body(plaintext)?;
                 ctx.tx.put_with_secret(
                     crate::reporting::EVIDENCE,
                     &seq_key(message.space, message.seq),
                     &body.reply_to,
-                    Some(&plaintext),
+                    Some(plaintext),
                 )?;
                 crate::burn::track_quote(ctx.tx, message, &body)?;
             }
