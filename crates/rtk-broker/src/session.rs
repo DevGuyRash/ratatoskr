@@ -63,6 +63,7 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | "endpoint.feeds"
                 | "burn.sync"
                 | crate::read_claim::READ_CLAIM
+                | crate::retention_policy::READ
                 | "retention.policy"
                 | "endpoint.evidence"
                 | crate::endpoint_evidence::EVIDENCE_GAP
@@ -70,6 +71,8 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | core_ops::DELIVER
                 | core_ops::RECEIPTS
                 | core_ops::DENIAL
+                | wire::ops::REPORTS_READ
+                | wire::ops::REPORTS_KEPT
                 | core_ops::CURSOR_READ
                 | core_ops::CURSOR_END
                 | wire::ops::SPACE_CREATE
@@ -198,6 +201,9 @@ pub(crate) fn broker_offer(
         .map(|def| def.capability_id())
         .chain(services)
         .collect();
+    if let Some(def) = rtk_types::capabilities::lookup(rtk_types::capabilities::WAKE_JOIN) {
+        ids.push(def.capability_id());
+    }
     if postgres && let Ok(id) = "store.postgres.fenced".parse() {
         ids.push(id);
     }
@@ -262,15 +268,17 @@ pub(crate) struct Session {
     nonces: Mutex<NonceWindow>,
     /// The subscriptions and the frames ready to send.
     pub(crate) outbox: tokio::sync::Mutex<Outbox>,
+    /// Reserve home capacity against all partner waits together (§15.2).
+    peer_slots: crate::lanes::PeerSlots,
     /// Places for questions to the homes of devices that this session adds.
     pub(crate) questions: tokio::sync::Semaphore,
     /// The session's bounded live channel. Whoever pumps deliveries holds this lock while it
     /// waits; subscribing needs only the outbox, so a waiting pump never blocks a resume.
     pub(crate) live: tokio::sync::Mutex<mpsc::Receiver<Live>>,
+    /// One scheduler shared by the HTTPS requests of this session (§5).
+    pub(crate) http_lanes: std::sync::OnceLock<crate::lanes::HttpLanes>,
     /// One coalesced notification slot: new catch-up work wakes every delivery consumer.
     pub(crate) delivery_changed: tokio::sync::watch::Sender<()>,
-    /// The spaces subscribed, for unsubscribing when the session ends.
-    subscribed: Mutex<BTreeSet<SpaceId>>,
     pub(crate) closer: Arc<Closer>,
     pub(crate) liveness: Arc<Liveness>,
 }
@@ -351,7 +359,7 @@ impl Sessions {
     }
 
     /// Step 2: answer a hello with a signed challenge.
-    pub(crate) fn hello<P, J>(
+    pub(crate) async fn hello<P, J>(
         &self,
         shared: &Shared<P, J>,
         hello: ClientHello,
@@ -360,8 +368,17 @@ impl Sessions {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
+        let durability = shared.journals.primary.primary_durability().await?;
+        let mut offer = shared.offer.clone();
+        offer
+            .ids
+            .retain(|id| id.as_str() != rtk_types::capabilities::STORE_E1);
+        if durability.supports_e1()
+            && let Some(def) = rtk_types::capabilities::lookup(rtk_types::capabilities::STORE_E1)
+        {
+            offer.ids.insert(def.capability_id());
+        }
         let now = shared.now();
-        let offer = shared.offer.clone();
         let selection = rtk_proto::negotiate(&offer, &hello.offer)?;
         let session = SessionId::from_bytes(random());
         let challenge = BrokerChallenge {
@@ -522,11 +539,15 @@ impl Sessions {
             expires,
             batch: AtomicU64::new(0),
             nonces: Mutex::new((BTreeSet::new(), HashSet::new())),
-            outbox: tokio::sync::Mutex::new(Outbox::new(tx.clone())),
+            outbox: tokio::sync::Mutex::new(Outbox::new(
+                tx.clone(),
+                &pending.challenge.statement.selection,
+            )),
+            peer_slots: Default::default(),
             questions: tokio::sync::Semaphore::new(crate::identity_admission::QUESTIONS),
             live: tokio::sync::Mutex::new(rx),
+            http_lanes: Default::default(),
             delivery_changed: tokio::sync::watch::channel(()).0,
-            subscribed: Mutex::new(BTreeSet::new()),
             closer: closer.clone(),
             liveness: liveness.clone(),
         });
@@ -545,7 +566,6 @@ impl Sessions {
             .await
             .map_err(BrokerError::refused)?;
         let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
-        live.retain(|_, s| s.expires > now && s.closer.reason().is_none());
         live.insert(session.id, session.clone());
         tracing::info!(device = %caller.device, "session established");
         Ok(session)
@@ -663,16 +683,17 @@ impl Sessions {
             probationary: AtomicBool::new(caller.probationary),
             origin,
             session_key: statement.device_key,
-            selection,
+            selection: selection.clone(),
             expires: certified_until(&presented, &verified, now)
                 .min(now.saturating_add(DurationMs::from_millis(shared.limits.session_ttl_ms))),
             batch: AtomicU64::new(0),
             nonces: Mutex::new((BTreeSet::new(), HashSet::new())),
-            outbox: tokio::sync::Mutex::new(Outbox::new(tx.clone())),
+            outbox: tokio::sync::Mutex::new(Outbox::new(tx.clone(), &selection)),
+            peer_slots: Default::default(),
             questions: tokio::sync::Semaphore::new(crate::identity_admission::QUESTIONS),
             live: tokio::sync::Mutex::new(rx),
+            http_lanes: Default::default(),
             delivery_changed: tokio::sync::watch::channel(()).0,
-            subscribed: Mutex::new(BTreeSet::new()),
             closer: closer.clone(),
             liveness: liveness.clone(),
         });
@@ -709,6 +730,19 @@ impl Sessions {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
+        // Explicit close, expiry and the WSS registration guard can race.
+        // Fence queued commands first. Only the owner of the registration
+        // releases the device claim and tells partners that it ended.
+        session.closer.close(Outcome::Failed);
+        if self
+            .live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&session.id)
+            .is_none()
+        {
+            return;
+        }
         if session.cluster_managed {
             let shared_task = shared.clone();
             let device = session.caller.device;
@@ -732,26 +766,11 @@ impl Sessions {
                 }
             });
         }
-        self.live
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&session.id);
         shared.hub.unregister(session.caller.device, session.id);
         if session.origin.is_none()
             && let Some(federation) = &shared.federation
         {
             federation.session_ended(session.caller.device, session.id);
-        }
-        let spaces =
-            std::mem::take(&mut *session.subscribed.lock().unwrap_or_else(|e| e.into_inner()));
-        for space in spaces {
-            let handle = handle(shared, space);
-            let id = session.id;
-            shared.tracker.spawn(async move {
-                handle
-                    .submit_wait(Command::Unsubscribe { session: id })
-                    .await;
-            });
         }
     }
 
@@ -765,17 +784,37 @@ impl Sessions {
         let Some(service) = &shared.enrollment else {
             return;
         };
-        let watch = async {
+        let every = |seconds| tokio::time::sleep(std::time::Duration::from_secs(seconds));
+        // Whom the authority revoked is asked from the beginning at every start: what was done
+        // about it already changes nothing, and what a stop cut off goes on.
+        let expulsions = async {
+            let mut revoked = 0;
+            let mut retries = VecDeque::new();
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                let live: Vec<_> = self
-                    .live
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .values()
-                    .cloned()
+                every(EXPULSIONS).await;
+                revoked = self
+                    .expel_revoked(&shared, service, revoked, &mut retries)
+                    .await;
+            }
+        };
+        // A declaration lapses, and an objection window ends, though nobody writes anything.
+        let journals = async {
+            loop {
+                every(JOURNALS).await;
+                let live = self.sessions();
+                let principals: std::collections::BTreeSet<_> = live
+                    .iter()
+                    .map(|session| session.caller.principal)
                     .collect();
-                for session in live {
+                for principal in principals {
+                    crate::identity::followed(&shared, principal).await;
+                }
+            }
+        };
+        let standing = async {
+            loop {
+                every(1).await;
+                for session in self.sessions() {
                     if session.ended(shared.now()).is_some() {
                         continue;
                     }
@@ -793,7 +832,61 @@ impl Sessions {
                 }
             }
         };
-        tokio::select! { () = shared.cancel.cancelled() => {}, () = watch => {} }
+        // The first two wait for journals, which may be slow or away. Nobody stays connected for that.
+        tokio::select! {
+            () = shared.cancel.cancelled() => {}
+            () = expulsions => {}
+            () = journals => {}
+            () = standing => {}
+        }
+    }
+
+    /// Put out whom the org's authority revoked since `from` (§4.7), and return from where to ask
+    /// next: whoever could not be put out now is met again.
+    async fn expel_revoked<P, J>(
+        &self,
+        shared: &Arc<Shared<P, J>>,
+        service: &Arc<dyn crate::DeviceCodeService>,
+        from: u64,
+        retries: &mut VecDeque<PrincipalId>,
+    ) -> u64
+    where
+        P: PrimaryStore + JournalApplier + Clone + 'static,
+        J: JournalStore + Clone + 'static,
+    {
+        let (next, principals) = match service.revoked(from).await {
+            Ok(answer) => answer,
+            Err(error) => {
+                tracing::debug!(outcome = %error.outcome(), "the organization's authority does not say now whom it revoked");
+                (from, vec![])
+            }
+        };
+        // Give new pages the first turn. Rotate at most eight old failures per round,
+        // even on a page read error. Snapshot the count before adding new failures.
+        let retry_count = retries.len().min(8);
+        let mut work = principals;
+        work.extend(retries.drain(..retry_count));
+        for principal in work {
+            let put_out = async {
+                match crate::identity::follow(shared, principal).await? {
+                    Some(expelled) => {
+                        crate::authority::expel(shared, self, principal, expelled).await
+                    }
+                    None => Ok(()),
+                }
+            };
+            // One that has to wait holds up nobody else.
+            if let Err(error) = put_out.await {
+                tracing::warn!(%principal, outcome = %error.outcome(), "a member whom the organization's authority revoked is put out in a later round");
+                retries.push_back(principal);
+            }
+        }
+        next
+    }
+
+    fn sessions(&self) -> Vec<Arc<Session>> {
+        let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        live.values().cloned().collect()
     }
 
     /// The live sessions of `principal`'s devices.
@@ -807,6 +900,11 @@ impl Sessions {
             .collect()
     }
 }
+
+/// After how many seconds each time [`Sessions::watch_authority`] asks whom the authority revoked, and
+/// has it read the journals of the principals that are connected.
+const EXPULSIONS: u64 = 5;
+const JOURNALS: u64 = 60;
 
 /// How long a session lasts that a device opened with a lapsed credential its identity authority
 /// has renewed in the log: enough to read the renewal from the principal's journal. Only its length
@@ -912,6 +1010,8 @@ where
             retry_after: DurationMs::from_millis(shared.rates.lookups.per_ms),
         });
     }
+    // Another device of the principal may have linked it, which the principal's journal says.
+    crate::identity::followed(shared, certificate.principal).await;
     match service
         .listing(certificate.principal, certificate.device)
         .await?
@@ -1086,8 +1186,85 @@ impl Session {
         ended(&self.closer, self.expires, now)
     }
 
-    /// Up to `max` frames ready to send: live items already received, then at most one store
-    /// page of catch-up work.
+    /// Subscribe to `space` after `after`, starting in catch-up.
+    pub(crate) async fn subscribe<P, J>(
+        &self,
+        shared: &Arc<Shared<P, J>>,
+        cursor: Cursor,
+    ) -> BrokerResult<()>
+    where
+        P: PrimaryStore + JournalApplier + Clone + 'static,
+        J: JournalStore + Clone + 'static,
+    {
+        // A device that was removed and added again subscribes anew.
+        let mut outbox = self.outbox.lock().await;
+        if outbox.follows(cursor.space) {
+            return Ok(());
+        }
+        // Refused before anything is subscribed, so a refusal leaves nothing to undo.
+        check_cursor(cursor.after)?;
+        // This future owns the subscription until the outbox takes it.
+        // Cancellation at any await drops it, including before the reply.
+        let subscriber = Arc::new(Subscriber {
+            closer: self.closer.clone(),
+            session: self.id,
+            tx: outbox.tx.clone(),
+            lagged: AtomicBool::new(true),
+        });
+        outbox
+            .subscribing
+            .retain(|_, pending| pending.strong_count() > 0);
+        // Do not replace the old recipient and replay cursor underneath
+        // a removal still awaiting handoff, including a deferred check.
+        if outbox.subscribing.contains_key(&cursor.space)
+            || outbox
+                .spaces
+                .get(&cursor.space)
+                .is_some_and(|sub| sub.pending() || outbox.in_flight(cursor.space))
+        {
+            return Err(crate::lanes::overloaded(&shared.limits));
+        }
+        outbox
+            .subscribing
+            .insert(cursor.space, Arc::downgrade(&subscriber));
+        drop(outbox);
+        let (reply, response) = oneshot::channel();
+        handle(shared, cursor.space).submit(
+            Command::Subscribe {
+                caller: self.caller.clone(),
+                after: cursor.after,
+                subscriber: Arc::downgrade(&subscriber),
+                reply,
+            },
+            DurationMs::from_millis(shared.limits.retry_after_ms),
+        )?;
+        let subscribed = response
+            .await
+            .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))??;
+        let start = Seq(subscribed.recipient.joined_at.0.saturating_sub(1)).max(cursor.after);
+        let mut outbox = self.outbox.lock().await;
+        outbox.subscribing.remove(&cursor.space);
+        outbox.spaces.insert(
+            cursor.space,
+            Sub {
+                recipient: subscribed.recipient,
+                delivered: start,
+                queued: CatchUp::Live,
+                retry: None,
+                subscriber: Some(subscriber),
+                catch_up: CatchUp::Notices {
+                    from: after(start),
+                    through: None,
+                },
+                burns: subscribed.burns,
+            },
+        );
+        self.delivery_changed.send_replace(());
+        Ok(())
+    }
+
+    /// Up to `max` frames ready to send, taking at most one completed catch-up page.
+    /// A pending store read never owns either delivery lock.
     pub(crate) async fn ready_frames<P, J>(
         &self,
         shared: &Arc<Shared<P, J>>,
@@ -1097,8 +1274,17 @@ impl Session {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
+        // Going idle after a handoff does not require a second standing read.
+        if self.live.lock().await.is_empty() && !self.delivery_pending().await {
+            return Ok(Vec::new());
+        }
         let recovery = shared.journals.mode() == crate::journal::ServingMode::FailClosed;
-        if let Err(error) = self.current(shared, recovery).await {
+        let standing = if rtk_env::failpoint!("broker.delivery_standing").is_err() {
+            Err(BrokerError::refused(Outcome::JournalUnavailable))
+        } else {
+            self.current(shared, recovery).await
+        };
+        if let Err(error) = standing {
             if matches!(
                 error.outcome(),
                 Outcome::JournalUnavailable | Outcome::Overloaded
@@ -1110,28 +1296,47 @@ impl Session {
             }
             return Err(error);
         }
-        let mut live = self.live.lock().await;
-        let mut outbox = self.outbox.lock().await;
-        outbox.fill(shared, &mut live, max).await
+        let mut changed = self.delivery_changed.subscribe();
+        {
+            let mut live = self.live.lock().await;
+            let mut outbox = self.outbox.lock().await;
+            let frames = outbox.fill(shared, &mut live, max, &self.delivery_changed)?;
+            if !frames.is_empty() || outbox.checking.is_empty() {
+                return Ok(frames);
+            }
+        }
+        // Usually the actor answers within this pump pass. Neither lock
+        // travels across the wait, and a slow decision gets only one tick.
+        let _ = tokio::time::timeout(DELIVERY_RETRY, changed.changed()).await;
+        self.outbox
+            .lock()
+            .await
+            .collect_check(shared.limits.retry_after_ms)
     }
 
     /// Whether something is still to be sent: catch-up work, or live frames that a page's byte
     /// limit or unavailable standing left buffered.
-    /// Whether the session is subscribed to `space` at this broker and was not seen to leave it.
-    pub(crate) async fn follows(&self, space: SpaceId) -> bool {
-        let outbox = self.outbox.lock().await;
-        outbox.spaces.get(&space).is_some_and(|sub| !sub.removed)
-    }
-
     pub(crate) async fn delivery_pending(&self) -> bool {
         let outbox = self.outbox.lock().await;
-        !outbox.ready.is_empty() || outbox.catching_up()
+        outbox.pending()
     }
 
     /// Wait for the next live item (cancellation-safe: nothing is taken from the channel unless
     /// it is returned).
     pub(crate) async fn next_live(&self) -> Option<Live> {
-        self.live.lock().await.recv().await
+        let mut live = self.live.lock().await;
+        // Another poll could have made work ready while we waited for the
+        // receiver. Recheck before freeing another bounded channel slot.
+        let outbox = self.outbox.lock().await;
+        if outbox.pending() {
+            return Some(Live::CatchUp);
+        }
+        let follows = !outbox.spaces.is_empty();
+        drop(outbox);
+        if follows {
+            rtk_env::failpoints::rendezvous("broker.subscriber_idle").await;
+        }
+        live.recv().await
     }
 
     /// Take in a live item [`Session::next_live`] returned.
@@ -1239,7 +1444,7 @@ enum CatchUp {
     /// Live: deliver items from the fan-out.
     Live,
     /// First pass: authority notices in the range, from `from`.
-    Notices { from: Seq },
+    Notices { from: Seq, through: Option<Seq> },
     /// Second pass: everything else in the range, from `from`; notices up to `noticed` were sent
     /// in the first pass.
     Items { from: Seq, noticed: Seq },
@@ -1250,10 +1455,30 @@ enum CatchUp {
 struct Sub {
     recipient: Recipient,
     delivered: Seq,
-    lagged: Arc<AtomicBool>,
+    subscriber: Option<Arc<Subscriber>>,
     catch_up: CatchUp,
-    removed: bool,
+    // A queued page can outlive its cursor advance, even across several
+    // byte-limited handoffs. Remember which pass produced its frames.
+    queued: CatchUp,
+    retry: Option<(tokio::time::Instant, std::time::Duration)>,
     burns: Arc<crate::hub::Burns>,
+}
+
+impl Sub {
+    fn wait(&mut self, delay_ms: u64) {
+        self.retry = Some((
+            tokio::time::Instant::now(),
+            std::time::Duration::from_millis(delay_ms).max(DELIVERY_RETRY),
+        ));
+    }
+
+    fn pending(&self) -> bool {
+        self.retry.is_some()
+            || self
+                .subscriber
+                .as_ref()
+                .is_some_and(|s| self.catch_up != CatchUp::Live || s.lagged.load(Ordering::Acquire))
+    }
 }
 
 /// A frame waiting to be sent, with the space-log item it carries (its space, position, and
@@ -1263,128 +1488,147 @@ struct Ready {
     item: Option<(SpaceId, Seq, u64)>,
 }
 
+/// One blocked read leaves a second slot for other spaces. Only the
+/// outbox advances the cursor, after collecting a successful page.
+const PAGE_READS: usize = 2;
+
+struct Page {
+    through: Seq,
+    frames: Vec<Ready>,
+    last: Option<Seq>,
+    removed_at: Option<Seq>,
+}
+
+/// One bounded handoff per space. Only a completed check can release
+/// its frames. Deferral discards them and starts again from the log.
+struct Checking {
+    started: tokio::time::Instant,
+    space: SpaceId,
+    frames: Vec<Ready>,
+    burns: Arc<crate::hub::Burns>,
+    result: oneshot::Receiver<BrokerResult<(u64, Vec<Release>)>>,
+}
+
+enum Release {
+    Keep,
+    Header,
+    Skip,
+}
+
 /// A session's delivery state.
 pub(crate) struct Outbox {
-    tx: mpsc::Sender<Live>,
+    joins: bool,
+    pub(crate) tx: mpsc::Sender<Live>,
     spaces: BTreeMap<SpaceId, Sub>,
+    subscribing: BTreeMap<SpaceId, std::sync::Weak<Subscriber>>,
+    checking: Vec<Checking>,
+    last_page: Option<SpaceId>,
+    reading: Vec<(SpaceId, oneshot::Receiver<BrokerResult<Page>>)>,
     ready: VecDeque<Ready>,
 }
 
+fn wake_joins(selection: &CapabilitySelection) -> bool {
+    selection
+        .ids
+        .iter()
+        .any(|id| id.as_str() == rtk_types::capabilities::WAKE_JOIN)
+}
+
 impl Outbox {
-    fn new(tx: mpsc::Sender<Live>) -> Self {
+    fn follows(&self, space: SpaceId) -> bool {
+        self.spaces
+            .get(&space)
+            .is_some_and(|sub| sub.subscriber.is_some())
+    }
+
+    fn in_flight(&self, space: SpaceId) -> bool {
+        self.reading.iter().any(|(id, _)| *id == space)
+            || self.checking.iter().any(|batch| batch.space == space)
+            || self
+                .ready
+                .iter()
+                .any(|entry| entry.item.is_some_and(|(id, ..)| id == space))
+    }
+
+    fn new(tx: mpsc::Sender<Live>, selection: &CapabilitySelection) -> Self {
         Self {
+            joins: wake_joins(selection),
             tx,
             spaces: BTreeMap::new(),
+            subscribing: BTreeMap::new(),
+            checking: Vec::new(),
+            last_page: None,
+            reading: Vec::new(),
             ready: VecDeque::new(),
         }
     }
 
-    /// Subscribe to `space` after `after`, starting in catch-up.
-    pub(crate) async fn subscribe<P, J>(
-        &mut self,
-        shared: &Arc<Shared<P, J>>,
-        session: &Session,
-        cursor: Cursor,
-    ) -> BrokerResult<()>
-    where
-        P: PrimaryStore + JournalApplier + Clone + 'static,
-        J: JournalStore + Clone + 'static,
-    {
-        // A device that was removed and added again subscribes anew.
-        if self
-            .spaces
-            .get(&cursor.space)
-            .is_some_and(|sub| !sub.removed)
-        {
-            return Ok(());
-        }
-        // Refused before anything is subscribed, so a refusal leaves nothing to undo.
-        check_cursor(cursor.after)?;
-        let lagged = Arc::new(AtomicBool::new(true));
-        let (reply, response) = oneshot::channel();
-        handle(shared, cursor.space).submit(
-            Command::Subscribe {
-                caller: session.caller.clone(),
-                after: cursor.after,
-                subscriber: Subscriber {
-                    session: session.id,
-                    tx: self.tx.clone(),
-                    lagged: lagged.clone(),
-                },
-                reply,
-            },
-            DurationMs::from_millis(shared.limits.retry_after_ms),
-        )?;
-        let subscribed = response
-            .await
-            .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))??;
-        session
-            .subscribed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(cursor.space);
-        let start = Seq(subscribed.recipient.joined_at.0.saturating_sub(1)).max(cursor.after);
-        self.spaces.insert(
-            cursor.space,
-            Sub {
-                recipient: subscribed.recipient,
-                delivered: start,
-                lagged,
-                catch_up: CatchUp::Notices { from: after(start) },
-                removed: false,
-                burns: subscribed.burns,
-            },
-        );
-        session.delivery_changed.send_replace(());
-        Ok(())
-    }
-
-    /// Whether any subscription still has catch-up work.
-    fn catching_up(&self) -> bool {
-        self.spaces.values().any(|sub| {
-            !sub.removed && (sub.catch_up != CatchUp::Live || sub.lagged.load(Ordering::Acquire))
-        })
+    /// Buffered work must stay within the outbox budget even during standing failures.
+    fn pending(&self) -> bool {
+        !self.ready.is_empty()
+            || !self.checking.is_empty()
+            || self.spaces.values().any(Sub::pending)
     }
 
     /// Take in one live item or frame.
     fn absorb(&mut self, live: Live) {
         match live {
+            Live::CatchUp => {}
             Live::Frame(frame) => self.ready.push_back(Ready { frame, item: None }),
             Live::Item(item) => {
                 let Some(sub) = self.spaces.get_mut(&item.space) else {
                     return;
                 };
-                if sub.removed || sub.catch_up != CatchUp::Live || item.seq <= sub.delivered {
+                let Some(subscriber) = &sub.subscriber else {
+                    return;
+                };
+                if item.seq <= sub.delivered {
                     return;
                 }
-                if item.seq != after(sub.delivered) {
-                    // A gap: read it from the store, live delivery resumes after.
-                    sub.catch_up = CatchUp::Items {
+                if self.checking.iter().any(|batch| batch.space == item.space) {
+                    subscriber.lagged.store(true, Ordering::Release);
+                    return;
+                }
+                if sub.catch_up != CatchUp::Live {
+                    // Fan-out is already armed during Tail. Its snapshot
+                    // may predate this item, so read again before going live.
+                    if sub.catch_up == CatchUp::Tail {
+                        subscriber.lagged.store(true, Ordering::Release);
+                    }
+                    return;
+                }
+                let Some(Ok(frame)) = (item.seq == after(sub.delivered))
+                    .then(|| item.frame_for(sub.recipient, self.joins))
+                else {
+                    // A gap or unusable frame: read it from the store, live delivery resumes after.
+                    sub.catch_up = CatchUp::Notices {
                         from: after(sub.delivered),
-                        noticed: sub.delivered,
+                        through: None,
                     };
                     return;
-                }
-                if let Some(frame) = item.frame_for(sub.recipient) {
+                };
+                if let Some(frame) = frame {
+                    sub.queued = CatchUp::Live;
                     self.ready.push_back(Ready {
-                        frame: frame.clone(),
+                        frame,
                         item: Some((item.space, item.seq, item.burns)),
                     });
                 }
                 sub.delivered = item.seq;
                 if removes(&item.record, sub.recipient.device) {
-                    sub.removed = true;
+                    sub.subscriber = None;
                 }
             }
         }
     }
 
-    /// Up to `max` frames ready to send, doing at most one store page of catch-up work.
-    async fn fill<P, J>(
+    /// Drain live items and accept at most one completed catch-up page before handoff.
+    fn fill<P, J>(
         &mut self,
         shared: &Arc<Shared<P, J>>,
         live: &mut mpsc::Receiver<Live>,
         max: usize,
+        changed: &tokio::sync::watch::Sender<()>,
     ) -> BrokerResult<Vec<Frame>>
     where
         P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -1395,106 +1639,363 @@ impl Outbox {
         if shared.journals.mode() == crate::journal::ServingMode::FailClosed {
             while live.try_recv().is_ok() {}
         }
+        // A byte-limited batch can leave part of a blocked space's page
+        // queued. Do not charge those frames against the other space's page.
+        let held = self
+            .ready
+            .iter()
+            .filter(|entry| {
+                entry
+                    .item
+                    .is_some_and(|(space, ..)| self.checking.iter().any(|b| b.space == space))
+            })
+            .count();
+        let limit = max.saturating_add(held);
+        let room = self.ready.len() < limit;
         while shared.journals.mode() != crate::journal::ServingMode::FailClosed
-            && self.ready.len() < max
+            && self.ready.len() < limit
         {
             match live.try_recv() {
                 Ok(live) => self.absorb(live),
                 Err(_) => break,
             }
         }
-        if self.ready.len() < max {
-            let space = self
-                .spaces
-                .iter()
-                .find(|(_, sub)| {
-                    !sub.removed
-                        && (sub.catch_up != CatchUp::Live || sub.lagged.load(Ordering::Acquire))
-                })
-                .map(|(space, _)| *space);
-            if let Some(space) = space {
-                self.catch_up_page(shared, space).await?;
-            }
+        // Alternate even under a continuous stream of live items. At most
+        // one extra page can enter the ready queue before it drains.
+        if room {
+            self.collect_page(shared.limits.retry_after_ms)?;
+            self.start_pages(shared, changed);
         }
-        // At most `max` frames and, past the first, a response body's worth of bytes; never a
-        // frame of an item burned since its content was produced.
+        let checked = self.collect_check(shared.limits.retry_after_ms)?;
+        if !checked.is_empty() {
+            return Ok(checked);
+        }
+        // Keep room for a second space even with a one-frame page limit.
+        // A slow space cannot accumulate a second batch behind the first.
         let budget = shared.limits.max_body_bytes;
-        let mut size = 0usize;
-        let mut count = 0;
-        let mut checks: BTreeMap<SpaceId, Vec<(usize, Seq)>> = BTreeMap::new();
-        let mut allowed = Vec::new();
-        for ready in self.ready.iter().take(max) {
-            if count > 0 && size.saturating_add(ready.frame.body.len()) > budget {
-                break;
+        while let Some(first) = self.ready.iter().position(|entry| {
+            entry
+                .item
+                .is_none_or(|(space, ..)| !self.checking.iter().any(|b| b.space == space))
+        }) {
+            // Already authorized replies need no free decision slot.
+            let full = self.checking.len() == PAGE_READS;
+            let first = if full {
+                self.ready
+                    .iter()
+                    .position(|entry| entry.item.is_none())
+                    .unwrap_or(first)
+            } else {
+                first
+            };
+            let Some((space, ..)) = self.ready[first].item else {
+                return Ok(self
+                    .ready
+                    .remove(first)
+                    .into_iter()
+                    .map(|ready| ready.frame)
+                    .collect());
+            };
+            if full {
+                // A silent actor may not even return a retryable error.
+                // Only yield under contention, after a full retry interval.
+                let interval = std::time::Duration::from_millis(shared.limits.retry_after_ms);
+                if self.checking[0].started.elapsed() < interval.max(DELIVERY_RETRY) {
+                    break;
+                }
+                let stalled = self.checking.remove(0);
+                self.defer(stalled, shared.limits.retry_after_ms)?;
+                // Discarding that space's queued suffix can change indices.
+                continue;
             }
-            allowed.push(true);
-            if let Some((space, seq, then)) = ready.item
-                && let Some(sub) = self.spaces.get(&space)
+            let sub = self
+                .spaces
+                .get(&space)
+                .ok_or(BrokerError::Failed("missing subscription"))?;
+            let mut size = 0usize;
+            let mut frames = Vec::new();
+            let mut seqs = Vec::new();
+            while frames.len() < max
+                && let Some(entry) = self.ready.get(first)
+                && let Some((id, seq, then)) = entry.item
+                && id == space
             {
-                if sub.burns.since(then, seq) == crate::hub::Burned::Yes {
-                    allowed[count] = false;
-                } else {
-                    checks.entry(space).or_default().push((count, seq));
+                size = size.saturating_add(entry.frame.body.len());
+                if !frames.is_empty() && size > budget {
+                    break;
+                }
+                let Some(frame) = self.ready.remove(first) else {
+                    break;
+                };
+                if sub.burns.since(then, seq) != crate::hub::Burned::Yes {
+                    seqs.push(seq);
+                    frames.push(frame);
                 }
             }
-            size = size.saturating_add(ready.frame.body.len());
-            count += 1;
-        }
-        for (space, checks) in checks {
-            if shared.journals.mode() == crate::journal::ServingMode::FailClosed {
-                let requested = checks.iter().map(|(_, seq)| *seq).collect();
-                let burns = shared.journals.journaled_burns(space, &requested).await?;
-                for (index, seq) in checks {
-                    allowed[index] = !burns.contains(&seq);
-                }
-            } else if let Some(sub) = self.spaces.get(&space) {
-                let seqs = checks.iter().map(|(_, seq)| *seq).collect();
-                let decisions = delivery_allowed(shared, space, seqs, sub.recipient).await?;
-                for ((index, _), decision) in checks.into_iter().zip(decisions) {
-                    allowed[index] = decision;
-                }
+            if frames.is_empty() {
+                continue;
             }
+            let burns = sub.burns.clone();
+            let recipient = sub.recipient;
+            let (mut tx, result) = oneshot::channel();
+            self.checking.push(Checking {
+                started: tokio::time::Instant::now(),
+                space,
+                frames,
+                burns: burns.clone(),
+                result,
+            });
+            let owner = shared.clone();
+            let notify = changed.clone();
+            shared.tracker.spawn(async move {
+                tokio::select! {
+                    () = tx.closed() => {}
+                    () = owner.cancel.cancelled() => {}
+                    result = Self::decide(&owner, space, seqs, recipient, &burns) => {
+                        let _ = tx.send(result);
+                        notify.send_replace(());
+                    }
+                }
+            });
         }
-        // Keep the entire page queued if any decision failed; no frame is lost on retry.
-        Ok(self
-            .ready
-            .drain(..count)
-            .zip(allowed)
-            .filter_map(|(ready, allowed)| allowed.then_some(ready.frame))
-            .collect())
+        Ok(Vec::new())
     }
 
-    async fn catch_up_page<P, J>(
-        &mut self,
+    async fn decide<P, J>(
         shared: &Arc<Shared<P, J>>,
         space: SpaceId,
-    ) -> BrokerResult<()>
+        seqs: Vec<Seq>,
+        recipient: Recipient,
+        burns: &crate::hub::Burns,
+    ) -> BrokerResult<(u64, Vec<Release>)>
+    where
+        P: PrimaryStore + JournalApplier + Clone + 'static,
+        J: JournalStore + Clone + 'static,
+    {
+        let version = burns.count();
+        let result = if shared.journals.mode() == crate::journal::ServingMode::FailClosed {
+            let requested = seqs.iter().copied().collect();
+            shared
+                .journals
+                .journaled_burns(space, &requested)
+                .await
+                .map(|hidden| {
+                    seqs.iter()
+                        .map(|seq| {
+                            if hidden.contains(seq) {
+                                Release::Skip
+                            } else {
+                                Release::Keep
+                            }
+                        })
+                        .collect()
+                })
+        } else {
+            delivery_allowed(shared, space, seqs, recipient)
+                .await
+                .map(|classes| {
+                    classes
+                        .into_iter()
+                        .map(|class| match class {
+                            ViewClass::Skip => Release::Skip,
+                            ViewClass::Header => Release::Header,
+                            _ => Release::Keep,
+                        })
+                        .collect()
+                })
+        };
+        result.map(|decisions| (version, decisions))
+    }
+
+    // Give back both the check slot and all frame storage. Re-read only
+    // the unsent suffix, in the same pass, after the requested delay.
+    fn defer(&mut self, batch: Checking, delay_ms: u64) -> BrokerResult<()> {
+        let space = batch.space;
+        let Some((_, from, _)) = batch.frames.first().and_then(|frame| frame.item) else {
+            return Err(BrokerError::Failed("empty delivery check"));
+        };
+        let sub = self
+            .spaces
+            .get_mut(&space)
+            .ok_or(BrokerError::Failed("missing subscription"))?;
+        self.ready
+            .retain(|entry| entry.item.is_none_or(|(id, ..)| id != space));
+        sub.catch_up = match sub.queued {
+            CatchUp::Notices { through, .. } => CatchUp::Notices { from, through },
+            CatchUp::Items { noticed, .. } => CatchUp::Items { from, noticed },
+            CatchUp::Live | CatchUp::Tail => {
+                sub.delivered = Seq(from.0.saturating_sub(1));
+                CatchUp::Notices {
+                    from,
+                    through: None,
+                }
+            }
+        };
+        if let Some(subscriber) = &sub.subscriber {
+            subscriber.lagged.store(true, Ordering::Release);
+        }
+        sub.wait(delay_ms);
+        Ok(())
+    }
+
+    fn collect_check(&mut self, retry_ms: u64) -> BrokerResult<Vec<Frame>> {
+        use oneshot::error::TryRecvError;
+        for i in 0..self.checking.len() {
+            let result = match self.checking[i].result.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => continue,
+                Err(TryRecvError::Closed) => return Err(BrokerError::Failed("delivery task")),
+            };
+            let batch = self.checking.remove(i);
+            let (version, mut decisions) = match result {
+                Ok(result) => result,
+                Err(error) if passes(&error) => {
+                    self.defer(batch, retry_delay(error, retry_ms))?;
+                    return Ok(Vec::new());
+                }
+                Err(error) => {
+                    for frame in batch.frames.into_iter().rev() {
+                        self.ready.push_front(frame);
+                    }
+                    return Err(error);
+                }
+            };
+            // A completed decision may wait behind another poll. Recheck
+            // intervening burns, preserving the prefix on a history miss.
+            let mut stale = false;
+            for (frame, decision) in batch.frames.iter().zip(&mut decisions) {
+                if let Some((_, seq, _)) = frame.item {
+                    match batch.burns.since(version, seq) {
+                        crate::hub::Burned::No => {}
+                        crate::hub::Burned::Yes => *decision = Release::Skip,
+                        crate::hub::Burned::Unknown => stale = true,
+                    }
+                }
+            }
+            if stale {
+                for frame in batch.frames.into_iter().rev() {
+                    self.ready.push_front(frame);
+                }
+                return Ok(Vec::new());
+            }
+            let mut frames = Vec::new();
+            for (ready, decision) in batch.frames.into_iter().zip(decisions) {
+                match decision {
+                    Release::Skip => {}
+                    Release::Keep => frames.push(ready.frame),
+                    Release::Header => {
+                        let mut delivery = if ready.frame.is::<rtk_proto::JoinedDelivery>() {
+                            ready.frame.open::<rtk_proto::JoinedDelivery>()?.delivery
+                        } else {
+                            ready.frame.open::<rtk_proto::Deliver>()?
+                        };
+                        delivery.mls.clear();
+                        frames.push(Frame::wrap(ready.frame.corr, &delivery)?);
+                    }
+                }
+            }
+            return Ok(frames);
+        }
+        Ok(Vec::new())
+    }
+
+    fn start_pages<P, J>(
+        &mut self,
+        shared: &Arc<Shared<P, J>>,
+        changed: &tokio::sync::watch::Sender<()>,
+    ) where
+        P: PrimaryStore + JournalApplier + Clone + 'static,
+        J: JournalStore + Clone + 'static,
+    {
+        use std::ops::Bound::{Excluded, Unbounded};
+        while self.reading.len() < PAGE_READS {
+            let start = self.last_page.map_or(Unbounded, Excluded);
+            let next = self
+                .spaces
+                .range((start, Unbounded))
+                .chain(self.spaces.iter())
+                .take(self.spaces.len())
+                .find(|(space, sub)| {
+                    sub.pending()
+                        && sub
+                            .retry
+                            .is_none_or(|(start, delay)| start.elapsed() >= delay)
+                        && !self.in_flight(**space)
+                })
+                .map(|(&space, _)| space);
+            let Some(space) = next else { break };
+            self.last_page = Some(space);
+            let Some(sub) = self.spaces.get_mut(&space) else {
+                break;
+            };
+            let from = match sub.catch_up {
+                CatchUp::Live => {
+                    let from = after(sub.delivered);
+                    sub.catch_up = CatchUp::Notices {
+                        from,
+                        through: None,
+                    };
+                    from
+                }
+                CatchUp::Notices { from, .. } | CatchUp::Items { from, .. } => from,
+                CatchUp::Tail => after(sub.delivered),
+            };
+            let phase = sub.catch_up;
+            let recipient = sub.recipient;
+            let burns = sub.burns.count();
+            let joins = self.joins;
+            let (mut tx, rx) = oneshot::channel();
+            self.reading.push((space, rx));
+            let owner = shared.clone();
+            let notify = changed.clone();
+            shared.tracker.spawn(async move {
+                // The session owns the receiver. Drop the read on disconnect
+                // or broker shutdown, without retaining the session itself.
+                tokio::select! {
+                    () = tx.closed() => {}
+                    () = owner.cancel.cancelled() => {}
+                    result = Self::read_page(&owner, space, phase, from, recipient, burns, joins) => {
+                        let _ = tx.send(result);
+                        notify.send_replace(());
+                    }
+                }
+            });
+        }
+    }
+
+    async fn read_page<P, J>(
+        shared: &Arc<Shared<P, J>>,
+        space: SpaceId,
+        phase: CatchUp,
+        from: Seq,
+        recipient: Recipient,
+        burns: u64,
+        joins: bool,
+    ) -> BrokerResult<Page>
     where
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
         let page = shared.limits.catch_up_page;
-        let Some(sub) = self.spaces.get_mut(&space) else {
-            return Ok(());
+        // Both passes cover the same finite prefix. A busy writer cannot
+        // keep advancing the goal of the notice sweep (§15.2).
+        let through = match phase {
+            CatchUp::Notices { through: None, .. } => {
+                log_head(&shared.journals.primary, space).await?
+            }
+            CatchUp::Notices {
+                through: Some(end), ..
+            }
+            | CatchUp::Items { noticed: end, .. } => end,
+            CatchUp::Tail | CatchUp::Live => Seq(u64::MAX),
         };
-        if sub.catch_up == CatchUp::Live {
-            // The fan-out found this subscription's channel full: catch up from the store.
-            sub.catch_up = CatchUp::Notices {
-                from: after(sub.delivered),
-            };
-        }
-        let from = match sub.catch_up {
-            CatchUp::Notices { from } | CatchUp::Items { from, .. } => from,
-            CatchUp::Tail => after(sub.delivered),
-            CatchUp::Live => return Ok(()),
-        };
-        // The burn count before the read: a burn decided after it is caught at send time.
-        let burns = sub.burns.count();
-        let items = shared
+        rtk_env::failpoints::rendezvous("broker.before_catch_up_page").await;
+        let mut items = shared
             .journals
             .primary
             .read_space_from(space, from, page)
             .await?;
+        items.retain(|item| item.seq <= through);
         let mut records = Vec::with_capacity(items.len());
         for item in &items {
             records.push((
@@ -1504,18 +2005,17 @@ impl Outbox {
             ));
         }
         let last = items.last().map(|item| item.seq);
-        let recipient = sub.recipient;
-        let phase = sub.catch_up;
         let mut wanted: Vec<(Seq, rtk_types::Generation, LogRecord, ViewClass)> = records
             .into_iter()
             .filter_map(|(seq, generation, record)| {
                 let authority = matches!(&record, LogRecord::Notice(n) if n.notice.is_authority());
                 let take = match phase {
                     CatchUp::Notices { .. } => authority,
-                    CatchUp::Items { noticed, .. } => !(authority && seq <= noticed),
-                    CatchUp::Tail | CatchUp::Live => true,
+                    CatchUp::Items { .. } => !authority,
+                    // A nonempty tail starts another two-pass interval.
+                    CatchUp::Tail | CatchUp::Live => false,
                 };
-                let class = classify(&record, seq, recipient);
+                let class = classify(&record, seq, recipient).negotiated(joins);
                 (take && class != ViewClass::Skip).then_some((seq, generation, record, class))
             })
             .collect();
@@ -1547,35 +2047,103 @@ impl Outbox {
             })
             .await?
         };
+        if !frames.is_empty() {
+            rtk_env::failpoints::rendezvous("broker.content_snapshot").await;
+        }
+        Ok(Page {
+            through,
+            frames,
+            last,
+            removed_at,
+        })
+    }
+
+    fn collect_page(&mut self, retry_ms: u64) -> BrokerResult<()> {
+        use oneshot::error::TryRecvError;
+        // Oldest completed read first, so a busy space never wins just
+        // because its identifier sorts before the other subscriptions.
+        let completed = self
+            .reading
+            .iter_mut()
+            .enumerate()
+            .find_map(|(i, (_, rx))| {
+                let result = match rx.try_recv() {
+                    Ok(result) => result,
+                    Err(TryRecvError::Empty) => return None,
+                    Err(TryRecvError::Closed) => Err(BrokerError::Failed("catch-up page task")),
+                };
+                Some((i, result))
+            });
+        let Some((i, result)) = completed else {
+            return Ok(());
+        };
+        let (space, _) = self.reading.remove(i);
         let Some(sub) = self.spaces.get_mut(&space) else {
             return Ok(());
         };
-        self.ready.extend(frames);
-        match (phase, last) {
-            (CatchUp::Notices { .. }, Some(last)) => {
-                sub.catch_up = CatchUp::Notices { from: after(last) };
+        let Page {
+            through,
+            frames,
+            last,
+            removed_at,
+        } = match result {
+            Err(error) if passes(&error) => {
+                sub.wait(retry_delay(error, retry_ms));
+                return Ok(());
             }
-            (CatchUp::Notices { .. }, None) => {
-                sub.catch_up = CatchUp::Items {
-                    from: after(sub.delivered),
-                    noticed: Seq(from.0.saturating_sub(1)),
+            other => other?,
+        };
+        if !frames.is_empty() {
+            sub.queued = match sub.catch_up {
+                CatchUp::Notices { from, .. } => CatchUp::Notices {
+                    from,
+                    through: Some(through),
+                },
+                phase => phase,
+            };
+        }
+        // A removal may already have detached the subscriber before
+        // its handoff failed. Keep replaying up to that same removal.
+        if sub.subscriber.is_some() || removed_at.is_some() {
+            sub.retry = None;
+        }
+        self.ready.extend(frames);
+        match (sub.catch_up, last) {
+            (CatchUp::Notices { .. }, Some(last)) if last < through => {
+                sub.catch_up = CatchUp::Notices {
+                    from: after(last),
+                    through: Some(through),
                 };
             }
-            (CatchUp::Items { noticed, .. }, Some(last)) => {
+            (CatchUp::Notices { .. }, _) => {
+                sub.catch_up = CatchUp::Items {
+                    from: after(sub.delivered),
+                    noticed: through,
+                };
+            }
+            (CatchUp::Items { .. }, Some(last)) if last < through => {
                 sub.delivered = sub.delivered.max(last);
                 sub.catch_up = CatchUp::Items {
                     from: after(last),
-                    noticed,
+                    noticed: through,
                 };
             }
-            (CatchUp::Items { .. }, None) => {
-                // Caught up: re-arm the live fan-out, then read once more to the head so an item
-                // committed before re-arming is not missed.
-                sub.lagged.store(false, Ordering::Release);
+            (CatchUp::Items { .. }, _) => {
+                sub.delivered = sub.delivered.max(through);
+                // Re-arm before looking for commits beyond this interval.
+                if let Some(subscriber) = &sub.subscriber {
+                    subscriber.lagged.store(false, Ordering::Release);
+                }
                 sub.catch_up = CatchUp::Tail;
             }
-            (CatchUp::Tail, Some(last)) => {
-                sub.delivered = sub.delivered.max(last);
+            (CatchUp::Tail, Some(_)) => {
+                if let Some(subscriber) = &sub.subscriber {
+                    subscriber.lagged.store(true, Ordering::Release);
+                }
+                sub.catch_up = CatchUp::Notices {
+                    from: after(sub.delivered),
+                    through: None,
+                };
             }
             (CatchUp::Tail, None) | (CatchUp::Live, _) => {
                 sub.catch_up = CatchUp::Live;
@@ -1584,7 +2152,7 @@ impl Outbox {
         if let Some(seq) = removed_at
             && seq <= sub.delivered
         {
-            sub.removed = true;
+            sub.subscriber = None;
         }
         Ok(())
     }
@@ -1648,18 +2216,37 @@ where
         true => BrokerError::refused(reason),
         false => unanswered(),
     };
-    let mut held = Held {
-        abroad: matches!(
-            (frame.cap.as_str(), frame.op.as_str()),
-            (
-                caps::SIGNATURE_BINDING,
-                core_ops::SESSION_RESUME | core_ops::RECEIPTS
-            ) | (AUTHORITY_CAP, wire::ops::IDENTITY_LOG)
-        ),
-        refused: false,
-    };
+    // Session validation is independent of the identifier.
+    let current = session.current(shared, read).await;
     let started = tokio::time::Instant::now();
-    let result = if let Err(error) = session.current(shared, read).await {
+    let partners =
+        session.origin.is_none() && shared.federation.as_ref().is_some_and(|f| f.has_partners());
+    let mut held = Held {
+        abroad: partners
+            && matches!(
+                (frame.cap.as_str(), frame.op.as_str()),
+                (
+                    caps::SIGNATURE_BINDING,
+                    core_ops::SESSION_RESUME | core_ops::RECEIPTS
+                ) | (AUTHORITY_CAP, wire::ops::IDENTITY_LOG)
+            ),
+        refused: false,
+        batches: 1,
+        local_deadline: started + LOOKUP_ROUND,
+    };
+    // No timer may abandon a write or a subscription. Cursor reads bound the
+    // local membership lookup separately so a large authorized page can finish.
+    let lookup = only_asks(frame.cap.as_str(), &frame.op) && spaces_of(&frame).is_some();
+    let cursor = frame.is::<CursorRead>();
+    // A cold actor may need to replay its journal before it can answer.
+    // Give local reads a full lookup round and hold misses for that same window.
+    let local_window = if lookup || frame.is::<SessionResume>() {
+        LOOKUP_ROUND
+    } else {
+        NOT_FOUND_FLOOR
+    };
+    let budget = if partners { PEER_FLOOR } else { local_window };
+    let result = if let Err(error) = current {
         Err(error)
     } else if shared.journals.mode() == crate::journal::ServingMode::FailClosed && !read {
         // Fail-closed (§19 step 3): cursor reads only. Nothing is dispatched, admitted,
@@ -1673,6 +2260,9 @@ where
             // Give a completed self-revocation its acknowledgment before reporting closure.
             biased;
             result = dispatch_inner(shared, sessions, router, session, frame, &mut held) => result,
+            () = tokio::time::sleep_until(started + budget), if lookup && (partners || !cursor) => {
+                Err(BrokerError::refused(Outcome::TargetUnavailable))
+            }
             () = session.closer.closed() => {
                 Err(interrupted(session.closer.reason().unwrap_or(Outcome::Failed)))
             }
@@ -1689,38 +2279,39 @@ where
         // It was not begun because the session had ended. That is no word about the message.
         return closed(outcome.clone());
     }
-    let abroad = held.abroad
-        && session.origin.is_none()
-        && shared.federation.as_ref().is_some_and(|f| f.has_partners());
-    // The uniform not-found also takes uniform time (§13.9): an identifier that does not
-    // exist, one that is private, and one the caller may not see are answered alike.
-    let elapsed = started.elapsed();
-    let floor = match elapsed < crate::federation::LOCATE_WAIT {
-        true => PEER_FLOOR,
-        // A peer that said nothing was waited for.
-        false => PEER_FLOOR + crate::federation::LOCATE_WAIT,
-    };
-    let deadline = match &result {
-        Err(error) if abroad => refusal_floor(error, elapsed.max(floor)),
-        Err(error) => refusal_floor(error, elapsed),
-        // What a peer refused is as good as refused here.
-        Ok(_) if abroad && held.refused => Some(elapsed.max(floor)),
-        Ok(frames) if abroad => frames
-            .iter()
-            .filter_map(|frame| frame.open::<Refused>().ok())
-            .find_map(|Refused { outcome }| {
-                refusal_floor(&BrokerError::refused(outcome), elapsed.max(floor))
+    // The request shape fixes the release before any verdict. A mixed
+    // resume's retry response must hide its refused cursors too.
+    let window = if partners && held.abroad {
+        PEER_FLOOR
+    } else {
+        local_window
+    } * held.batches;
+    let hidden = held.refused
+        || match &result {
+            Err(error) => refusal_floor(error, window).is_some(),
+            Ok(frames) => frames.iter().any(|frame| {
+                frame.open::<Refused>().is_ok_and(|answer| {
+                    refusal_floor(&BrokerError::refused(answer.outcome), window).is_some()
+                })
             }),
-        Ok(_) => None,
-    };
-    if let Some(deadline) = deadline {
-        hold_refusal(started + deadline).await;
+        };
+    // Refuse missing and private spaces alike while a peer is saturated.
+    let saturated = partners && held.abroad && session.peer_slots.full();
+    if hidden || (saturated && matches!(&result, Err(BrokerError::Overloaded { .. }))) {
+        hold_refusal(started + window).await;
     }
     let mut frames = match result {
         Ok(frames) => frames,
         Err(error) => vec![refusal(&error)],
     };
     for response in &mut frames {
+        if saturated
+            && response
+                .open::<Refused>()
+                .is_ok_and(|f| f.outcome == Outcome::NotFound)
+        {
+            *response = refusal(&crate::lanes::overloaded(&shared.limits));
+        }
         response.corr = corr;
     }
     frames
@@ -1731,17 +2322,19 @@ where
 /// peer is away that answer is `target-unavailable` ([`unless_elsewhere`]).
 pub(crate) const NOT_FOUND_FLOOR: std::time::Duration = std::time::Duration::from_millis(25);
 
-/// The same for a request about a space, or somebody's journal, where this broker has partners. Such a
-/// space may be at one of them, and then the answer takes up to three round trips: to find it, to ask,
-/// and to hear that every partner answers ([`all_peers_answer`]). This covers partners up to about
-/// 90 ms there and back, as across an ocean.
-const PEER_FLOOR: std::time::Duration = std::time::Duration::from_millis(300);
+/// One round each for location, a read and confirmation of a miss. Use
+/// the same budget for a cache hit, a local space and a peer that stays silent.
+const LOOKUP_ROUND: std::time::Duration = std::time::Duration::from_millis(250);
+const PEER_FLOOR: std::time::Duration = std::time::Duration::from_millis(800);
 
 /// Spaces one resume asks for at once.
 const RESUMES: usize = 32;
 
 /// What the time of an answer must not tell (§13.9).
 struct Held {
+    local_deadline: tokio::time::Instant,
+    /// The number of bounded groups the client asked for, including local spaces.
+    batches: u32,
     /// Whether the request may take a question to a peer.
     abroad: bool,
     /// Whether some of what was asked was refused, although the answer does not say so.
@@ -1763,12 +2356,15 @@ pub fn refusal_floor(
 /// How long after its floor a refusal leaves: longer than a Tokio timer runs late (under 2 ms).
 const REFUSAL_ALIGNMENT: std::time::Duration = std::time::Duration::from_millis(3);
 
-/// The threads that refusals sleep on. They are apart from the workers that verify signatures, so
-/// that nobody holds those up by asking for what does not exist.
+// Reserve a queue slot through completion, even if the connection goes away.
+// Excess waiters stay on their bounded connection tasks, never on a second timer.
+const HOLD_CAPACITY: usize = 64;
+static HOLD_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(HOLD_CAPACITY);
+// Separate from the workers verifying signatures.
 static REFUSAL_HOLD: std::sync::LazyLock<Option<rtk_crypto::ComputePool>> =
     std::sync::LazyLock::new(|| {
         let threads = std::num::NonZeroUsize::new(8)?;
-        let waiting = std::num::NonZeroUsize::new(64)?;
+        let waiting = std::num::NonZeroUsize::new(HOLD_CAPACITY)?;
         rtk_crypto::ComputePool::new(threads, waiting).ok()
     });
 
@@ -1777,16 +2373,21 @@ static REFUSAL_HOLD: std::sync::LazyLock<Option<rtk_crypto::ComputePool>> =
 /// A Tokio timer alone does not hide the work before it. The runtime parks for whole
 /// milliseconds counted from when it went idle, so the timer fires at the sub-millisecond phase
 /// at which the lookup ended: loading an unknown space and asking the actor of a private one
-/// stay apart. The last stretch therefore sleeps on a thread, to the exact instant. With more
-/// refusals at once than those threads take, the rest leave by the timer.
+/// stay apart. The last stretch therefore sleeps on a thread, to the exact instant.
+/// Only a failure of the thread pool needs the runtime timer as a fallback.
 pub async fn hold_refusal(floor: tokio::time::Instant) {
     tokio::time::sleep_until(floor).await;
     let release = floor + REFUSAL_ALIGNMENT;
+    if release <= tokio::time::Instant::now() {
+        return;
+    }
+    let slot = HOLD_SLOTS.acquire().await;
     // Those threads know the system's clock, not the runtime's.
     let until =
         std::time::Instant::now() + release.saturating_duration_since(tokio::time::Instant::now());
     let held = REFUSAL_HOLD.as_ref().and_then(|pool| {
         pool.submit(move || {
+            let _slot = slot;
             std::thread::sleep(until.saturating_duration_since(std::time::Instant::now()));
         })
         .ok()
@@ -1820,16 +2421,49 @@ pub fn refusal(error: &BrokerError) -> Frame {
     frame.expect("refusal frames always encode")
 }
 
-pub(crate) async fn ask<T>(
+/// Submit a command to `space` at once, and wait for its answer. The command is not kept in what
+/// waits: a dispatch has one such future for every operation, and together they would fill a
+/// worker thread's stack.
+pub(crate) fn ask<T, B>(
     shared_retry: DurationMs,
     space: crate::space::SpaceHandle,
-    build: impl FnOnce(oneshot::Sender<BrokerResult<T>>) -> Command,
-) -> BrokerResult<T> {
+    build: B,
+) -> impl Future<Output = BrokerResult<T>> + use<T, B>
+where
+    B: FnOnce(oneshot::Sender<BrokerResult<T>>) -> Command,
+{
     let (reply, response) = oneshot::channel();
-    space.submit(build(reply), shared_retry)?;
-    response
-        .await
-        .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
+    let command = build(reply);
+    // A closed mailbox proves non-delivery. Once admitted, only a query
+    // can safely treat the actor's disappearance as unavailability.
+    let inner = match &command {
+        Command::Session { command, .. } => command.as_ref(),
+        other => other,
+    };
+    let query = matches!(
+        inner,
+        Command::Member { .. }
+            | Command::MemberTransport {
+                operation: crate::member_hook::Operation::Cursor(_),
+                ..
+            }
+            | Command::Rights { .. }
+            | Command::Reading { .. }
+            | Command::Readmitters { .. }
+            | Command::BridgeHandoffs { .. }
+            | Command::JoinCard { .. }
+    );
+    let submitted = space.submit(command, shared_retry);
+    async move {
+        submitted?;
+        response.await.map_err(|_| {
+            if query {
+                BrokerError::refused(Outcome::TargetUnavailable)
+            } else {
+                unanswered()
+            }
+        })?
+    }
 }
 
 async fn delivery_allowed<P, J>(
@@ -1837,45 +2471,49 @@ async fn delivery_allowed<P, J>(
     space: SpaceId,
     seqs: Vec<Seq>,
     recipient: Recipient,
-) -> BrokerResult<Vec<bool>>
+) -> BrokerResult<Vec<ViewClass>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     let (reply, response) = oneshot::channel();
     let handle = handle(shared, space);
-    // Each session owns at most one bounded delivery page at a time. Internal fan-out waits for
-    // the bounded mailbox instead of closing an otherwise healthy sender under pressure.
+    // One bounded batch per space. Internal fan-out waits for the bounded
+    // mailbox instead of closing an otherwise healthy sender under pressure.
     tokio::select! {
         () = shared.cancel.cancelled() => Err(BrokerError::refused(Outcome::TargetUnavailable)),
         result = async {
             handle.submit_wait(Command::Deliver { seqs, recipient, reply }).await;
+            rtk_env::failpoints::rendezvous("broker.delivery_queued").await;
             response.await.map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
         } => result,
     }
 }
 
-async fn ask_session<T>(
+fn ask_session<T, B>(
+    session: &Arc<Session>,
+    retry: DurationMs,
+    space: crate::space::SpaceHandle,
+    build: B,
+) -> impl Future<Output = BrokerResult<T>> + use<T, B>
+where
+    B: FnOnce(oneshot::Sender<BrokerResult<T>>) -> Command,
+{
+    let session = session.clone();
+    ask(retry, space, move |reply| Command::Session {
+        session,
+        command: Box::new(build(reply)),
+    })
+}
+
+/// Hand the actor a message or a commit to sequence. An actor that ends without answering, as when
+/// the broker shuts down, may have stored it.
+async fn sequence<T>(
     session: &Arc<Session>,
     retry: DurationMs,
     space: crate::space::SpaceHandle,
     build: impl FnOnce(oneshot::Sender<BrokerResult<T>>) -> Command,
 ) -> BrokerResult<T> {
-    ask(retry, space, |reply| Command::Session {
-        session: session.clone(),
-        command: Box::new(build(reply)),
-    })
-    .await
-}
-
-/// Hand the actor a message or a commit to sequence. An actor that ends without answering, as when
-/// the broker shuts down, may have stored it.
-async fn sequence(
-    session: &Arc<Session>,
-    retry: DurationMs,
-    space: crate::space::SpaceHandle,
-    build: impl FnOnce(oneshot::Sender<BrokerResult<rtk_proto::SendAccepted>>) -> Command,
-) -> BrokerResult<rtk_proto::SendAccepted> {
     let (reply, response) = oneshot::channel();
     let command = Command::Session {
         session: session.clone(),
@@ -1889,9 +2527,58 @@ async fn sequence(
     response.await.map_err(|_| unanswered())?
 }
 
+/// A guest must never block its space actor. Other subscriptions may
+/// need that actor to authorize an earlier frame in the same delivery page.
+async fn send_message<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    session: &Arc<Session>,
+    caller: Caller,
+    message: SendMessage,
+    parent: Option<rtk_delivery::ParentAncestry>,
+) -> BrokerResult<rtk_proto::SendAccepted>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
+    let header = &message.header.statement;
+    let space = handle(shared, header.space);
+    let _evaluation;
+    let decision = if let Some(policy) = shared.metadata.as_ref().filter(|p| p.covers(header.space))
+    {
+        // Even if busy, check membership and prior acceptance before
+        // returning overload. A non-member learns nothing about traffic.
+        let reservation = space.evaluation.try_lock();
+        let prior = sequence(session, retry, space.clone(), |reply| Command::Send {
+            caller: caller.clone(),
+            message: message.clone(),
+            parent,
+            decision: None,
+            reply,
+        })
+        .await?;
+        if let Some(accepted) = prior {
+            return Ok(accepted);
+        }
+        _evaluation = reservation.map_err(|_| BrokerError::Overloaded { retry_after: retry })?;
+        policy.decide(header.clone()).await?
+    } else {
+        crate::metadata::Decision::default()
+    };
+    sequence(session, retry, space.clone(), |reply| Command::Send {
+        caller,
+        message,
+        parent,
+        decision: Some(decision),
+        reply,
+    })
+    .await?
+    .ok_or_else(unanswered)
+}
+
 /// The answer to a request that may have taken effect without anybody hearing of it (§10.1, §19). It is
 /// no refusal: a device sends the same message or commit again and gets the first answer.
-fn unanswered() -> BrokerError {
+pub(crate) fn unanswered() -> BrokerError {
     BrokerError::refused(Outcome::OutcomeUnknown { reason: None })
 }
 
@@ -1932,19 +2619,26 @@ where
     }
     // A request for a space a peer sequences goes toward that peer (§18.1, §18.7); a proxied
     // session's requests are never forwarded again (forwarding brokers relay below sessions).
-    let asker = caller.clone();
-    match remote_target(shared, session, &frame, &mut held.abroad).await? {
+    let local = match remote_target(shared, session, &frame, &mut held.abroad).await? {
         Some((Reach::Peer(peer), space)) => {
-            forward(shared, peer, space, session, frame, caller.probationary).await
+            return forward(shared, peer, space, session, frame, caller.probationary).await;
         }
-        Some((Reach::Here, space)) => {
-            let result =
-                dispatch_here(shared, sessions, router, session, caller, frame, held).await;
-            unless_elsewhere(shared, &asker, space, result).await
-        }
-        Some((Reach::Nowhere, _)) | None => {
-            dispatch_here(shared, sessions, router, session, caller, frame, held).await
-        }
+        Some((Reach::Here, space)) => Some((caller.clone(), space)),
+        Some((Reach::Nowhere, _)) | None => None,
+    };
+    // Keep the two large dispatch tables out of the per-connection future. Only the
+    // selected table is allocated, and its poll frame excludes the other table.
+    let result = if frame.cap.as_str() == AUTHORITY_CAP {
+        Box::pin(dispatch_authority(shared, sessions, session, caller, frame)).await
+    } else {
+        Box::pin(dispatch_here(
+            shared, sessions, router, session, caller, frame, held,
+        ))
+        .await
+    };
+    match local {
+        Some((asker, space)) => unless_elsewhere(shared, session, &asker, space, result).await,
+        None => result,
     }
 }
 
@@ -2061,14 +2755,7 @@ where
             };
             check_header(shared, &caller, &message.header).await?;
             crate::endpoint_state::observe(shared, &caller, message.device_generation).await?;
-            let space = handle(shared, message.header.statement.space);
-            let accepted = sequence(session, retry, space, |reply| Command::Send {
-                caller,
-                message,
-                parent: None,
-                reply,
-            })
-            .await?;
+            let accepted = send_message(shared, session, caller, message, None).await?;
             Ok(vec![Frame::wrap(0, &accepted)?])
         }
         (caps::SIGNATURE_BINDING, wire::ops::SEND_CHILD) => {
@@ -2077,14 +2764,7 @@ where
             check_header(shared, &caller, &message.header).await?;
             crate::endpoint_state::observe(shared, &caller, message.device_generation).await?;
             let parent = verify_parent(shared, &message.header.statement, child.parent).await?;
-            let space = handle(shared, message.header.statement.space);
-            let accepted = sequence(session, retry, space, |reply| Command::Send {
-                caller,
-                message,
-                parent: Some(parent),
-                reply,
-            })
-            .await?;
+            let accepted = send_message(shared, session, caller, message, Some(parent)).await?;
             Ok(vec![Frame::wrap(0, &accepted)?])
         }
         (caps::SIGNATURE_BINDING, wire::ops::SPACE_SEARCH) => {
@@ -2127,6 +2807,7 @@ where
                     let adds = adds.map(|(added, permission)| {
                         (permission.statement.org, added.clone(), permission.clone())
                     });
+                    let _place = session.peer_slots.reserve(&shared.limits)?;
                     Vouched::by_homes(shared, session, adds.collect()).await
                 } else {
                     Vouched::default()
@@ -2173,12 +2854,11 @@ where
                     take_receipts(shared, session, &caller, frame.corr, space, receipts)
                 })
                 .collect();
+            held.batches = taken.len().div_ceil(RESUMES).max(1) as u32;
             let mut taken = futures::stream::iter(taken).buffered(RESUMES);
             while let Some(result) = taken.next().await {
-                if let Err(error) = result
-                    && refused.as_ref().is_none_or(|refused| !passes(refused))
-                {
-                    refused = Some(error);
+                if let Err(error) = result {
+                    group_failure(&mut refused, error, |prior| !passes(prior));
                 }
             }
             if let Some(error) = refused {
@@ -2194,7 +2874,13 @@ where
         }
         (caps::SIGNATURE_BINDING, core_ops::DENIAL) => {
             let denial: Denial = frame.open()?;
-            forward_denial(shared, &caller, denial).await?;
+            let handle = handle(shared, denial.message.space);
+            ask_session(session, retry, handle, |reply| Command::Denied {
+                caller,
+                denial,
+                reply,
+            })
+            .await?;
             Ok(vec![Frame::wrap(
                 0,
                 &wire::Accepted {
@@ -2203,41 +2889,75 @@ where
                 },
             )?])
         }
+        (caps::SIGNATURE_BINDING, wire::ops::REPORTS_READ) => {
+            let read: wire::ReportsRead = frame.open()?;
+            let handle = handle(shared, read.space);
+            let kept = ask_session(session, retry, handle, |reply| Command::Reports {
+                caller,
+                taken: read.taken,
+                reply,
+            })
+            .await?;
+            Ok(vec![Frame::wrap(0, &kept)?])
+        }
         (caps::SIGNATURE_BINDING, core_ops::CURSOR_READ) => {
             let read: CursorRead = frame.open()?;
-            cursor_read(shared, &caller, read).await
+            let selected = session
+                .selection
+                .ids
+                .iter()
+                .any(|id| id.as_str() == rtk_types::capabilities::STORE_E1);
+            cursor_read(
+                shared,
+                &caller,
+                read,
+                selected,
+                held.local_deadline,
+                wake_joins(&session.selection),
+            )
+            .await
         }
         (caps::SIGNATURE_BINDING, core_ops::SESSION_RESUME) => {
             let resume: SessionResume = frame.open()?;
             if resume.cursors.len() > 1_024 {
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
+            held.batches = resume.cursors.len().div_ceil(RESUMES).max(1) as u32;
             let spaces: BTreeSet<_> = resume.cursors.iter().map(|cursor| cursor.space).collect();
             if spaces.len() != resume.cursors.len() {
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
-            // A space that can't be resumed does not keep the session from the others: one whose
-            // sequencer is away, and one this broker does not know the caller in, as after a restore
-            // from before it joined. A read of that space is what tells the caller. They are asked for
-            // side by side, so that the time does not add up what each one takes (§13.9).
+            // Drain every subscription, even after a refusal. Successes
+            // remain live and are idempotent when retried individually.
             let corr = frame.corr;
             let resumes = resume
                 .cursors
                 .into_iter()
                 .map(|cursor| resume_space(shared, session, &caller, corr, cursor));
             let mut resumes = futures::stream::iter(resumes.collect::<Vec<_>>()).buffered(RESUMES);
-            let (mut refused, mut resumed) = (None, false);
+            let mut failure = None;
+            let mut resumed = false;
             while let Some(result) = resumes.next().await {
-                match result? {
-                    Resumed::Yes => resumed = true,
-                    Resumed::No(answer) => refused = Some(answer),
+                match result {
+                    Ok(()) => resumed = true,
+                    Err(error) => {
+                        // A retry delay takes precedence over other failures.
+                        // Never let a later miss erase a transient failure.
+                        held.refused |= refusal_floor(&error, NOT_FOUND_FLOOR).is_some();
+                        group_failure(&mut failure, error, |prior| {
+                            matches!(prior, BrokerError::Refused(Outcome::NotFound))
+                        });
+                    }
                 }
             }
-            held.refused |= refused.is_some();
-            if let Some(refused) = refused
-                && !resumed
-            {
-                return refused;
+            if let Some(error) = failure {
+                // A single not-found is final for the SDK. A mixed group
+                // instead needs a separate answer for each space (§18.1).
+                return Err(if resumed && error.outcome() == Outcome::NotFound {
+                    BrokerError::refused(Outcome::TargetUnavailable)
+                } else {
+                    error
+                });
             }
             Ok(vec![Frame::wrap(
                 0,
@@ -2249,8 +2969,15 @@ where
         }
         (caps::SIGNATURE_BINDING, core_ops::SESSION_CLOSE) => {
             sessions.end(shared, session);
-            session.closer.close(Outcome::Failed);
             Ok(Vec::new())
+        }
+        (caps::SIGNATURE_BINDING, crate::retention_policy::READ) => {
+            let request: crate::retention_policy::Read = frame.open()?;
+            let current = ask_session(session, retry, handle(shared, request.space), |reply| {
+                Command::CurrentPolicy { caller, reply }
+            })
+            .await?;
+            Ok(vec![Frame::wrap(0, &current)?])
         }
         (caps::SIGNATURE_BINDING, "retention.policy") => {
             let signed: Signed<crate::retention_policy::Change> = crate::wire::decode(&frame.body)?;
@@ -2259,7 +2986,7 @@ where
             let ack = ask_session(session, retry, space, |reply| Command::Policy {
                 caller,
                 change: change.policy,
-                retention: Some(change.retention),
+                retention: Some((change.retention, change.through)),
                 reply,
             })
             .await?;
@@ -2526,7 +3253,73 @@ where
                 &wire::ApprovalConsumptionStatus { consumed },
             )?])
         }
-        (AUTHORITY_CAP, wire::ops::GRANT_FENCE) => {
+        _ if is_core(&cap, &op) => Err(BrokerError::refused(Outcome::Malformed)),
+        _ => {
+            let selected = rtk_types::capabilities::lookup(&cap)
+                .is_some_and(|def| def.kind() == rtk_types::CapabilityKind::MandatorySecurity)
+                || session.selection.contains(&frame.cap);
+            let service = router.route(&frame.cap, &op);
+            match service {
+                Some(service) if selected => {
+                    let mut selection = session.selection.clone();
+                    if selection
+                        .ids
+                        .iter()
+                        .any(|id| id.as_str() == rtk_types::capabilities::STORE_E1)
+                        && !shared
+                            .journals
+                            .primary
+                            .primary_durability()
+                            .await?
+                            .supports_e1()
+                    {
+                        selection
+                            .ids
+                            .retain(|id| id.as_str() != rtk_types::capabilities::STORE_E1);
+                        if frame.cap.as_str() == rtk_types::capabilities::STORE_E1 {
+                            return Err(BrokerError::refused(Outcome::CapabilityAbsent));
+                        }
+                    }
+                    let interrupted_service = if only_asks(&cap, &op) {
+                        BrokerError::refused(Outcome::TargetUnavailable)
+                    } else {
+                        unanswered()
+                    };
+                    let handled = service.handle(ServiceRequest {
+                        caller,
+                        selection,
+                        frame,
+                        authority: crate::context::authority(shared),
+                    });
+                    // A service never holds a request past shutdown.
+                    tokio::select! {
+                        frames = handled => Ok(frames),
+                        () = shared.cancel.cancelled() => {
+                            Err(interrupted_service)
+                        }
+                    }
+                }
+                _ => Err(BrokerError::refused(Outcome::CapabilityAbsent)),
+            }
+        }
+    }
+}
+
+async fn dispatch_authority<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    sessions: &Sessions,
+    session: &Arc<Session>,
+    caller: Caller,
+    frame: Frame,
+) -> BrokerResult<Vec<Frame>>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
+    let op = frame.op.clone();
+    match op.as_str() {
+        wire::ops::GRANT_FENCE => {
             let query: wire::GrantFence = frame.open()?;
             ask_session(session, retry, handle(shared, query.space), |reply| {
                 Command::GrantFence {
@@ -2544,7 +3337,7 @@ where
                 },
             )?])
         }
-        (AUTHORITY_CAP, wire::ops::MEMBER_HOOK) => {
+        wire::ops::MEMBER_HOOK => {
             let input: wire::MemberHook = frame.open()?;
             let rights = member_of(shared, &caller, input.space).await?;
             if !crate::policy::holds(&rights, crate::policy::rights::READ)
@@ -2556,7 +3349,7 @@ where
             let status = crate::member_hook::request(shared, &caller, input).await?;
             Ok(vec![Frame::wrap(0, &status)?])
         }
-        (AUTHORITY_CAP, wire::ops::PING_HOOK) => {
+        wire::ops::PING_HOOK => {
             let input: wire::PingHook = frame.open()?;
             member_of(shared, &caller, input.space).await?;
             if session.origin.is_some() || caller.probationary {
@@ -2565,7 +3358,7 @@ where
             let status = crate::ping_hook::request(shared, &caller, input).await?;
             Ok(vec![Frame::wrap(0, &status)?])
         }
-        (AUTHORITY_CAP, wire::ops::INGEST_HOOK) => {
+        wire::ops::INGEST_HOOK => {
             let input: wire::IngestHook = frame.open()?;
             member_of(shared, &caller, input.space).await?;
             if session.origin.is_some() || caller.probationary {
@@ -2574,7 +3367,7 @@ where
             let status = crate::ingest_hook::request(shared, &caller, input).await?;
             Ok(vec![Frame::wrap(0, &status)?])
         }
-        (AUTHORITY_CAP, wire::ops::WEBHOOK_DECLARE) => {
+        wire::ops::WEBHOOK_DECLARE => {
             let input: wire::WebhookDeclare = frame.open()?;
             let rights = member_of(shared, &caller, input.space).await?;
             let right = if input.ingest {
@@ -2604,7 +3397,7 @@ where
                 .await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::NOTIFY_DECLARE) => {
+        wire::ops::NOTIFY_DECLARE => {
             let input: wire::NotifyDeclare = frame.open()?;
             // This mutating RPC reaches only an applied, writable authority scope. Current
             // session identity and membership are checked here, rather than accepting a
@@ -2631,7 +3424,7 @@ where
                 .await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::AUTHORITY_HEADS) => {
+        wire::ops::AUTHORITY_HEADS => {
             let input: wire::AuthorityHeadsRead = frame.open()?;
             let rights = member_of(shared, &caller, input.space).await?;
             if !crate::policy::holds(&rights, crate::policy::rights::READ) {
@@ -2642,7 +3435,7 @@ where
                 .await?;
             Ok(vec![Frame::wrap(0, &authority_diagnostics(entries))?])
         }
-        (AUTHORITY_CAP, wire::ops::PRINCIPAL_AUTHORITY_HEADS) => {
+        wire::ops::PRINCIPAL_AUTHORITY_HEADS => {
             let input: wire::PrincipalAuthorityHeadsRead = frame.open()?;
             if input.principal != caller.principal {
                 return Err(BrokerError::not_found());
@@ -2657,7 +3450,7 @@ where
             Ok(vec![Frame::wrap(0, &authority_diagnostics(entries))?])
         }
         #[cfg(feature = "gateway-links")]
-        (AUTHORITY_CAP, wire::ops::LINK_DIAGNOSTIC) => {
+        wire::ops::LINK_DIAGNOSTIC => {
             let input: wire::LinkDiagnosticRead = frame.open()?;
             let rights = member_of(shared, &caller, input.space).await?;
             if !crate::policy::holds(&rights, crate::policy::rights::READ) {
@@ -2666,7 +3459,7 @@ where
             let value = crate::gateway::diagnostic(shared, input.space, input.link).await?;
             Ok(vec![Frame::wrap(0, &value)?])
         }
-        (AUTHORITY_CAP, wire::ops::NOTIFY_REMOVE | wire::ops::WEBHOOK_REMOVE) => {
+        wire::ops::NOTIFY_REMOVE | wire::ops::WEBHOOK_REMOVE => {
             use rtk_proto::RegistrationKind;
             let (space, registration, kind) = if op == wire::ops::WEBHOOK_REMOVE {
                 let input: wire::WebhookRemove = frame.open()?;
@@ -2707,7 +3500,7 @@ where
                 Frame::wrap(0, &wire::NotifyRemoved { head })?
             }])
         }
-        (AUTHORITY_CAP, wire::ops::NOTIFY_GET | wire::ops::WEBHOOK_GET) => {
+        wire::ops::NOTIFY_GET | wire::ops::WEBHOOK_GET => {
             use rtk_proto::RegistrationKind;
             let (input, kind, after) = if op == wire::ops::WEBHOOK_GET {
                 let wire::WebhookGet {
@@ -2749,7 +3542,7 @@ where
                 },
             )?])
         }
-        (AUTHORITY_CAP, wire::ops::BRIDGE_DECLARE) => {
+        wire::ops::BRIDGE_DECLARE => {
             let input: wire::BridgeDeclare = frame.open()?;
             // Attaching a bridge needs the named right (PRD §17.6) and nothing more: a delegate
             // who holds `bridge:attach` need not administer the space, and an administrator
@@ -2779,7 +3572,7 @@ where
                 .await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::BRIDGE_REMOVE) => {
+        wire::ops::BRIDGE_REMOVE => {
             let input: wire::BridgeRemove = frame.open()?;
             let rights = member_of(shared, &caller, input.space).await?;
             let authority = crate::context::authority(shared);
@@ -2814,7 +3607,7 @@ where
                 .head;
             Ok(vec![Frame::wrap(0, &wire::BridgeRemoved { head })?])
         }
-        (AUTHORITY_CAP, wire::ops::BRIDGE_GET) => {
+        wire::ops::BRIDGE_GET => {
             let input: wire::BridgeGet = frame.open()?;
             // Every member may read an attachment's state: the bridge endpoint itself must
             // learn of its removal without holding any administrative right.
@@ -2848,7 +3641,7 @@ where
                 },
             )?])
         }
-        (AUTHORITY_CAP, wire::ops::BURN) => {
+        wire::ops::BURN => {
             let burn: wire::BurnSubmit = frame.open()?;
             let space = handle(shared, burn.request.statement.target.space);
             let ack = ask_session(session, retry, space, |reply| Command::Burn {
@@ -2859,7 +3652,7 @@ where
             .await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::REVOKE) => {
+        wire::ops::REVOKE => {
             let revoke: wire::RevokeSubmit = frame.open()?;
             if let rtk_proto::RevocationTarget::Secret { space, .. }
             | rtk_proto::RevocationTarget::SecretThrough { space, .. } = &revoke.target
@@ -2902,63 +3695,65 @@ where
                 removal: None,
             };
             let ack = crate::authority::revoke(shared, sessions, &caller, removal).await?;
+            crate::identity::followed(shared, caller.principal).await;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::REMOVE_DECIDED) => {
+        wire::ops::REMOVE_DECIDED => {
             let ack = crate::authority::revoke(shared, sessions, &caller, frame.open()?).await?;
+            crate::identity::followed(shared, caller.principal).await;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::REVOKE_MEMBER) => {
+        wire::ops::REVOKE_MEMBER => {
             let ack = crate::authority::revoke_member(shared, sessions, frame.open()?).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::PRINCIPAL_STATUS) => {
+        wire::ops::PRINCIPAL_STATUS => {
             let submit: wire::PrincipalStatusSubmit = frame.open()?;
             let ack = crate::authority::principal_status(shared, sessions, submit).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::ORG_ROOT_SUBMIT) => {
+        wire::ops::ORG_ROOT_SUBMIT => {
             let ack = crate::org_root::submit(shared, frame.open()?).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::ORG_ROOT_READ) => {
+        wire::ops::ORG_ROOT_READ => {
             let read: wire::OrgRootRead = frame.open()?;
             Ok(vec![Frame::wrap(
                 0,
                 &crate::org_root::read(shared, read.org).await?,
             )?])
         }
-        (AUTHORITY_CAP, wire::ops::CARD_PUBLISH) => {
+        wire::ops::CARD_PUBLISH => {
             let publish: wire::CardPublish = frame.open()?;
             let ack = crate::authority::publish_card(shared, &caller, publish.card, true).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::CARD_EDIT) => {
+        wire::ops::CARD_EDIT => {
             let edit: wire::CardEdit = frame.open()?;
             let ack = crate::authority::publish_card(shared, &caller, edit.card, false).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::CARD_READ) => {
+        wire::ops::CARD_READ => {
             let _: wire::CardRead = frame.open()?;
             let state = crate::authority::card_state(shared, &caller).await?;
             Ok(vec![Frame::wrap(0, &state)?])
         }
-        (AUTHORITY_CAP, wire::ops::CARD_UNLIST) => {
+        wire::ops::CARD_UNLIST => {
             let unlist: wire::CardUnlist = frame.open()?;
             let ack = crate::authority::unlist(shared, &caller, unlist).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::CONSENT_FILTER) => {
+        wire::ops::CONSENT_FILTER => {
             let filter: wire::ConsentFilterSubmit = frame.open()?;
             let ack = crate::authority::consent_filter(shared, &caller, filter).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::QUIET_HOURS) => {
+        wire::ops::QUIET_HOURS => {
             let submit: wire::QuietHoursSubmit = frame.open()?;
             let ack = crate::authority::quiet_hours(shared, &caller, submit).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::QUIET_HOURS_READ) => {
+        wire::ops::QUIET_HOURS_READ => {
             let wire::QuietHoursRead {} = frame.open()?;
             let choice = shared
                 .journals
@@ -2967,12 +3762,13 @@ where
                 .map(|(at, hours)| wire::QuietHoursChoice { at, hours });
             Ok(vec![Frame::wrap(0, &wire::QuietHoursCurrent { choice })?])
         }
-        (AUTHORITY_CAP, wire::ops::IDENTITY_SUBMIT) => {
+        wire::ops::IDENTITY_SUBMIT => {
             let submit: wire::IdentitySubmit = frame.open()?;
             let receipt = crate::identity::submit(shared, &caller, submit).await?;
+            crate::identity::followed(shared, receipt.receipt.statement.principal).await;
             Ok(vec![Frame::wrap(0, &receipt)?])
         }
-        (AUTHORITY_CAP, wire::ops::IDENTITY_MEMBERSHIP) => {
+        wire::ops::IDENTITY_MEMBERSHIP => {
             let upgrade: wire::IdentityMembership = frame.open()?;
             let space = upgrade.permission.statement.space;
             let from = (caller.principal, caller.device);
@@ -2986,6 +3782,7 @@ where
             let vouched = match entry {
                 Some(entry) => {
                     let asked = (caller.org, entry.certificate, upgrade.permission.clone());
+                    let _place = session.peer_slots.reserve(&shared.limits)?;
                     Vouched::by_homes(shared, session, vec![asked]).await
                 }
                 None => Vouched::default(),
@@ -3001,12 +3798,19 @@ where
             .await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
-        (AUTHORITY_CAP, wire::ops::IDENTITY_LOG) => {
+        wire::ops::IDENTITY_LOG => {
             let read: wire::IdentityLogRead = frame.open()?;
+            // A journal can need a partner even when its authorizing space is local.
+            let _place = read
+                .org
+                .filter(|_| read.authority.is_none())
+                .and_then(|org| shared.federation.as_ref()?.home_of(org))
+                .map(|peer| session.peer_slots.take(peer, &shared.limits))
+                .transpose()?;
             let log = crate::identity::log(shared, &caller, read).await?;
             Ok(vec![Frame::wrap(0, &log)?])
         }
-        (AUTHORITY_CAP, wire::ops::PEER_DIRECTORY) => {
+        wire::ops::PEER_DIRECTORY => {
             let _: wire::PeerDirectoryRead = frame.open()?;
             let directory = shared
                 .federation
@@ -3019,7 +3823,7 @@ where
                 &wire::PeerDirectoryResult { directory },
             )?])
         }
-        (AUTHORITY_CAP, wire::ops::KT_READ) => {
+        wire::ops::KT_READ => {
             let read: wire::KtRead = frame.open()?;
             let kt = shared.kt.clone();
             let (entry, size) = run_compute(shared, move || {
@@ -3029,7 +3833,7 @@ where
             .await?;
             Ok(vec![Frame::wrap(0, &wire::KtCurrent { entry, size })?])
         }
-        (AUTHORITY_CAP, wire::ops::ENROLLMENT_EXCHANGE) => {
+        wire::ops::ENROLLMENT_EXCHANGE => {
             let exchange: wire::EnrollmentExchange = frame.open()?;
             crate::identity::authority_access(shared, &exchange.access, caller.principal).await?;
             let requests = shared
@@ -3037,36 +3841,12 @@ where
                 .exchange(exchange.access.authority.org, exchange.answers)?;
             Ok(vec![Frame::wrap(0, &wire::EnrollmentPage { requests })?])
         }
-        (AUTHORITY_CAP, wire::ops::KT_PUBLISH) => {
+        wire::ops::KT_PUBLISH => {
             let publish: wire::KtPublish = frame.open()?;
             let published = crate::identity::publish_kt(shared, publish).await?;
             Ok(vec![Frame::wrap(0, &published)?])
         }
-        _ if is_core(&cap, &op) => Err(BrokerError::refused(Outcome::Malformed)),
-        _ => {
-            let selected = rtk_types::capabilities::lookup(&cap)
-                .is_some_and(|def| def.kind() == rtk_types::CapabilityKind::MandatorySecurity)
-                || session.selection.contains(&frame.cap);
-            let service = router.route(&frame.cap, &op);
-            match service {
-                Some(service) if selected => {
-                    let handled = service.handle(ServiceRequest {
-                        caller,
-                        selection: session.selection.clone(),
-                        frame,
-                        authority: crate::context::authority(shared),
-                    });
-                    // A service never holds a request past shutdown.
-                    tokio::select! {
-                        frames = handled => Ok(frames),
-                        () = shared.cancel.cancelled() => {
-                            Err(BrokerError::refused(Outcome::TargetUnavailable))
-                        }
-                    }
-                }
-                _ => Err(BrokerError::refused(Outcome::CapabilityAbsent)),
-            }
-        }
+        _ => Err(BrokerError::refused(Outcome::Malformed)),
     }
 }
 
@@ -3089,35 +3869,114 @@ where
         .federation
         .as_ref()
         .ok_or_else(|| BrokerError::refused(Outcome::TargetUnavailable))?;
-    let frames = federation
-        .forward(
-            peer,
-            space,
-            session,
-            frame,
-            probationary,
-            crate::org_root::trust(shared, session.caller.org)
-                .await?
-                .authorities()
-                .to_vec(),
-        )
-        .await?;
+    let _place = session.peer_slots.take(peer, &shared.limits)?;
+    let authorities = crate::org_root::trust(shared, session.caller.org)
+        .await?
+        .authorities()
+        .to_vec();
+    let resume = frame.is::<SessionResume>();
+    let about_space = resume || frame.is::<Receipts>() || spaces_of(&frame).is_some();
+    let read_only = resume || only_asks(frame.cap.as_str(), &frame.op);
+    let query = federation.forward(
+        peer,
+        space,
+        session,
+        frame,
+        probationary,
+        authorities.clone(),
+    );
+    let frames = if resume {
+        // The peer owns any subscription it already accepted, for this session
+        // only. A retry on the same session is idempotent.
+        tokio::time::timeout(LOOKUP_ROUND, query)
+            .await
+            .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))??
+    } else {
+        query.await?
+    };
     let missing = |answer: &Frame| {
         answer
             .open::<Refused>()
             .is_ok_and(|refused| refused.outcome == Outcome::NotFound)
     };
+    // A restored relay cannot see the roster. Before disclosing its restore
+    // refusal, use the permitted zero-item cursor read on the same session.
+    // Never retry the original operation or return any of the preview data.
+    if about_space
+        && frames.iter().any(|answer| {
+            answer.open::<Refused>().is_ok_and(|r| {
+                matches!(
+                    r.outcome,
+                    Outcome::JournalUnavailable
+                        | Outcome::OutcomeUnknown {
+                            reason: Some(rtk_types::UnknownReason::EvidenceGap)
+                        }
+                )
+            })
+        })
+    {
+        let check = Frame::wrap(
+            u64::from_be_bytes(random()),
+            &CursorRead {
+                space,
+                after: Seq(0),
+                max: 0,
+            },
+        )?;
+        // Both checks share the last round. A lost reply cannot be taken
+        // as evidence that a write failed.
+        let (visible, available) = tokio::join!(
+            tokio::time::timeout(
+                LOOKUP_ROUND,
+                federation.forward(peer, space, session, check, probationary, authorities)
+            ),
+            all_peers_answer(shared)
+        );
+        let answers = visible.ok().and_then(Result::ok).unwrap_or_default();
+        let allowed = answers.iter().any(|answer| {
+            answer
+                .open::<CursorEnd>()
+                .is_ok_and(|end| end.space == space)
+        });
+        if !allowed && (read_only || answers.iter().any(missing)) {
+            available?;
+            return Err(if answers.iter().any(missing) {
+                BrokerError::not_found()
+            } else {
+                BrokerError::refused(Outcome::TargetUnavailable)
+            });
+        }
+    }
     if frames.iter().any(missing) {
         all_peers_answer(shared).await?;
     }
     Ok(frames)
 }
 
-/// What became of one space of a resume.
-enum Resumed {
-    Yes,
-    /// The answer, should no other space be resumed.
-    No(BrokerResult<Vec<Frame>>),
+/// Honor the longest partner delay (§15.2) ahead of either operation's other refusals.
+fn group_failure(
+    failure: &mut Option<BrokerError>,
+    error: BrokerError,
+    replace: impl FnOnce(&BrokerError) -> bool,
+) {
+    if let (
+        Some(BrokerError::Overloaded { retry_after }),
+        BrokerError::Overloaded { retry_after: other },
+    ) = (&mut *failure, &error)
+    {
+        *retry_after = (*retry_after).max(*other);
+    } else if matches!(error, BrokerError::Overloaded { .. })
+        || failure.as_ref().is_none_or(replace)
+    {
+        *failure = Some(error);
+    }
+}
+
+fn retry_delay(error: BrokerError, fallback_ms: u64) -> u64 {
+    match error {
+        BrokerError::Overloaded { retry_after } => retry_after.as_millis(),
+        _ => fallback_ms,
+    }
 }
 
 /// Whether what `error` refused may be taken later.
@@ -3126,6 +3985,25 @@ fn passes(error: &BrokerError) -> bool {
         error.outcome(),
         Outcome::Overloaded | Outcome::TargetUnavailable | Outcome::JournalUnavailable
     )
+}
+
+/// A receipt group or subscription needs one unambiguous answer from its sequencer.
+fn confirmation(answers: &[Frame], corr: u64) -> BrokerResult<()> {
+    let [answer] = answers else {
+        return Err(BrokerError::refused(Outcome::TargetUnavailable));
+    };
+    if answer.corr == corr {
+        if answer.open::<wire::Accepted>().is_ok() {
+            return Ok(());
+        }
+        if let Ok(Overloaded { retry_after }) = answer.open() {
+            return Err(BrokerError::Overloaded { retry_after });
+        }
+        if let Ok(Refused { outcome }) = answer.open() {
+            return Err(BrokerError::refused(outcome));
+        }
+    }
+    Err(BrokerError::refused(Outcome::TargetUnavailable))
 }
 
 /// Take the receipts for `space`, here or through the peer toward its sequencer.
@@ -3145,15 +4023,7 @@ where
     if let Reach::Peer(peer) = reach {
         let frame = Frame::wrap(corr, &Receipts { receipts })?;
         let answers = forward(shared, peer, space, session, frame, caller.probationary).await?;
-        for answer in &answers {
-            if let Ok(Overloaded { retry_after }) = answer.open() {
-                return Err(BrokerError::Overloaded { retry_after });
-            }
-            if let Ok(Refused { outcome }) = answer.open() {
-                return Err(BrokerError::refused(outcome));
-            }
-        }
-        return Ok(());
+        return confirmation(&answers, corr);
     }
     let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
     let result = ask_session(session, retry, handle(shared, space), |reply| {
@@ -3165,61 +4035,63 @@ where
     })
     .await;
     match reach {
-        Reach::Here => unless_elsewhere(shared, caller, space, result).await,
+        Reach::Here => unless_elsewhere(shared, session, caller, space, result).await,
         _ => result,
     }
 }
 
-/// Resume the space of `cursor`, at this broker or toward its sequencer. An error ends the whole resume.
+/// Resume one cursor here or at its sequencer. Only a confirmed subscription succeeds.
 async fn resume_space<P, J>(
     shared: &Arc<Shared<P, J>>,
     session: &Session,
     caller: &Caller,
     corr: u64,
     cursor: Cursor,
-) -> BrokerResult<Resumed>
+) -> BrokerResult<()>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     let space = cursor.space;
-    let reach = match remote_space(shared, session, space).await {
-        Ok(reach) => reach,
-        Err(error) => return Ok(Resumed::No(Err(error))),
-    };
+    let reach = tokio::time::timeout(
+        LOOKUP_ROUND + NOT_FOUND_FLOOR,
+        remote_space(shared, session, space),
+    )
+    .await
+    .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))??;
     if let Reach::Peer(peer) = reach {
         // A remote resume opens a live stream. During recovery use explicit cursor
         // reads; only local resumes can limit catch-up to stored data.
         shared.journals.require_not_fail_closed()?;
         let cursors = vec![cursor];
         let frame = Frame::wrap(corr, &SessionResume { cursors })?;
-        let answers = forward(shared, peer, space, session, frame, caller.probationary).await;
-        return Ok(match answers {
-            Ok(answers) => {
-                let unlike = |answer: &Frame| answer.open::<wire::Accepted>().is_err();
-                match answers.into_iter().find(unlike) {
-                    Some(answer) => Resumed::No(Ok(vec![answer])),
-                    None => Resumed::Yes,
-                }
-            }
-            Err(error) => Resumed::No(Err(error)),
-        });
+        let answers = forward(shared, peer, space, session, frame, caller.probationary).await?;
+        return confirmation(&answers, corr);
     }
-    // Deliveries need the outbox, so it is not held while a peer is asked.
-    let mut result = {
-        let mut outbox = session.outbox.lock().await;
-        outbox.subscribe(shared, session, cursor).await
+    // Decide a miss before submitting the subscription, which may outlive
+    // its waiter. Subscribe itself checks again under actor serialization.
+    let follows = session.outbox.lock().await.follows(space);
+    let mut result = if follows {
+        Ok(())
+    } else {
+        check_cursor(cursor.after)?;
+        match reader(
+            shared,
+            caller,
+            space,
+            cursor.after,
+            tokio::time::Instant::now() + LOOKUP_ROUND,
+        )
+        .await
+        {
+            Ok(_) => session.subscribe(shared, cursor).await,
+            Err(error) => Err(error),
+        }
     };
     if matches!(reach, Reach::Here) {
-        result = unless_elsewhere(shared, caller, space, result).await;
+        result = unless_elsewhere(shared, session, caller, space, result).await;
     }
-    match result {
-        Ok(()) => Ok(Resumed::Yes),
-        Err(error) => match error.outcome() {
-            Outcome::NotFound | Outcome::TargetUnavailable => Ok(Resumed::No(Err(error))),
-            _ => Err(error),
-        },
-    }
+    result
 }
 
 /// Where a request about a space is answered (§18.1).
@@ -3253,7 +4125,8 @@ where
     if crate::space::exists(shared, space).await.unwrap_or(true) {
         return Ok(Reach::Here);
     }
-    Ok(match federation.locate(space).await? {
+    let _place = session.peer_slots.reserve(&shared.limits)?;
+    Ok(match locate(federation, space).await? {
         Some(peer) => Reach::Peer(peer),
         None => Reach::Nowhere,
     })
@@ -3263,6 +4136,7 @@ where
 /// space stands only if every peer can be asked ([`all_peers_answer`]).
 async fn unless_elsewhere<P, J, T>(
     shared: &Arc<Shared<P, J>>,
+    session: &Session,
     caller: &Caller,
     space: SpaceId,
     result: BrokerResult<T>,
@@ -3272,8 +4146,13 @@ where
     J: JournalStore + Clone + 'static,
 {
     if let Err(BrokerError::Refused(Outcome::NotFound)) = &result
-        && member_of(shared, caller, space).await.is_err()
+        && shared.federation.as_ref().is_some_and(|f| f.has_partners())
+        && !matches!(
+            tokio::time::timeout(NOT_FOUND_FLOOR, member_of(shared, caller, space)).await,
+            Ok(Ok(_))
+        )
     {
+        let _place = session.peer_slots.reserve(&shared.limits)?;
         all_peers_answer(shared).await?;
     }
     result
@@ -3288,9 +4167,20 @@ where
     J: JournalStore + Clone + 'static,
 {
     if let Some(federation) = &shared.federation {
-        federation.locate(SpaceId::from_bytes(random())).await?;
+        locate(federation, SpaceId::from_bytes(random())).await?;
     }
     Ok(())
+}
+
+/// A slow partner is unavailable for this lookup, including the independent
+/// check before a private miss. Dropping the question removes its reply slot.
+async fn locate(
+    federation: &crate::federation::Federation,
+    space: SpaceId,
+) -> BrokerResult<Option<rtk_proto::BrokerId>> {
+    tokio::time::timeout(LOOKUP_ROUND, federation.locate(space))
+        .await
+        .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
 }
 
 /// The one peer that reaches the sequencer of all of `spaces`, with the first of them. A question
@@ -3436,7 +4326,13 @@ pub(crate) fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
             frame.open::<wire::PostModeration>().ok()?.post.space
         }
         (caps::SIGNATURE_BINDING, core_ops::DENIAL) => frame.open::<Denial>().ok()?.message.space,
+        (caps::SIGNATURE_BINDING, wire::ops::REPORTS_READ) => {
+            frame.open::<wire::ReportsRead>().ok()?.space
+        }
         (caps::SIGNATURE_BINDING, core_ops::CURSOR_READ) => frame.open::<CursorRead>().ok()?.space,
+        (caps::SIGNATURE_BINDING, crate::retention_policy::READ) => {
+            frame.open::<crate::retention_policy::Read>().ok()?.space
+        }
         (caps::SIGNATURE_BINDING, "retention.policy") => {
             crate::wire::decode::<Signed<crate::retention_policy::Change>>(&frame.body)
                 .ok()?
@@ -3753,34 +4649,106 @@ where
     .await
 }
 
+/// A saturated or stalled actor cannot tell a stranger that this space
+/// exists. Only an affirmative reader decision may proceed to the page.
+async fn reader<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    caller: &Caller,
+    space: SpaceId,
+    after: Seq,
+    deadline: tokio::time::Instant,
+) -> BrokerResult<Recipient>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    // Check the stored roster before queueing at an actor. A stranger
+    // cannot distinguish a full private mailbox from an absent space.
+    // The actor still authorizes the actual read or subscription.
+    let check = async {
+        crate::space::stored_reader(&shared.journals.primary, caller, space, after).await?;
+        membership_at(shared, caller, space, after).await
+    };
+    match tokio::time::timeout_at(deadline, check).await {
+        Err(_) | Ok(Err(BrokerError::Overloaded { .. })) => {
+            Err(BrokerError::refused(Outcome::TargetUnavailable))
+        }
+        Ok(result) => result,
+    }
+}
+
+fn membership_at<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    caller: &Caller,
+    space: SpaceId,
+    after: Seq,
+) -> impl Future<Output = BrokerResult<Recipient>> + use<P, J>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let caller = caller.clone();
+    let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
+    ask(retry, handle(shared, space), move |reply| Command::Member {
+        caller,
+        after,
+        reply,
+    })
+}
+
+async fn log_head(primary: &impl PrimaryStore, space: SpaceId) -> BrokerResult<Seq> {
+    let state = primary
+        .read_register(space, crate::journal::space_state_key())
+        .await?
+        .ok_or_else(BrokerError::not_found)?;
+    let state: crate::journal::SpaceState = wire::decode(&state)?;
+    Ok(Seq(state.next_seq.0.saturating_sub(1)))
+}
+
 /// Read a space by cursor (§5): allowed even when the broker is fail-closed (§19).
 async fn cursor_read<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &Caller,
     read: CursorRead,
+    e1_selected: bool,
+    deadline: tokio::time::Instant,
+    joins: bool,
 ) -> BrokerResult<Vec<Frame>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     check_cursor(read.after)?;
-    let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
-    let caller_owned = caller.clone();
-    let recipient = ask(retry, handle(shared, read.space), |reply| Command::Member {
-        caller: caller_owned,
-        after: read.after,
-        reply,
-    })
-    .await?;
+    let recipient = reader(shared, caller, read.space, read.after, deadline).await?;
     let max = usize::try_from(read.max)
         .unwrap_or(usize::MAX)
         .clamp(1, shared.limits.catch_up_page);
     let from = Seq(read.after.0.saturating_add(1)).max(recipient.joined_at);
-    let items = shared
-        .journals
-        .primary
-        .read_space_from(read.space, from, max)
-        .await?;
+    // Sample the durable head before the rows. A concurrent append
+    // can then advance the answer only if this page actually read it.
+    // Burned rows can be absent, and a restored broker must still be
+    // able to report a head behind the reader's cursor (§4.6, §19).
+    let end = log_head(&shared.journals.primary, read.space).await?;
+    // A zero-item read asks only for the authorized high-water mark (§21.5).
+    // It must never send a delivery into the caller's ordinary receive loop.
+    let items = if read.max == 0 {
+        Vec::new()
+    } else {
+        shared
+            .journals
+            .primary
+            .read_space_from(read.space, from, max)
+            .await?
+    };
+    // Authorize the actual snapshot, including a head-only read. A
+    // removal can commit between the initial lookup and either query.
+    // A later removal can only follow every row now in hand.
+    let current = membership_at(shared, caller, read.space, read.after).await?;
+    if current.joined_at != recipient.joined_at {
+        return Err(BrokerError::refused(Outcome::TargetUnavailable));
+    }
+    let recipient = current;
+    let end = recipient.until.map_or(end, |until| until.min(end));
     // Fewer than it asked for: there is nothing more to read.
     let mut whole = items.len() < max;
     let recovery_burns = if shared.journals.mode() == crate::journal::ServingMode::FailClosed
@@ -3805,6 +4773,10 @@ where
     let mut size = 0usize;
     let mut wanted = Vec::new();
     for item in items {
+        if recipient.until.is_some_and(|until| item.seq > until) {
+            whole = true;
+            break;
+        }
         if size >= budget {
             whole = false;
             break;
@@ -3812,7 +4784,7 @@ where
         size = size.saturating_add(item.ciphertext.len());
         last_read = Some(item.seq);
         let record = LogRecord::decode(&item.ciphertext)?;
-        let class = classify(&record, item.seq, recipient);
+        let class = classify(&record, item.seq, recipient).negotiated(joins);
         if class != ViewClass::Skip {
             if recovery_burns
                 .as_ref()
@@ -3823,20 +4795,7 @@ where
             wanted.push((item.seq, item.generation, record, class));
         }
     }
-    // At the end of the log the answer is where the space stands, also when that is before the
-    // reader's cursor: a broker that was restored from an older record says so (§4.6, §19). The
-    // rows would not do, because a burned one is gone. Nor would what this process holds of the
-    // space: where another holds the lease, the store alone has what was sequenced since.
     let through = if whole {
-        let state = shared
-            .journals
-            .primary
-            .read_register(read.space, crate::journal::space_state_key())
-            .await?
-            .ok_or_else(BrokerError::not_found)?;
-        let state: crate::journal::SpaceState = wire::decode(&state)?;
-        let end = Seq(state.next_seq.0.saturating_sub(1));
-        let end = recipient.until.map_or(end, |until| until.min(end));
         last_read.map_or(end, |last| last.max(end))
     } else {
         last_read.unwrap_or(read.after)
@@ -3847,7 +4806,10 @@ where
         wanted = wanted
             .into_iter()
             .zip(allowed)
-            .filter_map(|(item, allowed)| allowed.then_some(item))
+            .filter_map(|((seq, generation, record, _), class)| {
+                let class = class.negotiated(joins);
+                (class != ViewClass::Skip).then_some((seq, generation, record, class))
+            })
             .collect();
     }
     let space = read.space;
@@ -3864,51 +4826,27 @@ where
         Ok(frames)
     })
     .await?;
+    // The signed selection is a ceiling. The primary can lose its quorum mid-session.
+    let e1_available = if read.max == 0 {
+        shared
+            .journals
+            .primary
+            .primary_durability()
+            .await
+            .ok()
+            .map(|d| e1_selected && d.supports_e1())
+    } else {
+        None
+    };
     frames.push(Frame::wrap(
         0,
         &CursorEnd {
+            e1_available,
             space: read.space,
             through,
         },
     )?);
     Ok(frames)
-}
-
-/// Forward a recipient's typed denial to the message's sender (§6.4).
-async fn forward_denial<P, J>(
-    shared: &Arc<Shared<P, J>>,
-    caller: &Caller,
-    denial: Denial,
-) -> BrokerResult<()>
-where
-    P: PrimaryStore + JournalApplier + Clone + 'static,
-    J: JournalStore + Clone + 'static,
-{
-    let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
-    let caller_owned = caller.clone();
-    ask(retry, handle(shared, denial.message.space), |reply| {
-        Command::Member {
-            caller: caller_owned,
-            after: denial.message.seq,
-            reply,
-        }
-    })
-    .await?;
-    let items = shared
-        .journals
-        .primary
-        .read_space_from(denial.message.space, denial.message.seq, 1)
-        .await?;
-    let sender = items
-        .first()
-        .filter(|item| item.seq == denial.message.seq)
-        .map(|item| LogRecord::decode(&item.ciphertext))
-        .transpose()?
-        .filter(|record| record.digest().ok() == Some(denial.message.header_digest))
-        .and_then(|record| record.sender())
-        .ok_or_else(BrokerError::not_found)?;
-    shared.hub.send(sender, &Frame::wrap(0, &denial)?);
-    Ok(())
 }
 
 /// Decode the frame a WSS message or HTTPS body carries before a session exists.

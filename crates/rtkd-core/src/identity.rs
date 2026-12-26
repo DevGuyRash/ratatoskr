@@ -97,7 +97,12 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
     }
     let authority = authority_key(runtime)?;
     // A custodian that cannot be described now keeps what KT says of it.
-    #[cfg(any(target_os = "linux", feature = "remote-custodian"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        windows,
+        feature = "remote-custodian"
+    ))]
     let custodian = match runtime.separated_custodian() {
         Some(custodian) => custodian
             .certify(runtime.endpoint())
@@ -119,6 +124,13 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
     if let Err(error) = resume_expulsions(runtime).await {
         tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "cut-off expulsions were not finished");
     }
+    // Before the authority goes through those it certified: whom it enrolled and forgot, because it
+    // was put back from a copy (§19), is one of them again.
+    if authority.is_some()
+        && let Err(error) = meet_logged(runtime, &client).await
+    {
+        tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "members enrolled after the copy was made were not looked for");
+    }
     let published = maintain_with(runtime.endpoint(), &client, authority.as_ref()).await;
     // Where a recovered device removed this one, the broker still says so, and until when this one
     // can object. `rtk daemon status` and every other command then tell the person.
@@ -135,7 +147,12 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
     }
     // The class waits for what KT holds, whoever publishes this principal's entry.
     let mut custodian_published = true;
-    #[cfg(any(target_os = "linux", feature = "remote-custodian"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        windows,
+        feature = "remote-custodian"
+    ))]
     if let Some(custodian) = custodian {
         let current: KtCurrent = client
             .request(
@@ -157,7 +174,8 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
         custodian.publication(carried);
         custodian_published = carried;
     }
-    // An organization's authority that enrolled this device reads no journal: it is told.
+    // An organization's authority that enrolled this device is asked for the declaration at once: it
+    // reads the journal in rounds of its own.
     let certified_by = runtime
         .endpoint()
         .identity()
@@ -176,6 +194,18 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
         register_recovery(runtime).await;
     }
     published
+}
+
+async fn meet_logged(runtime: &EndpointRuntime, client: &BrokerClient) -> Result<()> {
+    let missing = runtime
+        .endpoint()
+        .meet_logged(client, &runtime.kt_reader().await?)
+        .await
+        .map_err(domain)?;
+    if missing > 0 {
+        tracing::info!(target: "rtk_service", missing, "members enrolled after the copy was made did not show themselves yet");
+    }
+    Ok(())
 }
 
 /// Name this device's recovery signer to an authority that is not this daemon, if it has one to
@@ -1318,6 +1348,9 @@ fn artifact<T: serde::Serialize + serde::de::DeserializeOwned>(
     Rce::new(value).map_err(|_| Error::malformed(name))
 }
 
+/// TLS gave no authenticated server time. A wrong date is one possibility.
+pub const ENROLL_TLS: &str = "The secure connection to the enrollment server failed. Check this machine's date and clock and the server certificate before retrying.";
+
 /// Ask this device's org authority, before it has an identity to open a session with (§4.2, §4.6):
 /// the broker relays the request and its answer, which prove themselves.
 pub(crate) async fn ask_authority(runtime: &EndpointRuntime, step: &EnrollLink) -> Result<Value> {
@@ -1358,7 +1391,11 @@ pub(crate) async fn ask_authority(runtime: &EndpointRuntime, step: &EnrollLink) 
             rtk_net::SendProgress::default(),
         )
         .await
-        .map_err(|_| unavailable())?;
+        .map_err(|error| match error.kind {
+            rtk_net::ErrorKind::Tls => Error::refused(Outcome::TargetUnavailable, ENROLL_TLS),
+            rtk_net::ErrorKind::Deadline => Error::refused(Outcome::TimedOut, "The enrollment server did not answer in time. Repeat the same command on this machine."),
+            _ => unavailable(),
+        })?;
     if response.status != http::StatusCode::OK {
         return Err(unavailable());
     }
@@ -1727,7 +1764,6 @@ pub(crate) async fn enroll_link(
             )
         }
         EnrollLink::AskCodeChange => {
-            crate::recovery::require_changeable(runtime).await?;
             let client = runtime.sequencer().await?;
             endpoint.sync_identity(&client).await.map_err(domain)?;
             let request = endpoint.code_change_request().await.map_err(domain)?;
@@ -1745,7 +1781,6 @@ pub(crate) async fn enroll_link(
             let rotation = rotation
                 .decode()
                 .map_err(|_| Error::malformed("change of the recovery code"))?;
-            crate::recovery::require_changeable(runtime).await?;
             let client = runtime.sequencer().await?;
             endpoint.sync_identity(&client).await.map_err(domain)?;
             endpoint
@@ -2365,7 +2400,11 @@ async fn require_objector(runtime: &EndpointRuntime, proposal: ProposalId) -> Re
     if recovery {
         return Err(Error::refused(
             Outcome::SeparationRequired,
-            "root objects to a recovery on a system install: `sudo /opt/ratatoskr/rtkd device object --service NAME --proposal ID`; or your own device does, with `rtkd recovery object`",
+            crate::service::administrator!(
+                " objects to a recovery on a system install: ",
+                "device object --service NAME --proposal ID",
+                "; or your own device does, with `rtkd recovery object`"
+            ),
         ));
     }
     Ok(())

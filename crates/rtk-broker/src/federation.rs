@@ -61,7 +61,7 @@ use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
@@ -579,8 +579,8 @@ pub(crate) struct Federation {
     proxied: Mutex<HashMap<DeviceId, Proxied>>,
     /// The home sessions of peers' devices, for as long as the link is up. At most [`RELAYS`] devices of each peer.
     homes: Mutex<HashMap<BrokerId, HashMap<DeviceId, Homes>>>,
-    /// Serializes proxied-session creation.
-    creating: tokio::sync::Mutex<()>,
+    /// Only requests for the same device wait for its proxy's standing checks.
+    creating: Mutex<HashMap<DeviceId, Weak<tokio::sync::Mutex<()>>>>,
     /// The peers each homed device's session forwarded to, with that session.
     forwarded: Mutex<HashMap<DeviceId, BTreeMap<BrokerId, SessionId>>>,
     seen: Mutex<Seen>,
@@ -748,7 +748,7 @@ impl Federation {
             relayed: Mutex::new(HashMap::new()),
             proxied: Mutex::new(HashMap::new()),
             homes: Mutex::new(HashMap::new()),
-            creating: tokio::sync::Mutex::new(()),
+            creating: Mutex::default(),
             forwarded: Mutex::new(HashMap::new()),
             seen: Mutex::new(Seen::default()),
             cluster: OnceLock::new(),
@@ -1072,7 +1072,7 @@ impl Federation {
             .entry(device)
             .or_default()
             .insert(peer, session.id);
-        let sequenced = crate::session::is_sequenced(frame.cap.as_str(), &frame.op);
+        let query = query_only(&frame);
         match self
             .ask(peer, |id| PeerMessage::Request {
                 id,
@@ -1093,7 +1093,7 @@ impl Federation {
             other => {
                 // The next request locates the space afresh, perhaps through another peer.
                 self.forget_route(space, peer);
-                Err(unanswered(other.err(), sequenced))
+                Err(unanswered(other.err(), query))
             }
         }
     }
@@ -1403,12 +1403,17 @@ fn out_of_reach(answer: &Frame) -> bool {
         .is_ok_and(|refused| refused.outcome == Outcome::TargetUnavailable)
 }
 
-/// What a device hears of a request without an answer. A peer that may have a message or a commit may
-/// have stored it, and nobody knows (§10.1, §19).
-fn unanswered(silence: Option<Silence>, sequenced: bool) -> BrokerError {
+fn query_only(frame: &Frame) -> bool {
+    crate::session::only_asks(frame.cap.as_str(), &frame.op)
+        || crate::session::is_read(frame.cap.as_str(), &frame.op)
+}
+
+/// What a device hears of a request without an answer. A forwarded change may already have
+/// taken effect (§10.1, §19).
+fn unanswered(silence: Option<Silence>, query: bool) -> BrokerError {
     BrokerError::refused(match silence {
         Some(Silence::NotAsked) => Outcome::TargetUnavailable,
-        _ if sequenced => Outcome::OutcomeUnknown { reason: None },
+        _ if !query => Outcome::OutcomeUnknown { reason: None },
         _ => Outcome::TargetUnavailable,
     })
 }
@@ -2718,7 +2723,7 @@ where
         path,
         hops_left: route.hops_left - 1,
     };
-    let sequenced = crate::session::is_sequenced(frame.cap.as_str(), &frame.op);
+    let query = query_only(&frame);
     let asked = federation.ask(next, |id| PeerMessage::Request {
         id,
         route: onward,
@@ -2729,7 +2734,7 @@ where
     });
     let answer = tokio::select! {
         biased;
-        () = over.cancelled() => return refused(unanswered(Some(Silence::NoAnswer), sequenced)),
+        () = over.cancelled() => return refused(unanswered(Some(Silence::NoAnswer), query)),
         answer = asked => answer,
     };
     match answer {
@@ -2741,7 +2746,7 @@ where
         }
         other => {
             federation.forget_route(space, next);
-            refused(unanswered(other.err(), sequenced))
+            refused(unanswered(other.err(), query))
         }
     }
 }
@@ -2846,7 +2851,24 @@ where
     J: JournalStore + Clone + 'static,
 {
     let device = origin.certificate.statement.device;
-    let _creating = federation.creating.lock().await;
+    let gate = {
+        let mut creating = federation
+            .creating
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Only active creators and their waiters keep a gate alive. Reclaim
+        // dead entries before growing the table, including after cancellation.
+        if creating.len() == creating.capacity() {
+            creating.retain(|_, gate| gate.strong_count() != 0);
+        }
+        let slot = creating.entry(device).or_default();
+        slot.upgrade().unwrap_or_else(|| {
+            let gate = Arc::new(tokio::sync::Mutex::new(()));
+            *slot = Arc::downgrade(&gate);
+            gate
+        })
+    };
+    let _creating = gate.lock().await;
     if over.is_cancelled() {
         return Err(BrokerError::refused(Outcome::TargetUnavailable));
     }
@@ -2984,7 +3006,7 @@ async fn pump<P, J>(
         tokio::select! {
             () = tokio::time::sleep(crate::session::DELIVERY_RETRY), if pending => {}
             _ = delivery_changed.changed() => {}
-            live = session.next_live() => match live {
+            live = session.next_live(), if !pending => match live {
                 Some(live) => session.absorb(live).await,
                 None => break true,
             },

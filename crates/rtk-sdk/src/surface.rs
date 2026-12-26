@@ -59,6 +59,36 @@ pub struct HistoricalMessage {
     pub body: SealedBodyView,
 }
 
+impl From<crate::ArchivedMessage> for HistoricalMessage {
+    fn from(held: crate::ArchivedMessage) -> Self {
+        Self {
+            message: held.message,
+            author: held.sender,
+            on_behalf_of: held.on_behalf_of,
+            thread: held.thread,
+            kind: held.kind,
+            at: held.at,
+            host_readable: Some(held.host_readable),
+            body: held.body,
+        }
+    }
+}
+
+impl From<crate::RestoredMessage> for HistoricalMessage {
+    fn from(held: crate::RestoredMessage) -> Self {
+        Self {
+            message: held.message,
+            author: held.sender,
+            on_behalf_of: held.on_behalf_of,
+            thread: held.thread,
+            kind: held.kind,
+            at: held.at,
+            host_readable: held.host_readable,
+            body: held.body,
+        }
+    }
+}
+
 impl From<DecodedValue> for ValueView {
     fn from(value: DecodedValue) -> Self {
         match value {
@@ -89,17 +119,10 @@ impl Endpoint {
     /// first.
     pub async fn take_view(&self, message: MessageRef) -> Result<MessageView> {
         self.run_changed(move |ctx| {
-            if !crate::dispatch::view_available(ctx, message)? {
-                return Ok(Err(Outcome::ViewConsumedUnconfirmed));
-            }
-            if let Err(outcome) = crate::dispatch::component(ctx, message, 0)? {
-                return Ok(Err(outcome));
-            }
-            let (held, body) = match readable(ctx, message)? {
-                Ok(read) => read,
+            let (held, view) = match taken(ctx, message)? {
+                Ok(view) => view,
                 Err(outcome) => return Ok(Err(outcome)),
             };
-            let view = sealed_view(ctx, message, &body)?;
             let mentions = mentions(&view, |target| {
                 crate::mention::held_result(ctx.tx, message, target)
             })?;
@@ -109,15 +132,39 @@ impl Endpoint {
         .map_err(SdkError::Outcome)
     }
 
+    /// [`Self::take_view`] for a surface that shows the body itself, as [`Self::body`] returns it.
+    pub async fn take_body(&self, message: MessageRef) -> Result<SealedBodyView> {
+        self.run_changed(move |ctx| Ok(taken(ctx, message)?.map(|(_, view)| view)))
+            .await?
+            .map_err(SdkError::Outcome)
+    }
+
+    /// Where a message whose views are counted stands (§8.4): `awaiting-view` or
+    /// `view-consumed-unconfirmed`. `None` when its views are not counted. Asking takes no view.
+    pub async fn counted_view(&self, message: MessageRef) -> Result<Option<MessageStateView>> {
+        self.run_changed(move |ctx| match readable(ctx, message)? {
+            Ok((held, _)) => counted(ctx, &held).map(Ok),
+            Err(outcome) => Ok(Err(outcome)),
+        })
+        .await?
+        .map_err(SdkError::Outcome)
+    }
+
     /// A message read from this endpoint's archive of a space or from a restored backup (§7.3,
     /// §7.9). It is history: a request in it is not a request, and what only the live store can
     /// establish (how a reply resolves, who was mentioned, later edits) is not claimed.
+    /// Pass only SDK history or verified report data. This projection relies on the signed
+    /// attribution checked when reading that data and cannot verify a caller-supplied name.
     pub fn archived_view(&self, held: HistoricalMessage) -> Result<MessageView> {
         let content = content(&self.inner.registry, None, held.body.payload)?;
         Ok(MessageView {
             message: held.message,
             author: held.author,
             on_behalf_of: held.on_behalf_of,
+            copy_attribution: Some(match held.on_behalf_of {
+                Some(_) => dto::CopyAttribution::AuthorSigned,
+                None => dto::CopyAttribution::Unknown,
+            }),
             thread: held.thread,
             kind: held.kind,
             state: MessageStateView::Archived,
@@ -156,6 +203,10 @@ impl Endpoint {
             message: message.message,
             author: message.author,
             on_behalf_of: message.on_behalf_of,
+            copy_attribution: Some(match message.on_behalf_of {
+                Some(_) => dto::CopyAttribution::LinkCreator,
+                None => dto::CopyAttribution::Unknown,
+            }),
             thread: message.thread,
             kind,
             state: MessageStateView::LinkSnapshot,
@@ -174,6 +225,8 @@ impl Endpoint {
                 .into_iter()
                 .enumerate()
                 .map(|(index, attachment)| dto::AttachmentInfo {
+                    expires_at: None,
+                    erased: false,
                     index: u32::try_from(index).unwrap_or(u32::MAX),
                     name: attachment.name,
                     media_type: attachment.media_type,
@@ -190,6 +243,46 @@ impl Endpoint {
     }
 }
 
+/// Record one permitted view and return what it shows.
+fn taken(
+    ctx: &mut Ctx<'_>,
+    message: MessageRef,
+) -> Result<std::result::Result<(MessageRecord, SealedBodyView), Outcome>> {
+    if !crate::dispatch::view_available(ctx, message)? {
+        return Ok(Err(Outcome::ViewConsumedUnconfirmed));
+    }
+    if let Err(outcome) = crate::dispatch::component(ctx, message, 0)? {
+        return Ok(Err(outcome));
+    }
+    let (held, body) = match readable(ctx, message)? {
+        Ok(read) => read,
+        Err(outcome) => return Ok(Err(outcome)),
+    };
+    let view = sealed_view(ctx, message, &body)?;
+    Ok(Ok((held, view)))
+}
+
+/// See [`Endpoint::counted_view`].
+fn counted(ctx: &Ctx<'_>, held: &MessageRecord) -> Result<Option<MessageStateView>> {
+    if !views_limited(held) {
+        return Ok(None);
+    }
+    let message = held.reference();
+    let taken = inbox_entry(ctx.tx, message)?.is_some_and(|entry| {
+        matches!(
+            entry.state,
+            InboxState::ViewConsumedUnconfirmed | InboxState::Dispatched(_)
+        )
+    });
+    Ok(Some(
+        if taken && !crate::dispatch::view_available(ctx, message)? {
+            MessageStateView::ViewConsumedUnconfirmed
+        } else {
+            MessageStateView::AwaitingView
+        },
+    ))
+}
+
 /// [`Endpoint::message_view`] inside a transaction. A burn the retention decision makes is kept
 /// only when the caller commits, so a refusal is returned as a value.
 pub(crate) fn local_view(
@@ -200,18 +293,7 @@ pub(crate) fn local_view(
         Ok(read) => read,
         Err(outcome) => return Ok(Err(outcome)),
     };
-    if views_limited(&held) {
-        let taken = inbox_entry(ctx.tx, message)?.is_some_and(|entry| {
-            matches!(
-                entry.state,
-                InboxState::ViewConsumedUnconfirmed | InboxState::Dispatched(_)
-            )
-        });
-        let state = if taken && !crate::dispatch::view_available(ctx, message)? {
-            MessageStateView::ViewConsumedUnconfirmed
-        } else {
-            MessageStateView::AwaitingView
-        };
+    if let Some(state) = counted(ctx, &held)? {
         return withheld(ctx, &held, state, body.lineage.trust_floor.into()).map(Ok);
     }
     let view = sealed_view(ctx, message, &body)?;
@@ -367,6 +449,7 @@ fn withheld(
         message: held.reference(),
         author: held.sender,
         on_behalf_of: crate::delegate::writer(ctx, header)?,
+        copy_attribution: None,
         thread: header.thread,
         kind: header.kind.clone(),
         state,
@@ -393,6 +476,8 @@ fn attachments(held: Vec<crate::AttachmentInfo>) -> Vec<dto::AttachmentInfo> {
     held.into_iter()
         .enumerate()
         .map(|(index, attachment)| dto::AttachmentInfo {
+            expires_at: attachment.expires_at,
+            erased: attachment.erased,
             index: u32::try_from(index).unwrap_or(u32::MAX),
             name: attachment.name,
             media_type: attachment.media_type,
@@ -490,16 +575,7 @@ fn approval_check(
     let Ok(args) = receive::verdict(crate::request::args(ctx.tx, space, asked.request_id))? else {
         return Ok(ApprovalRequestCheck::RequestNotHeld);
     };
-    let same = request.op == asked.op
-        && *args == asked.args
-        && asked.request_generation == crate::ceremony::REQUEST_GENERATION
-        && receive::verdict(crate::ceremony::operation_scope(
-            &request.op,
-            &args,
-            request.message(),
-        ))?
-        .is_ok_and(|scope| scope == asked.scope);
-    Ok(if same {
+    Ok(if crate::approval::asks_for(&request, &args, asked)? {
         ApprovalRequestCheck::MatchesRequest
     } else {
         ApprovalRequestCheck::DiffersFromRequest
@@ -567,7 +643,7 @@ fn content(
 ) -> Result<Content> {
     // A call that starts and a recording of one are told to everyone in the space (§6.14).
     #[cfg(feature = "calls")]
-    let announced = crate::calls::announcement(&payload).map(str::to_owned);
+    let announced = crate::calls::announcement(&payload).map(std::borrow::Cow::into_owned);
     #[cfg(not(feature = "calls"))]
     let announced = None;
     let arguments = |op: &str, bytes: &[u8]| arguments::decode(registry, op, bytes).into();
@@ -901,4 +977,188 @@ fn scoped_mention(
         return Ok(held);
     }
     crate::mention::scoped(ctx, message.space, threads, principal)
+}
+
+/// The same audience calculation serves both preview and queueing (§6.9).
+fn preview(
+    ctx: &mut Ctx<'_>,
+    held: &crate::request::RequestRecord,
+    question: &crate::ApprovalRequest,
+    record: &crate::space::SpaceRecord,
+) -> Result<(dto::ApprovalAskRequest, rtk_proto::Audience)> {
+    let route = crate::approval::asked_of(ctx, held.space, &question.payload())?;
+    let audience = match &route {
+        rtk_proto::Audience::ThreadSubscribers => {
+            let members = crate::space::shown_roster(ctx, held.space)?
+                .into_iter()
+                .map(|member| member.principal)
+                .collect::<std::collections::BTreeSet<_>>();
+            if members.is_empty() {
+                return Err(Outcome::TargetUnavailable.into());
+            }
+            dto::ApprovalAudience::ThreadSubscribers(members.into_iter().collect())
+        }
+        rtk_proto::Audience::Principals(ids) => {
+            dto::ApprovalAudience::Principals(ids.iter().copied().collect())
+        }
+    };
+    Ok((
+        dto::ApprovalAskRequest {
+            target: dto::RequestRef {
+                space: held.space,
+                request: held.request_id(),
+            },
+            original: held.message(),
+            generation: record.policy.generation,
+            audience,
+        },
+        route,
+    ))
+}
+
+impl Endpoint {
+    /// Inspect before asking and poll afterwards. Observations are never execution authority (§6.9).
+    pub async fn approval_status(
+        &self,
+        target: dto::RequestRef,
+    ) -> Result<dto::ApprovalStatusView> {
+        self.run_changed(move |ctx| {
+            let dto::RequestRef { space, request } = target;
+            let held = crate::request::require(ctx.tx, space, request)?;
+            if let Err(outcome) = crate::dispatch::retention_gate(ctx, held.message())? {
+                return Ok(Err(outcome));
+            }
+            let record = crate::space::load(ctx.tx, space)?;
+            let question = crate::ops::held_question(ctx, &held)?;
+            let (ask, _) = preview(ctx, &held, &question, &record)?;
+            let ceremony_required = ctx.inner.registry.resolve(&question.op).ceremony_required;
+            let excluded = [held.requester];
+            let approvers = if ceremony_required {
+                crate::approval::named_people(ctx, &record, &excluded)?
+            } else {
+                crate::approval::named_approvers(&record, &excluded, ctx.now)
+            };
+            let (questions, answers) = observed_answers(ctx, &question, ask.generation)?;
+            Ok(Ok(dto::ApprovalStatusView {
+                ask,
+                operation: question.op,
+                ceremony_required,
+                threshold: u32::try_from(record.policy.approval_threshold.max(1))
+                    .map_err(|_| SdkError::Outcome(Outcome::Failed))?,
+                approvers: approvers.into_iter().collect(),
+                questions,
+                answers,
+            }))
+        })
+        .await?
+        .map_err(SdkError::Outcome)
+    }
+
+    /// Recheck the preview in the outbox transaction. No caller supplies arguments or routing.
+    pub async fn ask_approval(&self, input: dto::ApprovalAskRequest) -> Result<crate::OutboxId> {
+        self.run_changed(move |ctx| {
+            let space = input.target.space;
+            let held = crate::request::require(ctx.tx, space, input.target.request)?;
+            if let Err(outcome) = crate::dispatch::retention_gate(ctx, held.message())? {
+                return Ok(Err(outcome));
+            }
+            if held.history_only || held.result.is_some() || ctx.now >= held.deadline {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            let record = crate::space::load(ctx.tx, space)?;
+            let question = crate::ops::held_question(ctx, &held)?;
+            let (current, audience) = preview(ctx, &held, &question, &record)?;
+            if current != input {
+                return Err(Outcome::CasConflict.into());
+            }
+            let asked = question.payload();
+            crate::ops::queue_question(ctx, space, question.thread, asked, audience).map(Ok)
+        })
+        .await?
+        .map_err(SdkError::Outcome)
+    }
+
+    /// Sign only questions that do not require a person (§6.9, §20.1).
+    pub async fn decide_approval(
+        &self,
+        input: dto::ApprovalDecisionRequest,
+    ) -> Result<crate::OutboxId> {
+        let ask = self
+            .run_changed(move |ctx| {
+                let (message, ask) = crate::bridge_approval::read_question(ctx, input.message)?;
+                if ctx.inner.registry.resolve(&ask.op).ceremony_required
+                    || !crate::bridge_approval::can_answer(
+                        ctx,
+                        &ask,
+                        message.sender,
+                        ctx.principal()?,
+                    )?
+                {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                Ok(ask)
+            })
+            .await?;
+        let decision = match input.decision {
+            dto::ApprovalDecisionView::Approve => rtk_proto::ApprovalDecision::Approve,
+            dto::ApprovalDecisionView::Reject => rtk_proto::ApprovalDecision::Reject,
+        };
+        self.approve(
+            ask,
+            decision,
+            self.now()
+                .saturating_add(rtk_types::DurationMs::from_mins(10)),
+        )
+        .await
+    }
+}
+
+fn observed_answers(
+    ctx: &Ctx<'_>,
+    question: &crate::ApprovalRequest,
+    generation: rtk_types::Generation,
+) -> Result<(Vec<MessageRef>, Vec<dto::ApprovalAnswer>)> {
+    let space = question.space;
+    let request = question.request;
+    let payload = question.payload();
+    let rows: Vec<(Vec<u8>, crate::bridge_approval::Ask)> = ctx.tx.scan(
+        crate::store::kind::APPROVAL_ASK,
+        &crate::request::key(space, request),
+    )?;
+    let mut questions = Vec::new();
+    for (_, row) in rows {
+        if let Ok((_, other)) =
+            receive::verdict(crate::bridge_approval::read_question(ctx, row.message))?
+            && other.payload() == payload
+        {
+            questions.push(row.message);
+        }
+    }
+    let mut answers = Vec::new();
+    let scope = question.scope.digest()?;
+    let operation = rtk_proto::operation_digest(&question.op, &question.args)?;
+    let args = rtk_proto::args_digest(&question.args)?;
+    for (answer, _) in crate::approval::held_for(ctx, space, request, None, |_| true)? {
+        let signed = &answer.approval.statement;
+        if signed.policy_generation == generation
+            && signed.request_generation == question.request_generation
+            && signed.op_id == question.op
+            && signed.op_digest == operation
+            && signed.args_digest == args
+            && signed.scope_digest == scope
+            && let Ok((message, body)) = readable(ctx, answer.message)?
+            && !views_limited(&message)
+            && established(ctx, &message, &body.payload)?
+            && matches!(body.payload,Payload::Approval(ref value) if value==&answer.approval)
+        {
+            answers.push(dto::ApprovalAnswer {
+                message: answer.message,
+                approver: answer.principal,
+                decision: signed.decision.into(),
+                expiry: signed.expiry,
+            });
+        }
+    }
+
+    Ok((questions, answers))
 }

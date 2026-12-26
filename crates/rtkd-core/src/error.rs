@@ -33,6 +33,20 @@ impl Error {
     pub(crate) fn malformed(context: &'static str) -> Self {
         Self::refused(Outcome::Malformed, context)
     }
+    /// Why this daemon's own record `context` does not decode: a newer build wrote it, or it is
+    /// damaged.
+    pub(crate) fn unreadable(context: &'static str) -> impl Fn(rtk_codec::Error) -> Self {
+        move |error| {
+            if error.is_from_newer() {
+                Self::Explained {
+                    outcome: Outcome::CapabilityAbsent,
+                    reason: format!("{context} {}", rtk_codec::WRITTEN_BY_NEWER),
+                }
+            } else {
+                Self::refused(error.outcome(), context)
+            }
+        }
+    }
     pub(crate) fn absent(context: &'static str) -> Self {
         Self::refused(Outcome::CapabilityAbsent, context)
     }

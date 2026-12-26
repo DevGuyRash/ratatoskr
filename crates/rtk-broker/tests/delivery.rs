@@ -15,6 +15,10 @@ use rtk_proto::{BurnRequest, Cursor, Frame, SendAccepted, SessionResume, Signed}
 use rtk_types::{DurationMs, Generation, MessageRef, Outcome, Seq};
 
 on_both! {
+    ceiling_reports_survive_restart_and_distinguish_signed_observations => expiry_reports;
+    a_floor_in_force_before_publication_survives_restart => pending_floor;
+    sender_heads_recover_after_upgrade => sender_upgrade;
+    concurrent_preparations_share_one_sender_position => sender_position;
     member_transport_recovers_the_cursor_and_preserves_burn_and_epoch_order => member_transport;
     legacy_burn_pages_redact_delivery_history_without_rewriting_the_journal => legacy_burn_page;
     legal_holds_supersede_old_ceilings_and_replay_before_expiry => hold_before_automatic_expiry;
@@ -35,8 +39,455 @@ on_both! {
     concurrent_senders_get_one_gap_free_order_per_space => concurrent_senders;
     a_message_to_a_large_space_is_stored_once => store_once_fan_out;
     a_removed_device_reads_up_to_its_removal_and_its_new_stay_after_it => removed_while_away;
+    a_removed_device_learns_of_it_however_many_left_after_it => removed_before_many;
+    what_recipients_report_waits_for_a_sender_that_is_away => reports_while_away;
     attachments_move_as_encrypted_chunks => attachments;
     a_burst_past_the_fan_out_limit_gets_overloaded => fan_out_limit;
+}
+
+/// §15.1: a later publication to the same space waits for the held read.
+/// An independent actor must commit and deliver before we let the read go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_local_read_orders_only_its_space() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (broker, primary, _) = counting::start(&env, Start::default()).await;
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let slow = create_space(&mut owner).await;
+    let other = create_space(&mut owner).await;
+    let (fast, added) = space_with(&mut owner, &mut []).await;
+    let head = send_text(&mut owner, slow, 0, b"before")
+        .await
+        .annotation
+        .statement
+        .seq;
+    let (entered, release) = primary.hold_page(slow, Seq(head.0 + 1));
+    let read = owner.frame(&rtk_proto::CursorRead {
+        space: slow,
+        after: head,
+        max: 10,
+    });
+    let reading = owner.send_frames(vec![read]).await[0];
+    tokio::time::timeout(WAIT, entered).await.unwrap().unwrap();
+    // A two-space operation must wait for the second space too, and a
+    // subsequent request in its first space cannot overtake it.
+    let both = owner.frame(&SessionResume {
+        cursors: vec![
+            Cursor {
+                space: other,
+                after: Seq(0),
+            },
+            Cursor {
+                space: slow,
+                after: head,
+            },
+        ],
+    });
+    let probe = owner.frame(&rtk_proto::CursorRead {
+        space: other,
+        after: Seq(0),
+        max: 0,
+    });
+    let later = owner.frame(&message(&id, slow, 0, &Spec::text(), b"later"));
+    let queued = owner.send_frames(vec![both, probe, later]).await;
+    let accepted = send_text(&mut owner, fast, 1, b"independent").await;
+    assert_eq!(accepted.annotation.statement.seq, Seq(added + 1));
+    assert_eq!(
+        items(&mut owner, 1, WAIT).await[0].body().unwrap(),
+        b"independent"
+    );
+    for &corr in &queued {
+        rtk_testkit::assert_pending(owner.response(corr)).await;
+    }
+    release.send(()).unwrap();
+    let end: rtk_proto::CursorEnd = owner.response(reading).await.unwrap().open().unwrap();
+    assert_eq!((end.space, end.through), (slow, head));
+    owner
+        .response(queued[0])
+        .await
+        .unwrap()
+        .open::<Accepted>()
+        .unwrap();
+    let end: rtk_proto::CursorEnd = owner.response(queued[1]).await.unwrap().open().unwrap();
+    assert_eq!(end.space, other);
+    let sent: SendAccepted = owner.response(queued[2]).await.unwrap().open().unwrap();
+    assert_eq!(sent.annotation.statement.seq, Seq(head.0 + 1));
+    owner.close().await;
+    broker.stop().await;
+}
+
+/// A held page must stop neither requests nor live delivery on the
+/// same socket. The slow page still arrives once the store releases it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_catch_up_page_does_not_block_the_socket() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (broker, primary, _) = counting::start(&env, Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut sender = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let slow = create_space(&mut owner).await;
+    let (fast, added) = space_with(&mut owner, &mut [&mut sender]).await;
+    let archive = create_space(&mut owner).await;
+    let stored = send_text(&mut owner, archive, 0, b"another backlog").await;
+    let first = send_text(&mut owner, slow, 0, b"catch up").await;
+    let after = first.annotation.statement.seq.0 - 1;
+    let (entered, release) = primary.hold_page(slow, first.annotation.statement.seq);
+    resume(&mut owner, slow, after).await;
+    tokio::time::timeout(WAIT, entered).await.unwrap().unwrap();
+    let sent = send_text(&mut owner, fast, 1, b"while reading").await;
+    assert_eq!(sent.annotation.statement.seq, Seq(added + 1));
+    let incoming = send_text(&mut sender, fast, 1, b"from another device").await;
+    let live = items(&mut owner, 2, WAIT).await;
+    assert_seqs(&live, &broker.key, &[added + 1, added + 2]);
+    assert_eq!(
+        live[1].annotation().statement.message_ref(),
+        incoming.annotation.statement.message_ref()
+    );
+    assert_eq!(live[1].body().unwrap(), b"from another device");
+    // Subscribing and reading another backlog must also progress.
+    resume(&mut owner, archive, stored.annotation.statement.seq.0 - 1).await;
+    let page = items(&mut owner, 1, WAIT).await;
+    assert_eq!(
+        page[0].annotation().statement.message_ref(),
+        stored.annotation.statement.message_ref()
+    );
+    release.send(()).unwrap();
+    let got = items(&mut owner, 1, WAIT).await;
+    assert_eq!(
+        got[0].annotation().statement.message_ref(),
+        first.annotation.statement.message_ref()
+    );
+    assert_eq!(got[0].body().unwrap(), b"catch up");
+    sender.close().await;
+    owner.close().await;
+    broker.stop().await;
+}
+
+/// The fan-out is armed before the final read. If that read has already
+/// taken an empty snapshot, a live item arriving meanwhile still has to
+/// reach the reader without a later message to expose the gap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_item_racing_the_last_catch_up_read_arrives_once() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (broker, primary, _) = counting::start(&env, Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut sender = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let (fast, _) = space_with(&mut owner, &mut [&mut sender]).await;
+    let space = create_space(&mut owner).await;
+    let added = add_members(&mut owner, space, 0, &[&sender.id]).await;
+    let hold = || primary.hold_page(space, Seq(added + 1));
+    let (notices, finish_notices) = hold();
+    resume(&mut owner, space, added).await;
+    tokio::time::timeout(WAIT, notices).await.unwrap().unwrap();
+    let (content, finish_content) = hold();
+    finish_notices.send(()).unwrap();
+    tokio::time::timeout(WAIT, content).await.unwrap().unwrap();
+    let (tail, release) = hold();
+    finish_content.send(()).unwrap();
+    tokio::time::timeout(WAIT, tail).await.unwrap().unwrap();
+
+    let raced = send_text(&mut sender, space, 1, b"during handoff").await;
+    send_text(&mut sender, fast, 1, b"still live").await;
+    let live = items(&mut owner, 1, WAIT).await;
+    assert_eq!(live[0].body().unwrap(), b"still live");
+    release.send(()).unwrap();
+    let got = items(&mut owner, 1, WAIT).await;
+    assert_eq!(
+        got[0].annotation().statement.message_ref(),
+        raced.annotation.statement.message_ref()
+    );
+    assert_eq!(got[0].body().unwrap(), b"during handoff");
+    assert!(items(&mut owner, 1, QUIET).await.is_empty());
+    sender.close().await;
+    owner.close().await;
+    broker.stop().await;
+}
+
+// Pipelined POSTs have to sign the second header before the first acknowledgment.
+fn second_message(
+    id: &Identity,
+    first: &rtk_proto::SendMessage,
+    body: &[u8],
+) -> rtk_proto::SendMessage {
+    let space = first.header.statement.space;
+    let link = rtk_proto::ChainLink::GENESIS
+        .next(1, &first.header)
+        .unwrap();
+    let header = altered_header(id, space, &Spec::text(), body, |h| h.prev_link = link);
+    message_with(header, space, 0, body)
+}
+
+/// A synchronous POST cannot overtake an earlier live request on the
+/// same session. Each acknowledgment must take the requested return path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn switching_post_mode_preserves_space_order() {
+    use rtk_broker::wire::SpaceCreate;
+    use rtk_proto::CursorRead;
+    use rtk_types::SpaceId;
+    use std::time::Duration;
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (broker, primary, _) = counting::start(&env, Start::default()).await;
+    let id = env.org.identity();
+    let mut client = Https::new(broker.addr, &env.ca);
+    client.establish(&id).await.unwrap();
+    let space = SpaceId::from_bytes(random16());
+    let create = SpaceCreate {
+        space,
+        epoch: 0,
+        policy: rtk_broker::SpacePolicy::new_private(id.principal),
+    };
+    let made = client.frames(vec![Frame::wrap(1, &create).unwrap()]).await;
+    open_or_refusal::<rtk_broker::wire::SpaceCreated>(&made[0]).unwrap();
+    let live = |frame: Frame| {
+        client.authed(
+            "POST",
+            "/v1/frames?live=1",
+            rtk_codec::to_vec(&vec![frame]).unwrap(),
+        )
+    };
+    let (entered, release) = primary.hold_page(space, Seq(1));
+    let read = Frame::wrap(
+        2,
+        &CursorRead {
+            space,
+            after: Seq(0),
+            max: 1,
+        },
+    )
+    .unwrap();
+    let sent = message(&id, space, 0, &Spec::text(), b"first");
+    let first = Frame::wrap(3, &sent).unwrap();
+    let second = Frame::wrap(4, &second_message(&id, &sent, b"second")).unwrap();
+    for frame in [read, first] {
+        let reply = live(frame).await;
+        assert_eq!(reply.status, 200);
+        assert!(
+            rtk_codec::from_slice::<Vec<Frame>>(&reply.body)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    tokio::time::timeout(WAIT, entered).await.unwrap().unwrap();
+    let later = client.frames(vec![second]);
+    tokio::pin!(later);
+    let early = tokio::time::timeout(Duration::from_secs(2), &mut later).await;
+    release.send(()).unwrap();
+    let response = match early {
+        Ok(response) => response,
+        Err(_) => tokio::time::timeout(WAIT, later).await.unwrap(),
+    };
+    assert_eq!(response.len(), 1);
+    assert_eq!(response[0].corr, 4);
+    let second = open_or_refusal::<SendAccepted>(&response[0]).unwrap();
+    let replies = tokio::time::timeout(WAIT, async {
+        let mut replies = Vec::new();
+        loop {
+            let batch = client.poll(500).await;
+            let done = batch.iter().any(|frame| frame.corr == 3);
+            replies.extend(batch);
+            if done {
+                return replies;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let (first, read) = replies.split_last().unwrap();
+    assert!(read.iter().all(|frame| frame.corr == 2));
+    read.last().unwrap().open::<rtk_proto::CursorEnd>().unwrap();
+    assert_eq!(first.corr, 3);
+    let first = open_or_refusal::<SendAccepted>(first).unwrap();
+    assert!(
+        client.poll(100).await.is_empty(),
+        "POST reply leaked onto the live stream"
+    );
+    broker.stop().await;
+    assert_eq!(
+        second.annotation.statement.seq.0,
+        first.annotation.statement.seq.0 + 1
+    );
+}
+
+/// A plain server supports the same live opt-in as a federating one.
+/// Hold the actor at its authority append, with both sends in the same POST.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_local_actor_does_not_block_a_live_https_batch() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (broker, primary, _) = counting::start(&env, Start::default()).await;
+    let id = env.org.identity();
+    let mut client = Https::new(broker.addr, &env.ca);
+    client.establish(&id).await.unwrap();
+    let [slow, fast] = [(); 2].map(|_| rtk_types::SpaceId::from_bytes(random16()));
+    let create = |space| rtk_broker::wire::SpaceCreate {
+        space,
+        epoch: 0,
+        policy: rtk_broker::SpacePolicy::new_private(id.principal),
+    };
+    let send = |space, body: &[u8]| message(&id, space, 0, &Spec::text(), body);
+    let before = send(slow, b"before");
+    let setup = client
+        .frames(vec![
+            Frame::wrap(1, &create(slow)).unwrap(),
+            Frame::wrap(2, &create(fast)).unwrap(),
+            Frame::wrap(3, &before).unwrap(),
+        ])
+        .await;
+    let first: SendAccepted = setup[2].open().unwrap();
+    let (entered, release) = primary.hold_next_authority_append(slow);
+    let requests = vec![
+        Frame::wrap(4, &burn_of(&id, slow, &first)).unwrap(),
+        Frame::wrap(5, &second_message(&id, &before, b"later")).unwrap(),
+        Frame::wrap(6, &send(fast, b"independent")).unwrap(),
+    ];
+    let body = rtk_codec::to_vec(&requests).unwrap();
+    tokio::time::timeout(WAIT, async {
+        let reply = client.authed("POST", "/v1/frames?live=1", body).await;
+        assert_eq!(reply.status, 200);
+        assert!(
+            rtk_codec::from_slice::<Vec<Frame>>(&reply.body)
+                .unwrap()
+                .is_empty()
+        );
+        entered.await.unwrap();
+        let early = client.poll(5000).await;
+        assert_eq!(early.len(), 1);
+        assert_eq!(early[0].corr, 6);
+        let sent: SendAccepted = early[0].open().unwrap();
+        assert_eq!(sent.annotation.statement.space, fast);
+        release.send(()).unwrap();
+        let mut late = Vec::new();
+        while late.len() < 2 {
+            late.extend(client.poll(500).await);
+        }
+        assert_eq!([late[0].corr, late[1].corr], [4, 5]);
+        late[0].open::<AuthorityAck>().unwrap();
+        let sent: SendAccepted = late[1].open().unwrap();
+        assert_eq!(sent.annotation.statement.space, slow);
+    })
+    .await
+    .expect("the other space can publish before the burn finishes");
+    broker.stop().await;
+}
+
+async fn remove_sender_registers(env: &Env, space: rtk_types::SpaceId, id: &Identity) {
+    // A pre-upgrade store has the commit and burn notice but no chain registers.
+    for (label, suffix) in [
+        ("sender-head", id.device.as_bytes().as_slice()),
+        ("sender-heads-ready", &[]),
+    ] {
+        let mut bytes = Vec::new();
+        rtk_codec::write_bytes(&mut bytes, label.as_bytes());
+        rtk_codec::write_bytes(&mut bytes, suffix);
+        let params = [
+            SqlParam::Bytes(space.as_bytes().to_vec()),
+            SqlParam::Bytes(rtk_crypto::sha256(&bytes).to_vec()),
+        ];
+        assert_eq!(
+            env.query_count(
+                Db::Primary,
+                "SELECT count(*) FROM registers WHERE space_id=$1 AND key=$2",
+                &params
+            )
+            .await,
+            1
+        );
+        env.execute(
+            Db::Primary,
+            "DELETE FROM registers WHERE space_id=$1 AND key=$2",
+            &params,
+        )
+        .await;
+    }
+}
+
+async fn sender_upgrade(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut alice).await;
+    add_members(&mut alice, space, 0, &[&env.org.identity()]).await;
+    let sent = send_text(&mut alice, space, 1, b"temporary").await;
+    open_or_refusal::<AuthorityAck>(&alice.call(&burn_of(&id, space, &sent)).await).unwrap();
+    alice.close().await;
+    broker.stop().await;
+
+    remove_sender_registers(&env, space, &id).await;
+
+    let broker = env.start(Start::default()).await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &id).await;
+    send_text(&mut alice, space, 1, b"after upgrade").await;
+    send_text(&mut alice, space, 1, b"next position").await;
+    alice.close().await;
+    broker.stop().await;
+}
+
+async fn sender_position(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let space = create_space(&mut alice).await;
+    let pending = message(&alice.id, space, 0, &Spec::text(), b"draft");
+    let member = env.org.identity();
+    let invite = commit(&alice.id, space, 0, Generation(1), &[&member], &[]);
+    let first = send_text(&mut alice, space, 0, b"first")
+        .await
+        .annotation
+        .statement
+        .seq
+        .0;
+    assert_eq!(
+        open_or_refusal::<SendAccepted>(&alice.call(&pending).await),
+        Err(Outcome::HeaderMismatch)
+    );
+    assert_eq!(
+        open_or_refusal::<SendAccepted>(&alice.call(&invite).await),
+        Err(Outcome::HeaderMismatch)
+    );
+    assert_eq!(
+        add_members(&mut alice, space, 0, &[&member]).await,
+        first + 1
+    );
+    assert_eq!(
+        send_text(&mut alice, space, 1, b"draft")
+            .await
+            .annotation
+            .statement
+            .seq,
+        Seq(first + 2)
+    );
+    alice.close().await;
+    broker.stop().await;
+}
+/// An authorization captured before the storage read cannot grant
+/// access to the next stay's rows, even to their high-water mark.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removal_during_a_cursor_read_limits_the_page_and_its_head() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (broker, primary, _) = counting::start(&env, Start::default()).await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let bob_id = env.org.identity();
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (space, added) = space_with(&mut alice, &mut [&mut bob]).await;
+    bob.close().await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (entered, release) = primary.hold_before_page(space, Seq(added + 1));
+    let read = bob.frame(&rtk_proto::CursorRead {
+        space,
+        after: Seq(added),
+        max: 16,
+    });
+    let corr = bob.send_frames(vec![read]).await[0];
+    tokio::time::timeout(WAIT, entered).await.unwrap().unwrap();
+    let remove = commit(&alice.id, space, 1, Generation(1), &[], &[bob_id.device]);
+    let removed: SendAccepted = open_or_refusal(&alice.call(&remove).await).unwrap();
+    let until = removed.annotation.statement.seq;
+    send_text(&mut alice, space, 2, b"after the removal").await;
+    release.send(()).unwrap();
+    let item = bob.response(corr).await.unwrap();
+    assert_eq!(Item::from_frame(&item).unwrap().seq(), until.0);
+    let end: rtk_proto::CursorEnd = bob.response(corr).await.unwrap().open().unwrap();
+    assert_eq!(end.through, until);
+    bob.close().await;
+    alice.close().await;
+    broker.stop().await;
 }
 
 /// Bob is removed while he is away, and added again before he is back. He reads what was said up to
@@ -108,6 +559,127 @@ async fn removed_while_away(env: Env) {
     assert!(between < again);
     alice.close().await;
     bob.close().await;
+    broker.stop().await;
+}
+
+/// Bob is removed while he is away, and after him more devices than a roster names. He still reads
+/// up to his removal.
+async fn removed_before_many(env: Env) {
+    const BATCH: usize = 65;
+    let broker = env.start(Start::default()).await;
+    let bob_id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (space, added) = space_with(&mut alice, &mut [&mut bob]).await;
+    bob.close().await;
+
+    let position = |accepted: SendAccepted| accepted.annotation.statement.seq.0;
+    let removal = commit(&alice.id, space, 1, Generation(1), &[], &[bob_id.device]);
+    let removal = position(open_or_refusal(&alice.call(&removal).await).unwrap());
+    for round in 0..4 {
+        let epoch = 2 + 2 * round;
+        let others: Vec<Identity> = (0..BATCH).map(|_| env.org.identity()).collect();
+        let named: Vec<&Identity> = others.iter().collect();
+        add_members(&mut alice, space, epoch, &named).await;
+        let devices: Vec<_> = others.iter().map(|other| other.device).collect();
+        let gone = commit(&alice.id, space, epoch + 1, Generation(1), &[], &devices);
+        open_or_refusal::<SendAccepted>(&alice.call(&gone).await).unwrap();
+    }
+
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    resume(&mut bob, space, added).await;
+    let read = items_through(&mut bob, removal, WAIT).await;
+    assert_seqs(&read, &broker.key, &[removal]);
+    // Somebody who was never there is told no more than before.
+    let mut stranger = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let read = SessionResume {
+        cursors: vec![Cursor {
+            space,
+            after: Seq(added),
+        }],
+    };
+    assert_eq!(refused(&stranger.call(&read).await), Outcome::NotFound);
+    alice.close().await;
+    bob.close().await;
+    stranger.close().await;
+    broker.stop().await;
+}
+
+/// Alice sends and goes away. Bob acknowledges one message and refuses the other. The broker
+/// restarts, and Alice reads both reports when she is back, again until she says that she has them.
+async fn reports_while_away(env: Env) {
+    use rtk_broker::wire::{KeptReports, Report, ReportsRead};
+    let broker = env.start(Start::default()).await;
+    let (alice_id, bob_id) = (env.org.identity(), env.org.identity());
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let read = send_text(&mut alice, space, 1, b"read").await;
+    let refusal = send_text(&mut alice, space, 1, b"refused").await;
+    alice.close().await;
+
+    let message = |accepted: &SendAccepted| accepted.annotation.statement.message_ref();
+    let receipt = |message| {
+        let receipt = rtk_proto::Receipt::new(
+            rtk_proto::ReceiptKind::DeliveredToEndpoint,
+            rtk_proto::ReceiptSubject::Message(message),
+            rtk_proto::Issuer::Device(bob_id.device),
+            now(),
+        );
+        Signed::sign(receipt.unwrap(), &bob_id.key).unwrap()
+    };
+    let delivered = receipt(message(&read));
+    // One about a message that nobody sent is nobody's to read.
+    let mut invented = message(&read);
+    invented.header_digest = rtk_types::HeaderDigest::from_bytes([7; 32]);
+    let receipts = rtk_proto::Receipts {
+        receipts: vec![delivered.clone(), receipt(invented)],
+    };
+    open_or_refusal::<Accepted>(&bob.call(&receipts).await).unwrap();
+    let denial = rtk_proto::Denial {
+        message: message(&refusal),
+        outcome: Outcome::PolicyDenied,
+    };
+    open_or_refusal::<Accepted>(&bob.call(&denial).await).unwrap();
+    bob.close().await;
+    broker.stop().await;
+    env.before_first_audit();
+
+    let broker = env.start(Start::default()).await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    use rtk_retention::audit::{AuditKind, AuditSubject};
+    let events = broker.audited(space).await;
+    let deliveries: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == AuditKind::Delivered)
+        .collect();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].actor, Some(bob_id.device));
+    assert_eq!(deliveries[0].subject, AuditSubject::Message(message(&read)));
+    let kept = [Report::Receipt(delivered), Report::Denial(denial)];
+    let mut through = 0;
+    for _ in 0..2 {
+        let page = alice.call(&ReportsRead { space, taken: 0 }).await;
+        let page: KeptReports = open_or_refusal(&page).unwrap();
+        assert_eq!(page.reports, kept);
+        through = page.through;
+    }
+    // They are hers alone.
+    let page = bob.call(&ReportsRead { space, taken: 0 }).await;
+    let page: KeptReports = open_or_refusal(&page).unwrap();
+    assert!(page.reports.is_empty());
+    for taken in [through, 0] {
+        let page = alice.call(&ReportsRead { space, taken }).await;
+        let page: KeptReports = open_or_refusal(&page).unwrap();
+        assert!(page.reports.is_empty());
+    }
+    let mut stranger = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let page = stranger.call(&ReportsRead { space, taken: 0 }).await;
+    assert_eq!(refused(&page), Outcome::NotFound);
+    for client in [alice, bob, stranger] {
+        client.close().await;
+    }
     broker.stop().await;
 }
 
@@ -311,6 +883,15 @@ async fn cursor_domain(env: Env) {
         assert_eq!(refused(&reply), Outcome::Malformed, "read after {after}");
     }
     let sent = send_text(&mut alice, space, 1, b"after the refusals").await;
+    let position = fresh
+        .call(&rtk_proto::CursorRead {
+            space,
+            after: Seq(added),
+            max: 0,
+        })
+        .await;
+    let end: rtk_proto::CursorEnd = open_or_refusal(&position).unwrap();
+    assert_eq!(end.through, sent.annotation.statement.seq);
     assert!(
         items(&mut fresh, 1, QUIET).await.is_empty(),
         "the refused resumes subscribed nothing"
@@ -502,6 +1083,39 @@ async fn who_burns(env: Env) {
     for client in [alice, bob, carol] {
         client.close().await;
     }
+    broker.stop().await;
+}
+
+async fn pending_floor(env: Env) {
+    let id = env.org.identity();
+    let broker = env.start(Start::default()).await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut alice).await;
+    let sent = send_text(&mut alice, space, 0, b"retain").await;
+    let floor = DurationMs::from_hours(1);
+    let control = Spec {
+        kind: rtk_types::Kind::Control,
+        op_class: rtk_types::OpClass::Control,
+        claim: Some((
+            rtk_proto::StateChange::RaiseRetentionFloor(floor),
+            Generation(0),
+        )),
+        ..Spec::text()
+    };
+    let change = message(&id, space, 0, &control, b"policy");
+    open_or_refusal::<SendAccepted>(&alice.call(&change).await).unwrap();
+    alice.close().await;
+    broker.stop().await;
+
+    let broker = env.start(Start::default()).await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &id).await;
+    let request = burn_of(&id, space, &sent);
+    assert_eq!(
+        open_or_refusal::<AuthorityAck>(&alice.call(&request).await).unwrap_err(),
+        Outcome::BurnConflictsRetentionFloor
+    );
+    send_text(&mut alice, space, 0, b"still live").await;
+    alice.close().await;
     broker.stop().await;
 }
 
@@ -1478,6 +2092,9 @@ async fn attachments(env: Env) {
     };
     open_or_refusal::<BlobChunk>(&alice.call(&read(blobs[0])).await).unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    // A delayed retry cannot revive the expired ciphertext before the sweep.
+    let later = ends(blobs[0], now.saturating_add(DurationMs::from_hours(1)));
+    open_or_refusal::<Accepted>(&alice.call(&later).await).unwrap();
     assert_eq!(
         refused(&alice.call(&read(blobs[0])).await),
         Outcome::NotFound,
@@ -1975,6 +2592,7 @@ async fn hold_before_automatic_expiry(env: Env) {
         rtk_types::RetentionClass::new(DurationMs::from_secs(10), Some(DurationMs::from_secs(10)))
             .unwrap();
     let change = rtk_broker::retention_policy::Change {
+        through: None,
         policy: rtk_broker::wire::PolicyChange { space, policy },
         retention: hold,
     };
@@ -2139,6 +2757,7 @@ async fn legacy_burn_page(env: Env) {
     .unwrap();
     owner.close().await;
     broker.stop().await;
+    remove_sender_registers(&env, space, &owner_id).await;
     let previous = env.journal_head(Db::Authority, event.scope()).await;
     let guessed_body = rtk_codec::to_vec(&LegacyRecord {
         event: event.clone(),
@@ -2343,6 +2962,10 @@ async fn legacy_burn_page(env: Env) {
             .tombstones
             .is_empty()
     );
+    // Only this old development layout lacks the signed header. It still
+    // serves the feed, but cannot safely resume a chain from a digest alone.
+    let next = message(&owner_id, space, 0, &Spec::text(), b"after legacy burn");
+    assert_eq!(refused(&owner.call(&next).await), Outcome::Failed);
     owner.close().await;
     broker.stop().await;
     assert_eq!(
@@ -2688,6 +3311,7 @@ async fn retention_restart(pre_schedule: bool) {
     let mut policy = rtk_broker::SpacePolicy::new_private(id.principal);
     policy.generation = rtk_types::Generation(2);
     let change = rtk_broker::retention_policy::Change {
+        through: None,
         policy: rtk_broker::wire::PolicyChange { space, policy },
         retention: rtk_types::RetentionClass::new(
             DurationMs::ZERO,
@@ -3328,5 +3952,166 @@ async fn member_transport(env: Env) {
         Outcome::PolicyDenied
     );
     bob.close().await;
+    broker.stop().await;
+}
+
+async fn expiry_reports(env: Env) {
+    use rtk_broker::wire::{KeptReports, Report, ReportsRead};
+    use rtk_proto::{Issuer, Receipt, ReceiptKind, ReceiptSubject, Receipts};
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let options = || Start {
+        clock: Some(clock.clone()),
+        ..Start::default()
+    };
+    let broker = env.start(options()).await;
+    let (author, reader) = (env.org.identity(), env.org.identity());
+    let mut alice = Client::connect(broker.addr, &env.ca, &author).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &reader).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let mut messages = Vec::new();
+    for body in [b"one", b"two", b"six"] {
+        let header = altered_header(&author, space, &Spec::text(), body, |h| {
+            h.retention_class =
+                rtk_types::RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_secs(5)))
+                    .unwrap();
+        });
+        let accepted: SendAccepted =
+            open_or_refusal(&alice.call(&message_with(header, space, 1, body)).await).unwrap();
+        messages.push(accepted.annotation.statement.message_ref());
+    }
+    alice.close().await;
+    // All three reached the transport. Only the last two have endpoint evidence.
+    let _ = items_through(&mut bob, messages[2].seq.0, WAIT).await;
+    let signed = |index: usize, kind| {
+        Signed::sign(
+            Receipt::new(
+                kind,
+                ReceiptSubject::Message(messages[index]),
+                Issuer::Device(reader.device),
+                clock.now(),
+            )
+            .unwrap(),
+            &reader.key,
+        )
+        .unwrap()
+    };
+    let reports = Receipts {
+        receipts: vec![
+            signed(1, ReceiptKind::DeliveredToEndpoint),
+            signed(2, ReceiptKind::DeliveredToEndpoint),
+            signed(2, ReceiptKind::AcknowledgedByAgent),
+        ],
+    };
+    open_or_refusal::<Accepted>(&bob.call(&reports).await).unwrap();
+    clock.advance(DurationMs::from_secs(6));
+    let _ = bob
+        .call(&rtk_proto::CursorRead {
+            space,
+            after: Seq(0),
+            max: 10,
+        })
+        .await;
+    open_or_refusal::<Accepted>(
+        &bob.call(&Receipts {
+            receipts: vec![signed(1, ReceiptKind::Burned)],
+        })
+        .await,
+    )
+    .unwrap();
+    bob.close().await;
+    broker.stop().await;
+    let broker = env.start(options()).await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &author).await;
+    let page: KeptReports =
+        open_or_refusal(&alice.call(&ReportsRead { space, taken: 0 }).await).unwrap();
+    let mut claims = BTreeMap::new();
+    let mut recipient = false;
+    for report in page.reports {
+        let Report::Receipt(claim) = report else {
+            panic!("unexpected denial")
+        };
+        if claim.statement.kind() != ReceiptKind::Burned {
+            continue;
+        }
+        let ReceiptSubject::Message(target) = claim.statement.subject() else {
+            panic!("wrong subject")
+        };
+        match claim.statement.issuer() {
+            Issuer::Broker(id) => {
+                assert_eq!(id, rtk_proto::BrokerId::from_key(&broker.key));
+                let receipt = claim.verify(&broker.key).unwrap();
+                assert!(
+                    claims
+                        .insert(target.seq, receipt.expiry().to_vec())
+                        .is_none()
+                );
+            }
+            Issuer::Device(id) => {
+                assert_eq!(id, reader.device);
+                claim.verify(&reader.key.verifying_key()).unwrap();
+                assert_eq!(*target, messages[1]);
+                recipient = true;
+            }
+        }
+    }
+    assert!(recipient);
+    assert_eq!(
+        claims,
+        BTreeMap::from([
+            (
+                messages[0].seq,
+                vec![(reader.principal, Outcome::ExpiredUndelivered)]
+            ),
+            (
+                messages[1].seq,
+                vec![(reader.principal, Outcome::ExpiredUnacknowledged)]
+            ),
+            (messages[2].seq, vec![]),
+        ])
+    );
+    alice.close().await;
+    broker.stop().await;
+}
+
+/// PRD §13.9. A busy actor is no evidence of lost membership and no
+/// reason to disclose that a private space has an actor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stalled_actor_only_delays_members() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (broker, primary, _) = counting::start(&env, Start::default()).await;
+    let owner = env.org.identity();
+    let member = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &owner).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &member).await;
+    let mut other = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let space = create_space(&mut alice).await;
+    add_members(&mut alice, space, 0, &[&member]).await;
+    let sent = send_text(&mut alice, space, 1, b"waiting").await;
+    let burn = burn_of(&owner, space, &sent);
+    let (entered, release) = primary.hold_next_authority_append(space);
+    let read = |space| rtk_proto::CursorRead {
+        space,
+        after: sent.annotation.statement.seq,
+        max: 0,
+    };
+    let check = async {
+        entered.await.unwrap();
+        for target in [space, rtk_types::SpaceId::from_bytes(random16())] {
+            assert_eq!(refused(&other.call(&read(target)).await), Outcome::NotFound);
+        }
+        assert_eq!(
+            refused(&bob.call(&read(space)).await),
+            Outcome::TargetUnavailable
+        );
+        release.send(()).unwrap();
+    };
+    let (reply, ()) = tokio::time::timeout(WAIT, async { tokio::join!(alice.call(&burn), check) })
+        .await
+        .unwrap();
+    open_or_refusal::<AuthorityAck>(&reply).unwrap();
+    assert!(bob.call(&read(space)).await.is::<rtk_proto::CursorEnd>());
+    other.close().await;
+    bob.close().await;
+    alice.close().await;
     broker.stop().await;
 }

@@ -54,6 +54,7 @@ async fn a_person_with_two_daemons_views_a_view_once_message_once() {
         confidentiality: Confidentiality::Sealed,
         discoverability: Discoverability::Unlisted,
         required_capabilities: vec![],
+        required_proven: Vec::new(),
         retention: None,
         policy: Some(policy),
         profile: CryptoProfile::Standard,

@@ -52,6 +52,12 @@ pub(super) async fn fill(
     match webhooks::load(&context.state_dir, id)? {
         Some(Hook::Egress(hook)) => {
             let now = runtime.endpoint().now();
+            entry.deliveries = hook
+                .delivered
+                .iter()
+                .copied()
+                .map(super::super::diagnostics::delivered)
+                .collect();
             let view = &mut entry.view;
             view.generation = hook
                 .keys
@@ -145,6 +151,12 @@ pub(super) async fn fill(
         {
             let client = runtime.sequencer().await?;
             let status = ping(&client, entry.view.space, PingHookAction::Inspect(id)).await?;
+            entry.view.last_ping_delivery = status
+                .last_delivery
+                .as_ref()
+                .map(rtk_api::dto::Rce::new)
+                .transpose()
+                .map_err(domain)?;
             described(&mut entry.view, status);
         }
         None => {}
@@ -570,6 +582,7 @@ async fn register_egress(
                 cursor: rtk_types::Seq(0),
                 spent: 0,
                 jobs: Vec::new(),
+                delivered: Vec::new(),
                 authored: Vec::new(),
                 told: Default::default(),
             },
@@ -578,7 +591,10 @@ async fn register_egress(
             operation,
             Outcome::CeremonyRequired,
             Some(proposal),
-            Some(rtk_webhooks::registration::RETENTION_NOTICE),
+            Some(&format!(
+                "{} A different human with approval:sign must inspect rtk approval list and confirm on their own device. Repeat rtk webhook register with approval set to this proposal ID.",
+                rtk_webhooks::registration::RETENTION_NOTICE
+            )),
         );
     };
     let id = proposed(context, proposal)?;

@@ -77,6 +77,7 @@ pub(super) async fn dispatch(
             if let Some(required) = input.required_capabilities {
                 group.required = required.into_iter().collect();
             }
+            group.required_proven.extend(input.required_proven);
             if let Some(profile) = input.profile {
                 group.profile = profile_for(profile);
             }
@@ -177,6 +178,20 @@ pub(super) async fn dispatch(
                 }),
                 default_burn: Some(default_burn),
                 auditor: Some(input.auditor),
+                ..Default::default()
+            };
+            commit_policy(
+                operation,
+                input.space,
+                input.if_generation,
+                change,
+                &endpoint,
+            )
+            .await
+        }
+        (OperationId::SpacePolicySetThreshold, Request::SpacePolicySetThreshold(input)) => {
+            let change = rtk_sdk::space_management::PolicyChange {
+                approval_threshold: Some(input.threshold as usize),
                 ..Default::default()
             };
             commit_policy(
@@ -446,7 +461,12 @@ pub(super) fn template_for(
         "template.forum" => SpaceTemplate::Forum,
         "template.announce" => SpaceTemplate::Announce,
         "template.paste" => SpaceTemplate::Paste,
-        _ => return Err(Error::refused(Outcome::NotFound, "space template")),
+        _ => {
+            return Err(Error::refused(
+                Outcome::NotFound,
+                "Unknown template. This build cannot check an organization's template yet.",
+            ));
+        }
     };
     endpoint.release_template(template)
 }
@@ -579,13 +599,7 @@ async fn create(
     endpoint: &EndpointRuntime,
     context: &DispatchContext,
 ) -> Result<Value> {
-    let template = template_for(endpoint, &input.template)?;
-    let options = creation_options(endpoint, input).await?;
-    let kind = match template.template {
-        SpaceTemplate::Solo => SpaceKind::Solo,
-        SpaceTemplate::Direct => return Err(Error::malformed("direct template requires dm")),
-        _ => SpaceKind::Group,
-    };
+    let (template, kind, options) = creation_plan(endpoint, input).await?;
     let sdk = endpoint.endpoint();
     let client = endpoint.sequencer().await.ok();
     let created = match &client {
@@ -1072,46 +1086,44 @@ async fn remove(
             )),
         );
     }
-    let mut devices = endpoint
-        .endpoint()
-        .managed_member_devices(space, principal, true)
-        .await
-        .map_err(domain)?;
-    devices.retain(|member| device.is_none_or(|device| device == *member));
-    if devices.is_empty() {
-        return Err(Error::refused(
-            Outcome::NotFound,
-            "this device of theirs is not in the space",
-        ));
-    }
-    // The order is about their membership as it is now. While one device is taken out, somebody may
-    // let another one in again.
-    let mut members = Vec::new();
-    for device in devices {
-        let since = endpoint.endpoint().admitted_at(space, device).await;
-        members.push((device, since.map_err(domain)?));
-    }
     let client = endpoint.sequencer().await?;
-    // This decision is the later one: an open invitation does not bring them back.
-    endpoint
-        .endpoint()
-        .end_invitations(space, principal)
+    let sdk = endpoint.endpoint();
+    let members = sdk
+        .order_removal(space, principal, device)
         .await
         .map_err(domain)?;
+    if members.is_empty() {
+        // A later admission is a new decision. Check absence against the sequencer,
+        // without silently extending the operator's order to a stay they never saw.
+        client
+            .read_through(space, std::time::Duration::from_secs(10))
+            .await
+            .map_err(domain)?;
+        match sdk.managed_member_devices(space, principal, true).await {
+            Ok(devices) if devices.iter().any(|d| device.is_none_or(|only| *d == only)) => {
+                return Err(domain(Outcome::CasConflict));
+            }
+            Err(error) if error.outcome() != Outcome::NotFound => return Err(domain(error)),
+            _ => {
+                return Err(Error::refused(
+                    Outcome::NotFound,
+                    "no matching device is in the space",
+                ));
+            }
+        }
+    }
     let generation = endpoint
         .endpoint()
         .space_info(space)
         .await
         .map_err(domain)?
         .policy_generation;
-    let sdk = endpoint.endpoint();
-    // Every device is tried, whatever becomes of another.
-    let mut unfinished = Vec::new();
+    // Only one commit can be outstanding. The other admissions are durable already.
     let mut refused = None;
     for (device, since) in &members {
         match take_out(sdk, &client, space, *device, *since).await {
             Ok(()) => {}
-            Err(NotOut::Unanswered) => unfinished.push(*device),
+            Err(NotOut::Unanswered) => break,
             Err(NotOut::Refused(error)) => {
                 refused.get_or_insert(error);
             }
@@ -1140,15 +1152,13 @@ async fn remove(
         (inside, seq) = left().await?;
     }
     if !inside.is_empty() {
-        let others = inside.iter().any(|device| !unfinished.contains(device));
-        return Err(match (unfinished.is_empty(), others) {
-            (false, false) => unknown(),
-            (false, true) => Error::refused(
+        if sdk.removal_pending(space, inside).await.map_err(domain)? {
+            return Err(Error::refused(
                 Outcome::OutcomeUnknown { reason: None },
-                "the broker has not confirmed the removal of one of their devices, so whether it happened is not known yet. This daemon goes on trying that one by itself, and not the others that are still in the space. Look at the space again in a minute or two and remove those again",
-            ),
-            (true, _) => refused.unwrap_or_else(|| domain(Outcome::CasConflict)),
-        });
+                "the removal has not finished. This daemon continues with the original admissions only. Check the space again before repeating the order",
+            ));
+        }
+        return Err(refused.unwrap_or_else(|| domain(Outcome::CasConflict)));
     }
     let returns = endpoint
         .endpoint()
@@ -1286,6 +1296,24 @@ async fn not_done(
     }
 }
 
+pub(super) async fn creation_plan(
+    endpoint: &EndpointRuntime,
+    input: rtk_api::dto::SpaceCreateRequest,
+) -> Result<(
+    rtk_policy::TemplateDocument,
+    SpaceKind,
+    rtk_sdk::space_management::CreationOptions,
+)> {
+    let template = template_for(endpoint, &input.template)?;
+    let options = creation_options(endpoint, input).await?;
+    let kind = match template.template {
+        SpaceTemplate::Solo => SpaceKind::Solo,
+        SpaceTemplate::Direct => return Err(Error::malformed("direct template requires dm")),
+        _ => SpaceKind::Group,
+    };
+    Ok((template, kind, options))
+}
+
 async fn creation_options(
     endpoint: &EndpointRuntime,
     input: rtk_api::dto::SpaceCreateRequest,
@@ -1317,6 +1345,7 @@ async fn creation_options(
                 .burn_ceiling,
         )?,
         required: input.required_capabilities.into_iter().collect(),
+        required_proven: input.required_proven.into_iter().collect(),
         witness_keys,
         ..Default::default()
     };

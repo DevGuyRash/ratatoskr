@@ -340,6 +340,26 @@ pub(crate) struct Session {
     _database: Database,
 }
 impl Session {
+    pub fn rollback(&mut self) {
+        self.sender.take();
+    }
+
+    /// A routed principal lookup uses the first shard's WAL reader. Keep the
+    /// same rollback-on-cancellation guarantee as a call on this shard.
+    pub async fn read_from<T: Send + 'static>(
+        &mut self,
+        database: &Database,
+        operation: impl FnOnce(&Connection) -> StoreResult<T> + Send + 'static,
+    ) -> StoreResult<T> {
+        let sender = self
+            .sender
+            .take()
+            .ok_or(StoreError::Backend("SQLite writer unavailable".into()))?;
+        let result = database.read(operation).await?;
+        self.sender = Some(sender);
+        Ok(result)
+    }
+
     pub async fn call<T: Send + 'static>(
         &mut self,
         operation: impl FnOnce(&Connection) -> StoreResult<T> + Send + 'static,

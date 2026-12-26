@@ -22,6 +22,9 @@ use rtk_types::{Outcome, PrincipalId, Timestamp};
 const DAY: u64 = 24 * 60 * 60 * 1000;
 /// What somebody hears whose widening has its place in the space.
 pub(crate) const WIDENED: &str = "widened. It holds for what is sent there from now on and until something narrower is published; what was sent while it was narrower stays as it is";
+/// What somebody hears who let a member's mentions pull their agent in.
+pub(crate) const PULLED: &str =
+    "allowed for 30 days, on this device. `rtk mention pull` with `allow: false` stops it";
 const BROKER_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Put `config` and the consent manifest that is due in force at `runtime`, an agent of the
@@ -166,12 +169,20 @@ pub enum Step {
         value: rtk_proto::DerivativeValue,
         code: Option<String>,
     },
+    /// Show what it means that a member's mentions reach the agent in threads it does not follow, or
+    /// allow it with the code it was shown with.
+    AllowPull {
+        space: rtk_types::SpaceId,
+        sender: PrincipalId,
+        code: Option<String>,
+    },
 }
 
 /// `rtk consent block`: refuse `other` at once and in everything it could ask of `runtime`, on
-/// this device (§12.9, `consent:narrow`). Only denials are added, so this needs no controller and no manifest
+/// this device and on the others that share its note-to-self (§12.9, `consent:narrow`). Says where
+/// else it holds. Only denials are added, so this needs no controller and no manifest
 /// in force: without one, the defaults go on deciding everything else.
-pub(crate) async fn block(runtime: &EndpointRuntime, other: PrincipalId) -> Result<()> {
+pub(crate) async fn block(runtime: &EndpointRuntime, other: PrincipalId) -> Result<&'static str> {
     let endpoint = runtime.endpoint();
     let me = runtime.principal();
     if other == me {
@@ -188,6 +199,7 @@ pub(crate) async fn block(runtime: &EndpointRuntime, other: PrincipalId) -> Resu
         },
         |held| held.statement,
     );
+    let mut again = Vec::new();
     for action in [
         ConsentAction::Contact,
         ConsentAction::Admission,
@@ -209,7 +221,9 @@ pub(crate) async fn block(runtime: &EndpointRuntime, other: PrincipalId) -> Resu
             None,
         )
         .map_err(domain)?;
-        if !next.rules.contains(&deny) {
+        if next.rules.contains(&deny) {
+            again.push(deny);
+        } else {
             next.rules.push(deny);
         }
     }
@@ -217,7 +231,16 @@ pub(crate) async fn block(runtime: &EndpointRuntime, other: PrincipalId) -> Resu
     next.version = next.version.saturating_add(1);
     next.issued_at = endpoint.now();
     // What it already sent burns with this: it has nothing to wait for any more.
-    endpoint.narrow_consent(next).await.map_err(domain)
+    endpoint.narrow_consent(next).await.map_err(domain)?;
+    if !again.is_empty() {
+        endpoint.block_again(again).await.map_err(domain)?;
+    }
+    let left_out = endpoint.devices_without_blocks().await;
+    Ok(if left_out.is_ok_and(|devices| devices.is_empty()) {
+        "on this device, and on every other one that is in the same note-to-self, now or later, as soon as it is online"
+    } else {
+        "on this device, and on those that are in the same note-to-self. There is another device that is not in it: bring it in with `rtk invite`, or repeat the block there"
+    })
 }
 
 /// `rtk consent widen`: let others do more again with what this principal sends in `space` than it
@@ -245,9 +268,63 @@ pub(crate) async fn widen(
         }
         body => body.map_err(domain)?,
     };
+    match sign_shown(runtime, body, &(space, value), code).await? {
+        Loosening::Shown(id, text) => return Ok(Some((id, text))),
+        Loosening::Signed(decision) => loosen(runtime, *decision).await?,
+    };
+    Ok(None)
+}
+
+/// `rtk consent allow-pull`: let mentions by `sender` reach this agent in threads of `space` that it
+/// does not follow (§6.8). Shown and signed as [`widen`] is.
+pub(crate) async fn allow_pull(
+    runtime: &EndpointRuntime,
+    space: rtk_types::SpaceId,
+    sender: PrincipalId,
+    code: Option<&str>,
+) -> Result<Option<(rtk_types::ProposalId, String)>> {
+    let endpoint = runtime.endpoint();
+    let identity = endpoint.identity().await.map_err(domain)?;
+    if identity.credential.statement.kind == PrincipalKind::Human {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "this is for an agent, named with `--agent`: you decide about your own mentions with `rtk mention pull`",
+        ));
+    }
+    let body = endpoint.mention_pull_statement(space, sender).await;
+    let body = body.map_err(domain)?;
+    match sign_shown(runtime, body, &(space, sender), code).await? {
+        Loosening::Shown(id, text) => return Ok(Some((id, text))),
+        Loosening::Signed(decision) => loosen(runtime, *decision).await?,
+    };
+    Ok(None)
+}
+
+/// What a person's step about a loosening came to.
+enum Loosening {
+    /// What it means, under the ID and with the code or the way to sign it.
+    Shown(rtk_types::ProposalId, String),
+    /// They repeated it with the code: signed with the controller keys this machine holds.
+    Signed(Box<SignedControllerStatement>),
+}
+
+/// Show `body`, or sign it once `code` names it. The code also holds for the same decision with a
+/// later end, and for no other: `about` and the decision it replaces are in it.
+async fn sign_shown(
+    runtime: &EndpointRuntime,
+    body: ControllerStatementBody,
+    about: &impl serde::Serialize,
+    code: Option<&str>,
+) -> Result<Loosening> {
+    let endpoint = runtime.endpoint();
+    let (ControllerStatementBody::DerivativeLoosen { base, .. }
+    | ControllerStatementBody::MentionPull { base, .. }) = &body
+    else {
+        return Err(Error::malformed("loosening"));
+    };
     let digest = rtk_proto::tagged_digest(
-        "ratatoskr.daemon.consent-widening",
-        &(runtime.principal(), &body),
+        "ratatoskr.daemon.consent-loosening",
+        &(runtime.principal(), about, base),
     )
     .map_err(domain)?;
     let expected = crate::ceremony::short_code(&digest);
@@ -275,39 +352,59 @@ pub(crate) async fn widen(
             let body = serde_json::to_string(&statement.body)
                 .map_err(|_| Error::malformed("statement"))?;
             text.push_str(&format!(
-                "It is signed on the device that holds the controller keys, and not here. Give `rtkd device sign --state-dir DIRECTORY` there this line:\n{body}\nSave what it prints after your confirmation, bring it here, and run `rtk consent loosen --args @FILE`."
+                "It is signed on the device that holds the controller keys, and not here. Give `rtkd device sign --state-dir DIRECTORY` there this line:\n{body}\nSave what it prints after your confirmation, bring it here, and run `rtk consent loosen --args @FILE`, with the same `--agent` as now."
             ));
         }
-        return Ok(Some((rtk_sdk::proposal_id(&digest), text)));
+        return Ok(Loosening::Shown(rtk_sdk::proposal_id(&digest), text));
     };
     if !here {
         return Err(Error::refused(
             Outcome::SeparationRequired,
-            "this machine does not hold the two controller keys that this needs: `rtk consent widen` without the code says how to sign it where they are",
+            "this machine does not hold the two controller keys that this needs: the same command without the code says how to sign it where they are",
         ));
     }
     if !code.trim().eq_ignore_ascii_case(&expected) {
         return Err(Error::denied(
-            "the code does not belong to this decision, or another was published since",
+            "the code does not belong to this decision, or something else was decided since",
         ));
     }
-    let decision =
-        SignedControllerStatement::sign_ed25519(statement, &keys.iter().collect::<Vec<_>>())
-            .map_err(domain)?;
-    publish_widening(runtime, decision).await?;
-    Ok(None)
+    SignedControllerStatement::sign_ed25519(statement, &keys.iter().collect::<Vec<_>>())
+        .map(|decision| Loosening::Signed(Box::new(decision)))
+        .map_err(domain)
 }
 
-/// Publish a widening that the controllers signed, and wait until it has its place in the space.
-pub(crate) async fn publish_widening(
+/// Whether `body` is a loosening that [`loosen`] puts in force, and no authority event of the
+/// identity journal.
+pub(crate) fn decided_here(body: &ControllerStatementBody) -> bool {
+    matches!(
+        body,
+        ControllerStatementBody::DerivativeLoosen { .. }
+            | ControllerStatementBody::MentionPull { .. }
+    )
+}
+
+/// Put in force what the controllers signed, and say what it does. A widening waits until it has its
+/// place in the space.
+pub(crate) async fn loosen(
     runtime: &EndpointRuntime,
     decision: SignedControllerStatement,
-) -> Result<rtk_types::Seq> {
+) -> Result<&'static str> {
     let endpoint = runtime.endpoint();
+    if let ControllerStatementBody::MentionPull { .. } = &decision.statement.body {
+        endpoint
+            .accept_mention_pull(decision)
+            .await
+            .map_err(domain)?;
+        return Ok(PULLED);
+    }
     let id = endpoint.widen_derivative_consent(decision).await;
     let id = id.map_err(domain)?;
     let client = runtime.sequencer().await?;
-    client.wait_accepted(id, BROKER_WAIT).await.map_err(domain)
+    client
+        .wait_accepted(id, BROKER_WAIT)
+        .await
+        .map_err(domain)?;
+    Ok(WIDENED)
 }
 
 /// `rtk consent review`: what is in force for this agent and what its operator still has to

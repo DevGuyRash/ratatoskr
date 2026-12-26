@@ -51,6 +51,12 @@ pub struct OperationDescriptor {
     pub e3_stance: E3Stance,
     pub duplicate_tolerant: bool,
     pub external_retention: Option<DurationMs>,
+    /// Where an E2 operation's outcome is looked up by its idempotency key (§10.2): `GET` of this
+    /// prefix with the key appended answers 200 when the key was acted on and 404 when it was
+    /// not. The operation's effects go to this origin and no other, so that the system that is
+    /// asked is the system that was called.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome_lookup: Option<String>,
     pub approval_required: bool,
     pub human_ceremony: bool,
     /// The operation's completion contract (§10.2, §16.4, §17.3): the 2xx statuses of its
@@ -71,6 +77,26 @@ impl OperationDescriptor {
             self.e3_stance
         }
     }
+}
+
+/// How often one guest call may send an E2 effect: once, and once more under the same key when
+/// the lookup answers that the first was never acted on.
+pub const E2_SENDS: u32 = 2;
+/// Every request one guest call of an E2 effect can cause: its sends, a lookup after each, and one
+/// before the first where an earlier invocation of the same request had begun the effect. The
+/// guest's budget is charged for all of them beforehand (§16.3).
+pub(crate) const E2_LOOKUPS: u32 = E2_SENDS + 1;
+
+/// The origin of an outcome-lookup prefix, if a key can be appended to it.
+pub fn lookup_origin(prefix: &str) -> Option<String> {
+    let key = "0".repeat(64);
+    let destination = rtk_net::Destination::parse(&format!("{prefix}{key}")).ok()?;
+    let origin = destination.origin().as_str();
+    // The key belongs to the path or the query, never to the host.
+    (destination.protocol() == rtk_net::Protocol::Https
+        && prefix.len() > origin.len()
+        && destination.url().ends_with(&key))
+    .then(|| origin.to_owned())
 }
 
 /// State is an opaque, bounded blob. `migrate` must validate this schema and return
@@ -161,7 +187,14 @@ impl Manifest {
             if (op.human_ceremony && !op.approval_required)
                 || (op.e3_stance == E3Stance::AtLeastOnce && !op.duplicate_tolerant)
                 || (op.effect_class == Some(EffectClass::E2)
-                    && op.external_retention.is_none_or(|v| v == DurationMs::ZERO))
+                    && (op.external_retention.is_none_or(|v| v == DurationMs::ZERO)
+                        || op.e3_stance != E3Stance::AtMostOnce))
+                // Without a lookup an operation is not E2, and no other class looks anything up.
+                || (op.effect_class == Some(EffectClass::E2)) != op.outcome_lookup.is_some()
+                || op
+                    .outcome_lookup
+                    .as_deref()
+                    .is_some_and(|prefix| lookup_origin(prefix).is_none())
                 || op.completion.len() > 16
                 || op
                     .completion

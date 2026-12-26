@@ -19,12 +19,14 @@ pub enum RestoreFailure {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JournalHealth {
     head: Option<JournalHead>,
+    verified_witness: Option<u64>,
     failures: Vec<RestoreFailure>,
 }
 impl JournalHealth {
     pub fn unavailable() -> Self {
         Self {
             head: None,
+            verified_witness: None,
             failures: vec![RestoreFailure::Unavailable],
         }
     }
@@ -32,11 +34,16 @@ impl JournalHealth {
     pub fn unreadable(error: &crate::StoreError) -> Self {
         Self {
             head: None,
+            verified_witness: None,
             failures: vec![match error {
                 crate::StoreError::Forged(object) => RestoreFailure::Forged(object.clone()),
                 _ => RestoreFailure::Unavailable,
             }],
         }
+    }
+    /// The verified prefix remains usable even when the suffix is broken.
+    pub fn verified_witness(&self) -> Option<u64> {
+        self.verified_witness
     }
     pub fn complete(&self) -> bool {
         self.failures.is_empty()
@@ -216,6 +223,9 @@ pub async fn inspect_journal<J: JournalStore>(
     failures.dedup();
     JournalHealth {
         head: Some(head),
+        verified_witness: witnessed_head
+            .filter(|_| witnessed)
+            .map(|head| head.position),
         failures,
     }
 }
@@ -274,16 +284,53 @@ pub async fn mark_evidence_gaps<P: crate::JournalApplier>(
     space: rtk_types::SpaceId,
     since: Timestamp,
 ) -> crate::StoreResult<Vec<EvidenceGap>> {
+    mark_since(primary, space, since, None).await
+}
+
+/// Register written under the space fence when a request becomes terminal.
+/// Its value is the evidence journal position observed at or after closure, as big-endian u64.
+pub fn closed_after_id(request: RequestId) -> crate::DedupKey {
+    let mut bytes = b"ratatoskr.store.closed-after".to_vec();
+    bytes.extend_from_slice(request.as_bytes());
+    crate::DedupKey(rtk_crypto::sha256(&bytes))
+}
+
+/// A late cosignature does not move a journal boundary. Only exclude a
+/// terminal request when closure is known to precede a verified entry.
+pub async fn mark_witnessed_gaps<P: crate::JournalApplier>(
+    primary: &P,
+    space: rtk_types::SpaceId,
+    witness: Option<u64>,
+) -> crate::StoreResult<Vec<EvidenceGap>> {
+    mark_since(primary, space, Timestamp::UNIX_EPOCH, witness).await
+}
+
+async fn mark_since<P: crate::JournalApplier>(
+    primary: &P,
+    space: rtk_types::SpaceId,
+    since: Timestamp,
+    witness: Option<u64>,
+) -> crate::StoreResult<Vec<EvidenceGap>> {
     use crate::ApplyTxn;
     let scope = Scope::Space(space);
     let mut tx = primary
         .begin_apply(JournalKind::Evidence, scope, None)
         .await?;
     let claims = tx.claims().await?;
-    let gaps: Vec<_> = evidence_gap_requests(&claims, since)
-        .into_iter()
-        .map(EvidenceGap::new)
-        .collect();
+    let mut candidates = evidence_gap_requests(&claims, since);
+    if let Some(position) = witness {
+        for claim in claims.iter().filter(|c| c.closed_at.is_some()) {
+            if let Some(bytes) = tx
+                .get_sequenced(crate::StateTable::Registers, closed_after_id(claim.request))
+                .await?
+                && let Ok(raw) = <[u8; 8]>::try_from(bytes)
+                && u64::from_be_bytes(raw) < position
+            {
+                candidates.remove(&claim.request);
+            }
+        }
+    }
+    let gaps: Vec<_> = candidates.into_iter().map(EvidenceGap::new).collect();
     for gap in &gaps {
         tx.put(
             evidence_gap_id(gap.request_id),

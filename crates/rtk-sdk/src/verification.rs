@@ -186,6 +186,7 @@ pub(crate) fn epoch_started(
 /// This device joined `space`: what it compared in an earlier stay says nothing about this group.
 pub(crate) fn joined(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
     tx.delete(EXCHANGE, space.as_bytes())?;
+    tx.delete_prefix(CONFLICTS, space.as_bytes())?;
     tx.delete(VIEW, space.as_bytes())
 }
 
@@ -301,15 +302,39 @@ fn compare(ctx: &Ctx<'_>, pair: &Compared, now: Timestamp) -> Result<Verificatio
             .kt_max_staleness,
     )?)
 }
-/// Two claims of one device that cannot both be true, where that is what contradicted `space`.
-pub(crate) fn conflicting(
+/// Keep the first attributed contradiction as the fork report, but retain a proof for each
+/// conflicting principal for recovery. A later comparison must not erase an earlier exclusion.
+const CONFLICTS: &str = "member-conflicts";
+pub(crate) type Claims = (ComparisonArtifacts, ComparisonArtifacts);
+pub(crate) fn keep_conflict(
     tx: &Tx<'_>,
     space: SpaceId,
-) -> Result<Option<(ComparisonArtifacts, ComparisonArtifacts)>> {
-    Ok(tx
-        .get::<Compared>(VIEW, space.as_bytes())?
-        .filter(|pair| pair.left_device.device == pair.right_device.device)
-        .map(|pair| (pair.left, pair.right)))
+    principal: PrincipalId,
+    left: &ComparisonArtifacts,
+    right: &ComparisonArtifacts,
+) -> Result<()> {
+    let key = [space.as_bytes().as_slice(), principal.as_bytes().as_slice()].concat();
+    tx.put(CONFLICTS, &key, &(principal, (left, right)))
+}
+
+pub(crate) fn conflicts(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    named: Option<PrincipalId>,
+) -> Result<std::collections::BTreeMap<PrincipalId, Claims>> {
+    let mut held = std::collections::BTreeMap::new();
+    for (_, (principal, pair)) in tx.scan::<(PrincipalId, Claims)>(CONFLICTS, space.as_bytes())? {
+        held.insert(principal, pair);
+    }
+    // A space that stopped before per-member storage still has its original evidence.
+    if let Some(principal) = named
+        && let Some(pair) = tx.get::<Compared>(VIEW, space.as_bytes())?
+        && pair.left_device.device == pair.right_device.device
+        && pair.left_device.principal == principal
+    {
+        held.entry(principal).or_insert((pair.left, pair.right));
+    }
+    Ok(held)
 }
 /// `member` with the key it signed `claim` with: its present one, or one from before a rotation
 /// (§4.5), which its statements from then keep. None where no key of this device signed it.
@@ -617,12 +642,6 @@ pub(crate) fn observe(
     if device == ctx.inner.device {
         return Ok(previous);
     }
-    // Evidence that names nobody gives way to evidence that names somebody, and to no other.
-    if let VerificationState::Contradicted { evidence } = &previous
-        && evidence.attributed_party().is_some()
-    {
-        return Ok(previous);
-    }
     let roster = crate::space::roster(ctx, space)?;
     let member = roster
         .iter()
@@ -663,6 +682,16 @@ pub(crate) fn observe(
         keep_claim(ctx.tx, &own_claims, &earlier, &remote)?;
     }
     if let Some((pair, result)) = repeated {
+        if let VerificationState::Contradicted { evidence } = &result
+            && let Some(rtk_kt::Attribution::Device { principal, .. }) = evidence.attributed_party()
+        {
+            keep_conflict(ctx.tx, space, principal, &pair.left, &pair.right)?;
+        }
+        if let VerificationState::Contradicted { evidence } = &previous
+            && evidence.attributed_party().is_some()
+        {
+            return Ok(previous);
+        }
         ctx.tx.put(VIEW, space.as_bytes(), &pair)?;
         crate::contradiction::mark(ctx, space, true)?;
         crate::space::contradict_with(ctx, space, "authenticated-peer-comparison")?;

@@ -17,6 +17,8 @@ mod enrollment {
         Member::enroll_with_custody(pki, seed, kind, pki.feeds(1), custody).await
     }
 }
+#[path = "common/join_links.rs"]
+mod parties;
 #[path = "common/world.rs"]
 mod world;
 
@@ -992,6 +994,32 @@ async fn a_stranger_joins_300_members() {
     assert_eq!(joined.members.len(), 301);
     says(&carol, &client, space, alice, "hello").await;
     says(alice, &world.client, space, &carol, "hello, Carol").await;
+    // The link path checks capacity before consuming the ticket. The guest
+    // has never met even the creator.
+    let thread = alice
+        .endpoint
+        .create_thread(space, "guests".into())
+        .await
+        .unwrap();
+    world.client.flush();
+    eventually(&alice.endpoint, || async {
+        alice
+            .endpoint
+            .threads(space)
+            .await
+            .unwrap()
+            .iter()
+            .any(|(id, _)| *id == thread)
+    })
+    .await;
+    let (guest, guest_client) = parties::stranger(&world, 9772).await;
+    let (link, url) =
+        parties::create(&world, parties::request(&world, space, &[thread], true)).await;
+    parties::admit(&world, link, &url, &guest, &guest_client).await;
+    let joined = guest.endpoint.space_info(space).await.unwrap();
+    assert!(principals.is_subset(&joined.members));
+    assert_eq!(joined.members.len(), 302);
+    guest_client.stop().await.ok();
     client.stop().await.ok();
     shutdown(world).await;
 }

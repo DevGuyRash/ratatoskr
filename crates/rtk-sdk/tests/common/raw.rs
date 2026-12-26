@@ -26,7 +26,7 @@ pub struct RawDevice {
     kv: MemoryKv,
     rng: SeededRng,
     crypto: RustCrypto,
-    supported: BTreeSet<CapabilityId>,
+    pub supported: BTreeSet<CapabilityId>,
     known: Vec<DeviceCertificate>,
     kp: Option<(Vec<u8>, Signed<JoinConsent>)>,
     chain_link: rtk_proto::ChainLink,
@@ -81,7 +81,12 @@ impl RawDevice {
         let mut supported: BTreeSet<CapabilityId> = rtk_proto::mandatory()
             .map(|def| def.capability_id())
             .collect();
-        for extra in ["space.direct", "locator", "register"] {
+        for extra in [
+            rtk_types::capabilities::SPACE_CONTROLS,
+            "space.direct",
+            "locator",
+            "register",
+        ] {
             supported.insert(extra.parse().unwrap());
         }
         RawDevice {

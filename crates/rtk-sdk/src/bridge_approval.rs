@@ -27,7 +27,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use rtk_delivery::OutboundKind;
 use rtk_labels::inventory::{Destination, DestinationKind, Placement};
 use rtk_proto::{
-    Approval, ApprovalRequestPayload, ApprovalScope, BridgeMode, DeviceCertificate, Signed,
+    Approval, ApprovalRequestPayload, ApprovalScope, Audience, BridgeMode, DeviceCertificate,
+    Signed,
 };
 use rtk_types::{
     DeviceId, E3Stance, Generation, MessageRef, Outcome, PrincipalId, RegistrationId, RequestId,
@@ -39,6 +40,7 @@ use crate::approval::{self, CeremonyEvidence, Decision, Held, HeldApproval};
 use crate::ceremony;
 use crate::error::Result;
 use crate::ops::ApprovalRequest;
+use crate::receive::MessageRecord;
 use crate::space::{self, SpaceRecord};
 use crate::state_control::Author;
 use crate::store::{Tx, kind};
@@ -168,9 +170,9 @@ pub fn platform_effect(name: &str) -> Result<OutboundKind> {
 }
 
 /// The state control that attaches a bridge the space approved.
-pub const ATTACHMENT: &str = "rtk-bridges.attachment";
+pub const ATTACHMENT_CONTROL: &str = "rtk-bridges.attachment";
 /// The state control that ends an attachment before its expiry.
-pub(crate) const DETACHED: &str = "rtk-bridges.detached";
+pub(crate) const DETACHED_CONTROL: &str = "rtk-bridges.detached";
 /// Sequenced member-visible declaration. Local platform credential handles are deliberately
 /// absent; they belong only to the endpoint/custodian configuration, never the space feed.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -294,6 +296,13 @@ impl Standing for BridgeAttachment {
     }
 }
 
+/// Whether `asked` covers future messages: a registration the whole space decides about, with no
+/// request behind it (§6.9).
+pub(crate) fn is_standing(asked: &ApprovalRequestPayload) -> bool {
+    matches!(asked.op.as_str(), OP | EGRESS_OP)
+        && matches!(asked.scope, ApprovalScope::Standing { .. })
+}
+
 /// Whether `asked` is what its own arguments state, for a registration whose approval no request
 /// message stands behind: they name the request, the scope and who asks. `None` for any other
 /// operation.
@@ -340,9 +349,9 @@ pub struct ApprovalAsk {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct Ask {
+pub(crate) struct Ask {
     requester: PrincipalId,
-    message: MessageRef,
+    pub message: MessageRef,
 }
 
 /// The approvals an attachment relied on, as the attacher judged them at its commit point and as
@@ -361,6 +370,8 @@ struct Carried {
     /// How the approver came to the device that confirmed: a second device is often one that no
     /// other member has met.
     devices: crate::facts::DeviceHistory,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    posture: Option<Signed<crate::MemberPosture>>,
 }
 
 impl StandingApproval {
@@ -442,6 +453,40 @@ fn decidable<S: Standing + serde::de::DeserializeOwned>(
     })
 }
 
+/// For an ordinary operation the executor excludes the original requester (§6.9).
+/// A later member may have only the question. Until it knows the original sender
+/// it excludes the asker, so other approvers can still answer the typed question.
+/// This check never chooses the recipients of an answer.
+pub(crate) fn can_answer(
+    ctx: &crate::endpoint::Ctx<'_>,
+    request: &ApprovalRequest,
+    asker: PrincipalId,
+    member: PrincipalId,
+) -> Result<bool> {
+    if request.request_generation != ceremony::REQUEST_GENERATION {
+        return Ok(false);
+    }
+    let space = request.space;
+    Ok(match request.op.as_str() {
+        OP => {
+            let made = RegistrationId::from_bytes(*request.request.as_bytes());
+            decidable::<BridgeAttachment>(request, asker, member, ctx.now)
+                && !ctx.tx.exists(ANNOUNCED, &row_key(space, made))?
+        }
+        EGRESS_OP => decidable::<EgressWebhook>(request, asker, member, ctx.now),
+        _ => match crate::request::load(ctx.tx, space, request.request)? {
+            Some(held) => {
+                held.requester != member && held.result.is_none() && ctx.now < held.deadline
+            }
+            None => {
+                crate::safety::header_record(ctx, space, request.request)?
+                    .map_or(asker, |header| header.sender)
+                    != member
+            }
+        },
+    })
+}
+
 /// Remember that a decision was asked for, so the space's approvers can find it.
 pub(crate) fn record_ask(
     tx: &Tx<'_>,
@@ -464,8 +509,12 @@ pub(crate) fn record_ask(
     )
 }
 
-/// The approval request `message` carries, if it asks for a human's decision.
-fn read_ask(ctx: &crate::endpoint::Ctx<'_>, message: MessageRef) -> Result<ApprovalRequest> {
+/// The approval request `message` carries, and the message. Whoever this device can tell is no party
+/// to the request asks about it in vain: an answer would go where they want, and not to who waits.
+pub(crate) fn read_question(
+    ctx: &crate::endpoint::Ctx<'_>,
+    message: MessageRef,
+) -> Result<(MessageRecord, ApprovalRequest)> {
     crate::dispatch::retention_gate(ctx, message)?.map_err(SdkError::Outcome)?;
     let held = crate::receive::message(ctx.tx, message.space, message.seq)?
         .filter(|held| held.reference() == message && held.has_content())
@@ -481,12 +530,18 @@ fn read_ask(ctx: &crate::endpoint::Ctx<'_>, message: MessageRef) -> Result<Appro
     else {
         return Err(Outcome::Malformed.into());
     };
-    // Only a decision a human confirms is prepared this way: nothing here may turn into a signed
-    // approval on the asking caller's word.
-    if !ctx.inner.registry.resolve(&ask.op).ceremony_required {
+    // The server decides which header stands under an ID, so it may refuse an asker and never says
+    // who hears anything.
+    if !is_standing(&ask)
+        && let Some(request) = crate::safety::header_record(ctx, message.space, ask.request_id)?
+        && let Audience::Principals(asked) = &request.header.statement.audience
+        && held.sender != request.sender
+        && !asked.contains(&held.sender)
+    {
         return Err(Outcome::PolicyDenied.into());
     }
-    Ok(ApprovalRequest {
+    let request = ApprovalRequest {
+        question: Some(message),
         space: message.space,
         thread: held.header.statement.thread,
         request: ask.request_id,
@@ -494,7 +549,22 @@ fn read_ask(ctx: &crate::endpoint::Ctx<'_>, message: MessageRef) -> Result<Appro
         op: ask.op,
         args: ask.args,
         scope: ask.scope,
-    })
+    };
+    Ok((held, request))
+}
+
+/// [`read_question`], if it asks for a human's decision.
+fn read_ask(
+    ctx: &crate::endpoint::Ctx<'_>,
+    message: MessageRef,
+) -> Result<(MessageRecord, ApprovalRequest)> {
+    let asked = read_question(ctx, message)?;
+    // Only a decision a human confirms is prepared this way: nothing here may turn into a signed
+    // approval on the asking caller's word.
+    if !ctx.inner.registry.resolve(&asked.1.op).ceremony_required {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(asked)
 }
 
 /// The registry operation registering an egress webhook is.
@@ -598,15 +668,13 @@ impl Endpoint {
     /// The approval request someone sent in `message`, for this member to decide with
     /// [`approve`](Self::approve). Its typed arguments are what is rendered and signed; nothing
     /// the requester wrote beside them is. A person decides it, so an agent gets
-    /// `separation-required`. Whoever the space does not name as an approver, and whoever asked for
-    /// it, gets `policy-denied`: their answer would not count.
+    /// `separation-required`. The original requester cannot approve the work. If even its
+    /// header is unknown, the sender of the question is excluded instead.
     pub async fn approval_ask(&self, message: MessageRef) -> Result<ApprovalRequest> {
         self.run_changed(move |ctx| {
-            let ask = read_ask(ctx, message)?;
+            let (asked, ask) = read_ask(ctx, message)?;
             approval::may_decide(ctx, &space::load(ctx.tx, message.space)?)?;
-            let asked = crate::receive::message(ctx.tx, message.space, message.seq)?;
-            let me = ctx.principal()?;
-            if asked.is_none_or(|asked| asked.sender == me) {
+            if !can_answer(ctx, &ask, asked.sender, ctx.principal()?)? {
                 return Err(Outcome::PolicyDenied.into());
             }
             Ok(ask)
@@ -623,6 +691,7 @@ impl Endpoint {
         self.run(move |ctx| {
             let record = space::load(ctx.tx, space)?;
             Ok(ApprovalRequest {
+                question: None,
                 space,
                 thread: record.main_thread,
                 request: attachment.request_id(),
@@ -650,21 +719,12 @@ impl Endpoint {
             let mut open = Vec::new();
             for (_, ask) in asks {
                 // One that burned, or that asks for no human's decision, asks for nothing now.
-                let Ok(request) = read_ask(ctx, ask.message) else {
+                let Ok((asked, request)) = read_ask(ctx, ask.message) else {
                     continue;
                 };
-                let askable = match request.op.as_str() {
-                    OP => {
-                        let made = RegistrationId::from_bytes(*request.request.as_bytes());
-                        decidable::<BridgeAttachment>(&request, ask.requester, me, ctx.now)
-                            && !ctx.tx.exists(ANNOUNCED, &row_key(space, made))?
-                    }
-                    EGRESS_OP => decidable::<EgressWebhook>(&request, ask.requester, me, ctx.now),
-                    _ => crate::request::load(ctx.tx, space, request.request)?
-                        .is_none_or(|held| held.result.is_none() && ctx.now < held.deadline),
-                } && ask.requester != me
-                    && request.request_generation == ceremony::REQUEST_GENERATION;
-                if !askable || approval::decided(ctx, &record, request.request, me)? {
+                let askable = can_answer(ctx, &request, asked.sender, me)?;
+                let asked = &asked.header.statement.audience;
+                if !askable || approval::decided(ctx, &record, &request, asked, me)? {
                     continue;
                 }
                 let shown = crate::ops::human_approval(
@@ -832,7 +892,7 @@ impl Endpoint {
             space,
             thread,
             rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
-                name: DETACHED.into(),
+                name: DETACHED_CONTROL.into(),
                 body: rtk_codec::to_vec(&registration)?,
             }),
         ))
@@ -898,15 +958,21 @@ fn verify_standing<S: Standing>(
             )
         })
         .collect();
+    for carried in &standing.approvals {
+        verify_posture(
+            ctx,
+            carried,
+            carried.approval.statement.approver_principal,
+            at,
+        )?;
+    }
     let mut judged = decision(ctx, &record, attachment, &args, &schema)?;
-    // The approvals are judged where they were signed and when the attachment was
-    // sequenced. The revocation feed cannot vouch for that past moment, and this member
-    // never held the approvers' device postures: the attacher's commit point checked both.
+    // The approval carries its own signed posture as of sequencing.
+    // The bridge can additionally check the current keys it holds.
     judged.named = standing.approvers();
     judged.threshold = judged.named.len().max(1);
     judged.generation = standing.generation;
     judged.at = at;
-    judged.standing_fresh = true;
     judged.posture = false;
     let counted = approval::judge(ctx, &judged, held)?;
     if counted.len() != standing.approvals.len() {
@@ -1023,9 +1089,8 @@ pub(crate) fn is_attached(ctx: &crate::endpoint::Ctx<'_>, principal: PrincipalId
 }
 
 /// Whether `member` was let into `space` for an attachment that ended, by whatever ended it, while no
-/// other stands for it (PRD §17.6). One that this endpoint cannot judge now may stand. How a member
-/// came in that this endpoint did not see come is left to those who did ([`crate::let_in`]), and a
-/// person is taken out for no attachment.
+/// other stands for it (PRD §17.6). One that this endpoint cannot judge now may stand.
+/// A person is taken out for no attachment.
 pub(crate) fn ended_for(
     ctx: &crate::endpoint::Ctx<'_>,
     space: SpaceId,
@@ -1168,14 +1233,7 @@ pub(crate) fn apply_announced(
     }
     let approved = approved.ok_or(Outcome::CeremonyRequired)?;
     judge_in_space(ctx, &record, roster, &row.attachment, &approved.approval)?;
-    // Whether it let its bridge in is no part of the state: a member that does not hold the approvals
-    // themselves, whose place in the log no clock moves, does not know it.
-    let given = approved.approval.digests()?;
-    let request = row.attachment.request_id();
-    if let Some(at) = approval::all_sequenced(ctx.tx, space, request, &given)? {
-        let attachment = (declaration.registration, bridge, declaration.device);
-        crate::let_in::announced(ctx.tx, space, roster, attachment, at)?;
-    }
+    crate::let_in::announced(ctx.tx, space, roster, declaration.registration, bridge)?;
     ctx.tx.put(ANNOUNCED, &key, &row)
 }
 
@@ -1210,6 +1268,7 @@ fn judge_in_space(
         else {
             continue;
         };
+        verify_posture(ctx, carried, signer.principal, ctx.now)?;
         let confirmed = match &carried.ceremony {
             Some(evidence) => approval::confirmed_by(
                 evidence,
@@ -1286,6 +1345,102 @@ pub(crate) fn apply_detached(
     Ok(())
 }
 
+// The last position already received when both journals were checked. A later
+// negative answer has no trustworthy timestamp and cannot rewrite that history.
+const CHECKED: &str = "bridge-attribution-through";
+const EXTERNAL: &str = "last-external-message";
+
+pub(crate) fn note_external(tx: &Tx<'_>, message: MessageRef) -> Result<()> {
+    tx.put(EXTERNAL, message.space.as_bytes(), &message.seq)
+}
+
+fn checked(tx: &Tx<'_>, space: SpaceId, row: &HeldAttachment) -> Result<Seq> {
+    let key = row_key(space, row.attachment.registration);
+    Ok(tx.get::<Seq>(CHECKED, &key)?.unwrap_or(row.begun))
+}
+
+impl crate::BrokerClient {
+    /// Check the identity and registration journals for attribution (§4.7, §17.6).
+    /// Until checked, a new external message carries only the sending member's word.
+    /// A broker refusal never authorizes a membership change.
+    pub async fn confirm_bridge_messages(&self, space: SpaceId) -> Result<()> {
+        // One slow registration must not hold up a read or the daemon's consent pass indefinitely.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.check_attributions(space),
+        )
+        .await
+        .map_err(|_| SdkError::Outcome(Outcome::TimedOut))?
+    }
+
+    async fn check_attributions(&self, space: SpaceId) -> Result<()> {
+        let (through, rows) = self
+            .endpoint
+            .run(move |ctx| {
+                let mut due = Vec::new();
+                let Some(through) = ctx.tx.get::<Seq>(EXTERNAL, space.as_bytes())? else {
+                    return Ok((Seq(0), due));
+                };
+                if space::load(ctx.tx, space)?.is_operational() {
+                    for row in standing(ctx, space)? {
+                        if checked(ctx.tx, space, &row)? < through {
+                            due.push(row);
+                        }
+                    }
+                }
+                Ok((through, due))
+            })
+            .await?;
+        let mut failure = None;
+        for row in rows {
+            if let Err(error) = self.confirm_attachment(space, through, row).await {
+                failure.get_or_insert(error);
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    async fn confirm_attachment(
+        &self,
+        space: SpaceId,
+        through: Seq,
+        row: HeldAttachment,
+    ) -> Result<()> {
+        let attacher = row.attachment.attacher;
+        let registration = row.attachment.registration;
+        let status: rtk_broker::wire::BridgeStatus = self
+            .request(
+                &rtk_broker::wire::BridgeGet {
+                    space,
+                    registration,
+                    device: row.device,
+                },
+                std::time::Duration::from_secs(5),
+            )
+            .await?;
+        if status.removed
+            || status.registrant != attacher
+            || !self
+                .endpoint
+                .attacher_current(self, attacher, space)
+                .await?
+        {
+            return Ok(());
+        }
+        self.endpoint
+            .run(move |ctx| {
+                let key = row_key(space, registration);
+                if ctx.tx.get::<HeldAttachment>(ANNOUNCED, &key)?.as_ref() == Some(&row)
+                    && checked(ctx.tx, space, &row)? < through
+                {
+                    ctx.tx.put(CHECKED, &key, &through)?;
+                }
+                Ok(())
+            })
+            .await
+    }
+}
+
 /// Whether `principal` was, where `message` was sequenced `at`, a bridge attached to its space for
 /// `platform` (PRD §17.6), or is the bridge its own membership lock names (§6.11). A member that is
 /// neither speaks for no platform, whatever its messages look like, and a bridge before its
@@ -1309,12 +1464,39 @@ pub(crate) fn is_bridge(
         if row.attachment.bridge == principal
             && row.attachment.platform == platform
             && row.covers(message, at)
+            && message.seq <= checked(ctx.tx, space, row)?
             && row.unrevoked(ctx, record.space, at)?
         {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+fn verify_posture(
+    ctx: &crate::endpoint::Ctx<'_>,
+    carried: &Carried,
+    principal: PrincipalId,
+    at: Timestamp,
+) -> Result<()> {
+    let evidence = carried.ceremony.as_ref().ok_or(Outcome::CeremonyRequired)?;
+    let device = evidence.confirmation.statement.device;
+    let signed = carried
+        .posture
+        .as_ref()
+        .ok_or(Outcome::SeparationRequired)?;
+    let posture = crate::posture::presented(ctx, signed, (principal, device), at)?;
+    // A chain supplied by the attacher cannot override a removal or
+    // rotation already known to this member.
+    if let Some(facts) = crate::facts::load(ctx.tx, principal)? {
+        let local = facts.device_set_with_trust(ctx.tx, at, &ctx.inner.trust)?;
+        if let Some(known) = local.device(device)
+            && (!known.is_active() || evidence.confirmation.verify(&known.current_key()).is_err())
+        {
+            return Err(Outcome::SeparationRequired.into());
+        }
+    }
+    crate::ceremony::check_separation(ctx, &posture)
 }
 
 fn carry(
@@ -1333,6 +1515,15 @@ fn carry(
         approvals.push(Carried {
             approval: approval.approval,
             device: approval.device,
+            posture: match &ceremony {
+                Some(evidence) => crate::posture::signed(
+                    ctx.tx,
+                    &ctx.inner.trust,
+                    evidence.confirmation.statement.device,
+                    ctx.now,
+                )?,
+                None => None,
+            },
             ceremony,
             devices: approver.device_history(),
         });

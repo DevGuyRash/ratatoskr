@@ -10,10 +10,13 @@
 //! The unread index lists the messages an agent has not acknowledged and the wake tier that
 //! presented each one, so a briefing shows a message's content once.
 
-use rtk_proto::{Receipt, ReceiptKind, ReceiptSubject, Signed};
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+
+use rtk_proto::{DeliveryAnnotation, Receipt, ReceiptKind, ReceiptSubject, Signed};
 use rtk_types::{
-    ActivationId, DurationMs, HasOutcome, MessageRef, Outcome, PrincipalId, RequestId, Seq,
-    SpaceId, ThreadId, Timestamp, WakeLevel, WakeTier,
+    ActivationId, DeviceId, DurationMs, HasOutcome, MessageRef, Outcome, PrincipalId, RequestId,
+    Seq, SpaceId, ThreadId, Timestamp, WakeLevel, WakeTier,
 };
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +35,10 @@ const HANDED: &str = "wake-handed";
 /// A hook that has not confirmed a briefing by now did not deliver it: the harnesses are told
 /// to wait half as long.
 const HANDED_FOR: DurationMs = DurationMs::from_secs(60);
+/// Signed broker decisions and the briefing count at arrival. Ignore legacy time-based guesses.
+const JOINED: &str = "wake-joined-signed";
+/// How many wakes the agent has taken whose briefing covers a space, by space.
+const TAKEN: &str = "wakes-taken";
 /// Receipts this device issued about dispatches and the ones recipients returned for its own
 /// messages, by message, issuer and kind.
 const RECEIPT_SEEN: &str = "receipt-seen";
@@ -186,9 +193,67 @@ pub(crate) fn mark_unread(tx: &Tx<'_>, message: MessageRef) -> Result<()> {
     )
 }
 
+/// Keep a broker-confirmed join only for an unread delivery to this principal (§11.5).
+pub(crate) fn arrived(
+    ctx: &Ctx<'_>,
+    header: &rtk_proto::PublicHeader,
+    annotation: &DeliveryAnnotation,
+    join: &Signed<rtk_proto::WakeJoin>,
+) -> Result<()> {
+    let key = seq_key(annotation.space, annotation.seq);
+    if ctx.tx.exists(UNREAD, &key)?
+        && join.covers(
+            &crate::sequencer::key(ctx, annotation.space)?,
+            ctx.principal()?,
+            header,
+            annotation,
+        )
+    {
+        ctx.tx
+            .put(JOINED, &key, &(join, taken(ctx.tx, annotation.space)?))?;
+    }
+    Ok(())
+}
+
+/// The grant that `message` still needs, because its wake joined that one. `None` once a briefing
+/// showed the message, or the agent took a wake after it arrived, whose briefing lists it as
+/// unread: it starts nothing more. `again` says that the message itself was that wake and is due
+/// again.
+pub(crate) fn joined(
+    tx: &Tx<'_>,
+    message: MessageRef,
+    again: bool,
+) -> Result<Option<Signed<rtk_proto::WakeJoin>>> {
+    let key = seq_key(message.space, message.seq);
+    let Some((covering, at_arrival)) =
+        tx.get::<(Signed<rtk_proto::WakeJoin>, u64)>(JOINED, &key)?
+    else {
+        return Ok(None);
+    };
+    let waits = at_arrival == taken(tx, message.space)?
+        && tx.get::<Option<WakeTier>>(UNREAD, &key)? == Some(None)
+        && !load(tx)?.is_some_and(|run| run.shown.contains(&message));
+    Ok((again || waits).then_some(covering))
+}
+
+fn taken(tx: &Tx<'_>, space: SpaceId) -> Result<u64> {
+    Ok(tx.get(TAKEN, space.as_bytes())?.unwrap_or_default())
+}
+
+/// The agent takes a wake now. Its briefing says nothing of a space that automation holds off
+/// from, so what waits there still needs a wake of its own.
+pub(crate) fn take(ctx: &Ctx<'_>) -> Result<()> {
+    for record in briefed_spaces(ctx)? {
+        let taken = taken(ctx.tx, record.space)?.wrapping_add(1);
+        ctx.tx.put(TAKEN, record.space.as_bytes(), &taken)?;
+    }
+    Ok(())
+}
+
 /// A message left the unread index: acknowledged, burned, or no longer readable.
 pub(crate) fn clear_unread(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
     tx.delete(HANDED, &seq_key(space, seq))?;
+    tx.delete(JOINED, &seq_key(space, seq))?;
     tx.delete(UNREAD, &seq_key(space, seq))
 }
 
@@ -259,12 +324,19 @@ pub(crate) fn dispatch_receipt(
     Ok(Signed::sign(receipt, ctx.inner.keys().signing())?)
 }
 
-fn receipt_key(message: MessageRef, receipt: &Receipt) -> Result<Vec<u8>> {
+/// Local and forwarded receipts share one row per message, issuer and kind.
+/// Use the signed observation time. On a tie keep the first verified observation,
+/// since a replay carries no evidence of which attempt came later.
+fn newer_receipt_key(
+    tx: &Tx<'_>,
+    message: MessageRef,
+    receipt: &Receipt,
+) -> Result<Option<Vec<u8>>> {
     let mut key = seq_key(message.space, message.seq);
-    let rtk_proto::Issuer::Device(device) = receipt.issuer() else {
-        return Err(Outcome::Malformed.into());
-    };
-    key.extend_from_slice(device.as_bytes());
+    match receipt.issuer() {
+        rtk_proto::Issuer::Device(device) => key.extend_from_slice(device.as_bytes()),
+        rtk_proto::Issuer::Broker(broker) => key.extend_from_slice(broker.as_bytes()),
+    }
     key.push(
         ReceiptKind::ALL
             .iter()
@@ -272,18 +344,18 @@ fn receipt_key(message: MessageRef, receipt: &Receipt) -> Result<Vec<u8>> {
             .and_then(|index| u8::try_from(index).ok())
             .ok_or(SdkError::Outcome(Outcome::Malformed))?,
     );
-    Ok(key)
+    let held: Option<Signed<Receipt>> = tx.get(RECEIPT_SEEN, &key)?;
+    Ok(held
+        .is_none_or(|held| held.statement.observed_at() < receipt.observed_at())
+        .then_some(key))
 }
 
-/// Keep a receipt for `explain`. The latest of one kind from one device stands: a message
-/// dispatched again after a failed run reports the last attempt.
+/// Keep a locally issued receipt for `explain`.
 pub(crate) fn keep_receipt(tx: &Tx<'_>, receipt: &Signed<Receipt>) -> Result<()> {
-    if let ReceiptSubject::Message(message) = receipt.statement.subject() {
-        tx.put(
-            RECEIPT_SEEN,
-            &receipt_key(*message, &receipt.statement)?,
-            receipt,
-        )?;
+    if let ReceiptSubject::Message(message) = receipt.statement.subject()
+        && let Some(key) = newer_receipt_key(tx, *message, &receipt.statement)?
+    {
+        tx.put(RECEIPT_SEEN, &key, receipt)?;
     }
     Ok(())
 }
@@ -291,33 +363,79 @@ pub(crate) fn keep_receipt(tx: &Tx<'_>, receipt: &Signed<Receipt>) -> Result<()>
 /// Record the receipts a broker forwarded for this principal's own messages (§9.2). Each is
 /// checked against the issuing device's certificate; the broker's word for one is not enough.
 pub(crate) fn receive_receipts(ctx: &mut Ctx<'_>, receipts: Vec<Signed<Receipt>>) -> Result<()> {
+    // Reading a roster loads the space's MLS group, and a page of reports is about one space.
+    let mut rosters = BTreeMap::new();
     for receipt in receipts {
-        let rtk_proto::Issuer::Device(device) = receipt.statement.issuer() else {
-            continue;
-        };
         let ReceiptSubject::Message(message) = receipt.statement.subject() else {
             continue;
         };
         let own = receive::message(ctx.tx, message.space, message.seq)?.is_some_and(|held| {
-            held.reference() == *message && held.status == receive::MessageStatus::Own
+            held.reference() == *message
+                && held.header.statement.sender_device == ctx.inner.device
+                && matches!(
+                    held.status,
+                    receive::MessageStatus::Own | receive::MessageStatus::Burned
+                )
         });
         if !own {
             continue;
         }
-        let issuer = space::roster(ctx, message.space)?
-            .into_iter()
-            .find(|certificate| certificate.device == device);
-        match issuer {
-            Some(certificate) if receipt.verify(&certificate.device_key).is_ok() => {
-                keep_receipt(ctx.tx, &receipt)?;
-                crate::contact::heard(ctx, message.space, device, message.seq)?;
+        let Some(row) = newer_receipt_key(ctx.tx, *message, &receipt.statement)? else {
+            continue;
+        };
+        let device = match receipt.statement.issuer() {
+            rtk_proto::Issuer::Broker(id) => {
+                let key = crate::sequencer::key(ctx, message.space)?;
+                if receipt.statement.kind() == ReceiptKind::Burned
+                    && id == rtk_proto::BrokerId::from_key(&key)
+                    && receipt.verify(&key).is_ok()
+                {
+                    ctx.tx.put(RECEIPT_SEEN, &row, &receipt)?;
+                }
+                continue;
             }
-            _ => {
-                tracing::warn!(target: "rtk_sdk", "dropped a receipt no member of its space signed");
-            }
+            rtk_proto::Issuer::Device(device) => device,
+        };
+        let roster = match rosters.entry(message.space) {
+            Entry::Occupied(held) => held.into_mut(),
+            Entry::Vacant(open) => open.insert(space::roster(ctx, message.space)?),
+        };
+        let member = roster.iter().find(|member| member.device == device);
+        if issued_by_member(ctx, *message, device, member, &receipt)? {
+            ctx.tx.put(RECEIPT_SEEN, &row, &receipt)?;
+            crate::contact::heard(ctx, message.space, device, message.seq)?;
+        } else {
+            tracing::warn!(target: "rtk_sdk", "dropped a receipt no member of its space signed");
         }
     }
     Ok(())
+}
+
+/// Whether `device` signed `receipt` as a member who could receive `message`; `member` is what the
+/// space has of it now. One that has left since still answers for what was sent before that, and
+/// one that changed its key since for what it signed with the earlier one.
+fn issued_by_member(
+    ctx: &Ctx<'_>,
+    message: MessageRef,
+    device: DeviceId,
+    member: Option<&rtk_proto::DeviceCertificate>,
+    receipt: &Signed<Receipt>,
+) -> Result<bool> {
+    if !crate::removal::member_at(ctx.tx, message.space, device, message.seq, member.is_some())? {
+        return Ok(false);
+    }
+    let principal = match member {
+        Some(member) if receipt.verify(&member.device_key).is_ok() => return Ok(true),
+        Some(member) => Some(member.principal),
+        None => crate::facts::principal_of(ctx.tx, device)?,
+    };
+    let Some(principal) = principal else {
+        return Ok(false);
+    };
+    let (at, trust) = (receipt.statement.observed_at(), &ctx.inner.trust);
+    let keys = crate::facts::device_keys_at(ctx.tx, at, trust, principal, device);
+    let signed = keys.and_then(|keys| crate::facts::verify_with_one(receipt, &keys));
+    Ok(receive::verdict(signed)?.is_ok())
 }
 
 /// Report the dispatch of a wake through `tier`. Of a message with limited views the receipt is
@@ -381,7 +499,7 @@ pub(crate) fn injected(ctx: &mut Ctx<'_>, message: MessageRef, tier: WakeTier) -
 
 impl Endpoint {
     /// The highest wake level this endpoint's own policy lets dispatch (§11.2); the operator's
-    /// setting. It lowers the built-in ceiling and never raises it.
+    /// setting. Interrupts require explicit opt-in.
     pub fn set_wake_ceiling(&self, ceiling: WakeLevel) {
         self.inner
             .wake
@@ -560,14 +678,87 @@ impl Endpoint {
         .await
     }
 
+    /// Whether an urgent or interrupt grant is waiting for the dispatch gates.
+    pub async fn priority_waiting(&self) -> Result<bool> {
+        self.run(|ctx| {
+            Ok(!ctx
+                .tx
+                .scan_after::<()>(dispatch::PRIORITY, &[], None, 1)?
+                .is_empty())
+        })
+        .await
+    }
+
+    /// Report slot pressure to the senders of pending, broker-granted wakes (§15.2).
+    /// This is before dispatch. Taking a wake here could spend a view before a run exists.
+    /// A separate outbox key leaves a subsequent refusal deliverable even in flight.
+    pub async fn report_activation_overload(&self) -> Result<()> {
+        for lane in [dispatch::PRIORITY, kind::INBOX_PENDING] {
+            let mut after: Option<Vec<u8>> = None;
+            loop {
+                let from = after.take();
+                let (next, queued) = self
+                    .run(move |ctx| {
+                        const PAGE: usize = 64;
+                        let page = ctx.tx.scan_after::<()>(lane, &[], from.as_deref(), PAGE)?;
+                        let me = ctx.principal()?;
+                        let mut queued = false;
+                        for (key, ()) in &page {
+                            let mut notice = key.clone();
+                            notice.push(1);
+                            if ctx.tx.exists(kind::DENIAL_SENT, &notice)? {
+                                continue;
+                            }
+                            let Some(held) =
+                                ctx.tx.get::<receive::MessageRecord>(kind::MESSAGE, key)?
+                            else {
+                                continue;
+                            };
+                            let message = held.reference();
+                            let header = &held.header.statement;
+                            if held.status != receive::MessageStatus::Validated
+                                || header.wake_requested == WakeLevel::None
+                                || !header.wake_targets.contains(&me)
+                                || (held.annotation.statement.wake_granted == WakeLevel::None
+                                    && joined(ctx.tx, message, false)?.is_none())
+                            {
+                                continue;
+                            }
+                            receive::queue_feedback(ctx.tx, &notice, message, Outcome::Overloaded)?;
+                            queued = true;
+                        }
+                        let next = if page.len() == PAGE {
+                            page.into_iter().next_back().map(|(key, ())| key)
+                        } else {
+                            None
+                        };
+                        Ok((next, queued))
+                    })
+                    .await?;
+                if queued {
+                    self.notify();
+                }
+                after = next;
+                if after.is_none() {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Whether any message still waits for the dispatch gates.
     pub async fn dispatch_waiting(&self) -> Result<bool> {
         self.run(|ctx| {
             reclaim(ctx)?;
             Ok(!ctx
                 .tx
-                .scan_after::<()>(kind::INBOX_PENDING, &[], None, 1)?
-                .is_empty())
+                .scan_after::<()>(dispatch::PRIORITY, &[], None, 1)?
+                .is_empty()
+                || !ctx
+                    .tx
+                    .scan_after::<()>(kind::INBOX_PENDING, &[], None, 1)?
+                    .is_empty())
         })
         .await
     }
@@ -747,15 +938,26 @@ impl Endpoint {
     /// The receipts known here for a message: the ones this device issued when it dispatched it,
     /// or, for a message of its own, the ones recipients returned (§9.2).
     pub async fn receipts(&self, message: MessageRef) -> Result<Vec<Receipt>> {
+        Ok(self
+            .signed_receipts(message)
+            .await?
+            .into_iter()
+            .map(|receipt| receipt.statement)
+            .collect())
+    }
+
+    /// Export signed observations, including the broker's per-principal expiry outcomes.
+    pub async fn signed_receipts(&self, message: MessageRef) -> Result<Vec<Signed<Receipt>>> {
         self.run(move |ctx| {
-            let mut receipts: Vec<Receipt> = ctx
+            let mut receipts: Vec<Signed<Receipt>> = ctx
                 .tx
                 .scan::<Signed<Receipt>>(RECEIPT_SEEN, &seq_key(message.space, message.seq))?
                 .into_iter()
-                .map(|(_, receipt)| receipt.statement)
-                .filter(|receipt| *receipt.subject() == ReceiptSubject::Message(message))
+                .map(|(_, receipt)| receipt)
+                .filter(|receipt| *receipt.statement.subject() == ReceiptSubject::Message(message))
                 .collect();
-            receipts.sort_by_key(|receipt| (receipt.observed_at(), receipt.kind()));
+            receipts
+                .sort_by_key(|receipt| (receipt.statement.observed_at(), receipt.statement.kind()));
             Ok(receipts)
         })
         .await

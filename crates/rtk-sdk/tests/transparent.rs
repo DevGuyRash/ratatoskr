@@ -781,6 +781,25 @@ async fn what_was_written_before_a_listing_waits_for_its_author() {
 
     // To decline withdraws the message.
     let waiting = pair.overtaken("better not said").await;
+    // A withdrawal carries no public content. It reaches the sequencer even while the
+    // exported draft is held, and moving it ahead cannot take that draft out of the decision.
+    let end = pair
+        .bob
+        .endpoint
+        .announce_detached(pair.space, rtk_types::RegistrationId::from_bytes([42; 16]))
+        .await
+        .unwrap();
+    pair.b
+        .as_ref()
+        .unwrap()
+        .wait_accepted(end, WAIT)
+        .await
+        .unwrap();
+    assert_eq!(
+        pair.bob.endpoint.outbox_status(waiting).await.unwrap(),
+        held
+    );
+    assert!(!pair.public("better not said").await);
     let (_, refused) = pair.decide(Decline).await;
     assert_eq!(refused, Some(Outcome::DeclinedByRecipientPolicy));
     let status = pair.bob.endpoint.outbox_status(waiting).await.unwrap();

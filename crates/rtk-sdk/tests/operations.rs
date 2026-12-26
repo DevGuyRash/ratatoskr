@@ -262,12 +262,12 @@ use common::{Member, Pki, WAIT, direct_space, eventually, introduce, join};
 use rtk_env::{Clock, ManualClock, SystemClock};
 use rtk_policy::{Right, SpaceTemplate};
 use rtk_proto::{
-    ApprovalDecision, ApprovalScope, Audience, DefectReport, Payload, PrincipalKind, ReactionToken,
-    Severity, TextPayload,
+    ApprovalDecision, Audience, DefectReport, Payload, PrincipalKind, ReactionToken, Severity,
+    TextPayload,
 };
 use rtk_sdk::{
-    ApprovalRequest, BrokerClient, Compose, Erasure, LocatorResolution, MentionResult, OutboxId,
-    Quoted, ReplyMeta, ReplyState, RequestSpec, SpaceKind,
+    BrokerClient, Compose, Erasure, LocatorResolution, MentionResult, OutboxId, Quoted, ReplyMeta,
+    ReplyState, RequestSpec, SpaceKind,
 };
 use rtk_types::{
     DurationMs, Generation, HasOutcome, Kind, MessageRef, Outcome, PrincipalId, SpaceId, ThreadId,
@@ -536,6 +536,59 @@ async fn a_fabricated_quote_is_refused_before_queueing() {
     p.close().await;
 }
 
+#[tokio::test]
+async fn bare_reply_outlives_its_target() {
+    let clock = Arc::new(ManualClock::new(SystemClock.now()));
+    let pki = Pki::new(clock.clone());
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 19042, PrincipalKind::Human).await;
+    let client = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let mut original = Compose::new(
+        space,
+        thread,
+        Payload::Text(TextPayload {
+            text: "source words".into(),
+            supersedes: None,
+        }),
+    );
+    original.burn = Some(rtk_proto::HeaderBurnClass {
+        triggers: rtk_types::BurnClass::new([rtk_types::BurnTrigger::AfterDuration {
+            after: DurationMs::from_secs(20),
+        }]),
+        hide_until_floor: false,
+    });
+    let source = alice.endpoint.send(original).await.unwrap();
+    client.wait_accepted(source, WAIT).await.unwrap();
+    let source = alice.endpoint.sent_ref(source).await.unwrap();
+    let bare = alice
+        .endpoint
+        .reply(source, thread, "independent".into(), None)
+        .await
+        .unwrap();
+    client.wait_accepted(bare, WAIT).await.unwrap();
+    let bare = alice.endpoint.sent_ref(bare).await.unwrap();
+    clock.advance(DurationMs::from_secs(20));
+    assert_eq!(
+        alice.endpoint.body(source).await.unwrap_err().outcome(),
+        Outcome::TargetBurned
+    );
+    assert_eq!(
+        alice.endpoint.reply_state(bare).await.unwrap(),
+        ReplyState::TargetBurned
+    );
+    assert!(
+        matches!(alice.endpoint.body(bare).await.unwrap().payload, Payload::Text(text) if text.text == "independent")
+    );
+    client.close().await;
+}
+
 /// PRD §8.8: a stricter current parent ceiling applies to an older source, and an
 /// offline outbox cannot renew it at the reply's later sequencing time.
 #[tokio::test]
@@ -585,6 +638,41 @@ async fn quotes_keep_the_current_source_deadline_across_an_offline_outbox_wait()
         .unwrap();
     client.wait_accepted(change, WAIT).await.unwrap();
     client.close().await;
+    // With no receiver running, the source copy must stay byte-for-byte unchanged.
+    // Time spent before composing the reply also counts against the source ceiling.
+    clock.advance(DurationMs::from_secs(2));
+    let excerpt = rtk_proto::Excerpt::Text("source words".into());
+    let digest = rtk_sdk::excerpt_digest(&excerpt).unwrap();
+    let preview = |excerpt_digest| rtk_sdk::SendPreviewInput {
+        attachment_deadlines: vec![],
+        space,
+        thread: Some(thread),
+        wake: rtk_types::WakeLevel::None,
+        wake_targets: Default::default(),
+        burn: None,
+        reply_to: Some(source),
+        quote: Some(rtk_proto::Quote {
+            excerpt: excerpt.clone(),
+            excerpt_digest,
+        }),
+    };
+    let before = alice.snapshot();
+    let mut altered = digest;
+    altered[0] ^= 1;
+    let refused = alice
+        .endpoint
+        .preflight_send(preview(altered))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(refused.outcome(), Outcome::QuoteNotInTarget);
+    let predicted = alice
+        .endpoint
+        .preflight_send(preview(digest))
+        .await
+        .unwrap();
+    assert!(predicted.burn_conflicts.is_empty());
+    assert!(alice.snapshot() == before);
     let reply = alice
         .endpoint
         .reply(
@@ -595,7 +683,7 @@ async fn quotes_keep_the_current_source_deadline_across_an_offline_outbox_wait()
         )
         .await
         .unwrap();
-    clock.advance(DurationMs::from_secs(5));
+    clock.advance(DurationMs::from_secs(3));
     let client = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     client.connected(WAIT).await.unwrap();
     client.wait_accepted(reply, WAIT).await.unwrap();
@@ -1249,15 +1337,6 @@ async fn mentions_reactions_and_approvals_carry_no_authority() {
     );
 
     // An approval of an operation whose registry entry needs a human decision is a ceremony.
-    let request = |op: &str, args: Vec<u8>| ApprovalRequest {
-        space: p.space,
-        thread: p.thread,
-        request: rtk_types::RequestId::from_bytes([7; 16]),
-        request_generation: Generation(1),
-        op: op.into(),
-        args,
-        scope: ApprovalScope::Resolved(vec![(mention.seq, mention.header_digest)]),
-    };
     // The human is shown what the arguments say, so they have to be those of the operation.
     let archive = rtk_codec::to_vec(&rtk_sdk::ArchivePlan {
         archive: rtk_sdk::ArchiveId([31; 16]),
@@ -1267,38 +1346,39 @@ async fn mentions_reactions_and_approvals_carry_no_authority() {
         custodians: Vec::new(),
     })
     .unwrap();
-    p.alice
-        .endpoint
-        .request_approval(request("declassify", archive.clone()))
-        .await
-        .unwrap();
+    let (alice, bob) = (&p.alice.endpoint, &p.bob.endpoint);
+    let hour = DurationMs::from_hours(1);
+    let until = bob.now().saturating_add(hour);
+    // Alice asks for `op`, and Bob holds what she asked for.
+    let asked = async |op: &str, args: Vec<u8>| {
+        let right = [Right::new(op).unwrap()].into();
+        let capability = alice.grant_capability(p.space, alice.device_key(), right, hour);
+        let spec = RequestSpec {
+            space: p.space,
+            thread: p.thread,
+            op: op.into(),
+            args,
+            capability: capability.await.unwrap(),
+            deadline: alice.now().saturating_add(hour),
+            parent: None,
+            audience: Audience::ThreadSubscribers,
+            wake: WakeLevel::None,
+            wake_targets: BTreeSet::new(),
+        };
+        let (id, request) = alice.request(spec).await.unwrap();
+        p.delivered(&p.alice, id, &p.bob).await;
+        bob.approval_request(p.space, request).await.unwrap()
+    };
+    let declassify = asked("declassify", archive).await;
+    bob.request_approval(declassify.clone()).await.unwrap();
+    let refused = bob.approve(declassify, ApprovalDecision::Approve, until);
     assert_eq!(
-        p.bob
-            .endpoint
-            .approve(
-                request("declassify", archive),
-                ApprovalDecision::Approve,
-                p.bob
-                    .endpoint
-                    .now()
-                    .saturating_add(DurationMs::from_hours(1)),
-            )
-            .await
-            .unwrap_err()
-            .outcome(),
+        refused.await.unwrap_err().outcome(),
         Outcome::CeremonyRequired
     );
-    let id = p
-        .bob
-        .endpoint
-        .approve(
-            request(common::CHARGE_E2, vec![3]),
-            ApprovalDecision::Approve,
-            p.bob
-                .endpoint
-                .now()
-                .saturating_add(DurationMs::from_hours(1)),
-        )
+    let charge = asked(common::CHARGE_E2, vec![3]).await;
+    let id = bob
+        .approve(charge, ApprovalDecision::Approve, until)
         .await
         .unwrap();
     let approval = p.delivered(&p.bob, id, &p.alice).await;
@@ -1498,12 +1578,35 @@ async fn automatic_replies_stop_at_the_depth_cap() {
         .await
         .unwrap_err();
     assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    assert_eq!(p.alice.endpoint.reply_review().await.unwrap(), Some(target));
+    p.alice
+        .endpoint
+        .preview_message(
+            rtk_sdk::SendPreviewInput {
+                attachment_deadlines: Vec::new(),
+                space: p.space,
+                thread: Some(p.thread),
+                wake: rtk_types::WakeLevel::None,
+                wake_targets: Default::default(),
+                burn: None,
+                reply_to: Some(target),
+                quote: None,
+            },
+            "enough".into(),
+            Vec::new(),
+            Some(false),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(p.alice.endpoint.reply_review().await.unwrap(), Some(target));
     // A human reply is still possible.
     p.alice
         .endpoint
         .reply(target, p.thread, "enough".into(), None)
         .await
         .unwrap();
+    assert_eq!(p.alice.endpoint.reply_review().await.unwrap(), None);
     p.close().await;
 }
 

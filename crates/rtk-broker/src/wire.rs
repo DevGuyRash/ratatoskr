@@ -71,6 +71,10 @@ pub mod ops {
     pub const READMITTERS: &str = "space.readmitters-list";
     /// [`SpaceLeave`](super::SpaceLeave).
     pub const LEAVE: &str = "space.leave";
+    /// [`ReportsRead`](super::ReportsRead).
+    pub const REPORTS_READ: &str = "reports.read";
+    /// [`KeptReports`](super::KeptReports).
+    pub const REPORTS_KEPT: &str = "reports.kept";
     /// [`BridgeHandoffSubmit`](super::BridgeHandoffSubmit).
     pub const BRIDGE_HANDOFF: &str = "space.bridge-handoff";
     /// [`BridgeHandoffRead`](super::BridgeHandoffRead).
@@ -221,6 +225,36 @@ pub mod ops {
 
 /// The capability authority submissions travel under.
 pub const AUTHORITY_CAP: &str = "journal.authority.first";
+
+/// Read what recipients reported of the calling device's messages in a space while it was away
+/// (§6.4, §9.2), oldest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportsRead {
+    /// The space.
+    pub space: SpaceId,
+    /// The `through` of the page this device has stored, which the broker then drops; 0 at first.
+    pub taken: u64,
+}
+
+/// What a recipient's device reported of a message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Report {
+    /// Its signed receipt.
+    Receipt(Signed<rtk_proto::Receipt>),
+    /// Its typed denial. It carries no signature: the broker alone answers for it.
+    Denial(rtk_proto::Denial),
+}
+
+/// A page of the reports kept for the calling device; empty when none is left.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptReports {
+    /// The space.
+    pub space: SpaceId,
+    /// The reports, oldest first.
+    pub reports: Vec<Report>,
+    /// The number of the last one, for the next read.
+    pub through: u64,
+}
 
 /// Create a space; the sending device becomes its first member (§6.1). The space ID is the
 /// creator's 128-bit random choice; the policy is the creator's starting policy (Sealed and
@@ -1031,6 +1065,8 @@ macro_rules! frame_body {
     };
 }
 
+frame_body!(ReportsRead, caps::SIGNATURE_BINDING, ops::REPORTS_READ);
+frame_body!(KeptReports, caps::SIGNATURE_BINDING, ops::REPORTS_KEPT);
 frame_body!(SpaceCreate, caps::SIGNATURE_BINDING, ops::SPACE_CREATE);
 frame_body!(SpaceCreated, caps::SIGNATURE_BINDING, ops::SPACE_CREATED);
 frame_body!(MembershipCommit, caps::SIGNATURE_BINDING, ops::COMMIT);
@@ -1342,6 +1378,9 @@ pub enum PingHookAction {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PingHookStatus {
+    /// Last sink acceptance, retained with the ping cursor (§9.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_delivery: Option<Signed<Receipt>>,
     pub registration: rtk_types::RegistrationId,
     pub sink_url: String,
     pub generation: rtk_types::Generation,
@@ -2144,6 +2183,9 @@ pub struct MessageRecord {
     pub epoch: u64,
     /// The wake level granted to each woken principal (absent: `none`).
     pub grants: BTreeMap<PrincipalId, WakeLevel>,
+    /// Broker-confirmed joins and their dispatch ceilings. Old log entries prove no join.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub joins: BTreeMap<PrincipalId, WakeLevel>,
     /// The wake outcome reported to the sender, when a wake was reduced.
     pub wake: Option<Outcome>,
     /// Always absent. It stays so that stored records keep their encoding.
@@ -2263,6 +2305,10 @@ impl<'de> Deserialize<'de> for NoticeRecord {
 }
 
 impl LogRecord {
+    pub(crate) fn wake_denied(&self) -> bool {
+        matches!(self, Self::Message(message) if matches!(message.wake, Some(rtk_types::Outcome::WakeDenied { .. })))
+    }
+
     /// The record's encoding as stored in the space log.
     pub fn encode(&self) -> BrokerResult<Vec<u8>> {
         Ok(rtk_codec::to_vec(self)?)
@@ -2314,6 +2360,22 @@ pub(crate) struct Signer<'a> {
 }
 
 impl Signer<'_> {
+    pub(crate) fn join(
+        &self,
+        message: MessageRef,
+        recipient: PrincipalId,
+        level: WakeLevel,
+    ) -> BrokerResult<Signed<rtk_proto::WakeJoin>> {
+        Ok(Signed::sign(
+            rtk_proto::WakeJoin {
+                message,
+                recipient,
+                level,
+            },
+            self.key,
+        )?)
+    }
+
     /// The annotation of item `(space, seq, generation)` for a recipient granted `wake`.
     pub(crate) fn annotation(
         &self,
@@ -2523,26 +2585,27 @@ pub struct Departure {
     pub until: Seq,
 }
 
-/// How many departures a space remembers, latest first.
+/// How many departures a roster names, latest first. The others stand in registers of their own.
 const MAX_DEPARTED: usize = 256;
 
+/// Where a space keeps the latest stay of a device that its roster has no more room for.
+pub(crate) fn departure_key(device: DeviceId) -> rtk_proto::DedupKey {
+    state_key("departure", device.as_bytes())
+}
+
 impl Roster {
-    /// The commit at `seq` removes `device`.
-    pub fn remove(&mut self, device: DeviceId, seq: Seq) {
-        let Some(entry) = self.members.remove(&device) else {
-            return;
-        };
+    /// The commit at `seq` removes `device`. Returns the departure the roster has no more room for,
+    /// which its caller stores under [`departure_key`].
+    pub fn remove(&mut self, device: DeviceId, seq: Seq) -> Option<(DeviceId, Departure)> {
+        let entry = self.members.remove(&device)?;
         self.departed
             .insert(device, Departure { entry, until: seq });
-        if self.departed.len() > MAX_DEPARTED
-            && let Some(oldest) = self
-                .departed
-                .iter()
-                .min_by_key(|(_, left)| left.until)
-                .map(|(device, _)| *device)
-        {
-            self.departed.remove(&oldest);
+        if self.departed.len() <= MAX_DEPARTED {
+            return None;
         }
+        let oldest = self.departed.iter().min_by_key(|(_, left)| left.until);
+        let oldest = oldest.map(|(device, _)| *device)?;
+        self.departed.remove(&oldest).map(|left| (oldest, left))
     }
 
     /// The member principals.
@@ -2570,12 +2633,24 @@ pub(crate) enum ViewClass {
     Header,
     /// An application message, with the wake level granted to the recipient's principal.
     Message(WakeLevel),
+    /// A delivery with recipient-specific proof of coalescing.
+    Joined(PrincipalId),
     /// A commit, to an existing member.
     Commit,
     /// A commit's Welcome, to a device it adds.
     Welcome,
     /// An authority notice.
     Notice,
+}
+
+impl ViewClass {
+    /// A legacy recipient sees the same item without the optional proof.
+    pub(crate) fn negotiated(self, joins: bool) -> Self {
+        match self {
+            Self::Joined(_) if !joins => Self::Message(WakeLevel::None),
+            class => class,
+        }
+    }
 }
 
 /// One recipient: a device, its principal, the position it joined at and, for one that was removed,
@@ -2602,6 +2677,9 @@ pub(crate) fn classify(record: &LogRecord, seq: Seq, recipient: Recipient) -> Vi
             if !addressed {
                 return ViewClass::Header;
             }
+            if m.joins.contains_key(&recipient.principal) {
+                return ViewClass::Joined(recipient.principal);
+            }
             ViewClass::Message(
                 m.grants
                     .get(&recipient.principal)
@@ -2623,7 +2701,7 @@ pub(crate) fn classify(record: &LogRecord, seq: Seq, recipient: Recipient) -> Vi
     }
 }
 
-/// Every class some recipient of `record` can see, for precomputing the live fan-out's frames.
+/// Shared frames for live fan-out. Recipient-specific proofs are prepared separately.
 pub(crate) fn classes(record: &LogRecord) -> Vec<ViewClass> {
     match record {
         LogRecord::Message(m) => {
@@ -2653,6 +2731,25 @@ pub(crate) fn frame(
 ) -> BrokerResult<Option<rtk_proto::Frame>> {
     let frame = match (record, class) {
         (_, ViewClass::Skip) => return Ok(None),
+        (LogRecord::Message(m), ViewClass::Joined(recipient)) => {
+            let annotation = signer.annotation(space, seq, generation, record, WakeLevel::None)?;
+            let level = *m
+                .joins
+                .get(&recipient)
+                .ok_or(BrokerError::Failed("missing joined wake"))?;
+            let join = signer.join(annotation.statement.message_ref(), recipient, level)?;
+            rtk_proto::Frame::wrap(
+                0,
+                &rtk_proto::JoinedDelivery {
+                    delivery: rtk_proto::Deliver {
+                        annotation,
+                        header: m.header.clone(),
+                        mls: m.mls.clone(),
+                    },
+                    join,
+                },
+            )?
+        }
         (LogRecord::Message(m), ViewClass::Message(wake)) => rtk_proto::Frame::wrap(
             0,
             &rtk_proto::Deliver {

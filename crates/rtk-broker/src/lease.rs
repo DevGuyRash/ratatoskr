@@ -187,6 +187,15 @@ impl Leases {
         })
     }
 
+    /// Whether a majority of several brokers grants the leases.
+    pub(crate) fn is_cluster(&self) -> bool {
+        #[cfg(feature = "raft")]
+        if let Backend::Raft { .. } = &self.backend {
+            return true;
+        }
+        false
+    }
+
     /// This broker's holder ID.
     pub fn holder(&self) -> BrokerId {
         self.holder
@@ -431,6 +440,14 @@ impl Leases {
             Backend::Postgres { ttl, .. } => {
                 Some(DurationMs::from_millis((ttl.as_millis() / 3).max(1)))
             }
+        }
+    }
+
+    /// A stopped or failed actor cannot retire its successor's generation.
+    pub(crate) fn release_if_held(&self, scope: Scope, lease: SequencerLease) {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        if held.get(&scope) == Some(&lease) {
+            held.remove(&scope);
         }
     }
 

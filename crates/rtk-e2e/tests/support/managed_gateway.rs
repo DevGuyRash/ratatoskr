@@ -58,6 +58,7 @@ impl Channel {
             directory.join("channel.rce"),
             rtk_codec::to_vec(&rtkd_core::release::ReleaseConfiguration {
                 trust: crate::release::trust(),
+                genesis: None,
                 installer_artifact: None,
                 endpoint: format!("https://{address}/gateway"),
                 ca: vec![ca.cert_der().as_ref().to_vec()],

@@ -240,7 +240,7 @@ fn staged_transfers_and_exports_are_bounded_and_path_free() {
     check("bundle.import", json!({"uploads":[id]}));
     check(
         "bundle.export",
-        json!({"spaces":[],"after":null,"include_outbox":false,"qr":false}),
+        json!({"spaces":[],"after":null,"include_outbox":false,"qr":false,"cursor":null}),
     );
     for length in [0, rtk_api::dto::MAX_BINARY_BYTES + 1] {
         assert!(
@@ -260,13 +260,13 @@ fn bundle_exports_preserve_numbering_and_qr_imports_are_bounded() {
     let export = operation("bundle.export").unwrap();
     check(
         "bundle.export",
-        json!({"spaces":[],"after":null,"include_outbox":false,"qr":true}),
+        json!({"spaces":[],"after":null,"include_outbox":false,"qr":true,"cursor":"next"}),
     );
-    let response = json!({"operation":export.id,"schema":export.schema_id(),"reply":{"status":"completed","result":[
+    let response = json!({"operation":export.id,"schema":export.schema_id(),"reply":{"status":"completed","result":{"items":[
         {"upload":"01".repeat(16),"size":100,"complete":true},
         {"upload":"02".repeat(16),"size":100,"complete":true},
         {"upload":"03".repeat(16),"size":50,"complete":true}
-    ]}});
+    ],"next_cursor":"next"}}});
     export
         .validate_response(&serde_json::to_vec(&response).unwrap())
         .unwrap();
@@ -557,7 +557,7 @@ fn messaging_defaults_and_attachment_ranges_are_usable() {
 #[test]
 fn calls_carry_their_assurance_and_distinct_tool_descriptions() {
     let device = DeviceId::from_bytes([3; 16]);
-    let view = json!({"announcement":{"space":SpaceId::from_bytes([1;16]),"seq":1,"header_digest":HeaderDigest::from_bytes([2;32])},"thread":ThreadId::from_bytes([4;16]),"starter":device,"participants":[device],"muted":[device],"recorders":[],"phones":[],"active":true,"hidden_speaking":false,"assurance":"unreviewed","awaiting":"durably-queued"});
+    let view = json!({"announcement":{"space":SpaceId::from_bytes([1;16]),"seq":1,"header_digest":HeaderDigest::from_bytes([2;32])},"thread":ThreadId::from_bytes([4;16]),"starter":device,"forwarded_by":null,"participants":[device],"muted":[device],"recorders":[],"phones":[],"active":true,"hidden_speaking":false,"assurance":"unreviewed","awaiting":"durably-queued"});
     let decoded: rtk_api::dto::CallView = serde_json::from_value(view.clone()).unwrap();
     assert_eq!(json!(decoded), view);
     let descriptions: std::collections::BTreeSet<_> = rtk_api::mcp_tools()
@@ -631,7 +631,7 @@ fn exports_and_rehearsal_traces_require_completed_transfers() {
             let mut response = corpus[id].clone();
             response["schema"] = json!(spec.schema_id());
             let transfer = if id == "bundle.export" {
-                &mut response["reply"]["result"][0]
+                &mut response["reply"]["result"]["items"][0]
             } else {
                 &mut response["reply"]["result"]["scenarios"][0]["trace"]
             };

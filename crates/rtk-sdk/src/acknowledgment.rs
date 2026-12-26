@@ -109,8 +109,9 @@ pub(crate) fn receive(
 pub(crate) fn settle(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     for (key, evidence) in ctx.tx.scan::<Evidence>(EVIDENCE, space.as_bytes())? {
         let target = evidence.target;
+        let replaced = ctx.tx.get::<Seq>("register-replaced", &key)?;
         let Some(held) = crate::receive::message(ctx.tx, space, target.seq)?
-            .filter(|held| held.reference() == target && awaits(held))
+            .filter(|held| held.reference() == target && (replaced.is_some() || awaits(held)))
         else {
             ctx.tx.delete(EVIDENCE, &key)?;
             continue;
@@ -132,7 +133,15 @@ pub(crate) fn settle(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
                 },
             )?;
             ctx.tx.delete(EVIDENCE, &key)?;
-            crate::dispatch::retention_gate(ctx, target).map(drop)?;
+            if let Some(seq) = replaced
+                && let Some(previous) = crate::receive::message(ctx.tx, space, seq)?
+            {
+                crate::ops::retire_by(ctx, seq, target, evidence.at.min(ctx.now))?;
+                crate::dispatch::retention_gate(ctx, previous.reference()).map(drop)?;
+            }
+            if awaits(&held) {
+                crate::dispatch::retention_gate(ctx, target).map(drop)?;
+            }
         } else if !unknown
             && crate::space::load(ctx.tx, space)?
                 .cursor

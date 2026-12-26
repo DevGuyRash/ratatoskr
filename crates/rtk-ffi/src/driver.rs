@@ -22,6 +22,9 @@ impl Driver {
         );
         Self { client, stop }
     }
+    pub(crate) fn client(&self) -> &BrokerClient {
+        &self.client
+    }
     pub(crate) fn flush(&self) {
         self.client.flush();
     }

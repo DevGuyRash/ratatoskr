@@ -3,7 +3,7 @@ use crate::wire::LogRecord;
 use crate::{BrokerError, BrokerResult, context::Shared};
 use rtk_crypto::{KeyClass, StatementClass};
 use rtk_proto::{Frame, Scope, Signed, Statement};
-use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore, StateTable};
+use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore};
 use rtk_types::{DeviceId, Outcome, Seq, SpaceId};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -65,7 +65,7 @@ where
     let state_key = crate::wire::state_key("sdk-device-state", caller.device.as_bytes());
     let scope = Scope::Principal(caller.principal);
     let lock = shared.scope_lock(scope);
-    let _guard = lock.lock().await;
+    let guard = lock.lock().await;
     let body = if matches!(frame.op.as_str(), "endpoint.register" | "gateway.register") {
         let signed: Signed<DeviceState> = crate::wire::decode(&frame.body)?;
         let state = signed.verify(&caller.key)?;
@@ -127,9 +127,14 @@ where
             // A device registers with its home broker alone. A peer's device is told what it sent
             // here, which is all this broker knows of it (§18.1).
             None if homed_elsewhere(shared, caller) => sent.unwrap_or(0),
+            // It did something and is not registered: this broker was put back from a copy that is
+            // older than the device (§19). Told so, the device holds its work until its person
+            // takes the loss (§4.6).
+            None if local.generation > 0 => sent.unwrap_or(0),
             None => return Err(BrokerError::refused(Outcome::PolicyInputStale)),
         };
         drop(tx);
+        drop(guard);
         let mut epochs = Vec::new();
         for (space, epoch) in &local.epochs {
             epochs.push(observe_epoch(shared, *space, caller.device, *epoch).await?);
@@ -222,15 +227,34 @@ where
     J: JournalStore + Clone + 'static,
 {
     let primary = &shared.journals.primary;
-    let roster = roster(shared, space).await?;
+    // A space this broker lost, or lost this device's joining of, is not ahead of the device. The
+    // answer is the same for a space the device never was in, and holds up no other one.
+    let unknown = EpochObservation {
+        space,
+        epoch: 0,
+        queued_handshakes: 0,
+    };
+    let roster = match roster(shared, space).await {
+        Err(BrokerError::Refused(Outcome::NotFound)) => return Ok(unknown),
+        roster => roster?,
+    };
     let read = primary.read_cursor(space, device).await?.unwrap_or(Seq(0));
     // A stay it has not read to its end comes first, also when it was added again since.
-    let left = roster.departed.get(&device);
-    let (joined_at, until) = match (left, roster.members.get(&device)) {
+    let member = roster.members.get(&device);
+    let left = match roster.departed.get(&device) {
+        Some(left) => Some(left.clone()),
+        None if member.is_none_or(|entry| read < entry.joined_at) => primary
+            .read_register(space, crate::wire::departure_key(device))
+            .await?
+            .map(|bytes| crate::wire::decode::<crate::wire::Departure>(&bytes))
+            .transpose()?,
+        None => None,
+    };
+    let (joined_at, until) = match (&left, member) {
         (Some(left), _) if read < left.until => (left.entry.joined_at, Some(left.until)),
         (_, Some(entry)) => (entry.joined_at, None),
         (Some(left), None) => (left.entry.joined_at, Some(left.until)),
-        (None, None) => return Err(BrokerError::not_found()),
+        (None, None) => return Ok(unknown),
     };
     let mut observed = EpochObservation {
         space,
@@ -272,13 +296,12 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let mut tx = shared
+    // Startup compares committed snapshots. It does not mutate the roster
+    // or need the sequencer row held across a concurrent journal append.
+    let bytes = shared
         .journals
         .primary
-        .begin_apply(JournalKind::Authority, Scope::Space(space), None)
-        .await?;
-    let bytes = tx
-        .get_sequenced(StateTable::Registers, crate::space::roster_key())
+        .read_register(space, crate::space::roster_key())
         .await?
         .ok_or_else(BrokerError::not_found)?;
     crate::wire::decode(&bytes)

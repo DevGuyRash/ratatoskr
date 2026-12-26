@@ -27,7 +27,7 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
     // retention class does not restart a source's lifetime (PRD §8.8).
     let pki = Pki::new(Arc::new(ManualClock::new(SystemClock.now())));
     let broker = pki.sqlite_broker();
-    let alice = Member::enroll(&pki, 11, PrincipalKind::Human).await;
+    let mut alice = Member::enroll(&pki, 11, PrincipalKind::Human).await;
     let bob = Member::enroll(&pki, 12, PrincipalKind::Human).await;
     let mut raw = RawDevice::new(&pki, 13);
     introduce(&alice, &bob).await;
@@ -78,6 +78,25 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
         bob.endpoint.space_info(space).await.unwrap().epoch == info.epoch
     })
     .await;
+
+    let recipient = bob
+        .endpoint
+        .accept_reports(
+            false,
+            DurationMs::from_mins(30),
+            pki.now().saturating_add(DurationMs::from_hours(1)),
+        )
+        .await
+        .unwrap();
+    let declaration = alice
+        .endpoint
+        .declare_reporting(rtk_sdk::ReportingPolicy {
+            space,
+            recipient: Some(recipient),
+        })
+        .await
+        .unwrap();
+    a.wait_accepted(declaration, WAIT).await.unwrap();
 
     // Header says text; the sealed body is a typed request (T-HON-2).
     let request = RequestId::from_bytes([3; 16]);
@@ -154,6 +173,16 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
         ));
     }
 
+    let lie = message;
+    assert!(matches!(
+        alice.endpoint.body(lie).await,
+        Err(SdkError::Outcome(Outcome::NotVisible))
+    ));
+    assert_eq!(
+        alice.endpoint.preservable(lie).await.unwrap(),
+        Some(bob.principal)
+    );
+
     // T-HON-1: a request whose registry `op_class` is `act` under a header saying `inform`.
     let request = RequestId::from_bytes([4; 16]);
     let header = PublicHeader {
@@ -205,6 +234,64 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
                 .is_none()
         );
     }
+    let class_lie = message;
+    assert_eq!(
+        alice.endpoint.preservable(class_lie).await.unwrap(),
+        Some(bob.principal)
+    );
+    // A mismatched header omitting the timed key must not leave the opening in
+    // quarantine. The ordinary mismatch above remains reportable.
+    let request = RequestId::from_bytes([97; 16]);
+    let timed_header = PublicHeader {
+        request_id: request,
+        ancestry_digest: AncestryDigest::root(&space, &request),
+        idempotency_key: IdempotencyKey([97; 16]),
+        ..header_template.clone()
+    };
+    let mut timed = SealedBody::new(
+        Payload::Text(TextPayload {
+            text: "unreported".into(),
+            supersedes: None,
+        }),
+        raw.franking(),
+    );
+    let (_, sealed) = rtk_crypto::seal_attachment(&mut rtk_crypto::OsRng, b"brief").unwrap();
+    timed.attachments.push(rtk_proto::Attachment {
+        expires_at: Some(pki.now().saturating_add(DurationMs::from_mins(1))),
+        sealed,
+        size: 5,
+        name: "brief.txt".into(),
+        media_type: "text/plain".into(),
+    });
+    let send = raw.seal(&pki, space, timed_header, &timed);
+    let accepted: rtk_proto::SendAccepted =
+        broker.sequence_raw(raw.device, send).await.open().unwrap();
+    let rejected = accepted.annotation.statement.message_ref();
+    eventually(&alice.endpoint, || async {
+        alice
+            .endpoint
+            .history_entry(rejected)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    assert_eq!(
+        alice
+            .endpoint
+            .history_entry(rejected)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        HistoryStatus::Denied(Outcome::HeaderMismatch)
+    );
+    assert_eq!(alice.endpoint.preservable(rejected).await.unwrap(), None);
+    assert_eq!(
+        alice.endpoint.preservable(lie).await.unwrap(),
+        Some(bob.principal)
+    );
+
     // Sender-authenticated source lineage may lower trust or tighten read limits,
     // never erase inherited sources or raise their provenance (§14.8, §8.8).
     let mut compose = Compose::new(
@@ -500,6 +587,8 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
             _ => {
                 manifest.attachments = vec![
                     rtk_sdk::AttachmentInfo {
+                        expires_at: None,
+                        erased: false,
                         name: "file".into(),
                         media_type: "text/plain".into(),
                         size: 1,
@@ -560,8 +649,114 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
             );
         }
     }
+    // §9.4: the moderator can verify the very mismatch refused at step 3.
+    alice
+        .endpoint
+        .verify_client_release(
+            common::release::trust(),
+            common::release::update(3, pki.now(), &[1, 2]),
+            0,
+        )
+        .await
+        .unwrap();
+    let plan = rtk_sdk::ReportPlan {
+        source: lie,
+        preserve: false,
+    };
+    let system = alice.endpoint.report_system(plan.clone()).await.unwrap();
+    let lifetime = DurationMs::from_mins(10);
+    let capability = alice
+        .endpoint
+        .request_capability(space, rtk_sdk::REPORT_OPERATION.into(), lifetime)
+        .await
+        .unwrap();
+    let (id, request) = alice
+        .endpoint
+        .request(rtk_sdk::RequestSpec {
+            space,
+            thread: info.main_thread,
+            op: rtk_sdk::REPORT_OPERATION.into(),
+            args: rtk_codec::to_vec(&plan).unwrap(),
+            capability,
+            deadline: pki.now().saturating_add(lifetime),
+            parent: None,
+            audience: Audience::ThreadSubscribers,
+            wake: WakeLevel::None,
+            wake_targets: BTreeSet::new(),
+        })
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let runner = rtk_sdk::EffectRunner::new(alice.endpoint.clone());
+    runner
+        .claim(&a, space, request, Generation(1))
+        .await
+        .unwrap();
+    let rtk_sdk::EffectOutcome::Done { response, .. } =
+        runner.run(&a, space, request, &system).await.unwrap()
+    else {
+        panic!("report was refused");
+    };
+    let draft = rtk_sdk::ReportDraft {
+        reason: "request labeled as text".into(),
+        reported: vec![rtk_codec::from_slice(&response.body).unwrap()],
+        context: vec![],
+    };
+    let id = alice
+        .endpoint
+        .send_report_packets(
+            space,
+            bob.principal,
+            draft,
+            RequestId::from_bytes([77; 16]),
+            [78; 32],
+        )
+        .await
+        .unwrap();
+    let seq = a.wait_accepted(id, WAIT).await.unwrap();
+    let reference = alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    let report = bob.endpoint.read_report(reference).await.unwrap();
+    let verified = report.items[0].verified.as_ref().unwrap();
+    assert_eq!(verified.entry.message, lie);
+    assert_eq!(verified.sender_device, raw.device);
+    assert_eq!(verified.entry.kind, Kind::Text);
+    assert!(
+        matches!(&verified.body.as_ref().unwrap().payload, Payload::Request(r) if r.op == "send")
+    );
+    alice.endpoint.burn_local(class_lie).await.unwrap();
+    assert_eq!(alice.endpoint.preservable(class_lie).await.unwrap(), None);
     a.close().await;
     b.close().await;
+
+    // Recreate the old database layout. The original ordinary mismatch must survive
+    // while reopening removes the timed opening, even before its deadline.
+    let key = [space.as_bytes().as_slice(), &rejected.seq.0.to_be_bytes()].concat();
+    let evidence = |member: &Member, key: &[u8]| -> bool {
+        rusqlite::Connection::open(&member.db).unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM sdk_records WHERE kind='header-mismatch-evidence' AND key=?1 AND secret IS NOT NULL)",
+            [key], |row| row.get(0),
+        ).unwrap()
+    };
+    assert!(!evidence(&alice, &key));
+    {
+        let db = rusqlite::Connection::open(&alice.db).unwrap();
+        db.execute(
+            "DELETE FROM sdk_records WHERE kind='singleton' AND key=?1",
+            [b"timed-evidence-removed".as_slice()],
+        )
+        .unwrap();
+        db.execute("INSERT INTO sdk_records(kind,key,value,secret) VALUES('header-mismatch-evidence',?1,?2,?3)",
+            rusqlite::params![&key, rtk_codec::to_vec(&timed.reply_to).unwrap(), timed.to_plaintext(&[]).unwrap().1.as_slice()]).unwrap();
+    }
+    assert!(evidence(&alice, &key));
+    alice.reopen(&pki).await;
+    assert!(!evidence(&alice, &key));
+    let original = [space.as_bytes().as_slice(), &lie.seq.0.to_be_bytes()].concat();
+    assert!(evidence(&alice, &original));
 }
 
 async fn burning_pair(

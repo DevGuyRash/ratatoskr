@@ -1805,6 +1805,7 @@ fn disclosure_ledger_follows_intent_possible_outcome_reconciliation_and_shred_pl
         resolution: Resolution::ConfirmedNotDone,
         reconciler: device,
         time: Timestamp::from_millis(12_000),
+        ceremony: None,
         next_attempt_epoch: Some(1),
     };
     log.reconcile(
@@ -2451,6 +2452,7 @@ fn live_and_replayed_outcomes_and_reconciliations_agree() {
                     resolution,
                     reconciler: a.executor,
                     time: Timestamp::from_millis(3 * 86_400_000),
+                    ceremony: None,
                     next_attempt_epoch: None,
                 },
                 &key,
@@ -2549,6 +2551,7 @@ fn live_and_replayed_outcomes_and_reconciliations_agree() {
             resolution: Resolution::ConfirmedDone,
             reconciler: a.executor,
             time: Timestamp::from_millis(3 * 86_400_000),
+            ceremony: None,
             next_attempt_epoch: None,
         },
         &key,
@@ -2952,6 +2955,7 @@ fn independent_destinations_gain_no_mark_when_attempt_outcome_and_reconciliation
                             resolution: Resolution::ConfirmedDone,
                             reconciler: a.executor,
                             time: Timestamp::from_millis(3 * 86_400_000),
+                            ceremony: None,
                             next_attempt_epoch: None,
                         },
                         &key,

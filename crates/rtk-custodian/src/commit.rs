@@ -500,7 +500,7 @@ fn unseal<T: DeserializeOwned + Serialize>(
         .state_key()
         .open(&AeadNonce(*nonce), key.as_bytes(), ciphertext)
         .map_err(|_| Error::new(Outcome::DecryptFailed, "sealed record does not open"))?;
-    Ok(rtk_codec::from_slice(&plain)?)
+    rtk_codec::from_slice(&plain).map_err(Error::unreadable)
 }
 
 fn root(digests: &BTreeMap<String, [u8; 32]>) -> Result<[u8; 32]> {
@@ -559,7 +559,8 @@ impl Durable {
         records: Vec<(String, Vec<u8>)>,
         verifier: Vec<u8>,
     ) -> Result<Self> {
-        let verifier: VerifierState = rtk_codec::from_slice(&verifier)?;
+        let verifier: VerifierState =
+            rtk_codec::from_slice(&verifier).map_err(Error::unreadable)?;
         let mut state = State::new(keys.custodian_key());
         let mut digests = BTreeMap::new();
         for (name, sealed) in records {

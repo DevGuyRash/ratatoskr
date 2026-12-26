@@ -74,10 +74,7 @@ impl HttpIngest {
         stop: CancellationToken,
     ) -> Result<Self> {
         Ok(Self {
-            #[cfg(unix)]
             listener: PeerListener::bind_for(socket, &[users.gate, users.creator]).await?,
-            #[cfg(windows)]
-            listener: PeerListener::bind(socket, users.gate).await?,
             shared: Arc::new(Shared {
                 users,
                 custodian,

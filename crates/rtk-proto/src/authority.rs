@@ -180,6 +180,18 @@ pub enum AuthorityEvent {
     },
     /// A burn: the burn-feed entry.
     Burn(BurnNotice),
+    /// Principal-local consumption before a counted dispatch (§8.4).
+    ViewConsumed {
+        space: SpaceId,
+        #[serde(with = "serde_bytes")]
+        counter: Vec<u8>,
+    },
+    /// Sequenced close control and its delivery position (§8.4).
+    SpaceClosed {
+        space: SpaceId,
+        #[serde(with = "serde_bytes")]
+        record: Vec<u8>,
+    },
     /// A device removal.
     DeviceRemoval {
         /// The principal.
@@ -307,7 +319,9 @@ impl AuthorityEvent {
             AuthorityEvent::ControllerSetChange(_)
             | AuthorityEvent::ControllerVeto(_)
             | AuthorityEvent::IdentityRecord { .. } => AuthorityCategory::ControllerSet,
-            AuthorityEvent::Burn(_) => AuthorityCategory::Burn,
+            AuthorityEvent::Burn(_)
+            | AuthorityEvent::ViewConsumed { .. }
+            | AuthorityEvent::SpaceClosed { .. } => AuthorityCategory::Burn,
             AuthorityEvent::DeviceRemoval { .. }
             | AuthorityEvent::CustodianKeyRevocation { .. } => AuthorityCategory::DeviceRemoval,
             AuthorityEvent::PolicyGeneration { .. } | AuthorityEvent::ConsentGeneration { .. } => {
@@ -329,7 +343,9 @@ impl AuthorityEvent {
     /// The journal scope whose sequencer owns the event.
     pub fn scope(&self) -> Scope {
         match self {
-            AuthorityEvent::RequestForceClose { space, .. } => Scope::Space(*space),
+            AuthorityEvent::ViewConsumed { space, .. }
+            | AuthorityEvent::SpaceClosed { space, .. }
+            | AuthorityEvent::RequestForceClose { space, .. } => Scope::Space(*space),
             AuthorityEvent::Revocation { target, .. } => match target {
                 RevocationTarget::Device { principal, .. }
                 | RevocationTarget::ExternalBinding { principal, .. } => {

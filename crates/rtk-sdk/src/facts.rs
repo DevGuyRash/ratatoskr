@@ -168,6 +168,43 @@ pub(crate) struct DeviceHistory {
     rotations: Vec<KeyRotationRecord>,
 }
 
+impl DeviceHistory {
+    /// Rebuild only against the credential and first device the reader already knows.
+    pub(crate) fn with_identity(
+        &self,
+        held: &PrincipalFacts,
+        principal: PrincipalId,
+    ) -> Result<PrincipalFacts> {
+        let shown = self;
+        if shown.chain.first() != held.chain.first()
+            || [
+                shown.chain.len(),
+                shown.recovery_changes.len(),
+                shown.removals.len(),
+                shown.rotations.len(),
+            ]
+            .iter()
+            .any(|steps| *steps > 4096)
+            || shown
+                .chain
+                .iter()
+                .any(|entry| entry.certificate.statement.principal != principal)
+        {
+            return Err(Outcome::NotAdmitted.into());
+        }
+        let facts = PrincipalFacts {
+            chain: shown.chain.clone(),
+            recovery_key: shown.recovery_key,
+            recovery_binding: shown.recovery_binding.clone(),
+            recovery_changes: shown.recovery_changes.clone(),
+            removals: shown.removals.clone(),
+            rotations: shown.rotations.clone(),
+            ..held.clone()
+        };
+        Ok(facts)
+    }
+}
+
 /// The devices of `principal` as `shown` has them at the sequenced time `at`, alike at every member, or
 /// `None` where it is no human. What a member holds of `principal` itself is only its kind and its
 /// first device, which never change and which nobody can put a member of the group in without. The
@@ -190,31 +227,7 @@ pub(crate) fn human_devices_shown(
     if held.credential.statement.kind != rtk_proto::PrincipalKind::Human {
         return Ok(None);
     }
-    if shown.chain.first() != held.chain.first()
-        || [
-            shown.chain.len(),
-            shown.recovery_changes.len(),
-            shown.removals.len(),
-            shown.rotations.len(),
-        ]
-        .iter()
-        .any(|steps| *steps > 4096)
-        || shown
-            .chain
-            .iter()
-            .any(|entry| entry.certificate.statement.principal != principal)
-    {
-        return Err(Outcome::NotAdmitted.into());
-    }
-    let facts = PrincipalFacts {
-        chain: shown.chain.clone(),
-        recovery_key: shown.recovery_key,
-        recovery_binding: shown.recovery_binding.clone(),
-        recovery_changes: shown.recovery_changes.clone(),
-        removals: shown.removals.clone(),
-        rotations: shown.rotations.clone(),
-        ..held.clone()
-    };
+    let facts = shown.with_identity(&held, principal)?;
     match facts.device_set_with_trust(ctx.tx, at, trust) {
         Ok(devices) => Ok(Some(devices)),
         Err(error) => {
@@ -2137,7 +2150,7 @@ pub(crate) fn verify_tombstone_with(
                 ..envelope
             }
         }
-        _ => match verified_generation {
+        _ => match verified_generation.or(ctx.tx.get(PENDING_POLICY, &proof_digest)?) {
             Some(generation) if generation != record.policy.generation => {
                 crate::space::retention_envelope(ctx.tx, space, generation)?.ok_or(
                     rtk_retention::Error::Unverifiable(
@@ -2153,14 +2166,12 @@ pub(crate) fn verify_tombstone_with(
         statement.signed_header.statement.retention_class,
     )?;
     let mut burners: BTreeSet<PrincipalId> = author.into_iter().collect();
-    burners.extend(burners_at(&record.policy, statement));
-    // Whoever held the right where the log has the burn, when it could not be judged there yet.
-    if let Some(held) = ctx
-        .tx
-        .get::<BTreeSet<PrincipalId>>(BURNERS, &proof_digest)?
-    {
-        burners.extend(held);
-    }
+    // A later grant cannot authorize an earlier deletion.
+    burners.extend(
+        ctx.tx
+            .get::<BTreeSet<PrincipalId>>(BURNERS, &proof_digest)?
+            .unwrap_or_else(|| burners_at(&record.policy, statement)),
+    );
     if verified_generation.is_some()
         && let rtk_proto::BurnAuthorization::Explicit(request) = &statement.burn_authorization
         && let Some(requester) = roster.get(&request.statement.requester)
@@ -2320,6 +2331,8 @@ pub(crate) fn verify_tombstone_with(
 
 /// Who held the right to burn a message where the log has a burn of it that had to wait.
 const BURNERS: &str = "burn-burners";
+// Pending is not verified. Keep this distinct from the marker used by proven().
+const PENDING_POLICY: &str = "burn-pending-policy";
 
 /// Who besides its author could burn the message of `tombstone` by `policy` when it was decided,
 /// whenever this endpoint learns of it.
@@ -2344,6 +2357,7 @@ pub(crate) fn keep_burners(ctx: &Ctx<'_>, tombstone: &Signed<Tombstone>) -> Resu
     }
     let space = tombstone.statement.signed_header.statement.space;
     let policy = crate::space::load(ctx.tx, space)?.policy;
+    ctx.tx.put(PENDING_POLICY, &key, &policy.generation)?;
     ctx.tx
         .put(BURNERS, &key, &burners_at(&policy, &tombstone.statement))
 }

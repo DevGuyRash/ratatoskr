@@ -1,8 +1,9 @@
 //! The reconciler of this endpoint's own calls to the outside world whose outcome it does not know
 //! (PRD §10.2, §10.6). It asks whoever knows by the call's own external key: the custodian that
-//! made the call, the shortener, or the issuer of an exchange. What they show settles the attempt
-//! as any reconciler's resolution does. What nobody shows stays in the reconciliation inbox, for a
-//! person or a named reconciler (`rtk reconcile`).
+//! made the call, the shortener, the issuer of an exchange, or the system an extension's E2
+//! operation called. What they show settles the attempt as any reconciler's resolution does. What
+//! nobody shows stays in the reconciliation inbox, for a person or a named reconciler
+//! (`rtk reconcile`).
 //!
 //! It never makes the call again. An answer that shows nothing for certain, such as "not found"
 //! from a shortener that may still be working on the request, settles nothing.
@@ -15,7 +16,7 @@ use crate::{
 use rtk_custodian::protocol::AttemptReport;
 use rtk_proto::Resolution;
 use rtk_sdk::{EffectPermit, EffectRunner, Shown};
-use rtk_types::{HasOutcome, RequestId};
+use rtk_types::{EffectClass, HasOutcome, RequestId};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::time::Instant;
 
@@ -25,7 +26,7 @@ const TICK: Duration = Duration::from_secs(20);
 const FIRST_WAIT: Duration = Duration::from_secs(30);
 /// The longest wait: a daemon that was offline goes on soon after it is back.
 const LONGEST_WAIT: Duration = Duration::from_secs(16 * 60);
-/// How often a shortener or an issuer is asked about one call while the daemon runs, which takes
+/// How often the shortener or issuer is asked about one call while the daemon runs, which takes
 /// about an hour. Each question to a shortener spends a use of its key, and an answer that late
 /// rarely changes. What the daemon can find out without them has no such end.
 const MOST_QUESTIONS: u32 = 8;
@@ -38,7 +39,7 @@ const IN_CUSTODY: [&str; 2] = ["secret.use", "secret.create"];
 /// What became of one unknown outcome in one pass.
 pub(crate) enum Pass {
     Settled,
-    /// A shortener or an issuer was asked, and the answer settled nothing.
+    /// An outside system was asked, and the answer settled nothing.
     Unanswered,
     /// It stays open, and neither was asked.
     Open,
@@ -53,7 +54,7 @@ impl Pass {
 #[derive(Default)]
 struct Waits(BTreeMap<RequestId, Wait>);
 struct Wait {
-    /// The questions to a shortener or an issuer.
+    /// The questions to an outside system.
     asked: u32,
     passes: u32,
     next: Instant,
@@ -64,7 +65,7 @@ impl Waits {
             .get(&request)
             .is_none_or(|wait| Instant::now() >= wait.next)
     }
-    /// Whether a shortener or an issuer may be asked about it once more.
+    /// Whether an outside system may be asked about it once more.
     fn may_ask(&self, request: RequestId) -> bool {
         self.0
             .get(&request)
@@ -81,7 +82,7 @@ impl Waits {
                 .saturating_mul(2u32.saturating_pow(wait.passes))
                 .min(LONGEST_WAIT);
         wait.passes = wait.passes.saturating_add(1);
-        wait.asked += u32::from(asked);
+        wait.asked = wait.asked.saturating_add(u32::from(asked));
     }
 }
 
@@ -101,6 +102,8 @@ pub(crate) async fn run(context: Arc<DispatchContext>) {
             exchanges(&context, &endpoint, &mut waits).await,
             in_custody(&context, &endpoint, &mut waits).await,
             shortenings(&context, &endpoint, &uses, &mut waits).await,
+            extension_calls(&context, &endpoint, &mut waits).await,
+            extension_results(&endpoint).await,
         ] {
             if let Err(error) = pass {
                 tracing::debug!(outcome = %error.outcome(), "reconciler deferred");
@@ -227,6 +230,91 @@ async fn shortenings(
         }
         .await;
         note(context, waits, call.request, settled);
+    }
+    Ok(())
+}
+
+/// E2 calls of extensions, whose operator named where their outcome is looked up (§10.2, §16.4).
+async fn extension_calls(
+    context: &DispatchContext,
+    endpoint: &EndpointRuntime,
+    waits: &mut Waits,
+) -> Result<()> {
+    let runner = EffectRunner::new(endpoint.endpoint().clone());
+    let Ok(extensions) = endpoint.extensions() else {
+        return Ok(());
+    };
+    for effect in endpoint
+        .endpoint()
+        .extension_questions()
+        .await
+        .map_err(domain)?
+    {
+        let Some(operation) = extensions.e2_operation(&effect.operation) else {
+            continue;
+        };
+        if effect.effect_class != Some(EffectClass::E2)
+            || effect.evidence_gap
+            || !effect.may_reconcile
+            || !waits.due(effect.request)
+        {
+            continue;
+        }
+        let settled = async {
+            let client = endpoint.sequencer().await?;
+            let (Some(prefix), Some(retention)) = (
+                operation.outcome_lookup.as_deref(),
+                operation.external_retention,
+            ) else {
+                return Ok(Pass::Open);
+            };
+            let Some(permit) = runner
+                .open_extension_question(&client, effect.space, effect.request, prefix, retention)
+                .await
+                .map_err(domain)?
+            else {
+                return Ok(Pass::Open);
+            };
+            // A crash at PB2 cannot have left a call in flight, but only
+            // this executor knows that, and only for its own one attempt.
+            let never_started = effect.executor == Some(endpoint.device())
+                && effect.attempt == Some(permit.attempt)
+                && effect.call_started == Some(false)
+                && runner
+                    .known_attempts(effect.space, effect.request)
+                    .await
+                    .map_err(domain)?
+                    == [permit.attempt];
+            let Some(shown) = extensions
+                .looked_up(operation, &permit, never_started)
+                .await
+            else {
+                return Ok(Pass::Unanswered);
+            };
+            runner
+                .settle_shown(&client, &permit, shown)
+                .await
+                .map(Pass::of)
+                .map_err(domain)
+        }
+        .await;
+        note(context, waits, effect.request, settled);
+    }
+    Ok(())
+}
+
+/// Independent of the inbox and today's catalog. The resolution can survive
+/// a crash before the original request's fenced result reaches the outbox.
+async fn extension_results(endpoint: &EndpointRuntime) -> Result<()> {
+    let runner = EffectRunner::new(endpoint.endpoint().clone());
+    for (space, request) in runner.pending_extension_results().await.map_err(domain)? {
+        let client = endpoint.sequencer().await?;
+        if let Err(error) = runner
+            .finish_extension_result(&client, space, request)
+            .await
+        {
+            tracing::debug!(%request, outcome = %error.outcome(), "extension result deferred");
+        }
     }
     Ok(())
 }

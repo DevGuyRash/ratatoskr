@@ -41,6 +41,41 @@ pub(crate) fn apply_policy_cap(
     Ok(())
 }
 
+/// Apply the signed ceiling of a policy whose value joined a lineage held here under another one.
+/// The lower of the two holds for every handle of the value (Q_L never rises). This custodian's
+/// `slice` shrinks with it where nothing is reserved; otherwise charged releases stay paused.
+fn join_policy_cap(
+    ledger: &mut LeakageLedger,
+    policy: &UsePolicy,
+    slice: rtk_secrets::SliceId,
+) -> Result<()> {
+    let Some(cap) = policy.q_l.filter(|cap| *cap < ledger.cap()) else {
+        return Ok(());
+    };
+    lower_with_slice(ledger, slice, cap)
+}
+
+fn lower_with_slice(
+    ledger: &mut LeakageLedger,
+    slice: rtk_secrets::SliceId,
+    cap: u32,
+) -> Result<()> {
+    ledger.lower_cap(cap)?;
+    let slices = ledger
+        .slice_cap(slice)
+        .map(|bits| (slice, bits.min(cap)))
+        .into_iter()
+        .collect();
+    let _ = ledger.reconcile_slices(&slices);
+    Ok(())
+}
+
+/// Whether `policy` comes with a value this custodian has not taken in yet: a new handle's, or the
+/// next generation's of the one `held`.
+fn brings_a_value(held: Option<&HandleRecord>, policy: &UsePolicy) -> bool {
+    held.is_none_or(|held| policy.generation > held.bundle.policy.generation)
+}
+
 impl Custodian {
     /// Accept a `secret` message sealed to this custodian, or a rotation of one it holds.
     pub async fn accept(&self, payload: SecretPayload, facts: AcceptFacts) -> Result<SecretHandle> {
@@ -367,7 +402,7 @@ impl Custodian {
                 |state, verifier| {
                     Self::register_current(state)?;
                     let mut commands = Vec::new();
-                    if !state.handles.contains_key(&policy.handle)
+                    if brings_a_value(state.handles.get(&policy.handle), &policy)
                         && let Some((fingerprint, _)) = device_import
                     {
                         if state.registry.version(registration.version).is_none() {
@@ -413,13 +448,34 @@ impl Custodian {
                         inventory.clone(),
                         now,
                     )?;
-                    let new_lineage = !txn.registry().ledgers().contains_key(&policy.lineage);
+                    let minted_before = txn.registry().ledgers().contains_key(&policy.lineage);
                     let existing = txn.handle(&policy.handle).cloned();
+                    // The register says which lineage a value is of, and the policy only proposes
+                    // one (CI-3′): a value held here before stays one secret, with one budget.
+                    let mut lineage = match &existing {
+                        Some(held) if held.bundle.policy.lineage == policy.lineage => held.lineage,
+                        _ => policy.lineage,
+                    };
                     let held_generation = existing
                         .as_ref()
                         .is_some_and(|old| old.bundle.policy.generation == policy.generation);
+                    // A rotation is the creator's own (§7.11 "rotate"): the same creator, signed
+                    // under the root the held generation verified under. Anyone else naming this
+                    // handle replaces nothing, and registers nothing.
+                    if existing.as_ref().is_some_and(|old| {
+                        policy.generation > old.bundle.policy.generation
+                            && (policy.creator != old.bundle.policy.creator
+                                || facts.creator_root != old.creator_root)
+                    }) {
+                        return Err(Error::new(
+                            Outcome::PolicyDenied,
+                            "a rotation must come from the handle's creator",
+                        ));
+                    }
                     let version = version_id(policy.handle, policy.generation);
-                    if let (None, Some((fingerprint, ceremony))) = (&existing, &device_import) {
+                    if brings_a_value(existing.as_ref(), &policy)
+                        && let Some((fingerprint, ceremony)) = &device_import
+                    {
                         let mut verifier = txn
                             .verifier
                             .take()
@@ -439,7 +495,7 @@ impl Custodian {
                         let (authorization, proof) = crate::verifier::next_grant(grants)?;
                         // The registration persists when the ceremony is missing: a later delivery
                         // with the ceremony activates it.
-                        let activated = txn.registry_mut().activate(
+                        let registered = txn.registry_mut().activate(
                             version,
                             policy.creator,
                             *ceremony,
@@ -448,13 +504,7 @@ impl Custodian {
                             Some(&proof),
                         );
                         txn.verifier = Some(verifier);
-                        if activated? != policy.lineage {
-                            // The value joined an existing lineage of its creator: the policy must
-                            // be re-signed for that lineage before it is usable.
-                            return Err(Error::policy(
-                                "import joined another lineage; re-sign the policy for it",
-                            ));
-                        }
+                        lineage = registered?;
                     }
                     if device_import.is_none() {
                         let mut verifier = txn
@@ -471,36 +521,38 @@ impl Custodian {
                             now,
                         );
                         txn.verifier = Some(verifier);
-                        registered?;
+                        lineage = registered?;
                     }
-                    let slice = leak_slice(policy.lineage, keys.ledger_owner());
+                    let new_lineage = !minted_before;
+                    let slice = leak_slice(lineage, keys.ledger_owner());
                     // The lineage's ledger: joined if this custodian already holds it.
                     let ledgers = txn.registry_mut().ledgers_mut();
                     if let std::collections::btree_map::Entry::Vacant(entry) =
-                        ledgers.entry(policy.lineage)
+                        ledgers.entry(lineage)
                     {
                         entry.insert(LeakageLedger::new(
-                            policy.lineage,
+                            lineage,
                             entropy,
                             defaults::RESIDUAL_SECURITY_MARGIN_BITS,
                             policy.q_l,
                         )?);
                     }
                     let ledger = ledgers
-                        .get_mut(&policy.lineage)
+                        .get_mut(&lineage)
                         .ok_or_else(|| Error::failed("lineage ledger"))?;
                     // The generation already held here had its signed ceiling applied when it was
                     // first accepted: delivering it again changes nothing.
                     if !held_generation {
-                        apply_policy_cap(ledger, &policy, new_lineage)?;
+                        if lineage == policy.lineage {
+                            apply_policy_cap(ledger, &policy, new_lineage)?;
+                        } else {
+                            join_policy_cap(ledger, &policy, slice)?;
+                        }
                     }
                     if (restored || lost) && ledger.cap() > 0 {
                         // A restore never re-mints leakage budget: the old custodian may
                         // already have spent this lineage's bits.
-                        ledger.lower_cap(0)?;
-                        if ledger.status() == rtk_secrets::ledger::LedgerStatus::Paused {
-                            ledger.reconcile_slices(&std::collections::BTreeMap::new())?;
-                        }
+                        lower_with_slice(ledger, slice, 0)?;
                     }
                     if ledger.slice_cap(slice).is_none() {
                         let bits = match granted {
@@ -520,17 +572,6 @@ impl Custodian {
                     }
                     let record = match existing {
                         Some(mut old) if policy.generation > old.bundle.policy.generation => {
-                            // A rotation is the creator's own (§7.11 "rotate"): the same creator,
-                            // signed under the root the held generation verified under. Anyone
-                            // else naming this handle replaces nothing.
-                            if policy.creator != old.bundle.policy.creator
-                                || facts.creator_root != old.creator_root
-                            {
-                                return Err(Error::new(
-                                    Outcome::PolicyDenied,
-                                    "a rotation must come from the handle's creator",
-                                ));
-                            }
                             let mut state = old.state.clone();
                             if let Err(e) = state.rotate_policy(&policy, now) {
                                 // A refused rotation still records the newer generation as held: the
@@ -540,10 +581,9 @@ impl Custodian {
                                 txn.put_handle(policy.handle, held);
                                 return Err(e.into());
                             }
-                            if policy.lineage == old.lineage {
+                            if lineage == old.lineage {
                                 // R-CONT: a non-independent rotation keeps the lineage and its spend.
-                                if let Some(l) =
-                                    txn.registry_mut().ledgers_mut().get_mut(&policy.lineage)
+                                if let Some(l) = txn.registry_mut().ledgers_mut().get_mut(&lineage)
                                 {
                                     l.register_non_independent(entropy)?;
                                 }
@@ -558,7 +598,7 @@ impl Custodian {
                             old.authority = payload.authority.clone();
                             old.envelope = Some(envelope.clone());
                             old.version = version;
-                            old.lineage = policy.lineage;
+                            old.lineage = lineage;
                             old.leak_slice = slice;
                             old.sequencer = facts.sequencer.or(old.sequencer);
                             old.recipient_root = facts.recipient_root;
@@ -602,7 +642,7 @@ impl Custodian {
                             authority: payload.authority.clone(),
                             envelope: Some(envelope.clone()),
                             version,
-                            lineage: policy.lineage,
+                            lineage,
                             leak_slice: slice,
                             origin: facts.origin,
                             importer: policy.creator,

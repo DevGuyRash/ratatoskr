@@ -5,13 +5,13 @@
 //! The endpoint process never loads extension code. It authorizes, declares and records; the
 //! child meters and executes.
 use super::catalog::{Catalog, PinnedPackage, grant_name};
-use super::effect::{Admitted, AdmittedGrant, perform};
+use super::effect::{Admitted, AdmittedGrant, looked_up, perform};
 use crate::{
     Error, Result,
     process::ProcessRole,
     supervisor::{ChildSpec, RestartPolicy, RoleHandle, RoleState, Supervisor, SupervisorPlan},
 };
-use rtk_labels::inventory::{Destination, DestinationKind, EgressDeclaration, Placement};
+use rtk_labels::inventory::{Destination, DestinationKind, Placement};
 use rtk_policy::Right;
 use rtk_proto::{OutcomeStatus, ResultStatus};
 use rtk_sdk::{BrokerClient, EffectRunner, Endpoint};
@@ -209,6 +209,10 @@ impl Extensions {
             records: Default::default(),
             declaring: Default::default(),
         })
+    }
+
+    pub(crate) fn runtime(&self) -> rtk_wasm::Runtime {
+        self.catalog.provision().runtime
     }
 
     pub(crate) fn conferrable_rights(&self) -> std::collections::BTreeSet<Right> {
@@ -426,9 +430,7 @@ impl Extensions {
         if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             return Err(Error::absent("extension process isolation"));
         }
-        self.catalog
-            .provision()
-            .runtime
+        self.runtime()
             .host()
             .map_err(|error| Error::refused(error.outcome(), "extension runtime"))?;
         require_install_right(endpoint, space, principal).await?;
@@ -501,6 +503,7 @@ impl Extensions {
         };
         let declaration = match instance
             .exchange(Command::Install {
+                runtime: Some(self.runtime()),
                 instance: instance.id,
                 package: pinned.package.clone(),
                 pin: pinned.pin,
@@ -770,9 +773,15 @@ impl Extensions {
             .await
             .map_err(domain)?
             .ok_or_else(|| Error::refused(Outcome::NotAdmitted, "extension request"))?;
-        if current
-            .claim
-            .is_none_or(|claim| claim.0 != endpoint.device())
+        // A request that is invoked again, to finish an effect left open, may find its own claim
+        // lapsed: nothing could be recorded under that one.
+        let lapsed = current
+            .claim_expires_at
+            .is_none_or(|until| until <= endpoint.now());
+        if lapsed
+            || current
+                .claim
+                .is_none_or(|claim| claim.0 != endpoint.device())
         {
             let generation = current
                 .claim
@@ -806,10 +815,7 @@ impl Extensions {
                 operation: operation.clone(),
             },
             message: held.message,
-            class: descriptor.effective_class(),
-            stance: descriptor.effective_stance(),
-            duplicate_tolerant: descriptor.duplicate_tolerant,
-            completion: descriptor.completion.clone(),
+            operation: descriptor,
             grants: grants
                 .iter()
                 .map(|granted| AdmittedGrant {
@@ -1488,6 +1494,26 @@ impl Extensions {
         Ok(unfinished)
     }
 
+    /// The provisioned operation `name`, if its outcomes can be looked up.
+    pub(crate) fn e2_operation(&self, name: &str) -> Option<&rtk_wasm::OperationDescriptor> {
+        let name: rtk_types::ExtensionKind = name.parse().ok()?;
+        let module = self.catalog.initial(name.namespace())?;
+        let operation = module.package.manifest.operation(&name).ok()?;
+        operation.outcome_lookup.is_some().then_some(operation)
+    }
+
+    /// What the system that `operation` calls shows of the call made under `permit`, asked by its
+    /// key alone. It is the daemon's question about its own attempt: the extension takes no part,
+    /// and needs neither to run nor to be installed any more.
+    pub(crate) async fn looked_up(
+        &self,
+        operation: &rtk_wasm::OperationDescriptor,
+        permit: &rtk_sdk::EffectPermit,
+        never_started: bool,
+    ) -> Option<rtk_sdk::Shown> {
+        looked_up(&self.network, operation, permit, never_started).await
+    }
+
     /// Stop every instance and retire what it declared. A declaration that cannot be retired
     /// now stays in its record and is retired by the next process.
     pub async fn shutdown(&self, endpoint: &Endpoint, client: Option<&BrokerClient>) {
@@ -1616,49 +1642,13 @@ async fn declare(
     added: &[Destination],
     persists_plaintext_to_disk: bool,
 ) -> Result<()> {
-    let info = endpoint.space_info(space).await.map_err(domain)?;
-    let identity = endpoint.identity().await.map_err(domain)?;
-    let own = endpoint
-        .gateway_inventories(space)
-        .await
-        .map_err(domain)?
-        .into_iter()
-        .find(|inventory| inventory.declaration.statement.device == endpoint.device());
-    let now = endpoint.now();
-    let mut declaration = own.map_or_else(
-        || EgressDeclaration {
-            space,
-            member: identity.certificate.statement.principal,
-            device: endpoint.device(),
-            policy_generation: info.policy_generation,
-            issued_at: now,
-            refresh_interval: rtk_types::DurationMs::from_days(1),
-            destinations: Vec::new(),
-            persists_plaintext_to_disk: false,
-            user_backup: false,
-            backup_includes_custodian_keys: false,
-            unmediated_paths: Vec::new(),
-            unknown_paths: Vec::new(),
-        },
-        |inventory| inventory.declaration.statement,
-    );
-    declaration.policy_generation = info.policy_generation;
-    declaration.issued_at = now;
-    declaration.persists_plaintext_to_disk |= persists_plaintext_to_disk;
-    declaration
-        .destinations
-        .retain(|kept| !removed.iter().any(|old| old.id == kept.id));
-    for item in added {
-        if !declaration
-            .destinations
-            .iter()
-            .any(|kept| kept.id == item.id)
-        {
-            declaration.destinations.push(item.clone());
-        }
-    }
     let outbox = endpoint
-        .publish_egress_declaration(declaration, None)
+        .update_egress_destinations(
+            space,
+            removed.iter().map(|d| d.id).collect(),
+            added.to_vec(),
+            persists_plaintext_to_disk,
+        )
         .await
         .map_err(domain)?;
     client

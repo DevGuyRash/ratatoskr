@@ -74,7 +74,7 @@ fn replacement(state: &Path) -> Result<Option<Reissue>> {
     };
     rtk_codec::from_slice(&bytes)
         .map(Some)
-        .map_err(|_| Error::malformed("replaced org root"))
+        .map_err(Error::unreadable("replaced org root"))
 }
 
 /// The org's anchor after a replacement, also before the daemon in `state` took it on.

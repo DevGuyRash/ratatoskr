@@ -879,10 +879,7 @@ impl DisclosureLedger {
                 (DisclosurePath::Webhook, None) => "webhook delivery",
                 (DisclosurePath::Notify(_), None) => "notify notice",
                 (DisclosurePath::Bridge(_), None) => "bridge delivery",
-                (DisclosurePath::Link(rtk_types::LinkLevel::L1 | rtk_types::LinkLevel::L2), _) => {
-                    "sealed link"
-                }
-                (DisclosurePath::Link(_), _) => "link",
+                (DisclosurePath::Link(level), _) => link_name(*level),
                 (DisclosurePath::Webhook, _) => "egress webhook",
                 (DisclosurePath::Notify(_), _) => "notify registration",
                 (DisclosurePath::Bridge(_), _) => "bridge registration",
@@ -942,7 +939,23 @@ pub struct ExportedObjects {
     pub revoked: BTreeMap<String, usize>,
     pub host_readable_disclosures: usize,
 }
+fn link_name(level: rtk_types::LinkLevel) -> &'static str {
+    match level {
+        rtk_types::LinkLevel::L1 | rtk_types::LinkLevel::L2 => "sealed link",
+        _ => "link",
+    }
+}
 impl ExportedObjects {
+    /// The sequencer's complete live set replaces local link counts. Historical disclosures
+    /// and unbound intents remain evidence in their own right (§7.10, §13.8).
+    pub fn set_live_links(&mut self, levels: impl IntoIterator<Item = rtk_types::LinkLevel>) {
+        self.live.remove("link");
+        self.live.remove("sealed link");
+        for level in levels {
+            *self.live.entry(link_name(level).to_owned()).or_default() += 1;
+        }
+    }
+
     pub fn render(&self) -> String {
         fn noun(name: &str, n: usize) -> String {
             if n == 1 {

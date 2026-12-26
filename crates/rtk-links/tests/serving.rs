@@ -20,6 +20,17 @@ fn request(n: u8, method: Method, _key: u8) -> ServeRequest<'static> {
         ip: IpClass::Public,
     }
 }
+async fn candidates<P: JournalApplier, J: JournalStore>(
+    store: &LinkStore<'_, P, J>,
+) -> std::collections::BTreeMap<LinkId, LinkLevel> {
+    let mut scan = store.inventory_rows().await.unwrap();
+    let mut found = std::collections::BTreeMap::new();
+    while let Some(row) = scan.next_candidate().await.unwrap() {
+        let d = row.declaration();
+        found.insert(d.link, d.level);
+    }
+    found
+}
 async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) {
     let clock = rtk_env::ManualClock::new(NOW);
     let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([3; 32]));
@@ -327,6 +338,15 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         State::Consumed
     );
     assert_eq!(journal.head(Scope::Space(space())).await.unwrap(), prior);
+    // Only the handle and the large sealed box remain. Exclude the failed creation,
+    // both revoked links, the invalidated link and the consumed one.
+    let inventory = candidates(&store).await;
+    assert_eq!(
+        inventory.keys().copied().collect::<Vec<_>>(),
+        [id(1), id(18)]
+    );
+    assert_eq!(inventory[&id(1)], LinkLevel::L0);
+    assert_eq!(inventory[&id(18)], LinkLevel::L1);
     // Action-time loss of authority, author consent, burn, visibility and expiry.
     store
         .create(row(5, LinkLevel::L1, RetrievalMode::Repeatable).0, vec![1])
@@ -692,7 +712,9 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
     );
     // Expired and consumed use precisely the same response as unknown.
     let expiry = store.inspect(id(5)).await.unwrap().declaration().expiry;
+    assert!(candidates(&store).await.contains_key(&id(5)));
     clock.set(expiry);
+    assert!(!candidates(&store).await.contains_key(&id(5)));
     let prior = journal.head(Scope::Space(space())).await.unwrap();
     assert_eq!(
         store
@@ -718,6 +740,22 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         assert_eq!(response.body().as_slice(), pages::NOT_FOUND);
     }
     assert!(store.declaration_outbox(id(5)).await.unwrap().is_some());
+    // Cross the list page boundary on both backends, with an older revoked row still indexed.
+    let handles = (1_u128..=257).map(|i| LinkId::from_bytes(i.to_be_bytes()));
+    let operations = registry();
+    for link in handles.clone() {
+        let mut input = spec(1, LinkLevel::L0, LinkVerb::View);
+        input.id = link;
+        input.ledger = handle_ledger(link);
+        let plan = prepare(input, &authority(), NOW, &operations).unwrap();
+        let handle = NewLink::new(plan.activate_handle().unwrap(), None, None).unwrap();
+        store.create(handle, vec![1]).await.unwrap();
+    }
+    let inventory = candidates(&store).await;
+    for link in handles {
+        assert_eq!(inventory[&link], LinkLevel::L0);
+    }
+    assert!(!inventory.contains_key(&id(2)));
     let closed = RestoreDecision::FailClosed {
         failures: vec![],
         evidence_gaps: vec![],
@@ -802,4 +840,41 @@ fn creator_exports_signed_frame() {
     .unwrap();
     let signed = row.into_request(vec![82], event, &signer()).unwrap();
     std::fs::write(path, rtk_codec::to_vec(&signed).unwrap()).unwrap();
+}
+
+#[test]
+fn a_full_signed_inventory_fits_one_default_broker_frame() {
+    let key = SigningKey::generate(&mut SeededRng::from_u64(34), KeyClass::Broker);
+    let item = endpoint::LiveLink {
+        creator: creator(),
+        level: LinkLevel::L2,
+        verb: LinkVerb::JoinGuest,
+        mode: RetrievalMode::Repeatable,
+        expiry: Timestamp::from_millis(u64::MAX),
+        uses: Some(u32::MAX),
+        approve_on_redeem: true,
+    };
+    let inventory = endpoint::LinkInventory {
+        space: space(),
+        nonce: [31; 32],
+        live: (0..MAX_SPACE_LINKS)
+            .map(|i| (LinkId::from_bytes((i as u128).to_be_bytes()), item.clone()))
+            .collect(),
+    };
+    let signed = rtk_proto::Signed::sign(inventory, &key).unwrap();
+    let frame = rtk_proto::Frame {
+        cap: "link.l1".parse().unwrap(),
+        op: endpoint::INVENTORY.into(),
+        corr: u64::MAX,
+        body: rtk_codec::to_vec(&signed).unwrap(),
+    };
+    assert!(rtk_codec::to_vec(&frame).unwrap().len() < 1 << 20);
+    let mut decoded: rtk_proto::Signed<endpoint::LinkInventory> =
+        rtk_codec::from_slice(&frame.body).unwrap();
+    assert_eq!(
+        decoded.verify(&key.verifying_key()).unwrap().live.len(),
+        MAX_SPACE_LINKS
+    );
+    decoded.statement.live.pop_first();
+    assert!(decoded.verify(&key.verifying_key()).is_err());
 }

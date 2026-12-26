@@ -32,6 +32,19 @@ impl ApiExecutor for Inbox {
                     next_cursor: Some(self.changes.borrow().to_string()),
                 },
             ),
+            Request::Enroll(ref input) => {
+                // Pause only after the IPC request reaches the executor. The daemon's
+                // deadline and this simulated authority wait then use virtual time.
+                tokio::time::pause();
+                let seconds = if input.new_device { 181 } else { 179 };
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                reported(
+                    request.operation(),
+                    Outcome::PolicyInputStale,
+                    None,
+                    Some("authority answered"),
+                )
+            }
             Request::Pair(_) => reported(
                 request.operation(),
                 Outcome::CapabilityAbsent,
@@ -159,6 +172,50 @@ async fn unix_http_checks_tokens_before_dispatch_and_curl_reads_openapi() {
     cancel.cancel();
     task.await.unwrap().unwrap();
     assert!(!path.exists(), "shutdown removes the owned socket");
+}
+
+#[tokio::test]
+async fn enrollment_gets_three_minutes_and_reports_a_timeout_afterwards() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("api.sock");
+    let tokens = rtk_ipc::TokenRegistry::new();
+    let token = tokens.mint(&mut rand_core::OsRng).unwrap();
+    let uid = nix::unistd::geteuid().as_raw();
+    let inbox = Arc::new(Inbox {
+        changes: watch::channel(0).0,
+        callers: Mutex::new(Vec::new()),
+    });
+    let server = LocalApi::bind(&path, uid, tokens, inbox, &LoopbackConfig::default())
+        .await
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let task = tokio::spawn(async move { server.run(stop.cancelled()).await });
+    let mut client = LocalClient::new(&path, uid);
+    client.set_token(token.authorization_header());
+    for (new_device, expected) in [
+        (false, Outcome::PolicyInputStale),
+        (true, Outcome::TimedOut),
+    ] {
+        let input = EnrollRequest {
+            new_device,
+            principal: None,
+            display_name: String::new(),
+            org: None,
+            link: None,
+        };
+        let reply = client
+            .call::<ops::Enroll>(&input, Duration::from_secs(210))
+            .await
+            .unwrap();
+        tokio::time::resume();
+        let Reply::Reported { outcome, .. } = reply.reply else {
+            panic!("missing enrollment answer")
+        };
+        assert_eq!(outcome, expected);
+    }
+    cancel.cancel();
+    task.await.unwrap().unwrap();
 }
 
 #[tokio::test]

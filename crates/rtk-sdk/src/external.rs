@@ -254,7 +254,8 @@ pub fn copied(payload: &ExternalPayload) -> External {
 
 impl Endpoint {
     /// Who vouches for the external message `message`, sealed by `author` and sequenced `at`, and
-    /// what it says.
+    /// what it says. Call [`crate::BrokerClient::confirm_bridge_messages`] after receiving
+    /// messages to check new bridge claims. Unchecked claims name only the member.
     pub async fn external(
         &self,
         message: MessageRef,
@@ -268,7 +269,7 @@ impl Endpoint {
 }
 
 /// The control message that tells a space of a webhook.
-pub(crate) const INGEST_DECLARED: &str = "webhook-declared";
+pub(crate) const INGEST_DECLARED_CONTROL: &str = "webhook-declared";
 /// Who declared each ingest webhook of a space.
 const INGEST: &str = "ingest-declared";
 fn ingest_key(space: SpaceId, registration: RegistrationId) -> Vec<u8> {

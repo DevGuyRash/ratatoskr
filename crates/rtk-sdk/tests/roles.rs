@@ -324,6 +324,11 @@ async fn a_role_confers_its_rights_on_its_holders_until_a_tightening_removes_the
 async fn an_unauthorized_role_version_is_refused_at_every_member() {
     use rtk_crypto::KeyStore;
     let t = team(9711).await;
+    t.role(
+        RoleMutation::Create,
+        write("speaker", 0, &["send"], &[t.bob.principal]),
+    )
+    .await;
     let forged = rtk_proto::Signed::sign(
         rtk_sdk::RoleEdit {
             space: t.space,
@@ -379,6 +384,24 @@ async fn an_unauthorized_role_version_is_refused_at_every_member() {
     })
     .await;
     for member in [&t.alice, &t.bob] {
+        let refused = member
+            .endpoint
+            .history(t.space)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|row| {
+                row.sender == t.bob.principal
+                    && row.status == rtk_sdk::HistoryStatus::Denied(Outcome::PolicyDenied)
+            })
+            .expect("the refused role edit");
+        let trace = member
+            .endpoint
+            .message_trace(refused.message)
+            .await
+            .unwrap();
+        assert_eq!(trace.role_version(), Some(Generation(1)));
+        assert_eq!(trace.roles.unwrap()[0].name, "speaker");
         assert_eq!(
             member
                 .endpoint

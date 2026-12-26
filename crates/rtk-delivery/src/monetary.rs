@@ -48,7 +48,32 @@ pub enum BudgetCommand {
         ledger: BudgetId,
         amount: u64,
     },
+    /// The human operator attests that a disputed generation ended. This asserts no usage.
+    ConfirmGenerationEnded {
+        ledger: BudgetId,
+        request: RequestId,
+    },
 }
+/// Device-signed operator evidence for releasing concurrency only (§14.3–14.4).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenerationEnded {
+    pub ledger: BudgetId,
+    pub request: RequestId,
+    pub space: SpaceId,
+    pub operator: rtk_types::PrincipalId,
+    pub device: rtk_types::DeviceId,
+    pub at: rtk_types::Timestamp,
+    pub disputed_maximum: u64,
+}
+impl rtk_proto::Statement for GenerationEnded {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.budget.generation-ended",
+            rtk_crypto::KeyClass::Device,
+        )
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BudgetView {
     pub ledger: BudgetId,
@@ -64,6 +89,9 @@ pub struct BudgetView {
     /// its output limit. Uncontrolled/advisory ledgers have no finite bound (§14.3).
     pub bound_requires_correct_prices_and_provider_output_limit: bool,
     pub reservations: Vec<Reservation>,
+    /// Returned on confirmation and every retry, even after late usage reconciles the charge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_ended: Option<rtk_proto::Signed<GenerationEnded>>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelCostBinding {

@@ -193,18 +193,16 @@ impl Operation {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
-        let (reply, answer) = tokio::sync::oneshot::channel();
-        crate::space::handle(shared, space).submit(
-            crate::space::Command::MemberTransport {
+        crate::session::ask(
+            DurationMs::from_millis(shared.limits.retry_after_ms),
+            crate::space::handle(shared, space),
+            |reply| crate::space::Command::MemberTransport {
                 device,
                 operation: self,
                 reply,
             },
-            DurationMs::from_millis(shared.limits.retry_after_ms),
-        )?;
-        answer
-            .await
-            .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
+        )
+        .await
     }
 
     // Check the prior declaration inside the actor. Another request may have
@@ -757,10 +755,7 @@ where
         .submit(shared, space, cfg.device)
         .await?;
     session
-        .outbox
-        .lock()
-        .await
-        .subscribe(shared, session, rtk_proto::Cursor { space, after })
+        .subscribe(shared, rtk_proto::Cursor { space, after })
         .await?;
     let service = &shared.member_hooks;
     let network = service.network(shared.clock.clone())?;

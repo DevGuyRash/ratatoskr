@@ -328,6 +328,12 @@ async fn scenario() {
             })
             .await,
     );
+    assert!(
+        explained
+            .unknown
+            .iter()
+            .any(|item| item == "delivery history")
+    );
     let trace = explained.registration.expect("a registration trace");
     assert_eq!(trace.kind, Some(RegistrationKind::Bridge));
     assert_eq!(
@@ -385,7 +391,8 @@ async fn scenario() {
     })
     .await;
     base.says(&base.alice, &base.a, "hello from alice").await;
-    base.says(&base.bob, &base.b, "bob never published an opt-in")
+    let withheld = base
+        .says(&base.bob, &base.b, "bob never published an opt-in")
         .await;
     let report = base.bridge.mirror_pass(&registration).await.unwrap();
     assert_eq!((report.posted, report.withheld), (1, 1), "{report:?}");
@@ -397,6 +404,27 @@ async fn scenario() {
             .any(|text| text.contains("bob never published")),
         "an author who did not opt in is never mirrored as content"
     );
+
+    let author = Daemon::start_for(&base, &base.bob, base.b.clone()).await;
+    let trace = sdk_until(&base, || async {
+        let trace = completed(
+            author
+                .call::<ops::Explain>(&ExplainRequest {
+                    target: ExplainTarget::Bridge(id),
+                    diagram: false,
+                })
+                .await,
+        );
+        (trace.registration.as_ref()?.deliveries.len() == 2).then_some(trace)
+    })
+    .await;
+    assert_eq!(trace.registration.unwrap().notices.len(), 1);
+    let detail = trace.detail.unwrap();
+    assert_eq!(detail["posts"][0]["placeholder"], false);
+    assert_eq!(detail["posts"][1]["placeholder"], true);
+    assert_eq!(detail["posts"][1]["message"], serde_json::json!(withheld));
+    assert!(!detail.to_string().contains("bob never published"));
+    author.close().await;
 
     // Linking: the bridge posts a one-time code to the platform account, the member confirms it
     // on an enrolled device (PRD §17.6 identity).
@@ -1434,10 +1462,10 @@ async fn stopped_before_the_announcement() {
     daemon.close().await;
 }
 
-/// Dora joined after the bridge, so her daemon cannot tell whether the attachment let it in. She
-/// detaches it as an administrator, and is not promised that it goes.
+/// Dora joined after the bridge. With Alice's daemon and the bridge service stopped,
+/// she can still finish the detach as the current administrator.
 #[test]
-fn an_administrator_who_joined_later_is_told_who_can_take_the_bridge_out() {
+fn an_administrator_who_joined_later_removes_the_bridge() {
     world::on_large_stack(joined_later);
 }
 async fn joined_later() {
@@ -1454,29 +1482,21 @@ async fn joined_later() {
     .await;
     let daemon = Daemon::start_for(&base, &dora, d.clone()).await;
     held_by(&dora, space, &[id]).await;
-    let said = detach(&daemon, id).await.still_member;
-    let said = said.expect("the bridge is still in");
-    let by_hand = format!("`rtk space remove {space} {bridge}`");
-    assert!(
-        said.contains("does not know whether this attachment let it in") && said.contains(&by_hand),
-        "{said}"
-    );
+    assert_eq!(detach(&daemon, id).await.still_member, None);
     let request = rtk_api::dto::SpaceRequest { space };
     let shown = completed(daemon.call::<ops::SpaceGet>(&request).await).leaving;
     assert!(shown.is_empty(), "{shown:?}");
-    assert!(is_member(&dora, space, bridge).await);
-    // Whoever was there when it came in does know.
-    held_by(&base.bob, space, &[]).await;
-    let leaving = base.bob.endpoint.departures(space).await.unwrap();
-    assert_eq!(leaving.len(), 1);
-    assert_eq!(leaving[0].principal, bridge);
+    assert!(!is_member(&dora, space, bridge).await);
+    sdk::eventually(&base.bob.endpoint, || async {
+        !is_member(&base.bob, space, bridge).await
+    })
+    .await;
     daemon.close().await;
 }
 
-/// Dora's daemon does not know how the bridge came in, and the bridge's service is on. She is told that
-/// it went.
+/// The service can race the administrator's Remove. Either may finish first.
 #[test]
-fn an_administrator_who_joined_later_sees_the_bridge_leave_by_itself() {
+fn an_administrator_who_joined_later_detaches_while_the_service_runs() {
     world::on_large_stack(leaves_by_itself);
 }
 async fn leaves_by_itself() {
@@ -1494,11 +1514,22 @@ async fn leaves_by_itself() {
     let daemon = Daemon::start_for(&base, &dora, d.clone()).await;
     held_by(&dora, space, &[id]).await;
     let service = async {
-        while !base.bridge.leave_where_ended(space).await.unwrap() {
+        loop {
+            let leave = base.bridge.leave_where_ended(space).await;
+            if base.member.endpoint.space_info(space).await.unwrap().state
+                == rtk_sdk::SpaceState::Removed
+                || leave.unwrap()
+            {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     };
-    let (detached, ()) = tokio::join!(detach(&daemon, id), service);
+    let (detached, finished) = tokio::join!(
+        detach(&daemon, id),
+        tokio::time::timeout(sdk::WAIT, service)
+    );
+    finished.unwrap();
     assert_eq!(detached.still_member, None);
     assert!(!is_member(&dora, space, base.member.principal).await);
     daemon.close().await;
@@ -1619,7 +1650,7 @@ async fn invited_by_another(forgets: bool) {
 
 /// `member`'s device does not know any more how anybody came into its spaces.
 fn forgets_who_let_in(member: &sdk::Member) {
-    let held = "DELETE FROM sdk_records WHERE kind = 'member-device-let-in'";
+    let held = "DELETE FROM sdk_records WHERE kind IN ('member-device-let-in', 'bridge-admission')";
     forgets(&member.db, held);
 }
 fn forgets(database: &std::path::Path, what: &str) {
@@ -1720,11 +1751,31 @@ async fn agent_approver() {
     base.may_approve(&base.bob, true).await;
     // Where two have to approve, he alone is not enough.
     let threshold = async |count| {
-        let change = rtk_sdk::space_management::PolicyChange {
-            approval_threshold: Some(count),
-            ..Default::default()
+        let input = rtk_api::dto::ApprovalThresholdRequest {
+            space: base.space,
+            if_generation: base
+                .alice
+                .endpoint
+                .space_info(base.space)
+                .await
+                .unwrap()
+                .policy_generation,
+            threshold: count,
         };
-        base.change_policy(change).await;
+        let committed = completed(daemon.call::<ops::SpacePolicySetThreshold>(&input).await);
+        for peer in [&base.bob, &base.carol] {
+            sdk_until(&base, || async {
+                (peer
+                    .endpoint
+                    .space_info(base.space)
+                    .await
+                    .unwrap()
+                    .policy_generation
+                    == committed.generation)
+                    .then_some(())
+            })
+            .await;
+        }
     };
     threshold(2).await;
     told(
@@ -1759,6 +1810,16 @@ async fn agent_approver() {
             "did not ask for it",
         );
     }
+    let refused = completed(bobs.call::<ops::ApprovalReject>(&ask).await)
+        .proposal
+        .decode()
+        .unwrap();
+    let rtk_sdk::TypedDecision::HumanApproval(value) =
+        rtk_sdk::proposal_decision(&refused).unwrap()
+    else {
+        panic!("expected human decision")
+    };
+    assert_eq!(value.approval.decision, rtk_proto::ApprovalDecision::Reject);
     completed(bobs.call::<ops::ApprovalPropose>(&ask).await);
 
     // Before he decided he may not any more: to repeat it would not help.
@@ -1969,5 +2030,46 @@ async fn expired_attachment() {
     says("too late").await;
     world::vouched_as(&s.bob, s.space, "too late", world::MEMBERS_WORD).await;
     world::vouched_as(&s.bob, s.space, "in time", &bridges).await;
+    daemon.close().await;
+}
+
+#[test]
+fn daemon_status_shows_a_mirror_wait_until_the_retry_succeeds() {
+    world::on_large_stack(status_after_interruption);
+}
+
+async fn status_after_interruption() {
+    let _serial = SERIAL.lock().await;
+    let base = world::Scenario::new().await;
+    let registration = base.adopted().await;
+    base.bob_opts_in().await;
+    let daemon = Daemon::start_in(
+        &base,
+        &base.member,
+        base.m.clone(),
+        base._dir.path().to_owned(),
+        false,
+        None,
+    )
+    .await;
+    base.says(&base.bob, &base.b, "a delayed post").await;
+    rtk_env::failpoints::set("executor.pb2", rtk_env::failpoints::Action::Error);
+    let first = base.bridge.mirror_pass(&registration).await;
+    rtk_env::failpoints::remove("executor.pb2");
+    let reason = first.unwrap().deferred.unwrap();
+    let status = async || {
+        completed(
+            daemon
+                .call::<ops::DaemonStatus>(&rtk_api::dto::Empty {})
+                .await,
+        )
+    };
+    let waits = status().await.mirror_waits;
+    assert_eq!(waits.len(), 1);
+    assert_eq!(waits[0].registration, base.id);
+    assert_eq!(waits[0].outcome, reason);
+    let resumed = base.bridge.mirror_pass(&registration).await.unwrap();
+    assert_eq!(resumed.posted, 1);
+    assert!(status().await.mirror_waits.is_empty());
     daemon.close().await;
 }

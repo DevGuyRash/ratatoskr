@@ -5696,6 +5696,7 @@ async fn maintenance_upgrades_a_legacy_membership_before_device_loss() {
             confidentiality: rtk_types::Confidentiality::Sealed,
             discoverability: rtk_types::Discoverability::Private,
             required_capabilities: vec![],
+            required_proven: Vec::new(),
             retention: None,
             policy: None,
             profile: CryptoProfile::Standard,

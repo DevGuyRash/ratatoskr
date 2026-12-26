@@ -163,6 +163,7 @@ impl Daemon {
         Self::spawn(state, command, local_custodian).await
     }
     /// The daemon of a person, who founds an installation in `state`.
+    #[cfg(target_os = "linux")]
     async fn start_person(state: &Path) -> Self {
         let mut command = Command::new(daemon_binary().await);
         command.args(["run", "--person", "--state-dir"]).arg(state);
@@ -1034,7 +1035,10 @@ async fn a_bridge_uses_a_secret_through_a_bound_adapter_alone() {
                 .await;
             assert_eq!(&reported(used), answer, "{destination}");
         }
-        // Its delegate gets no further with the secret than the bridge itself (§12.5).
+    }
+    // Its delegate gets no further with the secret than the bridge itself (§12.5).
+    #[cfg(target_os = "linux")]
+    {
         let delegate = delegate_with(&bridge, up.solo.space, held).await;
         let used = as_delegate(&delegate, "run", &run("https://example.org")).await;
         let used: Reply<RunResult> = serde_json::from_value(used["reply"].clone()).unwrap();
@@ -1168,6 +1172,7 @@ async fn delegate_with(
     secret: SecretHandleId,
 ) -> rtkd_core::delegates::DelegateCredential {
     let thread = ThreadCreateRequest {
+        default_burn: None,
         space,
         title: "handed out".into(),
         retention: None,

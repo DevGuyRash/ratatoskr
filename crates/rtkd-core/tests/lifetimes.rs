@@ -4,6 +4,9 @@
 //! broker is a standalone one whose operator never touches it again: its pinned trust holds the
 //! authority certificate of the first day throughout, and it is restarted with that same file.
 
+#[path = "support/ops_l_api.rs"]
+mod api;
+
 use rtk_broker::wire::{KtCurrent, KtRead};
 use rtk_crypto::{KeyClass, SigningKey};
 use rtk_env::{Clock, ManualClock, SystemClock};
@@ -455,6 +458,30 @@ async fn a_clock_ahead_of_the_brokers_is_noticed() {
     .await;
     let (by, ahead) = home.founder.endpoint().clock_difference().unwrap();
     assert!(ahead && by >= DurationMs::from_mins(9) && by <= DurationMs::from_mins(11));
+    let api = api::Api::start(home.state.path(), home.founder.clone()).await;
+    let status = api::completed(
+        api.call::<rtk_api::ops::DaemonStatus>(&rtk_api::dto::Empty {})
+            .await,
+    );
+    assert!(
+        status
+            .clock
+            .is_some_and(|clock| clock.ahead && clock.by == by)
+    );
+    // The same session learns the correction on its next dated answer.
+    home.clock.set(behind.now());
+    let client = home.founder.sequencer().await.unwrap();
+    until("a dated reply after correction", async || {
+        client.refresh_authority().await.is_ok()
+    })
+    .await;
+    let corrected = api::completed(
+        api.call::<rtk_api::ops::DaemonStatus>(&rtk_api::dto::Empty {})
+            .await,
+    );
+    assert!(corrected.clock.is_none());
+    drop(client);
+    api.close().await;
     home.close().await;
 }
 

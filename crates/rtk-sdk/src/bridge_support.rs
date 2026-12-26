@@ -44,6 +44,25 @@ pub struct BridgeMessage {
 /// Messages read per key-range page when scanning a space's log for control records.
 const CONTROL_PAGE: usize = 256;
 
+/// A burn ahead of the log hides the words, but only a final refusal ends queued work.
+/// Keep the distinction in the same transaction as the retention check. Even if the log
+/// disproves the burn, automation stays paused in a contradicted space (§7.7, §8.6).
+fn outbound_gate(ctx: &crate::endpoint::Ctx<'_>, message: MessageRef) -> Result<()> {
+    match crate::dispatch::retention_gate(ctx, message)? {
+        Err(Outcome::NotVisible) if crate::burn_sync::hidden(ctx, message.space, message.seq)? => {
+            Err(Outcome::PolicyInputStale.into())
+        }
+        Err(outcome) => Err(outcome.into()),
+        Ok(())
+            if crate::space::load(ctx.tx, message.space)?.state
+                == crate::SpaceState::Contradicted =>
+        {
+            Err(Outcome::PolicyInputStale.into())
+        }
+        Ok(()) => Ok(()),
+    }
+}
+
 impl Endpoint {
     /// Facts about a message this endpoint holds, after the retention gate: a burned or hidden
     /// message returns the gate's typed outcome and no notice or post may follow it.
@@ -53,8 +72,8 @@ impl Endpoint {
                 .filter(|held| held.reference() == message)
                 .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
             let commit = held.status == crate::receive::MessageStatus::Commit;
-            if !commit && let Err(outcome) = crate::dispatch::retention_gate(ctx, message)? {
-                return Err(SdkError::Outcome(outcome));
+            if !commit {
+                outbound_gate(ctx, message)?;
             }
             Ok(MessageFacts {
                 message,
@@ -74,9 +93,7 @@ impl Endpoint {
     /// never readable here: its view belongs to the recipient, not to a platform.
     pub async fn bridge_message(&self, message: MessageRef) -> Result<BridgeMessage> {
         self.run_changed(move |ctx| {
-            if let Err(outcome) = crate::dispatch::retention_gate(ctx, message)? {
-                return Err(SdkError::Outcome(outcome));
-            }
+            outbound_gate(ctx, message)?;
             let held = crate::receive::message(ctx.tx, message.space, message.seq)?
                 .filter(|held| held.reference() == message && held.has_content())
                 .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
@@ -551,72 +568,8 @@ impl Endpoint {
         ) {
             return Err(Outcome::Malformed.into());
         }
-        self.run_changed(move |ctx| {
-            let record = crate::space::load(ctx.tx, space)?;
-            let old = crate::gateway_inventory::records(ctx, space)?
-                .into_iter()
-                .find(|inventory| {
-                    inventory.statement.declaration.statement.device == ctx.inner.device
-                });
-            let previous = old.as_ref().map(|inventory| &inventory.statement);
-            let mut destinations = previous
-                .map(|inventory| inventory.declaration.statement.destinations.clone())
-                .unwrap_or_default();
-            destinations.retain(|current| current.id != destination.id);
-            if !removed {
-                destinations.push(destination);
-            }
-            let declaration = rtk_proto::Signed::sign(
-                rtk_labels::inventory::EgressDeclaration {
-                    space,
-                    member: ctx.principal()?,
-                    device: ctx.inner.device,
-                    policy_generation: record.policy.generation,
-                    issued_at: ctx.now,
-                    refresh_interval: rtk_types::DurationMs::from_days(1),
-                    destinations,
-                    persists_plaintext_to_disk: true,
-                    user_backup: previous
-                        .is_some_and(|inventory| inventory.declaration.statement.user_backup),
-                    backup_includes_custodian_keys: previous.is_some_and(|inventory| {
-                        inventory
-                            .declaration
-                            .statement
-                            .backup_includes_custodian_keys
-                    }),
-                    unmediated_paths: previous
-                        .map(|inventory| inventory.declaration.statement.unmediated_paths.clone())
-                        .unwrap_or_default(),
-                    unknown_paths: previous
-                        .map(|inventory| inventory.declaration.statement.unknown_paths.clone())
-                        .unwrap_or_default(),
-                },
-                ctx.inner.keys().signing(),
-            )?;
-            crate::egress::check_publication(ctx, space, &declaration)?;
-            let inventory = rtk_proto::Signed::sign(
-                crate::GatewayInventory {
-                    org_attestation: None,
-                    declaration,
-                    host_parties: previous
-                        .map(|inventory| inventory.host_parties.clone())
-                        .unwrap_or_default(),
-                },
-                ctx.inner.keys().signing(),
-            )?;
-            crate::outbox::queue(
-                ctx,
-                crate::Compose::new(
-                    space,
-                    record.main_thread,
-                    Payload::Control(rtk_proto::ControlPayload::Domain {
-                        name: crate::gateway_inventory::CONTROL.into(),
-                        body: rtk_codec::to_vec(&inventory)?,
-                    }),
-                ),
-            )
-        })
-        .await
+        self.publish_destination(space, destination, removed, true)
+            .await
     }
 }
 
@@ -688,7 +641,7 @@ impl Endpoint {
         &self,
         space: SpaceId,
     ) -> Result<rtk_proto::DerivativePolicy> {
-        let candidates = self
+        let (candidates, preview) = self
             .run(move |ctx| {
                 let attached = crate::bridge_approval::standing(ctx, space)?
                     .into_iter()
@@ -701,7 +654,10 @@ impl Endpoint {
                         )
                     });
                 let pair = pair_of(ctx, space)?.map(|pair| pair.candidate());
-                Ok(attached.chain(pair).collect::<Vec<_>>())
+                Ok((
+                    attached.chain(pair).collect::<Vec<_>>(),
+                    ctx.preview.is_some(),
+                ))
             })
             .await?;
         let mut policy = self
@@ -711,7 +667,7 @@ impl Endpoint {
             return Ok(policy);
         }
         // A message is sent whether or not the projection can be; without it the bridge withholds.
-        if let Err(error) = self.sync_bridge_consent(space, candidates.clone()).await {
+        if !preview && let Err(error) = self.sync_bridge_consent(space, candidates.clone()).await {
             tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "bridge consent not published before a message");
         }
         policy.bridge_platforms = self

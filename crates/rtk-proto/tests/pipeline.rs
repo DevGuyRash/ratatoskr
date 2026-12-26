@@ -118,6 +118,65 @@ fn a_forged_or_misplaced_annotation_is_rejected() {
     assert_eq!(gates.level(), WakeLevel::Normal);
 }
 
+/// PRD §11.5: only a signed join for this message and recipient replaces a missing grant.
+#[test]
+fn only_a_signed_join_stands_in_for_a_missing_grant() {
+    let keys = keys();
+    let mut request = header(Kind::Text, OpClass::Inform);
+    request.wake_requested = WakeLevel::Urgent;
+    let sent = send(&keys, request, &text_body("x"), &[]);
+    let mut deliver = sent.deliver.clone();
+    deliver.annotation.statement.wake_granted = WakeLevel::None;
+    deliver.annotation = Signed::sign(deliver.annotation.statement, &keys.broker).unwrap();
+    let own = deliver.annotation.statement.clone();
+    let opened = UnvalidatedMessage::from(deliver)
+        .open(
+            &keys.broker.verifying_key(),
+            &keys.device.verifying_key(),
+            &sent.aad,
+            &sent.plaintext,
+        )
+        .unwrap();
+    let validated = validate(opened);
+    let level = |join: &Signed<WakeJoin>| {
+        GatesPassed::attest_joined(
+            &validated,
+            WakeLevel::Interrupt,
+            other_principal(),
+            join,
+            &keys.broker.verifying_key(),
+        )
+        .level()
+    };
+    let mut decision = WakeJoin {
+        message: own.message_ref(),
+        recipient: other_principal(),
+        level: WakeLevel::Interrupt,
+    };
+    let proof = Signed::sign(decision.clone(), &keys.broker).unwrap();
+    assert_eq!(level(&proof), WakeLevel::Urgent, "capped at the request");
+    decision.level = WakeLevel::Normal;
+    let mut proof = Signed::sign(decision.clone(), &keys.broker).unwrap();
+    assert_eq!(
+        level(&proof),
+        WakeLevel::Normal,
+        "capped at the signed join"
+    );
+    proof.statement.level = WakeLevel::Urgent;
+    assert_eq!(level(&proof), WakeLevel::None, "altered decision");
+    decision.recipient = principal();
+    assert_eq!(
+        level(&Signed::sign(decision.clone(), &keys.broker).unwrap()),
+        WakeLevel::None
+    );
+    decision.recipient = other_principal();
+    decision.message.seq.0 += 1;
+    assert_eq!(
+        level(&Signed::sign(decision, &keys.broker).unwrap()),
+        WakeLevel::None
+    );
+}
+
 #[test]
 fn an_altered_header_or_a_foreign_aad_never_opens() {
     let keys = keys();
@@ -556,4 +615,42 @@ fn a_copy_without_its_burned_excerpt_opens_only_as_a_redacted_one() {
     assert!(validate(opened).body().quote.is_none());
     sent.aad.push(0);
     assert!(open_redacted(&sent).is_err(), "everything else is checked");
+}
+
+#[test]
+fn attachment_deadline_is_committed_and_key_erasure_is_local_only() {
+    let keys = keys();
+    let mut body = full_body();
+    body.attachments[0].expires_at = Some(at(5000));
+    let mut sent = send(&keys, header(Kind::Text, OpClass::Inform), &body, &[4096]);
+    let local = |sent: &Sent| {
+        UnvalidatedMessage::from(sent.deliver.clone()).open_after_attachment_erasure(
+            &keys.broker.verifying_key(),
+            &keys.device.verifying_key(),
+            &sent.aad,
+            &sent.plaintext,
+        )
+    };
+    assert_eq!(
+        open(&keys, &sent).unwrap().body().attachments[0].expires_at,
+        Some(at(5000))
+    );
+    assert!(local(&sent).is_err());
+    body.attachments[0].expires_at = Some(at(6000));
+    sent.plaintext = body.to_plaintext(&[4096]).unwrap().1;
+    assert_eq!(
+        open(&keys, &sent).unwrap_err(),
+        ProtoError::HeaderMismatch("content_commitment")
+    );
+    body.attachments[0].expires_at = Some(at(5000));
+    body.attachments[0].sealed.key = rtk_crypto::AttachmentKey::from_bytes([0; 32]);
+    sent.plaintext = body.to_plaintext(&[4096]).unwrap().1;
+    assert_eq!(
+        open(&keys, &sent).unwrap_err(),
+        ProtoError::HeaderMismatch("content_commitment")
+    );
+    let opened = local(&sent).unwrap();
+    assert!(opened.body().attachments[0].erased());
+    assert!(opened.body().quote.is_some());
+    assert_eq!(opened.body().payload, body.payload);
 }

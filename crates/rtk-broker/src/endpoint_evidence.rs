@@ -62,6 +62,9 @@ pub fn evidence_event(
         }
         return Ok(Some(event));
     }
+    if crate::ping_hook::Evidence::from_entry(entry)?.is_some() {
+        return Ok(None);
+    }
     let envelope: crate::e1::Envelope = crate::wire::decode(entry.body())?;
     if crate::e1::key(envelope.e1.item.dedup_key) != entry.dedup_key() {
         return Err(BrokerError::refused(Outcome::Malformed));
@@ -96,7 +99,7 @@ fn relevant_claims(
 ) -> std::collections::BTreeMap<rtk_types::RequestId, rtk_types::Generation> {
     let mut relevant = std::collections::BTreeMap::new();
     for claim in claims {
-        if claim.closed_at.is_none() && claim.executor == executor {
+        if claim.generation.0 != 0 && claim.closed_at.is_none() && claim.executor == executor {
             relevant
                 .entry(claim.request)
                 .and_modify(|generation: &mut rtk_types::Generation| {

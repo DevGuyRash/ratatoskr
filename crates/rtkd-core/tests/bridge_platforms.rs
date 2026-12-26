@@ -2708,8 +2708,16 @@ fn a_telegram_notice_names_its_sender_as_the_recipient_does() {
 fn a_matrix_notice_names_its_sender_as_the_recipient_does() {
     world::on_large_stack(|| notices(&MATRIX));
 }
-async fn notices(terms: &'static Terms) {
-    let _serial = SERIAL.lock().await;
+struct NoticeSetup {
+    base: Box<Base>,
+    bob: Daemon,
+    fake: ProviderFake,
+    custody: Custody,
+    add: rtk_api::dto::NotifyAddRequest,
+    _state: tempfile::TempDir,
+}
+
+async fn notice_setup(terms: &'static Terms) -> NoticeSetup {
     let base = Base::build_for(Arc::new(rtk_env::SystemClock), terms.platform).await;
     let ca = TestCa::new();
     let fake = ProviderFake::start(&ca, terms.provider).await;
@@ -2757,8 +2765,7 @@ async fn notices(terms: &'static Terms) {
         Provider::Matrix => "@bob:matrix.example",
         _ => terms.target,
     };
-    let worker = rtkd_core::notify_worker::NotifyWorker::start(bob.context.clone(), custody.gate());
-    let add = |sender_alias| rtk_api::dto::NotifyAddRequest {
+    let add = rtk_api::dto::NotifyAddRequest {
         platform: serde_json::from_value(terms.platform.name().into()).unwrap(),
         destinations: vec![rtk_api::dto::NotifySpace {
             space: base.space,
@@ -2766,11 +2773,114 @@ async fn notices(terms: &'static Terms) {
         }],
         mentions: false,
         replies: false,
-        sender_alias,
+        sender_alias: false,
         choice: rtk_api::dto::DigestChoice::EveryMessage,
         cadence: rtk_api::dto::DigestCadence::Immediate,
         credential: Some(credential),
         target: target.into(),
+    };
+    NoticeSetup {
+        base,
+        bob,
+        fake,
+        custody,
+        add,
+        _state: state,
+    }
+}
+
+struct HoldFirstUse {
+    gate: rtk_bridges::transport::SocketGate,
+    first: std::sync::atomic::AtomicBool,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl rtk_bridges::transport::Gate for HoldFirstUse {
+    async fn call(
+        &self,
+        call: rtk_custodian::protocol::GateCall,
+    ) -> rtk_bridges::Result<rtk_custodian::protocol::GateAnswer> {
+        if matches!(call, rtk_custodian::protocol::GateCall::Use(_))
+            && self.first.swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        self.gate.call(call).await
+    }
+}
+
+#[test]
+fn another_registration_posts_while_one_notice_waits_at_the_gate() {
+    world::on_large_stack(|| async {
+        let _serial = SERIAL.lock().await;
+        let NoticeSetup {
+            base,
+            bob,
+            fake,
+            custody,
+            mut add,
+            _state,
+        } = notice_setup(&DISCORD).await;
+        world::acknowledge_pending(&base.bob, base.space).await;
+        let other = "900000000000000004";
+        for target in [known::CHANNEL, other] {
+            add.target = target.into();
+            completed(bob.call::<ops::NotifyAdd>(&add).await.reply);
+        }
+        let message = base.says(&base.alice, &base.a, "both channels").await;
+        sdk::eventually(&base.bob.endpoint, || async {
+            base.bob.endpoint.message_facts(message).await.is_ok()
+        })
+        .await;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let worker = rtkd_core::notify_worker::NotifyWorker::start(
+            bob.context.clone(),
+            HoldFirstUse {
+                gate: custody.gate(),
+                first: true.into(),
+                entered: entered.clone(),
+                release: release.clone(),
+            },
+        );
+        tokio::time::timeout(PATIENCE, entered.notified())
+            .await
+            .unwrap();
+        // Shorter than the transport timeout: a serial worker cannot pass by timing out.
+        let independent = tokio::time::timeout(
+            Duration::from_secs(20),
+            awaited("the unblocked notice", || async {
+                !fake.posts().is_empty()
+            }),
+        )
+        .await;
+        release.notify_one();
+        worker.shutdown().await;
+        independent.expect("the other destination must post before release");
+        let mut targets: Vec<_> = fake.posts().into_iter().map(|post| post.to).collect();
+        targets.sort();
+        assert_eq!(targets, [known::CHANNEL, other]);
+        bob.close().await;
+        custody.close().await;
+    });
+}
+
+async fn notices(terms: &'static Terms) {
+    let _serial = SERIAL.lock().await;
+    let NoticeSetup {
+        base,
+        bob,
+        fake,
+        custody,
+        add: request,
+        _state,
+    } = notice_setup(terms).await;
+    let worker = rtkd_core::notify_worker::NotifyWorker::start(bob.context.clone(), custody.gate());
+    let add = |sender_alias| rtk_api::dto::NotifyAddRequest {
+        sender_alias,
+        ..request.clone()
     };
     // Bob's own name for Alice. A name that would not fit the schema is refused where he types it.
     let contact = |alias: &str| rtk_api::dto::ContactRequest {
@@ -2833,6 +2943,19 @@ async fn notices(terms: &'static Terms) {
             .collect()
     };
     awaited("a notice", || async { !notices().is_empty() }).await;
+    awaited("the recipient's confirmed notice", || async {
+        let report = completed(
+            bob.call::<ops::Explain>(&rtk_api::dto::ExplainRequest {
+                target: rtk_api::dto::ExplainTarget::Notify(plain.registration),
+                diagram: false,
+            })
+            .await
+            .reply,
+        );
+        let trace = report.registration.unwrap();
+        trace.notices.len() == 1 && trace.notices == trace.deliveries
+    })
+    .await;
     let first = &notices()[0];
     assert_eq!(first["event"], "new-message");
     assert_eq!(first["space_alias"], "work");
@@ -3488,4 +3611,58 @@ mod person {
         assert!(stands("opted in once more", None).await);
         r.close().await;
     }
+}
+
+#[test]
+fn twilio_hosts_only_the_untimed_sibling_of_a_timed_picture() {
+    world::on_large_stack(timed_picture);
+}
+
+async fn timed_picture() {
+    let _serial = SERIAL.lock().await;
+    let clock = world::OffsetClock::default();
+    let r = Running::start_on(Arc::new(clock.clone()), &TWILIO, false).await;
+    r.bob_says("ready").await;
+    r.shows("ready").await;
+    let mut compose = r
+        .bob_composes(
+            "two pictures",
+            &[
+                ("short.png", "image/png", b"temporary"),
+                ("long.png", "image/png", b"lasting"),
+            ],
+        )
+        .await;
+    let bob = &r.base.bob.endpoint;
+    let until = bob
+        .now()
+        .saturating_add(rtk_types::DurationMs::from_mins(2));
+    let file = compose
+        .attachments
+        .remove(0)
+        .expire_at(until, &r.base.b)
+        .await
+        .unwrap();
+    compose.attachments.insert(0, file);
+    let sent = bob.send(compose).await.unwrap();
+    r.base.b.wait_accepted(sent, sdk::WAIT).await.unwrap();
+    let message = bob.sent_ref(sent).await.unwrap();
+    r.shows("two pictures").await;
+    let post = r.fake.posts().last().unwrap().clone();
+    assert_eq!(post.files, 1);
+    assert!(post.text.contains("open it in a native client"));
+    awaited("the untimed picture", || async {
+        !r.fake.fetched().is_empty()
+    })
+    .await;
+    let got = r.fake.fetched()[0].clone();
+    assert_eq!(got.bytes, b"lasting");
+    assert_eq!(r.kept_files(), 1);
+    r.base
+        .pass_time(&clock, rtk_types::DurationMs::from_mins(3))
+        .await;
+    assert!(bob.bridge_message(message).await.is_ok());
+    assert_eq!(r.fake.fetch(&got.url).await.bytes, b"lasting");
+    assert_eq!(r.kept_files(), 1);
+    r.close().await;
 }

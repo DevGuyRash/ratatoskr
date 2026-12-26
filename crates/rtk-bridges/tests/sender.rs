@@ -81,7 +81,15 @@ impl Scenario {
     }
     /// As [`Self::new`], notifying through `platform`'s registration.
     async fn on(platform: Platform, mode: Mode, registrant_is_creator: bool) -> Self {
-        let world = deployment::Deployment::start().await;
+        Self::with_clock(platform, mode, registrant_is_creator, clock()).await
+    }
+    async fn with_clock(
+        platform: Platform,
+        mode: Mode,
+        registrant_is_creator: bool,
+        time: Arc<dyn rtk_env::Clock>,
+    ) -> Self {
+        let world = deployment::Deployment::start_on(time).await;
         let bob = world
             .member(9101, PrincipalKind::Human, KeyCustody::PrincipalHeld)
             .await;
@@ -349,6 +357,85 @@ async fn a_digest_waits_for_its_cadence_and_reports_only_a_bucketed_count() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_digest_flushes_the_handled_prefix_and_resumes_at_the_first_unheld_row() {
+    use rtk_bridges::{
+        digest::Activity,
+        notice::{Event, Locator},
+    };
+
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new(
+        Mode::Notify {
+            opt_ins: OptIns::default(),
+            cadence: Cadence::Hourly,
+            choice: DigestChoice::Summary,
+        },
+        true,
+    )
+    .await;
+    let now = s.world.pki.now();
+    let manual = rtk_env::ManualClock::new(now);
+    let sender = s.sender(Arc::new(manual.clone()));
+    sender.pass(&s.registration, &s.aliases).await.unwrap();
+    let cursor = s.registration.cursor().await.unwrap();
+    s.peer_says("fits").await;
+    s.peer_says("next digest").await;
+    let rows = s
+        .bob
+        .endpoint
+        .deliverable_after(s.space, cursor, 2)
+        .await
+        .unwrap();
+    let first = rows[0].message;
+    let next = rows[1].message;
+
+    // Fill all but one slot with references no longer visible at delivery. The sender
+    // must reach the eligibility check even though the last real row cannot fit.
+    let locator = Locator::parse(s.bob.endpoint.create_locator(first).await.unwrap()).unwrap();
+    let authorization = rtk_delivery::NotifyAuthorization {
+        registration: Ok(()),
+        space_policy: Ok(()),
+        event_opted_in: true,
+        burn: Ok(()),
+    };
+    for i in 0..1023 {
+        let activity = Activity {
+            message: rtk_types::MessageRef {
+                seq: rtk_types::Seq(10000 + i),
+                ..first
+            },
+            event: Event::NewMessage,
+            locator: locator.clone(),
+            sender: None,
+            per_principal_burn: false,
+        };
+        s.registration
+            .accumulate(activity, &authorization, now)
+            .await
+            .unwrap();
+    }
+    manual.advance(DurationMs::from_hours(1));
+    let due = sender.pass(&s.registration, &s.aliases).await.unwrap();
+    assert_eq!((due.observed, due.delivered), (1, true));
+    assert_eq!(s.registration.cursor().await.unwrap(), first.seq);
+    assert!(s.registration.pending().await.unwrap().is_empty());
+    assert_eq!(s.notices()[0]["count"], "1");
+    let later = sender.pass(&s.registration, &s.aliases).await.unwrap();
+    assert_eq!((later.observed, later.delivered), (1, false));
+    assert_eq!(s.registration.pending().await.unwrap(), vec![next]);
+    manual.advance(DurationMs::from_hours(1));
+    assert!(
+        sender
+            .pass(&s.registration, &s.aliases)
+            .await
+            .unwrap()
+            .delivered
+    );
+    assert_eq!(s.fake.count(), 2);
+    assert!(s.registration.pending().await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_view_once_message_reports_only_new_message_even_when_mentions_are_opted_in() {
     let _serial = SERIAL.lock().await;
     let s = Scenario::new(
@@ -464,4 +551,98 @@ async fn a_crash_after_the_attempt_record_resumes_the_same_notice_without_a_dupl
         .filter(|row| row.kind == rtk_types::Kind::Request)
         .count();
     assert_eq!(requests, 1, "the interrupted request itself was resumed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confirmed_notice_releases_its_batch_after_the_carrier_expires() {
+    let _serial = SERIAL.lock().await;
+    delayed_notice("executor.pb4").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_an_unsent_expired_notice_is_planned_again() {
+    let _serial = SERIAL.lock().await;
+    for boundary in [
+        "bridge.outbound.planned",
+        "outbound.queued",
+        "outbound.accepted",
+        "bridge.outbound.submitted",
+        "executor.pb2",
+        "executor.pb3",
+    ] {
+        delayed_notice(boundary).await;
+    }
+}
+
+async fn delayed_notice(boundary: &'static str) {
+    let time = Arc::new(rtk_env::ManualClock::new(clock().now()));
+    let s = Scenario::with_clock(Platform::Slack, immediate(), true, time.clone()).await;
+    s.peer_says("first batch").await;
+    if boundary == "outbound.queued" {
+        s.world.held.send_replace(deployment::Held {
+            spaces: vec![s.carrier],
+            from_commit: false,
+        });
+    }
+    rtk_env::failpoints::set(boundary, rtk_env::failpoints::Action::Error);
+    let first = s
+        .sender(time.clone())
+        .pass(&s.registration, &s.aliases)
+        .await;
+    rtk_env::failpoints::remove(boundary);
+    assert!(!first.unwrap().delivered);
+    let called = matches!(boundary, "executor.pb3" | "executor.pb4");
+    assert_eq!(s.fake.count(), usize::from(called));
+    let old = s.registration.flight().await.unwrap().unwrap();
+    if boundary == "outbound.queued" {
+        let due = s.registration.retry().await.unwrap().until;
+        let worker = s.sender(Arc::new(rtk_env::ManualClock::new(due)));
+        let waiting = worker.pass(&s.registration, &s.aliases).await;
+        s.world.held.send_replace(Default::default());
+        assert_eq!(
+            waiting.unwrap().deferred,
+            Some(rtk_types::Outcome::DurablyQueued)
+        );
+        assert_eq!(s.registration.flight().await.unwrap().as_ref(), Some(&old));
+        assert_eq!(s.fake.count(), 0);
+        sdk::eventually(&s.bob.endpoint, || async {
+            s.bob
+                .endpoint
+                .request_message(s.carrier, old.request)
+                .await
+                .is_ok()
+        })
+        .await;
+    }
+    time.advance(DurationMs::from_mins(61));
+    for client in [&s.a, &s.b] {
+        sdk::eventually(&s.bob.endpoint, || async {
+            client.refresh_authority().await.is_ok()
+        })
+        .await;
+    }
+    let later = s.sender(time);
+    let recovered = later.pass(&s.registration, &s.aliases).await.unwrap();
+    if boundary == "executor.pb3" {
+        assert!(!recovered.delivered);
+        assert_eq!(
+            s.registration.flight().await.unwrap().unwrap().request,
+            old.request
+        );
+        assert_eq!(s.fake.count(), 1);
+        return;
+    }
+    assert!(recovered.delivered, "{boundary}: {recovered:?}");
+    assert!(s.registration.flight().await.unwrap().is_none());
+    assert!(s.registration.pending().await.unwrap().is_empty());
+    assert_eq!(s.fake.count(), 1);
+    s.peer_says("next batch").await;
+    assert!(
+        later
+            .pass(&s.registration, &s.aliases)
+            .await
+            .unwrap()
+            .delivered
+    );
+    assert_eq!(s.fake.count(), 2);
 }

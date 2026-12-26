@@ -721,6 +721,7 @@ fn effect_cases(
                 resolution,
                 reconciler: d(1),
                 time: now,
+                ceremony: None,
                 next_attempt_epoch: (resolution == Resolution::ConfirmedNotDone).then_some(1),
             },
             key,

@@ -157,28 +157,7 @@ impl Declaration {
     }
     /// Who gets what by the link (§13.5, §13.8).
     pub fn audience(&self) -> &'static str {
-        match (self.verb, self.approve_on_redeem) {
-            (LinkVerb::JoinGuest, true) => {
-                return "whoever redeems it joins as a guest once its creator compared a code; a guest reads every thread from then on and sends text in the named ones";
-            }
-            (LinkVerb::JoinGuest, false) => {
-                return "whoever obtains the URL joins as a guest, and the host can if the URL crossed a channel it reads: the space is open-sealed while the link is live; a guest reads every thread from then on and sends text in the named ones";
-            }
-            (LinkVerb::Enroll, true) => {
-                return "whoever redeems it becomes a principal of the org once its creator compared a code, and a member of no space";
-            }
-            (LinkVerb::Enroll, false) => {
-                return "whoever obtains the URL becomes a principal of the org, and a member of no space";
-            }
-            (LinkVerb::View | LinkVerb::Post, _) => {}
-        }
-        match self.level {
-            LinkLevel::L0 => "instructions only; no content or authority",
-            LinkLevel::L1 | LinkLevel::L2 => "holders of link; age encrypted, not MLS protected",
-            LinkLevel::L3 => {
-                "gateway operator, credential holders and their fetching/processing services"
-            }
-        }
+        audience(self.level, self.verb, self.approve_on_redeem)
     }
     pub fn shortener_disclosure(&self) -> Option<String> {
         self.shortener
@@ -186,6 +165,31 @@ impl Declaration {
             .map(|origin| format!("shortener {origin} sees click metadata."))
     }
 }
+pub(crate) fn audience(level: LinkLevel, verb: LinkVerb, approve_on_redeem: bool) -> &'static str {
+    match (verb, approve_on_redeem) {
+        (LinkVerb::JoinGuest, true) => {
+            return "whoever redeems it joins as a guest once its creator compared a code; a guest reads every thread from then on and sends text in the named ones";
+        }
+        (LinkVerb::JoinGuest, false) => {
+            return "whoever obtains the URL joins as a guest, and the host can if the URL crossed a channel it reads: the space is open-sealed while the link is live; a guest reads every thread from then on and sends text in the named ones";
+        }
+        (LinkVerb::Enroll, true) => {
+            return "whoever redeems it becomes a principal of the org once its creator compared a code, and a member of no space";
+        }
+        (LinkVerb::Enroll, false) => {
+            return "whoever obtains the URL becomes a principal of the org, and a member of no space";
+        }
+        (LinkVerb::View | LinkVerb::Post, _) => {}
+    }
+    match level {
+        LinkLevel::L0 => "instructions only; no content or authority",
+        LinkLevel::L1 | LinkLevel::L2 => "holders of link; age encrypted, not MLS protected",
+        LinkLevel::L3 => {
+            "gateway operator, credential holders and their fetching/processing services"
+        }
+    }
+}
+
 pub struct CreationPlan {
     declaration: Declaration,
     pub decision: LinkDecision,
@@ -609,7 +613,9 @@ pub(crate) fn check_disclosed(
     }
     Ok(())
 }
-pub(crate) fn disclosed_object(declaration: &Declaration) -> rtk_proto::DisclosedObject {
+/// The signed ledger's object. Multiple or zero sources require the declaration
+/// to resolve whether a particular message was included.
+pub fn disclosed_object(declaration: &Declaration) -> rtk_proto::DisclosedObject {
     if let ApprovalScope::Resolved(items) = &declaration.scope
         && let [(seq, header_digest)] = items.as_slice()
     {

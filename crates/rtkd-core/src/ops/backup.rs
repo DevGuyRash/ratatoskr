@@ -10,7 +10,7 @@ use rtk_api::dto::{
     BackupView, CompletedTransfer,
 };
 use rtk_sdk::{BackupEnvelope, BackupPlan, SpaceContents};
-use rtk_types::{DurationMs, SpaceId};
+use rtk_types::SpaceId;
 use std::time::Duration;
 
 /// A backup's ciphertext holds at most 16 MiB of content; its plan and key wraps add little.
@@ -44,12 +44,12 @@ pub(super) async fn dispatch(
 async fn create(input: BackupCreateRequest, context: &DispatchContext) -> Result<BackupView> {
     // Whoever asks names the passphrase. On a system install that may be an agent of the operator's
     // account, so only the person's recovery code opens a backup of it (§7.9, §17.5).
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let installed = matches!(
         context.custodian,
         Some(crate::custody::CustodianPeer::Service(_))
     );
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let installed = false;
     if installed && input.passphrase.is_some() {
         return Err(Error::absent(
@@ -265,19 +265,7 @@ async fn read(input: BackupReadRequest, context: &DispatchContext) -> Result<Bac
             .flatten(),
         messages: messages
             .into_iter()
-            .map(|held| {
-                sdk.archived_view(rtk_sdk::HistoricalMessage {
-                    message: held.message,
-                    author: held.sender,
-                    on_behalf_of: held.on_behalf_of,
-                    thread: held.thread,
-                    kind: held.kind,
-                    at: held.at,
-                    host_readable: held.host_readable,
-                    body: held.body,
-                })
-                .map_err(domain)
-            })
+            .map(|held| sdk.archived_view(held.into()).map_err(domain))
             .collect::<Result<_>>()?,
     })
 }
@@ -304,37 +292,9 @@ pub(super) async fn declare(
     space: SpaceId,
     custodian_keys: bool,
 ) -> Result<()> {
-    let sdk = endpoint.endpoint();
-    let current = sdk
-        .space_inventories(space)
-        .await
-        .map_err(domain)?
-        .declarations
-        .into_iter()
-        .filter(|(_, declaration)| declaration.statement.device == endpoint.device())
-        .max_by_key(|(sequence, _)| *sequence)
-        .map(|(_, declaration)| declaration.statement);
-    let info = sdk.space_info(space).await.map_err(domain)?;
-    let mut declaration = current.unwrap_or_else(|| rtk_labels::inventory::EgressDeclaration {
-        space,
-        member: endpoint.principal(),
-        device: endpoint.device(),
-        policy_generation: info.policy_generation,
-        issued_at: sdk.now(),
-        refresh_interval: DurationMs::from_days(1),
-        destinations: Vec::new(),
-        persists_plaintext_to_disk: false,
-        user_backup: false,
-        backup_includes_custodian_keys: false,
-        unmediated_paths: Vec::new(),
-        unknown_paths: Vec::new(),
-    });
-    declaration.issued_at = sdk.now();
-    declaration.policy_generation = info.policy_generation;
-    declaration.user_backup = true;
-    declaration.backup_includes_custodian_keys |= custodian_keys;
-    let outbox = sdk
-        .publish_egress_declaration(declaration, None)
+    let outbox = endpoint
+        .endpoint()
+        .declare_backup(space, custodian_keys)
         .await
         .map_err(domain)?;
     endpoint

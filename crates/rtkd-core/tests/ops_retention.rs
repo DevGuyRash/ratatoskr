@@ -23,6 +23,7 @@ async fn native_attachment_retention_and_burn_survive_restart() {
         role_mentions: Vec::new(),
         refs: vec![],
         attachments: vec![AttachmentInput {
+            expires_at: None,
             name: "proof.txt".into(),
             media_type: "text/plain".into(),
             source: AttachmentSource::Inline {
@@ -117,6 +118,7 @@ async fn native_attachment_retention_and_burn_survive_restart() {
     completed(
         daemon
             .call::<ops::Result>(&ResultRequest {
+                reply_to: None,
                 space,
                 generation: claim.generation,
                 result: ResultInput {
@@ -354,6 +356,38 @@ async fn sent(daemon: &Daemon, input: &MessageSendRequest) -> rtk_types::Message
     .unwrap()
 }
 
+fn preview(input: &MessageSendRequest) -> PreflightRequest {
+    PreflightRequest {
+        action: PreflightAction::Send(input.clone()),
+        cached_only: true,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn preview_and_send_respect_the_quote_authors_refusal() {
+    let mut daemon = Daemon::start().await;
+    let space = daemon.up().await.solo.space;
+    let mut source = text_request(space, 127, "private words");
+    source.derivative_policy = Some(rtk_proto::DerivativePolicy {
+        quote: rtk_proto::DerivativeValue::Deny,
+        ..Default::default()
+    });
+    let mut reply = text_request(space, 128, "reply");
+    reply.reply_to = Some(sent(&daemon, &source).await);
+    reply.quote = Some(QuoteInput {
+        excerpt: rtk_proto::Excerpt::Text("private words".into()),
+    });
+    outcome(
+        daemon.call::<ops::Preflight>(&preview(&reply)).await,
+        Outcome::QuoteDeniedByAuthor,
+    );
+    outcome(
+        daemon.call::<ops::MessageSend>(&reply).await,
+        Outcome::QuoteDeniedByAuthor,
+    );
+    daemon.stop();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_quotes_check_source_membership_and_keep_the_sources_absolute_expiry() {
     let mut daemon = Daemon::start().await;
@@ -392,12 +426,18 @@ async fn native_quotes_check_source_membership_and_keep_the_sources_absolute_exp
         excerpt: rtk_proto::Excerpt::Text("fabricated words".into()),
     });
     outcome(
+        daemon.call::<ops::Preflight>(&preview(&reply)).await,
+        Outcome::QuoteNotInTarget,
+    );
+    outcome(
         daemon.call::<ops::MessageSend>(&reply).await,
         Outcome::QuoteNotInTarget,
     );
     reply.quote = Some(QuoteInput {
         excerpt: rtk_proto::Excerpt::Text("actual words".into()),
     });
+    let prediction = completed(daemon.call::<ops::Preflight>(&preview(&reply)).await);
+    assert!(prediction.burn_conflicts.is_empty());
     let reply_ref = sent(&daemon, &reply).await;
     assert!(
         completed(
@@ -482,6 +522,7 @@ async fn native_reproducible_contract_survives_restart_and_checks_each_citation(
     completed(
         daemon
             .call::<ops::Result>(&ResultRequest {
+                reply_to: None,
                 space,
                 generation: claim.generation,
                 result: ResultInput {

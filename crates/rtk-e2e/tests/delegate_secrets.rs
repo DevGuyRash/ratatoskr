@@ -49,6 +49,7 @@ async fn create(fixture: &secret::Fixture, secrets: &[SecretHandleId]) -> Delega
         fixture
             .daemon
             .call::<ops::ThreadCreate>(&ThreadCreateRequest {
+                default_burn: None,
                 space,
                 title: "handed out".into(),
                 retention: None,

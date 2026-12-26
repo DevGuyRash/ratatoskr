@@ -2,7 +2,7 @@
 //! broken is withdrawn by a release signer's statement, applied with `rtk capability withdraw`;
 //! from then on a secret that allowed only that adapter is unusable, refused before anything
 //! reaches its custodian, until its creator re-issues it.
-#![cfg(unix)]
+#![cfg(target_os = "linux")]
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
 // This test uses only part of the shared secret fixture.
@@ -14,7 +14,6 @@ use rtk_api::{dto::*, ops};
 use rtk_testkit::canary::Canary;
 use support::completed;
 
-#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_withdrawn_adapter_leaves_a_secret_that_allowed_only_it_unusable() {
     let mut random = [0u8; 16];
