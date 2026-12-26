@@ -586,6 +586,9 @@ struct RequestRecord {
 /// Evidence replay cannot roll back membership/policy progress already restored from authority.
 pub(crate) fn merge_e1_state(current: Option<Vec<u8>>, restored: Vec<u8>) -> BrokerResult<Vec<u8>> {
     let mut restored: SpaceState = decode(&restored)?;
+    // E1 replay restores no wake checkpoint. Keep the version belonging
+    // to the actual primary, even when the evidence journal is ahead.
+    restored.wake_seq = None;
     if let Some(current) = current {
         let current: SpaceState = decode(&current)?;
         restored.next_seq = restored.next_seq.max(current.next_seq);
@@ -594,6 +597,7 @@ pub(crate) fn merge_e1_state(current: Option<Vec<u8>>, restored: Vec<u8>) -> Bro
         restored.policy_generation = restored.policy_generation.max(current.policy_generation);
         restored.noticed_through = restored.noticed_through.max(current.noticed_through);
         restored.last_at = restored.last_at.max(current.last_at);
+        restored.wake_seq = current.wake_seq;
         let latest = |changes: &AuthorityChanges| changes.last.0;
         restored.changes = [restored.changes, current.changes]
             .into_iter()
@@ -748,7 +752,7 @@ fn holder_device(lease: SequencerLease) -> DeviceId {
     DeviceId::from_bytes(id)
 }
 
-// A space has one writer. All targets of a send see the same tentative state,
+// The sequencing fence admits one writer at a time. All targets of a send see the same tentative state,
 // but only a committed message can cover a later wake (§11.5).
 struct PendingWakes {
     budgets: WakeBudgetLedger,
@@ -774,6 +778,9 @@ struct Actor<P, J> {
     budgets: WakeBudgetLedger,
     coalescer: WakeCoalescer,
     cycles: WakeCycleDetector,
+    // Separate from self.state: authority reloads can advance that without
+    // replacing these three cached machines.
+    cached_wake_seq: Option<Seq>,
     unresolved: Option<(rtk_proto::DedupKey, Acceptance, PendingWakes)>,
     deposed: bool,
     /// The burns decided here, which no queued frame of a burned item gets past.
@@ -789,6 +796,32 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    fn restore_wakes(
+        shared: &Shared<P, J>,
+        space: SpaceId,
+        history: rtk_wake::WakeHistory,
+    ) -> (WakeBudgetLedger, WakeCoalescer, WakeCycleDetector) {
+        let limits = shared.limits;
+        let window = DurationMs::from_millis(limits.wake_budget_window_ms);
+        let input = crate::wake_trace::Start {
+            history,
+            space,
+            sender: limits.wake_sender_budget,
+            recipient: limits.wake_recipient_budget,
+            window,
+            coalesce: DurationMs::from_millis(limits.wake_window_ms),
+        };
+        if let Some(sink) = shared.trace.get() {
+            sink.record(rtk_env::TraceRecord::new(
+                "runtime.wake.start",
+                rtk_codec::to_vec(&input).unwrap_or_default(),
+                rtk_codec::to_vec(&()).unwrap_or_default(),
+                shared.now(),
+            ));
+        }
+        input.restore()
+    }
+
     /// Load a space: its policy from the applied authority journal, its roster and state under
     /// its fence. A space without a policy does not exist; it may still be created.
     async fn load(shared: Arc<Shared<P, J>>, space: SpaceId) -> BrokerResult<Self> {
@@ -824,13 +857,16 @@ where
             )
             .await?
             .map(|bytes| decode::<rtk_wake::WakeHistory>(&bytes))
-            .transpose()?
-            .unwrap_or_default();
+            .transpose()?;
             drop(tx);
+            let state = state.unwrap_or_default();
+            if state.wake_seq.is_some() && history.is_none() {
+                return Err(BrokerError::Failed("missing wake checkpoint"));
+            }
             (
-                state.unwrap_or_default(),
+                state,
                 roster.unwrap_or_default(),
-                history,
+                history.unwrap_or_default(),
             )
         } else {
             (
@@ -855,24 +891,7 @@ where
             fanout_rx,
             drained.clone(),
         ));
-        let window = DurationMs::from_millis(limits.wake_budget_window_ms);
-        let input = crate::wake_trace::Start {
-            history,
-            space,
-            sender: limits.wake_sender_budget,
-            recipient: limits.wake_recipient_budget,
-            window,
-            coalesce: DurationMs::from_millis(limits.wake_window_ms),
-        };
-        if let Some(sink) = shared.trace.get() {
-            sink.record(rtk_env::TraceRecord::new(
-                "runtime.wake.start",
-                rtk_codec::to_vec(&input).unwrap_or_default(),
-                rtk_codec::to_vec(&()).unwrap_or_default(),
-                shared.now(),
-            ));
-        }
-        let (budgets, coalescer, cycles) = input.restore();
+        let (budgets, coalescer, cycles) = Self::restore_wakes(&shared, space, history);
         let mut actor = Self {
             command_session: None,
             space,
@@ -896,6 +915,7 @@ where
             budgets,
             coalescer,
             cycles,
+            cached_wake_seq: state.wake_seq,
             unresolved: None,
             deposed: false,
             burns: Arc::default(),
@@ -1746,6 +1766,17 @@ where
             Some(bytes) => decode(&bytes)?,
             None => return Err(BrokerError::not_found()),
         };
+        // Every checkpoint advances wake_seq in the same transaction. The
+        // already fenced space-state read validates the cache on local sends.
+        if state.wake_seq != self.cached_wake_seq {
+            let bytes = txn
+                .get(StateTable::Registers, wake_history_key())
+                .await?
+                .ok_or(BrokerError::Failed("missing wake checkpoint"))?;
+            (self.budgets, self.coalescer, self.cycles) =
+                Self::restore_wakes(&self.shared, self.space, decode(&bytes)?);
+            self.cached_wake_seq = state.wake_seq;
+        }
         if state.roster_version != self.state.roster_version {
             self.roster = match txn.get(StateTable::Registers, roster_key()).await? {
                 Some(bytes) => decode(&bytes)?,
@@ -1917,6 +1948,7 @@ where
             noticed_through: 0,
             changes: None,
             last_at: None,
+            wake_seq: None,
         });
         let mut roster = match txn.get(StateTable::Registers, roster_key()).await? {
             Some(bytes) => decode::<Roster>(&bytes)?,
@@ -2234,6 +2266,9 @@ where
             crate::posts::sequenced(&mut txn, message, body).await?;
         }
         next.next_seq = Seq(acceptance.seq.0 + 1);
+        if pending_wakes.is_some() {
+            next.wake_seq = Some(acceptance.seq);
+        }
         if header.op_class == OpClass::Control
             && self.guest(caller.principal).is_none()
             && self.policy.may_change_authority(caller.principal)
@@ -2310,7 +2345,7 @@ where
             return Err(error.into());
         }
         if let Some(pending) = pending_wakes {
-            self.install_wakes(pending);
+            self.install_wakes(acceptance.seq, pending);
         }
         if let Some((sender, denial)) = exhaustion {
             self.shared.hub.send(sender, &Frame::wrap(0, &denial)?);
@@ -3154,7 +3189,8 @@ where
             .map_err(BrokerError::from)
     }
 
-    fn install_wakes(&mut self, pending: PendingWakes) {
+    fn install_wakes(&mut self, seq: Seq, pending: PendingWakes) {
+        self.cached_wake_seq = Some(seq);
         self.budgets = pending.budgets;
         self.coalescer = pending.coalescer;
         self.cycles = pending.cycles;
@@ -3173,10 +3209,10 @@ where
                 .map(|bytes| decode::<Acceptance>(&bytes))
                 .transpose()?;
             let committed = stored.as_ref() == Some(expected);
-            if let Some((_, _, pending)) = self.unresolved.take()
+            if let Some((_, acceptance, pending)) = self.unresolved.take()
                 && committed
             {
-                self.install_wakes(pending);
+                self.install_wakes(acceptance.seq, pending);
                 // Cursor delivery uses only committed records, and skips items
                 // already delivered to a live session.
                 let _ = self.fanout.send(Fanout::CatchUp).await;

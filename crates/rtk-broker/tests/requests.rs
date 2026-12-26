@@ -41,6 +41,7 @@ on_both! {
     floor_changes_are_authorized_and_no_ops_keep_the_generation => floor_changes;
     an_editor_of_named_roles_realigns_enforced_rights_and_nothing_else => realigned_rights;
     a_lapsed_or_given_up_claim_authorizes_no_attempt => lapsed_claims;
+    same_lease_actors_share_the_last_wake_token => shared_wake_budget;
     wake_grants_never_exceed_the_request_and_are_signed_apart => wakes;
     an_interrupt_needs_its_own_right => interrupts;
     recipients_consent_filters_bound_wakes_and_dispatch => consent_filters;
@@ -1211,6 +1212,63 @@ async fn quiet_hours(env: Env) {
     );
     owner.close().await;
     broker.stop().await;
+}
+
+/// §11.2 and the sequencer fence. Both actors are live before either spends
+/// a token. Space the sends beyond coalescing so it cannot hide a double grant.
+async fn shared_wake_budget(env: Env) {
+    let clock = Arc::new(rtk_env::ManualClock::new(now()));
+    let start = || Start {
+        clock: Some(clock.clone()),
+        limits: Limits {
+            wake_sender_budget: 1,
+            wake_recipient_budget: 1,
+            wake_budget_window_ms: 5_000,
+            wake_window_ms: 1000,
+            ..Limits::default()
+        },
+        ..Start::default()
+    };
+    let a = env.start(start()).await;
+    let stores = Stores {
+        state: "other-state".into(),
+        ..Stores::main(&env)
+    };
+    let b = env.start_with(&stores, env.seed, start(), None).await;
+    let owner = env.org.identity();
+    let agent = env.org.identity();
+    let mut first = Client::connect(a.addr, &env.ca, &owner).await;
+    let mut second = Client::connect(b.addr, &env.ca, &owner).await;
+    let mut recipient = Client::connect(a.addr, &env.ca, &agent).await;
+    let (space, _) = space_with(&mut first, &mut [&mut recipient]).await;
+    send_text(&mut second, space, 1, b"load second actor").await;
+
+    let wake = Spec::text().wake(WakeLevel::Normal, [agent.principal]);
+    // Reverse the winner in the next budget window to exercise both caches.
+    for (via_first, elapsed_ms, granted) in [
+        (true, 0, true),
+        (false, 1001, false),
+        (true, 1001, false),
+        (false, 5_001, true),
+        (true, 1001, false),
+    ] {
+        clock.advance(DurationMs::from_millis(elapsed_ms));
+        let client = if via_first { &mut first } else { &mut second };
+        let accepted: SendAccepted =
+            open_or_refusal(&send(client, space, &wake, b"wake").await).unwrap();
+        assert!(!accepted.deduplicated);
+        assert_eq!(
+            accepted.wake,
+            (!granted).then_some(Outcome::WakeDowngraded {
+                reason: Some(WakeReason::RateLimit),
+            })
+        );
+    }
+    first.close().await;
+    second.close().await;
+    recipient.close().await;
+    a.stop().await;
+    b.stop().await;
 }
 
 /// Two brokers on the same stores: the one that grants a space's wakes goes by the quiet hours and
