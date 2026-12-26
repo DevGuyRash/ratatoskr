@@ -9,6 +9,7 @@ use tokio::sync::oneshot;
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 on_both! {
+    notice_sweep_finishes_while_the_head_keeps_moving => moving_head;
     unavailable_standing_forces_cursor_recovery_on_poll => unavailable_standing;
     disconnect_before_subscription_reply_releases_the_actor => cancel_subscribe;
     removal_and_rejoin_do_not_double_count_a_session => rejoin;
@@ -216,6 +217,46 @@ async fn unavailable_standing(env: Env) {
     .unwrap();
     let expected: Vec<_> = (added + 1..=added + 10).collect();
     assert_seqs(&got, &broker.key, &expected);
+    sender.close().await;
+    broker.stop().await;
+}
+
+async fn moving_head(env: Env) {
+    let _guard = SERIAL.lock().await;
+    let mut options = Start::default();
+    options.limits.catch_up_page = 1;
+    let broker = env.start(options).await;
+    let mut sender = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut reader = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let space = create_space(&mut sender).await;
+    let added = add_members(&mut sender, space, 0, &[&reader.id]).await;
+    send_text(&mut sender, space, 1, b"first").await;
+    let page = "broker.before_catch_up_page";
+    let (start, scan) = hold(page);
+    resume(&mut reader, space, added).await;
+    entered(start).await;
+    // A new row exists before each read, including the first notice page.
+    send_text(&mut sender, space, 1, b"second").await;
+    let (next, contents) = hold(page);
+    scan.send(()).unwrap();
+    entered(next).await;
+    send_text(&mut sender, space, 1, b"third").await;
+    let (tail, finish) = hold(page);
+    contents.send(()).unwrap();
+    entered(tail).await;
+    send_text(&mut sender, space, 1, b"fourth").await;
+    assert_seqs(
+        &items(&mut reader, 1, WAIT).await,
+        &broker.key,
+        &[added + 1],
+    );
+    finish.send(()).unwrap();
+    assert_seqs(
+        &items(&mut reader, 3, WAIT).await,
+        &broker.key,
+        &[added + 2, added + 3, added + 4],
+    );
+    reader.close().await;
     sender.close().await;
     broker.stop().await;
 }

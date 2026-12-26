@@ -1344,7 +1344,7 @@ enum CatchUp {
     /// Live: deliver items from the fan-out.
     Live,
     /// First pass: authority notices in the range, from `from`.
-    Notices { from: Seq },
+    Notices { from: Seq, through: Option<Seq> },
     /// Second pass: everything else in the range, from `from`; notices up to `noticed` were sent
     /// in the first pass.
     Items { from: Seq, noticed: Seq },
@@ -1380,6 +1380,7 @@ struct Ready {
 const PAGE_READS: usize = 2;
 
 struct Page {
+    through: Seq,
     frames: Vec<Ready>,
     last: Option<Seq>,
     removed_at: Option<Seq>,
@@ -1465,7 +1466,10 @@ impl Outbox {
                 recipient: subscribed.recipient,
                 delivered: start,
                 subscriber: Some(subscriber),
-                catch_up: CatchUp::Notices { from: after(start) },
+                catch_up: CatchUp::Notices {
+                    from: after(start),
+                    through: None,
+                },
                 burns: subscribed.burns,
             },
         );
@@ -1505,9 +1509,9 @@ impl Outbox {
                     .then(|| item.frame_for(sub.recipient, self.joins))
                 else {
                     // A gap or unusable frame: read it from the store, live delivery resumes after.
-                    sub.catch_up = CatchUp::Items {
+                    sub.catch_up = CatchUp::Notices {
                         from: after(sub.delivered),
-                        noticed: sub.delivered,
+                        through: None,
                     };
                     return;
                 };
@@ -1645,10 +1649,13 @@ impl Outbox {
             let from = match sub.catch_up {
                 CatchUp::Live => {
                     let from = after(sub.delivered);
-                    sub.catch_up = CatchUp::Notices { from };
+                    sub.catch_up = CatchUp::Notices {
+                        from,
+                        through: None,
+                    };
                     from
                 }
-                CatchUp::Notices { from } | CatchUp::Items { from, .. } => from,
+                CatchUp::Notices { from, .. } | CatchUp::Items { from, .. } => from,
                 CatchUp::Tail => after(sub.delivered),
             };
             let phase = sub.catch_up;
@@ -1688,12 +1695,25 @@ impl Outbox {
         J: JournalStore + Clone + 'static,
     {
         let page = shared.limits.catch_up_page;
+        // Both passes cover the same finite prefix. A busy writer cannot
+        // keep advancing the goal of the notice sweep (§15.2).
+        let through = match phase {
+            CatchUp::Notices { through: None, .. } => {
+                log_head(&shared.journals.primary, space).await?
+            }
+            CatchUp::Notices {
+                through: Some(end), ..
+            }
+            | CatchUp::Items { noticed: end, .. } => end,
+            CatchUp::Tail | CatchUp::Live => Seq(u64::MAX),
+        };
         rtk_env::failpoints::rendezvous("broker.before_catch_up_page").await;
-        let items = shared
+        let mut items = shared
             .journals
             .primary
             .read_space_from(space, from, page)
             .await?;
+        items.retain(|item| item.seq <= through);
         let mut records = Vec::with_capacity(items.len());
         for item in &items {
             records.push((
@@ -1709,8 +1729,9 @@ impl Outbox {
                 let authority = matches!(&record, LogRecord::Notice(n) if n.notice.is_authority());
                 let take = match phase {
                     CatchUp::Notices { .. } => authority,
-                    CatchUp::Items { noticed, .. } => !(authority && seq <= noticed),
-                    CatchUp::Tail | CatchUp::Live => true,
+                    CatchUp::Items { .. } => !authority,
+                    // A nonempty tail starts another two-pass interval.
+                    CatchUp::Tail | CatchUp::Live => false,
                 };
                 let class = classify(&record, seq, recipient).negotiated(joins);
                 (take && class != ViewClass::Skip).then_some((seq, generation, record, class))
@@ -1745,6 +1766,7 @@ impl Outbox {
             .await?
         };
         Ok(Page {
+            through,
             frames,
             last,
             removed_at,
@@ -1772,6 +1794,7 @@ impl Outbox {
         };
         let (space, _) = self.reading.remove(i);
         let Page {
+            through,
             frames,
             last,
             removed_at,
@@ -1781,32 +1804,41 @@ impl Outbox {
         };
         self.ready.extend(frames);
         match (sub.catch_up, last) {
-            (CatchUp::Notices { .. }, Some(last)) => {
-                sub.catch_up = CatchUp::Notices { from: after(last) };
-            }
-            (CatchUp::Notices { from }, None) => {
-                sub.catch_up = CatchUp::Items {
-                    from: after(sub.delivered),
-                    noticed: Seq(from.0.saturating_sub(1)),
+            (CatchUp::Notices { .. }, Some(last)) if last < through => {
+                sub.catch_up = CatchUp::Notices {
+                    from: after(last),
+                    through: Some(through),
                 };
             }
-            (CatchUp::Items { noticed, .. }, Some(last)) => {
+            (CatchUp::Notices { .. }, _) => {
+                sub.catch_up = CatchUp::Items {
+                    from: after(sub.delivered),
+                    noticed: through,
+                };
+            }
+            (CatchUp::Items { .. }, Some(last)) if last < through => {
                 sub.delivered = sub.delivered.max(last);
                 sub.catch_up = CatchUp::Items {
                     from: after(last),
-                    noticed,
+                    noticed: through,
                 };
             }
-            (CatchUp::Items { .. }, None) => {
-                // Caught up: re-arm the live fan-out, then read once more to the head so an item
-                // committed before re-arming is not missed.
+            (CatchUp::Items { .. }, _) => {
+                sub.delivered = sub.delivered.max(through);
+                // Re-arm before looking for commits beyond this interval.
                 if let Some(subscriber) = &sub.subscriber {
                     subscriber.lagged.store(false, Ordering::Release);
                 }
                 sub.catch_up = CatchUp::Tail;
             }
-            (CatchUp::Tail, Some(last)) => {
-                sub.delivered = sub.delivered.max(last);
+            (CatchUp::Tail, Some(_)) => {
+                if let Some(subscriber) = &sub.subscriber {
+                    subscriber.lagged.store(true, Ordering::Release);
+                }
+                sub.catch_up = CatchUp::Notices {
+                    from: after(sub.delivered),
+                    through: None,
+                };
             }
             (CatchUp::Tail, None) | (CatchUp::Live, _) => {
                 sub.catch_up = CatchUp::Live;
@@ -4355,6 +4387,15 @@ where
     })
 }
 
+async fn log_head(primary: &impl PrimaryStore, space: SpaceId) -> BrokerResult<Seq> {
+    let state = primary
+        .read_register(space, crate::journal::space_state_key())
+        .await?
+        .ok_or_else(BrokerError::not_found)?;
+    let state: crate::journal::SpaceState = wire::decode(&state)?;
+    Ok(Seq(state.next_seq.0.saturating_sub(1)))
+}
+
 /// Read a space by cursor (§5): allowed even when the broker is fail-closed (§19).
 async fn cursor_read<P, J>(
     shared: &Arc<Shared<P, J>>,
@@ -4378,14 +4419,7 @@ where
     // can then advance the answer only if this page actually read it.
     // Burned rows can be absent, and a restored broker must still be
     // able to report a head behind the reader's cursor (§4.6, §19).
-    let state = shared
-        .journals
-        .primary
-        .read_register(read.space, crate::journal::space_state_key())
-        .await?
-        .ok_or_else(BrokerError::not_found)?;
-    let state: crate::journal::SpaceState = wire::decode(&state)?;
-    let end = Seq(state.next_seq.0.saturating_sub(1));
+    let end = log_head(&shared.journals.primary, read.space).await?;
     // A zero-item read asks only for the authorized high-water mark (§21.5).
     // It must never send a delivery into the caller's ordinary receive loop.
     let items = if read.max == 0 {
