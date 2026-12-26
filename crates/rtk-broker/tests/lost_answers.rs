@@ -172,3 +172,41 @@ async fn a_session_that_is_closed_does_not_say_what_became_of_a_message() {
     first_answer(&env, &broker, &id, request, space).await;
     broker.stop().await;
 }
+
+/// A space actor loses the reply after creating the space. Reconcile by reading
+/// its authorized head without issuing another create.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_creation_reply_is_unknown_and_the_space_exists() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let broker = env.start(Start::default()).await;
+    let id = env.org.identity();
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = SpaceId::from_bytes(random16());
+    let point = "broker.before_create_reply";
+    failpoints::set(point, Action::Error);
+    let answer = client
+        .call(&rtk_broker::wire::SpaceCreate {
+            space,
+            epoch: 0,
+            policy: rtk_broker::SpacePolicy::new_private(id.principal),
+        })
+        .await;
+    failpoints::remove(point);
+    assert_eq!(refused(&answer), UNKNOWN);
+    let head = client
+        .call(&rtk_proto::CursorRead {
+            space,
+            after: rtk_types::Seq(0),
+            max: 0,
+        })
+        .await;
+    assert_eq!(
+        open_or_refusal::<rtk_proto::CursorEnd>(&head)
+            .unwrap()
+            .space,
+        space
+    );
+    client.close().await;
+    broker.stop().await;
+}

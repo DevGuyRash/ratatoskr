@@ -1293,7 +1293,9 @@ where
             } => {
                 let result = self.create(caller, create).await;
                 let result = self.fenced(result).await;
-                let _ = reply.send(result);
+                if rtk_env::failpoint!("broker.before_create_reply").is_ok() {
+                    let _ = reply.send(result);
+                }
             }
             Command::Send {
                 caller,

@@ -1938,12 +1938,32 @@ where
     B: FnOnce(oneshot::Sender<BrokerResult<T>>) -> Command,
 {
     let (reply, response) = oneshot::channel();
-    let submitted = space.submit(build(reply), shared_retry);
+    let command = build(reply);
+    // A closed mailbox proves non-delivery. Once admitted, only a query
+    // can safely treat the actor's disappearance as unavailability.
+    let inner = match &command {
+        Command::Session { command, .. } => command.as_ref(),
+        other => other,
+    };
+    let query = matches!(
+        inner,
+        Command::Member { .. }
+            | Command::Rights { .. }
+            | Command::Reading { .. }
+            | Command::Readmitters { .. }
+            | Command::BridgeHandoffs { .. }
+            | Command::JoinCard { .. }
+    );
+    let submitted = space.submit(command, shared_retry);
     async move {
         submitted?;
-        response
-            .await
-            .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
+        response.await.map_err(|_| {
+            if query {
+                BrokerError::refused(Outcome::TargetUnavailable)
+            } else {
+                unanswered()
+            }
+        })?
     }
 }
 
@@ -3247,6 +3267,11 @@ where
                             return Err(BrokerError::refused(Outcome::CapabilityAbsent));
                         }
                     }
+                    let interrupted_service = if only_asks(&cap, &op) {
+                        BrokerError::refused(Outcome::TargetUnavailable)
+                    } else {
+                        unanswered()
+                    };
                     let handled = service.handle(ServiceRequest {
                         caller,
                         selection,
@@ -3257,7 +3282,7 @@ where
                     tokio::select! {
                         frames = handled => Ok(frames),
                         () = shared.cancel.cancelled() => {
-                            Err(BrokerError::refused(Outcome::TargetUnavailable))
+                            Err(interrupted_service)
                         }
                     }
                 }
