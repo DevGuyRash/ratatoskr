@@ -1463,6 +1463,25 @@ async fn verified_burn_after_authority_change(retire_sender: bool, pre_upgrade: 
         a.synchronize_burns().await.unwrap();
         // The log may still bring what gave her the right, so the message is hidden for now.
         assert!(alice.endpoint.body(targets[1]).await.is_err());
+        // An outbound worker needs to distinguish this pause from a permanent refusal.
+        assert_eq!(
+            alice
+                .endpoint
+                .message_facts(targets[1])
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyInputStale
+        );
+        assert_eq!(
+            alice
+                .endpoint
+                .bridge_message(targets[1])
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyInputStale
+        );
         let info = alice.endpoint.space_info(space).await.unwrap();
         assert_eq!(info.state, rtk_sdk::SpaceState::Active);
         // Once the log is past the burn, nothing authorized it. (The other case has put a notice at
@@ -1479,6 +1498,15 @@ async fn verified_burn_after_authority_change(retire_sender: bool, pre_upgrade: 
                     == rtk_sdk::SpaceState::Contradicted
             })
             .await;
+            assert_eq!(
+                alice
+                    .endpoint
+                    .bridge_message(targets[1])
+                    .await
+                    .unwrap_err()
+                    .outcome(),
+                Outcome::PolicyInputStale
+            );
         }
         assert_eq!(
             alice.endpoint.erasure(targets[1]).await.unwrap(),
