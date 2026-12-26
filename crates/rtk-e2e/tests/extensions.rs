@@ -1,6 +1,12 @@
 //! WASM extensions through the shipped daemon and broker (PRD §16, §24 T9).
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod support;
+#[path = "../../rtk-broker/tests/common/mod.rs"]
+mod common;
+#[path = "support/provisioned.rs"]
+mod provisioned;
+#[path = "support/succession.rs"]
+mod succession;
 use rtk_api::{dto::*, ops};
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_types::{
@@ -3172,6 +3178,88 @@ async fn an_e2_effect_cut_off_by_a_crash_is_settled_by_its_key_and_not_sent_agai
     assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
     assert_eq!(k.result(request, status, br#"{"outcome":1}"#).await, result);
     let counts = k.fake.counts();
+    assert_eq!((counts.requests, counts.performed), (1, 1));
+}
+
+/// Lose the daemon after the keyed effect and lose its sequencer before
+/// any lookup. The question and the eventual result need the new route.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interrupted_extension_is_settled_only_once_after_succession() {
+    use std::{fs, time::Duration};
+    use succession::{approve, done, group, replacement_config};
+    let env = common::Env::new(common::Backend::Sqlite).await.unwrap();
+    let (mut people, mut old, remote) = provisioned::moderated_team(&env, &["", ""], 0).await;
+    let mut daemon = people.remove(0);
+    let key = provisioned::device_key(&mut daemon).await;
+    let fake = rtk_testkit::ExternalFake::start(&env.ca, KEEPS_KEYS).await;
+    let url = fake.effect_url();
+    let origin = origin_of(&url);
+    let mut budgets = Budgets::default();
+    budgets.invocation.wall_clock = DurationMs::from_secs(15);
+    provision_with_network(
+        daemon.state.path(),
+        vec![e2_module(&url, &fake.outcome_url(""), DurationMs::from_days(30))],
+        budgets,
+        rtkd_core::extension::NetworkProvision {
+            ca: vec![env.ca.cert_der().to_vec()],
+            internal: vec![(origin.clone(), vec!["127.0.0.1".parse().unwrap()])],
+        },
+    );
+    daemon.restart().await;
+    let owner = succession::up(&daemon, &remote).await;
+    let space = group(&daemon).await;
+    let name = space.to_string();
+    let e = Endpoint {
+        thread: main_thread(&daemon, space).await,
+        space,
+        principal: owner.principal,
+        daemon,
+    };
+    e.authorize(&["test:run", "ext:install", "ext:grant:network", "ext:grant:output"]).await;
+    let installation = e.install_namespace("test.net").await;
+    let mut k = Keyed { e, installation, fake, origin };
+    let (state, config, _) = replacement_config(&env, &remote);
+    let path = config.to_str().unwrap();
+    let (_, candidate) = k.e.daemon.cli(&["operator", "succession", "--config", path], None).await;
+    let broker = candidate["broker"].as_str().unwrap();
+    // The group has one administrator. Naming the operator does not give
+    // the operator that administrator's vote.
+    done(&k.e.daemon, &["space", "successors", &name, "--name", broker]).await;
+    k.fake.queue(rtk_testkit::Disposition::DelayAfter(Duration::from_secs(25)));
+    let (request, grants) = k.e.network_call(&k.installation, &k.origin, 10).await;
+    {
+        let call = k.e.invoke(request, grants);
+        tokio::pin!(call);
+        tokio::select! {
+            reply = &mut call => panic!("the call was still open: {reply:?}"),
+            () = async {
+                tokio::time::timeout(Duration::from_secs(30), k.fake.wait_for_performed(1)).await.unwrap();
+                k.e.daemon.process.as_ref().unwrap().signal(nix::sys::signal::Signal::SIGKILL);
+            } => {}
+        }
+    }
+    assert!(!k.e.daemon.process.as_mut().unwrap().wait().await.success());
+    old.signal(nix::sys::signal::Signal::SIGKILL);
+    assert!(!old.wait().await.success());
+    drop(old);
+    fs::remove_file(state.join("broker.seed")).unwrap();
+    k.e.daemon.restart().await;
+    let (_, offer) = k.e.daemon.cli(&["operator", "succession", "--config", path, "--space", &name], None).await;
+    let file = env.path("offer.json");
+    fs::write(&file, serde_json::to_vec(&offer).unwrap()).unwrap();
+    let ballot = approve(&k.e.daemon, &key, owner.device, &name, file.to_str().unwrap(), &offer).await;
+    assert_eq!(k.fake.counts().lookups, 0);
+    let vote = env.path("vote.json");
+    fs::write(&vote, serde_json::to_vec(&ballot).unwrap()).unwrap();
+    let (_, installed) = k.e.daemon.cli(&["operator", "succession", "--config", path, "--vote", vote.to_str().unwrap()], None).await;
+    assert_eq!(installed["installed"], true, "{installed}");
+    let (_replacement, _, _) = support::Process::broker(&config, &env.path("captures"), None, false).await;
+    let status = rtk_proto::ResultStatus::Completed;
+    let result = k.result(request, status.clone(), br#"{"outcome":1}"#).await;
+    k.e.daemon.restart().await;
+    assert_eq!(k.result(request, status, br#"{"outcome":1}"#).await, result);
+    let counts = k.fake.counts();
+    assert!(counts.lookups > 0);
     assert_eq!((counts.requests, counts.performed), (1, 1));
 }
 
