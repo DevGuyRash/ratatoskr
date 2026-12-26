@@ -207,3 +207,24 @@ pub async fn appointment(
         "guidance":guidance
     }))
 }
+
+/// Recover a lost reply by repeating the original operator command.
+pub async fn open(config: &Path, encoded: &str) -> Result<serde_json::Value> {
+    let config = BrokerConfig::load(config).map_err(refusal)?;
+    let invalid =
+        || Error::malformed("Ask the organizer for the opening step of rtk space recover.");
+    let bytes = BASE64.decode(encoded.as_bytes()).map_err(|_| invalid())?;
+    let opening = rtk_codec::from_slice(&bytes).map_err(|_| invalid())?;
+    let receipt = rtk_broker::open_successor(&config,opening).await.map_err(|e| match e.outcome() {
+        Outcome::PolicyDenied=>Error::refused(e.outcome(),"Save every person's agreement with --agreements first. Use the organizer's opening for that exact appointment."),
+        Outcome::CasConflict=>Error::refused(e.outcome(),"This destination or a different opening is already recorded. Use the original opening. Never replace an existing space."),
+        Outcome::Fenced|Outcome::JournalUnavailable=>Error::refused(e.outcome(),"Keep the original server stopped. Check the primary and both journals. Repeat --open with the same file to resume the switch. If the original records changed before retirement, inspect them again."),
+        _=>refusal(e),
+    })?;
+    Ok(serde_json::json!({
+        "source":receipt.statement.opening.statement.source,
+        "space":receipt.statement.destination,"generation":receipt.statement.generation,
+        "receipt":BASE64.encode(&rtk_codec::to_vec(&receipt).map_err(|_|invalid())?),
+        "guidance":"The old space is closed for writing. Run the appointed server with this configuration and give this receipt to the agreed members. Keep the original journals for unresolved work."
+    }))
+}

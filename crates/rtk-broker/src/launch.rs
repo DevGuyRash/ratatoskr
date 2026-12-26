@@ -385,6 +385,7 @@ enum Job {
     },
     Inspect(rtk_types::SpaceId, Option<Box<fresh::Assembly>>),
     Install(crate::succession::Appointment),
+    Open(Box<rtk_proto::Signed<fresh::Opening>>),
 }
 enum Opened {
     Service(Box<Launched>),
@@ -394,6 +395,7 @@ enum Opened {
     ),
     Certified(Box<crate::succession::fresh::Inspection>),
     Installed,
+    Receipt(Box<rtk_proto::Signed<fresh::Receipt>>),
 }
 
 async fn offline(config: &BrokerConfig, job: Job) -> BrokerResult<Opened> {
@@ -470,6 +472,18 @@ async fn inspect_assembly(
     match offline(config, Job::Inspect(space, Some(Box::new(assembly)))).await? {
         Opened::Certified(plan) => Ok(*plan),
         _ => Err(BrokerError::Failed("expected verified appointment")),
+    }
+}
+
+/// Open the certified successor and close its source. Retry with exactly
+/// the same organizer statement after an interruption.
+pub async fn open_successor(
+    config: &BrokerConfig,
+    opening: rtk_proto::Signed<fresh::Opening>,
+) -> BrokerResult<rtk_proto::Signed<fresh::Receipt>> {
+    match offline(config, Job::Open(Box::new(opening))).await? {
+        Opened::Receipt(receipt) => Ok(*receipt),
+        _ => Err(BrokerError::Failed("expected successor receipt")),
     }
 }
 
@@ -816,6 +830,22 @@ where
                 .submit(move || rtk_proto::Signed::sign(offer, keys.signing()))?
                 .await??;
             Ok(Opened::Offer(Box::new(signed), destination))
+        }
+        Job::Open(opening) => {
+            let path = config
+                .signing_directory()
+                .join(format!("members-{}.rce", opening.statement.source));
+            let receipt = crate::succession::switch::open(
+                &journals,
+                &keys,
+                &SystemClock,
+                &mut audit,
+                &blobs,
+                &path,
+                *opening,
+            )
+            .await?;
+            Ok(Opened::Receipt(Box::new(receipt)))
         }
         Job::Install(decision) => {
             let leases = Leases::single(keys.broker_id());

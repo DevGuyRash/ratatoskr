@@ -66,6 +66,7 @@ pub struct Comparison {
 /// The MLS checkpoint is calculated independently by each voter at through.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Plan {
+    pub organizer: PrincipalId,
     pub previous: BrokerId,
     pub destination: SpaceId,
     pub statement: SuccessionStatement,
@@ -80,6 +81,7 @@ pub struct Plan {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Ballot {
+    pub organizer: PrincipalId,
     pub members: BTreeSet<PrincipalId>,
     pub report: Signed<History>,
     pub vote: SuccessionVote,
@@ -280,6 +282,7 @@ impl Proposal {
         if ballots.iter().any(|b| {
             b.vote.device != b.report.statement.device
                 || b.checkpoint != checkpoint
+                || b.organizer != first.organizer
                 || b.rules != first.rules
                 || b.members != first.members
         }) {
@@ -293,7 +296,7 @@ impl Proposal {
             devices,
             checkpoint,
             Some(first.members.clone()),
-            first.rules,
+            (first.rules, first.organizer),
         )?;
         let decision = Appointment {
             continuity: None,
@@ -313,10 +316,11 @@ impl Comparison {
         devices: &Devices,
         checkpoint: [u8; 32],
         members: Option<BTreeSet<PrincipalId>>,
-        rules: [u8; 32],
+        terms: ([u8; 32], PrincipalId),
     ) -> BrokerResult<Plan> {
+        let (rules, organizer) = terms;
         let members = members.unwrap_or_else(|| self.members.clone());
-        if members.is_empty()
+        if !members.contains(&organizer)
             || !members.is_subset(&self.members)
             || (policy.lock != rtk_identity::MembershipLock::None && members != self.members)
         {
@@ -325,7 +329,7 @@ impl Comparison {
         let mut statement = proposal.statement(policy, devices)?;
         let binding = tagged_digest(
             "ratatoskr.succession.fresh/1",
-            &(&statement, self, checkpoint, &members, rules),
+            &(&statement, self, checkpoint, &members, terms),
         )?;
         let mut id = [0; 16];
         id.copy_from_slice(&binding[..16]);
@@ -339,6 +343,7 @@ impl Comparison {
             &(binding, destination),
         )?;
         Ok(Plan {
+            organizer,
             previous: proposal.previous,
             destination,
             statement,
@@ -607,4 +612,56 @@ pub(crate) fn accepted(
         return Err(fenced());
     }
     Ok(Some(signed.statement))
+}
+
+/// Only the consenting organizer can bind the agreed destination to the
+/// new public policy commitment and main thread. No MLS secret is exported.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Opening {
+    pub source: SpaceId,
+    pub agreement: [u8; 32],
+    pub device: DeviceId,
+    pub binding: [u8; 32],
+}
+impl Statement for Opening {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.succession.opening/1", KeyClass::Device)
+    }
+}
+
+/// Returned only after the old scope is fenced and the new roster committed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Receipt {
+    pub opening: Signed<Opening>,
+    pub destination: SpaceId,
+    pub generation: rtk_types::Generation,
+    pub at: Timestamp,
+}
+impl Statement for Receipt {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.succession.opened/1", KeyClass::Broker)
+    }
+}
+
+impl Plan {
+    /// Keep the old header ceilings without giving the organizer the
+    /// broker's ordinary space-creation privileges. Outstanding reservations
+    /// still count in the original journal, so no slice is reissued.
+    pub fn initial_header(&self, old: &SpacePolicy) -> BrokerResult<SpacePolicy> {
+        let mut header = old.clone();
+        header.generation = rtk_types::Generation(1);
+        header.succession = None;
+        header.card = None;
+        header.awaiting_card = false;
+        header.visibility = rtk_types::Discoverability::Private;
+        header.join_mode = rtk_proto::JoinMode::InviteOnly;
+        for slice in header.budgets.values_mut() {
+            slice.ceiling = 0;
+        }
+        for p in &self.left_out {
+            header.assignments.insert(*p, BTreeSet::new());
+        }
+        header.validate(self.destination)?;
+        Ok(header)
+    }
 }

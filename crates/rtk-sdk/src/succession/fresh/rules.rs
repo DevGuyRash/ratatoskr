@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(serde::Serialize)]
 pub(super) struct Rules {
+    pub organizer: PrincipalId,
     pub base: SpacePolicy,
     pub group: rtk_mls::GroupPolicy,
     pub roles: BTreeMap<String, RoleEdit>,
@@ -104,7 +105,13 @@ pub(super) fn derive(
     if !members.is_disjoint(&barred) {
         return Err(HistoryGap::RevokedMember.into());
     }
+    let organizer = std::iter::once(old.creator)
+        .chain(members.iter().copied())
+        .find(|p| members.contains(p) && old.exercises(*p, "invite", ctx.now))
+        .or_else(|| members.first().copied())
+        .ok_or(Outcome::NotAdmitted)?;
     Ok(Rules {
+        organizer,
         barred,
         andons: crate::andon::held(ctx.tx, source)?,
         base,

@@ -64,7 +64,7 @@ pub(crate) fn key_at(ctx: &Ctx<'_>, space: SpaceId, seq: rtk_types::Seq) -> Resu
     let moves = crate::succession::moves(ctx.tx, space)?;
     let current = match moves.last() {
         Some(m) => m.successor,
-        None => crate::pair_service::original(ctx.tx, space)?
+        None => crate::succession::current(ctx.tx, space)?
             .unwrap_or(partner(ctx.tx, space)?.map_or(ctx.inner.trust.broker, |p| p.key)),
     };
     Ok(rtk_retention::integrity::annotation_key(

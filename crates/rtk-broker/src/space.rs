@@ -1044,6 +1044,22 @@ where
         if shared.appointed.is_some_and(|only| only != space) {
             return Err(BrokerError::refused(Outcome::Fenced));
         }
+        if shared
+            .journals
+            .primary
+            .read_register(space, crate::succession::switch::cut_key())
+            .await?
+            .is_some()
+            || (shared.appointed != Some(space)
+                && shared
+                    .journals
+                    .primary
+                    .read_register(space, crate::succession::switch::origin_key())
+                    .await?
+                    .is_some())
+        {
+            return Err(BrokerError::refused(Outcome::Fenced));
+        }
         let policy = shared
             .journals
             .authority_state(Scope::Space(space), policy_key())

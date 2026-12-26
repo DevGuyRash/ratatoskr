@@ -40,7 +40,10 @@ pub(crate) fn moves(tx: &Tx<'_>, space: SpaceId) -> Result<Vec<Move>> {
 pub(crate) fn current(tx: &Tx<'_>, space: SpaceId) -> Result<Option<VerifyingKey>> {
     match moves(tx, space)?.last() {
         Some(entry) => Ok(Some(entry.successor)),
-        None => crate::pair_service::original(tx, space),
+        None => match fresh::live(tx, space)? {
+            Some(active) => Ok(Some(active.key)),
+            None => crate::pair_service::original(tx, space),
+        },
     }
 }
 
@@ -326,6 +329,10 @@ impl Endpoint {
                     routes.insert(p.space);
                 }
             }
+            for (_, active) in ctx.tx.scan::<fresh::Active>(fresh::ACTIVE, &[])? {
+                routes.remove(&active.plan.statement.space);
+                routes.insert(active.plan.destination);
+            }
             routes.extend(crate::pair_service::space(ctx.tx)?);
             Ok(routes.into_iter().collect())
         })
@@ -488,6 +495,9 @@ impl Endpoint {
 /// Maintenance may prepare new work only for an installed route. The
 /// candidate connection exists earlier, while it verifies installation.
 pub(crate) fn maintains(tx: &Tx<'_>, only: Option<SpaceId>, space: SpaceId) -> Result<bool> {
+    if tx.exists(fresh::RETIRED, space.as_bytes())? {
+        return Ok(false);
+    }
     Ok(match only {
         Some(named) if named != space => false,
         _ => only.is_some() == current(tx, space)?.is_some(),
@@ -505,6 +515,10 @@ impl Route {
     pub fn load(ctx: &Ctx<'_>, space: Option<SpaceId>) -> Result<(Self, VerifyingKey)> {
         let mut moved = std::collections::BTreeSet::new();
         moved.extend(crate::pair_service::space(ctx.tx)?);
+        for (_, active) in ctx.tx.scan::<fresh::Active>(fresh::ACTIVE, &[])? {
+            moved.insert(active.plan.statement.space);
+            moved.insert(active.plan.destination);
+        }
         for (id, _) in ctx.tx.scan::<Vec<Move>>(MOVES, &[])? {
             moved.insert(SpaceId::from_bytes(crate::store::exact(
                 &id,
@@ -565,6 +579,9 @@ fn route_key(tx: &Tx<'_>, proposal: &Proposal) -> Result<Option<VerifyingKey>> {
 }
 
 pub(crate) fn candidate(tx: &Tx<'_>, space: SpaceId) -> Result<VerifyingKey> {
+    if tx.exists(fresh::RETIRED, space.as_bytes())? {
+        return Err(Outcome::Fenced.into());
+    }
     if let Some(p) = tx.get::<Proposal>(APPROVED, space.as_bytes())? {
         return route_key(tx, &p)?.ok_or(Outcome::Fenced.into());
     }

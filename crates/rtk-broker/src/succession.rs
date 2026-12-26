@@ -3,6 +3,7 @@
 //! See docs/notes/succession.md for the trust boundary and unsupported recovery cases.
 
 pub mod fresh;
+pub(crate) mod switch;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -710,6 +711,7 @@ enum Phase<'a> {
     Inspect,
     Install(&'a Appointment),
     Resume(&'a Appointment),
+    Reopen(&'a Appointment),
 }
 
 async fn checkpoint<P: JournalApplier, J: JournalStore>(
@@ -722,7 +724,7 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
     phase: Phase<'_>,
 ) -> BrokerResult<(Proposal, Source)> {
     let pending = match phase {
-        Phase::Resume(appointment) => Some(appointment),
+        Phase::Resume(appointment) | Phase::Reopen(appointment) => Some(appointment),
         _ => None,
     };
     let scope = Scope::Space(space);
@@ -917,6 +919,7 @@ async fn check_companions<
 >(
     journals: &Journals<P, J>,
     target: SpaceId,
+    destination: Option<SpaceId>,
 ) -> BrokerResult<()> {
     let dedicated = journals
         .authority_state(Scope::Space(target), policy_key())
@@ -928,6 +931,7 @@ async fn check_companions<
     for scope in journals.authority.scopes().await? {
         if let Scope::Space(id) = scope
             && id != target
+            && Some(id) != destination
         {
             let policy: SpacePolicy = decode(
                 &journals
@@ -955,7 +959,10 @@ pub(crate) async fn inspect<
     blobs: &crate::blob::BlobStore,
     certificate: Option<&fresh::Certificate>,
 ) -> BrokerResult<(Offer, SpacePolicy, Devices, fresh::Signers)> {
-    check_companions(journals, space).await?;
+    if switch::held(&journals.primary, space).await?.is_some() {
+        return Err(fenced());
+    }
+    check_companions(journals, space, None).await?;
     check_projection(&journals.primary, space, keys).await?;
     let key = keys.verifying_key();
     let (proposal, source) = checkpoint(
@@ -1131,7 +1138,15 @@ where
             .await?
             .map(|bytes| decode::<Appointment>(&bytes))
             .transpose()?;
-        if policy.succession.is_none() && current.is_none() && request.is_none() {
+        let cut = switch::held(&journals.primary, space).await?;
+        if let Some(saved) = &cut
+            && (saved.plan.statement.new_broker != broker
+                || request.is_some()
+                || saved.plan.statement.space != space)
+        {
+            return Err(fenced());
+        }
+        if policy.succession.is_none() && current.is_none() && request.is_none() && cut.is_none() {
             continue;
         }
         let pending = journals
@@ -1150,7 +1165,7 @@ where
                     .map(|plan| BrokerId::from_key(&plan.origin))
             });
         if pending.is_some() || request.is_some() || current.is_some() {
-            check_companions(journals, space).await?;
+            check_companions(journals, space, cut.as_ref().map(|c| c.plan.destination)).await?;
             check_projection(&journals.primary, space, keys).await?;
             restricted = Some(space);
             let history = files(journals, space).await?;
@@ -1174,7 +1189,18 @@ where
             if request.is_some_and(|r| r.statement != pending.statement) {
                 return Err(fenced());
             }
-            install(journals, leases, key, &pending, true, audit, blobs, clock).await?;
+            install(
+                journals,
+                leases,
+                key,
+                &pending,
+                true,
+                audit,
+                blobs,
+                clock,
+                cut.as_ref(),
+            )
+            .await?;
         } else if let Some(decision) = request {
             if current
                 .as_ref()
@@ -1185,10 +1211,17 @@ where
                     return Err(fenced());
                 }
             } else {
-                install(journals, leases, key, decision, false, audit, blobs, clock).await?;
+                install(
+                    journals, leases, key, decision, false, audit, blobs, clock, None,
+                )
+                .await?;
             }
         } else if owner.is_some_and(|owner| owner != broker) {
             return Err(fenced());
+        }
+        if let Some(cut) = cut {
+            switch::finish(journals, keys, &cut).await?;
+            restricted = Some(cut.plan.destination);
         }
     }
     if requested.is_some() && !found {
@@ -1207,6 +1240,7 @@ async fn install<P, J>(
     audit: &mut crate::audit::AuditStore,
     blobs: &crate::blob::BlobStore,
     clock: &dyn rtk_env::Clock,
+    cut: Option<&switch::Cut>,
 ) -> BrokerResult<()>
 where
     P: JournalApplier + Clone + 'static,
@@ -1228,10 +1262,11 @@ where
         journals.compute(),
         space,
         key,
-        if resuming {
-            Phase::Resume(decision)
-        } else {
-            Phase::Install(decision)
+        match (resuming, cut.is_some()) {
+            (true, true) => Phase::Reopen(decision),
+            (false, true) => Phase::Inspect,
+            (true, false) => Phase::Resume(decision),
+            (false, false) => Phase::Install(decision),
         },
     )
     .await?;
@@ -1240,7 +1275,7 @@ where
     if !resuming {
         check_files(journals, space, &source, &history, audit, blobs).await?;
         history.past.push(crate::audit::Tenure {
-            through: decision.statement.anchor.seq,
+            through: Seq(source.state.next_seq.0.checked_sub(1).ok_or_else(fenced)?),
             key: history
                 .current
                 .unwrap_or(source.policy.succession.as_ref().ok_or_else(denied)?.origin),
@@ -1262,10 +1297,31 @@ where
     let ballot = decision.clone();
     let policy = source.policy.clone();
     let devices = source.devices.clone();
-    journals
-        .compute()
-        .submit(move || proposal.verify(&policy, &devices, &ballot))?
-        .await??;
+    if let Some(cut) = cut {
+        // open verified the complete certificate against the independently
+        // inspected electorate. The fence must still see that exact source.
+        cut.matches(&proposal, &source, decision)?;
+        if cut.devices.iter().any(|(d, p)| devices.get(d) != Some(p))
+            || source
+                .roster
+                .members
+                .get(&cut.first.certificate.statement.device)
+                .is_none_or(|entry| entry.certificate != cut.first.certificate)
+        {
+            return Err(fenced());
+        }
+        journals
+            .compute()
+            .submit(move || {
+                proposal.verify_decision(&policy, &devices, &ballot, ballot.statement.clone())
+            })?
+            .await??;
+    } else {
+        journals
+            .compute()
+            .submit(move || proposal.verify(&policy, &devices, &ballot))?
+            .await??;
+    }
     let plan = source.policy.succession.as_ref().ok_or_else(denied)?;
     if !resuming {
         let mut tx = journals.primary.sequenced(space, previous).await?;
@@ -1303,6 +1359,10 @@ where
             && !proof.statement.checked_at.is_fresh(at, CONTINUITY_WINDOW)
         {
             return Err(BrokerError::refused(Outcome::PolicyStaleSyncRequired));
+        }
+        if let Some(cut) = cut {
+            tx.put(StateTable::Registers, switch::cut_key(), encode(cut)?)
+                .await?;
         }
         history.decided_at = Some(at);
         history.devices.clone_from(&source.devices);

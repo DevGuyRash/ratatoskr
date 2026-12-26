@@ -335,3 +335,131 @@ impl Endpoint {
         .await
     }
 }
+
+/// Cross the operator boundary without sending the private group policy.
+/// The returned commitment can be checked from any member's invitation.
+fn binding(
+    policy: &SpacePolicy,
+    group: &rtk_mls::GroupPolicy,
+    thread: ThreadId,
+) -> Result<[u8; 32]> {
+    let mut common = policy.clone();
+    common.rights.clear();
+    Ok(rtk_proto::tagged_digest(
+        "ratatoskr.succession.group/1",
+        &(common, group, thread),
+    )?)
+}
+
+impl Endpoint {
+    /// Authorize one exact opening at the sequencer named by the quorum.
+    pub async fn fresh_opening(
+        &self,
+        destination: SpaceId,
+    ) -> Result<Signed<rtk_broker::succession::fresh::Opening>> {
+        self.run(move |ctx| {
+            let plan = prepared(ctx, destination)?.ok_or(Outcome::NotAdmitted)?;
+            if ctx.principal()? != plan.organizer
+                || agreed_device(ctx, destination, plan.organizer)? != ctx.inner.device
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            crate::identity_journal::require_high_risk(ctx)?;
+            let saved: Opening = ctx
+                .tx
+                .get(PLANNED, destination.as_bytes())?
+                .ok_or(Outcome::NotFound)?;
+            let group = &saved.planned;
+            let statement = rtk_broker::succession::fresh::Opening {
+                source: plan.statement.space,
+                device: ctx.inner.device,
+                agreement: super::agreement_id(&plan)?,
+                binding: binding(&group.policy, &group.group, group.main_thread)?,
+            };
+            Ok(Signed::sign(statement, ctx.inner.keys().signing())?)
+        })
+        .await
+    }
+}
+
+use super::{ACTIVE, Active, RETIRED, live};
+use rtk_broker::succession::fresh::Receipt;
+
+/// The previous source and destination are changed together in a single
+/// endpoint transaction, including the routing decision. A saved receipt
+/// is the retry result even if roles have expired in the meantime.
+fn activate(ctx: &mut Ctx<'_>, receipt: Signed<Receipt>) -> Result<SpaceId> {
+    let dest = receipt.statement.destination;
+    if let Some(active) = live(ctx.tx, dest)? {
+        if active.receipt != receipt {
+            return Err(Outcome::CasConflict.into());
+        }
+        return Ok(dest);
+    }
+    let saved: Archive = ctx
+        .tx
+        .get(ARCHIVE, dest.as_bytes())?
+        .ok_or(Outcome::NotAdmitted)?;
+    let plan = super::participant(ctx, &saved.certificate)?;
+    let key = saved.certificate.offer.statement.proposal.successor;
+    let ready = receipt.verify(&key)?;
+    let source = plan.statement.space;
+    let device = agreed_device(ctx, dest, plan.organizer)?;
+    let issuer =
+        crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, plan.organizer, device)?;
+    let opening = ready.opening.verify(&issuer)?;
+    if plan.destination != dest
+        || ready.generation != plan.statement.generation
+        || ready.at > ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
+        || opening.source != source
+        || opening.device != device
+        || opening.agreement != super::agreement_id(&plan)?
+        || ctx.tx.exists(RETIRED, source.as_bytes())?
+    {
+        return Err(Outcome::Fenced.into());
+    }
+    if ctx.principal()? != plan.organizer || device != ctx.inner.device {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    let saved: Opening = ctx
+        .tx
+        .get(PLANNED, dest.as_bytes())?
+        .ok_or(Outcome::NotFound)?;
+    let group = saved.planned;
+    if binding(&group.policy, &group.group, group.main_thread)? != opening.binding {
+        return Err(Outcome::HeaderMismatch.into());
+    }
+    let policy = ctx
+        .tx
+        .get::<rtk_broker::SpacePolicy>(crate::join::BROKER_POLICY, source.as_bytes())?
+        .ok_or(Outcome::PolicyInputStale)?;
+    let header = plan.initial_header(&policy).map_err(super::refused)?;
+    let mut old = space::load(ctx.tx, source)?;
+    let held = crate::andon::held(ctx.tx, source)?;
+    let sealed = group.policy.generation;
+    ctx.tx
+        .put(ACTIVE, dest.as_bytes(), &Active { plan, key, receipt })?;
+    ctx.tx.put(RETIRED, source.as_bytes(), &dest)?;
+    old.state = crate::SpaceState::Closed;
+    space::store(ctx.tx, &old)?;
+    rtk_env::failpoint!("succession.endpoint_closed").map_err(|_| Outcome::Fenced)?;
+    space::materialize(ctx, group)?;
+    crate::andon::replace(ctx.tx, dest, &held)?;
+    space::begin_broker_generation(ctx.tx, dest, header.generation, sealed)?;
+    ctx.tx
+        .put(crate::join::BROKER_POLICY, dest.as_bytes(), &header)?;
+    ctx.tx
+        .put(crate::native_broker::PUBLISHED_SPACE, dest.as_bytes(), &())?;
+    rtk_env::failpoint!("succession.endpoint_opened").map_err(|_| Outcome::Fenced)?;
+    ctx.next_generation()?;
+    Ok(dest)
+}
+
+impl Endpoint {
+    pub async fn activate_fresh(&self, receipt: Signed<Receipt>) -> Result<SpaceId> {
+        let dest = self.run_changed(move |ctx| activate(ctx, receipt)).await?;
+        self.inner.route_change.send_replace(());
+        rtk_env::failpoint!("succession.endpoint_saved").map_err(|_| Outcome::Fenced)?;
+        Ok(dest)
+    }
+}

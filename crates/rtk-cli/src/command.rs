@@ -1405,6 +1405,9 @@ pub enum OperatorCommand {
         /// Verify and save every member's agreement from the assemble step. No service starts.
         #[arg(long, conflicts_with_all=["space","vote","appointment"])]
         agreements: Option<PathBuf>,
+        /// Retire the source and open its certified destination with the organizer's opening.
+        #[arg(long, conflicts_with_all=["space","vote","appointment","agreements"])]
+        open: Option<PathBuf>,
     },
     /// Print a file as JSON: its `value`, in which a byte string is `base64:…`, and the `digest`
     /// of the file it was read from.
@@ -4739,6 +4742,25 @@ where
             command:
                 OperatorCommand::Succession {
                     config,
+                    open: Some(file),
+                    ..
+                },
+        } => {
+            let result = match carried_files(std::slice::from_ref(file), "appointment") {
+                Ok(files) => rtkd_core::succession::open(config, &files[0])
+                    .await
+                    .map_err(LocalRefusal::from),
+                Err(_) => Err(LocalRefusal(
+                    Outcome::Malformed,
+                    Some("Give the JSON result of the opening step of rtk space recover.".into()),
+                )),
+            };
+            Some((result, "succession"))
+        }
+        Command::Operator {
+            command:
+                OperatorCommand::Succession {
+                    config,
                     agreements: Some(file),
                     ..
                 },
@@ -4781,6 +4803,7 @@ where
                     vote,
                     appointment: None,
                     agreements: None,
+                    open: None,
                 },
         } => {
             let result = match carried_files(vote, "vote") {

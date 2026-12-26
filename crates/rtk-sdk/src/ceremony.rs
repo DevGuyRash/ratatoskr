@@ -609,8 +609,9 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                     "These members will stay out and can be invited again later. {omitted}\n"
                 ));
             }
+            text.push_str(&format!("{} will put this group together. Existing budget balances remain with the original journal. No money is reissued.\n",plan.organizer));
             text.push_str("The new space starts private, by invitation only. The original creator must still be able to invite on the device that agrees. Without that person this version can only prepare the archive. No organizer gains rights. The approval threshold, retention, role limits and expiry dates stay in force. The new space drops old grants, export exceptions, automatic admission, public listings, invitations, report recipients and successor lists. Issue new access only after checking it. Old links and drop boxes stay with the old space.\n");
-            text.push_str("The old server can never take the conversation back. This build can verify the appointment and prepare the archive but cannot yet start the fresh conversation. Keep the original journals. An outside action may already have happened. Never repeat it on the strength of this agreement. ");
+            text.push_str("The old server can never take the conversation back. The operator can close the old space and open the agreed destination. Each person needs a new admission. Keep the original journals. An outside action may already have happened. Never repeat it on the strength of this agreement. ");
             if matches!(decision, TypedDecision::FreshMembership(_)) {
                 text.push_str("Join with exactly these people at this checkpoint? Your approval lasts one hour. Old links and drop boxes do not move. Each item in the archive keeps its original access rules and burn duties.\n");
             } else {

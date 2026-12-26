@@ -136,7 +136,8 @@ impl Route {
             }
         }
         let dedicated = crate::pair_service::space(ctx.tx)? == Some(space);
-        let appointed = sequencer != home && !crate::succession::moves(ctx.tx, space)?.is_empty();
+        let appointed =
+            sequencer != home && !dedicated && crate::succession::current(ctx.tx, space)?.is_some();
         let origin = if appointed || dedicated {
             ctx.tx
                 .get::<(VerifyingKey, String)>("label-successor-origin", space.as_bytes())?

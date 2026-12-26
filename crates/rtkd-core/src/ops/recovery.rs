@@ -71,7 +71,7 @@ async fn status(
     let archive = endpoint.fresh_archive(space).await.map_err(fresh_error)?;
     let original = archive.as_ref().map_or(space, |a| a.plan.statement.space);
     let trouble = endpoint.trouble(original).await.map_err(domain)?;
-    let prepared = archive.as_ref().map(|a|rtk_api::dto::PreparedRecovery {
+    let prepared = archive.as_ref().filter(|a|!a.active).map(|a|rtk_api::dto::PreparedRecovery {
         name: a.name.clone(),
         members: a.plan.members.iter().copied().collect(),
         roles: a.roles.clone(),
@@ -423,6 +423,41 @@ async fn recover(
                     space,
                     proposal: None,
                     handovers: handovers(invitations)?,
+                },
+            )
+        }
+        SpaceRecoverRequest::Activate { receipt } => {
+            runtime.require_succession_route()?;
+            let receipt = parse(
+                &receipt,
+                "Give the receipt returned by the appointed server's --open step.",
+            )?;
+            let space = endpoint
+                .activate_fresh(receipt)
+                .await
+                .map_err(fresh_error)?;
+            crate::api::completed(
+                operation,
+                SpaceRecoverResult {
+                    space,
+                    proposal: None,
+                    handovers: vec![],
+                },
+            )
+        }
+        SpaceRecoverRequest::Opening { space } => {
+            runtime.require_succession_route()?;
+            let opening = endpoint.fresh_opening(space).await.map_err(|e| match e.outcome() {
+                Outcome::NotFound => Error::refused(e.outcome(), "Run invitations on the organizer's device before requesting the opening."),
+                Outcome::PolicyDenied | Outcome::NotAdmitted => Error::refused(e.outcome(), "Ask the organizer named in the confirmation to run opening on the device that agreed to this membership."),
+                _=>fresh_error(e),
+            })?;
+            crate::api::completed(
+                operation,
+                SpaceRecoverResult {
+                    space,
+                    proposal: None,
+                    handovers: handovers(vec![(runtime.principal(), opening)])?,
                 },
             )
         }

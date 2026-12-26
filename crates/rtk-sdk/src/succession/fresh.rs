@@ -236,7 +236,7 @@ fn examine(ctx: &mut Ctx<'_>, review: &Review) -> Result<(Plan, Signed<History>)
             &here.devices,
             hash,
             review.members.clone(),
-            rules.digest()?,
+            (rules.digest()?, rules.organizer),
         )
         .map_err(refused)?;
     if space::find(ctx.tx, plan.destination)?.is_some() {
@@ -254,7 +254,9 @@ fn checked(ctx: &mut Ctx<'_>, certificate: &Certificate) -> Result<Plan> {
     let at = plan.statement.anchor.seq;
     verify_admissions(ctx, source, certificate.ballots.iter().map(|b| &b.report))?;
     unchanged_governance(ctx, source, at)?;
-    if rules::derive(ctx, source, &plan.members)?.digest()? != plan.rules
+    let terms = rules::derive(ctx, source, &plan.members)?;
+    if terms.digest()? != plan.rules
+        || terms.organizer != plan.organizer
         || here.history.settings != plan.settings
         || checkpoint(ctx, source, at)? != plan.checkpoint
     {
@@ -354,6 +356,7 @@ impl Endpoint {
                 &Ballot {
                     report,
                     vote,
+                    organizer: plan.organizer,
                     rules: plan.rules,
                     checkpoint: plan.checkpoint,
                     members: plan.members,
@@ -413,6 +416,7 @@ use rtk_broker::succession::fresh::Assembly as Archive;
 
 /// Metadata only. Read the original references through the usual view gates.
 pub struct FreshArchive {
+    pub active: bool,
     pub plan: Plan,
     pub name: String,
     pub roles: Vec<String>,
@@ -422,7 +426,24 @@ pub struct FreshArchive {
     pub carried: Vec<rtk_types::MessageRef>,
 }
 
+pub(super) const ACTIVE: &str = "succession-open";
+pub(super) const RETIRED: &str = "succession-closed";
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Active {
+    pub plan: Plan,
+    pub key: rtk_crypto::VerifyingKey,
+    pub receipt: Signed<rtk_broker::succession::fresh::Receipt>,
+}
+
+pub(super) fn live(tx: &Tx<'_>, space: SpaceId) -> Result<Option<Active>> {
+    tx.get(ACTIVE, space.as_bytes())
+}
+
 fn prepared(ctx: &mut Ctx<'_>, destination: SpaceId) -> Result<Option<Plan>> {
+    if let Some(active) = live(ctx.tx, destination)? {
+        return Ok(Some(active.plan));
+    }
     let Some(saved) = ctx.tx.get::<Archive>(ARCHIVE, destination.as_bytes())? else {
         return Ok(None);
     };
@@ -442,6 +463,9 @@ fn prepared(ctx: &mut Ctx<'_>, destination: SpaceId) -> Result<Option<Plan>> {
 
 /// Only for reads. Never translate a write, burn, receipt or effect ID.
 pub(crate) fn read_prefix(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<(SpaceId, Option<Seq>)> {
+    if ctx.tx.exists(ACTIVE, space.as_bytes())? {
+        return Ok((space, None));
+    }
     Ok(prepared(ctx, space)?.map_or((space, None), |plan| {
         (plan.statement.space, Some(plan.statement.anchor.seq))
     }))
@@ -685,6 +709,7 @@ impl Endpoint {
                 .map(|(name, role)| (name.clone(), role.holders.iter().copied().collect()))
                 .collect();
             Ok(Some(FreshArchive {
+                active: ctx.tx.exists(ACTIVE, destination.as_bytes())?,
                 plan,
                 name: record.shown_name(),
                 roles: role_holders.keys().cloned().collect(),

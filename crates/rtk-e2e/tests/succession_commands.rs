@@ -1589,4 +1589,90 @@ async fn fresh_journey(team: bool, different: bool) {
         assert!(left["reason"].as_str().unwrap().contains("invited again"));
     }
     assert_eq!(renewed, recovery_step(&a, complete).await);
+    let opening = json!({"step":"opening","space":next});
+    let no = recovery_step(&b, opening.clone()).await;
+    assert_eq!(no["outcome"], "policy-denied", "{no}");
+    let organizer = founder.as_mut().unwrap_or(&mut a);
+    let signed = recovery_step(organizer, opening.clone()).await;
+    assert_eq!(signed["result"]["space"], next, "{signed}");
+    organizer.restart().await;
+    assert_eq!(signed, recovery_step(organizer, opening).await);
+    fs::write(&file, json!({"reply":signed}).to_string()).unwrap();
+    let open = [
+        "operator",
+        "succession",
+        "--config",
+        config,
+        "--open",
+        file.to_str().unwrap(),
+    ];
+    // Each invocation starts a new process. Carry on from the last durable
+    // write even when the previous process died before answering at all.
+    let binary = support::binary("rtk-cli", "rtk").await;
+    for point in [
+        "succession.after_primary",
+        "succession.after_authority_fence",
+        "succession.after_evidence_fence",
+        "succession.after_apply",
+        "succession.fresh_fence",
+        "succession.fresh_policy",
+        "succession.fresh_roster",
+    ] {
+        let cut = tokio::process::Command::new(&binary)
+            .arg("--json")
+            .args(open)
+            .env("RTK_FAILPOINTS", format!("{point}=crash"))
+            .output()
+            .await
+            .unwrap();
+        assert!(!cut.status.success(), "{point} unexpectedly completed");
+        assert!(
+            String::from_utf8_lossy(&cut.stderr).contains(&format!("rtk failpoint {point}: crash")),
+            "{point}: {} {}",
+            String::from_utf8_lossy(&cut.stderr),
+            String::from_utf8_lossy(&cut.stdout)
+        );
+    }
+    let (status, ready) = a.cli(&open, None).await;
+    assert!(status.success(), "{ready}");
+    assert_eq!(ready["source"], name);
+    assert_eq!(ready["space"], next);
+    assert!(ready["receipt"].is_string());
+    assert_eq!(ready, a.cli(&open, None).await.1);
+    let launch = json!({"step":"activate","receipt":ready["receipt"]});
+    let organizer = founder.as_mut().unwrap_or(&mut a);
+    for point in [
+        "succession.endpoint_closed",
+        "succession.endpoint_opened",
+        "succession.endpoint_saved",
+    ] {
+        organizer
+            .restart_with_failpoints(&format!("{point}=crash"))
+            .await;
+        let _ = organizer
+            .run_cli(
+                true,
+                &["space", "recover", "--args", &launch.to_string()],
+                None,
+            )
+            .await;
+        let stopped = organizer.process.as_mut().unwrap();
+        assert!(!stopped.wait().await.success());
+        assert!(
+            String::from_utf8_lossy(&stopped.stderr())
+                .contains(&format!("rtk failpoint {point}: crash"))
+        );
+    }
+    organizer.restart().await;
+    let started = recovery_step(organizer, launch.clone()).await;
+    assert_eq!(started["result"]["space"], next, "{started}");
+    organizer.restart().await;
+    assert_eq!(started, recovery_step(organizer, launch).await);
+    let history = done(organizer, &["space", "recovery", next.as_str().unwrap()]).await;
+    assert_eq!(history["recovered_from"]["source"], name);
+    assert!(history["prepared"].is_null());
+    let (_, blocked) = organizer
+        .cli(&["send", "--space", name, "--text", "retired"], None)
+        .await;
+    assert_eq!(blocked["reply"]["status"], "reported", "{blocked}");
 }

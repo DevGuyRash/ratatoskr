@@ -169,6 +169,13 @@ pub enum SpaceRecoverRequest {
         #[schemars(with = "Via<SpaceId>")]
         space: SpaceId,
     },
+    /// Sign the agreed opening for the operator after issuing invitations.
+    Opening {
+        #[schemars(with = "Via<SpaceId>")]
+        space: SpaceId,
+    },
+    /// Install the operator receipt and open the group on the organizer's device.
+    Activate { receipt: String },
     /// Answer just this member's invitation with an ordinary signed admission offer.
     Consent { invitation: String },
     /// Record that the human knows the space is contradicted. It stays stopped.
