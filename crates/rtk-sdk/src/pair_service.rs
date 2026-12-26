@@ -26,6 +26,15 @@ pub struct PairService {
 }
 
 impl PairService {
+    /// An appointment changes the active sequencer, never the original provision.
+    /// Both the operator file writer and a reopening endpoint enforce this.
+    pub fn check_reinstall(&self, installed: &Self) -> Result<()> {
+        if self != installed {
+            return Err(Outcome::Fenced.into());
+        }
+        Ok(())
+    }
+
     /// The public lock loses the distinction between the two humans. Keep
     /// their original roles in both policies and bind the labelled account.
     pub fn plan(&self) -> Result<rtk_broker::succession::Plan> {
@@ -107,11 +116,7 @@ impl Endpoint {
                 return Err(Outcome::PolicyDenied.into());
             }
             if let Some(old) = service(ctx.tx)? {
-                return if pin == old {
-                    Ok(())
-                } else {
-                    Err(Outcome::Fenced.into())
-                };
+                return pin.check_reinstall(&old);
             }
             if crate::space::all(ctx.tx)?
                 .iter()

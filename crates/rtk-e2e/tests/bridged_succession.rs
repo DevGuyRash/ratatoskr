@@ -218,6 +218,44 @@ async fn provision(
     assert_eq!(value, *pin);
 }
 
+async fn refuse_reassignment(path: &Path, pin: &PairService) {
+    let installed = path.join("pair-service.rce");
+    let before = fs::read(&installed).unwrap();
+    let binary = support::binary("rtk-cli", "rtk").await;
+    let mut command = std::process::Command::new(binary);
+    command
+        .env_clear()
+        .arg("--json")
+        .arg("--state-dir")
+        .arg(path)
+        .arg("operator");
+    let shown = command.args(["show", "pair-service"]).output().unwrap();
+    assert!(shown.status.success());
+    let current: Value = serde_json::from_slice(&shown.stdout).unwrap();
+    let mut changed = pin.clone();
+    assert!(changed.successors.pop_first().is_some());
+    changed.plan().unwrap();
+    let from = path.join("changed.json");
+    fs::write(
+        &from,
+        json!({"digest":current["digest"], "value":changed}).to_string(),
+    )
+    .unwrap();
+    let output = std::process::Command::new(command.get_program())
+        .env_clear()
+        .arg("--json")
+        .arg("--state-dir")
+        .arg(path)
+        .args(["operator", "write", "pair-service", "--from"])
+        .arg(from)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let refusal: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(refusal["reply"]["outcome"], "fenced", "{refusal}");
+    assert_eq!(fs::read(installed).unwrap(), before);
+}
+
 async fn say(s: &Scenario, space: SpaceId, client: &BrokerClient, text: &str) -> MessageRef {
     let q = &s.bob.endpoint;
     let info = q.space_info(space).await.unwrap();
@@ -368,15 +406,18 @@ async fn journey(env: Env, linked: bool) {
             member.dir.path()
         };
         provision(path, &pin, &home).await;
-        let _runtime = rtkd_core::endpoint::EndpointRuntime::from_endpoint(
-            member.endpoint.clone(),
-            s.world.pki.release.clone(),
-            s.world.pki.root.verifying_key(),
-            path.to_owned(),
-            None,
-        )
-        .await
-        .unwrap();
+        let start = || {
+            rtkd_core::endpoint::EndpointRuntime::from_endpoint(
+                member.endpoint.clone(),
+                s.world.pki.release.clone(),
+                s.world.pki.root.verifying_key(),
+                path.to_owned(),
+                None,
+            )
+        };
+        drop(start().await.unwrap());
+        refuse_reassignment(path, &pin).await;
+        drop(start().await.unwrap());
     }
     let open = s.bridge.start_talking(
         &via,

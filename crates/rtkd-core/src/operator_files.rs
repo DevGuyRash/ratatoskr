@@ -256,14 +256,14 @@ impl OperatorFile {
         let mut file = rtk_crypto::private_fs::create(&candidate)?;
         std::io::Write::write_all(&mut file, bytes)?;
         file.sync_all()?;
-        self.check(trial.path(), &candidate)?;
+        self.check(trial.path(), &candidate, held)?;
         writer.replace(held, tempfile::TempPath::try_from_path(candidate)?, CHANGED)?;
         rtk_crypto::private_fs::sync_directory(parent)?;
         Ok(())
     }
 
     /// Load the candidate as the program that reads it does at its start.
-    fn check(self, directory: &Path, candidate: &Path) -> Result<()> {
+    fn check(self, directory: &Path, candidate: &Path, held: Option<&[u8]>) -> Result<()> {
         match self {
             // An operator who writes the pins by hand is shown no warning, so they must name
             // independent witnesses whatever else the reader accepts.
@@ -279,6 +279,13 @@ impl OperatorFile {
                 let pin: rtk_sdk::pair_service::PairService =
                     rtk_codec::from_slice(&std::fs::read(candidate)?)
                         .map_err(Error::unreadable("pair service"))?;
+                if let Some(bytes) = held {
+                    let installed = rtk_codec::from_slice(bytes)
+                        .map_err(Error::unreadable("installed pair service"))?;
+                    pin.check_reinstall(&installed).map_err(|error| {
+                        Error::refused(error.outcome(), "Keep the original pair service and voters. Use the appointment procedure to change sequencers.")
+                    })?;
+                }
                 pin.service.validate().and_then(|()| pin.plan()).map(drop)
                     .map_err(|error| Error::refused(error.outcome(), "Check the two distinct servers, the original roles, the linked device and the eligible replacements."))
             }
