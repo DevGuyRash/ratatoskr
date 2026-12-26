@@ -734,8 +734,12 @@ where
     a.close().await;
     let taken = |at: usize| broker.reported(said[at].space, said[at].seq);
 
-    let mut attempts =
-        broker.overload_report(spaces[4], said[4].seq, DurationMs::from_millis(3_123));
+    let mut attempts = broker.overload_report(
+        bob.endpoint.device(),
+        said[4],
+        DurationMs::from_millis(3_123),
+    );
+    let mut kept = broker.overload_kept(spaces[3], DurationMs::from_millis(6_123));
     broker.refuse_reports(spaces[0], 2, Outcome::Overloaded);
     broker.refuse_reports(spaces[1], u64::MAX, Outcome::TargetUnavailable);
     broker.refuse_reports(spaces[2], 1, Outcome::NotFound);
@@ -743,8 +747,35 @@ where
     b.connected(WAIT).await.unwrap();
     tokio::time::timeout(WAIT, async {
         let (first, ()) = attempts.recv().await.unwrap();
+        let (read, taken) = kept.recv().await.unwrap();
+        // A subsequent answer on this ordered transport proves the client
+        // processed both overloads before we end this session.
+        let _: rtk_broker::wire::KeptReports = b
+            .request(
+                &rtk_broker::wire::ReportsRead {
+                    space: spaces[0],
+                    taken: 0,
+                },
+                WAIT,
+            )
+            .await
+            .unwrap();
+        let mut status = b.status();
+        let previous = status.borrow().clone();
+        b.reconnect();
+        status
+            .wait_for(|current| current.in_session() && *current != previous)
+            .await
+            .unwrap();
+        assert!(
+            first.elapsed() < Duration::from_millis(3_123),
+            "reconnect inside the receipt pause"
+        );
         let (retry, ()) = attempts.recv().await.unwrap();
         assert!(retry.duration_since(first) >= Duration::from_millis(3_123));
+        let (reread, again) = kept.recv().await.unwrap();
+        assert_eq!(again, taken);
+        assert!(reread.duration_since(read) >= Duration::from_millis(6_123));
     })
     .await
     .expect("the overloaded report is retried");
