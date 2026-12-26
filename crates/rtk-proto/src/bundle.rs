@@ -214,6 +214,9 @@ impl FreshnessStamp {
 pub enum BundleItem {
     /// A sequenced item with its broker annotation: an application message or an MLS commit.
     Sequenced(Deliver),
+    /// Canonical NoticeDeliver, including the sequencer's original signature
+    /// and any burn proof (§5.1, §18.4). Its schema lives with the broker.
+    BrokerNotice(#[serde(with = "serde_bytes")] Vec<u8>),
     /// An MLS Welcome, HPKE-encrypted to the invitee.
     Welcome {
         /// The space.

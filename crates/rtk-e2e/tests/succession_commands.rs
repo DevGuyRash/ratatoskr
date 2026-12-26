@@ -471,7 +471,7 @@ async fn two_of_three_administrators_appoint_and_an_ordinary_member_follows() {
     use rtk_api::dto::AuthorityRequest;
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let (people, mut old, remote) = provisioned::moderated_team(&env, &["", "", "", ""], 0).await;
-    let [mut a, mut b, mut c, d]: [Daemon; 4] =
+    let [mut a, mut b, mut c, mut d]: [Daemon; 4] =
         people.try_into().unwrap_or_else(|_| panic!("four people"));
     let ka = provisioned::device_key(&mut a).await;
     let kb = provisioned::device_key(&mut b).await;
@@ -556,7 +556,26 @@ async fn two_of_three_administrators_appoint_and_an_ordinary_member_follows() {
     for member in [&b, &c, &d] {
         receives(member, "before loss").await;
     }
+    let after = dropbox::search(&d, group, "before loss").await[0]
+        .message
+        .seq
+        .0
+        .to_string();
     drop(c.process.take());
+    drop(d.process.take());
+    // No MLS traffic follows. Only the old broker's final two notices
+    // are missing. Repeating Disable waits for B to apply that generation.
+    use rtk_delivery::FloorAction::{Disable, Enable};
+    for (member, action) in [(&a, Enable), (&a, Disable), (&b, Disable)] {
+        completed(
+            member
+                .call::<ops::Floor>(&rtk_api::dto::FloorRequest {
+                    space: group,
+                    action: rtk_api::dto::Rce::new(&action).unwrap(),
+                })
+                .await,
+        );
+    }
     old.signal(nix::sys::signal::Signal::SIGKILL);
     assert!(!old.wait().await.success());
     drop(old);
@@ -577,6 +596,18 @@ async fn two_of_three_administrators_appoint_and_an_ordinary_member_follows() {
     let path = env.path("group-offer.json");
     fs::write(&path, serde_json::to_vec(&offer).unwrap()).unwrap();
     let file = path.to_str().unwrap();
+    c.restart().await;
+    d.restart().await;
+    // Even a published administrator cannot vote on an incomplete history.
+    let (_, stale) = c
+        .cli(
+            &["space", "approve-successor", space, "--offer", file],
+            None,
+        )
+        .await;
+    assert_eq!(stale["reply"]["outcome"], "fenced", "{stale}");
+    assert!(stale["reply"]["proposal_id"].is_null());
+    assert!(done(&c, &["space", "successors", space]).await["vote"].is_null());
     let (_, denied) = d
         .cli(
             &["space", "approve-successor", space, "--offer", file],
@@ -605,6 +636,32 @@ async fn two_of_three_administrators_appoint_and_an_ordinary_member_follows() {
         serde_json::to_vec(&approve(&b, &kb, deputy.device, space, file, &offer).await).unwrap(),
     )
     .unwrap();
+    // The original server and its key are gone. Only a member with the
+    // complete signed record can supply this missing stretch now.
+    let dir = env.path("last-stretch");
+    done(
+        &a,
+        &[
+            "bundle",
+            "export",
+            "--space",
+            space,
+            "--after",
+            &after,
+            "--output-dir",
+            dir.to_str().unwrap(),
+        ],
+    )
+    .await;
+    let mut paths: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "rtk"))
+        .collect();
+    paths.sort();
+    assert!(!paths.is_empty());
+    let mut import = vec!["bundle", "import", "--file"];
+    import.extend(paths.iter().map(|p| p.to_str().unwrap()));
     let (_, installed) = a
         .cli(
             &[
@@ -634,6 +691,28 @@ async fn two_of_three_administrators_appoint_and_an_ordinary_member_follows() {
         "--vote",
         two,
     ];
+    let (_, behind) = d.cli(&follow, None).await;
+    assert_eq!(behind["reply"]["outcome"], "fenced", "{behind}");
+    let reason = behind["reply"]["reason"].as_str().unwrap();
+    for part in ["bundle export", "--after", "bundle import"] {
+        assert!(reason.contains(part), "{reason}");
+    }
+    assert_ne!(
+        done(&d, &["space", "successors", space]).await["current"],
+        id
+    );
+    for _ in 0..2 {
+        let imported = done(&d, &import).await;
+        assert_eq!(imported["rejected"], 0, "{imported}");
+        assert_eq!(imported["accepted"], 2, "{imported}");
+    }
+    d.restart().await;
+    let checked = done(&d, &["space", "successors", space]).await;
+    assert!(
+        checked["guidance"].as_str().unwrap().contains("2 of the 3"),
+        "{checked}"
+    );
+    assert_ne!(checked["current"], id);
     let held = done(&d, &follow).await;
     assert!(held["vote"].is_null());
     until("the ordinary member follows the quorum", async || {

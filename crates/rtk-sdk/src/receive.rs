@@ -1306,7 +1306,7 @@ pub(crate) fn burns_from(
     let prefix = space.as_bytes();
     let applied = tx
         .scan_after::<rtk_broker::wire::NoticeDeliver>(
-            "native-broker-notice",
+            crate::native_broker::NOTICE,
             prefix,
             Some(&after),
             usize::MAX,

@@ -5,6 +5,7 @@
 //! item is recorded in a durable progress table in the same transaction that applies it, so a
 //! crash resumes without re-applying and a repeated import changes nothing.
 
+use rtk_broker::wire::NoticeDeliver;
 use rtk_proto::{
     Bundle, BundleItem, Deliver, FeedHead, FreshnessStamp, HighWaterMarks, KtTreeHead,
     MAX_BUNDLE_ITEMS, MAX_BUNDLE_LEN, UnverifiedBundle, split_export,
@@ -108,13 +109,21 @@ impl Progress {
     fn retained(&mut self, ctx: &Ctx<'_>, item: &BundleItem) -> Result<bool> {
         // A separately carried Welcome can arrive later. Retry through the
         // ordinary receive path, whose cursor excludes pre-admission history.
-        if matches!(item, BundleItem::Sequenced(_)) && self.outcome == Some(Outcome::NotAdmitted) {
+        if matches!(item, BundleItem::Sequenced(_) | BundleItem::BrokerNotice(_))
+            && self.outcome == Some(Outcome::NotAdmitted)
+        {
             return Ok(false);
         }
-        if let BundleItem::Sequenced(delivery) = item
-            && self.outcome == Some(Outcome::DependencyMissing)
-        {
-            let at = &delivery.annotation.statement;
+        if self.outcome == Some(Outcome::DependencyMissing) {
+            let notice;
+            let at = match item {
+                BundleItem::Sequenced(delivery) => &delivery.annotation.statement,
+                BundleItem::BrokerNotice(bytes) => {
+                    notice = rtk_codec::from_slice::<NoticeDeliver>(bytes)?;
+                    &notice.annotation.statement
+                }
+                _ => return Ok(true),
+            };
             if let Some(record) = space::find(ctx.tx, at.space)?
                 && at.seq > record.cursor
             {
@@ -202,12 +211,40 @@ fn export_items(
     include_outbox: bool,
 ) -> Result<Vec<BundleItem>> {
     let mut items = crate::contact::bundled_welcomes(ctx, space, after)?;
+    // A successor cannot sign for its predecessor. Supply the original
+    // server notices in sequence between messages (§18.4). Keep the older
+    // bundle vocabulary for spaces without a succession policy.
+    let notices = if space::load(ctx.tx, space)?.policy.succession.is_some() {
+        ctx.tx.scan_after::<NoticeDeliver>(
+            crate::native_broker::NOTICE,
+            space.as_bytes(),
+            Some(&crate::store::seq_key(space, after)),
+            usize::MAX,
+        )?
+    } else {
+        Vec::new()
+    };
+    let mut notices = notices.into_iter().peekable();
+    let mut before = |ctx: &Ctx<'_>, items: &mut Vec<BundleItem>, limit: Seq| -> Result<()> {
+        while let Some((key, notice)) =
+            notices.next_if(|(_, n)| n.annotation.statement.seq <= limit)
+        {
+            let at = &notice.annotation.statement;
+            if at.space != space || key != crate::store::seq_key(space, at.seq) {
+                return Err(crate::store::corrupt("bundle notice position"));
+            }
+            crate::native_broker::verify_notice(ctx, &notice)?;
+            items.push(BundleItem::BrokerNotice(rtk_codec::to_vec(&notice)?));
+        }
+        Ok(())
+    };
     let held: Vec<(Vec<u8>, receive::MessageRecord)> =
         ctx.tx.scan(kind::MESSAGE, space.as_bytes())?;
     for (_, message) in held {
         if message.annotation.statement.seq <= after || message.annotation.statement.seq > through {
             continue;
         }
+        before(ctx, &mut items, message.annotation.statement.seq)?;
         // Refused items travel too (the importer validates every item itself). A burned
         // message, or one this endpoint held only as a header, travels as its authenticated
         // header alone. The receiver waits for server evidence before advancing past
@@ -245,6 +282,7 @@ fn export_items(
             items.push(BundleItem::Secret(secret));
         }
     }
+    before(ctx, &mut items, through)?;
     // Sends written while offline travel as outbound items addressed to the sequencer, each
     // signed whole by this device so that whoever carries the bundle can change none of it.
     let outbound = if include_outbox && crate::recovery_evidence::require_ready(ctx).is_ok() {
@@ -593,6 +631,29 @@ fn apply_item(
 ) -> Result<Option<Outcome>> {
     let mut deliver = match item {
         BundleItem::Sequenced(deliver) => deliver.clone(),
+        BundleItem::BrokerNotice(bytes) => {
+            // A stale file can supply content as history, never authority.
+            if let Some(outcome) = freshness {
+                return Ok(Some(outcome.clone()));
+            }
+            let notice: NoticeDeliver = rtk_codec::from_slice(bytes)?;
+            if notice.annotation.statement.space != bundle_space {
+                return Err(Outcome::TargetMismatch.into());
+            }
+            if space::find(ctx.tx, bundle_space)?.is_none() {
+                return Ok(Some(Outcome::NotAdmitted));
+            }
+            crate::native_broker::verify_notice(ctx, &notice)?;
+            // A failed delivery must not leave a held item or burn index
+            // behind when the surrounding import records the refusal.
+            ctx.tx.raw().execute_batch("SAVEPOINT bundle_notice")?;
+            let taken = receive::take(ctx, receive::Sequenced::BrokerNotice(Box::new(notice)));
+            if taken.is_err() {
+                ctx.tx.raw().execute_batch("ROLLBACK TO bundle_notice")?;
+            }
+            ctx.tx.raw().execute_batch("RELEASE bundle_notice")?;
+            return Ok(matches!(taken?, receive::Taken::Held).then_some(Outcome::DependencyMissing));
+        }
         BundleItem::SealedWelcome {
             introduction,
             invitee,
@@ -865,7 +926,8 @@ impl Endpoint {
                     }
                     if matches!(
                         item,
-                        BundleItem::Welcome { .. }
+                        BundleItem::BrokerNotice(_)
+                            | BundleItem::Welcome { .. }
                             | BundleItem::SealedWelcome { .. }
                             | BundleItem::Secret(_)
                     ) && matches!(

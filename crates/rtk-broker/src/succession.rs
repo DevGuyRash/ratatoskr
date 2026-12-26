@@ -43,7 +43,7 @@ pub enum HistoryGap {
     )]
     Discard { first: u64, last: u64 },
     #[error(
-        "This copy is missing positions {first} through {last}. Ask the operator and the other members for the complete signed history. This version cannot discard the missing end or move the space without it."
+        "This copy is missing positions {first} through {last}. Keep the full history. If this is a device, ask a caught-up member to run rtk bundle export --space SPACE --after N --output-dir DIR with N just before the first missing position. Transfer the files privately and run rtk bundle import --file FILES in order. Then try again. If the server is behind, its operator must restore the complete stores. This version cannot discard the missing end."
     )]
     Behind { first: u64, last: u64 },
     #[error(

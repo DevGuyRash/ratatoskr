@@ -18,6 +18,12 @@ Name the servers after assigning the administrators. Add `--quorum K` to require
 
 Use one vote file for each required administrator. Other members, including an administrator who did not vote, run `rtk space successors SPACE --follow --offer offer.json --vote first.json --vote second.json`, adjusting the number of votes to the threshold. This checks the approved checkpoint and the votes without giving another vote. Members can carry a complete decision after inspection expiry. They still need the same policy, roster and tip through the last position of their stay. The daemon checks the new server's signed installation before following it.
 
+### Catch up before following
+
+A member who missed the end can ask another member who applied it for a signed bundle. If the first missing position is 43, the other member runs `rtk bundle export --space SPACE --after 42 --output-dir DIR`. For a space with a succession plan the export includes the original signed server notices among the messages. Use updated software at both ends. Keep these files private between current members because notices can include policy, principal and request information. Give the files to the member in number order. Run `rtk bundle import --file FILES` with those paths. Inspect any rejections or missing positions, then repeat the original `--follow` command.
+
+The recipient checks the courier's signature, freshness and each original server signature. Import grants no vote or new route. The daemon still checks the whole shared history against the quorum and the installed decision. A closed daemon can recover missing notices this way. If startup comparison is outstanding it cannot use a bundle to restart an MLS ratchet. Missing encrypted traffic in that case, missing feed marks, a stale export or a missing original record can still prevent following. An administrator cannot vote while behind.
+
 ## After loss
 
 1. Keep the former process stopped. On the replacement run `rtk operator succession --config replacement.toml --space SPACE > offer.json`. The operator checks exclusive use, both journals, the complete sequence, the original member devices, signed audit history and every live sealed file. Carry the JSON to the voters outside the failed service.

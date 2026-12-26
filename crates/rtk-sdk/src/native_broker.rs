@@ -7,6 +7,7 @@ use rtk_broker::wire::MembershipCommit;
 use rtk_proto::{Frame, SendMessage};
 use rtk_types::{HasOutcome, Outcome};
 
+pub(crate) const NOTICE: &str = "native-broker-notice";
 pub(crate) const PUBLISHED_SPACE: &str = "native-space-published";
 // Keep the persisted retry key used by earlier admission-only builds.
 const NOTICE_RETRY: &str = "native-broker-join-retry";
@@ -95,9 +96,10 @@ pub(crate) async fn outbox_frame(
         .await
 }
 
-pub(crate) fn apply_notice(
-    ctx: &mut crate::endpoint::Ctx<'_>,
-    notice: rtk_broker::wire::NoticeDeliver,
+/// Bind the payload before a courier can put anything in the gap buffer.
+pub(crate) fn verify_notice(
+    ctx: &crate::endpoint::Ctx<'_>,
+    notice: &rtk_broker::wire::NoticeDeliver,
 ) -> Result<()> {
     let annotation = crate::sequencer::verify_item(ctx, &notice.annotation)?;
     if notice
@@ -108,10 +110,19 @@ pub(crate) fn apply_notice(
     {
         return Err(Outcome::SignatureInvalid.into());
     }
+    Ok(())
+}
+
+pub(crate) fn apply_notice(
+    ctx: &mut crate::endpoint::Ctx<'_>,
+    notice: rtk_broker::wire::NoticeDeliver,
+) -> Result<()> {
+    verify_notice(ctx, &notice)?;
+    let annotation = &notice.annotation.statement;
     let key = crate::store::seq_key(annotation.space, annotation.seq);
     if let Some(old) = ctx
         .tx
-        .get::<rtk_broker::wire::NoticeDeliver>("native-broker-notice", &key)?
+        .get::<rtk_broker::wire::NoticeDeliver>(NOTICE, &key)?
     {
         old.annotation
             .verify(&crate::sequencer::key_at(
@@ -182,10 +193,10 @@ pub(crate) fn apply_notice(
                 let pending = ctx.tx.scan::<u8>(NOTICE_RETRY, &[])?;
                 let mut same_kind = 0;
                 for (pending_key, _) in &pending {
-                    if let Some(parked) = ctx.tx.get::<rtk_broker::wire::NoticeDeliver>(
-                        "native-broker-notice",
-                        pending_key,
-                    )? {
+                    if let Some(parked) = ctx
+                        .tx
+                        .get::<rtk_broker::wire::NoticeDeliver>(NOTICE, pending_key)?
+                    {
                         parked
                             .annotation
                             .verify(&crate::sequencer::key_at(
@@ -217,7 +228,7 @@ pub(crate) fn apply_notice(
             }
         }
     }
-    ctx.tx.put("native-broker-notice", &key, &notice)
+    ctx.tx.put(NOTICE, &key, &notice)
 }
 
 /// Retry transient admission and burn failures when feeds or identity facts change
@@ -228,7 +239,7 @@ pub(crate) fn retry_notices(ctx: &mut crate::endpoint::Ctx<'_>) -> Result<()> {
     for (key, attempts) in ctx.tx.scan::<u8>(NOTICE_RETRY, &[])? {
         let Some(notice) = ctx
             .tx
-            .get::<rtk_broker::wire::NoticeDeliver>("native-broker-notice", &key)?
+            .get::<rtk_broker::wire::NoticeDeliver>(NOTICE, &key)?
         else {
             ctx.tx.delete(NOTICE_RETRY, &key)?;
             continue;
