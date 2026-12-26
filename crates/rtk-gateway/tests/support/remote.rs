@@ -2,7 +2,6 @@
 use rtk_net::tls::{SpkiPin, TlsIdentity, TrustRoots};
 use rtk_sdk::services::{custodian, custody::Conformance, identity::HostMark};
 use rtk_types::CustodianClass;
-use std::sync::Arc;
 
 pub struct Remote {
     _files: tempfile::TempDir,
@@ -21,14 +20,11 @@ impl Remote {
         network: custodian::NetworkConfig,
     ) -> Self {
         let files = rtk_testkit::private_tempdir().unwrap();
-        let config = |file: &str| custodian::CustodianConfig {
-            deployment_keys: None,
-            verifier: None,
-            store: custodian::StoreConfig::Sqlite(files.path().join(file)),
-            key_store: Arc::new(rtk_crypto::MemoryKeyStore::new()),
-            clock: pki.clock.clone(),
-            compute: pki.pool.clone(),
-            network: Some(network.clone()),
+        let sender = super::group::creator(pki, files.path());
+        let creator = custodian::Custodian::open(sender).await.unwrap();
+        let peer = custodian::Custodian::open(custodian::CustodianConfig {
+            store: custodian::StoreConfig::Sqlite(files.path().join("custody.db")),
+            network: Some(network),
             conformance: custodian::ConformanceInput {
                 issued_at: pki.now(),
                 build_digest: [7; 32],
@@ -44,17 +40,11 @@ impl Remote {
                     attested_until: None,
                 },
             },
-            cells: custodian::CellBackend::Unavailable,
-            rng: Box::new(rtk_crypto::OsRng),
-            gate_minted_lifetime: custodian::CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
             reviewed_adapters: [custodian::adapter::review_identity("github-actions")].into(),
-        };
-        let creator = custodian::Custodian::open(config("creator.db"))
-            .await
-            .unwrap();
-        let peer = custodian::Custodian::open(config("custody.db"))
-            .await
-            .unwrap();
+            ..super::group::creator(pki, files.path())
+        })
+        .await
+        .unwrap();
         let identity = peer.identity();
         let digest = peer.statement().unwrap().statement.digest().unwrap();
         endpoint

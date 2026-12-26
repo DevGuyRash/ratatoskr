@@ -556,6 +556,7 @@ fn gateway_has_a_distinct_pair_of_accounts_and_its_own_link() {
     let gateway = read("rtkd-gateway.service");
     let custodian = read("rtkd-custodian-gateway.service");
     assert!(gateway.contains("User=rtk-gateway\n"));
+    assert!(!gateway.contains("gateway.api"));
     assert!(gateway.contains("Requires=rtkd-custodian-gateway.service"));
     assert!(custodian.contains("User=rtk-gateway-custodian\n"));
     assert!(custodian.contains("StateDirectory=rtk-gateway-custodian/gateway\n"));

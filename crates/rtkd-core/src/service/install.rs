@@ -1056,6 +1056,9 @@ fn credentials(root: &Path, services: &BTreeSet<Service>, operator: u32) -> Resu
     mkdir(&within(root, Path::new(OPERATOR)), 0o755)?;
     for service in services {
         seed(root, *service, "link")?;
+        if !service.credentials().contains(&"api") {
+            continue;
+        }
         let api = seed(root, *service, "api")?;
         let (_, token) = crate::api::bootstrap_token(api)?;
         replace(
@@ -1129,7 +1132,7 @@ fn remove_service(root: &Path, service: Service) -> Result<()> {
         remove_account(root, service.custody_account(), &service.custody_root())?;
     }
     manager::take_back(root, service)?;
-    for name in ["link", "api"] {
+    for name in service.credentials() {
         remove(&within(root, &credential_file(service, name)))?;
     }
     remove(&within(root, &operator_file(service)))

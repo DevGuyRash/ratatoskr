@@ -194,7 +194,9 @@ impl CustodianClient {
                     return Err(Outcome::UnsupportedForRecipient.into());
                 }
                 let response = remote.exchange(call.clone(), digest).await;
-                if !matches!(&response, Ok((_, seen)) if *seen == digest) {
+                if !matches!(&response, Ok((answer, seen)) if *seen == digest
+                    && !matches!(answer, custodian::protocol::GateAnswer::Refused(Outcome::UnsupportedForRecipient)))
+                {
                     *remote.standing() = None;
                 }
                 response.map(|(answer, _)| answer)
@@ -497,7 +499,7 @@ pub async fn run_custodian(state: PathBuf, principal: PrincipalId) -> Result<()>
 
 // The owned inherited pipe reports EOF even when the gateway
 // is killed and cannot run Drop. No background stdin reader can outlive shutdown.
-async fn parent_closed() {
+pub(crate) async fn parent_closed() {
     #[cfg(windows)]
     let mut pipe = tokio::io::stdin();
     #[cfg(unix)]

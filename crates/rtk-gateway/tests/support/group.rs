@@ -2,8 +2,9 @@
 use crate::{common::*, sdk};
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_proto::{DerivativeValue, PrincipalKind};
-use rtk_sdk::{BrokerClient, SpaceKind};
-use rtk_types::{KeyCustody, SpaceId};
+use rtk_sdk::{BrokerClient, SpaceKind, services::custodian};
+use rtk_types::{CustodianClass, KeyCustody, SpaceId};
+use std::sync::Arc;
 
 pub struct Group {
     pub broker: TestBroker,
@@ -192,4 +193,37 @@ pub async fn allow_gifts(
         .publish_managed_policy(client, space)
         .await
         .unwrap();
+}
+
+/// Only the sender's co-located creator takes the recipient key named by
+/// its endpoint (§7.11). The gateway's peer is a separate, verified custodian.
+pub fn creator(pki: &sdk::Pki, files: &std::path::Path) -> custodian::CustodianConfig {
+    custodian::CustodianConfig {
+        deployment_keys: None,
+        verifier: None,
+        store: custodian::StoreConfig::Sqlite(files.join("creator.db")),
+        key_store: Arc::new(rtk_crypto::MemoryKeyStore::new()),
+        clock: pki.clock.clone(),
+        compute: pki.pool.clone(),
+        network: None,
+        conformance: custodian::ConformanceInput {
+            issued_at: pki.now(),
+            build_digest: [7; 32],
+            constructions: vec!["creator".into()],
+            facts: rtk_sdk::services::custody::Conformance {
+                claimed: CustodianClass::Sc3,
+                signed_build_statement: false,
+                kt_digest_bound: false,
+                every_construction_listed: false,
+                reproducible_harness_pass: false,
+                pinned_vendor_attestation: false,
+                key_build_binding: false,
+                attested_until: None,
+            },
+        },
+        cells: custodian::CellBackend::Unavailable,
+        rng: Box::new(rtk_crypto::OsRng),
+        gate_minted_lifetime: custodian::CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+        reviewed_adapters: Default::default(),
+    }
 }

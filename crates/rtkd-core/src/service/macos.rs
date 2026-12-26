@@ -349,7 +349,11 @@ fn create_log(label: &str, (uid, gid): (u32, u32)) -> Result<()> {
 /// The two launchd jobs and the credentials each receives.
 fn jobs(service: Service) -> [(String, String, &'static [&'static str]); 2] {
     [
-        (service.launchd_label(), service.user(), &["link", "api"]),
+        (
+            service.launchd_label(),
+            service.user(),
+            service.credentials(),
+        ),
         (
             service.custodian_launchd_label(),
             service.custody_account().to_owned(),

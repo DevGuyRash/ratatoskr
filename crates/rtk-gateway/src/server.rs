@@ -355,6 +355,10 @@ impl Gateway {
                 "x-ratatoskr-agent-enforcement",
                 http::HeaderValue::from_static("X0"),
             );
+            response.headers_mut().insert(
+                "x-ratatoskr-custodian",
+                http::HeaderValue::from_static(self.custodian.class().as_str()),
+            );
         }
         Ok(response)
     }

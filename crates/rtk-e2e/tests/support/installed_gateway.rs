@@ -34,14 +34,13 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt, chown},
     path::Path,
     process::{Command, Stdio},
-    sync::Arc,
     time::Duration,
 };
 use zeroize::Zeroizing;
 #[path = "../../../rtk-sdk/tests/common/gifts.rs"]
 mod gifts;
 
-pub const PROOF: &str = "curl as the operator's agent distinguishes a signed webhook from a changed one through the installed gateway. Neither that account nor another can read the gateway's keys or custodian store";
+pub const PROOF: &str = "curl as the operator's agent distinguishes a signed webhook from a changed one through the installed gateway. Neither that account nor another can read the gateway's keys or custodian store. Weakened separation withdraws SC-2 live and at restart";
 const ACCOUNT: &str = "rtk-gateway";
 const STATE: &str = "/var/lib/rtk-gateway";
 const PROGRAM: &str = "/opt/ratatoskr/rtk-gateway";
@@ -172,7 +171,7 @@ struct Agent<'a> {
 }
 
 impl Agent<'_> {
-    fn judge(&self, key: &[u8], request: u8) -> Value {
+    fn judge(&self, key: &[u8], request: u8, class: &str) -> Value {
         let now = SystemClock.now();
         let sent = now.as_millis() / 1000;
         let body = br#"{"built":true}"#;
@@ -224,6 +223,12 @@ impl Agent<'_> {
             headers
                 .to_ascii_lowercase()
                 .contains("x-ratatoskr-agent-enforcement: x0")
+        );
+        assert!(
+            headers
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case(&format!("x-ratatoskr-custodian: {class}"))),
+            "{headers}"
         );
         serde_json::from_str(body).unwrap()
     }
@@ -351,16 +356,74 @@ pub async fn journey(user: &str, other: &str) {
         scanner: CanaryScanner::new([Canary::new(key.to_vec()).unwrap()]).unwrap(),
     };
     for (request, expected) in [(1, true), (2, false)] {
-        let answer = agent.judge(if expected { key.as_slice() } else { &[7; 32] }, request);
+        let answer = agent.judge(
+            if expected { key.as_slice() } else { &[7; 32] },
+            request,
+            "SC-2",
+        );
         assert_eq!(
             answer["reply"]["result"]["output"]["valid"], expected,
             "{answer}"
         );
     }
     private(&agent, other);
+    weakened(&agent, &key).await;
     fs::remove_file(Path::new(STATE).join("gateway.json")).unwrap();
     sender_client.close().await;
     broker.stop().await;
+}
+
+// The issuer and the credential stay the same. Only the custodian's
+// private directory changes, first with the gateway live and then across startup.
+async fn weakened(agent: &Agent<'_>, key: &[u8; 32]) {
+    let root = Path::new("/var/lib/rtk-gateway-custodian");
+    struct Restore<'a>(&'a Path, fs::Permissions);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            fs::set_permissions(self.0, self.1.clone()).unwrap();
+        }
+    }
+    let _restore = Restore(root, fs::metadata(root).unwrap().permissions());
+    fs::set_permissions(root, fs::Permissions::from_mode(0o750)).unwrap();
+    let refused = agent.judge(key, 3, "SC-3");
+    assert_eq!(refused["reply"]["outcome"], "unsupported-for-recipient");
+    assert!(
+        !command(ACCOUNT, PROGRAM)
+            .arg("installed-evidence")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let config = Path::new(STATE).join("gateway.json");
+    assert!(
+        command(ACCOUNT, PROGRAM)
+            .arg("stop")
+            .arg(&config)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    // The control listener exits as it answers stop. Both service managers
+    // restart the supervisor when its released child exits.
+    let end = tokio::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if command(ACCOUNT, PROGRAM)
+            .arg("status")
+            .arg(&config)
+            .output()
+            .unwrap()
+            .status
+            .success()
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < end, "gateway did not restart");
+    }
+    let restarted = agent.judge(key, 4, "SC-3");
+    assert_eq!(restarted["reply"]["outcome"], "unsupported-for-recipient");
 }
 
 async fn give(
@@ -372,36 +435,9 @@ async fn give(
     value: &[u8; 32],
 ) -> SecretHandleId {
     let files = rtk_testkit::private_tempdir().unwrap();
-    let creator_service = custodian::Custodian::open(custodian::CustodianConfig {
-        deployment_keys: None,
-        verifier: None,
-        store: custodian::StoreConfig::Sqlite(files.path().join("creator.db")),
-        key_store: Arc::new(rtk_crypto::MemoryKeyStore::new()),
-        clock: pki.clock.clone(),
-        compute: pki.pool.clone(),
-        network: None,
-        conformance: custodian::ConformanceInput {
-            issued_at: pki.now(),
-            build_digest: [7; 32],
-            constructions: vec!["creator".into()],
-            facts: secrets::custody::Conformance {
-                claimed: CustodianClass::Sc3,
-                signed_build_statement: false,
-                kt_digest_bound: false,
-                every_construction_listed: false,
-                reproducible_harness_pass: false,
-                pinned_vendor_attestation: false,
-                key_build_binding: false,
-                attested_until: None,
-            },
-        },
-        cells: custodian::CellBackend::Unavailable,
-        rng: Box::new(rtk_crypto::OsRng),
-        gate_minted_lifetime: custodian::CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
-        reviewed_adapters: Default::default(),
-    })
-    .await
-    .unwrap();
+    let creator_service = custodian::Custodian::open(group::creator(pki, files.path()))
+        .await
+        .unwrap();
     let key = identity.custodian_key;
     let now = from.0.endpoint.now();
     let creator = from.0.principal;

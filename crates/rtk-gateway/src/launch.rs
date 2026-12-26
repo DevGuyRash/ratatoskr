@@ -190,6 +190,14 @@ pub async fn installed_evidence() -> Result<serde_json::Value> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub async fn installed() -> Result<()> {
+    tokio::select! {
+        result=run_installed()=>result,
+        ()=crate::custodian::parent_closed()=>Err(Outcome::TargetUnavailable.into()),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn run_installed() -> Result<()> {
     let state = installed_state()?;
     let path = state.join("gateway.json");
     if !path.try_exists().map_err(|_| Outcome::Failed)? {

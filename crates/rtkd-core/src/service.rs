@@ -97,7 +97,7 @@ pub const CONFIGURATION: &str = "/etc/ratatoskr";
 /// The user unit of the starter (§17.5). It runs in the session of an account that enables it, as
 /// that account, and never by the installation's own doing.
 pub const STARTER_UNIT: &str = "rtkd-starter.service";
-/// The dedicated system user of every custodian (§17.5). On Windows each has an account of its own
+/// The dedicated system user of endpoint and bridge custodians (§17.5). On Windows each has an account of its own
 /// whose name begins with this.
 pub const CUSTODIAN_USER: &str = "rtk-custodian";
 /// The §17.5 row a system install's custodian constructs, as `rtk_labels::platform` names it.
@@ -118,7 +118,7 @@ const RUNTIME: &str = if cfg!(target_os = "macos") {
 };
 
 /// A service that runs an endpoint, and so has a custodian of its own: the member's endpoint, or
-/// a bridge, which is its own principal (§17.6). Each custodian admits one of these users.
+/// a bridge or gateway with its own principal (§17.6). Each custodian admits one of these users.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Service {
@@ -174,6 +174,15 @@ impl Service {
             #[cfg(not(windows))]
             Service::Gateway => "rtkd-custodian-gateway.service".into(),
             Self::Bridge(_) => format!("rtkd-custodian-{}.service", self.name()),
+        }
+    }
+    /// The operator reaches a gateway only through its own management
+    /// socket. It has no daemon API or operator seed.
+    pub(crate) fn credentials(self) -> &'static [&'static str] {
+        match self {
+            #[cfg(not(windows))]
+            Self::Gateway => &["link"],
+            _ => &["link", "api"],
         }
     }
     /// The gateway's key store is private even from the other custodians.
@@ -504,8 +513,11 @@ impl SystemInstall {
                     },
                     state: user.clone(),
                     runtime: user.clone(),
-                    credentials: credential_line("link", *service)
-                        + &credential_line("api", *service),
+                    credentials: service
+                        .credentials()
+                        .iter()
+                        .map(|name| credential_line(name, *service))
+                        .collect(),
                     hardening: "",
                 }
                 .text(),

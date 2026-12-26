@@ -49,12 +49,14 @@ sudo /opt/ratatoskr/rtkd install --system --uninstall
 
 What may be installed is decided by `release`, the rule every signed update follows (PRD §7.8): the threshold of the pinned signers, a fresh witnessed head of the release log that contains the release, and no older version without a downgrade statement under the same threshold. Only a rotation the signers sign changes them. The log and its witnesses are replaced only by a release whose signers and former witnesses [changed the trust](../../docs/RELEASING.md#change-the-log-or-the-witnesses): the installer then says which log it trusts now, and refuses a `--release-trust` that no such change leads to. `release-records` in `rtk-e2e/examples` makes such records for a lab or an operator's own machines.
 
-Each service (`endpoint`, and one `bridge-<platform>` per bridge) runs as its own user, `rtk-endpoint` or `rtk-bridge-<platform>`. Each has a custodian of its own, and every custodian runs as `rtk-custodian`, whose state under `/var/lib/rtk-custodian` no other account can list. A custodian's socket admits one client: the user of the service it was installed for, by `SO_PEERCRED`, holding a seed that systemd hands to those two units alone (`LoadCredential=`). The binary is `/opt/ratatoskr/rtkd`; configuration and the receipt are in `/etc/ratatoskr`. All of it is root's. The operator's account, under which their agents also run, reaches a service only through its local API at `/run/rtk-<service>/rtkd.sock`; `rtk --service endpoint …` and `rtkd token --service endpoint` use it with the operator's own credential.
+Each endpoint and bridge service (`endpoint`, and one `bridge-<platform>` per bridge) runs as its own user, `rtk-endpoint` or `rtk-bridge-<platform>`. Each has a custodian of its own, and each of those custodians runs as `rtk-custodian`, whose state under `/var/lib/rtk-custodian` no other account can list. A custodian's socket admits one client: the user of the service it was installed for, by `SO_PEERCRED`, holding a seed that systemd hands to those two units alone (`LoadCredential=`). The binary is `/opt/ratatoskr/rtkd`; configuration and the receipt are in `/etc/ratatoskr`. All of it is root's. The operator's account, under which their agents also run, reaches a service only through its local API at `/run/rtk-<service>/rtkd.sock`; `rtk --service endpoint …` and `rtkd token --service endpoint` use it with the operator's own credential.
+
+On Linux and macOS the same installer can add a [separately released gateway](../rtk-gateway/README.md#same-machine-custody). Its supervisor and program run as `rtk-gateway` and its custodian runs as `rtk-gateway-custodian`. Only the service account has the gateway management socket. Agents reach its REST interface with their own delegate credentials. The installation gives the gateway no operator API token.
 
 The custodian states SC-2, and it is in force only while all of the following hold. Both sides check again at every call and otherwise report SC-3 and refuse S2 uses; `rtk --service endpoint daemon status` says which one fails.
 
 - The receipt records a finished installation, and every file it lists is unchanged and root's alone.
-- Both processes run the installed executable, the custodian as `rtk-custodian` with its keys private to it, outside a container.
+- The service and custodian run the installed programs outside a container. The custodian runs under its designated account and keeps its keys private to it.
 - A `ConformanceRecord` under the threshold of the release signers says the harness proved `linux-system-service-identity` with exactly this build (§25 F2).
 - The digest of the custodian's conformance statement is in the custodian key's KT entry. The endpoint certifies the key, its identity authority publishes it, and the endpoint reads it back.
 
@@ -93,6 +95,8 @@ What differs from Linux:
 - The keys are in files. This version uses neither the keychain nor the Secure Enclave, and its programs are not [signed for Apple](../../docs/RELEASING.md#before-the-first-signed-release).
 
 ## Windows system install
+
+The Windows installer supports the endpoint and bridges. It refuses the gateway with `capability-absent`.
 
 **Do not count on it yet.** The [installation test](../rtk-e2e/tests/system_install_windows.rs) started the services under separate virtual accounts and completed a secret’s creation and use. Copying the running services’ files for inspection failed with sharing violations. Upgrade and removal remain unverified.
 

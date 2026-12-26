@@ -322,6 +322,34 @@ impl Installation {
         }
         uid(&service.user())
     }
+    /// Check both live identities as well as the directory which holds the
+    /// gateway's device keys and supervisor socket. No other service shares either UID.
+    pub(crate) fn verify_gateway_account(&self) -> Result<()> {
+        let gateway = Service::Gateway;
+        let own = self.service_uid(gateway)?;
+        let custody = self.custodian_uid(gateway)?;
+        let md = std::fs::symlink_metadata(gateway.state())?;
+        let overlaps = |uid| uid == own || uid == custody;
+        if own == custody
+            || overlaps(0)
+            || overlaps(self.operator)
+            || overlaps(self.custodian)
+            || own != rtk_ipc::current_user_id()
+            || !md.is_dir()
+            || md.uid() != own
+            || md.mode() & 0o077 != 0
+        {
+            return Err(Error::absent(
+                "gateway accounts or private state are not separate",
+            ));
+        }
+        for service in self.receipt.services()? {
+            if service != gateway && overlaps(self.service_uid(service)?) {
+                return Err(Error::absent("another service shares a gateway account"));
+            }
+        }
+        Ok(())
+    }
     /// Only a program covered by this completed installation may act as the gateway.
     pub(crate) fn gateway_program(&self) -> Result<PathBuf> {
         let program = super::gateway_program();
