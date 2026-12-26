@@ -772,9 +772,12 @@ impl Sessions {
         // about it already changes nothing, and what a stop cut off goes on.
         let expulsions = async {
             let mut revoked = 0;
+            let mut retries = VecDeque::new();
             loop {
                 every(EXPULSIONS).await;
-                revoked = self.expel_revoked(&shared, service, revoked).await;
+                revoked = self
+                    .expel_revoked(&shared, service, revoked, &mut retries)
+                    .await;
             }
         };
         // A declaration lapses, and an objection window ends, though nobody writes anything.
@@ -828,19 +831,25 @@ impl Sessions {
         shared: &Arc<Shared<P, J>>,
         service: &Arc<dyn crate::DeviceCodeService>,
         from: u64,
+        retries: &mut VecDeque<PrincipalId>,
     ) -> u64
     where
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
-        let (mut next, principals) = match service.revoked(from).await {
+        let (next, principals) = match service.revoked(from).await {
             Ok(answer) => answer,
             Err(error) => {
                 tracing::debug!(outcome = %error.outcome(), "the organization's authority does not say now whom it revoked");
-                return from;
+                (from, vec![])
             }
         };
-        for principal in principals {
+        // Give new pages the first turn. Rotate at most eight old failures per round,
+        // even on a page read error. Snapshot the count before adding new failures.
+        let retry_count = retries.len().min(8);
+        let mut work = principals;
+        work.extend(retries.drain(..retry_count));
+        for principal in work {
             let put_out = async {
                 match crate::identity::follow(shared, principal).await? {
                     Some(expelled) => {
@@ -852,7 +861,7 @@ impl Sessions {
             // One that has to wait holds up nobody else.
             if let Err(error) = put_out.await {
                 tracing::warn!(%principal, outcome = %error.outcome(), "a member whom the organization's authority revoked is put out in a later round");
-                next = from;
+                retries.push_back(principal);
             }
         }
         next
