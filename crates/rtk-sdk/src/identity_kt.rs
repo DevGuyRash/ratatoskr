@@ -112,6 +112,16 @@ fn attributes(
         .filter(|attribute| !matches!(attribute, KtAttribute::ExternalKeyRole(_)))
         .cloned()
         .collect();
+    if !attributes
+        .iter()
+        .any(|a| matches!(a, KtAttribute::EnrollmentCertificate(_)))
+        && let Some(first) =
+            crate::facts::load(ctx.tx, principal)?.and_then(|facts| facts.chain.into_iter().next())
+    {
+        attributes.push(KtAttribute::EnrollmentCertificate(Box::new(
+            first.certificate,
+        )));
+    }
     let (installed, voided_keys) = crate::identity_bindings::publication(ctx, principal)?;
     let voided = voided_keys
         .iter()

@@ -86,6 +86,9 @@ pub enum KtAttribute {
     /// The signature on the sole listed credential. A restored authority can attest
     /// membership to peers before the member reconnects (§4.7, §19).
     CredentialSignature(rtk_crypto::Signature),
+    /// The authority's original admission, retained across rotations and removals
+    /// so a broker can start journal replay at enrollment (§4.6).
+    EnrollmentCertificate(Box<rtk_proto::Signed<DeviceCertificate>>),
     /// The authority authenticated the first certificate's external admitting device (§4.2).
     SponsoredAdmission(Box<rtk_proto::Signed<rtk_proto::SponsoredAdmission>>),
     /// A handle binding, live or retired.

@@ -32,6 +32,7 @@ on_both! {
     an_objection_reaches_the_next_recovery_with_a_stolen_code => recovered_again;
     only_the_authority_announces_a_recovery => recovery_by_a_device;
     each_recovery_takes_the_code_the_last_one_brought => recovery_codes;
+    only_changes_that_count_for_readers_spend_codes_or_add_objectors => recorded_codes;
     a_settled_code_stays_in_force_without_the_device_that_settled => recovery_settled;
     a_recovery_is_contested_also_once_the_log_drops_its_device => recovery_dropped;
     an_entry_that_no_reader_can_read_is_not_journaled => unreadable;
@@ -2669,4 +2670,93 @@ async fn a_device_removed_after_the_backup_fetches_no_attachment_after_the_resto
     );
     phone.close().await;
     broker.stop().await;
+}
+
+/// §4.6. The server starts at the same certificate as the devices.
+async fn recorded_codes(env: Env) {
+    use rtk_identity::{DeviceSetChange, IdentityRecord, RecoveryBinding};
+    use rtk_proto::Signed;
+    let broker = env.start(Start::default()).await;
+    let founder = env.org.identity();
+    let principal = founder.principal;
+    let mut session = Client::connect(broker.addr, &env.ca, &founder).await;
+    let mut entry = kt_entry_of(principal, &founder.credential, &[&founder.certificate]);
+    entry
+        .attributes
+        .push(rtk_kt::KtAttribute::EnrollmentCertificate(Box::new(
+            founder.certificate.clone(),
+        )));
+    let publication = env.org.sign_as_authority(KtPublication {
+        org: env.org.id,
+        entry,
+        previous: None,
+        journal: 0,
+        issued_at: now(),
+    });
+    let reply = session.call(&KtPublish { publication }).await;
+    open_or_refusal::<KtPublished>(&reply).unwrap();
+    let code = recovery_code();
+    let binding = Signed::sign(
+        RecoveryBinding {
+            principal,
+            key: code.verifying_key(),
+            bound_at: now(),
+        },
+        &founder.key,
+    )
+    .unwrap();
+    offered(
+        &env,
+        &mut session,
+        IdentityRecord::DeviceSet(DeviceSetChange::RecoveryBound { binding }),
+        false,
+    )
+    .await
+    .unwrap();
+    let mut first = env.org.device_of(principal);
+    let (record, next) = recovery(&mut first, &founder, &code);
+    let (_, at) = journaled(&env, &mut session, record).await;
+    assert_eq!(objects(&env, broker.addr, &founder, &first, at).await, 200);
+    let mut child = env.org.device_of(principal);
+    child.certificate = certificate(
+        principal,
+        child.device,
+        &child.key,
+        rtk_proto::Admitter::Device(first.device),
+        &first.key,
+    );
+    let linked = DeviceSetChange::Admitted {
+        certificate: child.certificate.clone(),
+        signer: first.key.verifying_key(),
+    };
+    offered(&env, &mut session, IdentityRecord::DeviceSet(linked), false)
+        .await
+        .unwrap();
+    // This correctly signed rotation predates the change that brought its signer.
+    let rotation = rtk_identity::RecoveryKeyRotation {
+        principal,
+        new_key: recovery_code().verifying_key(),
+        rotated_at: founder.certificate.statement.issued_at,
+    };
+    let changed = DeviceSetChange::RecoveryRotated {
+        device_signature: founder
+            .key
+            .sign(rtk_identity::DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation)
+            .unwrap(),
+        rotation: Signed::sign(rotation, &next).unwrap(),
+        signer: founder.key.verifying_key(),
+    };
+    offered(
+        &env,
+        &mut session,
+        IdentityRecord::DeviceSet(changed),
+        false,
+    )
+    .await
+    .unwrap();
+    let mut last = env.org.device_of(principal);
+    let (record, _) = recovery(&mut last, &founder, &next);
+    let (_, at) = journaled(&env, &mut session, record).await;
+    assert_ne!(objects(&env, broker.addr, &child, &last, at).await, 200);
+    assert_eq!(objects(&env, broker.addr, &founder, &last, at).await, 200);
 }

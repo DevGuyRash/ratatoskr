@@ -430,6 +430,27 @@ pub struct History<'a> {
 }
 
 impl<'a> History<'a> {
+    /// Replay from the original certificate attested by a verified directory
+    /// publication (§4.6). The broker takes the authority's admission as given.
+    pub fn listed(
+        first: &Signed<DeviceCertificate>,
+        code: Option<VerifyingKey>,
+        now: Timestamp,
+        index: &'a JournalIndex<'a>,
+    ) -> Result<Self> {
+        let set = DeviceSet::first(first.clone(), code, None)?;
+        Ok(Self::new(
+            set,
+            ChainEntry {
+                certificate: first.clone(),
+                signer: first.statement.device_key,
+            },
+            now,
+            false,
+            index,
+        ))
+    }
+
     /// Begin from the enrolled device. The caller checks the original enrollment and first code.
     pub fn new(
         set: DeviceSet,

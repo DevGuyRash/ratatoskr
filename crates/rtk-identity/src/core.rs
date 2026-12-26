@@ -363,7 +363,7 @@ impl DeviceSet {
         Ok(set)
     }
 
-    fn first(
+    pub(crate) fn first(
         signed: Signed<DeviceCertificate>,
         recovery_key: Option<VerifyingKey>,
         principal_kind: Option<PrincipalKind>,

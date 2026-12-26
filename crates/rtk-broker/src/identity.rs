@@ -375,9 +375,11 @@ fn made_with(change: &CodeChange, code: &rtk_crypto::VerifyingKey) -> bool {
 }
 
 /// What a principal's journal says of the recoveries of its devices (§4.6), as far as this broker can
-/// tell: it never learns the first recovery signer from the principal's org.
+/// tell. A directory with the original enrollment uses the same replay as members.
 #[derive(Default)]
 pub(crate) struct Recoveries {
+    checked: Option<rtk_identity::DeviceSet>,
+    unusable: bool,
     admitters: std::collections::BTreeMap<rtk_types::DeviceId, rtk_proto::Admitter>,
     /// The keys of each device: the one it came in with, and those it rotated to.
     keys: std::collections::BTreeMap<rtk_types::DeviceId, Vec<rtk_crypto::VerifyingKey>>,
@@ -444,10 +446,23 @@ impl Recoveries {
         let (certificate, code) = announced_device(record, principal, at)
             .ok_or_else(|| BrokerError::refused(Outcome::PolicyDenied))?;
         let mut known = listed.iter().chain(&self.admitted);
-        if known.any(|held| held.device == certificate.statement.device) {
+        if known.any(|held| held.device == certificate.statement.device)
+            || self
+                .checked
+                .as_ref()
+                .is_some_and(|set| set.device(certificate.statement.device).is_some())
+        {
             return Err(BrokerError::refused(Outcome::DeviceDuplicate));
         }
-        // The first code is known to the authority alone, whose word this then is.
+        if self.unusable
+            || self
+                .checked
+                .as_ref()
+                .is_some_and(|set| !set.code_may_follow(&code.rotation.statement))
+        {
+            return Err(BrokerError::refused(Outcome::PolicyInputStale));
+        }
+        // Older directory publications left the first code to the authority.
         let in_force = match self.code {
             Some(held) => held == code.signer,
             None => !self
@@ -615,6 +630,125 @@ fn agreed(
         .is_ok()
 }
 
+/// Project the shared replay into the broker's appeal and publication records.
+/// Current KT membership is not evidence of when a key held authority.
+fn recorded(
+    first: &Signed<rtk_proto::DeviceCertificate>,
+    credential: &rtk_proto::PrincipalCredential,
+    root: &rtk_identity::OrgRoot,
+    entries: &[rtk_identity::JournaledIdentity],
+    now: rtk_types::Timestamp,
+) -> Result<Recoveries, rtk_identity::IdentityError> {
+    use rtk_identity::{DeviceSetChange, IdentityEvent, IdentityRecord, RecoveryState, history};
+    let owner = credential.principal_id;
+    let first_code = history::first_binding(entries, &first.statement)
+        .and_then(|(_, binding, alone)| alone.then_some(binding.statement.key));
+    let index = rtk_identity::JournalIndex::of(entries);
+    let initial = history::History::listed(first, first_code, now, &index)?;
+    let controllers = credential.controller_set.as_ref();
+    let history = initial.follow(
+        entries,
+        &mut rtk_identity::ContestedDevices::default(),
+        controllers,
+        Some(root),
+    )?;
+    let set = &history.set;
+    let window = rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW;
+    let mut found = Recoveries {
+        code: set.recovery_key(),
+        unusable: first_code.is_none(),
+        ..Default::default()
+    };
+    let recoveries = if let Some(initial_set) = controllers {
+        let cx = rtk_identity::IdentityContext {
+            owner,
+            device_set: set,
+            initial_set,
+            root: Some(root),
+            bindings: &[],
+            kt_head_at: now,
+            kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
+            window,
+            suspect: &[],
+            recorded: &[],
+            verifier: None,
+        };
+        let state = rtk_identity::replay_identity(entries, &cx, now)?;
+        found.unusable |= found
+            .code
+            .is_some_and(|code| state.void_codes.contains(&code));
+        state.recoveries
+    } else {
+        rtk_identity::replay_recoveries(entries, owner, set, Some(root), window, now)?
+    };
+    for entry in &history.facts.chain {
+        let cert = &entry.certificate.statement;
+        found.know(cert.device, cert.device_key);
+        found.admitters.insert(cert.device, cert.admitted_by);
+        if set.device(cert.device).is_some_and(|d| d.is_active()) {
+            found.admitted.push(cert.clone());
+        }
+    }
+    for (position, change) in history.applied {
+        match change {
+            DeviceSetChange::KeyRotated { rotation, .. } => {
+                found.know(rotation.device, rotation.new_key);
+                found.rotations.push((position, rotation));
+            }
+            DeviceSetChange::Removed { removal, .. }
+                if entries
+                    .binary_search_by_key(&position, |e| e.position)
+                    .is_ok_and(|i| {
+                        matches!(
+                            entries[i].event,
+                            IdentityEvent::Record(IdentityRecord::Settlement(_))
+                        )
+                    }) =>
+            {
+                found.settled.insert(removal.statement.device);
+            }
+            _ => {}
+        }
+    }
+    for recovery in recoveries {
+        let position = recovery.position;
+        let Ok(i) = entries.binary_search_by_key(&position, |e| e.position) else {
+            continue;
+        };
+        let IdentityEvent::Record(record) = &entries[i].event else {
+            continue;
+        };
+        let Some((certificate, spent)) = history::announced_device(record) else {
+            continue;
+        };
+        let Some(event) = recovery.event else {
+            continue;
+        };
+        if matches!(recovery.state, RecoveryState::Refused(_))
+            || !history
+                .facts
+                .chain
+                .iter()
+                .any(|held| &held.certificate == certificate)
+        {
+            continue;
+        }
+        if recovery.state == RecoveryState::Vetoed {
+            found.contested.insert(position);
+        }
+        found.announced.push(Announced {
+            device: certificate.statement.device,
+            certificate: certificate.clone(),
+            position,
+            code: [spent.signer, spent.rotation.statement.new_key],
+            event,
+            present: Vec::new(),
+        });
+    }
+    found.checked = Some(history.set);
+    Ok(found)
+}
+
 /// Read them. An objection counts from whom it counts for every reader: a device that was there
 /// immediately before, or the recovery signer in force. Anything else that names a recovery changes
 /// nothing.
@@ -631,13 +765,13 @@ where
 {
     use rtk_identity::{DeviceSetChange, IdentityRecord, RecoveryEventKind};
     let window = rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW;
-    let listed = shared
-        .kt
-        .entry(principal)?
-        .map(|entry| entry.devices)
-        .unwrap_or_default();
+    let directory = shared.kt.entry(principal)?;
+    let listed = directory
+        .as_ref()
+        .map_or(&[][..], |entry| entry.devices.as_slice());
+    let mut entries = Vec::new();
     let mut found = Recoveries::default();
-    for device in &listed {
+    for device in listed {
         found.know(device.device, device.device_key);
         // The log names the devices as they are now. One that rotated its key admitted that itself
         // (§4.5): who let the device in is in the journal, like everything of those that are gone.
@@ -664,6 +798,15 @@ where
             let Some((event, data)) = crate::journal::recorded_event(entry.body())? else {
                 continue;
             };
+            if let Some(sequenced_at) = data.sequenced_at
+                && let Ok(Some(identity)) = rtk_identity::IdentityEvent::from_authority(&event)
+            {
+                entries.push(rtk_identity::JournaledIdentity {
+                    position: entry.position(),
+                    sequenced_at,
+                    event: identity,
+                });
+            }
             let AuthorityEvent::IdentityRecord { record, .. } = &event else {
                 continue;
             };
@@ -680,6 +823,48 @@ where
         }
         after = last;
     }
+    if let Some(directory) = directory.as_ref()
+        && let Some(first) = directory.attributes.iter().find_map(|attr| match attr {
+            rtk_kt::KtAttribute::EnrollmentCertificate(first) => Some(first.as_ref()),
+            _ => None,
+        })
+    {
+        let credential = directory
+            .credentials
+            .first()
+            .filter(|credential| {
+                credential.principal_id == principal && first.statement.principal == principal
+            })
+            .ok_or_else(|| BrokerError::refused(Outcome::PolicyInputStale))?;
+        let trust = crate::org_root::trust(shared, credential.org).await?;
+        let (root, _) = trust.current()?;
+        let now = entries
+            .last()
+            .map_or(shared.now(), |entry| shared.now().max(entry.sequenced_at));
+        let mut checked = recorded(first, credential, root, &entries, now)
+            .map_err(|error| BrokerError::refused(error.outcome()))?;
+        for (position, at, event, record, present) in journaled {
+            if let Some(announcement) = checked
+                .announced
+                .iter_mut()
+                .find(|a| a.position == position)
+            {
+                announcement.present = present.unwrap_or_default();
+            }
+            if record.target().is_some()
+                || matches!(
+                    record,
+                    IdentityRecord::DeviceSet(_)
+                        | IdentityRecord::Settlement(_)
+                        | IdentityRecord::Recovery { .. }
+                )
+            {
+                checked.history.push((position, at, event));
+            }
+        }
+        return Ok(checked);
+    }
+    // Records from before the directory retained the first certificate.
     for (position, at, event, record, present) in journaled {
         if let Some(target) = record.target() {
             let counts = |announced: &&Announced| {
@@ -961,7 +1146,8 @@ where
     let known = recoveries(shared, principal).await?;
     known.recovery(record, principal, at, &listed)?;
     let mut present: Vec<rtk_proto::DeviceCertificate> = Vec::new();
-    for held in listed.iter().chain(&known.admitted) {
+    let legacy = listed.iter().filter(|_| known.checked.is_none());
+    for held in legacy.chain(&known.admitted) {
         if known.settled.contains(&held.device)
             || present.iter().any(|other| other.device == held.device)
             || shared.is_revoked(principal, held.device).await?
