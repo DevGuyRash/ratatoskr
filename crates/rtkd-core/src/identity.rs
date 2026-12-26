@@ -40,7 +40,7 @@ const AFTER_DECISION: Duration = Duration::from_secs(20);
 /// §4.11): a human's first device enrolls only with a passkey assertion it verifies, made with
 /// user verification over the enrollment's challenge, and a passkey bound to a controller role
 /// signs only with assertions it verifies over the digest of each statement.
-struct PasskeyVerifier(rtk_crypto::WebAuthnRelyingParty);
+pub(crate) struct PasskeyVerifier(pub(crate) rtk_crypto::WebAuthnRelyingParty);
 
 impl rtk_identity::WebAuthnVerifier for PasskeyVerifier {
     fn verify(

@@ -2141,7 +2141,7 @@ async fn kt_restored_locally(env: Env) {
         ("GET", "/v1/kt/checkpoint", Vec::new()),
         ("POST", "/v1/kt/lookup", lookup),
     ] {
-        assert_eq!(https.request(method, path, body, &[]).await.status, 404);
+        assert_eq!(https.request(method, path, body, &[]).await.status, 503);
     }
     let client = Client::connect(broker.addr, &env.ca, &alice).await;
     client.close().await;
@@ -2195,7 +2195,7 @@ async fn kt_record_forged(env: Env) {
             .request("GET", "/v1/kt/checkpoint", Vec::new(), &[])
             .await
             .status,
-        404
+        503
     );
     for device in [&stranger, &alice] {
         assert_eq!(

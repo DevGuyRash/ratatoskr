@@ -19,6 +19,24 @@ use rtk_types::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{collections::BTreeSet, sync::Arc};
 
+/// A private page of current organization membership (§13.9).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct MemberQuery {
+    pub from: u64,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct MemberPage {
+    pub members: Vec<Member>,
+    pub next: Option<u64>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Member {
+    pub principal: PrincipalId,
+    pub kind: PrincipalKind,
+    pub handle: Option<String>,
+    pub devices: Vec<DeviceId>,
+}
+
 /// Root-certified namespace and the exact operator keys authorized to manage this authority.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrgConfiguration {
@@ -623,6 +641,43 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         }
         Ok(())
     }
+    /// Administrator-only membership, in enrollment order (§13.9). Advance
+    /// across unrelated journal pages too. Expelled principals are not members.
+    pub async fn members(
+        &self,
+        command: Signed<OperatorCommand<MemberQuery>>,
+    ) -> Result<MemberPage> {
+        self.db.sync().await?;
+        self.verify_operator(&command).await?;
+        let from = command.statement.action.from.max(1);
+        let page = self.db.notifications(from, 128).await?;
+        let mut members = Vec::new();
+        for (_, notice) in page.notifications {
+            if let AuthorityNotification::Enrolled(result) = notice {
+                let principal = result.credential.statement.principal_id;
+                let record = self.principal(principal).await?;
+                if !record.revoked {
+                    let credential = record.enrollment.credential.statement;
+                    members.push(Member {
+                        principal,
+                        kind: credential.kind,
+                        handle: credential.handle,
+                        devices: record
+                            .devices
+                            .iter()
+                            .map(|c| c.statement.device)
+                            .filter(|d| !record.revoked_devices.contains(d))
+                            .collect(),
+                    });
+                }
+            }
+        }
+        Ok(MemberPage {
+            members,
+            next: (page.next_cursor > from).then_some(page.next_cursor),
+        })
+    }
+
     pub async fn issue_ticket(
         &self,
         command: Signed<OperatorCommand<IssueTicket>>,
@@ -986,6 +1041,99 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         self.commit_kt(tx).await?;
         Ok(result)
     }
+    /// The native first-device ceremony of §4.2. The driver supplies the SDK's
+    /// rendering and the deployment's WebAuthn verifier, never a remote rendering.
+    pub async fn enroll_first_device(
+        &self,
+        claim: rtk_identity::TicketClaim,
+        rendering: String,
+        verifier: impl rtk_identity::WebAuthnVerifier + Send + 'static,
+    ) -> Result<EnrollmentResult> {
+        let presentation = claim.presentation;
+        let digest = presentation.digest()?;
+        let id = presentation.proof.ticket;
+        let mut tx = self.begin_kt().await?;
+        let receipt = key("first-device-receipt", &id)?;
+        if let Some((prior, result)) = self
+            .db
+            .read::<([u8; 32], EnrollmentResult)>(receipt)
+            .await?
+        {
+            return if prior == digest {
+                Ok(result)
+            } else {
+                Err(denied())
+            };
+        }
+        let tk = key("ticket", &id)?;
+        let mut record: TicketRecord = self.db.read(tk).await?.ok_or_else(missing)?;
+        if record.ticket.mode != EnrollmentMode::HumanFirstDevice
+            || record.plan.kind != PrincipalKind::Human
+        {
+            return Err(denied());
+        }
+        let now = self.clock.now();
+        let keys = self.keys.clone();
+        let (ticket, presentation, checked) = self
+            .compute
+            .submit(move || -> Result<_> {
+                let key = keys
+                    .agreement_key(crate::STORAGE_KEY)?
+                    .ok_or_else(missing)?;
+                let token = rtk_crypto::hpke_open(
+                    &key,
+                    rtk_identity::TICKET_CLAIM_CONTEXT,
+                    &digest,
+                    &claim.sealed_token,
+                )?;
+                let mut ticket = record.ticket;
+                let checked = ticket.redeem_presentation(
+                    &EnrollmentToken::from_bytes(&token)?,
+                    &presentation,
+                    Some(&rendering),
+                    Some(&verifier),
+                    now,
+                )?;
+                Ok((ticket, presentation, checked))
+            })?
+            .await??;
+        record.ticket = ticket;
+        let recovery = presentation.recovery.ok_or_else(denied)?;
+        let binding = Signed {
+            statement: rtk_identity::RecoveryBinding {
+                principal: record.plan.principal,
+                key: recovery.key,
+                bound_at: recovery.bound_at,
+            },
+            signature: recovery.signature,
+        };
+        binding.verify(&checked.device_key)?;
+        if recovery.bound_at > now
+            || recovery.bound_at < presentation.certificate.statement.issued_at
+        {
+            return Err(denied());
+        }
+        let mut plan = record.plan.clone();
+        plan.controllers = Some(presentation.controllers);
+        plan.recovery_key = Some(recovery.key);
+        self.validate_plan(&plan)?;
+        self.check_certificate(
+            &presentation.certificate.statement,
+            &plan,
+            checked.device,
+            checked.device_key,
+            now,
+        )?;
+        let result = self
+            .record_enrollment(&plan, presentation.certificate, id, &mut tx)
+            .await?;
+        tx.changes.push(self.db.change(tk, &record).await?);
+        tx.changes
+            .push(self.db.change(receipt, &(digest, &result)).await?);
+        self.commit_kt(tx).await?;
+        Ok(result)
+    }
+
     pub(crate) fn check_certificate(
         &self,
         cert: &DeviceCertificate,

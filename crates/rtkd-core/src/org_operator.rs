@@ -1,4 +1,4 @@
-//! Operator commands for the separate identity authority (PRD §4.2, §4.7, §20.1).
+//! Operator commands for the separate identity authority (PRD §4.2, §4.7, §13.9, §20.1).
 use crate::{
     Error, Result,
     ops::domain,
@@ -97,4 +97,76 @@ pub async fn revoke(
         return Err(Error::malformed("authority revocation reply"));
     };
     print(&serde_json::json!({"revoked": event}))
+}
+
+/// Sign a first-device invitation. The bearer goes only to a new private file.
+pub async fn invite(state: &Path, directory: &Path, out: &Path) -> Result<()> {
+    use std::io::Write;
+    let (org, signer) = operator(state, directory)?;
+    let mut id = [0; 16];
+    rand_core::RngCore::fill_bytes(&mut rtk_crypto::OsRng, &mut id);
+    let principal = PrincipalId::from_bytes(id);
+    confirmed(&mut DeviceInput::stdin(), format!("Invite one person to organization {org} as {principal}. Whoever holds the file can enroll with their own passkey. Give it only to the intended member.")).await?;
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+    let authority = crate::roles::authority_provisioning(state)?
+        .ok_or_else(|| Error::denied("authority configuration"))?
+        .organization
+        .statement
+        .authority;
+    let action = rtk_authority::IssueTicket {
+        plan: rtk_authority::EnrollmentPlan {
+            principal,
+            kind: rtk_proto::PrincipalKind::Human,
+            controllers: None,
+            client_class: rtk_types::ClientClass::Native,
+            key_custody: rtk_types::KeyCustody::PrincipalHeld,
+            credential_expiry: authority
+                .expiry
+                .min(now.saturating_add(rtk_identity::CREDENTIAL_LIFETIME)),
+            recovery_key: None,
+        },
+        mode: rtk_identity::EnrollmentMode::HumanFirstDevice,
+        admitting_device: None,
+        lifetime: rtk_types::defaults::TICKET_LIFETIME,
+    };
+    let command = crate::identity_authority::command(org, &signer, action, now)?;
+    let (AuthorityResponse::HumanInvitation(ticket, key), Some(token)) =
+        call(state, AuthorityRequest::InviteHuman(command)).await?
+    else {
+        return Err(Error::malformed("human invitation reply"));
+    };
+    let invitation = rtk_sdk::TicketHandoff::issued(*ticket, key, token)
+        .to_text()
+        .map_err(domain)?;
+    let mut file = rtk_crypto::private_fs::create(out)?;
+    file.write_all(invitation.as_bytes())?;
+    file.sync_all()?;
+    print(&serde_json::json!({"principal": principal, "org": org}))
+}
+
+/// Follow private enrollment pages; no directory or public KT listing is involved.
+pub async fn members(state: &Path, directory: &Path) -> Result<()> {
+    let (org, signer) = operator(state, directory)?;
+    let mut from = 1;
+    let mut members = Vec::new();
+    loop {
+        let command = crate::identity_authority::command(
+            org,
+            &signer,
+            rtk_authority::MemberQuery { from },
+            rtk_env::Clock::now(&rtk_env::SystemClock),
+        )?;
+        let (AuthorityResponse::Members(page), None) =
+            call(state, AuthorityRequest::Members(command)).await?
+        else {
+            return Err(Error::malformed("membership page"));
+        };
+        members.extend(page.members);
+        match page.next {
+            Some(next) if next > from => from = next,
+            Some(_) => return Err(Error::malformed("membership cursor")),
+            None => break,
+        }
+    }
+    print(&serde_json::json!({"members": members, "org": org}))
 }

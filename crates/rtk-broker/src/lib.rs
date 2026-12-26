@@ -141,7 +141,7 @@ pub use router::{
     AddressClass, Authority, AuthorityChange, CommittedAuthority, DeviceCodeReply,
     DeviceCodeService, Expelled, Followed, FrameService, FrameSink, JournalPage, LinkAnswer,
     LinkRequest, LinkResponse, LinkService, Listing, News, Pending, Router, SecretRevocations,
-    ServiceRequest,
+    ServiceRequest, TransparencyQuery,
 };
 pub use server::{EXPORTER_LABEL, PROOF_HEADER};
 pub use session::{hold_refusal, refusal, refusal_floor};
@@ -149,6 +149,10 @@ pub use sink::SinkSession;
 pub use wire::TrustAnchor;
 
 pub mod request_control;
+
+/// Maximum public enrollment request including the first-device ceremony
+/// and WebAuthn assertion (§4.2). The broker, relay and native client agree.
+pub const ENROLLMENT_REQUEST_BYTES: usize = 64 * 1024;
 
 /// Flush using the writing handle. Windows cannot flush a read-only file.
 async fn publish_bytes(

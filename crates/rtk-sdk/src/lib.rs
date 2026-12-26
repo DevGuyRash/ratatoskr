@@ -172,6 +172,7 @@ mod gateway_read;
 mod handling;
 mod handoff;
 mod identity_bindings;
+pub use identity_bindings::replay_authority;
 mod identity_card;
 mod identity_confirm;
 mod identity_journal;
@@ -238,7 +239,10 @@ mod read_claim;
 mod receive;
 mod recovery_evidence;
 mod recovery_handoff;
-pub use identity_ticket::{FirstDeviceDecision, TicketBearer, TicketHandoff, TicketPresented};
+pub use identity_ticket::{
+    FirstDeviceDecision, TicketBearer, TicketHandoff, TicketPresented,
+    binding_of as presented_recovery_binding, presentation_rendering,
+};
 pub use recovery_handoff::{BackupRecipient, RECOVERY_CODE_CONTEXT, ReleasedCode};
 mod broker_consent;
 mod reinitialize;

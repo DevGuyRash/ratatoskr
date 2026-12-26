@@ -8,7 +8,7 @@ use rtk_types::{Outcome, PrincipalId};
 use zeroize::Zeroizing;
 
 /// The longest message but a page of a journal: an enrollment step with who asks.
-const STEP: usize = 8192 + 33;
+const STEP: usize = rtk_broker::ENROLLMENT_REQUEST_BYTES + 33;
 
 /// The parent only relays the broker's four private message types. It never
 /// accepts an authority operation chosen by a network client.
@@ -360,6 +360,22 @@ impl rtk_broker::DeviceCodeService for DeviceCodeService {
                 Err(BrokerError::Refused(Outcome::NotAdmitted | Outcome::NotFound)) => Ok(None),
                 Err(error) => Err(error),
                 Ok(_) => Err(BrokerError::refused(Outcome::Malformed)),
+            }
+        })
+    }
+    fn transparency(
+        &self,
+        query: rtk_broker::TransparencyQuery,
+    ) -> Pending<'_, BrokerResult<Option<Vec<u8>>>> {
+        Box::pin(async move {
+            match self.ask(&JournalStep::Transparency(query)).await? {
+                AuthorityResponse::Lookup(result) => match *result {
+                    rtk_kt::LookupResult::Found(lookup) => Ok(Some(rtk_codec::to_vec(&*lookup)?)),
+                    rtk_kt::LookupResult::NotFound => Ok(None),
+                },
+                AuthorityResponse::Checkpoint(Some(note)) => Ok(Some(note.as_bytes().to_vec())),
+                AuthorityResponse::Consistency(proof) => Ok(Some(proof)),
+                _ => Err(BrokerError::refused(Outcome::TargetUnavailable)),
             }
         })
     }

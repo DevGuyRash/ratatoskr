@@ -2,6 +2,8 @@
 //! `rtkd org-root` steps on each key holder's machine, `rtk org-root` on a member's, the org's own
 //! authority and broker, and a member that shares no space with whoever published the change.
 #![cfg(unix)]
+#[path = "support/first_device.rs"]
+mod first_device;
 #[path = "support/recovery_client.rs"]
 mod recovery_client;
 #[path = "support/second_device.rs"]
@@ -42,7 +44,9 @@ fn step(args: &[&str], input: &str) -> Result<Vec<Value>, String> {
         match value["code"].as_str() {
             Some(code) => {
                 let rendered = value["rendered"].as_str().unwrap();
-                if args[0] == "revoke" {
+                if args[0] == "invite" {
+                    assert!(rendered.contains("Invite one person"), "{rendered}");
+                } else if args[0] == "revoke" {
                     assert!(rendered.contains(args[args.len() - 1]), "{rendered}");
                 } else {
                     assert!(rendered.contains("oot: "));
@@ -374,7 +378,7 @@ fn certified(org: &mut Org) -> (Offline, RemoteBrokerProvision, rtk_sdk::KtTrust
         origin: format!("rtk.{}/kt/1", pins.namespace),
         log_key: pins.kt_log,
         vrf: pins.kt_vrf,
-        ..support::static_kt::trust()
+        witnesses: rtk_sdk::local_broker::kt_trust(&broker).unwrap().witnesses,
     };
     let offline = Offline { directory, trust };
     // The fixture signed a configuration for another root; the tool's replaces it whole.
@@ -867,4 +871,170 @@ async fn the_authoritys_certificate_is_renewed_under_the_same_root() {
     let entry = org.kt_entry(&running, human.principal).await.unwrap();
     assert!(entry.credentials.iter().all(|held| held.expiry > ends));
     running.stop().await;
+}
+
+/// The first-device page talks to a test authenticator just as in two_machines.
+/// Only the host setup supplies the pins. Every invitation, approval and
+/// revocation goes through a shipped command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invited_people_meet_and_a_service_revocation_removes_only_the_named_device() {
+    use rtk_api::{
+        dto::{Reply, SecurityQuestion},
+        ops,
+    };
+    use serde_json::json;
+    use std::time::Duration;
+    let mut org = Org::new();
+    let (offline, provision, kt, _) = certified(&mut org);
+    let host = host(&org).await;
+    let operator = |action: &str, args: &[&str]| {
+        let key = offline.path("operator");
+        let common = [
+            action,
+            "--state-dir",
+            org.state.path().to_str().unwrap(),
+            "--key-dir",
+            key.to_str().unwrap(),
+        ];
+        step(&[common.as_slice(), args].concat(), "")
+            .unwrap()
+            .remove(0)
+    };
+    let enroll = |member: &Member| {
+        let path = member.workspace.path().join("invitation");
+        let principal = operator("invite", &["--out", path.to_str().unwrap()])["principal"].clone();
+        let page = std::fs::File::create(
+            Path::new(env!("CARGO_TARGET_TMPDIR")).join("first-device-page.lock"),
+        )
+        .unwrap();
+        page.lock().unwrap();
+        let mut command = Command::new(support::binary());
+        command
+            .env_clear()
+            .args(["device", "enroll", "--state-dir"])
+            .arg(member.state.path())
+            .arg("--invitation")
+            .arg(path);
+        let mut enrolling = first_device::Enrolling::start(command);
+        enrolling.confirm();
+        assert!(!enrolling.finish().is_empty());
+        principal
+    };
+    let owner = Member::new(&provision, &kt);
+    let guest = Member::new(&provision, &kt);
+    let (owner_id, guest_id) = tokio::task::block_in_place(|| (enroll(&owner), enroll(&guest)));
+    let directory = operator("members", &[]);
+    let members = directory["members"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[0]["principal"], owner_id);
+    assert_eq!(members[1]["principal"], guest_id);
+    let guest_device = members[1]["devices"][0].as_str().unwrap();
+    let owner_daemon = Daemon::start(owner.state.path()).await;
+    let guest_daemon = Daemon::start(guest.state.path()).await;
+    assert_eq!(owner.up(&provision)["result"]["principal"], owner_id);
+    assert_eq!(guest.up(&provision)["result"]["principal"], guest_id);
+    let until = |member: &Member, args: &[&str], ready: &dyn Fn(&Value) -> bool| {
+        let end = std::time::Instant::now() + Duration::from_secs(180);
+        loop {
+            let reply = member.run(args);
+            if ready(&reply) {
+                break reply["result"].clone();
+            }
+            assert!(std::time::Instant::now() < end, "{args:?}: {reply}");
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    };
+    let mut policy = rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Team).policy;
+    policy.discoverability = rtk_types::Discoverability::Unlisted;
+    policy.join_mode = rtk_proto::JoinMode::RequestToJoin;
+    policy.floor.max_separation = rtk_types::ControllerSeparation::Cc3;
+    policy.expansion_hold = false;
+    policy.min_label = rtk_types::ConfidentialityLabel::Sealed;
+    let create = json!({
+        "name": "team", "template": "template.team", "confidentiality": policy.confidentiality,
+        "discoverability": policy.discoverability, "required_capabilities": [],
+        "retention": null, "policy": policy, "profile": "standard", "history_policy": "none",
+        "archive_custodians": [], "witnesses": null, "kt_max_staleness": null, "verified_within": null,
+    }).to_string();
+    let completed = |reply: &Value| reply["status"] == "completed";
+    let space = until(&owner, &["space", "create", "--args", &create], &completed)["space"].clone();
+    let ask = json!({"space": space, "note": "let me in", "introduction": null}).to_string();
+    let request = until(&guest, &["join", "--args", &ask], &completed)["request"].clone();
+    let approve = json!({"request": request,"approve":true,"proposal":null}).to_string();
+    until(&owner, &["join", "approve", "--args", &approve], &|reply| {
+        reply["outcome"] == "durably-queued"
+    });
+    let read = json!({"space": space}).to_string();
+    until(&guest, &["space", "get", "--args", &read], &completed);
+    let question = SecurityQuestion::Readers {
+        space: serde_json::from_value(space).unwrap(),
+    };
+    let readers = async || {
+        let answer = owner_daemon
+            .client()
+            .call::<ops::SecurityAnswer>(&question, Duration::from_secs(10))
+            .await
+            .unwrap();
+        let Reply::Completed { result } = answer.reply else {
+            panic!("reader roster")
+        };
+        let rtk_labels::TypedAnswer::Confidentiality(view) = result.answer() else {
+            panic!("reader roster")
+        };
+        (
+            view.epoch,
+            view.roster
+                .iter()
+                .map(|r| r.device.to_string())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let (before, devices) = readers().await;
+    assert!(devices.iter().any(|id| id == guest_device));
+    guest_daemon.stop().await;
+    {
+        let runtime = rtkd_core::endpoint::EndpointRuntime::open(guest.state.path())
+            .await
+            .unwrap();
+        let posture = runtime
+            .endpoint()
+            .posture(runtime.device())
+            .await
+            .unwrap()
+            .unwrap();
+        let issued = posture.statement.issued.unwrap();
+        let named = issued.named.expect("the service names the enrolled device");
+        let root = provision.anchor.org_root().unwrap();
+        let name =
+            rtk_identity::NamedDevice::verify(&named, &issued.authority, &root, SystemClock.now())
+                .unwrap();
+        assert_eq!(name.device, runtime.device());
+        assert_eq!(name.key, runtime.endpoint().device_key());
+    }
+    operator(
+        "revoke",
+        &[
+            "--principal",
+            guest_id.as_str().unwrap(),
+            "--device",
+            guest_device,
+        ],
+    );
+    let roster = operator("members", &[]);
+    assert_eq!(roster["members"][1]["principal"], guest_id);
+    assert_eq!(roster["members"][1]["devices"], json!([]));
+    tokio::time::timeout(Duration::from_secs(180), async {
+        loop {
+            let (after, devices) = readers().await;
+            if !devices.iter().any(|id| id == guest_device) {
+                assert_eq!(after, before + 1);
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    })
+    .await
+    .expect("the owner removes the revoked device");
+    owner_daemon.stop().await;
+    host.stop().await;
 }

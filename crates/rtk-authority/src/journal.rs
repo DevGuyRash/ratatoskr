@@ -87,10 +87,46 @@ struct Walk {
     devices: Vec<Signed<DeviceCertificate>>,
     recoveries: Vec<crate::Recovery>,
     changes: Vec<PlacedChange>,
+    waiting: std::collections::HashMap<VerifyingKey, Vec<DeviceSetChange>>,
 }
 impl Walk {
     fn holds(&self, device: DeviceId) -> bool {
         self.set.device(device).is_some()
+    }
+    /// Replay by signing key (§4.5). A statement received before the journal
+    /// supplies its signer waits for that key. Drain in journal order, including
+    /// successive rotations, without recursion or retrying unrelated entries.
+    fn in_key_order(&mut self, change: &DeviceSetChange) {
+        let mut ready = std::collections::VecDeque::from([change.clone()]);
+        while let Some(change) = ready.pop_front() {
+            if change.principal() != self.set.principal() {
+                continue;
+            }
+            let (needs, supplies) = match &change {
+                DeviceSetChange::KeyRotated { rotation, .. } => {
+                    (rotation.old_key, Some(rotation.new_key))
+                }
+                DeviceSetChange::Admitted {
+                    certificate,
+                    signer,
+                } => (*signer, Some(certificate.statement.device_key)),
+                DeviceSetChange::Removed { signer, .. }
+                | DeviceSetChange::RecoveryRotated { signer, .. } => (*signer, None),
+                DeviceSetChange::RecoveryBound { .. } => continue,
+            };
+            if !self.set.active_device_keys().any(|key| key == needs) {
+                self.waiting.entry(needs).or_default().push(change);
+                continue;
+            }
+            let before = (self.devices.len(), self.changes.len());
+            self.apply(&change);
+            if before != (self.devices.len(), self.changes.len())
+                && let Some(key) = supplies
+                && let Some(waiting) = self.waiting.remove(&key)
+            {
+                ready.extend(waiting);
+            }
+        }
     }
     /// Apply a change if it checks; one that does not says nothing.
     fn apply(&mut self, change: &DeviceSetChange) {
@@ -176,6 +212,7 @@ fn walk(
         devices: vec![record.enrollment.certificate.clone()],
         recoveries: Vec::new(),
         changes: Vec::new(),
+        waiting: Default::default(),
     };
     let mut linked = BTreeSet::new();
     for entry in entries {
@@ -192,7 +229,7 @@ fn walk(
                     }
                 }
                 if !void.contains(&entry.position) {
-                    walk.apply(change);
+                    walk.in_key_order(change);
                 }
             }
             IdentityRecord::Settlement(settlement) => {
@@ -203,7 +240,7 @@ fn walk(
                     .is_some_and(|code| settlement.check(&walk.set, &code).is_ok())
                 {
                     for change in &settlement.changes() {
-                        walk.apply(change);
+                        walk.in_key_order(change);
                     }
                 }
             }
@@ -237,7 +274,7 @@ fn walk(
             && let Admitter::Device(admitter) = c.admitted_by
             && let Some(signer) = walk.set.device(admitter).map(|held| held.current_key())
         {
-            walk.apply(&DeviceSetChange::Admitted {
+            walk.in_key_order(&DeviceSetChange::Admitted {
                 certificate: certificate.clone(),
                 signer,
             });
@@ -263,6 +300,23 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         &self,
         principal: PrincipalId,
         entries: &[JournaledIdentity],
+    ) -> Result<Option<JournalStanding>> {
+        self.follow_journal_with(principal, entries, |context, now| {
+            rtk_identity::replay_identity(entries, context, now).map_err(Into::into)
+        })
+        .await
+    }
+
+    /// The deployment supplies the evidence and authenticator checks it shares with
+    /// endpoints. The service owns the device history and the resulting KT update.
+    pub async fn follow_journal_with(
+        &self,
+        principal: PrincipalId,
+        entries: &[JournaledIdentity],
+        replay: impl FnOnce(
+            &IdentityContext<'_>,
+            rtk_types::Timestamp,
+        ) -> Result<rtk_identity::IdentityState>,
     ) -> Result<Option<JournalStanding>> {
         let mut tx = self.begin_kt().await?;
         let pk = key("principal", &principal)?;
@@ -304,24 +358,25 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let managed: Option<ControllerSet> =
             self.db.read(key("org-controller-set", &principal)?).await?;
         let set = held.enrollment.credential.statement.controller_set.as_ref();
-        // Statements that only an external key or a passkey signed are not judged here. Whoever reads
-        // a declaration holds it to the set in force, so what is missed gives nobody a class.
-        let state = set.filter(|_| managed.is_none()).and_then(|initial_set| {
-            let context = IdentityContext {
-                owner: principal,
-                initial_set,
-                device_set: &walked.set,
-                root: Some(&self.root),
-                bindings: &[],
-                kt_head_at: now,
-                kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
-                window,
-                suspect: &[],
-                recorded: &[],
-                verifier: None,
-            };
-            rtk_identity::replay_identity(entries, &context, now).ok()
-        });
+        let state = set
+            .filter(|_| managed.is_none())
+            .map(|initial_set| {
+                let context = IdentityContext {
+                    owner: principal,
+                    initial_set,
+                    device_set: &walked.set,
+                    root: Some(&self.root),
+                    bindings: &[],
+                    kt_head_at: now,
+                    kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
+                    window,
+                    suspect: &[],
+                    recorded: &[],
+                    verifier: None,
+                };
+                replay(&context, now)
+            })
+            .transpose()?;
 
         let mut record = held.clone();
         // A code that the controllers in force ended admits nobody any more.

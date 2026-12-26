@@ -39,6 +39,8 @@ pub enum AuthorityRequest {
     OrgManagedControllers(PrincipalId),
     /// Operator-issued ticket; the reply carries the bearer as its secret.
     IssueTicket(Signed<OperatorCommand<IssueTicket>>),
+    InviteHuman(Signed<OperatorCommand<IssueTicket>>),
+    Members(Signed<OperatorCommand<rtk_authority::MemberQuery>>),
     /// Parent-issued agent ticket; the reply carries the bearer as its secret.
     IssueParentTicket(Signed<ParentTicketRequest>),
     /// Redeem an agent or org-managed ticket. The request carries the bearer as its secret.
@@ -152,6 +154,8 @@ pub enum AuthorityResponse {
     ApprovalKey(rtk_crypto::VerifyingKey),
     Controllers(Box<rtk_proto::ControllerSet>),
     Ticket(Box<EnrollmentTicket>),
+    HumanInvitation(Box<EnrollmentTicket>, rtk_crypto::X25519Public),
+    Members(rtk_authority::MemberPage),
     DeviceCode {
         ticket: Box<EnrollmentTicket>,
         /// Shown to the enrolling user only, never stored.

@@ -25,6 +25,7 @@ const JUST_NOW: DurationMs = DurationMs::from_secs(10);
 /// What the broker asks about journals.
 #[derive(Serialize, Deserialize)]
 pub(super) enum JournalStep {
+    Transparency(rtk_broker::TransparencyQuery),
     /// The identity events of `principal` after `after` and through `through`, of a journal that ends
     /// at `head`, with their positions and the broker's times.
     Follow {
@@ -101,6 +102,29 @@ pub(in super::super) async fn journal<P: JournalApplier, J: JournalStore>(
     )
     .map_err(|_| AuthorityFailure::of(Outcome::Malformed))?;
     let (principal, after, through, head, entries) = match step {
+        JournalStep::Transparency(query) => {
+            use rtk_broker::TransparencyQuery as Query;
+            return Ok(match query {
+                Query::Lookup(identifier) => {
+                    AuthorityResponse::Lookup(Box::new(service.kt_lookup(identifier).await?))
+                }
+                Query::Checkpoint => {
+                    AuthorityResponse::Checkpoint(service.kt_checkpoint().await?.map(Box::new))
+                }
+                Query::Consistency { size, root } => {
+                    let checkpoint = service
+                        .kt_checkpoint()
+                        .await?
+                        .ok_or_else(|| AuthorityFailure::of(Outcome::TargetUnavailable))?;
+                    let old = rtk_kt::LogHead {
+                        origin: checkpoint.head().origin.clone(),
+                        size,
+                        root,
+                    };
+                    AuthorityResponse::Consistency(service.kt_consistency(old).await?)
+                }
+            });
+        }
         JournalStep::Revoked(from) => {
             let (next, principals) = service.revoked_since(from).await?;
             return Ok(AuthorityResponse::RevokedSince { next, principals });
@@ -186,6 +210,27 @@ impl Held {
     }
 }
 
+pub(super) async fn standing<P: JournalApplier, J: JournalStore>(
+    service: &Authority<P, J, FileKeyStore>,
+    principal: PrincipalId,
+    entries: &[JournaledIdentity],
+) -> Result<Option<rtk_authority::JournalStanding>, AuthorityFailure> {
+    let verifier = super::verifier()?;
+    Ok(service
+        .follow_journal_with(principal, entries, |context, now| {
+            rtk_sdk::replay_authority(
+                entries,
+                &rtk_identity::IdentityContext {
+                    verifier: Some(&verifier),
+                    ..*context
+                },
+                now,
+            )
+            .map_err(|error| rtk_authority::Error::Refused(rtk_types::HasOutcome::outcome(&error)))
+        })
+        .await?)
+}
+
 /// What the whole journal in `held` makes of `principal`.
 async fn judged<P: JournalApplier, J: JournalStore>(
     service: &Authority<P, J, FileKeyStore>,
@@ -193,16 +238,26 @@ async fn judged<P: JournalApplier, J: JournalStore>(
     held: &Held,
     now: Timestamp,
 ) -> Result<Option<JournalNews>, AuthorityFailure> {
-    let Some(standing) = service.follow_journal(principal, &held.entries).await? else {
+    let Some(standing) = standing(service, principal, &held.entries).await? else {
         return Ok(None);
     };
     let authority = service.configuration().authority.clone();
     let mut declarations = Vec::new();
-    if let Some(set) = &standing.controllers {
+    if let Some(set) = &standing.controllers
+        && now < standing.record.enrollment.credential.statement.expiry
+    {
         for device in &standing.active {
             if standing.custody.latest(*device).is_none() {
                 continue;
             }
+            let key = service.active_device(*device).await?;
+            let keys = rtk_sdk::DeviceKeys::from_standing(
+                key,
+                *device,
+                set,
+                &standing.active,
+                &standing.custody,
+            );
             let Some(posture) = MemberPosture::issue(
                 principal,
                 *device,
@@ -210,13 +265,13 @@ async fn judged<P: JournalApplier, J: JournalStore>(
                 set,
                 &standing.active,
                 &standing.custody,
-                None,
+                Some(&keys),
                 held.said.get(device),
                 now,
             ) else {
                 continue;
             };
-            let signed = service.sign_declaration(principal, posture).await?;
+            let signed = super::sign_posture(service, posture, keys).await?;
             declarations.push(IdentityRecord::Posture {
                 principal,
                 declaration: rtk_codec::to_vec(&signed).map_err(super::super::domain)?,

@@ -1483,7 +1483,10 @@ where
         ));
     }
     // The proof carries a one-use bearer. Allocate once and wipe on every exit.
-    let limit = shared.limits.max_body_bytes.min(8192);
+    let limit = shared
+        .limits
+        .max_body_bytes
+        .min(crate::ENROLLMENT_REQUEST_BYTES);
     let mut body = zeroize::Zeroizing::new(Vec::with_capacity(limit));
     if let Err(error) = read_parts(shared, request.into_body(), limit, |data| {
         use zeroize::Zeroize;
@@ -1595,22 +1598,36 @@ where
             None => not_found(),
         };
     }
-    let kt = shared.kt.clone();
-    let result = crate::space::run_compute(&shared, move || {
-        kt.require_complete()?;
-        kt.lookup(identifier.clone())
-    })
-    .await;
+    let result = if let Some(service) = &shared.enrollment {
+        service
+            .transparency(crate::TransparencyQuery::Lookup(identifier))
+            .await
+    } else {
+        let kt = shared.kt.clone();
+        crate::space::run_compute(&shared, move || {
+            kt.require_complete()?;
+            match kt.lookup(identifier)? {
+                LookupResult::Found(found) => Ok(Some(rtk_codec::to_vec(&*found)?)),
+                LookupResult::NotFound => Ok(None),
+            }
+        })
+        .await
+    };
+    kt_answer(result, "application/vnd.ratatoskr.kt-lookup")
+}
+
+fn kt_answer(
+    result: crate::BrokerResult<Option<Vec<u8>>>,
+    content: &'static str,
+) -> Response<Body> {
     match result {
-        Ok(LookupResult::Found(found)) => match rtk_codec::to_vec(&*found) {
-            Ok(bytes) => respond(
-                StatusCode::OK,
-                "application/vnd.ratatoskr.kt-lookup",
-                bytes.into(),
-            ),
-            Err(_) => not_found(),
-        },
-        _ => not_found(),
+        Ok(Some(bytes)) => respond(StatusCode::OK, content, bytes.into()),
+        Ok(None) => not_found(),
+        Err(_) => respond(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "text/plain",
+            Bytes::from_static(b"transparency log unavailable"),
+        ),
     }
 }
 
@@ -1833,13 +1850,34 @@ where
     J: JournalStore + Clone + 'static,
 {
     let shared = server.shared.clone();
+    let content = "text/plain; charset=utf-8";
+    let remote = if let Some(service) = &shared.enrollment {
+        match service
+            .transparency(crate::TransparencyQuery::Checkpoint)
+            .await
+        {
+            Ok(Some(bytes)) => Some(bytes),
+            _ => {
+                return kt_answer(
+                    Err(BrokerError::refused(Outcome::TargetUnavailable)),
+                    content,
+                );
+            }
+        }
+    } else {
+        None
+    };
     let kt = shared.kt.clone();
     let keys = shared.keys.clone();
     let member_operated = server.member_operated_log;
     let now = shared.now();
     let note = crate::space::run_compute(&shared, move || {
-        kt.require_complete()?;
-        let note = kt.checkpoint(keys.kt_log())?;
+        let note = if let Some(bytes) = remote {
+            rtk_kt::CheckpointNote::from_note(bytes)?
+        } else {
+            kt.require_complete()?;
+            kt.checkpoint(keys.kt_log())?
+        };
         if !member_operated {
             return Ok(note);
         }
@@ -1848,14 +1886,7 @@ where
         Ok(note.with_signature(dated.to_note_signature(&host.public_key()))?)
     })
     .await;
-    match note {
-        Ok(note) => respond(
-            StatusCode::OK,
-            "text/plain; charset=utf-8",
-            Bytes::copy_from_slice(note.as_bytes()),
-        ),
-        Err(_) => not_found(),
-    }
+    kt_answer(note.map(|note| Some(note.as_bytes().to_vec())), content)
 }
 
 async fn kt_consistency<P, J>(
@@ -1874,16 +1905,23 @@ where
         return not_found();
     };
     let shared = &server.shared;
+    if let Some(service) = &shared.enrollment {
+        return kt_answer(
+            service
+                .transparency(crate::TransparencyQuery::Consistency { size, root })
+                .await,
+            "application/octet-stream",
+        );
+    }
+    if let Err(error) = shared.kt.require_complete() {
+        return kt_answer(Err(error), "application/octet-stream");
+    }
     let old = LogHead {
         origin: shared.kt.head().origin,
         size,
         root,
     };
-    match shared
-        .kt
-        .require_complete()
-        .and_then(|()| shared.kt.consistency(&old))
-    {
+    match shared.kt.consistency(&old) {
         Ok(proof) => respond(StatusCode::OK, "application/octet-stream", proof.into()),
         Err(_) => not_found(),
     }

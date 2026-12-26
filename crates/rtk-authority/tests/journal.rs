@@ -454,3 +454,76 @@ async fn whoever_was_revoked_is_named_once() {
     let after = a.follow_journal(person.principal, &person.journal).await;
     assert!(after.is_err());
 }
+
+/// A later key cannot authorize anything until the rotation into it is known.
+/// The order of receipt need not be the order in which those keys were used.
+#[tokio::test]
+async fn a_rotation_waits_for_the_key_that_signed_it() {
+    let mut f = Fixture::new();
+    let a = open(&f).await;
+    let (mut person, _) = Person::new(&mut f, &a, 2).await;
+    let first = person.device();
+    let second = device_key(&mut f);
+    let third = device_key(&mut f);
+    f.clock.advance(DurationMs::from_secs(1));
+    let rotation = |old: &SigningKey, new: &SigningKey| {
+        rtk_identity::DeviceKeyRotation::sign(first, old, new.verifying_key(), f.clock.now())
+            .unwrap()
+    };
+    let early = rotation(&person.key, &second);
+    f.clock.advance(DurationMs::from_secs(1));
+    let late = rotation(&second, &third);
+    let principal = person.principal;
+    person.changes(
+        &f,
+        DeviceSetChange::KeyRotated {
+            principal,
+            rotation: late,
+        },
+    );
+    person.read_by(&a).await;
+    assert_eq!(
+        a.active_device(first).await.unwrap(),
+        person.key.verifying_key()
+    );
+    person.changes(
+        &f,
+        DeviceSetChange::KeyRotated {
+            principal,
+            rotation: early,
+        },
+    );
+    let held = person.read_by(&a).await;
+    assert_eq!(held.entry.devices[0].device_key, third.verifying_key());
+    assert_eq!(a.active_device(first).await.unwrap(), third.verifying_key());
+    assert_eq!(person.read_by(&a).await.entry, held.entry);
+}
+
+#[tokio::test]
+async fn only_an_operator_can_page_current_members() {
+    let mut f = Fixture::new();
+    let a = open(&f).await;
+    let (one, _) = Person::new(&mut f, &a, 2).await;
+    let (two, _) = Person::new(&mut f, &a, 3).await;
+    let mut query = f.command(MemberQuery { from: 1 });
+    query.statement.action.from = 2;
+    assert!(a.members(query).await.is_err());
+    let page = a.members(f.command(MemberQuery { from: 1 })).await.unwrap();
+    assert_eq!(
+        page.members.iter().map(|m| m.principal).collect::<Vec<_>>(),
+        [one.principal, two.principal]
+    );
+    assert_eq!(page.members[1].devices, [two.device()]);
+    a.revoke(f.command(Revoke {
+        id: RevocationId::from_bytes([8; 16]),
+        target: RevocationTarget::Principal(one.principal),
+        compromised_since: None,
+    }))
+    .await
+    .unwrap();
+    let page = a.members(f.command(MemberQuery { from: 1 })).await.unwrap();
+    assert_eq!(
+        page.members.iter().map(|m| m.principal).collect::<Vec<_>>(),
+        [two.principal]
+    );
+}

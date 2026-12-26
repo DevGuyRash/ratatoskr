@@ -197,6 +197,7 @@ async fn show_code(
 enum Invited {
     /// They hold the ticket's bearer token.
     ByHand(TicketBearer),
+    Service(TicketBearer),
     /// They hold a link whose creator compares a code with them (§13.5).
     ByLink(rtk_types::LinkId, rtk_net::Network),
 }
@@ -211,7 +212,11 @@ impl Invited {
                 TicketHandoff::parse(invitation).map_err(|_| {
                     Error::malformed("invitation: copy it whole, with the part after `#`")
                 })?;
-            return Ok((Self::ByHand(bearer), ticket));
+            let issuer = match ticket.issuer {
+                rtk_identity::TicketIssuer::Org(_) => Self::Service(bearer),
+                rtk_identity::TicketIssuer::Principal(_) => Self::ByHand(bearer),
+            };
+            return Ok((issuer, ticket));
         }
         let url = rtk_links::urls::OpenUrl::parse(invitation).map_err(domain)?;
         let network = runtime
@@ -235,6 +240,13 @@ impl Invited {
     ) -> Result<()> {
         let endpoint = runtime.endpoint();
         let approval = match self {
+            Self::Service(bearer) => {
+                crate::roles::enrollment::enroll_person(
+                    runtime,
+                    bearer.claim(presentation).map_err(domain)?,
+                )
+                .await?
+            }
             Self::ByHand(bearer) => {
                 let claim = bearer.claim(presentation).map_err(domain)?;
                 crate::identity::redeem_remotely(runtime, &claim).await?

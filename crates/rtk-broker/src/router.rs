@@ -31,7 +31,7 @@ use crate::wire::AuthorityAck;
 /// A boxed future the seams return.
 pub type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// The supervised org authority serves only pre-admission device-code frames (§4.2).
+/// The supervised org authority serves enrollment, membership and public KT reads (§4.2, §7.6).
 pub trait DeviceCodeService: Send + Sync {
     /// Check standing with the issuing authority, including after broker restarts.
     fn active(
@@ -59,8 +59,28 @@ pub trait DeviceCodeService: Send + Sync {
         principal: rtk_types::PrincipalId,
         page: JournalPage,
     ) -> Pending<'_, BrokerResult<Option<Followed>>>;
+    /// Serve the very log members pinned. An unavailable service must never
+    /// switch a reader to the broker's independent local log.
+    fn transparency(
+        &self,
+        _query: TransparencyQuery,
+    ) -> Pending<'_, BrokerResult<Option<Vec<u8>>>> {
+        Box::pin(async {
+            Err(crate::BrokerError::refused(
+                rtk_types::Outcome::TargetUnavailable,
+            ))
+        })
+    }
     /// Whom the authority revoked since `from`, a place in its own journal, and where to go on.
     fn revoked(&self, from: u64) -> Pending<'_, BrokerResult<(u64, Vec<rtk_types::PrincipalId>)>>;
+}
+
+/// Public exact-match KT operations on the log of a separate authority (§7.6).
+#[derive(serde::Serialize, serde::Deserialize)]
+pub enum TransparencyQuery {
+    Lookup(rtk_kt::LookupIdentifier),
+    Checkpoint,
+    Consistency { size: u64, root: [u8; 32] },
 }
 
 /// A page of a principal's identity journal, for the authority beside the broker.

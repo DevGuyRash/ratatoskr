@@ -76,6 +76,18 @@ pub struct TicketBearer {
 }
 
 impl TicketHandoff {
+    /// A ticket issued by a separate authority, sealed back to its public claim key.
+    pub fn issued(
+        ticket: EnrollmentTicket,
+        claim_key: X25519Public,
+        token: Zeroizing<Vec<u8>>,
+    ) -> Self {
+        Self {
+            ticket,
+            bearer: TicketBearer { claim_key, token },
+        }
+    }
+
     /// Open the token of a grant that was sealed to `key`.
     pub fn open(grant: TicketGrant, key: &X25519Secret) -> Result<Self> {
         let token = rtk_crypto::hpke_open(
@@ -283,7 +295,7 @@ pub(crate) fn issue_bearer(
 }
 
 /// The recovery signer that `principal`'s first device presents with the ticket, as its binding.
-fn binding_of(
+pub fn binding_of(
     principal: PrincipalId,
     presentation: &TicketPresentation,
 ) -> Option<Signed<crate::RecoveryBinding>> {
@@ -294,6 +306,36 @@ fn binding_of(
             bound_at: recovery.bound_at,
         },
         signature: recovery.signature,
+    })
+}
+
+/// Check that the ceremony covers precisely the presented device, controllers
+/// and recovery key and render it identically for both authority deployments.
+pub fn presentation_rendering(presentation: &TicketPresentation) -> Result<Option<String>> {
+    let id = presentation.proof.ticket;
+    // A human's first-device ceremony must name exactly the keys presented; the identity
+    // crate then checks its confirmation against this library's rendering.
+    Ok(match &presentation.ceremony {
+        Some(ceremony) => {
+            let TypedDecision::FirstDeviceEnrollment(decision) =
+                crate::ceremony::decision(&ceremony.proposal)?
+            else {
+                return Err(Outcome::PolicyDenied.into());
+            };
+            if decision.ticket != id
+                || decision.device != presentation.proof.device
+                || decision.device_key != presentation.proof.device_key
+                || decision.controllers != presentation.controllers
+                || presentation
+                    .recovery
+                    .as_ref()
+                    .is_none_or(|recovery| recovery.key != decision.recovery_key)
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            Some(crate::ceremony::render(&ceremony.proposal)?.text)
+        }
+        None => None,
     })
 }
 
@@ -341,30 +383,7 @@ pub(crate) fn enrollable(
     )
     .map_err(|_| not_usable())?;
     let token = EnrollmentToken::from_bytes(&token)?;
-    // A human's first-device ceremony must name exactly the keys presented; the identity
-    // crate then checks its confirmation against this library's rendering.
-    let rendering = match &presentation.ceremony {
-        Some(ceremony) => {
-            let TypedDecision::FirstDeviceEnrollment(decision) =
-                crate::ceremony::decision(&ceremony.proposal)?
-            else {
-                return Err(Outcome::PolicyDenied.into());
-            };
-            if decision.ticket != id
-                || decision.device != presentation.proof.device
-                || decision.device_key != presentation.proof.device_key
-                || decision.controllers != presentation.controllers
-                || presentation
-                    .recovery
-                    .as_ref()
-                    .is_none_or(|recovery| recovery.key != decision.recovery_key)
-            {
-                return Err(Outcome::PolicyDenied.into());
-            }
-            Some(crate::ceremony::render(&ceremony.proposal)?.text)
-        }
-        None => None,
-    };
+    let rendering = presentation_rendering(presentation)?;
     let enrolled = ticket.redeem_presentation(
         &token,
         presentation,

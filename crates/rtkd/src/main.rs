@@ -222,6 +222,22 @@ enum OrgRootStep {
         #[arg(long)]
         key_dir: PathBuf,
     },
+    /// Invite a person to enroll a first device. Give the private file only to that person.
+    Invite {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        key_dir: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// List current members and devices as an organization operator.
+    Members {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        key_dir: PathBuf,
+    },
     /// End a membership, or revoke just one device, at the local authority service.
     Revoke {
         #[arg(long)]
@@ -1033,6 +1049,14 @@ fn execute(cli: Cli) -> Result<()> {
             use rtkd_core::org_root;
             let which = |what| Error::refused(Outcome::Malformed, what);
             match step {
+                OrgRootStep::Invite {
+                    state_dir,
+                    key_dir,
+                    out,
+                } => rtkd_core::org_operator::invite(&state_dir, &key_dir, &out).await,
+                OrgRootStep::Members { state_dir, key_dir } => {
+                    rtkd_core::org_operator::members(&state_dir, &key_dir).await
+                }
                 OrgRootStep::OperatorKey { key_dir } => rtkd_core::org_operator::create(&key_dir),
                 OrgRootStep::Revoke {
                     state_dir,

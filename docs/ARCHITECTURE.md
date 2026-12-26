@@ -141,6 +141,16 @@ SQLite reserves the event’s scope across journal I/O (§19). Under `BEGIN IMME
 
 `rtkd run` is the endpoint and supervisor. On a user install it spawns `rtkd custodian` (and optionally `rtkd broker`, bridges, `rtkd ext-host`) as separate processes connected through `rtk-ipc` (peer credentials + per-client tokens); the classifier then reports SC-3 for unconfined same-user agents, and X2 only where the `rtkd sandbox` construction (unprivileged user namespaces + seccomp + Landlock) succeeds. A system install (`rtk install --system`) creates service-manager units under separate identities, one custodian per service under the `rtk-custodian` user, and earns SC-2 while the §17.5 table's construction, a release-signed conformance record for the build and the KT-published statement digest are all in place. Platforms whose constructions are not built report `capability-absent`, never a weaker mechanism under a stronger name. A process fails closed when a required peer is missing; the supervisor restarts crashed children with backoff. The endpoint process never receives a secret value: `rtk secret put` streams the value from the CLI straight to the custodian ingest socket.
 
+### Separately hosted identity authority (§4.2, §4.7, §13.9)
+
+For this deployment, create an operator key with `rtkd org-root operator-key --key-dir KEYS`. Include its public `key` in `operators` when certifying the organization. Keep the operator directory separate from the offline root. The local commands below use the authority daemon's default socket and require it to run with `--share-token`. The service checks the signed operator command as well.
+
+- `rtkd org-root invite --state-dir STATE --key-dir KEYS --out INVITATION` creates a private file for one new person. Give it to that person privately. On their own connected computer, they run `rtkd device enroll --state-dir DEVICE --invitation INVITATION`, confirm the displayed decision, use a passkey and keep the recovery code offline.
+- `rtkd org-root members --state-dir STATE --key-dir KEYS` lists current members in enrollment order, including each principal ID and its active device IDs.
+- `rtkd org-root revoke --state-dir STATE --key-dir KEYS --principal ID` ends a membership. Add `--device DEVICE_ID` to revoke only that device. The broker follows the authority journal and the remaining members perform MLS removal.
+
+The broker serves exact lookups, checkpoints and consistency proofs from the authority's log. Clients pin the log key and VRF from the signed configuration. A member-operated broker dates that checkpoint with its own co-signer and earns no independent witness count. Incomplete log reads return HTTP 503. Uniform private misses remain HTTP 404.
+
 ## 7. Testing strategy
 
 Behavior first, through the interfaces users and callers use.
