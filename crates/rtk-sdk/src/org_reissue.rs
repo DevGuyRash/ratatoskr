@@ -175,6 +175,19 @@ fn renews(seen: &PrincipalCredential, issued: &PrincipalCredential, now: Timesta
         } == *issued
 }
 
+// A replacement signature can change the authority, never the identity it certifies.
+// A local legacy ID stays local. A proven home cannot lose its opening.
+fn same_member(held: &PrincipalCredential, next: &PrincipalCredential) -> Result<()> {
+    if held.org != next.org
+        || held.principal_id != next.principal_id
+        || held.home_nonce != next.home_nonce
+        || held.kind != next.kind
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(())
+}
+
 /// Take on `credential`, signed again with the key `authority` certifies, where its principal is
 /// known here.
 fn take_on(
@@ -185,11 +198,7 @@ fn take_on(
     let Some(mut facts) = crate::facts::load(ctx.tx, credential.statement.principal_id)? else {
         return Ok(());
     };
-    if facts.credential.statement.org != credential.statement.org
-        || facts.credential.statement.kind != credential.statement.kind
-    {
-        return Err(Outcome::PolicyDenied.into());
-    }
+    same_member(&facts.credential.statement, &credential.statement)?;
     facts.credential = credential;
     facts.authority = authority.clone();
     crate::facts::record_reissued(ctx.tx, &ctx.inner.trust, ctx.now, facts)
@@ -364,7 +373,7 @@ impl Endpoint {
                 .find(|credential| mine(credential))
                 .cloned()
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-            own.verify(&authority.key)?;
+            same_member(&identity.credential.statement, own.verify(&authority.key)?)?;
             for credential in credentials {
                 let (principal, own) = (credential.statement.principal_id, mine(&credential));
                 match crate::receive::verdict(take_on(ctx, credential, &authority))? {

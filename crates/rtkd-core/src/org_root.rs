@@ -113,8 +113,18 @@ impl Reissue {
         authority
             .verify(&root, authority.issued_at)
             .map_err(refused)?;
+        let mut members = std::collections::BTreeSet::new();
         for credential in &self.credentials {
-            credential.verify(&authority.key).map_err(domain)?;
+            let signed = credential.verify(&authority.key).map_err(domain)?;
+            if signed.org != self.anchor.org
+                || !members.insert(signed.principal_id)
+                || (signed.home_nonce.is_some() && signed.require_home().is_err())
+            {
+                return Err(Error::refused(
+                    Outcome::SignatureInvalid,
+                    "replaced member identity",
+                ));
+            }
         }
         for expulsion in &self.expulsions {
             rtk_identity::Expulsion::verify(expulsion, authority, &root, authority.issued_at)

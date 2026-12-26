@@ -77,6 +77,13 @@ credentials = ["journal-role"]
     }
 }
 
+#[path = "home.rs"]
+mod homes;
+
+fn home(machine: &Machine) -> (rtk_types::OrgId, rtk_types::PrincipalId, [u8; 16]) {
+    homes::home(&machine.state)
+}
+
 /// Send `what` until the server answered that it took it, and return the text it took.
 fn acknowledged(from: &Machine, space: &str, what: &str) -> String {
     (0..5)
@@ -185,6 +192,7 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     let witnesses = watched(&mut old);
     let running = old.run();
 
+    let original = home(&old.machine);
     let (ada, ada_daemon, ada_id) = old.enroll_agent();
     let (bob, bob_daemon, bob_id) = old.enroll_agent();
     let (dave, dave_daemon, dave_id) = old.enroll_agent();
@@ -224,6 +232,7 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     let (_absent, absent_daemon, absent_id, _) = old.enroll_person();
     absent_daemon.stop();
     let (carol, carol_daemon, carol_id, _) = old.enroll_person();
+    let before = [&ada, &bob, &carol, &erin].map(home);
     let lost = open_between(&carol, &erin, &erin_id);
     let gone = acknowledged(&carol, &lost, "after the backup");
     hears(&erin, &gone);
@@ -278,6 +287,7 @@ fn a_server_comes_back_after_its_machine_is_lost() {
         fingerprint: old.fingerprint.clone(),
     };
     let running = new.run();
+    assert_eq!(home(&new.machine), original);
     // No session or identity card from this post-backup member at the replacement.
     new.machine.expel(&absent_id);
 
@@ -290,6 +300,7 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     say(&bob, &space, "still the same conversation");
     hears_once(&ada, "still the same conversation");
     hears_once(&bob, "before the backup");
+    assert_eq!([&ada, &bob, &carol, &erin].map(home), before);
     // Whoever was removed stays out, and no invitation of the lost server works.
     let get = json!({"space": with_dave}).to_string();
     ada.wait_for(&["space", "get", "--args", &get], |view| {
@@ -386,6 +397,7 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     let said = refuses(&old.machine, rtkd(), &run);
     assert!(said.contains("went on without it"), "{said}");
     let running = new.run();
+    assert_eq!(home(&new.machine), original);
     say(&ada, &space, "the old one came and went");
     hears_once(&bob, "the old one came and went");
 

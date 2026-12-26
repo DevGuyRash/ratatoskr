@@ -1048,10 +1048,7 @@ impl Endpoint {
         let proof = crate::transparency::look_up(&kt.network, &kt.broker, request)
             .await?
             .ok_or(SdkError::Outcome(Outcome::TargetUnavailable))?;
-        if proof.lookup.identifier != identifier {
-            return Err(Outcome::SignatureInvalid.into());
-        }
-        self.learn_principal(client, org, proof)
+        self.learn_principal(client, org, identifier, proof)
             .await
             .map_err(nowhere)?;
         self.resolve_known_handle(handle).await
@@ -1063,18 +1060,32 @@ impl Endpoint {
         &self,
         client: &BrokerClient,
         org: Option<OrgId>,
+        identifier: rtk_kt::LookupIdentifier,
         proof: facts::KtProof,
     ) -> Result<()> {
+        if proof.lookup.identifier != identifier {
+            return Err(Outcome::SignatureInvalid.into());
+        }
         let (principal, proof) = self
             .run(move |ctx| {
                 let log = match org {
                     Some(org) => crate::partner::log_of(ctx.tx, &ctx.inner.trust, org)?,
                     None => crate::partner::OrgLog::own(&ctx.inner.trust),
                 };
-                let principal = log.lookup_entry(ctx, &proof)?.principal;
-                Ok((principal, proof))
+                let entry = log.lookup_entry(ctx, &proof)?;
+                if let rtk_kt::LookupIdentifier::Principal(expected) = identifier
+                    && entry.principal != expected
+                {
+                    return Err(Outcome::SignatureInvalid.into());
+                }
+                Ok((entry.principal, proof))
             })
             .await?;
+        // Only a verified answer about the missing principal can settle a restore
+        // without a card when every device has since been removed.
+        if proof.of_principal() && proof.lookup.entry.devices.is_empty() {
+            return Ok(());
+        }
         let cards = cards_at(client, org, principal).await?;
         let mut facts = self
             .run_changed(move |ctx| {

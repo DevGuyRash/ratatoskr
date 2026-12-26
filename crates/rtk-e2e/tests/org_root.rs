@@ -933,23 +933,14 @@ async fn the_authoritys_certificate_is_renewed_under_the_same_root() {
     running.stop().await;
 }
 
+#[path = "support/home.rs"]
+mod homes;
+
 fn enrolled_home(org: &Org, member: &Member, expected: &Value) -> [u8; 16] {
-    let bootstrap: rtkd_core::endpoint::PublicBootstrap = rtk_codec::from_slice(
-        &std::fs::read(member.state.path().join("endpoint-bootstrap.rce")).unwrap(),
-    )
-    .unwrap();
-    let credential = bootstrap
-        .identity
-        .credential
-        .verify(&org.configuration.organization.statement.authority.key)
-        .unwrap();
-    credential.require_home().unwrap();
-    assert_eq!(credential.org, org.org);
-    assert_eq!(
-        &serde_json::to_value(credential.principal_id).unwrap(),
-        expected
-    );
-    credential.home_nonce.unwrap()
+    let (organization, principal, number) = homes::home(member.state.path());
+    assert_eq!(organization, org.org);
+    assert_eq!(&serde_json::to_value(principal).unwrap(), expected);
+    number
 }
 
 fn phrase(member: &Member, text: &str) {
@@ -1016,6 +1007,7 @@ async fn an_invited_person_fetches_the_backup_before_and_after_the_authority_res
     let running = host(&org).await;
     let home = Member::new(&provision, &kt);
     let (principal, code) = offline.invite(&org, &home);
+    let number = enrolled_home(&org, &home, &principal);
     assert_eq!(home.up(&provision)["result"]["principal"], principal);
     let words = "stream forest valley ocean winter tide";
     phrase(&home, words);
@@ -1054,6 +1046,7 @@ async fn an_invited_person_fetches_the_backup_before_and_after_the_authority_res
     assert_eq!(new.up(&provision)["result"]["principal"], principal);
     phrase(&new, words);
     fetch(&new);
+    assert_eq!(enrolled_home(&org, &new, &principal), number);
     new.stop();
     restarted.stop().await;
 }

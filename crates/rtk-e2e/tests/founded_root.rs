@@ -14,6 +14,10 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 use support::{Daemon, completed};
 
+#[path = "support/home.rs"]
+mod homes;
+use homes::home;
+
 /// One offline `rtkd org-root` step: `carried` on its input, if any, and then the code it shows
 /// typed back, unless the person walks away there. What it printed, or what it said on refusing.
 fn step(
@@ -242,15 +246,11 @@ async fn a_team_whose_operators_keys_were_stolen_goes_on_under_another_root() {
     let mut operator = Daemon::start_person().await;
     let rtkd = operator.executable().to_owned();
     attach_own(&operator).await;
-    operator
-        .public_bootstrap()
-        .identity
-        .credential
-        .statement
-        .require_home()
-        .unwrap();
+    let founder_home = home(operator.state.path());
     let mut prompt = Member::enroll(&operator).await;
     let mut late = Member::enroll(&operator).await;
+    let prompt_home = home(prompt.daemon.state.path());
+    let late_home = home(late.daemon.state.path());
     // The thief reached the operator's daemon and had it enroll somebody.
     let mut intruder = Member::enroll(&operator).await;
     let first = prompt.root().await;
@@ -341,6 +341,7 @@ async fn a_team_whose_operators_keys_were_stolen_goes_on_under_another_root() {
     let second = done(&operator, &["org-root", "get"]).await;
     assert_ne!(second["root"], first["root"]);
     assert_eq!(second["generation"], 1);
+    assert_eq!(home(operator.state.path()), founder_home);
     assert!(second["compromised_since"].is_null());
     // Their agents go on under it, one from before and one added since, also after later starts.
     drop(operator.process.take());
@@ -362,6 +363,7 @@ async fn a_team_whose_operators_keys_were_stolen_goes_on_under_another_root() {
     let up = prompt.up().await;
     assert_eq!(up["status"], "completed", "{up}");
     assert_eq!(prompt.root().await["root"], second["root"]);
+    assert_eq!(home(prompt.daemon.state.path()), prompt_home);
     // Whoever was expelled before stays out under the new root, signed with its key.
     let view = done(&prompt.daemon, &get).await;
     let leaving = &view["leaving"];
@@ -387,6 +389,7 @@ async fn a_team_whose_operators_keys_were_stolen_goes_on_under_another_root() {
     let up = late.up().await;
     assert_eq!(up["status"], "completed", "{up}");
     assert_eq!(late.root().await["root"], second["root"]);
+    assert_eq!(home(late.daemon.state.path()), late_home);
 
     // Both pinned the new root: the space they shared goes on.
     hears(&prompt.daemon, &late.daemon, &space, "we are still a team").await;
@@ -749,6 +752,7 @@ async fn catch_up(env: common::Env, pinned_ahead: bool) {
     let broker = site.start().await;
     site.attach(&mut operator).await;
     let mut late = site.member(&operator).await;
+    let before_home = home(late.daemon.state.path());
     let before = late.root().await;
     assert_eq!(before["generation"], 0);
     assert_eq!(before["signer_threshold"], 2);
@@ -801,4 +805,5 @@ async fn catch_up(env: common::Env, pinned_ahead: bool) {
     assert_eq!(late.root().await["root"], after["root"]);
     late.daemon.restart().await;
     assert_eq!(late.root().await["root"], after["root"]);
+    assert_eq!(home(late.daemon.state.path()), before_home);
 }

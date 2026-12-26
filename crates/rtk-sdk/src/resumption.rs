@@ -52,10 +52,13 @@ impl Endpoint {
                 let proof =
                     crate::transparency::fetch_proof(&source.network, &source.broker, principal)
                         .await?;
-                // An identity that ended meanwhile has no device left and needs nothing.
-                if !proof.lookup.entry.devices.is_empty() {
-                    self.learn_principal(client, None, proof).await?;
-                }
+                self.learn_principal(
+                    client,
+                    None,
+                    rtk_kt::LookupIdentifier::Principal(principal),
+                    proof,
+                )
+                .await?;
                 self.run(move |ctx| ctx.tx.delete(UNMET, principal.as_bytes()))
                     .await
             };

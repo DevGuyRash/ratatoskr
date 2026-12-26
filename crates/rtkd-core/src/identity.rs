@@ -850,7 +850,10 @@ async fn shut_out(
             let verified = credential
                 .verify(&authority.verifying_key())
                 .map_err(domain)?;
-            if verified.org != org || verified.principal_id != principal {
+            if verified.org != org
+                || verified.principal_id != principal
+                || (verified.home_nonce.is_some() && verified.require_home().is_err())
+            {
                 return Err(Error::denied("member credential"));
             }
             credential

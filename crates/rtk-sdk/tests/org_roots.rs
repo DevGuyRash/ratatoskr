@@ -191,6 +191,21 @@ async fn a_space_goes_on_and_grows_after_its_members_pinned_another_root() {
     for member in [&mut alice, &mut bob] {
         // Under the new root nothing the old authority signed counts until it is signed again.
         member.reopen(&pki).await;
+        let original = member.endpoint.identity().await.unwrap();
+        let mut stripped = original.credential.statement.clone();
+        stripped.require_home().unwrap();
+        stripped.home_nonce = None;
+        let changed = Signed::sign(stripped, &pki.authority).unwrap();
+        assert_eq!(
+            member
+                .endpoint
+                .take_on_reissued(pki.authority_cert.clone(), vec![changed], vec![])
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyDenied
+        );
+        assert_eq!(member.endpoint.identity().await.unwrap(), original);
         for _ in 0..2 {
             member
                 .endpoint
@@ -198,10 +213,9 @@ async fn a_space_goes_on_and_grows_after_its_members_pinned_another_root() {
                 .await
                 .unwrap();
         }
-        assert_eq!(
-            member.endpoint.identity().await.unwrap().authority,
-            pki.authority_cert
-        );
+        let renewed = member.endpoint.identity().await.unwrap();
+        assert_eq!(renewed.authority, pki.authority_cert);
+        assert_eq!(renewed.credential.statement, original.credential.statement);
         broker.replay_evidence(&member.endpoint, space).await;
         member.endpoint.complete_resync().await.unwrap();
         // The new root's declaration follows the one the member holds from the old root.
