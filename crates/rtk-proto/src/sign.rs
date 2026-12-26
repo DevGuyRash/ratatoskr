@@ -174,6 +174,9 @@ pub mod classes {
         "ratatoskr.controller.derivative-loosen",
         KeyClass::Controller,
     );
+    /// The `consent:loosen` for one member's mentions.
+    pub const CONTROLLER_MENTION_PULL: StatementClass =
+        StatementClass::new("ratatoskr.controller.mention-pull", KeyClass::Controller);
     /// An author's bridge opt-in.
     pub const CONTROLLER_BRIDGE_OPT_IN: StatementClass =
         StatementClass::new("ratatoskr.controller.bridge-opt-in", KeyClass::Controller);
@@ -235,6 +238,7 @@ pub mod classes {
         CONTROLLER_VETO,
         CONTROLLER_DERIVATIVE_RELAX,
         CONTROLLER_DERIVATIVE_LOOSEN,
+        CONTROLLER_MENTION_PULL,
         CONTROLLER_BRIDGE_OPT_IN,
         CONTROLLER_ASK_ANSWER,
         CONTROLLER_REVEAL,

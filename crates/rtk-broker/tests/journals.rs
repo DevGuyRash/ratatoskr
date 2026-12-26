@@ -2038,7 +2038,7 @@ async fn kt_record_forged(env: Env) {
     let broker = env.start(Start::default()).await;
     publish(&broker, &alice, &[&alice.certificate]).await;
     let head = kt_head(&env, &broker).await;
-    let scope = kt_scope(&broker);
+    let (scope, broker_id) = (kt_scope(&broker), broker.id);
     assert_eq!(
         Client::establish(broker.addr, &env.ca, &stranger, Binding::Exporter)
             .await
@@ -2048,7 +2048,7 @@ async fn kt_record_forged(env: Env) {
     broker.stop().await;
 
     // Everything but the MAC is right: the place, the root it continues and the hash chain.
-    env.append_after_last(scope, |last| {
+    env.append_after_last(scope, broker_id, |last| {
         let mut record: Record = rtk_codec::from_slice(last).unwrap();
         record.kt_position += 1;
         record.before = head.root;
@@ -2157,9 +2157,9 @@ async fn first_lease_failed(env: Env) {
     broker.stop().await;
 }
 
-/// Two servers with one seed and one journal overlap when one replaces the other. A publication
-/// the old one still makes must not leave a record behind that no log can follow, because nobody
-/// can remove it (§19 steps 1 and 2).
+/// Two servers with one seed and one journal overlap when one replaces the other. The journal takes
+/// nothing more from the old one, so it leaves no record behind that no log can follow, because
+/// nobody can remove it (§19 steps 1 and 2), and it does not start again.
 async fn kt_two_servers(env: Env) {
     let alice = env.org.identity();
     let phone = env.org.device_of(alice.principal);
@@ -2176,20 +2176,31 @@ async fn kt_two_servers(env: Env) {
         .start_with(&new_stores, env.seed, Start::default(), None)
         .await;
     assert_eq!(kt_head(&env, &new).await, kt_head(&env, &old).await);
-    publish(&old, &alice, &[&alice.certificate, &phone.certificate]).await;
-    publish(&new, &alice, &[&alice.certificate]).await;
+    let both = [&alice.certificate, &phone.certificate];
+    let late = old.running.try_kt_append(
+        rtk_kt::LookupIdentifier::Principal(alice.principal),
+        kt_entry_of(alice.principal, &alice.credential, &both),
+    );
+    let late = late.await;
+    assert!(matches!(
+        late,
+        Err(rtk_broker::BrokerError::Refused(Outcome::Fenced))
+    ));
+    publish(&new, &alice, &both).await;
     let head = kt_head(&env, &new).await;
-    assert_eq!(head.size, 3, "it continues what the old server published");
+    assert_eq!(head.size, 2, "it continues what the old server published");
     old.stop().await;
     new.stop().await;
-    for stores in [&new_stores, &old_stores] {
-        let broker = env
-            .start_with(stores, env.seed, Start::default(), None)
-            .await;
-        assert!(broker.report.kt_complete);
-        assert_eq!(kt_head(&env, &broker).await, head);
-        broker.stop().await;
-    }
+    let refused = env
+        .try_start_with(&old_stores, env.seed, Start::default(), None)
+        .await;
+    assert!(matches!(refused, Err(rtk_broker::BrokerError::Config(_))));
+    let new = env
+        .start_with(&new_stores, env.seed, Start::default(), None)
+        .await;
+    assert!(new.report.kt_complete);
+    assert_eq!(kt_head(&env, &new).await, head);
+    new.stop().await;
 }
 
 /// A journal is complete only if its chain is unbroken and its head is at or beyond the last

@@ -126,6 +126,9 @@ pub enum StoreError {
     /// A journal or database failed an integrity check.
     #[error("invalid storage state: {0}")]
     Invalid(String),
+    /// A record of a build newer than this one, which would misread it.
+    #[error("{0} {newer}", newer = rtk_codec::WRITTEN_BY_NEWER)]
+    Newer(String),
     /// An object of the journal does not carry the MAC of this broker, or of its cluster, for the
     /// place it was read from.
     #[error("the journal object {0} was not written with this broker's key")]
@@ -145,7 +148,7 @@ impl HasOutcome for StoreError {
             Self::Refused(outcome) => outcome.clone(),
             Self::Burned => Outcome::BurnedBeforeDelivery,
             Self::Compute(error) => error.outcome(),
-            Self::E1Unavailable => Outcome::CapabilityAbsent,
+            Self::E1Unavailable | Self::Newer(_) => Outcome::CapabilityAbsent,
             Self::DedupTooOld => Outcome::PolicyInputStale,
             Self::EvidenceGap => Outcome::OutcomeUnknown {
                 reason: Some(rtk_types::UnknownReason::EvidenceGap),
@@ -158,6 +161,21 @@ impl HasOutcome for StoreError {
                 parameter: *parameter,
             },
             Self::Invalid(_) | Self::Forged(_) | Self::Backend(_) => Outcome::Failed,
+        }
+    }
+
+    fn explanation(&self) -> Option<String> {
+        matches!(self, Self::Newer(_)).then(|| self.to_string())
+    }
+}
+
+impl StoreError {
+    /// Why the stored record `what` does not decode: a newer build wrote it, or it is damaged.
+    pub fn unreadable(what: &str, error: &rtk_codec::Error) -> Self {
+        if error.is_from_newer() {
+            Self::Newer(format!("stored {what}"))
+        } else {
+            Self::Invalid(format!("stored {what} does not decode: {error}"))
         }
     }
 }
@@ -430,7 +448,7 @@ impl SeqClaim {
         bytes: &[u8],
     ) -> StoreResult<Self> {
         let claim: Self =
-            rtk_codec::from_slice(bytes).map_err(|e| StoreError::Invalid(e.to_string()))?;
+            rtk_codec::from_slice(bytes).map_err(|e| StoreError::unreadable("claim", &e))?;
         if claim.request != request
             || claim.generation != generation
             || claim.closed_at.is_some_and(|t| t < claim.claimable_at)

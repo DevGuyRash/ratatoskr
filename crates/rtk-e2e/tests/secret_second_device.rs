@@ -144,6 +144,61 @@ async fn a_credential_put_on_a_second_device_is_used_there_and_ends_there_when_r
     desk.stop().await;
 }
 
+/// Whether `device` refuses to hear from `stranger`, as its person reads it there.
+async fn refuses(device: &Daemon, stranger: rtk_types::PrincipalId) -> Result<(), Value> {
+    let whole = json!({"principal": null, "space": null}).to_string();
+    let shown = rtk(device, &["consent", "ls", "--args", &whole]).await;
+    let Ok(view) = serde_json::from_value::<rtk_api::dto::ConsentView>(shown["result"].clone())
+    else {
+        return Err(shown);
+    };
+    let manifest = view.manifest.decode().unwrap().statement;
+    let denied = manifest.rules.iter().any(|rule| {
+        *rule.subject() == rtk_proto::ConsentSubject::Principal(stranger)
+            && rule.action() == rtk_proto::ConsentAction::Contact
+            && rule.decision() == rtk_proto::ConsentDecision::Deny
+    });
+    if denied { Ok(()) } else { Err(shown) }
+}
+
+/// PRD §12.9: whom the person blocks at the desk is blocked on their laptop too, also when it was off
+/// at the time. It takes nothing but the note-to-self that both are in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_block_at_the_desk_holds_on_the_laptop() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut desk = secret::Fixture::of_person(common::Backend::Sqlite, &canary).await;
+    let state = tempfile::tempdir().unwrap();
+    provision(&desk, state.path());
+    let mut laptop = Daemon::resume_binary_with_failpoints(state, desk.binary.clone(), None).await;
+    joins(&desk, &mut laptop).await;
+    let block = async |stranger: rtk_types::PrincipalId| {
+        let who = stranger.to_string();
+        let reply = rtk(&desk.daemon, &["consent", "block", &who]).await;
+        assert_eq!(reply["outcome"], "durably-queued", "{reply}");
+        let said = reply["reason"].as_str().unwrap();
+        assert!(
+            said.contains("on those that are in the same note-to-self"),
+            "{said}"
+        );
+    };
+    let [first, second] = [31, 32].map(|id| rtk_types::PrincipalId::from_bytes([id; 16]));
+    block(first).await;
+    eventually("the block on the laptop", async || {
+        refuses(&laptop, first).await
+    })
+    .await;
+
+    drop(laptop.process.take());
+    block(second).await;
+    restarted(&desk, &mut laptop).await;
+    eventually("the block made meanwhile", async || {
+        refuses(&laptop, second).await
+    })
+    .await;
+    drop(laptop);
+    desk.stop().await;
+}
+
 /// A program in `place` that runs `daemon` under `clock`, and ends it when it is ended itself.
 fn under(clock: &moved_clock::MovedClock, place: &Path, daemon: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;

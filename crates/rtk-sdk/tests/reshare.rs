@@ -9,7 +9,7 @@ use rtk_proto::{
     TextPayload,
 };
 use rtk_sdk::{BrokerClient, Compose, SpaceKind};
-use rtk_types::{MessageRef, PrincipalId, RequestId, SpaceId};
+use rtk_types::{DurationMs, MessageRef, PrincipalId, RequestId, RetentionClass, SpaceId};
 use std::time::Duration;
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -283,6 +283,64 @@ async fn a_newcomer_refuses_a_copy_that_drops_what_the_author_asked() {
     for client in [a, s, n] {
         client.close().await;
     }
+}
+
+/// PRD §7.3, §8.3: a thread's own retention travels with its title, so what a newcomer writes there
+/// is kept no longer than what the others write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shared_title_brings_the_threads_retention() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let author = Member::enroll(&pki, 16021, PrincipalKind::Human).await;
+    let newcomer = Member::enroll(&pki, 16022, PrincipalKind::Human).await;
+    introduce(&author, &newcomer).await;
+    let a = BrokerClient::start(author.endpoint.clone(), broker.connector());
+    let n = BrokerClient::start(newcomer.endpoint.clone(), broker.connector());
+    for client in [&a, &n] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let space = shared_space(&pki, &author).await;
+    let kept = RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_days(1))).unwrap();
+    let create = author
+        .endpoint
+        .create_retained_thread(space, "brief".into(), Some(kept));
+    let thread = create.await.unwrap();
+    common::eventually(&author.endpoint, || async {
+        author
+            .endpoint
+            .thread_announcement(space, thread)
+            .await
+            .is_ok()
+    })
+    .await;
+    let announcement = author.endpoint.thread_announcement(space, thread).await;
+    join(&pki, &author, &a, &newcomer, space).await;
+    common::confirm_growth(&author, space).await;
+
+    let to = std::collections::BTreeSet::from([newcomer.principal]);
+    let key = RequestId::from_bytes([3; 16]);
+    let shared = author
+        .endpoint
+        .reshare(vec![announcement.unwrap()], to, key, [3; 32])
+        .await
+        .unwrap()[0];
+    a.wait_accepted(shared, WAIT).await.unwrap();
+    common::eventually(&newcomer.endpoint, || async {
+        let title = newcomer.endpoint.thread_title(space, thread).await.unwrap();
+        title.as_deref() == Some("brief")
+    })
+    .await;
+    let mut wrote = Vec::new();
+    for (member, client) in [(&author, &a), (&newcomer, &n)] {
+        let message = send(member, client, Compose::new(space, thread, text("note"))).await;
+        let log = broker.log(space).await;
+        let item = log
+            .iter()
+            .find(|item| item.annotation.statement.seq == message.seq);
+        wrote.push(item.unwrap().header.statement.retention_class);
+    }
+    assert_eq!(wrote[0].ceiling(), kept.ceiling());
+    assert_eq!(wrote[1], wrote[0]);
 }
 
 async fn shared_space(pki: &common::Pki, creator: &Member) -> SpaceId {

@@ -250,9 +250,11 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
     restarted.running.checkpoint_journals().await.unwrap();
     assert_eq!(
         leaves(),
-        before,
-        "a restart must preserve unchanged witnessed heads"
+        before + 1,
+        "a restart adds one head, with the generation it took, and no unchanged one"
     );
+    restarted.running.checkpoint_journals().await.unwrap();
+    assert_eq!(leaves(), before + 1);
     let authority_reads = authority_reads.take_reads();
     assert!(
         authority_reads
@@ -509,8 +511,8 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
     assert!(log_path.exists());
     assert_eq!(
         leaves(),
-        i64::try_from(rows.len()).unwrap(),
-        "a restart without a due deadline must not add witnessed leaves"
+        i64::try_from(rows.len()).unwrap() + 1,
+        "a restart without a due deadline adds only the generation it took"
     );
     let migrated_log = rusqlite::Connection::open(&log_path).unwrap();
     for (origin, position, leaf) in &rows {

@@ -1,8 +1,10 @@
-//! Both ends of a system install's custodian (PRD §17.5 "Linux, system install", §7.11, §25 F2).
+//! Both ends of a system install's custodian (PRD §17.5 "Linux, system install" and "macOS, system
+//! install" and "Windows, system install", §7.11, §25 F2).
 //!
-//! The custodian runs as a service of its own under the dedicated `rtk-custodian` user and
-//! admits exactly one client, the endpoint or bridge it was installed for, by `SO_PEERCRED` and
-//! a seed only the two of them are given. The class it states is SC-2; it is in force only
+//! The custodian runs as a service of its own under the dedicated `rtk-custodian` user, on Windows
+//! under a virtual account of its own, and admits exactly one client, the endpoint or bridge it was
+//! installed for, by what the system says of the caller (`SO_PEERCRED`, a pipe that only that
+//! account can open) and a seed only the two of them are given. The class it states is SC-2; it is in force only
 //! while both sides find the construction whole: the installation unchanged and root's alone,
 //! the custodian's process under its own user with its keys private to that user, a release
 //! signer's record that the harness proved this construction with this build, and the
@@ -15,13 +17,14 @@ use super::{
 use crate::{
     Error, Result,
     platform::ServiceSeparation,
-    service::{CONSTRUCTION, Installation, Service, credential, custody_root, notify_ready},
+    service::{CONSTRUCTION, Installation, Service, credential, notify_ready},
     supervisor::token_from_entropy,
 };
 use rtk_ipc::{AuthenticatedStream, ClientToken, IpcListener, PeerAuthorization};
 use rtk_types::Outcome;
+#[cfg(unix)]
+use std::io::Write;
 use std::{
-    io::Write,
     path::Path,
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
@@ -44,18 +47,22 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Whether this process is the custodian the installation describes: under the dedicated user,
-/// running the installed executable, with its keys where only that user can reach them.
-fn whole(installation: &Installation) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
+/// Whether this process is the custodian of `service` that the installation describes: under the
+/// dedicated user, running the installed executable, with its keys where only that user can reach
+/// them.
+fn whole(installation: &Installation, service: Service) -> Result<()> {
     installation.verify()?;
-    let own = rtk_ipc::current_user_id();
-    let root = std::fs::symlink_metadata(custody_root())?;
-    if own != installation.custodian_uid()
-        || !root.is_dir()
-        || root.uid() != own
-        || root.mode() & 0o077 != 0
-    {
+    let root = service.custody_root();
+    #[cfg(unix)]
+    let private = {
+        use std::os::unix::fs::MetadataExt;
+        let root = std::fs::symlink_metadata(root)?;
+        root.is_dir() && root.uid() == rtk_ipc::current_user_id() && root.mode() & 0o077 == 0
+    };
+    #[cfg(windows)]
+    let private =
+        crate::service::windows_acl::check_private(&root, &rtk_ipc::current_account()?).is_ok();
+    if rtk_ipc::current_user_id() != installation.custodian_uid(service)? || !private {
         return Err(Error::absent(
             "the custodian's keys are not private to its own user",
         ));
@@ -67,7 +74,7 @@ fn whole(installation: &Installation) -> Result<()> {
 /// conformance record says the construction was proved with, and the programs the administrator
 /// put beside them.
 fn cells(installation: &Installation) -> rtk_custodian::CellBackend {
-    #[cfg(feature = "cell-hypervisor")]
+    #[cfg(all(target_os = "linux", feature = "cell-hypervisor"))]
     {
         let named = installation
             .conformance()
@@ -84,7 +91,7 @@ fn cells(installation: &Installation) -> rtk_custodian::CellBackend {
             ),
         }
     }
-    #[cfg(not(feature = "cell-hypervisor"))]
+    #[cfg(not(all(target_os = "linux", feature = "cell-hypervisor")))]
     {
         let _ = installation;
         rtk_custodian::CellBackend::Unavailable
@@ -110,7 +117,7 @@ impl Administered {
 /// Run the custodian of `service` until `stop`, as its installed unit does.
 pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Result<()> {
     let installation = Arc::new(Installation::for_service()?);
-    if rtk_ipc::current_user_id() != installation.custodian_uid() {
+    if rtk_ipc::current_user_id() != installation.custodian_uid(service)? {
         return Err(Error::denied(
             "an installed custodian runs only as its own user",
         ));
@@ -195,7 +202,7 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
                     let Ok(stream) = connection.authenticate().await else {
                         return;
                     };
-                    if let Err(error) = serve_call(stream, &calls, &installation).await {
+                    if let Err(error) = serve_call(stream, &calls, &installation, service).await {
                         tracing::debug!(%error, "custodian call");
                     }
                 });
@@ -217,6 +224,7 @@ async fn serve_call(
     mut stream: AuthenticatedStream,
     calls: &Calls,
     installation: &Arc<Installation>,
+    service: Service,
 ) -> Result<()> {
     let bytes = tokio::time::timeout(CALL_WAIT, stream.recv_secret(rtk_ipc::MAX_FRAME_SIZE))
         .await
@@ -234,7 +242,7 @@ async fn serve_call(
             .map_err(domain)?;
     if established {
         let installation = installation.clone();
-        established = tokio::task::spawn_blocking(move || match whole(&installation) {
+        established = tokio::task::spawn_blocking(move || match whole(&installation, service) {
             Ok(()) => true,
             Err(error) => {
                 tracing::warn!(target: "rtk_service", %error, "this custodian reports SC-3");
@@ -252,8 +260,18 @@ async fn serve_call(
 
 /// Leave a creator's token beside its socket. The directory's name is unguessable and it cannot
 /// be listed, and the socket admits only the operator's own user, so the file adds what a user
-/// install's owner-only one does: it tells one client of that user from another.
-pub(super) fn hand_off(socket: &Path, token: &ClientToken) -> Result<()> {
+/// install's owner-only one does: it tells one client of that user from another. On Windows the
+/// file names `creator` as its one reader.
+#[cfg(windows)]
+pub(super) fn hand_off(socket: &Path, token: &ClientToken, creator: u32) -> Result<()> {
+    crate::service::leave_token(
+        &socket.with_extension("token"),
+        token.authorization_header().as_str().as_bytes(),
+        &rtk_ipc::account_sid(creator)?,
+    )
+}
+#[cfg(unix)]
+pub(super) fn hand_off(socket: &Path, token: &ClientToken, _creator: u32) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let mut file = rtk_crypto::private_fs::create(socket.with_extension("token"))?;
     file.write_all(token.authorization_header().as_str().as_bytes())?;
@@ -266,6 +284,8 @@ pub(super) fn hand_off(socket: &Path, token: &ClientToken) -> Result<()> {
 pub struct ServicePeer {
     service: Service,
     installation: Arc<Installation>,
+    /// The custodian's user, which every connection to it must find.
+    custodian: u32,
     token: ClientToken,
     /// Whether this host is a container, where the §17.5 system row does not apply.
     container: bool,
@@ -294,6 +314,7 @@ impl ServicePeer {
         let (_, token) = token_from_entropy(credential("link")?)?;
         Ok(Self {
             service,
+            custodian: installation.custodian_uid(service)?,
             installation: Arc::new(installation),
             token,
             container: crate::platform::container_detected(),
@@ -310,7 +331,7 @@ impl ServicePeer {
         self.checks_keys
     }
     pub(super) fn custodian_uid(&self) -> u32 {
-        self.installation.custodian_uid()
+        self.custodian
     }
 
     /// Connect to the custodian and find out whether what it runs in is the §17.5 construction.
@@ -319,7 +340,7 @@ impl ServicePeer {
         let stream = rtk_ipc::connect_with_server_uid(
             self.service.custodian_socket(),
             &self.token,
-            self.installation.custodian_uid(),
+            self.custodian,
         )
         .await
         .map_err(|error| match error {
@@ -339,7 +360,7 @@ impl ServicePeer {
             ))
         } else {
             whole.and_then(|()| {
-                ServiceSeparation::observe(&stream, &custody_root()).map_err(|_| {
+                ServiceSeparation::observe(&stream, &self.service.custody_root()).map_err(|_| {
                     Error::absent(
                         "the custodian does not run as its own user with its keys private to it",
                     )
@@ -461,7 +482,7 @@ impl ServicePeer {
             ClassContext, Custody, HostProbe, InstallType, Platform, class_report, classify,
         };
         let separation = self.separation().await;
-        let mut host = HostProbe::unsupported(Platform::Linux);
+        let mut host = HostProbe::unsupported(Platform::current());
         host.container_detected = self.container;
         let mut report = class_report(
             &classify(
@@ -478,7 +499,19 @@ impl ServicePeer {
             veiled_unavailable,
         )?;
         if let Err(error) = separation {
-            report.s2_guidance = Some(format!("SC-2 is not in force: {error}"));
+            report.s2_guidance = Some(format!(
+                "SC-2 is not in force, so do not count your keys as separated from the agents of your account: {error}"
+            ));
+        }
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            // `rtk run` confines no program on these systems.
+            let contained = "secret.s2.contained"
+                .parse()
+                .map_err(|_| Error::malformed("unavailable capability"))?;
+            if !report.unavailable.contains(&contained) {
+                report.unavailable.push(contained);
+            }
         }
         Ok(report)
     }

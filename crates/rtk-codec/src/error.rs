@@ -46,8 +46,11 @@ pub enum Error {
     /// A struct carries a field its type does not declare.
     #[error("rce: unknown field `{0}`")]
     UnknownField(String),
-    /// A struct carries a different number of fields than its type declares.
-    #[error("rce: struct has {found} field(s), expected {expected}")]
+    /// A struct lacks a field its type cannot do without.
+    #[error("rce: missing field `{0}`")]
+    MissingField(&'static str),
+    /// A struct carries more fields than its type declares.
+    #[error("rce: struct has {found} field(s), this version knows {expected}")]
     FieldCount {
         /// Fields the type declares.
         expected: usize,
@@ -91,6 +94,17 @@ pub enum Error {
     Custom(String),
 }
 
+impl Error {
+    /// Whether the input holds something this build has no name for: a field or a variant. A newer build wrote it, unless it is damaged. A store says so in place of
+    /// calling its own record malformed ([`WRITTEN_BY_NEWER`](crate::WRITTEN_BY_NEWER)).
+    pub fn is_from_newer(&self) -> bool {
+        matches!(
+            self,
+            Self::UnknownField(_) | Self::FieldCount { .. } | Self::UnknownVariant(_)
+        )
+    }
+}
+
 impl HasOutcome for Error {
     /// `malformed` for invalid input; an explicit unsupported record revision is `capability-absent`.
     /// [`Error::Unsupported`] is `failed`: the
@@ -113,6 +127,7 @@ impl HasOutcome for Error {
             | Error::UnsortedKeys
             | Error::DuplicateKey
             | Error::UnknownField(_)
+            | Error::MissingField(_)
             | Error::FieldCount { .. }
             | Error::UnknownVariant(_)
             | Error::NonCanonical
@@ -122,6 +137,11 @@ impl HasOutcome for Error {
             | Error::SequenceTooLong { .. }
             | Error::Custom(_) => Outcome::Malformed,
         }
+    }
+
+    fn explanation(&self) -> Option<String> {
+        self.is_from_newer()
+            .then(|| format!("it {}", crate::WRITTEN_BY_NEWER))
     }
 }
 
@@ -138,6 +158,10 @@ impl serde::de::Error for Error {
 
     fn unknown_variant(variant: &str, _expected: &'static [&'static str]) -> Self {
         Error::UnknownVariant(variant.to_owned())
+    }
+
+    fn missing_field(field: &'static str) -> Self {
+        Error::MissingField(field)
     }
 
     fn unknown_field(field: &str, _expected: &'static [&'static str]) -> Self {

@@ -71,7 +71,7 @@ pub struct EndpointRuntime {
     keystore: Option<Arc<FileKeyStore>>,
     /// The operator-provisioned WASM extensions of this endpoint, if any (PRD §16).
     extensions: Option<Arc<crate::extension::Extensions>>,
-    #[cfg(all(unix, feature = "calls"))]
+    #[cfg(feature = "calls")]
     calls: Arc<tokio::sync::OnceCell<crate::calls::CallDriver>>,
     /// The operations of those extensions, which provisioning them allows.
     provisioned_operations: BTreeSet<String>,
@@ -81,7 +81,12 @@ pub struct EndpointRuntime {
     /// The custodian that stands apart from this endpoint, in a system install or on another
     /// machine, whose key and conformance the
     /// identity maintenance publishes (§4.1, §25 F2).
-    #[cfg(any(target_os = "linux", feature = "remote-custodian"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        windows,
+        feature = "remote-custodian"
+    ))]
     custodian: Arc<std::sync::OnceLock<crate::custody::Separated>>,
     /// Whether this runtime belongs to an installed service (§17.5): its own, or that of an agent
     /// the service made. Whoever calls it has a credential the operator's agents hold too.
@@ -433,6 +438,21 @@ impl EndpointRuntime {
     ) -> Result<Self> {
         #[cfg(any(unix, windows))]
         crate::server::require_original(state_dir)?;
+        Self::open_any(state_dir, asked, clock).await
+    }
+
+    /// Open the operator's state of a server that is about to go on from a copy (PRD §19), which
+    /// every other way in refuses.
+    #[cfg(any(unix, windows))]
+    pub(crate) async fn open_copy(state_dir: &Path) -> Result<Self> {
+        Self::open_any(state_dir, None, Arc::new(rtk_env::SystemClock)).await
+    }
+
+    async fn open_any(
+        state_dir: &Path,
+        asked: Option<&EnrollAs>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self> {
         let monitoring = crate::monitoring::load(state_dir)?;
         #[cfg(windows)]
         rtk_ipc::ensure_secure_socket_dir(state_dir)?;
@@ -723,12 +743,17 @@ impl EndpointRuntime {
             broker: Arc::new(Mutex::new(session)),
             keystore: None,
             extensions: None,
-            #[cfg(all(unix, feature = "calls"))]
+            #[cfg(feature = "calls")]
             calls: Default::default(),
             provisioned_operations: BTreeSet::new(),
             policy_keys: Default::default(),
             own_space: Default::default(),
-            #[cfg(any(target_os = "linux", feature = "remote-custodian"))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                windows,
+                feature = "remote-custodian"
+            ))]
             custodian: Default::default(),
             installed: false,
             monitor: Default::default(),
@@ -749,18 +774,24 @@ impl EndpointRuntime {
         Ok(RemoteBrokerProvision {
             endpoint: format!("{}/v1/ws", origin.replacen("https://", "wss://", 1)),
             ca: route.ca,
-            broker: rtk_sdk::local_broker::key(&self.state_dir.join("broker")).map_err(domain)?,
+            // The installation's, which its further agents have no copy of.
+            broker: self.agent_trust()?.broker,
             anchor: self.broker_anchor().await?,
             addresses: route.addresses,
         })
     }
 
     /// Publish `custodian` as this device's from now on.
-    #[cfg(any(target_os = "linux", feature = "remote-custodian"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        windows,
+        feature = "remote-custodian"
+    ))]
     pub fn with_custodian(self, custodian: crate::custody::Separated) -> Self {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let installed = matches!(custodian, crate::custody::Separated::Service(_));
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let installed = false;
         // A runtime has one custodian for its life.
         let _ = self.custodian.set(custodian);
@@ -770,14 +801,19 @@ impl EndpointRuntime {
         }
     }
     /// The custodian of the system install this daemon belongs to, if it does.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn installed_custodian(&self) -> Option<&Arc<crate::custody::ServicePeer>> {
         match self.custodian.get() {
             Some(crate::custody::Separated::Service(peer)) => Some(peer),
             _ => None,
         }
     }
-    #[cfg(any(target_os = "linux", feature = "remote-custodian"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        windows,
+        feature = "remote-custodian"
+    ))]
     pub(crate) fn separated_custodian(&self) -> Option<&crate::custody::Separated> {
         self.custodian.get()
     }
@@ -792,7 +828,7 @@ impl EndpointRuntime {
         if let Some(configured) = config.broker_endpoint() {
             return Ok(Some(configured.to_owned()));
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if self.installed_custodian().is_some() {
             return Ok(load_remote_provision(&self.state_dir)?.map(|provision| provision.endpoint));
         }
@@ -825,7 +861,7 @@ impl EndpointRuntime {
     /// start and without a session behind it, trying again until it can or `stop` is cancelled;
     /// the broker client then keeps the session. The custodian's class waits for this
     /// principal's KT entry, so the identity is maintained at once.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub async fn attach_provisioned(&self, stop: tokio_util::sync::CancellationToken) {
         let mut wait = std::time::Duration::from_secs(1);
         loop {
@@ -983,7 +1019,7 @@ impl EndpointRuntime {
     /// which stops its processes without a word to anybody.
     ///
     /// [`resume_calls`]: crate::ops::DispatchContext::resume_calls
-    #[cfg(all(unix, feature = "calls"))]
+    #[cfg(feature = "calls")]
     pub async fn calls(
         &self,
         config: crate::config::CallConfig,
@@ -1004,7 +1040,7 @@ impl EndpointRuntime {
             let client = self.sequencer().await.ok();
             extensions.shutdown(&self.endpoint, client.as_deref()).await;
         }
-        #[cfg(all(unix, feature = "calls"))]
+        #[cfg(feature = "calls")]
         if let Some(calls) = self.calls.get() {
             calls.shutdown().await;
         }
@@ -1826,7 +1862,7 @@ impl EndpointRuntime {
                 return Err(Error::refused(
                     Outcome::PolicyInputStale,
                     if state == rtk_sdk::StartupState::Synchronizing {
-                        "broker endpoint record regressed"
+                        crate::ops::DEVICE_LOSS
                     } else {
                         "endpoint requires device readmission"
                     },
@@ -2177,7 +2213,7 @@ fn load_remote_provision(state_dir: &Path) -> Result<Option<RemoteBrokerProvisio
 
 pub(crate) fn decode_remote_provision(bytes: &[u8]) -> Result<RemoteBrokerProvision> {
     let provision: RemoteBrokerProvision =
-        rtk_codec::from_slice(bytes).map_err(|_| Error::malformed("remote broker provisioning"))?;
+        rtk_codec::from_slice(bytes).map_err(Error::unreadable("remote broker provisioning"))?;
     provision.validate().map_err(domain)?;
     Ok(provision)
 }

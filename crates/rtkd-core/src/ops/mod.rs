@@ -36,6 +36,7 @@ pub mod notification;
 pub(crate) mod notify;
 #[cfg(all(feature = "opaque", feature = "notify"))]
 pub(crate) use notify::saved_preferences;
+pub(crate) use recovery::DEVICE_LOSS;
 mod custodian;
 mod org_root;
 mod recovery;
@@ -90,7 +91,7 @@ impl DispatchContext {
     /// The classes in force now. A system install verifies its custodian's construction afresh
     /// (§17.5), so damage, or a repair, shows at the next question.
     pub async fn current_classes(&self) -> rtk_api::dto::ClassReport {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if let Some(CustodianPeer::Service(peer)) = &self.custodian {
             let veiled = self
                 .classes
@@ -131,6 +132,16 @@ impl DispatchContext {
             ..self.clone()
         }
     }
+    /// This context as the installation's other agent `endpoint` acts in it, with its records in
+    /// `state_dir`. All agents of an installation share its custodian, which tells them apart by
+    /// the principal that each call, cell and policy names (§4.9, §7.11).
+    pub(crate) fn acting_as(&self, endpoint: Arc<EndpointRuntime>, state_dir: PathBuf) -> Self {
+        Self {
+            endpoint: Some(endpoint),
+            state_dir,
+            ..self.clone()
+        }
+    }
     pub async fn resume_joins(&self) {
         if let Ok(endpoint) = self.endpoint() {
             self.resume_joins_of(endpoint).await;
@@ -143,6 +154,11 @@ impl DispatchContext {
             return;
         }
         let device = endpoint.device();
+        // Whoever asks, the duties are those of `endpoint`, with its own records.
+        let duties = Arc::new(match self.agents.runtime_of(endpoint.principal()).await {
+            Some((agent, state_dir)) => self.for_owned_task().acting_as(agent, state_dir),
+            None => self.for_owned_task(),
+        });
         let driver = rtk_sdk::JoinDriver::start(endpoint.endpoint().clone(), move || {
             let endpoint = endpoint.clone();
             async move {
@@ -153,11 +169,10 @@ impl DispatchContext {
             }
         });
         let links = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
-            crate::link_duties::run(Arc::new(self.for_owned_task())),
+            crate::link_duties::run(duties.clone()),
         ));
-        let reconciler = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
-            crate::reconciler::run(Arc::new(self.for_owned_task())),
-        ));
+        let reconciler =
+            tokio_util::task::AbortOnDropHandle::new(tokio::spawn(crate::reconciler::run(duties)));
         drivers.insert(
             device,
             Drivers {
@@ -309,12 +324,10 @@ pub async fn dispatch_with_caller(
             activated = Some(run.endpoint.principal());
             scoped.endpoint = Some(run.endpoint);
             scoped.state_dir = run.state_dir;
-            scoped.custodian = None;
             scoped.classes.enforcement = run.class.enforcement;
         } else if let Some((endpoint, state_dir)) = context.agents.endpoint(caller.token).await {
             scoped.endpoint = Some(endpoint);
             scoped.state_dir = state_dir;
-            scoped.custodian = None;
         } else if context.agents.is_managed().await && !context.agents.is_owner(caller.token).await
         {
             return Err(Error::refused(
@@ -450,7 +463,7 @@ pub async fn dispatch_with_caller(
             .map_err(domain)?;
         let decision = rtk_sdk::proposal_decision(&proposal.proposal).map_err(domain)?;
         // Recording a call starts media at this endpoint, so the call driver completes it.
-        #[cfg(all(unix, feature = "calls"))]
+        #[cfg(feature = "calls")]
         if matches!(decision, rtk_sdk::TypedDecision::CallRecording(_)) {
             return apart(move || call::dispatch(operation, request, context)).await;
         }
@@ -759,6 +772,44 @@ fn verification_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceVerificati
     }
 }
 
+/// What a server's word that it knows no such member is worth (PRD §4.6, §7.7).
+pub(crate) const ONLY_THE_SERVER_SAYS: &str = "The server answers that it knows no such space, or not this device in it. Only the server says so: this device has seen no removal that a member signed. Either the server lost its record, or you were removed and it does not show the proof, or it is lying. Ask a member of the space. Until this is settled this device still counts as a member, and nothing you write there goes out.";
+
+/// How this device was taken out of a space, with what of it is certain.
+pub(crate) fn removal_view(removal: &rtk_sdk::Removal) -> rtk_api::dto::SpaceRemoval {
+    use rtk_sdk::RemovalCause as Cause;
+    let rtk_sdk::Removal::Signed(signed) = removal else {
+        return rtk_api::dto::SpaceRemoval {
+            signed: false,
+            by: None,
+            at: None,
+            meaning: ONLY_THE_SERVER_SAYS.into(),
+        };
+    };
+    let what = match signed.cause {
+        Cause::Left => {
+            "You asked to leave this space, and a member's device signed the change that took you out."
+        }
+        Cause::Removed => {
+            "A member removed this device from the space and signed that. This device checked the signature, and that the member was allowed to."
+        }
+        Cause::OwnDevice => {
+            "Another of your devices removed this one from the space and signed that. If that was not you, check your devices."
+        }
+        Cause::Ended => {
+            "The other side left this conversation and signed that, which ends it for both."
+        }
+    };
+    rtk_api::dto::SpaceRemoval {
+        signed: true,
+        by: Some(signed.by),
+        at: Some(signed.at),
+        meaning: format!(
+            "{what} The time is the server's word. What this device received before stays readable here. To come back you need a new invitation."
+        ),
+    }
+}
+
 pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
     rtk_api::dto::SpaceView {
         label_text: info.label_text.clone(),
@@ -782,6 +833,7 @@ pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
         introductions_held: Vec::new(),
         size_buckets: info.size_buckets.clone(),
         removed: info.state == rtk_sdk::SpaceState::Removed,
+        removal: info.removal.as_ref().map(removal_view),
         closed: info.closed.map(|closed| rtk_api::dto::SpaceClosed {
             by: closed.closer,
             at: closed.at,

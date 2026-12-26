@@ -200,6 +200,7 @@ pub struct Handover {
     pub pending: Option<rtk_types::Timestamp>,
     /// The first recovery code that counts and that nobody confirmed, for the person to decide about
     /// on the device this goes to (§4.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unconfirmed: Option<rtk_kt::MonitorAlert>,
 }
 impl Statement for Handover {
@@ -368,7 +369,7 @@ fn answered(state: &Path) -> Result<Option<Answer>> {
     match std::fs::read(state.join(ANSWERED)) {
         Ok(bytes) => rtk_codec::from_slice(&bytes)
             .map(Some)
-            .map_err(|_| Error::malformed("second device answer")),
+            .map_err(Error::unreadable("second device answer")),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
@@ -446,8 +447,10 @@ pub async fn answer(
     Ok((text(&answer)?, answer.code()?))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn require_root() -> Result<()> {
+    // On Windows the service itself tells an administrator by the pipe they could open.
+    #[cfg(unix)]
     if !nix::unistd::geteuid().is_root() {
         return Err(Error::denied(
             "only root decides this about a system install",
@@ -457,7 +460,7 @@ fn require_root() -> Result<()> {
 }
 
 /// The local API of the installed `service`, for root alone.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn as_root(service: crate::service::Service) -> Result<rtk_api::LocalClient> {
     require_root()?;
     let access = crate::service::Access::load(service)?;
@@ -469,7 +472,7 @@ fn as_root(service: crate::service::Service) -> Result<rtk_api::LocalClient> {
 }
 
 /// What the service completed, or its refusal with the reason on the error output.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 async fn asked_as_root<O: rtk_api::Operation>(
     service: crate::service::Service,
     request: &O::Request,
@@ -498,7 +501,7 @@ async fn asked_as_root<O: rtk_api::Operation>(
 /// As root, admit a device of the installed `service`'s own principal (§17.5): the answer that
 /// device printed comes on the input, and what to carry back is printed. This executable is root's
 /// own, where `rtk` may lie in a directory the agents write to.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub async fn admit_as_root(service: crate::service::Service, code: String) -> Result<()> {
     // Nobody else is asked for the answer or told to wait.
     require_root()?;
@@ -519,7 +522,7 @@ pub async fn admit_as_root(service: crate::service::Service, code: String) -> Re
 
 /// As root, remove a device of the installed `service`'s own principal, also the one its person
 /// decides on: when that is lost, nobody else could.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub async fn revoke_as_root(
     service: crate::service::Service,
     device: rtk_types::DeviceId,
@@ -530,7 +533,7 @@ pub async fn revoke_as_root(
 }
 
 /// As root, expel `member` from the organization that the installed `service` runs.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub async fn expel_as_root(
     service: crate::service::Service,
     member: rtk_types::PrincipalId,
@@ -549,7 +552,7 @@ pub async fn expel_as_root(
 /// As root, object to the recovery of the installed `service`'s principal that is shown under
 /// `proposal` (§4.6). An objection stops whoever recovered from deciding for good, so on a system
 /// install it is root's or the person's own device's, and no agent's.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub async fn object_as_root(
     service: crate::service::Service,
     proposal: rtk_types::ProposalId,
@@ -616,7 +619,11 @@ pub(crate) async fn admit(runtime: &EndpointRuntime, answer: &str, code: &str) -
     if runtime.is_installed() && !crate::api::by_administrator() {
         return Err(Error::refused(
             Outcome::SeparationRequired,
-            "root admits the device of a system install: `sudo /opt/ratatoskr/rtkd device admit --service NAME --code CODE`, with the answer on its input",
+            crate::service::administrator!(
+                " admits the device of a system install: ",
+                "device admit --service NAME --code CODE",
+                ", with the answer on its input"
+            ),
         ));
     }
     let answer: Answer = parse(answer, "second device answer")?;
@@ -799,7 +806,7 @@ async fn change_controllers(
     drop_replaced(runtime).await?;
     let mut note = "The device is linked, by a comparison made in this machine's shell. The controllers of this principal are keys made on it, and the ones on this machine are destroyed.".to_owned();
     if !runtime.is_installed() {
-        note.push_str(" Your agents run under this same account, so one of them could have linked a device of its own before you did, and every class that rests on this device says it is this installation's own word. A system install (`rtkd install --system`) takes a device from root alone.");
+        note.push_str(" Your agents run under this same account, so one of them could have linked a device of its own before you did, and every class that rests on this device says it is this installation's own word. A system install (`rtkd install --system`) takes a device only from whoever administers the computer.");
     }
     Ok((note, None))
 }

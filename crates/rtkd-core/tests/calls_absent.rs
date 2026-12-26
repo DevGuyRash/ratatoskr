@@ -1,6 +1,6 @@
 //! A daemon built without the optional call component (PRD §6.14, T38) answers every call
 //! operation with the typed refusal, not with a review gate and not by pretending to serve.
-#![cfg(all(unix, not(feature = "calls")))]
+#![cfg(not(feature = "calls"))]
 use rtk_api::{OperationId, Request, dto::*};
 use rtk_types::SpaceId;
 use rtkd_core::{
@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 #[tokio::test]
 async fn a_build_without_the_call_component_is_capability_absent() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = rtk_testkit::private_tempdir().unwrap();
     let pool = Arc::new(
         rtk_crypto::ComputePool::new(
             std::num::NonZeroUsize::MIN,

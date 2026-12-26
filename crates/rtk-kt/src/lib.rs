@@ -31,6 +31,7 @@ mod pool;
 mod relay;
 mod release;
 mod storage;
+mod trust_change;
 mod verification;
 mod witness;
 
@@ -73,6 +74,7 @@ pub use release::{
     sign_release_signer_rotation, sign_tested_listing, verify_release_update,
 };
 pub use storage::{LogStore, MemoryStore, SqliteStore, StoredHead, WitnessStore};
+pub use trust_change::{TrustChange, sign_trust_change};
 pub use verification::{
     Attribution, ComparisonArtifacts, ContradictionEvidence, ContradictionKind, ForkResponse,
     VerificationState, compare_views, gate_send, record_contradiction, refresh_state,

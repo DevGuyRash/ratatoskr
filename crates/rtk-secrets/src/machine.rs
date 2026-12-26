@@ -330,9 +330,6 @@ impl UseState {
                 "value comparison outside a reveal-equivalent use",
             ));
         }
-        if ledger.id() != policy.lineage {
-            return Err(Error::denied("wrong value-comparison lineage"));
-        }
         if ledger.tier() != crate::ledger::Tier::L {
             return Ok(());
         }
@@ -472,10 +469,6 @@ impl UseState {
                 "passport and policy verification binding or replay",
             ));
         }
-        if ledger.id() != p.lineage {
-            return Err(Error::denied("wrong lineage ledger"));
-        }
-
         if request.handle != self.handle {
             return Err(Error::denied("passport names another handle"));
         }
@@ -583,7 +576,7 @@ impl UseState {
                         "cryptographic keys require gate-built bound objects",
                     ));
                 }
-                class = a.effective_class(clause, p.lineage, p.creator);
+                class = a.effective_class(clause, ledger.id(), p.creator);
                 if p.high_value && class != UseClass::Mediated(MraClass::Mra1) {
                     if a.safe_idempotent_read
                         && a.issuer_can_mint_twin
@@ -841,7 +834,7 @@ impl UseState {
         self.write_residual |= write_residual;
         Ok(AdmittedUse {
             handle: self.handle,
-            lineage: p.lineage,
+            lineage: ledger.id(),
             policy_digest: p.digest()?,
             class,
             charged,

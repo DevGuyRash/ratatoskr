@@ -15,7 +15,7 @@ use rtk_sdk::BlobTransport;
 use rtk_store::PrimaryStore;
 use rtk_types::{
     BurnTrigger, DurationMs, MessageRef, Outcome, PrincipalId, RequestId, RetentionClass, SpaceId,
-    WakeLevel,
+    ThreadId, WakeLevel,
 };
 use support::{Fixture, WAIT, until};
 
@@ -154,6 +154,48 @@ impl Life {
                 .call::<ops::SpaceGet>(&SpaceRequest { space })
                 .await,
         )
+    }
+    /// The first member lets members share history with newcomers; returns once all applied it.
+    async fn allow_sharing(&self) {
+        let generation = self.view(0).await.policy_generation;
+        completed(
+            self.api[0]
+                .call::<ops::SpaceUpdate>(&SpaceUpdateRequest {
+                    register_writers: None,
+                    space: self.space(),
+                    if_generation: generation,
+                    confidentiality: None,
+                    discoverability: None,
+                    retention: None,
+                    required_capabilities: None,
+                    policy: None,
+                    profile: None,
+                    history_policy: Some(HistoryPolicy::ReShare),
+                    archive_custodians: None,
+                    witnesses: None,
+                    kt_max_staleness: None,
+                    verified_within: None,
+                    goes_public: false,
+                })
+                .await,
+        );
+        let generation = self.view(0).await.policy_generation;
+        for member in [1, 2] {
+            until(async || self.view(member).await.policy_generation == generation).await;
+        }
+    }
+    /// The title `member` lists for `thread`, if it lists it.
+    async fn title(&self, member: usize, thread: ThreadId) -> Option<String> {
+        let page = PageRequest {
+            space: Some(self.space()),
+            cursor: None,
+            limit: 64,
+        };
+        completed(self.api[member].call::<ops::ThreadList>(&page).await)
+            .items
+            .into_iter()
+            .find(|view| view.thread == thread)
+            .map(|view| view.title)
     }
     /// The first member changes the retention envelope; returns once the second applied it.
     async fn envelope(&self, floor: DurationMs, default_burn: Option<BurnTrigger>) {
@@ -802,7 +844,6 @@ async fn hide_until_floor_is_the_senders_choice_and_hides_without_deleting() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_shares_history_with_a_newcomer_as_its_author_allows() {
     let life = Life::new().await;
-    let space = life.space();
     let shared = life.send(0, life.message("worth knowing", None)).await;
     let mut private = life.message("not for newcomers", None);
     private.derivative_policy = Some(rtk_proto::DerivativePolicy {
@@ -812,6 +853,7 @@ async fn a_member_shares_history_with_a_newcomer_as_its_author_allows() {
     let private = life.send(0, private).await;
     let share = |message: MessageRef, to: PrincipalId| ReshareRequest {
         messages: vec![message],
+        threads: Vec::new(),
         to: vec![to],
         idempotency_key: life.key(),
     };
@@ -830,32 +872,7 @@ async fn a_member_shares_history_with_a_newcomer_as_its_author_allows() {
             .await,
         Outcome::PolicyDenied,
     );
-    let generation = life.view(0).await.policy_generation;
-    completed(
-        life.api[0]
-            .call::<ops::SpaceUpdate>(&SpaceUpdateRequest {
-                register_writers: None,
-                space,
-                if_generation: generation,
-                confidentiality: None,
-                discoverability: None,
-                retention: None,
-                required_capabilities: None,
-                policy: None,
-                profile: None,
-                history_policy: Some(HistoryPolicy::ReShare),
-                archive_custodians: None,
-                witnesses: None,
-                kt_max_staleness: None,
-                verified_within: None,
-                goes_public: false,
-            })
-            .await,
-    );
-    let generation = life.view(0).await.policy_generation;
-    for member in [1, 2] {
-        until(async || life.view(member).await.policy_generation == generation).await;
-    }
+    life.allow_sharing().await;
     // Still nothing of the past reaches the newcomer by itself.
     assert!(life.read(2, shared).await.is_err());
     assert_outcome(
@@ -896,6 +913,104 @@ async fn a_member_shares_history_with_a_newcomer_as_its_author_allows() {
             .call::<ops::MessageReshare>(&share(shared, newcomer))
             .await,
         Outcome::TargetBurned,
+    );
+    life.close().await;
+}
+
+/// PRD §7.3, §6.1: a newcomer is told of no thread from before it joined, and knows one from the
+/// first message it reads in it. The title was announced earlier, so only a member can share it,
+/// where the space allows that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newcomer_knows_a_thread_by_its_messages_and_its_title_once_it_is_shared() {
+    let life = Life::new().await;
+    let space = life.space();
+    let create = async |title: &str| {
+        let request = ThreadCreateRequest {
+            space,
+            title: title.into(),
+            retention: None,
+        };
+        let created = completed(life.api[0].call::<ops::ThreadCreate>(&request).await);
+        until(async || life.title(1, created.thread).await.as_deref() == Some(title)).await;
+        created.thread
+    };
+    let (used, silent) = (create("the plan").await, create("never used since").await);
+    life.admit_newcomer().await;
+    let named = |thread: ThreadId| ThreadRequest { space, thread };
+    for thread in [used, silent] {
+        assert_eq!(life.title(2, thread).await, None);
+        assert_outcome(
+            &life.api[2].call::<ops::ThreadFollow>(&named(thread)).await,
+            Outcome::NotFound,
+        );
+    }
+
+    let mut request = life.message("in the plan", None);
+    request.thread = Some(used);
+    let said = life.send(1, request).await;
+    until(async || life.read(2, said).await.is_ok()).await;
+    assert_eq!(life.title(2, used).await.as_deref(), Some(""));
+    assert_eq!(life.title(2, silent).await, None);
+    completed(life.api[2].call::<ops::ThreadFollow>(&named(used)).await);
+    let mut answer = life.message("answered there", None);
+    answer.thread = Some(used);
+    let answer = life.send(2, answer).await;
+    assert_eq!(life.read(1, answer).await.unwrap().thread, used);
+
+    let share = |thread: ThreadId| ReshareRequest {
+        messages: Vec::new(),
+        threads: vec![named(thread)],
+        to: vec![life.f.members[2].principal()],
+        idempotency_key: life.key(),
+    };
+    assert_outcome(
+        &life.api[1].call::<ops::MessageReshare>(&share(used)).await,
+        Outcome::PolicyDenied,
+    );
+    life.allow_sharing().await;
+    let inbox = async || {
+        let request = InboxRequest {
+            page: PageRequest {
+                space: Some(space),
+                cursor: None,
+                limit: 64,
+            },
+            wait: DurationMs::ZERO,
+            mentioned: false,
+            replied_to: false,
+        };
+        completed(life.api[2].call::<ops::Inbox>(&request).await)
+            .messages
+            .len()
+    };
+    let before = inbox().await;
+    for (thread, title) in [(used, "the plan"), (silent, "never used since")] {
+        completed(
+            life.api[1]
+                .call::<ops::MessageReshare>(&share(thread))
+                .await,
+        );
+        until(async || life.title(2, thread).await.as_deref() == Some(title)).await;
+    }
+    assert_eq!(inbox().await, before, "a title is nothing to read");
+
+    // The title burns for the newcomer with the announcement it was shared from.
+    let author = life.f.members[0].endpoint();
+    let announcement = author.thread_announcement(space, used).await.unwrap();
+    completed(
+        life.api[0]
+            .call::<ops::Burn>(&BurnRequest {
+                message: announcement,
+                preserve_for_report: None,
+            })
+            .await,
+    );
+    for member in 0..3 {
+        until(async || life.title(member, used).await.as_deref() == Some("")).await;
+    }
+    assert_eq!(
+        life.title(2, silent).await.as_deref(),
+        Some("never used since")
     );
     life.close().await;
 }

@@ -79,6 +79,9 @@ pub struct SpaceView {
     /// Whether this member was removed. It sends and receives nothing there any more.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub removed: bool,
+    /// How this device was taken out of the space, or that the server says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removal: Option<SpaceRemoval>,
     /// What everything sealed for the space is padded to, in bytes (PRD §5).
     pub size_buckets: Vec<u32>,
     /// Who has to leave and is still a member: whoever was revoked (PRD §4.7), and a bridge whose
@@ -92,6 +95,24 @@ pub struct SpaceView {
     /// join. Shown when one space is asked for.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub introductions_held: Vec<IntroductionHoldView>,
+}
+
+/// What this device knows of having been taken out of a space.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SpaceRemoval {
+    /// Whether a member signed it and this device checked that. Otherwise only the server says so,
+    /// and this device still counts as a member.
+    pub signed: bool,
+    /// Who removed it, or ended the space by leaving. Nobody is named where only the server speaks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub by: Option<PrincipalId>,
+    /// When, by the server's clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<Timestamp>>")]
+    pub at: Option<Timestamp>,
+    /// What happened, what of it is certain, and what a person can do, in words.
+    pub meaning: String,
 }
 
 /// A device that has to leave a space.
@@ -261,6 +282,8 @@ pub struct ThreadView {
     pub space: SpaceId,
     #[schemars(with = "Via<ThreadId>")]
     pub thread: ThreadId,
+    /// Empty for a thread this member knows only by its messages: it was named before the member
+    /// joined, or its title burned.
     pub title: String,
 }
 
@@ -615,6 +638,10 @@ pub struct ReshareRequest {
     /// Messages of one space whose history policy is `re-share`.
     #[schemars(with = "Vec<Via<MessageRef>>")]
     pub messages: Vec<MessageRef>,
+    /// Threads of that space whose titles to share: the newcomers see nothing older than
+    /// themselves, titles included.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub threads: Vec<ThreadRequest>,
     /// The newcomers, who are members of that space.
     #[schemars(with = "Vec<Via<PrincipalId>>")]
     pub to: Vec<PrincipalId>,

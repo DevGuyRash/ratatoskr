@@ -144,6 +144,9 @@ struct Inner<P, J> {
     forward_receipts: AtomicBool,
     overload_sends: AtomicU64,
     trouble: StdMutex<Option<Outcome>>,
+    ungranted_wakes: AtomicU64,
+    /// By operation.
+    answers: StdMutex<BTreeMap<&'static str, Answer>>,
     /// What the next questions about a quorum wake are answered; met, once this is used up.
     quorum_answers:
         StdMutex<std::collections::VecDeque<Result<rtk_broker::quorum::QuorumDecision, Outcome>>>,
@@ -200,6 +203,11 @@ pub enum JournalPage {
     /// shows it to nobody.
     Withheld,
 }
+
+/// What a test has this broker answer a device to a request it does not know itself: the body of the
+/// answer, or the refusal.
+pub type Answer =
+    Box<dyn Fn(DeviceId, VerifyingKey, &Frame) -> Result<Vec<u8>, Outcome> + Send + Sync>;
 
 /// The in-test broker.
 pub struct TestBroker<P, J> {
@@ -258,6 +266,8 @@ where
                 forward_receipts: AtomicBool::new(false),
                 overload_sends: AtomicU64::new(0),
                 trouble: StdMutex::new(None),
+                ungranted_wakes: AtomicU64::new(0),
+                answers: StdMutex::default(),
                 quorum_answers: StdMutex::default(),
                 fence_next: AtomicU64::new(0),
                 refuse_after_acceptance: AtomicBool::new(false),
@@ -411,10 +421,11 @@ where
         &self,
         event: rtk_proto::AuthorityEvent,
     ) -> Option<Signed<rtk_broker::wire::IdentitySequenced>> {
-        let rtk_proto::AuthorityEvent::IdentityRecord { principal, .. } = &event else {
-            return None;
+        let principal = match &event {
+            rtk_proto::AuthorityEvent::IdentityRecord { principal, .. } => *principal,
+            rtk_proto::AuthorityEvent::ControllerSetChange(signed) => signed.statement.principal,
+            _ => return None,
         };
-        let principal = *principal;
         let digest = event.dedup_key().ok()?.0;
         let mut kept = self.inner.kept_journal.lock().unwrap();
         if let Some(held) = kept
@@ -633,6 +644,14 @@ where
         self.inner.forward_receipts.store(true, Ordering::SeqCst);
     }
 
+    /// Hand `receipts` to the connected `device`, whoever may have reported them.
+    pub async fn hand_receipts(&self, device: DeviceId, receipts: Vec<Signed<rtk_proto::Receipt>>) {
+        let frame = Frame::wrap(0, &Receipts { receipts }).unwrap();
+        let state = self.inner.state.lock().await;
+        let handle = state.sessions.values().find(|held| held.device == device);
+        handle.unwrap().outbound.try_send(frame).unwrap();
+    }
+
     /// Receipts endpoints reported.
     pub fn receipts(&self) -> u64 {
         self.inner.receipts.load(Ordering::SeqCst)
@@ -650,6 +669,17 @@ where
         answers: impl IntoIterator<Item = Result<rtk_broker::quorum::QuorumDecision, Outcome>>,
     ) {
         *self.inner.quorum_answers.lock().unwrap() = answers.into_iter().collect();
+    }
+
+    /// Sequence the next `count` messages that ask for a wake without granting one, as a broker
+    /// does for a wake that joins an earlier one (§11.5) and for one it refuses.
+    pub fn grant_no_wake(&self, count: u64) {
+        self.inner.ungranted_wakes.store(count, Ordering::SeqCst);
+    }
+
+    /// Answer requests for `operation` with `answer` from now on.
+    pub fn answer(&self, operation: &'static str, answer: Answer) {
+        self.inner.answers.lock().unwrap().insert(operation, answer);
     }
 
     pub fn overload_sends(&self, count: u64, hold: bool) {
@@ -1237,6 +1267,13 @@ where
         frame: Frame,
         end: &mut bool,
     ) -> Option<Vec<Frame>> {
+        if let Some(answer) = self.inner.answers.lock().unwrap().get(frame.op.as_str()) {
+            let key = *self.inner.keys.lock().unwrap().get(&device)?;
+            return Some(vec![match answer(device, key, &frame) {
+                Ok(body) => Frame { body, ..frame },
+                Err(outcome) => Frame::wrap(frame.corr, &Refused { outcome }).ok()?,
+            }]);
+        }
         if frame.op == "burn.sync" {
             let query: Signed<rtk_broker::burn_feed::Query> =
                 rtk_codec::from_slice(&frame.body).ok()?;
@@ -2092,13 +2129,23 @@ where
         // As the broker does: no item is dated before the one it follows.
         let now = now.max(log.last_at);
         log.last_at = now;
+        let withheld = header.wake_requested != WakeLevel::None
+            && self
+                .inner
+                .ungranted_wakes
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok();
         let annotation = Signed::sign(
             DeliveryAnnotation {
                 space: header.space,
                 seq: acceptance.seq,
                 generation: acceptance.generation,
                 delivered_at: now,
-                wake_granted: header.wake_requested.min(WakeLevel::Urgent),
+                wake_granted: if withheld {
+                    WakeLevel::None
+                } else {
+                    header.wake_requested.min(WakeLevel::Urgent)
+                },
                 header_digest: digest,
                 epoch,
                 franking_tag: rtk_crypto::broker_tag(

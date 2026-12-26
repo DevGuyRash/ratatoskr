@@ -6,7 +6,9 @@ use crate::{
     audio::{MAX_PLAYBACK_FRAMES, ReceivedAudio},
     ipc::{Bootstrap, Command, Control, Response, Stats},
     keys::EpochKeys,
+    link::Link,
     media::{Datagram, Endpoint, EndpointOutput, Forwarder, ForwarderOutput, Voice},
+    service::{self, Settings},
 };
 use rtk_crypto::ComputePool;
 use rtk_env::{Clock, SystemClock};
@@ -173,7 +175,7 @@ impl State {
                         return Err(Error::PolicyDenied);
                     }
                     let local = local.ok_or(Error::Inactive)?;
-                    self.engine = Engine::Forwarder(Forwarder::new(&call, local, now)?);
+                    self.engine = Engine::Forwarder(Forwarder::new(call, local, now)?);
                     Response::Ready { local, offer: None }
                 }
                 Control::AcceptAnswer { sdp } => {
@@ -223,7 +225,7 @@ impl State {
                     let Engine::Forwarder(forwarder) = &mut self.engine else {
                         return Err(Error::PolicyDenied);
                     };
-                    let (answer, out) = forwarder.join(&call, device, &offer, now)?;
+                    let (answer, out) = forwarder.join(call, device, &offer, now)?;
                     packets = self.collect_forwarder(out);
                     Response::Answer(answer)
                 }
@@ -231,7 +233,7 @@ impl State {
                     let Engine::Forwarder(forwarder) = &mut self.engine else {
                         return Err(Error::PolicyDenied);
                     };
-                    forwarder.sync_call(&call)?;
+                    forwarder.sync_call(call)?;
                     Response::Ack
                 }
                 Control::Stats => {
@@ -262,10 +264,63 @@ impl State {
     }
 }
 
-/// Run a component using an already authenticated daemon connection. The connection
+/// The time until the next deadline of the media.
+///
+/// Tokio's timer on Windows is as coarse as the system's tick of about 16 ms, too coarse for a
+/// frame every 20 ms: every other one would be skipped. The standard library sleeps precisely
+/// there, on a thread of its own.
+#[derive(Default)]
+struct Alarm {
+    /// The sleep that runs, and the deadline it is for. It outlives a wait that something else
+    /// ended, so that packets do not start one each.
+    #[cfg(windows)]
+    asleep: Option<(Instant, tokio::task::JoinHandle<()>)>,
+}
+impl Alarm {
+    /// Wait `rest`, the time that is left until `at`. It may end early.
+    #[cfg(not(windows))]
+    async fn wait(&mut self, _at: Instant, rest: Duration) {
+        tokio::time::sleep(rest).await;
+    }
+    #[cfg(windows)]
+    async fn wait(&mut self, at: Instant, rest: Duration) {
+        /// More than one tick, and more than one frame.
+        const PRECISE: Duration = Duration::from_millis(40);
+        if let Some(coarse) = rest.checked_sub(PRECISE).filter(|rest| !rest.is_zero()) {
+            return tokio::time::sleep(coarse).await;
+        }
+        if self.asleep.as_ref().is_none_or(|(until, _)| *until != at) {
+            self.asleep = Some((at, sleep_precisely(rest)));
+        }
+        if let Some((_, sleep)) = &mut self.asleep {
+            let _ = sleep.await;
+        }
+        self.asleep = None;
+    }
+}
+#[cfg(windows)]
+fn sleep_precisely(rest: Duration) -> tokio::task::JoinHandle<()> {
+    tokio::task::spawn_blocking(move || std::thread::sleep(rest))
+}
+
+/// Whether a failed receive tells of one datagram and not of the network. Windows reports so that
+/// an earlier datagram found nobody, and that one that arrived is larger than any of ours.
+fn concerns_one_datagram(error: &std::io::Error) -> bool {
+    const WSAEMSGSIZE: i32 = 10040;
+    cfg!(windows)
+        && (error.kind() == std::io::ErrorKind::ConnectionReset
+            || error.raw_os_error() == Some(WSAEMSGSIZE))
+}
+
+/// Run a component using an already authenticated connection of its controller. The connection
 /// owns its lifetime: EOF/malformed command stops media and drops all keys. The caller
-/// must discard the stream on cancellation. No detached tasks or channels are created.
-pub async fn run(role: Role, mut control: rtk_ipc::AuthenticatedUnixStream) -> Result<(), Error> {
+/// must discard the connection on cancellation. No detached tasks or channels are created.
+/// A forwarder that serves others takes its sockets from `service`, not from the controller.
+pub(crate) async fn run(
+    role: Role,
+    mut control: Link,
+    service: Option<&Settings>,
+) -> Result<(), Error> {
     let pool =
         ComputePool::new(NonZeroUsize::MIN, NonZeroUsize::MIN).map_err(|_| Error::Transport)?;
     let mut state = State {
@@ -277,7 +332,9 @@ pub async fn run(role: Role, mut control: rtk_ipc::AuthenticatedUnixStream) -> R
         role,
         recording: None,
     };
-    let mut socket: Option<UdpSocket> = None;
+    // The socket, with the address that the others send to.
+    let mut socket: Option<(UdpSocket, SocketAddr)> = None;
+    let mut alarm = Alarm::default();
     let origin = Instant::now();
     let origin_time = SystemClock.now();
     let mut last = origin;
@@ -291,22 +348,34 @@ pub async fn run(role: Role, mut control: rtk_ipc::AuthenticatedUnixStream) -> R
     };
     loop {
         let bytes = {
-            let incoming = control.recv();
+            let incoming = async {
+                match service {
+                    Some(_) => tokio::time::timeout(service::SILENCE, control.recv())
+                        .await
+                        .map_err(|_| Error::Transport)?,
+                    None => control.recv().await,
+                }
+            };
             tokio::pin!(incoming);
             loop {
                 let current = now(&mut last);
-                let wait = state.deadline().map_or(Duration::from_secs(3600), |at| {
-                    at.saturating_duration_since(current)
-                });
+                let at = state
+                    .deadline()
+                    .unwrap_or(current + Duration::from_secs(3600));
+                let wait = at.saturating_duration_since(current);
                 let mut buffer = [0; 2048];
                 tokio::select! {
                     result = &mut incoming => break Zeroizing::new(result?),
                     received = receive_udp(&socket, &mut buffer) => {
-                        let Ok((size, source)) = received else {
+                        let (size, source) = match received {
+                            Ok(received) => received,
+                            Err(error) if concerns_one_datagram(&error) => continue,
                             // The network failed, not the call: pause, so that a failure that
                             // lasts does not spin, and listen again.
-                            tokio::time::sleep(NETWORK_PAUSE).await;
-                            continue;
+                            Err(_) => {
+                                tokio::time::sleep(NETWORK_PAUSE).await;
+                                continue;
+                            }
                         };
                         let current = now(&mut last);
                         let started = Instant::now();
@@ -326,7 +395,7 @@ pub async fn run(role: Role, mut control: rtk_ipc::AuthenticatedUnixStream) -> R
                             Err(error) => return Err(error),
                         }
                     }
-                    () = tokio::time::sleep(wait) => {
+                    () = alarm.wait(at, wait) => {
                         let current = now(&mut last);
                         let started = Instant::now();
                         let (next, result) = pool
@@ -363,12 +432,25 @@ pub async fn run(role: Role, mut control: rtk_ipc::AuthenticatedUnixStream) -> R
         };
         if let Some(bind) = bind {
             if socket.is_none() {
-                socket = Some(UdpSocket::bind(bind).await?);
+                socket = Some(match service {
+                    Some(settings) => match settings.socket().await {
+                        Ok(bound) => bound,
+                        Err(error) => {
+                            answer(&mut control, &refused(&error)).await?;
+                            return Err(error);
+                        }
+                    },
+                    None => {
+                        let socket = UdpSocket::bind(bind).await?;
+                        let local = socket.local_addr()?;
+                        (socket, local)
+                    }
+                });
             } else if !matches!(&command, Command::Control(Control::StartForwarder { .. })) {
                 return Err(Error::Conflict);
             }
         }
-        let local = socket.as_ref().map(UdpSocket::local_addr).transpose()?;
+        let local = socket.as_ref().map(|(_, local)| *local);
         let current = now(&mut last);
         let started = Instant::now();
         let (next, result) = pool
@@ -387,33 +469,39 @@ pub async fn run(role: Role, mut control: rtk_ipc::AuthenticatedUnixStream) -> R
                 }
                 response
             }
-            Err(error) => Response::Refused {
-                outcome: error.outcome(),
-                reason: error.to_string(),
-            },
+            Err(error) => refused(&error),
         };
-        // A stuck controller cannot keep keys alive indefinitely while responses queue.
-        // Cancelling a partial send here is safe because run ends and drops the socket.
-        let encoded = Zeroizing::new(response.encode()?);
-        tokio::time::timeout(Duration::from_secs(1), control.send(&encoded))
-            .await
-            .map_err(|_| Error::Transport)??;
+        answer(&mut control, &response).await?;
         if stop {
             return Ok(());
         }
     }
 }
+pub(crate) fn refused(error: &Error) -> Response {
+    Response::Refused {
+        outcome: error.outcome(),
+        reason: error.to_string(),
+    }
+}
+/// A stuck controller cannot keep keys alive indefinitely while responses queue.
+/// Cancelling a partial send here is safe because run ends and drops the connection.
+async fn answer(control: &mut Link, response: &Response) -> Result<(), Error> {
+    let encoded = Zeroizing::new(response.encode()?);
+    tokio::time::timeout(Duration::from_secs(1), control.send(&encoded))
+        .await
+        .map_err(|_| Error::Transport)?
+}
 async fn receive_udp(
-    socket: &Option<UdpSocket>,
+    socket: &Option<(UdpSocket, SocketAddr)>,
     buffer: &mut [u8],
-) -> Result<(usize, SocketAddr), Error> {
+) -> std::io::Result<(usize, SocketAddr)> {
     match socket {
-        Some(socket) => Ok(socket.recv_from(buffer).await?),
+        Some((socket, _)) => socket.recv_from(buffer).await,
         None => std::future::pending().await,
     }
 }
 async fn transmit(
-    socket: &Option<UdpSocket>,
+    socket: &Option<(UdpSocket, SocketAddr)>,
     packets: Vec<Datagram>,
     role: Role,
     started: Instant,
@@ -421,11 +509,16 @@ async fn transmit(
     if role == Role::Media {
         // Anchor to the job's wake, never its content-dependent completion time.
         // An overloaded job already past the offset sends without another delay.
+        #[cfg(not(windows))]
         tokio::time::sleep_until((started + MEDIA_SEND_OFFSET).into()).await;
+        #[cfg(windows)]
+        if let Some(rest) = MEDIA_SEND_OFFSET.checked_sub(started.elapsed()) {
+            let _ = sleep_precisely(rest).await;
+        }
     }
     for packet in packets {
-        let socket = socket.as_ref().ok_or(Error::Inactive)?;
-        if socket.local_addr()? != packet.source {
+        let (socket, local) = socket.as_ref().ok_or(Error::Inactive)?;
+        if *local != packet.source {
             return Err(Error::PolicyDenied);
         }
         // A datagram the host cannot send is a lost datagram, as on any path: a network that
@@ -441,21 +534,23 @@ async fn transmit(
 
 /// Binaries accept `--control SOCKET EXPECTED_DAEMON_UID`. A fresh bootstrap
 /// token arrives only on stdin; both peer credentials and the token are required.
+/// The forwarder also takes the commands of an operator who runs it for others.
 pub fn main_for(role: Role) -> std::process::ExitCode {
     let result = (|| {
-        let mut args = std::env::args().skip(1);
-        if args.next().as_deref() != Some("--control") {
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        if role == Role::Forwarder && args.first().is_none_or(|arg| arg != "--control") {
+            return service::command(args);
+        }
+        let [flag, path, uid] = &args[..] else {
+            return Err(Error::Malformed);
+        };
+        if flag != "--control" {
             return Err(Error::Malformed);
         }
-        let path = args.next().ok_or(Error::Malformed)?;
-        let uid = args
-            .next()
-            .ok_or(Error::Malformed)?
-            .parse()
-            .map_err(|_| Error::Malformed)?;
-        if args.next().is_some() {
-            return Err(Error::Malformed);
-        }
+        let uid = uid
+            .to_str()
+            .and_then(|uid| uid.parse().ok())
+            .ok_or(Error::Malformed)?;
         let bootstrap = Bootstrap::read_from(&mut std::io::stdin().lock())?;
         let (_, token) = bootstrap.registry()?;
         drop(bootstrap);
@@ -463,8 +558,8 @@ pub fn main_for(role: Role) -> std::process::ExitCode {
             .enable_all()
             .build()?
             .block_on(async {
-                let stream = rtk_ipc::connect_unix_with_server_uid(path, &token, uid).await?;
-                run(role, stream).await
+                let stream = rtk_ipc::connect_with_server_uid(path, &token, uid).await?;
+                run(role, Link::Local(stream), None).await
             })
     })();
     match result {

@@ -1484,15 +1484,15 @@ impl Custodian {
             let finish = match &plan {
                 #[cfg(feature = "adapter-platform")]
                 Plan::Platform(plan) => {
-                    return self
-                        .execute_platform(
-                            plan,
-                            &prepared.clause.destination,
-                            value,
-                            request.handle,
-                            received,
-                        )
-                        .await;
+                    // In place, the platforms' calls outgrow a worker thread's stack.
+                    return Box::pin(self.execute_platform(
+                        plan,
+                        &prepared.clause.destination,
+                        value,
+                        request.handle,
+                        received,
+                    ))
+                    .await;
                 }
                 #[cfg(feature = "adapter-cloud")]
                 Plan::Assertion(_) => return Err(outside()),
@@ -1595,7 +1595,8 @@ impl Custodian {
         let Some(attempt) = attempt else {
             return Ok(());
         };
-        self.transact(|txn, _| {
+        // A use waits for this in several places, and each would hold it in full.
+        Box::pin(self.transact(|txn, _| {
             let binding = txn
                 .attempt_mut(&attempt.key)
                 .ok_or_else(|| Error::denied("attempt missing"))?;
@@ -1609,7 +1610,7 @@ impl Custodian {
             }
             binding.stage = AttemptStage::Calling;
             Ok(())
-        })
+        }))
         .await?;
         prepared
             .calling

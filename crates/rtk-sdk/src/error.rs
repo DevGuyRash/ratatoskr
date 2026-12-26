@@ -210,6 +210,8 @@ impl HasOutcome for SdkError {
     fn explanation(&self) -> Option<String> {
         match self {
             SdkError::Withheld(why) => Some(why.to_string()),
+            SdkError::Store(error) => error.explanation(),
+            SdkError::Codec(error) => error.explanation(),
             SdkError::ClocksApart => Some(CLOCKS_APART.to_owned()),
             SdkError::DatedAhead => Some(DATED_AHEAD.to_owned()),
             SdkError::NotifyRefused(why) => Some(why.to_string()),

@@ -37,6 +37,9 @@ use crate::keys::BrokerKeys;
 use crate::space::run_compute;
 use crate::wire::{decode, encode};
 
+/// The log, in the state directory.
+pub(crate) const DATABASE: &str = "kt.db";
+
 /// One publication in the authority journal.
 ///
 /// The journal's store may be somebody else's, and the hash chain takes no secret, so a record is
@@ -256,6 +259,33 @@ impl KtLog {
                 .map_err(|_| BrokerError::not_found())
         })
     }
+}
+
+/// The principals that the log of the stopped broker of `config` lists with a device: an ended
+/// identity has none left. A restored log is worth asking only once a start found it complete.
+pub fn logged_principals(
+    config: &crate::BrokerConfig,
+) -> BrokerResult<std::collections::BTreeSet<PrincipalId>> {
+    let directory = &config.state.dir;
+    let keys = BrokerKeys::load_or_create(directory, crate::KT_KEY_NAME)?;
+    let log = KtLog::open(
+        &directory.join(DATABASE),
+        crate::KT_ORIGIN,
+        keys.kt_vrf(),
+        false,
+    )?;
+    let mut listed = std::collections::BTreeSet::new();
+    for (_, update) in log.with(|log| Ok(log.updates(1)?))? {
+        let LookupIdentifier::Principal(principal) = update.identifier else {
+            continue;
+        };
+        if update.entry.devices.is_empty() {
+            listed.remove(&principal);
+        } else {
+            listed.insert(principal);
+        }
+    }
+    Ok(listed)
 }
 
 /// The log's own journal scope. A cluster's brokers share their journals but each hosts its own
@@ -567,7 +597,8 @@ where
 ///
 /// - The authority beside this broker names it: in its answer to the recovery itself, to an
 ///   approved code, to a device's declaration of itself (its own or another device's of the same
-///   principal), or to this broker's question about a device that connects. All of them come here.
+///   principal), to this broker's question about a device that connects, or once it read the
+///   principal's journal. All of them come here or to [`list_principal`].
 /// - A daemon that is its org's authority publishes it:
 ///   [`crate::identity::publish_kt`], for its own principal and for those it enrolled.
 /// - The operator names it in a `bootstrap_kt` file. That is the operator's own word about people
@@ -584,22 +615,40 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let refused = || BrokerError::refused(Outcome::NotAdmitted);
     let crate::Listing {
         authority,
         device,
         entry,
         recoveries,
     } = listing;
+    if shared
+        .is_revoked(entry.principal, device)
+        .await
+        .unwrap_or(true)
+    {
+        return Err(BrokerError::refused(Outcome::NotAdmitted));
+    }
+    list_principal(shared, authority, entry, recoveries).await
+}
+
+/// [`list`] on the authority's own word about a principal, not on behalf of one of its devices: it
+/// may have none left.
+pub(crate) async fn list_principal<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    authority: rtk_identity::IdentityAuthorityKeyCertificate,
+    entry: KtEntry,
+    recoveries: Vec<rtk_identity::IdentityRecord>,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let refused = || BrokerError::refused(Outcome::NotAdmitted);
     let org = authority.org;
     let trust = crate::org_root::trust(shared, org).await?;
     let (root, authorities) = trust.current()?;
     if !authorities.contains(&authority)
         || authority.verify(root, shared.now()).is_err()
-        || shared
-            .is_revoked(entry.principal, device)
-            .await
-            .unwrap_or(true)
         || shared.journals.mode() != crate::ServingMode::Serving
     {
         return Err(refused());

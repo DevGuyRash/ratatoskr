@@ -72,17 +72,39 @@ async fn install(
     request: &Request,
     value: &[u8],
 ) -> (Creator, Cell, UsePolicy) {
+    install_as(
+        SecretKind::Token,
+        c,
+        env,
+        profile,
+        destination,
+        request,
+        value,
+    )
+    .await
+}
+async fn install_as(
+    kind: SecretKind,
+    c: &Custodian,
+    env: &Env,
+    profile: &Profile,
+    destination: Destination,
+    request: &Request,
+    value: &[u8],
+) -> (Creator, Cell, UsePolicy) {
     let creator = Creator::new(1);
     let cell = Cell::register(c, env.now()).await;
     let clause = clause(profile, destination, request);
-    let p = policy(
+    let mut p = policy(
         &creator,
         c.identity().custodian_key,
-        SecretKind::Token,
+        kind,
         vec![clause],
         None,
         env.now(),
     );
+    // Without it, a key is for a custodian on another machine alone (PRD §25 F2).
+    p.acknowledgments.same_host_custody = kind == SecretKind::SigningKey;
     import(c, &creator, &p, value, env.now()).await;
     (creator, cell, p)
 }
@@ -2900,6 +2922,399 @@ async fn a_github_rate_limit_is_not_a_refusal() {
         } else {
             assert_eq!(output(&answer, value).0, 403);
         }
+    }
+}
+
+/// A GitHub App made at run time: its key, and what GitHub's side of it does.
+struct App {
+    key: rcgen::KeyPair,
+    clock: Arc<rtk_env::ManualClock>,
+    installed: bool,
+    /// What it was registered for, and what this repository's owner accepted.
+    permissions: serde_json::Value,
+    minted: std::sync::atomic::AtomicUsize,
+}
+impl App {
+    const ID: &'static str = "Iv23liTestApp";
+    fn new(env: &Env, installed: bool) -> Arc<Self> {
+        let permissions = json!({"contents": "write", "issues": "write", "metadata": "read"});
+        Self::able_to(env, installed, permissions)
+    }
+    fn able_to(env: &Env, installed: bool, permissions: serde_json::Value) -> Arc<Self> {
+        Arc::new(Self {
+            key: rcgen::KeyPair::generate_rsa_for(
+                &rcgen::PKCS_RSA_SHA256,
+                rcgen::RsaKeySize::_2048,
+            )
+            .unwrap(),
+            clock: env.clock.clone(),
+            installed,
+            permissions,
+            minted: Default::default(),
+        })
+    }
+    /// The key as GitHub hands it out: PKCS#1 in PEM, which PKCS#8 holds behind 26 fixed bytes.
+    fn pem(&self) -> Vec<u8> {
+        let der = self.key.serialize_der();
+        assert_eq!(der[22], 0x04, "an OCTET STRING with the PKCS#1 key");
+        let label = ["RSA PRIVATE", " KEY-----"].concat();
+        let mut pem = format!("-----BEGIN {label}\n");
+        for line in data_encoding::BASE64
+            .encode(&der[26..])
+            .as_bytes()
+            .chunks(64)
+        {
+            pem.push_str(std::str::from_utf8(line).unwrap());
+            pem.push('\n');
+        }
+        pem.push_str(&format!("-----END {label}\n"));
+        pem.into_bytes()
+    }
+    fn token(n: usize) -> String {
+        format!("installation-{n}")
+    }
+    /// Whether the App signed this for itself, for a time GitHub accepts.
+    fn signed(&self, seen: &Seen) -> bool {
+        use rcgen::SigningKey;
+        let Some(jwt) = seen
+            .authorization
+            .as_deref()
+            .and_then(|value| value.strip_prefix("Bearer "))
+        else {
+            return false;
+        };
+        let Some((signed, signature)) = jwt.rsplit_once('.') else {
+            return false;
+        };
+        let decode = |part: &str| {
+            let bytes = data_encoding::BASE64URL_NOPAD.decode(part.as_bytes());
+            serde_json::from_slice::<serde_json::Value>(&bytes.unwrap()).unwrap()
+        };
+        let (header, claims) = signed.split_once('.').unwrap();
+        let claims = decode(claims);
+        let now = rtk_env::Clock::now(&*self.clock).as_millis() / 1000;
+        // RSASSA-PKCS1-v1_5 gives one signature for one message and key.
+        data_encoding::BASE64URL_NOPAD.encode(&self.key.sign(signed.as_bytes()).unwrap())
+            == signature
+            && decode(header)["alg"] == "RS256"
+            && claims["iss"] == Self::ID
+            && claims["iat"].as_u64().unwrap() <= now
+            && (now + 1..=now + 600).contains(&claims["exp"].as_u64().unwrap())
+    }
+    /// The three requests that lead to a token; `None` for any other.
+    fn answer(&self, seen: &Seen) -> Option<Reply> {
+        let reply = match (seen.method.as_str(), seen.path.as_str()) {
+            ("GET", "/app") => Reply::Json(200, json!({"id": 7, "permissions": self.permissions})),
+            ("GET", "/repos/owner/repo/installation") if self.installed => Reply::Json(
+                200,
+                json!({"id": 42, "app_id": 7, "permissions": self.permissions}),
+            ),
+            ("GET", "/repos/owner/repo/installation") => Reply::Json(404, json!({})),
+            ("POST", "/app/installations/42/access_tokens") => {
+                let body: serde_json::Value = serde_json::from_slice(&seen.body).unwrap();
+                // Never more than the bridge needs, whatever else the App may do.
+                assert_eq!(
+                    body,
+                    json!({
+                        "repositories": ["repo"],
+                        "permissions": {"contents": "write", "issues": "write"},
+                    })
+                );
+                let n = self
+                    .minted
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Reply::Json(201, json!({"token": Self::token(n)}))
+            }
+            _ => return None,
+        };
+        Some(if self.signed(seen) {
+            reply
+        } else {
+            Reply::Json(401, json!({}))
+        })
+    }
+}
+
+/// The key of a GitHub App only signs for tokens, each for the bridged repository alone. One token
+/// serves until shortly before its hour is over, and one that GitHub refuses is replaced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_github_app_posts_with_minted_tokens_and_keeps_its_key_in_custody() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    // This custodian is on another machine, so the App may be one that manages repositories.
+    let app = App::able_to(
+        &env,
+        true,
+        json!({"administration": "write", "contents": "write", "issues": "write"}),
+    );
+    let revoked = Arc::new(Mutex::new(None::<String>));
+    let api = Fake::start(&ca, {
+        let (app, revoked) = (app.clone(), revoked.clone());
+        move |seen| {
+            if let Some(reply) = app.answer(seen) {
+                return reply;
+            }
+            assert_eq!(seen.path, "/repos/owner/repo/issues/7/comments");
+            if seen.authorization == *revoked.lock().unwrap() {
+                return Reply::Json(401, json!({}));
+            }
+            // A provider that repeats the token it was sent does not get it any further.
+            Reply::Json(201, json!({"id": 17, "echo": seen.authorization}))
+        }
+    })
+    .await;
+    let files = Fake::start(&ca, |seen| {
+        assert_eq!(seen.authorization, Some("Bearer installation-3".into()));
+        Reply::Raw(200, vec![], b"github file".to_vec())
+    })
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(
+        &ca,
+        &[&api.origin, &files.origin],
+        env.clock.clone(),
+    ));
+    config.reviewed_adapters.insert(reviewed("bridge-platform"));
+    let c = Custodian::open(config).await.unwrap();
+    let profile = Profile {
+        platform: "github".into(),
+        account: format!("owner/repo#{}", App::ID),
+        gateway: files.origin.clone(),
+        gateway_pin: files.pin,
+    };
+    let request = Request::Post {
+        target: "7".into(),
+        text: "hello".into(),
+        files: vec![],
+    };
+    let key = app.pem();
+    let (creator, cell, p) = install_as(
+        SecretKind::SigningKey,
+        &c,
+        &env,
+        &profile,
+        api.destination(),
+        &request,
+        &key,
+    )
+    .await;
+    let post = async || {
+        c.use_secret(call(
+            &creator,
+            &cell,
+            &p,
+            &profile,
+            &request,
+            effect(),
+            &env,
+        ))
+        .await
+    };
+    let comments = || -> Vec<_> {
+        api.seen()
+            .into_iter()
+            .filter(|seen| seen.path.ends_with("/comments"))
+            .map(|seen| seen.authorization.unwrap())
+            .collect()
+    };
+    let bearer = |n| format!("Bearer {}", App::token(n));
+    for _ in 0..2 {
+        let answer = post().await;
+        let (status, body) = output(&answer, &key);
+        assert_eq!(status, 201);
+        let minted = App::token(0);
+        assert!(
+            !body
+                .windows(minted.len())
+                .any(|part| part == minted.as_bytes())
+        );
+    }
+    assert_eq!(comments(), [bearer(0), bearer(0)]);
+    env.clock.advance(rtk_types::DurationMs::from_mins(56));
+    assert_eq!(output(&post().await, &key).0, 201);
+    assert_eq!(comments().last(), Some(&bearer(1)));
+    // Nothing was taken under the refused token, so the attempt was not made.
+    *revoked.lock().unwrap() = Some(bearer(1));
+    assert_eq!(refusal(&post().await), Outcome::TargetUnavailable);
+    assert_eq!(output(&post().await, &key).0, 201);
+    assert_eq!(comments().last(), Some(&bearer(2)));
+    // The key itself goes nowhere.
+    assert!(
+        api.seen()
+            .iter()
+            .all(|seen| { !format!("{:?}{:?}", seen.headers, seen.body).contains("PRIVATE") })
+    );
+
+    // Files may lie at another origin than the API. The token is still minted at the API.
+    let request = Request::Download {
+        url: format!("{}/user-attachments/assets/attachment", files.origin),
+    };
+    drop(c);
+    env.closed().await;
+    let mut config = env.config();
+    config.network = Some(network(
+        &ca,
+        &[&api.origin, &files.origin],
+        env.clock.clone(),
+    ));
+    config.reviewed_adapters.insert(reviewed("bridge-platform"));
+    let c = Custodian::open(config).await.unwrap();
+    let (creator, cell, p) = install_as(
+        SecretKind::SigningKey,
+        &c,
+        &env,
+        &profile,
+        api.destination(),
+        &request,
+        &key,
+    )
+    .await;
+    let answer = c
+        .use_secret(call(
+            &creator,
+            &cell,
+            &p,
+            &profile,
+            &request,
+            UseEffect::Internal,
+            &env,
+        ))
+        .await;
+    assert_eq!(output(&answer, &key).1.as_slice(), b"github file");
+}
+
+/// An App that is not installed on the repository, one whose key is another's, and a credential
+/// that is no key are refused, and nothing is posted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_github_app_that_github_does_not_accept_posts_nothing() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let app = App::new(&env, false);
+    let api = Fake::start(&ca, {
+        let app = app.clone();
+        move |seen| app.answer(seen).expect("nothing is posted")
+    })
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&api.origin], env.clock.clone()));
+    config.reviewed_adapters.insert(reviewed("bridge-platform"));
+    let c = Custodian::open(config).await.unwrap();
+    let profile = Profile {
+        platform: "github".into(),
+        account: format!("owner/repo#{}", App::ID),
+        gateway: api.origin.clone(),
+        gateway_pin: api.pin,
+    };
+    let request = Request::Post {
+        target: "7".into(),
+        text: "hello".into(),
+        files: vec![],
+    };
+    for (value, asked) in [
+        (app.pem(), 2),
+        (App::new(&env, true).pem(), 3),
+        (b"github-api-credential".to_vec(), 3),
+    ] {
+        let (creator, cell, p) = install_as(
+            SecretKind::SigningKey,
+            &c,
+            &env,
+            &profile,
+            api.destination(),
+            &request,
+            &value,
+        )
+        .await;
+        let answer = c
+            .use_secret(call(
+                &creator,
+                &cell,
+                &p,
+                &profile,
+                &request,
+                effect(),
+                &env,
+            ))
+            .await;
+        assert!(matches!(refusal(&answer), Outcome::SecretUseDenied { .. }));
+        assert_eq!(api.seen().len(), asked);
+    }
+}
+
+/// PRD §25 F2: on the agent's own host, by its creator's acknowledgment, a custodian acts for an App
+/// that only writes, and not for one that could make keys or members that outlast its own key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_github_app_that_can_make_lasting_authority_needs_a_custodian_elsewhere() {
+    for (more, posted) in [(None, true), (Some("administration"), false)] {
+        let env = Env::new();
+        let ca = rtk_testkit::TestCa::new();
+        let mut permissions =
+            json!({"contents": "write", "issues": "write", "metadata": "read", "members": "read"});
+        if let Some(more) = more {
+            permissions[more] = json!("write");
+        }
+        let app = App::able_to(&env, true, permissions);
+        let api = Fake::start(&ca, {
+            let app = app.clone();
+            move |seen| {
+                app.answer(seen)
+                    .unwrap_or_else(|| Reply::Json(201, json!({"id": 17})))
+            }
+        })
+        .await;
+        let mut config = env.config();
+        config.conformance.facts.claimed = rtk_types::CustodianClass::Sc2;
+        config.network = Some(network(&ca, &[&api.origin], env.clock.clone()));
+        config.reviewed_adapters.insert(reviewed("bridge-platform"));
+        let c = Custodian::open(config).await.unwrap();
+        let profile = Profile {
+            platform: "github".into(),
+            account: format!("owner/repo#{}", App::ID),
+            gateway: api.origin.clone(),
+            gateway_pin: api.pin,
+        };
+        let request = Request::Post {
+            target: "7".into(),
+            text: "hello".into(),
+            files: vec![],
+        };
+        let key = app.pem();
+        let (creator, cell, p) = install_as(
+            SecretKind::SigningKey,
+            &c,
+            &env,
+            &profile,
+            api.destination(),
+            &request,
+            &key,
+        )
+        .await;
+        // Declared as a token, the key would need no acknowledgment.
+        let mut token = p.clone();
+        token.evidence.kind = SecretKind::Token;
+        assert!(
+            rtk_custodian::adapter::observed_capabilities(&token)
+                .validate_kind()
+                .is_err()
+        );
+        let answer = c
+            .use_secret(call(
+                &creator,
+                &cell,
+                &p,
+                &profile,
+                &request,
+                effect(),
+                &env,
+            ))
+            .await;
+        if posted {
+            assert_eq!(output(&answer, &key).0, 201);
+        } else {
+            assert_eq!(refusal(&answer), Outcome::UnsupportedForRecipient);
+        }
+        let minted = app.minted.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(minted, usize::from(posted));
     }
 }
 

@@ -53,6 +53,33 @@ pub use schema::{
     PredicateSpec, ProjectedValue, Projection, ReviewState,
 };
 
+/// A JWT over `header` and `claims`, signed with RS256: how an adapter proves to a provider that it
+/// holds the account's key.
+#[cfg(any(feature = "adapter-cloud", feature = "adapter-platform-github"))]
+fn rs256_jwt(
+    key: &rustls::pki_types::PrivateKeyDer<'_>,
+    header: &serde_json::Value,
+    claims: &serde_json::Value,
+) -> Result<zeroize::Zeroizing<String>> {
+    use crate::error::Error;
+    let signer = rustls::crypto::aws_lc_rs::sign::any_supported_type(key)
+        .map_err(|_| Error::denied("RS256 key format"))?
+        .choose_scheme(&[rustls::SignatureScheme::RSA_PKCS1_SHA256])
+        .ok_or_else(|| Error::from(rtk_types::Outcome::CapabilityAbsent))?;
+    let encode = |bytes: &[u8]| data_encoding::BASE64URL_NOPAD.encode(bytes);
+    let mut token = zeroize::Zeroizing::new(format!(
+        "{}.{}",
+        encode(header.to_string().as_bytes()),
+        encode(claims.to_string().as_bytes())
+    ));
+    let signature = signer
+        .sign(token.as_bytes())
+        .map_err(|_| Error::failed("RS256 signing"))?;
+    token.push('.');
+    token.push_str(&encode(&signature));
+    Ok(token)
+}
+
 /// A typed use's parameters as a caller writes them in JSON (§7.11 "Typed parameters"): text,
 /// integers and booleans. The gate binds a document by its digest and a provider call by its
 /// reservation's (§14.3); the caller names neither.
@@ -228,7 +255,14 @@ pub(crate) fn admission_metadata<'a>(
         } => (manifest.operation(operation).ok(), domain.as_str()),
         _ => (None, ""),
     };
-    let key_bound = matches!(manifest.kind, AdapterKind::Crypto | AdapterKind::Decrypt);
+    // The key of a GitHub App signs only the assertion that `platform/github.rs` builds here.
+    #[cfg(feature = "adapter-platform-github")]
+    let app_key = matches!(&clause.form, rtk_secrets::policy::UseForm::Bound { operation, .. }
+        if manifest.id == "bridge-platform"
+            && platform::github::is_app_key(operation, &clause.parameters));
+    #[cfg(not(feature = "adapter-platform-github"))]
+    let app_key = false;
+    let key_bound = app_key || matches!(manifest.kind, AdapterKind::Crypto | AdapterKind::Decrypt);
     rtk_secrets::machine::AdapterAdmission {
         reviewed,
         reflection,
@@ -236,8 +270,19 @@ pub(crate) fn admission_metadata<'a>(
         parameters_safe: true,
         safe_idempotent_read: operation.is_some_and(|op| op.safe_idempotent),
         key_bound,
-        crypto_output: operation.and_then(|op| op.output),
-        signing_authority: signing_authority(manifest, domain, clause),
+        crypto_output: if app_key {
+            Some(rtk_secrets::custody::CryptoOutput::AttachedSignature)
+        } else {
+            operation.and_then(|op| op.output)
+        },
+        signing_authority: if app_key {
+            Some((
+                "assertions that ask GitHub for tokens of the bridged repository alone".into(),
+                "the pinned GitHub App".into(),
+            ))
+        } else {
+            signing_authority(manifest, domain, clause)
+        },
         reads_own_verifier: false,
         entire_object_gate_built: key_bound,
         twin,

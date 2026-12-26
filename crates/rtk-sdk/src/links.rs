@@ -889,8 +889,7 @@ fn join_target(
 ) -> Result<rtk_links::machine::JoinTarget> {
     let record = crate::space::load(ctx.tx, space)?;
     for thread in &join.threads {
-        let key = crate::space::thread_key(space, *thread);
-        if *thread != record.main_thread && !ctx.tx.exists(crate::store::kind::THREAD, &key)? {
+        if !crate::space::knows_thread(ctx.tx, &record, *thread)? {
             return Err(Outcome::NotFound.into());
         }
     }

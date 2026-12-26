@@ -588,95 +588,43 @@ impl Custodian {
                     "activation confirmation binding",
                 ));
             }
-            return self.seal_pending(handle, None).await;
+            return self.seal_pending(handle).await;
         }
-        let lineage = self
-            .transact_v(
-                |state, _| {
-                    Self::register_current(state)?;
-                    Ok(vec![(
-                        state
-                            .registry
-                            .activation_command(pending.version, creator.principal)?,
-                        None,
-                    )])
-                },
-                |txn, durable, grants| {
-                    let mut verifier = txn
-                        .verifier
-                        .take()
-                        .unwrap_or_else(|| durable.verifier.clone());
-                    let (authorization, proof) = crate::verifier::next_grant(grants)?;
-                    let lineage = txn.registry_mut().activate(
-                        pending.version,
-                        creator.principal,
-                        ceremony,
-                        &mut verifier,
-                        &authorization,
-                        Some(&proof),
-                    )?;
-                    txn.verifier = Some(verifier);
-                    Ok(lineage)
-                },
-            )
-            .await?;
-        if lineage != pending.bundle.policy.lineage {
-            return Ok(IngestAnswer::NeedsPolicy { lineage });
-        }
-        self.seal_pending(handle, None).await
-    }
-
-    /// Re-signed policy for an activated import that joined an existing lineage.
-    pub async fn finalize(
-        &self,
-        creator: &CreatorContext,
-        handle: SecretHandleId,
-        policy: &[u8],
-    ) -> IngestAnswer {
-        let result = async {
-            let bundle = PolicyBundle::decode(policy)?;
-            let pending = self
-                .read(|state, _| {
+        // A value the register knew stays in its lineage, whatever this policy proposes (CI-3′):
+        // the secret is used at once, on that lineage's one budget.
+        self.transact_v(
+            |state, _| {
+                Self::register_current(state)?;
+                Ok(vec![(
                     state
-                        .pending
-                        .get(&handle)
-                        .cloned()
-                        .ok_or_else(|| Error::new(Outcome::NotFound, "no pending import"))
-                })
-                .await?;
-            if pending.principal != creator.principal || bundle.policy.handle != handle {
-                return Err(Error::policy("finalize binding"));
-            }
-            if self.names_others(&pending.recipients) {
-                // The person confirmed another policy than the one brought now.
-                self.releases_to_named_keys()?;
-            }
-            let registered = self
-                .read(|state, _| {
-                    Ok(state
                         .registry
-                        .version(pending.version)
-                        .map(|v| (v.lineage, v.active)))
-                })
-                .await?;
-            match registered {
-                Some((lineage, true)) if lineage == bundle.policy.lineage => {
-                    self.seal_pending(handle, Some(bundle)).await
-                }
-                _ => Err(Error::policy(
-                    "policy names another lineage or the import is not active",
-                )),
-            }
-        }
-        .await;
-        result.unwrap_or_else(|e| IngestAnswer::Refused(e.outcome))
+                        .activation_command(pending.version, creator.principal)?,
+                    None,
+                )])
+            },
+            |txn, durable, grants| {
+                let mut verifier = txn
+                    .verifier
+                    .take()
+                    .unwrap_or_else(|| durable.verifier.clone());
+                let (authorization, proof) = crate::verifier::next_grant(grants)?;
+                txn.registry_mut().activate(
+                    pending.version,
+                    creator.principal,
+                    ceremony,
+                    &mut verifier,
+                    &authorization,
+                    Some(&proof),
+                )?;
+                txn.verifier = Some(verifier);
+                Ok(())
+            },
+        )
+        .await?;
+        self.seal_pending(handle).await
     }
 
-    async fn seal_pending(
-        &self,
-        handle: SecretHandleId,
-        bundle: Option<PolicyBundle>,
-    ) -> Result<IngestAnswer> {
+    async fn seal_pending(&self, handle: SecretHandleId) -> Result<IngestAnswer> {
         let pending = self
             .read(|state, _| {
                 state
@@ -690,7 +638,6 @@ impl Custodian {
         let value = self
             .open_envelope(pending.staged.clone(), staged_policy)
             .await?;
-        let bundle = bundle.unwrap_or_else(|| pending.bundle.clone());
         let version = pending.version;
         let importer = self
             .read(move |state, _| Ok(state.registry.version(version).map(|v| v.importer)))
@@ -699,7 +646,7 @@ impl Custodian {
         let payload = self
             .seal_payload(
                 &value,
-                &bundle,
+                &pending.bundle,
                 &pending.recipients,
                 &pending.display_name,
                 pending.origin,
@@ -1004,7 +951,15 @@ impl Custodian {
                     )?;
                     txn.registry_mut().record_importer(version, importer);
                     txn.verifier = Some(verifier);
-                    if let Some(ledger) = txn.registry_mut().ledgers_mut().get_mut(&policy.lineage)
+                    // A value that joined another lineage lowers that one's ceiling once its secret
+                    // is accepted, and never the ceiling of the lineage its policy only proposes.
+                    let own = txn
+                        .registry()
+                        .version(version)
+                        .is_some_and(|registered| registered.lineage == policy.lineage);
+                    if own
+                        && let Some(ledger) =
+                            txn.registry_mut().ledgers_mut().get_mut(&policy.lineage)
                     {
                         crate::accept::apply_policy_cap(ledger, policy, new_lineage)?;
                     }
@@ -1021,9 +976,6 @@ impl Custodian {
         match result {
             RegistrationResult::ImportedPendingActivation => {
                 Ok(IngestAnswer::PendingActivation { exposure })
-            }
-            RegistrationResult::Registered(lineage) if lineage != policy.lineage => {
-                Ok(IngestAnswer::NeedsPolicy { lineage })
             }
             RegistrationResult::Registered(_) => {
                 let payload = self

@@ -1550,7 +1550,7 @@ pub(crate) fn verdict<T>(check: Result<T>) -> Result<std::result::Result<T, Outc
 pub(crate) fn permanent_fault(error: &SdkError) -> bool {
     matches!(
         error,
-        SdkError::Store(rtk_store::StoreError::Invalid(_))
+        SdkError::Store(rtk_store::StoreError::Invalid(_) | rtk_store::StoreError::Newer(_))
             | SdkError::Mls(rtk_mls::Error::Storage(rtk_mls::KvError::Corrupt))
     )
 }
@@ -1700,6 +1700,9 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             }
             queue_report(ctx, &report)?;
             reports.push(report);
+            if !history_only {
+                crate::activation::granted(ctx.tx, &statement)?;
+            }
             follow_chain(ctx, &annotation, &header, before)?;
             // What a signed header states holds for every member, whoever may read the body.
             let device = header.statement.sender_device;

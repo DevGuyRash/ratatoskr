@@ -58,7 +58,10 @@ pub(super) async fn run(
             messages: count(written.messages),
             withheld: count(written.withheld),
             outcome,
-            protection: protection(&directory, activates && !agent.config.confined),
+            protection: protection(
+                &directory,
+                activates && agent.host.is_here() && !agent.config.confined,
+            ),
         };
         context
             .lifecycle

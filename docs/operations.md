@@ -188,7 +188,7 @@ A person can use a further computer that reads and writes as them. This is **not
 7. **New:** `rtk --start-daemon enroll --recovered 'APPROVAL'`, then `rtk daemon run`. The option's name is misleading: nothing is recovered here.
 8. **The new computer is in none of the person's spaces yet.** Run `rtk up` on it first. Then, on the first one, run `rtk invite SPACE PRINCIPAL` with the person's own ID for each space, and confirm the invitation that `rtk airlock list` shows on the new one, again with the phone. It can take a minute to appear there, and the invitation waits for it. On the first computer `rtk airlock list` says `accepted` once the new one is in. Messages from before do not come along.
 
-The space in which the person writes to themselves is the one that `rtk up` prints under `solo` on the first computer. Invite the new computer into it like into any other. The new one made such a space of its own at its first `rtk up`. Once it is in the first one's, `rtk up` prints the shared one on both. What was written into its own before stays there, on the new computer alone.
+The space in which the person writes to themselves is the one that `rtk up` prints under `solo` on the first computer. Invite the new computer into it like into any other. The new one made such a space of its own at its first `rtk up`. Once it is in the first one's, `rtk up` prints the shared one on both. Whom the person blocks on one of them is then blocked on the other too. What was written into its own before stays there, on the new computer alone.
 
 It can take up to a minute until the server knows the new computer. Until then its commands answer `target-unavailable`: wait and repeat them.
 
@@ -199,6 +199,10 @@ If a step says that a proposal has expired or is not valid yet, compare the cloc
 On an ordinary installation every program of your account can read what the agents there use. On Linux a [system install](../crates/rtkd-core/README.md#linux-system-install) keeps such secrets away from them. So does a custodian on another machine: [set one up and put a secret into it](../crates/rtkd-core/README.md#custodian-on-another-machine).
 
 A system update that removes the image of the running kernel, as Arch Linux does, stops veiled uses there: they answer only the error symbol `1`, or `capability-absent` once the custodian was restarted. Restarting the computer ends that.
+
+### Forward calls for others
+
+A call goes through the computer of whoever starts it, which the others then have to reach. On a server they reach anyway, `rtk-forwarder` can take that over for the people you choose. [How to set it up, and what you see of their calls](../crates/rtk-calls/README.md#a-forwarder-that-somebody-else-runs).
 
 ### Talk
 
@@ -276,7 +280,7 @@ Credentials (30 days) are renewed when 10 days are left.
 
 ### Back up
 
-**If you lose the server's disk, you lose the server.** Everything it knows is on that disk, including whom you removed and which actions were carried out. A copy cannot know what happened after it was made: if it simply went on from there, a member you removed yesterday would be back today. So a server that runs from a copy lets members read and accepts nothing else, for good, and your own daemon does not run beside it. To go on, set up a new server and invite everybody again. Each member keeps the messages their own machine holds.
+**If you lose the server's disk, you lose the server,** unless it was set up with [its journals in an object store](#come-back-after-the-disk-is-lost). Everything it knows is on that disk, including whom you removed and which actions were carried out. A copy cannot know what happened after it was made: if it simply went on from there, a member you removed yesterday would be back today. So a server that runs from a copy lets members read and accepts nothing else, and your own daemon does not run beside it. Without an object store that is for good: set up a new server and invite everybody again. Each member keeps the messages their own machine holds.
 
 A copy still saves what members can read there. It does not bring back your organization or your own messages. Make it in a directory that belongs to `ratatoskr`:
 
@@ -296,14 +300,61 @@ rtkd server run --dir /srv/ratatoskr/restored
 | `rtkd server backup` | A copy that members can read from |
 | `tar`, `rsync` or `cp` | The same, also when it is put back at the same place |
 | An image or a snapshot of the disk the server is on, put into another machine with a system of its own | The same |
-| An image or a snapshot of that disk or its file system, put back into the same machine. Or one that holds the whole system, wherever it runs | **Nothing can tell it from the original.** After you put one back, start the broker once with `rtkd broker --config /srv/ratatoskr/server/broker/broker.toml --restored`, stop it, and start the service. Never run a clone beside the original. |
+| An image or a snapshot of that disk or its file system, put back into the same machine. Or one that holds the whole system, wherever it runs | **Nothing can tell it from the original,** unless the journals are in an object store and went on since: then it refuses to start. Otherwise after you put one back, start the broker once with `rtkd broker --config /srv/ratatoskr/server/broker/broker.toml --restored`, stop it, and start the service. Never run a clone beside the original. |
 | Files copied over the ones that are there | The same danger. Do not do it. |
 
-**After you put back an older copy of a server whose journals were kept elsewhere,** three things are left to do. Nobody has carried out such a restore from start to end yet.
+### Come back after the disk is lost
 
-- Compare the members and devices you removed in the last minutes before the loss with your own list, and repeat what is missing.
-- A space in which somebody wrote after that copy was made stops. Its members start a new one with `rtk space recover`.
-- A space that was made after it comes back without its members and messages.
+A server can go on after its disk or its whole machine is gone, if you decided so when you set it up. It then writes each removal, revocation and other decision to an object store before it acknowledges it. **Messages are not in the store.** Those sent since the last backup are lost with the disk, so back up often. This was tested against a stand-in for the object store, never with a real account.
+
+**Set it up.** You need a bucket with versioning and object lock. What to write and which rights the credential needs is in [the broker's README](../crates/rtk-broker/README.md#journals-in-an-object-store). Put the `[journal.object_store]` tables into a file, here `journals.toml`, and the store's credential into a file only you can read. Then:
+
+```sh
+sudo -u ratatoskr rtkd server init --journals journals.toml …      # and the rest as in step 1
+```
+
+This is decided once: journals do not move into a store later. `init` copies the credential to `broker/object-store.credentials`; remove the file you made. To change the credential, write a new file with mode 0600 and rename it over that one. No restart is needed.
+
+Then [add two independent witnesses](#add-independent-witnesses). The store is somebody else's computer. It cannot change or invent anything without being noticed, but it could leave out the newest entries, and only what the witnesses signed shows that.
+
+**Keep these four things, none of them on the server's disk:**
+
+| What | How | How often |
+|---|---|---|
+| The journals | The server writes them to the store | By itself |
+| A backup | `rtkd server backup --dir DIR --to PLACE` | Often: messages since the last one are lost. Also after you change the witnesses or the organization's root |
+| What the witnesses signed last | `rtkd server heads --dir DIR --to PLACE`, which replaces the earlier copy | Every few minutes, with a timer |
+| The witnesses | They run elsewhere | |
+
+**When the disk is lost,** take another machine, make the account, the directory and the service, leave out `init`, and:
+
+```sh
+rtkd server restore --from BACKUP --witnessed HEADS --dir /srv/ratatoskr/server
+rtkd server resume --dir /srv/ratatoskr/server --original-is-gone
+rtkd server run --dir /srv/ratatoskr/server
+```
+
+`resume` first reads the journals from the store. If they do not show that nothing is missing, it says what is wrong, for example that the store gave back an older object, and the directory stays a copy. Repeat it when you have a later copy of the heads or the store is whole again. Until then `rtkd broker --config /srv/ratatoskr/server/broker/broker.toml` lets members read. **Do not run that to try a backup out while the server lives:** a copy whose journals turn out to be complete takes the server's place. `rtkd server run` refuses a copy for this reason. The address in the connection file has to lead to the new machine.
+
+Afterwards:
+
+- Everybody you removed stays removed, also since the backup. If the heads are a few minutes old, the store alone vouches for what is newer. `resume` says so: compare your last removals with your own list.
+- Every open invitation has ended. Issue new ones.
+- Somebody enrolled after the backup goes on, and you can remove them as soon as their daemon was connected once.
+- Make a new backup and a new copy of the heads.
+
+**What members notice.** Their daemons connect again by themselves, and each message from before the backup arrives once. A member who sent or received something after it is told that the server lost part of its record (`broker-record-regressed`). Nothing goes out from that device until its person has taken the loss:
+
+```sh
+rtk space recovery SPACE                                                     # what was lost, and what to do
+rtk space recover --args '{"step":"acknowledge-regression"}'                 # for the device
+rtk space recover --args '{"step":"acknowledge-regression","space":"SPACE"}'  # for a space
+rtk confirm PROPOSAL                                                         # shows it, and the code to repeat it with
+```
+
+**A space in which anything was written after the backup cannot go on, also when no person wrote.** The devices of its members compare the log of keys in it by themselves, by default about every half hour while they are online. So only a backup that is minutes old keeps most conversations. The server would give the next message a position under which some members already hold another one, and to them it would look like a server that tells people different things. Nor can members give the server back what it lost: it takes a message only from its sender and at the end of the record. They keep what they hold and go on in a new space, with `rtk dm PRINCIPAL` or `rtk space create`, and say again what the others missed. A space that was made after the backup is lost in the same way.
+
+**If the old machine turns up again,** its server refuses to start and says that the journals went on without it. If it still runs somewhere, it stops accepting anything within about ten seconds, and what it accepted in that time is lost. It learns this from the object store: one that cannot reach the store does not notice. So `--original-is-gone` remains your word. Switch the old machine off if you can.
 
 ### Move to another machine or another disk
 
@@ -465,7 +516,7 @@ Without a `settlement_url`, the exchange stays in `rtk reconcile`. Look through 
 
 Plan around these. [The register](FOLLOWUPS.md#setting-up-a-server) has the rest, with what to do by hand.
 
-- **A lost disk ends the server.** Then you set up a new one and invite everybody again. A space cannot move to another server either.
+- **A lost disk ends the server,** unless it was set up with [its journals in an object store](#come-back-after-the-disk-is-lost). Then you set up a new one and invite everybody again. Even with the store, messages since the last backup are lost. A space cannot move to another server either.
 - **No command lists your organization's members.** Keep a list of whom you invited and the principal each one got.
 - **People on the servers of two organizations cannot share a space.**
 - **The root key cannot be renewed in good order,** only replaced after a theft, and then every member pins the new one by hand.

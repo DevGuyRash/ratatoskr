@@ -1,17 +1,16 @@
-#![cfg(all(unix, feature = "test-support"))]
+#![cfg(feature = "test-support")]
 mod common;
 use common::CallFixture;
 use rtk_calls::{ipc::*, machine::SpeakingMode, media::Voice};
-use rtk_ipc::{AuthenticatedUnixStream, PeerAuthorization, UnixIpcListener};
+use rtk_ipc::{AuthenticatedStream, IpcListener, PeerAuthorization};
 use std::{
-    os::unix::fs::MetadataExt,
     process::{Child, Command as Process, Stdio},
     time::Duration,
 };
 
 struct ChildProcess {
     child: Child,
-    stream: Option<AuthenticatedUnixStream>,
+    stream: Option<AuthenticatedStream>,
     _directory: tempfile::TempDir,
 }
 impl ChildProcess {
@@ -23,10 +22,10 @@ impl ChildProcess {
         let path = directory.path().join("control.sock");
         let bootstrap = Bootstrap::generate(&mut rtk_crypto::SeededRng::from_u64(seed)).unwrap();
         let (registry, _) = bootstrap.registry().unwrap();
-        let listener = UnixIpcListener::bind(&path, PeerAuthorization::for_current_user(registry))
+        let listener = IpcListener::bind(&path, PeerAuthorization::for_current_user(registry))
             .await
             .unwrap();
-        let uid = std::fs::metadata(directory.path()).unwrap().uid();
+        let uid = rtk_ipc::current_user_id();
         let child = Process::new(binary)
             .env("RTK_FAILPOINTS", failpoints)
             .args(["--control", path.to_str().unwrap(), &uid.to_string()])
@@ -97,7 +96,7 @@ async fn forwarder_refuses_recording_before_any_sink_is_created() {
         forwarder
             .control(Control::StartForwarder {
                 bind: "127.0.0.1:0".parse().unwrap(),
-                call: fixture.call
+                call: (&fixture.call).into()
             })
             .await,
         Response::Ready { .. }
@@ -150,7 +149,7 @@ async fn connect_media(
     };
     let answer = match forwarder
         .control(Control::Join {
-            call: fixture.call.clone(),
+            call: (&fixture.call).into(),
             device: fixture.devices[index].certificate.device,
             offer,
         })
@@ -177,7 +176,7 @@ async fn known_waveform_crosses_two_media_processes_as_opus() {
     let address = match forwarder
         .control(Control::StartForwarder {
             bind: "127.0.0.1:0".parse().unwrap(),
-            call: fixture.call.clone(),
+            call: (&fixture.call).into(),
         })
         .await
     {
@@ -280,13 +279,13 @@ async fn known_waveform_crosses_two_media_processes_as_opus() {
     assert!(change.disconnect.contains(&sender));
     assert!(matches!(
         forwarder
-            .control(Control::SyncCall(fixture.call.clone()))
+            .control(Control::SyncCall((&fixture.call).into()))
             .await,
         Response::Ack
     ));
     assert!(!forwarder.stats().await.connected);
     assert!(matches!(
-        forwarder.control(Control::SyncCall(stale)).await,
+        forwarder.control(Control::SyncCall((&stale).into())).await,
         Response::Refused {
             outcome: rtk_types::Outcome::PolicyDenied,
             ..
@@ -363,7 +362,7 @@ async fn connected_pair(fixture: &mut CallFixture, seed: u64) -> (ChildProcess, 
     let address = match forwarder
         .control(Control::StartForwarder {
             bind: "127.0.0.1:0".parse().unwrap(),
-            call: fixture.call.clone(),
+            call: (&fixture.call).into(),
         })
         .await
     {
@@ -392,11 +391,10 @@ async fn connected_pair(fixture: &mut CallFixture, seed: u64) -> (ChildProcess, 
 #[tokio::test(flavor = "current_thread")]
 async fn media_process_records_every_stream_privately() {
     use rtk_calls::audio::{PcmFrame, SAMPLES_PER_FRAME};
-    use std::os::unix::fs::PermissionsExt;
     const RECORD: usize = 8 + SAMPLES_PER_FRAME * 2;
     let mut fixture = CallFixture::new();
     let (mut forwarder, mut media) = connected_pair(&mut fixture, 700).await;
-    let directory = tempfile::tempdir().unwrap();
+    let directory = rtk_testkit::private_tempdir().unwrap();
     let sink = directory.path().join("recording");
     assert!(matches!(
         media[1]
@@ -443,17 +441,26 @@ async fn media_process_records_every_stream_privately() {
     .await
     .unwrap();
     assert!(frames >= 60);
-    assert_eq!(
-        std::fs::metadata(&sink).unwrap().permissions().mode() & 0o777,
-        0o700
-    );
+    #[cfg(unix)]
+    let private = |path: &std::path::Path, mode| {
+        use std::os::unix::fs::PermissionsExt;
+        let permissions = std::fs::metadata(path).unwrap().permissions();
+        assert_eq!(permissions.mode() & 0o777, mode);
+    };
+    #[cfg(unix)]
+    private(&sink, 0o700);
+    #[cfg(windows)]
+    rtk_crypto::private_fs::check_directory(&sink).unwrap();
     let read = |index: usize| {
-        let path = sink.join(format!("{}.pcm", fixture.devices[index].certificate.device));
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        std::fs::read(path).unwrap()
+        let device = fixture.devices[index].certificate.device.to_string();
+        let path = sink.join(format!("{}.pcm", device.replace(':', "-")));
+        #[cfg(unix)]
+        private(&path, 0o600);
+        // Opening it checks that nobody else may.
+        let mut bytes = Vec::new();
+        let mut file = rtk_crypto::private_fs::open(path).unwrap();
+        std::io::Read::read_to_end(&mut file, &mut bytes).unwrap();
+        bytes
     };
     let (heard, own) = (read(0), read(1));
     assert_eq!((heard.len() % RECORD, own.len() % RECORD), (0, 0));
@@ -483,6 +490,7 @@ async fn media_process_records_every_stream_privately() {
 }
 
 /// A failed sink is reported as held and never interrupts live playback.
+#[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn failed_recording_sink_is_held_without_stopping_playback() {
     use rtk_calls::audio::{PcmFrame, SAMPLES_PER_FRAME};
@@ -544,7 +552,7 @@ async fn separate_processes_authenticated_key_handoff_and_forwarding() {
     let address = match forwarder
         .control(Control::StartForwarder {
             bind: "127.0.0.1:0".parse().unwrap(),
-            call: fixture.call.clone(),
+            call: (&fixture.call).into(),
         })
         .await
     {
@@ -576,7 +584,7 @@ async fn separate_processes_authenticated_key_handoff_and_forwarding() {
         };
         let answer = match forwarder
             .control(Control::Join {
-                call: fixture.call.clone(),
+                call: (&fixture.call).into(),
                 device: fixture.devices[i].certificate.device,
                 offer,
             })
@@ -671,13 +679,13 @@ async fn unauthenticated_peer_cannot_receive_epoch_keys() {
     let path = directory.path().join("keys.sock");
     let bootstrap = Bootstrap::generate(&mut rtk_crypto::SeededRng::from_u64(1)).unwrap();
     let (registry, _) = bootstrap.registry().unwrap();
-    let listener = UnixIpcListener::bind(&path, PeerAuthorization::for_current_user(registry))
+    let listener = IpcListener::bind(&path, PeerAuthorization::for_current_user(registry))
         .await
         .unwrap();
     let wrong = rtk_ipc::TokenRegistry::new()
         .mint(&mut rtk_crypto::SeededRng::from_u64(2))
         .unwrap();
-    let (client, server) = tokio::join!(rtk_ipc::connect_unix(&path, &wrong), async {
+    let (client, server) = tokio::join!(rtk_ipc::connect_local(&path, &wrong), async {
         listener.accept().await.unwrap().authenticate().await
     });
     assert!(client.is_err());
@@ -724,6 +732,10 @@ proptest::proptest! {
 /// B4-5 wall-clock evidence: an observer at the forwarder must not see the
 /// amplified cost of active audio in the sender's departure phase on the call grid.
 #[tokio::test(flavor = "current_thread")]
+#[cfg_attr(
+    windows,
+    ignore = "not measured on Windows yet (docs/FOLLOWUPS.md, Calls)"
+)]
 async fn hidden_packet_timing_does_not_follow_content_dependent_encode_cost() {
     use rtk_calls::media::Forwarder;
     use std::time::Instant;
@@ -869,7 +881,7 @@ async fn stalled_playback_keeps_only_the_newest_frames() {
     let Response::Ready { local: address, .. } = forwarder
         .control(Control::StartForwarder {
             bind: "127.0.0.1:0".parse().unwrap(),
-            call: fixture.call.clone(),
+            call: (&fixture.call).into(),
         })
         .await
     else {
@@ -973,6 +985,7 @@ async fn a_process_survives_datagrams_the_host_cannot_send() {
     media.stop().await;
 }
 
+#[cfg(unix)]
 fn signal(signal: &str, child: &Child) {
     let sent = Process::new("kill")
         .args([signal, &child.id().to_string()])
@@ -983,6 +996,7 @@ fn signal(signal: &str, child: &Child) {
 
 /// An endpoint is connected while it hears the forwarder: not when the forwarder has gone silent,
 /// and again once it is back.
+#[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn a_silent_forwarder_is_not_a_connection() {
     let mut fixture = CallFixture::new();

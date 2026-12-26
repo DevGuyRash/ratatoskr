@@ -41,6 +41,8 @@ fn swap(
                 e3_stance: E3Stance::AtMostOnce,
                 duplicate_tolerant: false,
                 external_retention: Some(DurationMs::from_days(30)),
+                outcome_lookup: (class == EffectClass::E2)
+                    .then(|| "https://sink.example/outcome/".to_owned()),
                 approval_required: false,
                 human_ceremony: false,
                 completion: Default::default(),

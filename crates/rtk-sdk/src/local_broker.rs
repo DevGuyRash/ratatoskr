@@ -18,7 +18,8 @@ fn domain(error: impl HasOutcome) -> SdkError {
 /// A refusal of what the owner configured, with its reason in the log: the outcome alone does
 /// not say which setting is wrong.
 fn refused(error: rtk_broker::BrokerError) -> SdkError {
-    tracing::error!(%error, "the local broker's configuration is refused");
+    // Shown without `RUST_LOG` too: the caller gets the outcome only.
+    tracing::error!(target: "rtk_service", %error, "the local broker does not start");
     domain(error)
 }
 
@@ -120,7 +121,7 @@ pub fn prepare(directory: &Path, anchor: TrustAnchor, port: u16) -> Result<()> {
     let config = match &parsed.journal.object_store {
         Some(store) => format!(
             "{config}backup_retention_days = {}\n",
-            store.retention_days.saturating_sub(7)
+            store.backup_retention_days()
         ),
         None => config,
     };

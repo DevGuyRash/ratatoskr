@@ -440,6 +440,7 @@
         },
         "assurance": "unreviewed",
         "awaiting": null,
+        "forwarded_by": "Forwarding Friends",
         "hidden_speaking": false,
         "muted": [],
         "participants": [
@@ -458,7 +459,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.call.end/7"
+    "schema": "cli.json.call.end/8"
   },
   "call.join": {
     "operation": "call.join",
@@ -472,6 +473,7 @@
         },
         "assurance": "unreviewed",
         "awaiting": null,
+        "forwarded_by": "Forwarding Friends",
         "hidden_speaking": false,
         "muted": [],
         "participants": [
@@ -490,7 +492,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.call.join/7"
+    "schema": "cli.json.call.join/8"
   },
   "call.leave": {
     "operation": "call.leave",
@@ -504,6 +506,7 @@
         },
         "assurance": "unreviewed",
         "awaiting": null,
+        "forwarded_by": "Forwarding Friends",
         "hidden_speaking": false,
         "muted": [],
         "participants": [
@@ -522,7 +525,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.call.leave/7"
+    "schema": "cli.json.call.leave/8"
   },
   "call.list": {
     "operation": "call.list",
@@ -538,6 +541,7 @@
             },
             "assurance": "unreviewed",
             "awaiting": null,
+            "forwarded_by": "Forwarding Friends",
             "hidden_speaking": false,
             "muted": [],
             "participants": [
@@ -559,7 +563,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.call.list/2"
+    "schema": "cli.json.call.list/3"
   },
   "call.mute": {
     "operation": "call.mute",
@@ -573,6 +577,7 @@
         },
         "assurance": "unreviewed",
         "awaiting": null,
+        "forwarded_by": "Forwarding Friends",
         "hidden_speaking": false,
         "muted": [],
         "participants": [
@@ -591,7 +596,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.call.mute/7"
+    "schema": "cli.json.call.mute/8"
   },
   "call.record": {
     "operation": "call.record",
@@ -627,6 +632,7 @@
           },
           "assurance": "unreviewed",
           "awaiting": null,
+          "forwarded_by": "Forwarding Friends",
           "hidden_speaking": false,
           "muted": [],
           "participants": [
@@ -647,7 +653,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.call.start/7"
+    "schema": "cli.json.call.start/8"
   },
   "checkpoint": {
     "operation": "checkpoint",

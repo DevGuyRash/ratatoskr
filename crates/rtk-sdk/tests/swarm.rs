@@ -7,7 +7,7 @@ use rtk_proto::{
     Audience, BundleItem, Payload, PrincipalKind, Signed, TextPayload, UnverifiedBundle,
 };
 use rtk_sdk::{AuthorityRules, BrokerClient, BudgetReservation, Compose, RequestSpec, SpaceKind};
-use rtk_types::{DurationMs, Generation, Outcome, WakeLevel};
+use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, WakeLevel};
 
 async fn swarm<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
 where
@@ -508,6 +508,113 @@ async fn a_member_refuses_a_spend_inside_the_senders_recovery_window() {
             .outcome,
         Outcome::PolicyDenied
     );
+    a.close().await;
+    b.close().await;
+}
+
+/// §6.15, §12.6, §7.11: a `swarm` takes S2 secrets for X2 members only, which is the class the
+/// member's device declares, and lets each use happen on an X2 path only. What journals a use is a
+/// request its sender alone reads, which needs no budget of the swarm; one that asks somebody else
+/// does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_swarm_takes_secrets_by_the_class_a_member_declares_and_the_path_of_each_use() {
+    use rtk_types::EnforcementClass::{X1, X2};
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 6721, PrincipalKind::Agent).await;
+    let bob = Member::enroll(&pki, 6722, PrincipalKind::Agent).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Swarm), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&pki, &alice, &a, &bob, space).await;
+    for member in [&alice, &bob] {
+        member
+            .endpoint
+            .acknowledge_membership(space, None)
+            .await
+            .unwrap();
+    }
+    let refused = bob.endpoint.require_secret_enforcement(space).await;
+    assert_eq!(
+        refused.unwrap_err().outcome(),
+        Outcome::UnsupportedForRecipient
+    );
+    let posture = bob.endpoint.posture(bob.device).await.unwrap().unwrap();
+    let mut posture = posture.statement;
+    posture.generation = Generation(2);
+    posture.declaration.enforcement = X2;
+    posture.declaration.custodian = rtk_types::CustodianClass::Sc1;
+    let posture = Signed::sign(posture, &pki.root).unwrap();
+    bob.endpoint.record_posture(posture).await.unwrap();
+    bob.endpoint
+        .require_secret_enforcement(space)
+        .await
+        .unwrap();
+    // Each use is held to the class its path really has, and to the uses its authority names.
+    let limits = bob.endpoint.secret_delivery_constraints(space).await;
+    let limits = limits.unwrap();
+    let contained = rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4);
+    for (path, class, expected) in [
+        (
+            X1,
+            rtk_types::UseClass::Veiled,
+            Err(Outcome::UnsupportedForRecipient),
+        ),
+        (X2, contained, Err(Outcome::PolicyDenied)),
+        (X2, rtk_types::UseClass::Veiled, Ok(())),
+    ] {
+        assert_eq!(limits.admits(path, "a-use", class), expected);
+    }
+
+    // A request to itself, and the same to Bob.
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    for (audience, expected) in [
+        (alice.principal, Ok(())),
+        (bob.principal, Err(Outcome::BudgetDenied)),
+    ] {
+        let capability = alice
+            .endpoint
+            .grant_capability(
+                space,
+                alice.endpoint.device_key(),
+                [Right::new("send").unwrap()].into_iter().collect(),
+                DurationMs::from_mins(10),
+            )
+            .await
+            .unwrap();
+        let args = rtk_codec::to_vec(&"journaled").unwrap();
+        let (id, _) = alice
+            .endpoint
+            .request(RequestSpec {
+                space,
+                thread,
+                op: "summary".into(),
+                args: args.clone(),
+                capability,
+                deadline: pki.now().saturating_add(DurationMs::from_mins(10)),
+                parent: None,
+                audience: Audience::Principals([audience].into_iter().collect()),
+                wake: WakeLevel::None,
+                wake_targets: Default::default(),
+            })
+            .await
+            .unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        let reference = alice.endpoint.sent_ref(id).await.unwrap();
+        let judged = alice
+            .endpoint
+            .authorize_tool(reference, "summary".into(), args)
+            .await
+            .map_err(|error| error.outcome());
+        assert_eq!(judged, expected);
+    }
     a.close().await;
     b.close().await;
 }

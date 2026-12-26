@@ -5,6 +5,9 @@
 //! machine was made there by a command or carried to it as a person would carry it.
 #[path = "support/first_device.rs"]
 mod first_device;
+#[cfg(target_os = "linux")]
+#[path = "support/lost_server.rs"]
+mod lost_server;
 #[path = "support/second_device.rs"]
 mod second_device;
 #[cfg(target_os = "linux")]
@@ -34,6 +37,12 @@ impl Service {
         self.terminate();
         let status = self.0.wait().unwrap();
         assert!(status.success(), "service ended with {status}");
+    }
+    /// End it as a power cut does.
+    #[cfg(target_os = "linux")]
+    fn lose(mut self) {
+        self.0.kill().unwrap();
+        self.0.wait().unwrap();
     }
     fn terminate(&self) {
         let _ = nix::sys::signal::kill(
@@ -129,7 +138,15 @@ impl Machine {
     }
     /// Repeat a read until it shows what `found` looks for.
     fn wait_for<T>(&self, args: &[&str], found: impl Fn(&Value) -> Option<T>) -> T {
-        let deadline = Instant::now() + Duration::from_secs(90);
+        self.wait_within(Duration::from_secs(90), args, found)
+    }
+    fn wait_within<T>(
+        &self,
+        limit: Duration,
+        args: &[&str],
+        found: impl Fn(&Value) -> Option<T>,
+    ) -> T {
+        let deadline = Instant::now() + limit;
         loop {
             let value = self.rtk(args);
             if let Some(found) = found(&value["reply"]["result"]) {
@@ -243,19 +260,27 @@ impl Server {
     fn set_up_on(machine: Machine, port: u16) -> Self {
         Self::set_up_for(machine, port, "example.org")
     }
-    fn set_up_for(mut machine: Machine, port: u16, domain: &str) -> Self {
-        let directory = machine.disk.path().join("server");
-        let output = machine
+    fn set_up_for(machine: Machine, port: u16, domain: &str) -> Self {
+        Self::set_up_with(machine, port, domain, &[])
+    }
+    /// What `rtkd server init` answers on `machine`, with `more` arguments.
+    fn init(machine: &Machine, port: u16, domain: &str, more: &[&str]) -> std::process::Output {
+        machine
             .command(rtkd())
             .args(["server", "init", "--dir"])
-            .arg(&directory)
+            .arg(machine.disk.path().join("server"))
             .args(["--domain", domain, "--address"])
             .arg(format!("127.0.0.1:{port}"))
             .args(["--listen", &format!("127.0.0.1:{port}")])
             .args(["--member-address", "127.0.0.1", "--operator", "Example Org"])
             .args(["--jurisdiction", "NL", "--infrastructure", "our own rack"])
+            .args(more)
             .output()
-            .unwrap();
+            .unwrap()
+    }
+    fn set_up_with(mut machine: Machine, port: u16, domain: &str, more: &[&str]) -> Self {
+        let directory = machine.disk.path().join("server");
+        let output = Self::init(&machine, port, domain, more);
         let said = String::from_utf8(output.stdout).unwrap();
         assert!(
             output.status.success(),
@@ -396,13 +421,17 @@ fn enrolling(machine: &Machine) -> (std::fs::File, Enrolling) {
     (page, Enrolling::start(command))
 }
 
+/// How long an introduction takes at most. An entry of the log counts once its witnesses signed it,
+/// which they do once a minute, and one that came in meanwhile makes everybody wait another round.
+const INTRODUCED: Duration = Duration::from_secs(200);
+
 /// Ask for a direct space. The other machine answers by the consent its owner approved, and the
 /// space is there once it did.
 fn open_direct(from: &Machine, to: &str) -> String {
     let asked = from.rtk(&["dm", to]);
     if asked["reply"]["status"] != "completed" {
         assert_eq!(asked["reply"]["outcome"], "ceremony-required", "{asked}");
-        from.wait_for(&["airlock", "list"], |airlock| {
+        from.wait_within(INTRODUCED, &["airlock", "list"], |airlock| {
             airlock["sent"].as_array()?.iter().find_map(|sent| {
                 // By a name there is only one introduction to wait for.
                 let theirs = sent["recipient"] == to || to.contains('@');

@@ -23,11 +23,12 @@ use rtk_calls::{
 use rtk_policy::Right;
 use rtk_proto::{ControlPayload, Payload};
 use rtk_types::{
-    DeviceId, DurationMs, Generation, HasOutcome, MessageRef, Outcome, PrincipalId, ProposalId,
-    SpaceId, ThreadId, Timestamp, WakeLevel,
+    DeviceId, DurationMs, Generation, HasOutcome, MessageRef, OperatingParty, Outcome, PrincipalId,
+    ProposalId, SpaceId, ThreadId, Timestamp, WakeLevel,
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
 };
@@ -46,11 +47,13 @@ pub const SERVING_ANSWER: DurationMs = DurationMs::from_secs(30);
 #[derive(Clone, Serialize, Deserialize)]
 pub enum CallCommand {
     /// Announce a call. `id` is only a nonce: the call's identity (and so its media key
-    /// context) also binds the sequenced announcement. `forwarder` is the starter's bound
-    /// forwarder address.
+    /// context) also binds the sequenced announcement. `forwarder` is the address of the call's
+    /// forwarder, and `forwarded_by` who runs it if the starter's own daemon does not.
     Start {
         id: CallId,
         forwarder: SocketAddr,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        forwarded_by: Option<OperatingParty>,
         bandwidth: Bandwidth,
         mode: SpeakingMode,
     },
@@ -136,23 +139,31 @@ fn decode(bytes: &[u8]) -> Result<CallCommand> {
 }
 
 /// What a person reads of a call control that everyone in the space is told of (§6.14): that a
-/// call started, that a member records it, and that a telephone joined it. The message itself is the
+/// call started and who else forwards it, that a member records it, and that a telephone joined it. The message itself is the
 /// reference `call.join` takes. Every other call control only moves the call's state.
-pub fn announcement(payload: &Payload) -> Option<&'static str> {
+pub fn announcement(payload: &Payload) -> Option<Cow<'static, str>> {
     let Payload::Control(ControlPayload::Domain { name, body }) = payload else {
         return None;
     };
     if name != CONTROL {
         return None;
     }
-    match decode(body).ok()? {
-        CallCommand::Start { .. } => Some("started a call"),
-        CallCommand::Record(_) => Some("started recording the call"),
-        CallCommand::Phone { .. } => Some(
-            "brought a telephone into the call: its provider and the carriers hear everything said",
-        ),
-        _ => None,
-    }
+    Some(match decode(body).ok()? {
+        CallCommand::Start {
+            forwarded_by: Some(operator),
+            ..
+        } => format!(
+            "started a call that {operator} forwards: they see which devices join, their network addresses and when they send, and hear nothing"
+        )
+        .into(),
+        CallCommand::Start { .. } => "started a call".into(),
+        CallCommand::Record(_) => "started recording the call".into(),
+        CallCommand::Phone { .. } => {
+            "brought a telephone into the call: its provider and the carriers hear everything said"
+                .into()
+        }
+        _ => return None,
+    })
 }
 
 /// What this device may do in a call now, by its own clock and the space as it holds it.
@@ -195,6 +206,10 @@ pub struct CallSession {
     pub announcement: MessageRef,
     pub call: Call,
     pub forwarder: SocketAddr,
+    /// Who runs the forwarder, by the starter's word, if the starter's own daemon does not. They
+    /// see who connects, from where and when packets flow (§3.7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarded_by: Option<OperatingParty>,
     pub thread: ThreadId,
     pub offers: BTreeMap<DeviceId, Sdp>,
     pub answers: BTreeMap<DeviceId, Sdp>,
@@ -205,6 +220,7 @@ pub struct CallSession {
     /// Devices recording, each with its disclosure-ledger entry.
     pub recordings: BTreeMap<DeviceId, rtk_proto::LedgerId>,
     /// Participants that carry a telephone.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub phones: BTreeMap<DeviceId, CallPhone>,
     /// When a member asked the starter whether it still serves the call, until it answers.
     pub checked: Option<Timestamp>,
@@ -518,6 +534,7 @@ fn apply(
         CallCommand::Start {
             id,
             forwarder,
+            forwarded_by,
             bandwidth,
             mode,
         } => {
@@ -567,6 +584,7 @@ fn apply(
                     announcement: message,
                     call,
                     forwarder,
+                    forwarded_by,
                     thread,
                     offers: BTreeMap::new(),
                     answers: BTreeMap::new(),

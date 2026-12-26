@@ -1065,15 +1065,7 @@ pub(crate) fn apply_thread(
     message: rtk_types::MessageRef,
     history_only: bool,
 ) -> Result<()> {
-    let (announcement, retention) = if name == space::RETAINED_THREAD_CONTROL {
-        let value: space::RetainedThreadAnnouncement = rtk_codec::from_slice(body)?;
-        (value.announcement, Some(value.retention))
-    } else {
-        (
-            rtk_codec::from_slice::<space::ThreadAnnouncement>(body)?,
-            None,
-        )
-    };
+    let (announcement, retention) = space::decode_retained_thread(name, body)?;
     if !history_only {
         if !record.policy.holds_at(sender, "send", ctx.now)
             || !record.policy.holds_at(sender, "read", ctx.now)
@@ -1098,6 +1090,32 @@ pub(crate) fn apply_thread(
         message,
     )
 }
+
+/// Take a thread's title and its own retention from `copy`, in which a member shared the
+/// announcement `original` (§7.3). A thread that has a title here keeps both.
+pub(crate) fn record_shared_thread(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    (announcement, retention): &(space::ThreadAnnouncement, Option<RetentionClass>),
+    original: rtk_types::MessageRef,
+    copy: rtk_types::MessageRef,
+) -> Result<()> {
+    let key = space::thread_key(space, announcement.thread);
+    if tx.exists(crate::store::kind::THREAD, &key)? {
+        return Ok(());
+    }
+    // The members' locators name the original (§6.12).
+    if !tx.exists(crate::store::kind::THREAD_ORIGIN, &key)? {
+        tx.put(crate::store::kind::THREAD_ORIGIN, &key, &original)?;
+    }
+    if let Some(retention) = retention
+        && !tx.exists(THREAD_RETENTION, &key)?
+    {
+        tx.put(THREAD_RETENTION, &key, retention)?;
+    }
+    space::record_thread(tx, space, &rtk_codec::to_vec(announcement)?, copy)
+}
+
 pub(crate) fn check_send(record: &SpaceRecord, class: &HeaderBurnClass) -> Result<()> {
     if let Some(options) = &record.policy.retention_options
         && class

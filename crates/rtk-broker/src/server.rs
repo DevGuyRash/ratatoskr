@@ -1226,7 +1226,17 @@ where
     let Ok(appeal) = decode_body::<crate::wire::RecoveryAppeal>(&body) else {
         return not_found();
     };
-    match crate::identity::appeal(shared, appeal).await {
+    use crate::wire::RecoveryAppeal;
+    let changed = match &appeal {
+        RecoveryAppeal::Read(_) => None,
+        RecoveryAppeal::Object(veto) => Some(veto.statement.principal),
+        RecoveryAppeal::Remove { removal, .. } => Some(removal.statement.principal),
+    };
+    let answered = crate::identity::appeal(shared, appeal).await;
+    if let (Some(principal), Ok(_)) = (changed, &answered) {
+        crate::identity::followed(shared, principal).await;
+    }
+    match answered {
         Ok(entries) => match rtk_codec::to_vec(&entries) {
             Ok(bytes) => respond(StatusCode::OK, "application/octet-stream", bytes.into()),
             Err(_) => not_found(),
@@ -1441,7 +1451,7 @@ where
     }
     let reply = tokio::select! {
         () = shared.cancel.cancelled() => return closing(not_found()),
-        reply = service.exchange(ip, Bytes::from_owner(body)) => match reply {
+        reply = exchanged(shared, service, ip, Bytes::from_owner(body)) => match reply {
             Ok(reply) => reply,
             Err(error) => return enrollment_failure(error),
         },
@@ -1458,6 +1468,30 @@ where
         "application/octet-stream",
         Bytes::from_owner(reply.body),
     )
+}
+
+/// The authority's answer to an enrollment step, once it has read what the answer rests on: a
+/// recovery by a code that its owner replaced a moment ago is refused (§4.6).
+async fn exchanged<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    service: &Arc<dyn crate::DeviceCodeService>,
+    ip: IpAddr,
+    step: Bytes,
+) -> crate::BrokerResult<crate::DeviceCodeReply>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let reply = service.exchange(ip, step.clone()).await?;
+    let Some(principal) = reply.unread else {
+        return Ok(reply);
+    };
+    crate::identity::follow(shared, principal).await?;
+    let reply = service.exchange(ip, step).await?;
+    match reply.unread {
+        None => Ok(reply),
+        Some(_) => Err(BrokerError::refused(Outcome::TargetUnavailable)),
+    }
 }
 
 async fn kt_lookup<P, J>(

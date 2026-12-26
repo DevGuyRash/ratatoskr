@@ -31,6 +31,7 @@ pub struct PeerKt {
     pub checkpoint: rtk_kt::CheckpointNote,
     /// Where the org serves its log. `None`: whoever runs this broker brings each new head
     /// ([`crate::Broker::peer_checkpoint`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<LogSource>,
 }
 

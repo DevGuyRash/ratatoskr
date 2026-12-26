@@ -1,0 +1,11 @@
+# Changes of an encoding since the release in `release-baseline` that no record it wrote can meet,
+# each with the reason (`cargo xtask layouts`). Empty it when the baseline moves.
+"rtk-custodian::KeyBackup.recovery_key" = "in memory only: `CustodyBackup` carries its parts"
+"rtk-proto::CustodyBackup.backup_key" = "a custody backup from before it is refused as incomplete, and a new one is made in its place"
+"rtk-bridges::Call" = "never written: it was a telephone event read from the provider, and no build could run that bridge"
+"rtk-calls::Control::Join.call" = "sent only: until this version a forwarder spoke only with the daemon it was installed with"
+"rtk-calls::Control::StartForwarder.call" = "sent only: until this version a forwarder spoke only with the daemon it was installed with"
+"rtk-calls::Control::SyncCall" = "sent only: until this version a forwarder spoke only with the daemon it was installed with"
+"rtk-custodian::IngestCall::Finalize" = "sent only, between a daemon and the custodian installed with it"
+"rtk-custodian::IngestAnswer::NeedsPolicy" = "sent only, between a daemon and the custodian installed with it"
+"rtkd-core::Observed" = "it is `rtk_sdk::ObservedError` now, with the same fields"

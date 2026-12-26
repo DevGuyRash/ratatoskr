@@ -194,6 +194,10 @@ async fn an_endpoint_ahead_of_a_restored_broker_reports_broker_record_regressed(
     .await
     .expect("broker-record-regressed");
     assert!(alice.endpoint.broker_regressed());
+    // It shows nothing of the space, as if she had never been in it. No member signed that.
+    let info = alice.endpoint.space_info(space).await.unwrap();
+    assert_eq!(info.state, SpaceState::Active);
+    assert_eq!(info.removal, Some(rtk_sdk::Removal::BrokerSays));
 
     // No authority action is resent blindly: nothing goes out in that space, and no E2/E3 work
     // starts.
@@ -238,7 +242,9 @@ async fn an_endpoint_ahead_of_a_restored_broker_reports_broker_record_regressed(
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     a.wait_accepted(queued, WAIT).await.unwrap();
     assert!(!alice.endpoint.broker_regressed());
-    let held = alice.endpoint.space_info(space).await.unwrap().cursor;
+    let info = alice.endpoint.space_info(space).await.unwrap();
+    assert_eq!(info.removal, None);
+    let held = info.cursor;
     a.close().await;
 
     // It ends as well when Alice's human takes the loss as it is, and only for that loss.

@@ -1123,6 +1123,14 @@ pub enum ConsentCommand {
         #[arg(long)]
         code: Option<String>,
     },
+    /// Let mentions by a member of a space reach your agent (`--agent NAME`) in threads there that it
+    /// does not follow, for 30 days. It shows what that means; repeat it with the printed code.
+    AllowPull {
+        space: rtk_types::SpaceId,
+        principal: rtk_types::PrincipalId,
+        #[arg(long)]
+        code: Option<String>,
+    },
     #[command(flatten)]
     Operation(ConsentOperation),
 }
@@ -1144,7 +1152,7 @@ impl ConsentCommand {
         match self {
             Self::Review { .. } => OperationId::ConsentReplace,
             Self::Block { .. } => OperationId::ConsentNarrow,
-            Self::Widen { .. } => OperationId::ConsentLoosen,
+            Self::Widen { .. } | Self::AllowPull { .. } => OperationId::ConsentLoosen,
             Self::Operation(command) => command.request().0,
         }
     }
@@ -2752,10 +2760,10 @@ fn refused_install(error: &rtkd_core::Error) -> Value {
     reported(OperationId::Install, outcome, Some(&reason))
 }
 
-/// How this account operates a service of the Linux system install (§17.5).
-#[cfg(target_os = "linux")]
+/// How this account operates a service of the system install (§17.5).
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use rtkd_core::service::Access;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 struct Access {
     socket: PathBuf,
     server_uid: u32,
@@ -2763,11 +2771,11 @@ struct Access {
     authorization: Zeroizing<String>,
 }
 fn installed_service(name: &str) -> rtkd_core::Result<Access> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
         Access::load(rtkd_core::service::Service::parse(name)?)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = name;
         Err(rtkd_core::Error::refused(
@@ -2779,15 +2787,21 @@ fn installed_service(name: &str) -> rtkd_core::Result<Access> {
 
 /// The first `rtk install --system` is the native installer in `rtkd`, run here by the same user
 /// with the same options: root installs, anyone else is refused before anything changes.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 async fn install_system(options: &[std::ffi::OsString]) -> Value {
     // This file and the `rtkd` beside it are where the operator's agents may write. Once root has
     // an executable of its own, root runs that one.
     if let Some(own) = rtkd_core::service::own_installer() {
-        let reason = format!(
-            "already installed: upgrade or remove it with `sudo {} install --system …`, which only root can change",
-            own.display()
-        );
+        let own = own.display();
+        let reason = if cfg!(windows) {
+            format!(
+                "already installed: upgrade or remove it in an elevated command prompt with `\"{own}\" install --system …`, which only administrators can change"
+            )
+        } else {
+            format!(
+                "already installed: upgrade or remove it with `sudo {own} install --system …`, which only root can change"
+            )
+        };
         return reported(OperationId::Install, Outcome::PolicyDenied, Some(&reason));
     }
     let run = tokio::process::Command::new(crate::daemon_binary())
@@ -2805,7 +2819,10 @@ async fn install_system(options: &[std::ffi::OsString]) -> Value {
             Some("rtkd is not beside this command"),
         );
     };
+    let diagnostics = String::from_utf8_lossy(&output.stderr);
     if output.status.success() {
+        // What this installation does not keep apart, and why.
+        eprint!("{diagnostics}");
         return ops::Install::response(Reply::Completed { result: Empty {} })
             .ok()
             .and_then(|response| serde_json::to_value(response).ok())
@@ -2818,7 +2835,6 @@ async fn install_system(options: &[std::ffi::OsString]) -> Value {
             });
     }
     // The installer ends with `outcome: reason`; anything a system tool said comes before it.
-    let diagnostics = String::from_utf8_lossy(&output.stderr);
     let last = diagnostics.trim_end().lines().last().unwrap_or_default();
     match last.split_once(": ") {
         Some((outcome, reason)) if outcome.parse::<Outcome>().is_ok() => {
@@ -3438,6 +3454,18 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
                 rtkd_core::consent::Step::Widen {
                     space,
                     value: to.into(),
+                    code,
+                },
+            ))),
+            ConsentCommand::AllowPull {
+                space,
+                principal,
+                code,
+            } => Ok(Some(consent_step(
+                operation,
+                rtkd_core::consent::Step::AllowPull {
+                    space,
+                    sender: principal,
                     code,
                 },
             ))),
@@ -4223,8 +4251,11 @@ async fn stream_secret_plan(
     let trusted_socket = PathBuf::from(&plan.custodian_socket);
     let token_path = trusted_socket.with_extension("token");
     #[cfg(windows)]
-    let file =
-        rtk_crypto::private_fs::open(&token_path).map_err(|_| SurfaceError::Authentication)?;
+    let file = match installed_custodian {
+        Some(custodian) => rtkd_core::service::open_token(&token_path, custodian).ok(),
+        None => rtk_crypto::private_fs::open(&token_path).ok(),
+    }
+    .ok_or(SurfaceError::Authentication)?;
     #[cfg(unix)]
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -4366,15 +4397,6 @@ fn apply_ingest_answer(
                 Some(&format!(
                     "custodian ingestion pending activation: {}",
                     exposure.join("; ")
-                )),
-            );
-        }
-        IngestAnswer::NeedsPolicy { lineage } => {
-            *value = reported(
-                OperationId::SecretPut,
-                Outcome::ImportedPendingActivation,
-                Some(&format!(
-                    "custodian requires a re-signed policy for lineage {lineage}"
                 )),
             );
         }
@@ -4621,7 +4643,7 @@ where
         emit_line(render(&value, cli.json));
         return response_exit_code(&value);
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if let Command::Install(args) = &cli.command
         && args.system
         && args.args.is_none()
@@ -5738,23 +5760,6 @@ mod tests {
         .unwrap();
         assert_eq!(value["reply"]["outcome"], "policy-denied");
         assert_eq!(response_exit_code(&value), 3);
-    }
-
-    #[test]
-    fn custodian_lineage_rejoin_requires_a_resigned_policy() {
-        let mut value = serde_json::json!({
-            "reply": {"status": "completed", "result": {}}
-        });
-        apply_ingest_answer(
-            OperationId::SecretPut,
-            &mut value,
-            IngestAnswer::NeedsPolicy {
-                lineage: rtk_types::LineageId::from_bytes([1; 16]),
-            },
-        )
-        .unwrap();
-        assert_eq!(value["reply"]["outcome"], "imported, pending-activation");
-        assert_eq!(response_exit_code(&value), 8);
     }
 
     #[test]

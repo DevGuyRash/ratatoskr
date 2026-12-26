@@ -38,6 +38,7 @@ fn main() {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["guest"] => system_install::guest(),
         ["attack", ref targets @ ..] => system_install::attack(targets),
+        ["starter", credential] => system_install::starter(credential),
         ["impostor", socket] => system_install::impostor(socket.as_ref()),
         _ if args.iter().any(|arg| arg == "--list") => println!("system_install: test"),
         ref parts => host(parts),

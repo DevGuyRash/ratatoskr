@@ -131,11 +131,6 @@ fn assertion(
 ) -> Result<Zeroizing<Vec<u8>>> {
     let private = rustls::pki_types::PrivateKeyDer::try_from(value.expose())
         .map_err(|_| Error::denied("RFC 7523 needs an RSA PKCS#8 key"))?;
-    let key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&private)
-        .map_err(|_| Error::denied("RFC 7523 key format"))?;
-    let signer = key
-        .choose_scheme(&[rustls::SignatureScheme::RSA_PKCS1_SHA256])
-        .ok_or_else(|| Error::from(Outcome::CapabilityAbsent))?;
     let now = plan.at.as_millis() / 1000;
     let expires = now
         .checked_add((lifetime.as_millis() / 1000).min(3600))
@@ -150,18 +145,7 @@ fn assertion(
     } else {
         serde_json::json!({"iss":plan.client,"aud":plan.audience,"scope":plan.scope,"iat":now,"exp":expires})
     };
-    let mut token = Zeroizing::new(format!(
-        "{}.{}",
-        data_encoding::BASE64URL_NOPAD.encode(&serde_json::to_vec(&header).map_err(|_| outside())?),
-        data_encoding::BASE64URL_NOPAD.encode(&serde_json::to_vec(&claims).map_err(|_| outside())?)
-    ));
-    let signature = Zeroizing::new(
-        signer
-            .sign(token.as_bytes())
-            .map_err(|_| Error::failed("RFC 7523 signing"))?,
-    );
-    token.push('.');
-    token.push_str(&data_encoding::BASE64URL_NOPAD.encode(&signature));
+    let token = super::rs256_jwt(&private, &header, &claims)?;
     Ok(if plan.profile == "azure" {
         form(&[
             ("grant_type", "client_credentials"),

@@ -8,6 +8,9 @@ mod authority;
 mod first_device;
 #[path = "installed_journey.rs"]
 mod installed_journey;
+#[path = "installed_waking.rs"]
+mod installed_waking;
+pub use installed_waking::starter;
 #[path = "second_device.rs"]
 mod second_device;
 use crate::release_records::Desk;
@@ -19,7 +22,7 @@ use rtk_env::Clock;
 use rtk_sdk::installation::BuildConformance;
 use rtk_testkit::credential_api::CredentialApi;
 use rtk_types::{DurationMs, SecretHandleId};
-use rtkd_core::service::{CONSTRUCTION, Service};
+use rtkd_core::service::{CONSTRUCTION, STARTER_UNIT, Service};
 use second_device::SecondDevice;
 use serde_json::{Value, json};
 use std::{
@@ -645,7 +648,11 @@ pub const PARTS: [&str; 6] = [
 
 /// What does not pass yet: the part that tries it, what it would show, and what is known. They run
 /// only when they are named, and the proof says that it does not cover them.
-pub const OPEN: [(&str, &str, &str); 0] = [];
+pub const OPEN: [(&str, &str, &str); 1] = [(
+    "waking",
+    "a message wakes an agent of the installed service in the operator's session",
+    "nobody has run it yet",
+)];
 
 async fn part(name: &str, report: &mut Report) {
     // Everything in the journey is made by the people in it, from an empty machine on.
@@ -661,6 +668,7 @@ async fn part(name: &str, report: &mut Report) {
             report.step("a bridge that enrolls in an organization, through its device-code flow and under its authority, has its custodian published there and earns SC-2");
         }
         "removal" => Box::pin(removal(&world, report)).await,
+        "waking" => installed_waking::waking(report),
         "veiled" => {
             // A cell that fails answers one fixed symbol. The custodian logs why, which an installed
             // service leaves out. It logs nothing when the run budget ended or the program failed.
@@ -1153,6 +1161,9 @@ async fn custody(world: &World, report: &mut Report) {
     }
     let use_once = || use_once("endpoint", api, &handle);
     report.step("the operator creates a credential straight into a service's custodian, and only that service can use it, by reference; a bridge is refused a use outside its adapter");
+    let up = result(rtk(OPERATOR, &["--service", "endpoint", "up"], b""));
+    use_through_the_api(&up, api, &handle, value);
+    report.step("an agent that runs nothing confined sends one request with the credential through `rtk secret use`, and a destination that returns the credential as it is does not get it to the agent");
 
     // ---- What the operator's own token can ask ----
     api_attacks(api, &handle, stranger);
@@ -1460,6 +1471,20 @@ async fn upgrades(world: &World, report: &mut Report) {
     use_once();
     report.step("an upgrade keeps state and secrets, needs the pinned signers and their word for an earlier version, and puts the previous version and its operator back when the new one does not come up");
 
+    // The release log's key was stolen: the next release brings the installation to another log.
+    release
+        .desk
+        .replace_log("release.ratatoskr.invalid/after-theft")
+        .unwrap();
+    installed(&release.options(rtkd, true));
+    assert_eq!(
+        fs::read("/var/lib/rtk-installer/release-trust.rce").unwrap(),
+        rtk_codec::to_vec(&release.desk.trust().unwrap()).unwrap()
+    );
+    earns_sc2("endpoint");
+    use_once();
+    report.step("a release whose signers changed the release trust brings the installation to it, with its state and secrets");
+
     // ---- The operator's agents ----
     let minted = must(as_user(OPERATOR, program("rtkd")).args(["token", "--service", "endpoint"]));
     assert_eq!(
@@ -1514,6 +1539,7 @@ async fn removal(world: &World, report: &mut Report) {
         "/etc/ratatoskr/operator",
         "/etc/systemd/system/rtkd-run.service",
         "/etc/systemd/system/rtkd-custodian.service",
+        "/etc/systemd/user/rtkd-starter.service",
         "/etc/sysusers.d/ratatoskr.conf",
         "/etc/tmpfiles.d/ratatoskr.conf",
     ] {
@@ -1938,6 +1964,9 @@ fn veiled(api: &CredentialApi, value: &str) {
         serde_json::from_str::<Value>(ran["output"].as_str().unwrap().trim()).unwrap(),
         json!({"symbol": 2})
     );
+    // Without a tool of its own, through the local API.
+    let answer = result(secret_use(&up, &handle, "veiled-0", json!({})));
+    assert_eq!(answer["output"], json!({"symbol": 2}));
     assert_eq!(api.authorized(), before);
 }
 fn custody_root() -> PathBuf {
@@ -2092,6 +2121,59 @@ fn use_once(service: &str, api: &CredentialApi, handle: &SecretHandleId) {
     });
     assert_eq!(ran["reply"]["result"]["exit"], 0, "{ran}");
     assert_eq!(api.authorized(), before + 1);
+}
+/// The operator's `rtk secret use` at the endpoint service, in the principal's own space.
+fn secret_use(up: &Value, handle: &SecretHandleId, name: &str, args: Value) -> Value {
+    let mut request = [0; 16];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut request);
+    let ask = json!({
+        "space": up["solo"]["space"],
+        "request": rtk_types::RequestId::from_bytes(request),
+        "handle": handle,
+        "use_name": name,
+        "args": args,
+        "deadline": rtk_env::SystemClock.now().saturating_add(DurationMs::from_mins(5)),
+    })
+    .to_string();
+    rtk(
+        OPERATOR,
+        &["--service", "endpoint", "secret", "use", "--args", &ask],
+        b"",
+    )
+}
+/// A contained use without a confined tool (§7.11): the credential goes where the policy pins it,
+/// a destination that returns it as it is has it taken out of the answer, and a request outside the
+/// policy is never sent.
+fn use_through_the_api(up: &Value, api: &CredentialApi, handle: &SecretHandleId, value: &str) {
+    let id = handle.to_string();
+    let id = id.strip_prefix("secret:").unwrap();
+    let get = |path: &str| {
+        json!({"request": {
+            "method": "GET",
+            "path": path,
+            "headers": {"authorization": format!("Bearer {id}")},
+        }})
+    };
+    let before = api.authorized();
+    for path in ["/resource", "/resource/named"] {
+        let answer = result(secret_use(up, handle, "contained-0", get(path)));
+        assert_eq!(answer["output"]["status"], 200, "{path}");
+        assert_eq!(answer["reveal_equivalent"], true);
+        let body = data_encoding::BASE64
+            .decode(answer["output"]["body_base64"].as_str().unwrap().as_bytes())
+            .unwrap();
+        for shown in [answer.to_string().as_bytes(), &body] {
+            assert!(
+                !shown.windows(value.len()).any(|w| w == value.as_bytes()),
+                "the credential came back from {path}"
+            );
+        }
+    }
+    let sent = api.authorized();
+    assert_eq!(sent, before + 2);
+    let outside = secret_use(up, handle, "contained-0", get("/examplebucket/key"));
+    refused(&outside, "secret-use-denied");
+    assert_eq!(api.authorized(), sent);
 }
 /// `service`, attached to its broker, refuses that use as `outcome`, and `api` hears nothing of it.
 fn refused_use(service: &str, api: &CredentialApi, handle: &SecretHandleId, outcome: &str) {

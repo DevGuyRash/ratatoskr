@@ -24,12 +24,22 @@
           "default": ""
         },
         "windows": {
-          "description": "Instead of the whole check: the first use on Windows",
+          "description": "Instead of the whole check: the first use on Windows, or the tests named above on Windows",
           "type": "boolean",
           "default": false
         },
         "linux": {
           "description": "Instead of the whole check: the first use on Linux, with programs built for release",
+          "type": "boolean",
+          "default": false
+        },
+        "macos": {
+          "description": "Instead of the whole check: the proof of the system install on macOS",
+          "type": "boolean",
+          "default": false
+        },
+        "windows_install": {
+          "description": "Instead of the whole check: the proof of the system install on Windows",
           "type": "boolean",
           "default": false
         }
@@ -45,7 +55,7 @@
     "contents": "read"
   },
   "concurrency": {
-    "group": "ci-${{ ((inputs.tests || '[]') != '[]' || inputs.windows || inputs.linux) && github.run_id || github.sha }}",
+    "group": "ci-${{ ((inputs.tests || '[]') != '[]' || inputs.windows || inputs.linux || inputs.macos || inputs.windows_install) && github.run_id || github.sha }}",
     "cancel-in-progress": false
   },
   "defaults": {
@@ -140,11 +150,11 @@
           }
         }
       ],
-      "if": "${{ (inputs.tests || '[]') == '[]' && !inputs.windows && !inputs.linux }}"
+      "if": "${{ (inputs.tests || '[]') == '[]' && !inputs.windows && !inputs.linux && !inputs.macos && !inputs.windows_install }}"
     },
     "verdict": {
       "needs": "part",
-      "if": "${{ !cancelled() && (inputs.tests || '[]') == '[]' && !inputs.windows && !inputs.linux }}",
+      "if": "${{ !cancelled() && (inputs.tests || '[]') == '[]' && !inputs.windows && !inputs.linux && !inputs.macos && !inputs.windows_install }}",
       "runs-on": "ubuntu-24.04",
       "timeout-minutes": 30,
       "steps": [
@@ -192,7 +202,7 @@
     },
     "chosen": {
       "name": "${{ matrix.tests }}",
-      "if": "${{ (inputs.tests || '[]') != '[]' }}",
+      "if": "${{ (inputs.tests || '[]') != '[]' && !inputs.windows }}",
       "runs-on": "ubuntu-24.04",
       "timeout-minutes": 240,
       "strategy": {
@@ -258,7 +268,7 @@
           "env": {
             "TESTS": "${{ matrix.tests }}"
           },
-          "run": "set -euo pipefail\nread -ra words <<< \"$TESTS\"\nsettings=()\nwhile [[ \"${words[0]:-}\" =~ ^[A-Z][A-Z0-9_]*= ]]; do settings+=(\"${words[0]}\"); words=(\"${words[@]:1}\"); done\nstatus=0\nif [[ \"${words[0]:-}\" == ci ]]; then\n  cargo xtask \"${words[@]}\" 2>&1 | tee \"$RUNNER_TEMP/output.log\"\n  exit\nfi\nenv \"${settings[@]}\" cargo test --locked --no-fail-fast \"${words[@]}\" 2>&1 | tee \"$RUNNER_TEMP/output.log\" || status=$?\n# A misspelled name runs nothing, and Cargo calls that a success.\nran=\"$(awk '/^test result:/ { sum += $4 + $6 } END { print sum + 0 }' \"$RUNNER_TEMP/output.log\")\"\necho \"$ran tests ran; cargo ended with $status\" | tee -a \"$GITHUB_STEP_SUMMARY\"\n(( ran > 0 )) || { echo 'no test ran' >&2; exit 1; }\nexit \"$status\"\n"
+          "run": "\"$RUNNER_TEMP/ci-setup/.github/run-tests.sh\""
         },
         {
           "name": "Keep the output",
@@ -295,9 +305,83 @@
         }
       ]
     },
+    "windows-tests": {
+      "name": "Windows: ${{ matrix.tests }}",
+      "if": "${{ inputs.windows && (inputs.tests || '[]') != '[]' }}",
+      "runs-on": "windows-2025",
+      "timeout-minutes": 240,
+      "strategy": {
+        "fail-fast": false,
+        "matrix": {
+          "tests": "${{ fromJSON(inputs.tests || '[]') }}"
+        }
+      },
+      "steps": [
+        {
+          "name": "Keep line endings and long paths",
+          "run": "git config --global core.autocrlf false\ngit config --global core.longpaths true\n"
+        },
+        {
+          "name": "Check out the commit under test",
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "ref": "${{ inputs.commit || github.sha }}",
+            "persist-credentials": false
+          }
+        },
+        {
+          "name": "Check out the setup of this workflow",
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "path": "ci-setup",
+            "sparse-checkout": ".github",
+            "persist-credentials": false
+          }
+        },
+        {
+          "name": "Move the setup out of the checkout",
+          "run": "mv ci-setup \"$RUNNER_TEMP/ci-setup\"\n"
+        },
+        {
+          "name": "Prepare the machine",
+          "shell": "pwsh",
+          "run": "& \"$env:RUNNER_TEMP/ci-setup/.github/windows/setup.ps1\""
+        },
+        {
+          "name": "Fetch the toolchain and locked dependencies",
+          "run": "set -euo pipefail\nrustup toolchain install\ncargo fetch --locked\n"
+        },
+        {
+          "name": "Build what the tests start",
+          "if": "${{ inputs.build }}",
+          "env": {
+            "BUILD": "${{ inputs.build }}"
+          },
+          "run": "set -euo pipefail\nread -ra arguments <<< \"$BUILD\"\ncargo build --locked \"${arguments[@]}\"\n"
+        },
+        {
+          "name": "Run the named tests",
+          "env": {
+            "TESTS": "${{ matrix.tests }}"
+          },
+          "run": "\"$RUNNER_TEMP/ci-setup/.github/run-tests.sh\""
+        },
+        {
+          "name": "Keep the output",
+          "if": "always()",
+          "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+          "with": {
+            "name": "output-${{ strategy.job-index }}",
+            "path": "${{ runner.temp }}/output.log",
+            "if-no-files-found": "warn",
+            "retention-days": 7
+          }
+        }
+      ]
+    },
     "windows-walk": {
       "name": "Windows: first use (${{ matrix.profile }})",
-      "if": "${{ inputs.windows }}",
+      "if": "${{ inputs.windows && (inputs.tests || '[]') == '[]' }}",
       "runs-on": "windows-2025",
       "timeout-minutes": 120,
       "strategy": {
@@ -394,6 +478,107 @@
         {
           "name": "Walk through the first use",
           "run": "\"$RUNNER_TEMP/ci-setup/.github/linux/walk.sh\" target/release\n"
+        }
+      ]
+    },
+    "macos-system-install": {
+      "name": "macOS: system install",
+      "if": "${{ inputs.macos }}",
+      "runs-on": "macos-15",
+      "timeout-minutes": 150,
+      "steps": [
+        {
+          "name": "Check out the commit under test",
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "ref": "${{ inputs.commit || github.sha }}",
+            "persist-credentials": false
+          }
+        },
+        {
+          "name": "Fetch the toolchain and locked dependencies",
+          "run": "set -euo pipefail\nrustup toolchain install\ncargo fetch --locked\n"
+        },
+        {
+          "name": "Install the services, attack them, upgrade and remove them",
+          "env": {
+            "RTK_PROVE_ON_THIS_MAC": "1"
+          },
+          "run": "cargo test --locked -p rtk-e2e --test system_install_macos"
+        },
+        {
+          "name": "Keep the proof",
+          "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+          "with": {
+            "name": "system-install-proof-macos",
+            "path": "target/system-install-proof-macos.json",
+            "if-no-files-found": "error",
+            "retention-days": 30
+          }
+        }
+      ]
+    },
+    "windows-system-install": {
+      "name": "Windows: system install",
+      "if": "${{ inputs.windows_install }}",
+      "runs-on": "windows-2025",
+      "timeout-minutes": 150,
+      "steps": [
+        {
+          "name": "Keep line endings and long paths",
+          "run": "git config --global core.autocrlf false\ngit config --global core.longpaths true\n"
+        },
+        {
+          "name": "Check out the commit under test",
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "ref": "${{ inputs.commit || github.sha }}",
+            "persist-credentials": false
+          }
+        },
+        {
+          "name": "Check out the setup of this workflow",
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "path": "ci-setup",
+            "sparse-checkout": ".github",
+            "persist-credentials": false
+          }
+        },
+        {
+          "name": "Move the setup out of the checkout",
+          "run": "mv ci-setup \"$RUNNER_TEMP/ci-setup\"\n"
+        },
+        {
+          "name": "Prepare the machine",
+          "shell": "pwsh",
+          "run": "& \"$env:RUNNER_TEMP/ci-setup/.github/windows/setup.ps1\""
+        },
+        {
+          "name": "Fetch the toolchain and locked dependencies",
+          "run": "set -euo pipefail\nrustup toolchain install\ncargo fetch --locked\n"
+        },
+        {
+          "name": "Try the pipes and the protected key",
+          "run": "cargo test --locked -p rtk-ipc -p rtk-crypto --lib --test local --test keystore"
+        },
+        {
+          "name": "Install the services, attack them, upgrade and remove them",
+          "if": "${{ !cancelled() }}",
+          "env": {
+            "RTK_PROVE_ON_THIS_COMPUTER": "1"
+          },
+          "run": "cargo test --locked -p rtk-e2e --test system_install_windows"
+        },
+        {
+          "name": "Keep the proof",
+          "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+          "with": {
+            "name": "system-install-proof-windows",
+            "path": "target/system-install-proof-windows.json",
+            "if-no-files-found": "error",
+            "retention-days": 30
+          }
         }
       ]
     }

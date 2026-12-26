@@ -348,6 +348,11 @@ pub struct CallConfig {
     pub bind_ip: Option<std::net::IpAddr>,
     pub measured_downlink_bps: Option<u64>,
     pub component_directory: Option<PathBuf>,
+    /// The file with the access to a forwarder that somebody else runs, as its operator's
+    /// `rtk-forwarder grant` printed it. Calls started here are forwarded there, and not by a
+    /// process of this daemon at `bind_ip`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forwarder_access: Option<PathBuf>,
 }
 impl CallConfig {
     fn validate(&self) -> Result<()> {
@@ -357,10 +362,10 @@ impl CallConfig {
             || self
                 .measured_downlink_bps
                 .is_some_and(|b| b < CALL_STREAM_BPS)
-            || self
-                .component_directory
-                .as_ref()
-                .is_some_and(|p| !p.is_absolute())
+            || [&self.component_directory, &self.forwarder_access]
+                .into_iter()
+                .flatten()
+                .any(|path| !path.is_absolute())
         {
             return Err(Error::malformed("call network provisioning"));
         }
@@ -406,7 +411,7 @@ pub struct AgentConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_drop: Option<PathBuf>,
 }
-fn confined() -> bool {
+pub(crate) fn confined() -> bool {
     true
 }
 fn run_limit() -> DurationMs {
@@ -432,13 +437,35 @@ mod duration_text {
             .map_err(|_| serde::de::Error::custom("duration"))
     }
 }
+pub(crate) fn check_agent_directory(path: &Path) -> Result<()> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err(Error::malformed("agent directory"));
+    }
+    Ok(())
+}
+pub(crate) fn check_pass_environment(names: &[String]) -> Result<()> {
+    if names.len() > 64
+        || names.iter().any(|name| {
+            name.len() > 64
+                || name.starts_with("RTK_")
+                || !name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                || name.bytes().next().is_none_or(|byte| byte.is_ascii_digit())
+        })
+    {
+        return Err(Error::malformed("agent pass_environment"));
+    }
+    Ok(())
+}
 impl AgentConfig {
     fn validate(&self) -> Result<()> {
         if self.wake_tier == WakeTier::G {
             return Err(Error::malformed("tier G is not an agent's adapter"));
-        }
-        if self.wake_tier == WakeTier::D && self.command.is_none() {
-            return Err(Error::malformed("tier D needs a command"));
         }
         if self.wake_tier == WakeTier::F && self.file_drop.is_none() {
             return Err(Error::malformed("tier F needs a file_drop directory"));
@@ -447,31 +474,14 @@ impl AgentConfig {
             return Err(Error::malformed("an agent command needs a workspace"));
         }
         for path in [&self.workspace, &self.file_drop].into_iter().flatten() {
-            if !path.is_absolute()
-                || path
-                    .components()
-                    .any(|part| matches!(part, std::path::Component::ParentDir))
-            {
-                return Err(Error::malformed("agent directory"));
-            }
+            check_agent_directory(path)?;
         }
         if !(DurationMs::from_secs(1)..=DurationMs::from_hours(24)).contains(&self.run_limit)
             || self.wake_window > DurationMs::from_hours(1)
         {
             return Err(Error::malformed("agent run_limit or wake_window"));
         }
-        if self.pass_environment.len() > 64
-            || self.pass_environment.iter().any(|name| {
-                name.len() > 64
-                    || name.starts_with("RTK_")
-                    || !name
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-                    || name.bytes().next().is_none_or(|byte| byte.is_ascii_digit())
-            })
-        {
-            return Err(Error::malformed("agent pass_environment"));
-        }
+        check_pass_environment(&self.pass_environment)?;
         // PRD §14.6, §23.3: a tier C member cannot be interrupted.
         let facts = rtk_labels::ConfigFacts {
             tier_c_interrupt: self.wake_tier == WakeTier::C && self.wake == WakeLevel::Interrupt,
@@ -647,6 +657,20 @@ impl DaemonConfig {
     }
     pub fn credentials(&self) -> &BTreeMap<String, SecretHandleId> {
         &self.0.credentials
+    }
+    /// Refuse a tier D agent without a command, where this daemon starts its agents itself. On a
+    /// system install the command is in the operator's own file ([`crate::agent::starter`]).
+    pub fn require_commands(&self) -> Result<()> {
+        if self
+            .0
+            .agent
+            .iter()
+            .chain(self.0.agents.values())
+            .any(|agent| agent.wake_tier == WakeTier::D && agent.command.is_none())
+        {
+            return Err(Error::malformed("tier D needs a command"));
+        }
+        Ok(())
     }
     /// Refuse what an installed service takes from its administrator alone (§17.5): which
     /// custodian it uses, whose releases it trusts, where it listens and what it attaches to. Its

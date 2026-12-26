@@ -281,6 +281,8 @@ const MAX_BACKOFF: Duration = Duration::from_secs(5);
 const MAINTENANCE_TICK: Duration = Duration::from_millis(100);
 /// The longest an idle session goes without looking for work that only time makes due.
 const IDLE_PASS: Duration = Duration::from_secs(1);
+/// How long a session waits before it asks again for reports the broker could not give it.
+const KEPT_RETRY: Duration = Duration::from_secs(5);
 /// Execution-evidence appends awaiting the broker's acknowledgment at once, at most: past it an
 /// append is refused with `overloaded` until acknowledgments arrive (§10.3).
 const EVIDENCE_WINDOW: usize = 64;
@@ -419,6 +421,15 @@ impl BrokerClient {
     /// A receiver of status changes.
     pub fn status(&self) -> watch::Receiver<ClientStatus> {
         self.status.clone()
+    }
+
+    /// The session requests go through now. `None` while there is none, or while the broker's record
+    /// of a space is behind this endpoint's.
+    pub(crate) fn session(&self) -> Option<SessionId> {
+        match &*self.status.borrow() {
+            ClientStatus::Connected { session } => Some(*session),
+            _ => None,
+        }
     }
 
     /// Compare the freshly reopened endpoint against the authenticated broker before allowing
@@ -1446,6 +1457,12 @@ struct Inflight {
     /// Spaces whose reports the broker did not take for now: when to send them again, and the delays
     /// between the tries.
     report_later: BTreeMap<Option<SpaceId>, (tokio::time::Instant, Backoff)>,
+    /// Spaces whose kept reports are to be read next, and the last of them this device has.
+    kept: BTreeMap<SpaceId, u64>,
+    /// The space, and the last report this device had, of each such read under way.
+    kept_reads: BTreeMap<u64, (SpaceId, u64)>,
+    /// Those the broker could not answer now, and when they are asked for again.
+    kept_later: BTreeMap<SpaceId, (tokio::time::Instant, u64)>,
     push: crate::push::Presented,
     /// The spaces this device is leaving, and when it last told their sequencer so.
     leaving: BTreeMap<SpaceId, tokio::time::Instant>,
@@ -1669,6 +1686,16 @@ async fn run_session<T: FrameTransport>(
                 },
             )?);
         }
+        // What recipients reported while this device was away (§6.4, §9.2). The broker keeps it
+        // until the next read says that it is stored here.
+        while inflight.kept_reads.len() < SEND_WINDOW
+            && let Some((space, taken)) = inflight.kept.pop_first()
+        {
+            let corr = session.corr();
+            inflight.kept_reads.insert(corr, (space, taken));
+            let read = rtk_broker::wire::ReportsRead { space, taken };
+            reads.push(Frame::wrap(corr, &read)?);
+        }
         if !reads.is_empty() {
             session.send(reads).await?;
         }
@@ -1753,6 +1780,15 @@ async fn run_session<T: FrameTransport>(
                 maintenance_timer = Box::pin(tokio::time::sleep(MAINTENANCE_TICK));
                 endpoint.run(receive::retry_early).await?;
                 inflight.read_again();
+                let now = tokio::time::Instant::now();
+                let kept = &mut inflight.kept;
+                inflight.kept_later.retain(|space, (due, taken)| {
+                    let wait = *due > now;
+                    if !wait {
+                        kept.insert(*space, *taken);
+                    }
+                    wait
+                });
                 inflight.evidence.retain(|_, waiting| !waiting.is_closed());
                 inflight.control.retain(|_, waiting| !waiting.is_closed());
                 inflight.domains.retain(|_, waiting| !waiting.is_closed());
@@ -2277,6 +2313,16 @@ async fn handle_frame(
             } else {
                 reported(endpoint, keys).await?;
             }
+        } else if let Some((space, taken)) = inflight.kept_reads.remove(&frame.corr) {
+            // A space this device is no member of any more has nothing left for it, and an older
+            // broker keeps nothing.
+            if matches!(
+                outcome,
+                Outcome::Overloaded | Outcome::TargetUnavailable | Outcome::Fenced
+            ) {
+                let due = tokio::time::Instant::now() + KEPT_RETRY;
+                inflight.kept_later.insert(space, (due, taken));
+            }
         } else if let Some(id) = inflight.quorums.remove(&frame.corr) {
             endpoint
                 .run_changed(move |ctx| crate::quorum::refused(ctx, id, outcome))
@@ -2321,6 +2367,8 @@ async fn handle_frame(
         inflight.read_after.remove(&space);
         inflight.catching_up.remove(&space);
         endpoint.read_to_end().insert(space);
+        // By now this device holds every message of its own that a report can be about.
+        inflight.kept.insert(space, 0);
         let again = inflight.again.remove(&space).unwrap_or_default();
         if end.through < held {
             report_regression(endpoint, status, space, held, end.through).await?;
@@ -2341,10 +2389,27 @@ async fn handle_frame(
         }
     } else if frame.is::<Receipts>() {
         let receipts: Receipts = frame.open()?;
-        endpoint.quorum_receipts(&receipts).await?;
-        endpoint
-            .run_changed(move |ctx| crate::activation::receive_receipts(ctx, receipts.receipts))
-            .await?;
+        take_reports(endpoint, receipts, Vec::new()).await?;
+    } else if frame.is::<rtk_broker::wire::KeptReports>() {
+        let page: rtk_broker::wire::KeptReports = frame.open()?;
+        let Some((space, taken)) = inflight.kept_reads.remove(&frame.corr) else {
+            return Ok(None);
+        };
+        let more = !page.reports.is_empty() && page.through > taken;
+        let (mut receipts, mut denials) = (Vec::new(), Vec::new());
+        for report in page.reports {
+            match report {
+                rtk_broker::wire::Report::Receipt(receipt) => receipts.push(receipt),
+                rtk_broker::wire::Report::Denial(denial) if denial.message.space == space => {
+                    denials.push(denial);
+                }
+                rtk_broker::wire::Report::Denial(_) => {}
+            }
+        }
+        take_reports(endpoint, Receipts { receipts }, denials).await?;
+        if more {
+            inflight.kept.insert(space, page.through);
+        }
     } else if frame.is::<rtk_broker::quorum::QuorumState>() {
         let state: rtk_broker::quorum::QuorumState = frame.open()?;
         endpoint
@@ -2352,15 +2417,10 @@ async fn handle_frame(
             .await?;
     } else if frame.is::<Denial>() {
         let denial: Denial = frame.open()?;
-        endpoint
-            .run_changed(move |ctx| {
-                ctx.tx.put(
-                    kind::DENIAL,
-                    &crate::store::seq_key(denial.message.space, denial.message.seq),
-                    &denial.outcome,
-                )
-            })
-            .await?;
+        let none = Receipts {
+            receipts: Vec::new(),
+        };
+        take_reports(endpoint, none, vec![denial]).await?;
     } else if frame.is::<SessionClose>() {
         let close: SessionClose = frame.open()?;
         return Ok(Some(match close.reason {
@@ -2369,6 +2429,27 @@ async fn handle_frame(
         }));
     }
     Ok(None)
+}
+
+/// Take in what recipients reported of this device's messages, as it comes or from what the broker
+/// kept. Taking the same again changes nothing.
+async fn take_reports(endpoint: &Endpoint, receipts: Receipts, denials: Vec<Denial>) -> Result<()> {
+    if receipts.receipts.is_empty() && denials.is_empty() {
+        return Ok(());
+    }
+    endpoint.quorum_receipts(&receipts).await?;
+    endpoint
+        .run_changed(move |ctx| {
+            for denial in denials {
+                ctx.tx.put(
+                    kind::DENIAL,
+                    &crate::store::seq_key(denial.message.space, denial.message.seq),
+                    &denial.outcome,
+                )?;
+            }
+            crate::activation::receive_receipts(ctx, receipts.receipts)
+        })
+        .await
 }
 
 /// The broker's record is older than this endpoint's own state (§4.6, §19). Unless its human took
@@ -2526,6 +2607,7 @@ impl Endpoint {
     }
 
     /// The typed denial a recipient returned for one of this endpoint's messages.
+    /// It carries no signature: that a recipient returned it is the broker's word.
     pub async fn denial(&self, message: rtk_types::MessageRef) -> Result<Option<Outcome>> {
         self.run(move |ctx| denial(ctx.tx, message)).await
     }

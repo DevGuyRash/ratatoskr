@@ -59,6 +59,49 @@ fn manifest_descriptors_are_namespaced_and_default_to_e3() {
     m.operations[0].name = "another.run".parse().unwrap();
     assert!(m.validate().is_err());
 }
+/// PRD §10.2: E2 is a contract of the system that is called. An operation that does not say how long
+/// it keeps a key and where the outcome is looked up is not E2.
+#[test]
+fn an_e2_operation_names_its_retention_and_its_lookup() {
+    let mut m = manifest([]);
+    let operation = |m: &mut Manifest, retention, lookup: Option<&str>| {
+        m.operations[0].effect_class = Some(EffectClass::E2);
+        m.operations[0].external_retention = retention;
+        m.operations[0].outcome_lookup = lookup.map(str::to_owned);
+    };
+    let month = Some(rtk_types::DurationMs::from_days(30));
+    for lookup in [
+        "https://sink.example/outcome/",
+        "https://sink.example:8443/outcome?key=",
+    ] {
+        operation(&mut m, month, Some(lookup));
+        m.validate().unwrap();
+    }
+    for lookup in [
+        None,
+        Some("http://sink.example/outcome/"),
+        Some("https://sink.example"),
+        Some("https://sink.example/outcome#"),
+        Some("https://user@sink.example/outcome/"),
+        Some(""),
+    ] {
+        operation(&mut m, month, lookup);
+        assert!(m.validate().is_err(), "{lookup:?}");
+    }
+    let lookup = Some("https://sink.example/outcome/");
+    operation(&mut m, None, lookup);
+    assert!(m.validate().is_err(), "no retention");
+    // At-least-once is a stance of E3, and only E2 looks anything up.
+    operation(&mut m, month, lookup);
+    m.operations[0].duplicate_tolerant = true;
+    m.operations[0].completion = [200].into();
+    m.operations[0].e3_stance = rtk_types::E3Stance::AtLeastOnce;
+    assert!(m.validate().is_err(), "E2 at-least-once");
+    m.operations[0].e3_stance = rtk_types::E3Stance::AtMostOnce;
+    m.validate().unwrap();
+    m.operations[0].effect_class = None;
+    assert!(m.validate().is_err(), "a lookup without E2");
+}
 #[test]
 fn broker_cannot_declare_plaintext_and_egress_is_explicit() {
     let mut m = manifest([Capability::Plaintext]);

@@ -832,6 +832,187 @@ fn sdk_refusals_and_secret_handle_projection_survive_the_boundary() {
     drop(bob);
 }
 
+/// PRD §8.4: an app reads ahead without spending a view, takes it once, and shares the count with the
+/// person's other device through the broker.
+/// The broker's count of the views of `message`, which `principal`'s devices take between them (§8.4).
+fn counts_views(
+    pki: &common::Pki,
+    broker: &common::SqliteBroker,
+    message: rtk_types::MessageRef,
+    principal: rtk_types::PrincipalId,
+    class: &rtk_proto::HeaderBurnClass,
+) {
+    use rtk_broker::read_claim::{READ_CLAIM, ReadClaimGrant, ReadClaimRequest};
+    use rtk_proto::Signed;
+    use rtk_retention::{copy::ReadClaims, integrity::DeviceAuthority};
+    let signer = pki.broker.clone();
+    let count = std::sync::Mutex::new(ReadClaims::new(message, principal, class).unwrap());
+    broker.answer(
+        READ_CLAIM,
+        Box::new(move |device, key, frame| {
+            let asked: Signed<ReadClaimRequest> = rtk_codec::from_slice(&frame.body).unwrap();
+            let receipt = asked.verify(&key).unwrap().receipt.clone();
+            let mut count = count.lock().unwrap();
+            count.recover_unconfirmed();
+            count.claim(device).map_err(|error| error.outcome())?;
+            let prior = count.clone();
+            let devices = [(device, DeviceAuthority { principal, key })].into();
+            count.record_attempt(&receipt, &devices).unwrap();
+            let grant = Signed::sign(ReadClaimGrant { prior, receipt }, &signer).unwrap();
+            Ok(rtk_codec::to_vec(&grant).unwrap())
+        }),
+    );
+}
+
+#[test]
+fn an_embedded_app_takes_each_view_once_across_a_persons_devices() {
+    use common::{Member, WAIT, eventually, introduce};
+    use rtk_proto::{HeaderBurnClass, Payload, TextPayload};
+    use rtk_sdk::{BrokerClient, Compose};
+    use rtk_types::{BurnClass, BurnTrigger, MessageRef};
+    let rt = runtime();
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let once = HeaderBurnClass {
+        triggers: BurnClass::new([BurnTrigger::ViewOnce]),
+        hide_until_floor: false,
+    };
+    let (alice, mut bob, phone, a, [alone, lost, copied], shared) = rt.block_on(async {
+        let alice = Member::enroll(&pki, 880, PrincipalKind::Human).await;
+        let mut bob = Member::enroll(&pki, 881, PrincipalKind::Human).await;
+        introduce(&alice, &bob).await;
+        let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+        let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+        a.connected(WAIT).await.unwrap();
+        b.connected(WAIT).await.unwrap();
+        let space = common::direct_space(&pki, &alice, &a, &bob).await;
+        let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+        let send = async |text: &str| -> MessageRef {
+            let mut compose = Compose::new(
+                space,
+                thread,
+                Payload::Text(TextPayload {
+                    text: text.into(),
+                    supersedes: None,
+                }),
+            );
+            compose.burn = Some(once.clone());
+            let id = alice.endpoint.send(compose).await.unwrap();
+            a.wait_accepted(id, WAIT).await.unwrap();
+            alice.endpoint.sent_ref(id).await.unwrap()
+        };
+        let alone = [
+            send("for one device").await,
+            send("lost in a crash").await,
+            send("in a copy").await,
+        ];
+        for message in alone {
+            eventually(&bob.endpoint, || async {
+                bob.endpoint.inbox_entry(message).await.unwrap().is_some()
+            })
+            .await;
+        }
+        let phone = bob.link_device(&pki, 882).await;
+        introduce(&alice, &phone).await;
+        let c = BrokerClient::start(phone.endpoint.clone(), broker.connector());
+        c.connected(WAIT).await.unwrap();
+        common::join(&pki, &alice, &a, &phone, space).await;
+        let shared = send("for one of two devices").await;
+        counts_views(&pki, &broker, shared, bob.principal, &once);
+        for endpoint in [&bob.endpoint, &phone.endpoint] {
+            eventually(endpoint, || async {
+                endpoint.inbox_entry(shared).await.unwrap().is_some()
+            })
+            .await;
+        }
+        b.close().await;
+        c.close().await;
+        (alice, bob, phone, a, alone, shared)
+    });
+    let open = |member: &Member| {
+        let config = prepare_existing(member.endpoint.clone()).unwrap();
+        let client = success(rtk_client_create(config));
+        success(rtk_free(config));
+        client
+    };
+    let receive = |message: MessageRef| json!({"op":"receive", "message":message});
+    let take = |message: MessageRef| json!({"op":"take-view", "message":message});
+    let waiting = json!({"state":"awaiting-view"});
+
+    let client = open(&bob);
+    for _ in 0..2 {
+        assert_eq!(value(client, receive(alone)), waiting);
+    }
+    let view = value(client, take(alone));
+    assert_eq!(view["payload"]["text"]["text"], "for one device");
+    for again in [receive(alone), take(alone)] {
+        assert_eq!(outcome(&call(client, again)), "view-consumed-unconfirmed");
+    }
+    assert!(value(client, json!({"op":"acknowledge", "message":alone})).is_null());
+    for again in [receive(alone), take(alone)] {
+        let gone = call(client, again);
+        assert_ne!(gone.code, 0);
+        assert_eq!(gone.value, 0);
+    }
+
+    // A second app opens the store while the first has a view it did not acknowledge: to the store
+    // that is the start after a crash. Neither shows that view again, nor one the other took.
+    let shown = |client, message| value(client, take(message))["payload"]["text"]["text"].clone();
+    assert_eq!(shown(client, lost), "lost in a crash");
+    let before = bob.snapshot();
+    rt.block_on(bob.reopen(&pki));
+    let second = open(&bob);
+    assert_eq!(value(client, receive(copied)), waiting);
+    assert_eq!(shown(second, copied), "in a copy");
+    for app in [client, second] {
+        for message in [lost, copied] {
+            for again in [receive(message), take(message)] {
+                assert_eq!(outcome(&call(app, again)), "view-consumed-unconfirmed");
+            }
+        }
+    }
+    success(rtk_free(client));
+    let client = second;
+
+    // The count is the broker's: without a connection nothing is shown and nothing is spent.
+    assert_eq!(outcome(&call(client, take(shared))), "target-unavailable");
+    assert_eq!(value(client, receive(shared)), waiting);
+    let other = open(&phone);
+    connect(client, broker.connector()).unwrap();
+    connect(other, broker.connector()).unwrap();
+    // Until the connection stands, and as the header says, the same view is asked for again.
+    let answered = |client| {
+        let until = Instant::now() + common::WAIT;
+        loop {
+            let result = call(client, take(shared));
+            if !["target-unavailable", "timed-out"].contains(&outcome(&result)) {
+                return result;
+            }
+            assert!(Instant::now() < until, "{}", outcome(&result));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let view = read(success(answered(client)));
+    assert_eq!(view["payload"]["text"]["text"], "for one of two devices");
+    assert_eq!(outcome(&answered(other)), "target-burned");
+    assert_eq!(
+        outcome(&call(client, take(shared))),
+        "view-consumed-unconfirmed"
+    );
+    success(rtk_free(client));
+    success(rtk_free(other));
+
+    // A copy of the store from before the view cannot know of it, so it gives the content up.
+    rt.block_on(bob.restore(&pki, &before));
+    let restored = open(&bob);
+    let gone = call(restored, take(copied));
+    assert_ne!(gone.code, 0);
+    assert_eq!(gone.value, 0);
+    success(rtk_free(restored));
+    rt.block_on(a.close());
+    drop((alice, bob, phone));
+}
+
 #[test]
 fn panicking_host_destructors_cannot_unwind_into_c_even_with_a_panicking_payload() {
     use rtk_crypto::rand_core::{CryptoRng, RngCore};

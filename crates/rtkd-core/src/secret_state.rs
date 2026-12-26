@@ -86,7 +86,7 @@ pub(crate) struct Record {
     pub held: bool,
     /// The exchange its activation started, until the secret is installed or the exchange is known
     /// to have created none (§10.6).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exchanging: Option<Exchanging>,
 }
 
@@ -244,7 +244,7 @@ fn load_from<T: Serialize + for<'de> Deserialize<'de>>(
         },
     )
     .map(Some)
-    .map_err(|_| Error::malformed("secret policy authority"))
+    .map_err(Error::unreadable("secret policy authority"))
 }
 pub(crate) fn save(state: &Path, record: &Record) -> Result<()> {
     save_in(state, RECORDS, record.policy.handle, record)

@@ -69,7 +69,33 @@ Further local agents have the same table under `[agents.<name>]`, with the name 
 
 With `confined = true` the command runs in the platform's sandbox: it sees `/usr`, its workspace and the local API, and has no other network. Where the host cannot build the sandbox the agent is not started. An agent that needs its provider's network, such as `claude -p` or `codex exec`, runs with `confined = false`. Ratatoskr then controls none of its tools, and its enforcement class is X0.
 
-The Linux system install starts no agent: its API answers your account alone, and the agent would run under the service's. Use a user install for that. Hooks and file drop work with both.
+### On a Linux system install
+
+The installed service runs under an account of its own and starts nothing in yours. A small program in your session does it: `rtkd agent-starter`, run by the user unit that the installation brings. Say to the service which agents a wake may start, and to your own session what is started for them:
+
+1. Add the agent to the service's configuration with `rtk --service endpoint config get` and `config set`, with no `command` and no `workspace`, and have an administrator restart it with `systemctl restart rtkd-run`:
+
+   ```toml
+   [agents.bob]            # or [agent] for the service's own agent
+   wake_tier = "D"
+   wake = "normal"
+   ```
+
+2. Write what is started to `~/.config/ratatoskr/agents.toml`. It is read at every start of an agent, so a change needs no restart:
+
+   ```toml
+   [agents.bob]
+   command = ["/usr/bin/claude", "-p"]
+   workspace = "/home/me/agent"
+   confined = false                    # as above; the default is true
+   pass_environment = ["CODEX_HOME"]   # further variables of your session
+   ```
+
+3. `systemctl --user enable --now rtkd-starter`
+
+The service never names a program, and a `command` in its configuration starts nothing. Until your session is there, wakes wait in the inbox and `rtk --service endpoint adapter status` says so. An agent ends with your session. To have agents woken while you are not logged in, an administrator runs `loginctl enable-linger` for your account. After you point `agents.toml` at another program because one failed to start, the next try can take up to five minutes. An agent started this way counts as X0, also when it is confined: that it is confined is only your account's word to the service. A confined agent's workspace must not hold `~/.config/ratatoskr`, and it finds `rtk` where the `PATH` of your session has it.
+
+Hooks and file drop work with both kinds of install.
 
 `rtk adapter status` shows each agent's wake tier, classes, current state, last run and file drop. Tier C is `capability-absent`: no harness configuration has a signed release record.
 
@@ -236,4 +262,4 @@ Use `rtk reminder set --args '{"at":1893456000000,"note":"check the handoff"}'` 
 
 State watches emit each validated SSE response immediately. `--timeout-seconds` bounds connection setup and idle reads; it does not bound the entire watch lifetime. The CLI emits any terminal transport error after the responses already received and retains the canonical exit code. MCP stdio streams send standard `notifications/progress` messages when the caller supplies `_meta.progressToken`, and return a bounded batch of observed responses plus the terminal typed outcome when their 60-second call budget expires.
 
-Secret values and stdin bearer lines are read through an owned file descriptor, using preallocated zeroizing storage. Values go directly to the trusted custodian socket, after both the plan-socket and peer-UID checks. A custodian refusal replaces the metadata-plan result with its exact outcome; an import needing a re-signed policy remains `imported, pending-activation`. Generated send idempotency keys are printed on stderr before the local exchange so an unknown outcome can be retried with the same key (PRD §4.10).
+Secret values and stdin bearer lines are read through an owned file descriptor, using preallocated zeroizing storage. Values go directly to the trusted custodian socket, after both the plan-socket and peer-UID checks. A custodian refusal replaces the metadata-plan result with its exact outcome. Generated send idempotency keys are printed on stderr before the local exchange so an unknown outcome can be retried with the same key (PRD §4.10).

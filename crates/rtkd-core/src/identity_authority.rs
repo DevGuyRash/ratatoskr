@@ -67,6 +67,14 @@ pub(crate) async fn adopt(runtime: &EndpointRuntime) -> Result<()> {
     if state.join("remote-broker.rce").try_exists()? {
         return Ok(());
     }
+    // An installation's further agents are in the org of its first one, which alone holds the root.
+    let root = runtime
+        .identity_keys()?
+        .signing_key(crate::endpoint::ROOT_KEY)
+        .map_err(domain)?;
+    if root.is_none() {
+        return Ok(());
+    }
     open(runtime, &state).await.map(|_| ())
 }
 

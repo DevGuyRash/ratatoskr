@@ -852,6 +852,7 @@ impl Endpoint {
             let alone = stranded(ctx, &record)?;
             crate::outbox::cancel_space_sends(ctx, space)?;
             record.state = SpaceState::Removed;
+            crate::removal::forget(ctx.tx, space)?;
             crate::links::left(ctx, space)?;
             space::store(ctx.tx, &record)?;
             ctx.tx.delete(FLOW, space.as_bytes())?;

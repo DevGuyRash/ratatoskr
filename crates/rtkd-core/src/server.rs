@@ -19,10 +19,16 @@ use std::{
 use zeroize::Zeroizing;
 
 mod copies;
+mod journals;
 pub mod peering;
+mod resume;
 pub mod upkeep;
 
-pub use copies::{Restored, Standing, WAY_BACK, back_up, hold_operator, require_original, restore};
+pub use copies::{
+    GOES_ON, Restored, Standing, WAY_BACK, back_up, hold_operator, require_original, restore,
+};
+pub use journals::copy_heads;
+pub use resume::{Resumed, resume};
 
 /// What the broker pins of the organization.
 const TRUST: &str = "trust.rce";
@@ -68,6 +74,10 @@ pub struct Setup {
     /// Addresses members use instead of what the host name resolves to; needed for private ones.
     pub addresses: Vec<IpAddr>,
     pub certificate: Certificate,
+    /// A file with the `[journal.object_store]` tables of a broker's configuration, for a server
+    /// whose journals are not to be lost with its disk (§19). Chosen here for good: journals do not
+    /// move between stores.
+    pub journals: Option<PathBuf>,
     /// Who runs this server, under which law and on whose infrastructure: the statement every
     /// member can read (§3.8).
     pub operator: String,
@@ -142,6 +152,8 @@ pub async fn initialize(setup: &Setup) -> Result<Connection> {
             ));
         }
     }
+    // Before anything is made, because what is wrong with it is easily put right now.
+    let journals = journals::Journals::read(setup.journals.as_deref())?;
     for directory in [&layout.root, &layout.broker()] {
         rtk_ipc::ensure_secure_socket_dir(directory)?;
     }
@@ -166,7 +178,8 @@ pub async fn initialize(setup: &Setup) -> Result<Connection> {
     };
     let text = connection.to_toml().map_err(domain)?;
     crate::connection::replace(&broker, TRUST, &rtk_codec::to_vec(&anchor).map_err(domain)?)?;
-    let configuration = configuration(setup, &broker, &tls)?;
+    journals.store(&broker)?;
+    let configuration = configuration(setup, &broker, &tls, &journals)?;
     crate::connection::replace(&broker, "broker.toml", configuration.as_bytes())?;
     enter_operator(&layout, &runtime).await?;
     drop(runtime);
@@ -240,14 +253,33 @@ fn namespace(
 /// real stores and journals on a loopback port nobody knows: a configuration that cannot serve
 /// fails here, before anyone is invited.
 async fn enter_operator(layout: &Layout, runtime: &EndpointRuntime) -> Result<()> {
-    let mut config =
-        rtk_broker::BrokerConfig::load(&layout.broker_configuration()).map_err(domain)?;
-    let scratch = tempfile::tempdir_in(layout.broker())?;
+    let (mut config, scratch) = scratch_configuration(layout)?;
     let entry = rtk_sdk::local_broker::endpoint_entry(runtime.endpoint())
         .await
         .map_err(domain)?;
     let file = scratch.path().join("operator.rce");
     std::fs::write(&file, rtk_codec::to_vec(&entry).map_err(domain)?)?;
+    config.state.bootstrap_kt = vec![file];
+    let launched = rtk_broker::launch(&config, false)
+        .await
+        .map_err(|error| journals::explained("the new broker does not start", &error))?;
+    let serves = launched.mode() == rtk_broker::ServingMode::Serving && launched.report.kt_complete;
+    launched.shutdown().await;
+    if !serves {
+        return Err(Error::refused(
+            Outcome::JournalUnavailable,
+            "the place for the journals holds something this server did not write, such as another server's journals: name an empty prefix of the bucket",
+        ));
+    }
+    Ok(())
+}
+
+/// The broker's configuration for one start that only this process sees: on a loopback port, with a
+/// certificate of its own in the directory returned.
+fn scratch_configuration(layout: &Layout) -> Result<(rtk_broker::BrokerConfig, tempfile::TempDir)> {
+    let mut config =
+        rtk_broker::BrokerConfig::load(&layout.broker_configuration()).map_err(domain)?;
+    let scratch = tempfile::tempdir_in(layout.broker())?;
     let generated = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()])
         .map_err(|_| Error::refused(Outcome::Failed, "loopback certificate"))?;
     config.server.tls_cert = scratch.path().join("cert.pem");
@@ -259,16 +291,8 @@ async fn enter_operator(layout: &Layout, runtime: &EndpointRuntime) -> Result<()
     )?;
     config.server.listen = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
     config.acme = None;
-    config.state.bootstrap_kt = vec![file];
-    rtk_broker::launch(&config, false)
-        .await
-        .map_err(|error| {
-            tracing::error!(%error, "the new broker does not start");
-            domain(error)
-        })?
-        .shutdown()
-        .await;
-    Ok(())
+    config.federation = None;
+    Ok((config, scratch))
 }
 
 fn private(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -430,17 +454,23 @@ fn issue_as(
         .signed_by(&leaf_key, &rcgen::Issuer::new(params, key))
         .map_err(failed)?;
     // The key first: a broker that starts between the two refuses the pair instead of serving it.
-    let key_file = broker.join("tls-key.pem");
-    let fresh = broker.join("tls-key.pem.new");
-    let _ = std::fs::remove_file(&fresh);
-    private(&fresh, Zeroizing::new(leaf_key.serialize_pem()).as_bytes())?;
-    std::fs::rename(&fresh, &key_file)?;
+    journals::replace_private(
+        broker,
+        "tls-key.pem",
+        Zeroizing::new(leaf_key.serialize_pem()).as_bytes(),
+    )?;
     crate::connection::replace(broker, "tls.pem", issued.pem().as_bytes())?;
     Ok(root)
 }
 
-fn configuration(setup: &Setup, broker: &Path, tls: &Tls) -> Result<String> {
+fn configuration(
+    setup: &Setup,
+    broker: &Path,
+    tls: &Tls,
+    journals: &journals::Journals,
+) -> Result<String> {
     let undeclared = UNDECLARED;
+    let (journals, backups) = journals.configuration()?;
     let text = format!(
         "# The broker of this server. `rtkd server init` wrote it; edit it freely, then run\n\
          # `rtkd server check` and restart. It never holds a secret, only the files that do.\n\
@@ -450,8 +480,7 @@ fn configuration(setup: &Setup, broker: &Path, tls: &Tls) -> Result<String> {
          # host-confidential. `rtkd server witnesses` changes that.\n\
          member_operated_log = true\n\
          \n[store]\nbackend = \"sqlite\"\npath = \"primary.db\"\n\
-         \n[journal.authority]\nbackend = \"sqlite\"\npath = \"authority.db\"\n\
-         \n[journal.evidence]\nbackend = \"sqlite\"\npath = \"evidence.db\"\n\
+         \n{journals}\
          \n[trust]\nanchors = [\"trust.rce\"]\n\
          \n# What every member can read about who runs this server. Declare your own practice.\n\
          [operator]\noperator = {operator}\njurisdiction = {jurisdiction}\n\
@@ -460,7 +489,7 @@ fn configuration(setup: &Setup, broker: &Path, tls: &Tls) -> Result<String> {
          link_webhook_log_retention = \"{undeclared}\"\njoin_request_retention = \"{undeclared}\"\n\
          call_metadata_retention = \"{undeclared}\"\nat_rest_encryption = \"{undeclared}\"\n\
          legal_demand_policy = \"{undeclared}\"\ntransparency_report_cadence = \"{undeclared}\"\n\
-         roles = [\"enrollment-service\"]\n\
+         roles = [\"enrollment-service\"]\n{backups}\
          \n[operator.independence]\ncontrolling_entity = {operator}\nadministrators = [{operator}]\n\
          hosting_account = {infrastructure}\nstate_backend = {infrastructure}\ninfrastructure = [{infrastructure}]\n{acme}",
         listen = setup.listen,

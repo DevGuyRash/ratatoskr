@@ -77,9 +77,28 @@ pub enum Step {
         from: PathBuf,
         #[arg(long)]
         dir: PathBuf,
-        /// The latest `witnessed` directory of the lost server, when it had witnesses.
+        /// The latest copy that `rtkd server heads` made of the lost server's witnessed heads.
         #[arg(long)]
         witnessed: Option<PathBuf>,
+    },
+    /// Copy what the witnesses signed last to a directory on another disk, in place of the copy that
+    /// is there. After the disk is lost only this shows that nothing is missing, so run it often.
+    Heads {
+        #[arg(long)]
+        dir: PathBuf,
+        /// A directory for this alone.
+        #[arg(long)]
+        to: PathBuf,
+    },
+    /// Go on from a restored backup, after the server's disk was lost. That takes journals in an
+    /// object store, which the broker first shows to be complete.
+    Resume {
+        #[arg(long)]
+        dir: PathBuf,
+        /// The original server is gone and never runs again. Two of them would act for one
+        /// organization, and nothing can tell from here whether the other one still runs.
+        #[arg(long)]
+        original_is_gone: bool,
     },
     /// Write the connection file of the broker inside one person's own installation (`rtk up`),
     /// for another program on the same machine, such as a gateway. It works nowhere else.
@@ -151,6 +170,11 @@ pub struct InitArgs {
     /// address; repeatable.
     #[arg(long = "member-address", value_name = "IP")]
     member_addresses: Vec<IpAddr>,
+    /// Keep the journals in an object store, so that the server can come back after its disk is
+    /// lost: a file with the [journal.object_store] tables, which name the file with the store's
+    /// credential. This can't be changed later.
+    #[arg(long, value_name = "FILE")]
+    journals: Option<PathBuf>,
     /// Who runs the server. Every member can read this and the next two.
     #[arg(long)]
     operator: String,
@@ -222,6 +246,7 @@ impl InitArgs {
                 .unwrap_or_else(|| SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port))),
             addresses: self.member_addresses,
             certificate,
+            journals: self.journals,
             operator: self.operator,
             jurisdiction: self.jurisdiction,
             infrastructure: self.infrastructure,
@@ -254,6 +279,18 @@ pub async fn run(step: Step) -> Result<()> {
             dir,
             witnessed,
         } => restore(&from, &dir, witnessed.as_deref()),
+        Step::Heads { dir, to } => {
+            server::copy_heads(&Layout::new(&dir)?, &to)?;
+            println!(
+                "Copied what the witnesses signed last to {}. It is public, and it is of use only while it is kept apart from the server's disk.",
+                to.display()
+            );
+            Ok(())
+        }
+        Step::Resume {
+            dir,
+            original_is_gone,
+        } => resume(&dir, original_is_gone).await,
         Step::LocalConnection { state_dir, out } => local_connection(&state_dir, &out),
     }
 }
@@ -270,16 +307,35 @@ async fn init(setup: Setup) -> Result<()> {
             "ACME: the broker orders its certificate when it first runs, which has not happened yet"
         }
     };
+    let (journals, lost) = match layout.journal_store()? {
+        Some(store) => (
+            format!("in the object store at {store}"),
+            format!(
+                "If the disk is lost, the server can come back from four things. Keep all of them away from it: the journals in the object store, two or more independent witnesses (rtkd server witnesses), a backup (rtkd server backup) made after those were added, and what they signed last (rtkd server heads --dir {}), copied often. The store holds no messages: those since the last backup are lost with the disk, so back up often. {} is a copy of the store's credential: remove the file you made it from.",
+                setup.directory.display(),
+                layout.broker().join("object-store.credentials").display(),
+            ),
+        ),
+        None => (
+            "on this disk: if it is lost, the server is".into(),
+            "This server belongs to this disk and this machine.".into(),
+        ),
+    };
     println!(
         "The server for {domain} is set up in {dir}.\n\
-         \n  Organization  {org}\n  Broker        {address}\n  Certificate   {certificate}\n  Connection    {connection}\n  Fingerprint   {fingerprint}\n\
+         \n  Organization  {org}\n  Broker        {address}\n  Certificate   {certificate}\n  Journals      {journals}\n  Connection    {connection}\n  Fingerprint   {fingerprint}\n\
          \nNot done: nothing runs yet, nobody is invited, and no independent witness watches the transparency log, so spaces here are sealed and never host-confidential. The retention practice in {config} says \"not declared by the operator\" until you declare it.\n\
          \nNext:\n\
          1. Start it: rtkd server run --dir {dir}\n\
          2. Give people {connection}. It is public. Tell them the fingerprint over another channel, such as a call: whoever replaces the file decides whom they trust.\n\
          3. Invite each agent: rtk --state-dir {operator} enroll --issue-ticket\n\
          4. Back up {dir}. It holds the root key of {domain}; losing it loses the organization.\n\
-         \nThis server belongs to this disk and this machine. Before you change either, stop it and take it away with `rtkd server backup --final`. Afterwards is too late: a copy made in any other way, and a server whose disk or machine was changed, only let members read, for good.",
+         \n{lost} Before you change the disk or the machine, stop it and take it away with `rtkd server backup --final`. Afterwards is too late: a copy made in any other way, and a server whose disk or machine was changed, only let members read{for_good}.",
+        for_good = if setup.journals.is_some() {
+            " until you resume it"
+        } else {
+            ", for good"
+        },
         domain = connection.domain().unwrap_or_default(),
         dir = setup.directory.display(),
         org = connection.broker.anchor.org,
@@ -349,7 +405,7 @@ fn set_witnesses(dir: &Path, required: u8, given: &[String]) -> Result<()> {
     let layout = Layout::new(dir)?;
     let connection = upkeep::set_witnesses(&layout, witnesses, required)?;
     println!(
-        "{required} of {count} witnesses now have to co-sign the log of {domain}, and they keep the heads of its journals too, in {heads}.\n\n  Connection    {file}\n  Fingerprint   {fingerprint}\n\nNot done: the running broker asks no witness yet, and members still trust the log without one. Spaces that exist keep the witnesses they were made with.\n\nNext:\n1. Restart: rtkd server run --dir {dir}\n2. Give every member the new connection file and tell them its new fingerprint. They run `rtk connect` again and restart their daemon.\n3. Copy {heads} somewhere else regularly. A backup leaves it out on purpose: it shows whether a restored journal is behind what the witnesses saw.",
+        "{required} of {count} witnesses now have to co-sign the log of {domain}, and they keep the heads of its journals too, in {heads}.\n\n  Connection    {file}\n  Fingerprint   {fingerprint}\n\nNot done: the running broker asks no witness yet, and members still trust the log without one. Spaces that exist keep the witnesses they were made with.\n\nNext:\n1. Restart: rtkd server run --dir {dir}\n2. Give every member the new connection file and tell them its new fingerprint. They run `rtk connect` again and restart their daemon.\n3. Make a new backup, and run `rtkd server heads --dir {dir} --to PLACE` often, with a place on another disk. A backup leaves the heads out on purpose: they show whether a restored journal is behind what the witnesses saw.",
         domain = connection.domain().unwrap_or_default(),
         heads = dir.join("witnessed").display(),
         file = layout.connection().display(),
@@ -423,7 +479,8 @@ fn back_up(dir: &Path, to: &Path, last: bool) -> Result<()> {
 }
 
 fn restore(from: &Path, dir: &Path, witnessed: Option<&Path>) -> Result<()> {
-    let restored = server::restore(from, &Layout::new(dir)?, witnessed)?;
+    let layout = Layout::new(dir)?;
+    let restored = server::restore(from, &layout, witnessed)?;
     let dir = dir.display();
     if restored == Restored::Whole {
         println!(
@@ -437,8 +494,49 @@ fn restore(from: &Path, dir: &Path, witnessed: Option<&Path>) -> Result<()> {
         }
         _ => "",
     };
+    if layout.journal_store()?.is_some() {
+        println!(
+            "The copy is in {dir}. It may miss what happened after it was made, such as revocations. Messages sent since then are lost, and members who hold some of them are told so.\n\n{why}Next, if the original is gone for good: rtkd server resume --dir {dir} --original-is-gone. It looks in the journals in the object store for what is missing. Until then nothing runs here, and afterwards the original can't be used any more."
+        );
+        return Ok(());
+    }
     println!(
         "The copy is in {dir}. It may miss what happened after it was made, such as revocations.\n\n{why}Next: rtkd server run --dir {dir}. Members can read there and write nothing, unless the broker can prove from journals kept elsewhere that nothing is missing."
+    );
+    Ok(())
+}
+
+async fn resume(dir: &Path, original_is_gone: bool) -> Result<()> {
+    if !original_is_gone {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "add --original-is-gone once you know that the original never runs again: two servers would act for one organization, and members would see two histories",
+        ));
+    }
+    let layout = Layout::new(dir)?;
+    let resumed = server::resume(&layout).await?;
+    println!(
+        "This is the server now. Its journals show that nothing is missing, so everybody who was removed stays removed.\n\
+         \nNot brought back: messages, attachments and new spaces from after the backup.{unwitnessed}{unknown}\n\
+         \nNext:\n\
+         1. Start it: rtkd server run --dir {dir}. The address in the connection file has to lead here.\n\
+         2. Compare the members and devices you removed in the last minutes before the loss with your own list, and repeat what is missing.\n\
+         3. Every open invitation has ended. Issue new ones.\n\
+         4. A member whose daemon starts again may have to confirm once that the server lost part of its record: `rtk space recover` with acknowledge-regression. A space in which somebody wrote after the backup stops, and its members start a new one.\n\
+         5. Make a new backup now, and copy the heads again: rtkd server heads --dir {dir} --to PLACE",
+        dir = dir.display(),
+        unwitnessed = match resumed.unwitnessed {
+            0 => String::new(),
+            count => format!(
+                "\n\nParts of the journals that are newer than your copy of the heads: {count}. Only the object store vouches for them, and no witness."
+            ),
+        },
+        unknown = match resumed.unknown_members {
+            0 => String::new(),
+            count => format!(
+                "\n\nEnrolled after the backup: {count}. They can go on. Your daemon learns of each when that member's daemon is connected again, and only then can you expel them."
+            ),
+        },
     );
     Ok(())
 }
@@ -478,6 +576,19 @@ async fn serve(dir: &Path) -> Result<()> {
     layout.require_own_broker()?;
     // Members read what a copy knows. A second operator would act for the organization with it.
     let whole = standing == Standing::Whole;
+    // Such a copy would find its journals complete and take the place of a server that still runs.
+    // That takes a person's word.
+    if !whole && layout.journal_store()?.is_some() {
+        eprintln!(
+            "{} is a copy of a server whose journals are in an object store. {}",
+            dir.display(),
+            server::GOES_ON
+        );
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "this is a copy: `rtkd server resume` makes it the server",
+        ));
+    }
     if whole && let Some(connection) = upkeep::follow_root(&layout)? {
         eprintln!(
             "The organization's root changed, and {} names the new one. Its fingerprint is now {}. Nobody may join with an earlier file any more: hand this one out, and tell the fingerprint over another channel.",

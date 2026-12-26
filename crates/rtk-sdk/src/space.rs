@@ -40,6 +40,7 @@ use crate::facts;
 use crate::keys::{SealedLocal, seal_local};
 use crate::outbox::{self, Compose, OutboxId};
 use crate::permission;
+use crate::removal::RemovalCause;
 use crate::store::{Tx, kind};
 
 /// What kind of space this is.
@@ -805,6 +806,14 @@ pub(crate) fn direct_peer(record: &SpaceRecord, me: PrincipalId) -> Option<Princ
 }
 
 impl SpaceRecord {
+    /// The name its members gave it, or what kind of space it is.
+    pub fn shown_name(&self) -> String {
+        match self.policy.name.as_str() {
+            "" => self.policy.template.id().to_owned(),
+            name => name.to_owned(),
+        }
+    }
+
     pub fn is_operational(&self) -> bool {
         self.state == SpaceState::Active
     }
@@ -1508,6 +1517,8 @@ pub struct SpaceInfo {
     pub size_buckets: Vec<u32>,
     /// Who closed the space and when (§8.4).
     pub closed: Option<crate::SpaceClosure>,
+    /// How this device was taken out of the space, or that its broker says so.
+    pub removal: Option<crate::Removal>,
 }
 
 /// A thread's sealed title, announced to members inside the group.
@@ -1528,10 +1539,19 @@ pub(crate) struct RetainedThreadAnnouncement {
 }
 
 pub(crate) fn decode_thread(name: &str, body: &[u8]) -> Result<ThreadAnnouncement> {
+    Ok(decode_retained_thread(name, body)?.0)
+}
+
+/// The announcement, and the thread's own retention if it has one.
+pub(crate) fn decode_retained_thread(
+    name: &str,
+    body: &[u8],
+) -> Result<(ThreadAnnouncement, Option<RetentionClass>)> {
     match name {
-        THREAD_CONTROL => Ok(rtk_codec::from_slice(body)?),
+        THREAD_CONTROL => Ok((rtk_codec::from_slice(body)?, None)),
         RETAINED_THREAD_CONTROL => {
-            Ok(rtk_codec::from_slice::<RetainedThreadAnnouncement>(body)?.announcement)
+            let value: RetainedThreadAnnouncement = rtk_codec::from_slice(body)?;
+            Ok((value.announcement, Some(value.retention)))
         }
         _ => Err(Outcome::TargetMismatch.into()),
     }
@@ -1755,7 +1775,8 @@ impl Endpoint {
     /// The pair's most recent active direct space with `peer`, if one exists (`rtk dm` reuses
     /// it, §6.11), whichever of the two opened it. A re-issued principal is a different
     /// principal, so its old space is never found. Nor is one that no device of `peer` reads any
-    /// more: they lost every device in it and came back with another (§4.6).
+    /// more: they lost every device in it and came back with another (§4.6). Nor one that the broker
+    /// lost part of, once this device's human took that loss: it can't go on (§19).
     pub async fn direct_space(&self, peer: PrincipalId) -> Result<Option<SpaceId>> {
         self.run(move |ctx| {
             let me = ctx.principal()?;
@@ -1771,6 +1792,9 @@ impl Endpoint {
             };
             let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
             while let Some(record) = open.pop() {
+                if crate::contradiction::given_up(ctx.tx, record.space)? {
+                    continue;
+                }
                 let mut theirs = shown_roster(ctx, record.space)?
                     .into_iter()
                     .filter(|member| member.principal == peer)
@@ -1953,28 +1977,14 @@ impl Endpoint {
         .await
     }
 
-    /// The sealed title of a thread.
+    /// The sealed title of a thread. It is empty where this member knows the thread only by its
+    /// messages: a title announced before it joined is history (§7.3), and one may have burned.
+    /// `None` for a thread it does not know.
     pub async fn thread_title(&self, space: SpaceId, thread: ThreadId) -> Result<Option<String>> {
-        self.run(move |ctx| {
-            let key = thread_key(space, thread);
-            let source =
-                ctx.tx.get(kind::THREAD_TITLE_SOURCE, &key)?.or(ctx
-                    .tx
-                    .get::<rtk_types::MessageRef>(kind::THREAD_ORIGIN, &key)?);
-            if let Some(source) = source
-                && crate::dispatch::retention_gate(ctx, source)?.is_err()
-            {
-                return Ok(None);
-            }
-            Ok(ctx
-                .tx
-                .get::<ThreadAnnouncement>(kind::THREAD, &key)?
-                .map(|a| a.title))
-        })
-        .await
+        self.run(move |ctx| title(ctx, space, thread)).await
     }
 
-    /// List locally held thread announcements after the same retention gate as `thread_title`.
+    /// The threads of `space` this member knows, each titled as [`Self::thread_title`] has it.
     /// The main thread has no announcement; its display title is `main`.
     pub async fn threads(&self, space: SpaceId) -> Result<Vec<(ThreadId, String)>> {
         self.run_changed(move |ctx| {
@@ -1982,26 +1992,38 @@ impl Endpoint {
             if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
                 return Err(Outcome::NotVisible.into());
             }
-            let mut threads = vec![(record.main_thread, String::from("main"))];
+            let mut known = crate::mention::threads(ctx.tx, space)?;
             for (_, announcement) in ctx
                 .tx
                 .scan::<ThreadAnnouncement>(kind::THREAD, space.as_bytes())?
             {
-                let key = thread_key(space, announcement.thread);
-                let source = ctx
-                    .tx
-                    .get::<rtk_types::MessageRef>(kind::THREAD_TITLE_SOURCE, &key)?
-                    .or(ctx.tx.get(kind::THREAD_ORIGIN, &key)?);
-                if let Some(source) = source
-                    && crate::dispatch::retention_gate(ctx, source)?.is_err()
-                {
-                    continue;
-                }
-                threads.push((announcement.thread, announcement.title));
+                known.insert(announcement.thread);
             }
-            threads.sort_by_key(|(thread, _)| *thread);
-            threads.dedup_by_key(|(thread, _)| *thread);
+            known.insert(record.main_thread);
+            let mut threads = Vec::new();
+            for thread in known {
+                if thread == record.main_thread {
+                    threads.push((thread, String::from("main")));
+                } else if let Some(title) = title(ctx, space, thread)? {
+                    threads.push((thread, title));
+                }
+            }
             Ok(threads)
+        })
+        .await
+    }
+
+    /// The message that gave `thread` its title here, for sharing it with somebody who joined
+    /// later (§7.3).
+    pub async fn thread_announcement(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+    ) -> Result<rtk_types::MessageRef> {
+        self.run(move |ctx| {
+            ctx.tx
+                .get(kind::THREAD_TITLE_SOURCE, &thread_key(space, thread))?
+                .ok_or(SdkError::Outcome(Outcome::NotFound))
         })
         .await
     }
@@ -2193,9 +2215,7 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let record = load(ctx.tx, space)?;
             for thread in &threads {
-                if *thread != record.main_thread
-                    && !ctx.tx.exists(kind::THREAD, &thread_key(space, *thread))?
-                {
+                if !knows_thread(ctx.tx, &record, *thread)? {
                     return Err(Outcome::NotFound.into());
                 }
             }
@@ -2773,12 +2793,9 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
     let verified_within = crate::verification::required(ctx.tx, &record)?;
     let content_held = crate::verification::hold(ctx, &record)?.is_some();
     let size_buckets = record.policy.padding().to_vec();
+    let removal = crate::removal::of(ctx.tx, &record)?;
     Ok(SpaceInfo {
-        name: if record.policy.name.is_empty() {
-            record.policy.template.id().to_owned()
-        } else {
-            record.policy.name.clone()
-        },
+        name: record.shown_name(),
         space,
         kind: record.policy.kind,
         template: record.policy.template,
@@ -2807,6 +2824,7 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
         content_held,
         size_buckets,
         closed: crate::space_close::view(ctx.tx, space)?,
+        removal,
     })
 }
 
@@ -3285,13 +3303,15 @@ fn verify_invitation_signature(
     Ok(right)
 }
 
-/// The consent action an invitation asks about, and the world it is judged in.
+/// The consent action an invitation asks about, and the world it is judged in, with the rights the
+/// inviter held `at` that time.
 fn admission_world(
     ctx: &Ctx<'_>,
     space: SpaceId,
     inviter: PrincipalId,
     policy: &SpacePolicy,
     group: &rtk_mls::GroupPolicy,
+    at: Timestamp,
 ) -> Result<(ConsentAction, rtk_policy::ConsentWorld)> {
     let direct = matches!(group.membership, MembershipLock::Pair(..));
     let bridged = matches!(group.membership, MembershipLock::BridgedPair { .. });
@@ -3303,7 +3323,7 @@ fn admission_world(
         sender_kind: credential.as_ref().map(|c| c.kind),
         space: Some(space),
         space_confidentiality: Some(policy.policy.confidentiality),
-        sender_rights: policy.rights_at(inviter, ctx.now),
+        sender_rights: policy.rights_at(inviter, at),
         via_bridge: bridged,
         ..Default::default()
     };
@@ -3337,8 +3357,14 @@ pub(crate) fn consent_withdrawn(
     readmitter: PrincipalId,
 ) -> Result<bool> {
     let (manifest, _) = crate::ops::consent_config(ctx.tx)?;
-    let (action, world) =
-        admission_world(ctx, record.space, readmitter, &record.policy, &record.group)?;
+    let (action, world) = admission_world(
+        ctx,
+        record.space,
+        readmitter,
+        &record.policy,
+        &record.group,
+        ctx.now,
+    )?;
     Ok(manifest.is_some_and(|held| rtk_policy::withdraws(ctx.now, &held, action, &world)))
 }
 
@@ -3413,6 +3439,7 @@ fn admission_consent_at(
         invitation.inviter,
         &invitation.policy,
         &invitation.group,
+        at,
     )?;
     world.shared_space = shares_a_space;
     // A link's invitation names no member's rights (§13.9). It answers this device's own redemption
@@ -3975,7 +4002,7 @@ fn burn_lapsed_airlock(ctx: &mut Ctx<'_>) -> Result<()> {
 
 /// Decide again what waits in the airlock, by the consent in force now: what it allows joins, and
 /// what it denies burns. What still asks goes on waiting under the proposal it was shown as.
-fn reconsider_airlock(ctx: &mut Ctx<'_>) -> Result<()> {
+pub(crate) fn reconsider_airlock(ctx: &mut Ctx<'_>) -> Result<()> {
     burn_lapsed_airlock(ctx)?;
     for (key, entry) in ctx.tx.scan::<AirlockEntry>(kind::AIRLOCK, &[])? {
         let (decision, _) = admission_consent(ctx, &entry.invitation.statement)?;
@@ -4813,15 +4840,16 @@ pub(crate) fn rules_out(ctx: &Ctx<'_>, welcome: &Welcome) -> Result<bool> {
         return Ok(false);
     };
     let invitation = &welcome.invitation.statement;
+    let added_at = welcome.commit.statement.delivered_at;
     let (action, mut world) = admission_world(
         ctx,
         invitation.space,
         invitation.inviter,
         &invitation.policy,
         &invitation.group,
+        added_at,
     )?;
     world.sender_roles.clear();
-    let added_at = welcome.commit.statement.delivered_at;
     let live = |at| rtk_policy::withdraws(at, &manifest, action, &world);
     Ok(live(added_at) && live(ctx.now))
 }
@@ -4896,6 +4924,7 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
             return Err(SdkError::Outcome(Outcome::CasConflict));
         }
         if returns {
+            crate::removal::forget(ctx.tx, statement.space)?;
             outbox::abandon(ctx, statement.space)?;
             crate::links::abandon_deposits(ctx, statement.space)?;
         }
@@ -5140,6 +5169,7 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
     crate::label_state::advance(ctx, space)?;
     // The newcomer passes on the withdrawals it holds, which may not have reached the space.
     crate::withdrawal::republish(ctx, space)?;
+    crate::blocks::pass_on(ctx, space)?;
     crate::availability::announce(ctx, space)?;
     // The broker sequenced the commit this Welcome follows, so the space is published there
     // whichever device of this principal created it.
@@ -5248,17 +5278,17 @@ pub(crate) fn commit_accepted(
             });
         }
         CommitPurpose::Remove { device } => {
-            let leaving_direct = if matches!(record.group.membership, MembershipLock::Pair(..)) {
-                match facts::principal_of(ctx.tx, *device)? {
-                    Some(principal) => crate::space_management::self_remove_requested(
-                        ctx.tx, space, principal, *device,
-                    )?,
-                    None => false,
-                }
-            } else {
-                false
-            };
-            if *device == me.device || leaving_direct {
+            let mut removal = (*device == me.device).then_some((me.principal, RemovalCause::Left));
+            if matches!(record.group.membership, MembershipLock::Pair(..))
+                && let Some(principal) = facts::principal_of(ctx.tx, *device)?
+                && crate::space_management::self_remove_requested(
+                    ctx.tx, space, principal, *device,
+                )?
+            {
+                removal.get_or_insert((principal, RemovalCause::Ended));
+            }
+            if let Some((by, cause)) = removal {
+                crate::removal::note(ctx, space, by, cause, at)?;
                 record.state = SpaceState::Removed;
                 crate::links::left(ctx, space)?;
             }
@@ -5286,6 +5316,9 @@ pub(crate) fn commit_accepted(
             .into_iter()
             .filter(|member| !current.contains(&member.device) || replaced == Some(member.device))
             .collect();
+        for removed in &removes {
+            crate::removal::departed(ctx.tx, space, removed.device, seq)?;
+        }
         let at = annotation.statement.delivered_at;
         #[cfg(feature = "calls")]
         {
@@ -5314,6 +5347,8 @@ pub(crate) fn commit_accepted(
         // And every withdrawal this member holds, which it may have applied before the
         // newcomer could read the space (§23.4).
         crate::withdrawal::republish(ctx, space)?;
+        // As with this person's blocks, where a device of theirs came into their note-to-self.
+        crate::blocks::pass_on(ctx, space)?;
         crate::availability::pass_on(ctx, space)?;
     }
     Ok(())
@@ -5485,21 +5520,36 @@ pub(crate) fn record_commit(
             crate::chain::start(ctx.tx, space, added.certificate.device)?;
         }
     }
+    for removed in &summary.removes {
+        crate::removal::departed(ctx.tx, space, removed.device, seq)?;
+    }
     let me = ctx.inner.device;
-    let mut leaving_direct = false;
+    let mut ended_by = None;
     if matches!(record.group.membership, MembershipLock::Pair(..)) {
         for removed in &summary.removes {
-            if let Some(principal) = facts::principal_of(ctx.tx, removed.device)? {
-                leaving_direct |= crate::space_management::self_remove_requested(
+            if let Some(principal) = facts::principal_of(ctx.tx, removed.device)?
+                && crate::space_management::self_remove_requested(
                     ctx.tx,
                     space,
                     principal,
                     removed.device,
-                )?;
+                )?
+            {
+                ended_by = Some(principal);
             }
         }
     }
-    if summary.self_removed || summary.removes.iter().any(|r| r.device == me) || leaving_direct {
+    let removed = summary.self_removed || summary.removes.iter().any(|r| r.device == me);
+    let (own, committer) = (ctx.principal()?, summary.committer.principal);
+    let removal = match ended_by {
+        _ if removed && record.state == SpaceState::Leaving => Some((own, RemovalCause::Left)),
+        _ if removed && committer == own => Some((own, RemovalCause::OwnDevice)),
+        _ if removed => Some((committer, RemovalCause::Removed)),
+        Some(principal) => Some((principal, RemovalCause::Ended)),
+        None => None,
+    };
+    if let Some((by, cause)) = removal {
+        crate::removal::note(ctx, space, by, cause, admitted_at)?;
         record.state = SpaceState::Removed;
         crate::links::left(ctx, space)?;
     }
@@ -5746,6 +5796,29 @@ pub(crate) fn record_admission_data(
         )?;
     }
     ctx.tx.put(kind::ADMISSION_DATA, &key, &data)
+}
+
+/// Whether this device knows `thread`: its title, or a message in it.
+pub(crate) fn knows_thread(tx: &Tx<'_>, record: &SpaceRecord, thread: ThreadId) -> Result<bool> {
+    Ok(thread == record.main_thread
+        || tx.exists(kind::THREAD, &thread_key(record.space, thread))?
+        || crate::mention::in_use(tx, record.space, thread)?)
+}
+
+fn title(ctx: &Ctx<'_>, space: SpaceId, thread: ThreadId) -> Result<Option<String>> {
+    let key = thread_key(space, thread);
+    let source = ctx
+        .tx
+        .get::<rtk_types::MessageRef>(kind::THREAD_TITLE_SOURCE, &key)?
+        .or(ctx.tx.get(kind::THREAD_ORIGIN, &key)?);
+    let readable = match source {
+        Some(source) => crate::dispatch::retention_gate(ctx, source)?.is_ok(),
+        None => true,
+    };
+    if readable && let Some(announcement) = ctx.tx.get::<ThreadAnnouncement>(kind::THREAD, &key)? {
+        return Ok(Some(announcement.title));
+    }
+    Ok(crate::mention::in_use(ctx.tx, space, thread)?.then(String::new))
 }
 
 /// Record a thread announcement.
