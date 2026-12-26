@@ -835,6 +835,7 @@ pub(crate) fn removal_view(removal: &rtk_sdk::Removal) -> rtk_api::dto::SpaceRem
 
 pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
     rtk_api::dto::SpaceView {
+        template_policy: Some(info.template_policy.clone()),
         label_text: info.label_text.clone(),
         space: info.space,
         name: info.name.clone(),

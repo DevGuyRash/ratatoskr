@@ -3635,7 +3635,7 @@
               ]
             },
             "webhooks_allowed": {
-              "default": false,
+              "default": true,
               "type": "boolean"
             }
           },
@@ -4364,7 +4364,7 @@
               ]
             },
             "webhooks_allowed": {
-              "default": false,
+              "default": true,
               "type": "boolean"
             }
           },
@@ -5324,7 +5324,7 @@
               ]
             },
             "webhooks_allowed": {
-              "default": false,
+              "default": true,
               "type": "boolean"
             }
           },
@@ -6430,7 +6430,7 @@
               ]
             },
             "webhooks_allowed": {
-              "default": false,
+              "default": true,
               "type": "boolean"
             }
           },
@@ -17192,7 +17192,7 @@
               ]
             },
             "webhooks_allowed": {
-              "default": false,
+              "default": true,
               "type": "boolean"
             }
           },

@@ -1657,6 +1657,7 @@ fn evaluated_preflight(
         ceremony_required: report.effect.ceremony_required,
         unavailable,
         andons: Vec::new(),
+        space_creation: None,
         template_policy: None,
     })
 }
@@ -1672,28 +1673,6 @@ async fn preflight_other(
     if let PreflightAction::Space(create)
     | PreflightAction::Template(TemplateApplyRequest { create }) = &input.action
     {
-        let document = super::space::template_for(&runtime, &create.template)?;
-        let mut mechanisms = create.required_capabilities.clone();
-        mechanisms.push(create.template.clone());
-        if create.confidentiality == rtk_types::Confidentiality::Transparent {
-            mechanisms.push(
-                rtk_types::capabilities::SPACE_TRANSPARENT
-                    .parse()
-                    .map_err(|_| Error::malformed("transparent capability"))?,
-            );
-        }
-        endpoint
-            .require_mechanisms(mechanisms)
-            .await
-            .map_err(domain)?;
-        let mut document = document;
-        if let Some(policy) = &create.policy {
-            document.policy = policy.clone();
-        }
-        document
-            .policy
-            .set_axes(create.confidentiality, create.discoverability);
-        document.validate().map_err(domain)?;
         if create.profile == CryptoProfile::LongTermConfidential {
             return crate::api::reported(
                 operation,
@@ -1702,16 +1681,32 @@ async fn preflight_other(
                 Some("hybrid HPKE unavailable in this build (PRD §7.2)"),
             );
         }
-        let preview = document.preview();
+        let (document, kind, options) =
+            super::space::creation_plan(&runtime, create.clone()).await?;
+        let (preview, label) = endpoint
+            .preview_named_space(document, kind, options)
+            .await
+            .map_err(domain)?;
+        let mut editable = create.clone();
+        editable.policy = preview.policy;
+        editable.retention = preview.retention;
+        editable.required_capabilities = preview.group.required.into_iter().collect();
+        editable.kt_max_staleness = preview.kt_max_staleness;
+        editable.verified_within = preview.verified_within.map(|policy| match policy {
+            rtk_sdk::VerifiedWithin::ByLabel => VerifiedWithinPolicy::ByLabel,
+            rtk_sdk::VerifiedWithin::Off => VerifiedWithinPolicy::Off,
+            rtk_sdk::VerifiedWithin::Within(age) => VerifiedWithinPolicy::Within(age),
+        });
         let snapshot = rtk_crypto::sha256(
-            &rtk_codec::to_vec(&document).map_err(|_| Error::malformed("template preview"))?,
+            &rtk_codec::to_vec(&(&editable, label))
+                .map_err(|_| Error::malformed("template preview"))?,
         );
         let result = PreflightResult {
             unknown: vec![],
             snapshot: PolicySnapshotId(snapshot),
             cached_only: true,
             advisory: true,
-            label: preview.earned_label,
+            label,
             open_paths: vec![],
             label_history: vec![],
             destinations: vec![],
@@ -1725,7 +1720,8 @@ async fn preflight_other(
             ceremony_required: false,
             unavailable: vec![],
             andons: vec![],
-            template_policy: Some(preview.policy),
+            template_policy: editable.policy.clone(),
+            space_creation: Some(editable),
         };
         return crate::api::completed(operation, result);
     }

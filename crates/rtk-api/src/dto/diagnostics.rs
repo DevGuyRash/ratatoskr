@@ -247,7 +247,11 @@ pub struct PreflightResult {
     pub unavailable: Vec<UnavailableGuarantee>,
     /// The andons in force in the action's space (§14.5), which consent does not lift.
     pub andons: Vec<AndonView>,
+    /// Editable creation request with the effective template policy and resolved defaults (§6.15).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_creation: Option<SpaceCreateRequest>,
     /// Full resulting template policy, previewed without creating a space.
+    #[serde(serialize_with = "super::messaging::visible_policy")]
     #[schemars(with = "Option<Via<rtk_policy::TemplatePolicy>>")]
     pub template_policy: Option<rtk_policy::TemplatePolicy>,
 }

@@ -14403,6 +14403,17 @@
           "snapshot": {
             "$ref": "#/components/schemas/PolicySnapshotId"
           },
+          "space_creation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SpaceCreateRequest"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Editable creation request with the effective template policy and resolved defaults (§6.15)."
+          },
           "template_policy": {
             "anyOf": [
               {
@@ -32543,6 +32554,17 @@
           "space": {
             "$ref": "#/components/schemas/SpaceId"
           },
+          "template_policy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TemplatePolicy"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Full applied template policy (§6.15). Older daemons omit it."
+          },
           "verification": {
             "$ref": "#/components/schemas/SpaceVerification"
           }
@@ -32999,7 +33021,7 @@
             ]
           },
           "webhooks_allowed": {
-            "default": false,
+            "default": true,
             "type": "boolean"
           }
         },

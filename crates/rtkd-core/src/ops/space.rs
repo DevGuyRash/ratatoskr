@@ -460,7 +460,12 @@ pub(super) fn template_for(
         "template.forum" => SpaceTemplate::Forum,
         "template.announce" => SpaceTemplate::Announce,
         "template.paste" => SpaceTemplate::Paste,
-        _ => return Err(Error::refused(Outcome::NotFound, "space template")),
+        _ => {
+            return Err(Error::refused(
+                Outcome::NotFound,
+                "Unknown template. This build cannot check an organization's template yet.",
+            ));
+        }
     };
     endpoint.release_template(template)
 }
@@ -593,13 +598,7 @@ async fn create(
     endpoint: &EndpointRuntime,
     context: &DispatchContext,
 ) -> Result<Value> {
-    let template = template_for(endpoint, &input.template)?;
-    let options = creation_options(endpoint, input).await?;
-    let kind = match template.template {
-        SpaceTemplate::Solo => SpaceKind::Solo,
-        SpaceTemplate::Direct => return Err(Error::malformed("direct template requires dm")),
-        _ => SpaceKind::Group,
-    };
+    let (template, kind, options) = creation_plan(endpoint, input).await?;
     let sdk = endpoint.endpoint();
     let client = endpoint.sequencer().await.ok();
     let created = match &client {
@@ -1298,6 +1297,24 @@ async fn not_done(
         Ok(false) => domain(error),
         Err(error) => domain(error),
     }
+}
+
+pub(super) async fn creation_plan(
+    endpoint: &EndpointRuntime,
+    input: rtk_api::dto::SpaceCreateRequest,
+) -> Result<(
+    rtk_policy::TemplateDocument,
+    SpaceKind,
+    rtk_sdk::space_management::CreationOptions,
+)> {
+    let template = template_for(endpoint, &input.template)?;
+    let options = creation_options(endpoint, input).await?;
+    let kind = match template.template {
+        SpaceTemplate::Solo => SpaceKind::Solo,
+        SpaceTemplate::Direct => return Err(Error::malformed("direct template requires dm")),
+        _ => SpaceKind::Group,
+    };
+    Ok((template, kind, options))
 }
 
 async fn creation_options(

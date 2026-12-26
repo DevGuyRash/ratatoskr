@@ -57,10 +57,10 @@ fn clause(name: &str) -> UseClause {
         },
         class: UseClass::Mediated(MraClass::Mra3),
         parameters: BTreeMap::new(),
-        effect: if matches!(name, "create" | "delete") {
-            EffectClass::E3
-        } else {
-            EffectClass::E1
+        effect: match name {
+            "create" => EffectClass::E3,
+            "delete" => EffectClass::E2,
+            _ => EffectClass::E1,
         },
         charged: false,
         response_alphabet: Charge::bits(1).unwrap(),
@@ -239,6 +239,53 @@ fn a_lookup_goes_on_after_the_link_expired() {
     );
 }
 
+/// §10.6: a short URL may be deleted only while its name still leads to the link. The lookup says
+/// so without telling where the name leads now, and an answer that shows neither settles nothing.
+#[test]
+fn a_lookup_tells_a_name_that_leads_elsewhere_from_the_links_own() {
+    let slug = "a".repeat(52);
+    let mut asked = params();
+    asked.remove("tags_json");
+    asked.insert("slug".into(), Parameter::Text(slug.clone()));
+    let clause = clause("lookup");
+    let mut input = plan_input("lookup", &asked, &clause, None);
+    // Also after the link expired, when the shortener still has the name.
+    input.now = EXPIRY;
+    let found = |response: &serde_json::Value| {
+        let body = serde_json::to_vec(response).unwrap();
+        let result = StepResult::Http {
+            status: 200,
+            body: &body,
+        };
+        let Finish::Output(projected) = Adapter.finish(&input, result).ok()? else {
+            panic!("projected output expected");
+        };
+        let released = projected.release(|_| true);
+        assert!(!String::from_utf8(released).unwrap().contains("elsewhere"));
+        match projected.get("found") {
+            Some(ProjectedValue::Boolean(found)) => Some(*found),
+            _ => panic!("a lookup says whether the name was found"),
+        }
+    };
+    let own = response(&slug);
+    assert_eq!(found(&own), Some(true));
+    let mut moved = own.clone();
+    moved["longUrl"] = "https://elsewhere.example/page".into();
+    assert_eq!(found(&moved), Some(false));
+    let mut unlimited = moved.clone();
+    unlimited["meta"] = serde_json::json!({"validUntil": null, "maxVisits": null});
+    assert_eq!(found(&unlimited), Some(false));
+    for (field, value) in [
+        ("shortCode", serde_json::json!("b".repeat(52))),
+        ("shortUrl", serde_json::json!("https://other.example/x")),
+        ("hasRedirectRules", serde_json::json!(true)),
+    ] {
+        let mut unclear = moved.clone();
+        unclear[field] = value;
+        assert_eq!(found(&unclear), None, "{field}");
+    }
+}
+
 #[test]
 fn mismatched_mapping_and_fractional_lifetime_are_ambiguous_writes() {
     let params = params();
@@ -341,6 +388,13 @@ fn lookup_and_cleanup_use_only_the_exact_pinned_alias() {
         Some(ExtKey([6; 32])),
     );
     assert_eq!(http_plan(&cleanup).method, http::Method::DELETE);
+    assert_eq!(cleanup.operation.effect, EffectClass::E2);
+    let lost = StepResult::Http {
+        status: 503,
+        body: b"",
+    };
+    let error = Adapter.finish(&cleanup, lost).err().unwrap();
+    assert_eq!(error.outcome, Outcome::OutcomeUnknown { reason: None });
     assert!(
         Adapter
             .finish(
