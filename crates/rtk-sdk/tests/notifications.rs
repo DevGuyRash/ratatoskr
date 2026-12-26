@@ -712,3 +712,28 @@ async fn private_quorum_keeps_verified_arrivals_and_expires_across_restart() {
     assert_eq!(ended.progress, rtk_sdk::QuorumProgress::ExpiredUnmet);
     t.b.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn space_classes_use_the_members_signed_posture_without_a_directory_card() {
+    let t = Team::new(Arc::new(SystemClock), 489).await;
+    let posture = t
+        .pki
+        .posture(&t.bob.endpoint, 2, rtk_types::EnforcementClass::X1)
+        .await;
+    t.alice.endpoint.record_posture(posture).await.unwrap();
+    let info = t.alice.endpoint.space_info(t.space).await.unwrap();
+    assert_eq!(info.member_classes.len(), 2);
+    let remote = info
+        .member_classes
+        .iter()
+        .find(|row| row.device == t.bob.device)
+        .unwrap();
+    assert_eq!(remote.principal, t.bob.principal);
+    assert_eq!(
+        remote.declared_enforcement,
+        Some(rtk_types::EnforcementClass::X1)
+    );
+    assert_eq!(remote.declared_wake_tier, Some(rtk_types::WakeTier::E));
+    assert_eq!(remote.endpoint_reach, rtk_types::ReachClass::R3);
+    t.close().await;
+}

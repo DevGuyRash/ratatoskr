@@ -70,9 +70,28 @@ pub enum VerifiedWithinPolicy {
     Within(#[schemars(with = "Via<DurationMs>")] DurationMs),
 }
 
+/// One device of a member. Null declarations are unknown. Signatures authenticate
+/// the declaration and do not establish the remote platform or its current availability.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MemberClassView {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    #[schemars(with = "Via<DeviceId>")]
+    pub device: DeviceId,
+    /// Established by MLS membership for this endpoint alone, never for its delegates.
+    #[schemars(with = "Via<ReachClass>")]
+    pub endpoint_reach: ReachClass,
+    #[schemars(with = "Option<Via<EnforcementClass>>")]
+    pub declared_enforcement: Option<EnforcementClass>,
+    #[schemars(with = "Option<Via<WakeTier>>")]
+    pub declared_wake_tier: Option<WakeTier>,
+}
+
 /// Current visible space and its earned label.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SpaceView {
+    #[serde(default)]
+    pub member_classes: Vec<MemberClassView>,
     /// Full applied template policy (§6.15). Older daemons omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(serialize_with = "super::messaging::visible_policy")]

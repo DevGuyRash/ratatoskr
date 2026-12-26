@@ -734,7 +734,7 @@ catalogue! {
     Run: "run", 4, RunRequest => RunResult, Secret, false, "Run a tool confined, with scoped per-process secret mounts; return its exit status and scrubbed output.";
     SpaceCreate: "space.create", 7, SpaceCreateRequest => SpaceView, Identity, false, "Create a space from a template and explicit policy.";
     SpaceList: "space.list", 6, PageRequest => Page<SpaceView>, Read, false, "List spaces visible to the caller.";
-    SpaceGet: "space.get", 6, SpaceRequest => SpaceView, Read, false, "Read space policy and label. For your effective rights use authority_get with space and your principal, then preflight the action.";
+    SpaceGet: "space.get", 6, SpaceRequest => SpaceView, Read, false, "Read space policy, label and member endpoint classes. Null declarations are unknown. For your effective rights use authority_get with space and your principal, then preflight the action.";
     SpaceUpdate: "space.update", 8, SpaceUpdateRequest => SpaceView, Identity, false, "Sequence a space policy change under its generation.";
     SpaceLeave: "space.leave", 4, SpaceLeaveRequest => Departure, Identity, false, "Leave a space, reporting pending removal honestly and how many secrets you shared there end for everybody. Its only administrator is told so first, and hands the space over or says to leave it without one.";
     SpaceClose: "space.close", 1, SpaceRequest => Committed, Identity, false, "Close a space for good with a signed statement: nothing new is sent or admitted, and messages that burn with the space burn.";

@@ -1487,9 +1487,43 @@ pub struct SpacePosition {
     pub cursor: Seq,
 }
 
+/// The MLS endpoint and what was declared for this particular device (§17.1, §17.4).
+/// Membership establishes reach at the endpoint, never at a gateway delegate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemberClasses {
+    pub principal: PrincipalId,
+    pub device: DeviceId,
+    pub endpoint_reach: rtk_types::ReachClass,
+    pub declared_enforcement: Option<rtk_types::EnforcementClass>,
+    pub declared_wake_tier: Option<rtk_types::WakeTier>,
+}
+
+fn member_classes(ctx: &Ctx<'_>, member: &DeviceCertificate) -> Result<MemberClasses> {
+    let declaration = crate::posture::declared(ctx.tx, &ctx.inner.trust, member.device, ctx.clock)?
+        .filter(|posture| posture.principal == member.principal)
+        .and_then(|posture| match posture.issued {
+            Some(issued) => issued
+                .device_classes(member.device, &member.device_key)
+                .map(|classes| (classes.enforcement, classes.wake_tier)),
+            None => Some((
+                posture.declaration.enforcement,
+                posture.declaration.wake_tier,
+            )),
+        });
+    Ok(MemberClasses {
+        principal: member.principal,
+        device: member.device,
+        endpoint_reach: rtk_types::ReachClass::R3,
+        declared_enforcement: declaration.map(|d| d.0),
+        declared_wake_tier: declaration.map(|d| d.1),
+    })
+}
+
 /// A space as this endpoint sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpaceInfo {
+    /// One row per MLS device, including members with no current declarations.
+    pub member_classes: Vec<MemberClasses>,
     /// Persisted member-visible name.
     pub name: String,
     /// The space.
@@ -2887,6 +2921,10 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
     let size_buckets = record.policy.padding().to_vec();
     let removal = crate::removal::of(ctx.tx, &record)?;
     Ok(SpaceInfo {
+        member_classes: roster
+            .iter()
+            .map(|member| member_classes(ctx, member))
+            .collect::<Result<_>>()?,
         name: record.shown_name(),
         space,
         kind: record.policy.kind,
