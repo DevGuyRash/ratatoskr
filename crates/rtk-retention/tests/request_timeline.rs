@@ -174,3 +174,37 @@ fn a_claim_counts_while_no_other_runs_and_the_request_is_open() {
         [true, true, false]
     );
 }
+
+#[test]
+fn a_sealed_appointment_only_opens_for_the_current_party_and_request() {
+    let space = rtk_types::SpaceId::from_bytes([15; 16]);
+    let request = rtk_types::RequestId::from_bytes([34; 16]);
+    let mut parties = RequestParties::new(author(REQUESTER));
+    let opening = [9; 16];
+    let commitment =
+        rtk_retention::request::appointment(space, request, author(WORKER).principal, opening)
+            .unwrap();
+    let mut take = |id, who, change| {
+        parties
+            .take_in(
+                (space, id),
+                change,
+                author(who),
+                Generation(0),
+                Timestamp::from_millis(21),
+            )
+            .unwrap()
+    };
+    take(request, STRANGER, Appoint(commitment));
+    assert!(!take(request, WORKER, AppointedResolve(opening)));
+    take(request, REQUESTER, Appoint(commitment));
+    assert!(!take(request, STRANGER, AppointedAccept(opening)));
+    assert!(!take(
+        rtk_types::RequestId::from_bytes([35; 16]),
+        WORKER,
+        AppointedAccept(opening)
+    ));
+    assert!(take(request, WORKER, AppointedAccept(opening)));
+    take(request, REQUESTER, Appoint([0; 32]));
+    assert!(!take(request, WORKER, AppointedResolve(opening)));
+}

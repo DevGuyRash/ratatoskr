@@ -195,10 +195,17 @@ pub enum StateChange {
     Decline,
     /// Operationally close: completed.
     Complete,
+    /// Requester cancellation while the root still awaits its holder's stop (§14.4).
+    CancelDescendants,
     /// Operationally close: cancelled.
     Cancel,
     /// Operationally close: dead-lettered.
     DeadLetter,
+    /// Requester's salted commitment to its sealed acceptance appointment (§6.5).
+    Appoint([u8; 32]),
+    /// Appointment opening by the sequenced signer for an acceptance or resolution.
+    AppointedAccept([u8; 16]),
+    AppointedResolve([u8; 16]),
     /// Accept a closed request with evidence.
     Accept,
     /// Dispute a closed, accepted, or lapsed request.

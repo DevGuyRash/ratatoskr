@@ -141,6 +141,7 @@ async fn a_person_closes_a_space_and_it_stays_closed_after_a_crash() {
         3,
         "until we are done",
         Some(BurnChoice {
+            request: None,
             triggers: vec![BurnTrigger::OnSpaceClose],
             hide_until_floor: false,
         }),

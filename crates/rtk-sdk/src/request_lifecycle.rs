@@ -422,8 +422,24 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, space: SpaceId, change: Change) -> Result
         Change::DeadLetter { generation, .. } => Some((StateChange::DeadLetter, *generation)),
         Change::Redrive { .. } => None,
     };
-    if stated.is_some() {
-        compose.state_change = stated;
+    if let Some((mut state, generation)) = stated {
+        if principal != held.requester
+            && matches!(state, StateChange::Accept | StateChange::ResolveDispute)
+        {
+            let opening = ctx
+                .tx
+                .get(
+                    crate::coordination::OPENING,
+                    &crate::request::key(space, held.request_id()),
+                )?
+                .ok_or(Outcome::DependencyMissing)?;
+            state = if state == StateChange::Accept {
+                StateChange::AppointedAccept(opening)
+            } else {
+                StateChange::AppointedResolve(opening)
+            };
+        }
+        compose.state_change = Some((state, generation));
         compose.request = Some(outbox::RequestHeader {
             request_id: held.request_id(),
             parent: None,

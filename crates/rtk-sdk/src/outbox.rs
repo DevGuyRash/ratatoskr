@@ -726,6 +726,17 @@ pub(crate) fn inherited_burn(
     compose: &Compose,
 ) -> Result<(HeaderBurnClass, rtk_proto::MessageLineage)> {
     let mut burn_class = chosen_burn(ctx, record, compose)?;
+    if matches!(compose.payload, Payload::Text(_))
+        && let Some(request) = &compose.request
+        && crate::request_close::waits(&burn_class.triggers)
+        && !crate::request_close::known(
+            ctx.tx,
+            compose.space,
+            request.parent.map_or(request.request_id, |p| p.0),
+        )?
+    {
+        return Err(Outcome::DependencyMissing.into());
+    }
     let lineage = crate::lineage::compose(ctx, record, compose, &mut burn_class)?;
     burn_class = crate::request_close::applicable(&compose.payload.kind(), burn_class);
     Ok((burn_class, lineage))

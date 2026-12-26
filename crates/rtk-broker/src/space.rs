@@ -692,6 +692,10 @@ struct RequestRecord {
     hop_count: u32,
     effect_class: Option<EffectClass>,
     requester: DeviceId,
+    principal: PrincipalId,
+    appointment: Option<[u8; 32]>,
+    first_child: Option<RequestId>,
+    sibling: Option<RequestId>,
 }
 
 /// Evidence replay cannot roll back membership/policy progress already restored from authority.
@@ -3389,11 +3393,24 @@ where
             })
             .await?;
         }
+        let mut sibling = None;
+        if let Some(parent) = header.parent_request
+            && let Some(bytes) = txn.get(StateTable::Registers, request_key(parent)).await?
+        {
+            let mut record: RequestRecord = decode(&bytes)?;
+            sibling = record.first_child.replace(header.request_id);
+            txn.put(StateTable::Registers, request_key(parent), encode(&record)?)
+                .await?;
+        }
         let record = RequestRecord {
+            sibling,
+            first_child: None,
             digest: header.ancestry_digest,
             hop_count: header.hop_count,
             effect_class: header.effect_class,
             requester: caller.device,
+            principal: caller.principal,
+            appointment: None,
         };
         txn.put(
             StateTable::Registers,
@@ -3425,27 +3442,97 @@ where
             txn.put(StateTable::Registers, dependents_key, encode(&())?)
                 .await?;
         }
-        let requester = match txn.get(StateTable::Registers, request_key(request)).await? {
-            Some(bytes) => decode::<RequestRecord>(&bytes)?.requester,
+        let mut record = match txn.get(StateTable::Registers, request_key(request)).await? {
+            Some(bytes) => decode::<RequestRecord>(&bytes)?,
             None => return Ok(false),
         };
-        let own = self
-            .roster
-            .members
-            .get(&requester)
-            .is_some_and(|entry| entry.principal == caller.principal);
-        let change = header.claimed_state_change.filter(|change| match change {
+        let own = record.principal == caller.principal;
+        let mut children = false;
+        if own
+            && matches!(
+                header.claimed_state_change,
+                Some(StateChange::Cancel | StateChange::CancelDescendants)
+            )
+        {
+            let mut pending = Vec::from_iter(record.first_child);
+            let mut visited = 0;
+            while let Some(id) = pending.pop() {
+                visited += 1;
+                if visited > 65_536 {
+                    return Err(BrokerError::refused(Outcome::Overloaded));
+                }
+                let child: RequestRecord = decode(
+                    &txn.get(StateTable::Registers, request_key(id))
+                        .await?
+                        .ok_or_else(BrokerError::not_found)?,
+                )?;
+                pending.extend(child.sibling);
+                pending.extend(child.first_child);
+                let mut claim: ClaimRecord = txn
+                    .get(StateTable::Registers, claim_key(id))
+                    .await?
+                    .map(|b| decode(&b))
+                    .transpose()?
+                    .unwrap_or_default();
+                if claim.claim.is_some() || claim.closed_at.is_some() {
+                    continue;
+                }
+                claim.closed_at = Some(now);
+                txn.put(StateTable::Registers, claim_key(id), encode(&claim)?)
+                    .await?;
+                let key = crate::closure::request_key(id);
+                let mut timeline: rtk_retention::request::RequestTimeline = txn
+                    .get(StateTable::Registers, key)
+                    .await?
+                    .map(|b| decode(&b))
+                    .transpose()?
+                    .unwrap_or_default();
+                timeline.linked(digest, now);
+                txn.put(StateTable::Registers, key, encode(&timeline)?)
+                    .await?;
+                if let Some(mut generation) = txn.get_claim(id).await? {
+                    generation.closed_at = Some(now);
+                    txn.put_claim(generation).await?;
+                }
+                children = true;
+            }
+        }
+        let change = if let Some(change) = header.claimed_state_change {
+            let verified = rtk_retention::request::resolve(
+                &mut record.appointment,
+                self.space,
+                request,
+                change,
+                caller.principal,
+                own,
+            )
+            .map_err(|e| BrokerError::from_outcome(&e))?;
+            if matches!(change, StateChange::Appoint(_)) && own {
+                txn.put(
+                    StateTable::Registers,
+                    request_key(request),
+                    encode(&record)?,
+                )
+                .await?;
+            }
+            verified
+        } else {
+            None
+        };
+        let change = change.filter(|change| match change {
             StateChange::Decline => exhausted,
             StateChange::Complete
             | StateChange::Cancel
             | StateChange::DeadLetter
+            | StateChange::AppointedAccept(_)
+            | StateChange::AppointedResolve(_)
             | StateChange::Dispute => true,
             StateChange::Accept | StateChange::ResolveDispute => own,
             _ => false,
         });
         let stored = txn.get(StateTable::Registers, timeline_key).await?;
         let Some(change) = change else {
-            return Ok(dependent && stored.is_some());
+            return Ok(children || (dependent && stored.is_some()));
         };
         let mut timeline: rtk_retention::request::RequestTimeline = stored
             .map(|bytes| decode(&bytes))
@@ -3458,7 +3545,8 @@ where
         }
         txn.put(StateTable::Registers, timeline_key, encode(&timeline)?)
             .await?;
-        Ok(dependent
+        Ok(children
+            || dependent
             || txn
                 .get(StateTable::Registers, dependents_key)
                 .await?
@@ -3644,12 +3732,16 @@ where
             StateChange::Cancel => {
                 let holder = matches!(coordinator.state(), ClaimState::Held(claim)
                     if claim.accepts(caller.device, header.claim_generation, now));
-                if !holder && request_record.requester != caller.device {
+                if !holder && request_record.principal != caller.principal {
                     return Err(BrokerError::refused(Outcome::Fenced));
                 }
                 closed = true;
             }
-            StateChange::Accept
+            StateChange::CancelDescendants
+            | StateChange::Appoint(_)
+            | StateChange::AppointedAccept(_)
+            | StateChange::AppointedResolve(_)
+            | StateChange::Accept
             | StateChange::Dispute
             | StateChange::ResolveDispute
             | StateChange::RaiseRetentionFloor(_)
@@ -5263,6 +5355,8 @@ where
             }
         };
         self.publish_committed().await;
+        self.retention_next = Some(Timestamp::UNIX_EPOCH);
+        self.maintain_retention().await;
         Ok(crate::request_control::ForceClosed {
             space: self.space,
             record,
@@ -7203,8 +7297,31 @@ where
 /// Apply a force-close from the authority journal under the space fence (§14.4, §19). Replay also creates the terminal row when an older primary lacks its message history.
 pub(crate) async fn apply_force_close<T: rtk_store::ApplyTxn>(
     tx: &mut T,
+    notice: HeaderDigest,
     result: &crate::request_control::ForceClosed,
 ) -> rtk_store::StoreResult<()> {
+    use crate::journal::{store_encode, store_invalid};
+    let timeline_key = crate::closure::request_key(result.record.request);
+    let mut timeline: rtk_retention::request::RequestTimeline = tx
+        .get_sequenced(StateTable::Registers, timeline_key)
+        .await?
+        .map(|bytes| rtk_codec::from_slice(&bytes))
+        .transpose()
+        .map_err(store_invalid)?
+        .unwrap_or_default();
+    timeline.linked(notice, result.record.at);
+    tx.put_sequenced(
+        StateTable::Registers,
+        timeline_key,
+        store_encode(&timeline)?,
+    )
+    .await?;
+    tx.put_sequenced(
+        StateTable::Registers,
+        crate::retention_policy::deadline_key(),
+        store_encode(&Some(Timestamp::UNIX_EPOCH))?,
+    )
+    .await?;
     let key = claim_key(result.record.request);
     let mut record: ClaimRecord = tx
         .get_sequenced(StateTable::Registers, key)

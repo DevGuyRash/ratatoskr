@@ -874,7 +874,7 @@ pub(crate) fn apply_sequenced(
                     ctx,
                     record.space,
                     sender,
-                    header.statement.sender_device,
+                    &header.statement,
                     bytes,
                     annotation.statement.delivered_at,
                 ) {

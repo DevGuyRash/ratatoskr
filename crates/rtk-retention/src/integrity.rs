@@ -40,6 +40,8 @@ pub(crate) fn verify_sender<'a>(
 /// additionally checks every referenced signed header and its sequencer timestamp.
 #[derive(Clone, Debug)]
 pub struct RequestClosure {
+    /// Digest of a verified force-close notice or authenticated ancestor cancellation (§14.4).
+    pub linked_close: Option<HeaderDigest>,
     pub request: RequestId,
     pub transitions: Vec<HeaderDigest>,
     pub acceptance_or_lapse: Option<HeaderDigest>,
@@ -402,6 +404,15 @@ fn verify_authorization(
             let mut operational = false;
             for digest in transitions {
                 require(unique.insert(*digest), "duplicate transition")?;
+                if close.linked_close == Some(*digest) {
+                    require(
+                        transitions.first() == Some(digest)
+                            && close.operational_closed_at <= closed_at,
+                        "linked closure binding",
+                    )?;
+                    operational = true;
+                    continue;
+                }
                 let m = verify_state_message(*digest, h.space, &state_index, c)?;
                 require(
                     m.header.statement.subject_request() == h.subject_request()
@@ -429,19 +440,21 @@ fn verify_authorization(
                         && *window_end == close.window_end,
                     "dispute proof mismatch",
                 )?;
-                let record = verify_state_message(
-                    acceptance_or_lapse.ok_or(Error::Contradicted("missing acceptance/lapse"))?,
-                    h.space,
-                    &state_index,
-                    c,
-                )?;
+                let digest =
+                    acceptance_or_lapse.ok_or(Error::Contradicted("missing acceptance/lapse"))?;
                 let end = window_end.ok_or(Error::Contradicted("missing dispute window"))?;
-                require(
-                    record.header.statement.subject_request() == h.subject_request()
-                        && record.annotation.statement.delivered_at <= end
-                        && end <= closed_at,
-                    "dispute window not closed",
-                )?;
+                let at = if close.linked_close == Some(digest) {
+                    require(transitions.first() == Some(&digest), "unbound lapse")?;
+                    close.operational_closed_at
+                } else {
+                    let record = verify_state_message(digest, h.space, &state_index, c)?;
+                    require(
+                        record.header.statement.subject_request() == h.subject_request(),
+                        "acceptance belongs to another request",
+                    )?;
+                    record.annotation.statement.delivered_at
+                };
+                require(at <= end && end <= closed_at, "dispute window not closed")?;
             } else {
                 require(
                     triggers.contains(&BurnTrigger::OnOperationalClose)

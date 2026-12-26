@@ -279,6 +279,14 @@ fn apply_notice_payload(
     match &notice.notice {
         rtk_broker::wire::Notice::RequestForceClosed { report, .. } => {
             crate::safety::apply_force_close(ctx, annotation.space, report)?;
+            crate::request_close::force(
+                ctx.tx,
+                annotation.space,
+                report.request,
+                annotation.header_digest,
+                report.at,
+            )?;
+            crate::request_close::settle(ctx, annotation.space)?;
         }
         rtk_broker::wire::Notice::Policy(policy)
         | rtk_broker::wire::Notice::Floor { policy, .. } => {

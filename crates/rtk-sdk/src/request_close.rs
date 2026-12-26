@@ -3,9 +3,8 @@
 //!
 //! What this endpoint still shows is decided by the request's own lifecycle, which it derives from
 //! the sealed statements. The sequencer sees only the state changes that signed headers claim, so
-//! a tombstone is checked against those. Where the two differ, because a named authority accepted
-//! or an operator force-closed, a tombstone from the sequencer deletes nothing here and the
-//! lifecycle decides alone.
+//! a tombstone is checked against those and signed force-close notices. Members with the
+//! full request also require the local lifecycle to agree on dispute closure.
 use rtk_proto::{HeaderBurnClass, PublicHeader, SignedAnnotation, SignedHeader, Tombstone};
 use rtk_retention::integrity::RequestClosure;
 use rtk_retention::request::{Author, RequestParties, RequestTimeline};
@@ -18,6 +17,92 @@ use crate::Result;
 use crate::endpoint::{Ctx, Endpoint};
 use crate::receive::{MessageRecord, MessageStatus};
 use crate::store::Tx;
+
+/// Only closure facts travel to a new reader. No history row, text, operation,
+/// evidence, effect key or authority to execute is reconstructed from this state.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Pending {
+    parent: Option<RequestId>,
+    parties: RequestParties,
+    timeline: RequestTimeline,
+    remaining: std::collections::BTreeSet<DeviceId>,
+}
+
+pub(crate) type Snapshot = std::collections::BTreeMap<RequestId, Pending>;
+
+const ACTIVE: &str = "request-handoff";
+
+/// Retire finished timelines at a common sequencer cut, never by a reader's clock.
+/// Keep the same bounded set at old and new holders across subsequent admissions.
+pub(crate) fn epoch(tx: &Tx<'_>, space: SpaceId, at: Timestamp) -> Result<()> {
+    let snapshot = snapshot(tx, space)?;
+    tx.delete_prefix(ACTIVE, space.as_bytes())?;
+    for (request, pending) in snapshot {
+        if pending
+            .timeline
+            .closes_at(BurnTrigger::OnDisputeClose)?
+            .is_none_or(|end| end > at)
+        {
+            tx.put(ACTIVE, &crate::request::key(space, request), &())?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn snapshot(tx: &Tx<'_>, space: SpaceId) -> Result<Snapshot> {
+    let mut result = Snapshot::new();
+    // Bound both the scan and its contribution to the Welcome. Missing facts
+    // retain the normal dependency-missing refusal.
+    let mut budget = 128 * 1024usize;
+    for (key, ()) in tx.scan_after::<()>(ACTIVE, space.as_bytes(), None, 1024)? {
+        let parties = tx.require(PARTIES, &key, "request parties")?;
+        let request = RequestId::from_bytes(
+            *key.last_chunk::<16>()
+                .ok_or_else(|| crate::store::corrupt(PARTIES))?,
+        );
+        let timeline = tx
+            .get::<RequestTimeline>(TIMELINE, &key)?
+            .unwrap_or_default();
+        let pending = Pending {
+            parent: tx.get(PARENT, &key)?,
+            parties,
+            timeline,
+            remaining: tx.get(REMAINING, &key)?.unwrap_or_default(),
+        };
+        let Some(left) = budget.checked_sub(16 + rtk_codec::to_vec(&pending)?.len()) else {
+            break;
+        };
+        budget = left;
+        result.insert(request, pending);
+    }
+    Ok(result)
+}
+
+pub(crate) fn install(tx: &Tx<'_>, space: SpaceId, snapshot: &Snapshot) -> Result<()> {
+    tx.delete_prefix(ACTIVE, space.as_bytes())?;
+    tx.delete_prefix(CHILD, space.as_bytes())?;
+    for (request, pending) in snapshot {
+        let key = crate::request::key(space, *request);
+        tx.put(ACTIVE, &key, &())?;
+        if let Some(parent) = pending.parent {
+            child(tx, space, parent, *request)?;
+        }
+        tx.put(PARTIES, &key, &pending.parties)?;
+        tx.put(REMAINING, &key, &pending.remaining)?;
+        tx.put(TIMELINE, &key, &pending.timeline)?;
+    }
+    Ok(())
+}
+
+const PARENT: &str = "closure-parent";
+const CHILD: &str = "closure-child";
+
+fn child(tx: &Tx<'_>, space: SpaceId, parent: RequestId, id: RequestId) -> Result<()> {
+    tx.put(PARENT, &crate::request::key(space, id), &parent)?;
+    let mut key = crate::request::key(space, parent);
+    key.extend_from_slice(id.as_bytes());
+    tx.put(CHILD, &key, &id)
+}
 
 const TIMELINE: &str = "request-timeline";
 const STATEMENT: &str = "request-close-statement";
@@ -65,6 +150,10 @@ pub(crate) fn record(
     };
     let parties = ctx.tx.get::<RequestParties>(PARTIES, &key)?;
     if statement.kind == Kind::Request && parties.is_none() {
+        ctx.tx.put(ACTIVE, &key, &())?;
+        if let Some(parent) = statement.parent_request {
+            child(ctx.tx, space, parent, request)?;
+        }
         ctx.tx.put(PARTIES, &key, &RequestParties::new(author))?;
         let members = crate::space::shown_roster(ctx, space)?;
         let pool = rtk_delivery::ClaimCoordinator::pool(
@@ -83,9 +172,45 @@ pub(crate) fn record(
     {
         parties.release();
     }
-    if !parties.take(change, author, statement.claim_generation, at) {
+    let counts = parties.take_in(
+        (space, request),
+        change,
+        author,
+        statement.claim_generation,
+        at,
+    )?;
+    if matches!(change, rtk_proto::StateChange::Appoint(_)) {
+        return ctx.tx.put(PARTIES, &key, &parties);
+    }
+    if !counts {
         tracing::warn!(target: "rtk_sdk", %space, position = annotated.seq.0, "a change of a request by somebody who may not make it counts for nothing");
         return Ok(());
+    }
+    if sender == parties.requester()
+        && matches!(
+            change,
+            rtk_proto::StateChange::Cancel | rtk_proto::StateChange::CancelDescendants
+        )
+    {
+        let mut pending = vec![request];
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(parent) = pending.pop() {
+            if !seen.insert(parent) || seen.len() > 65_536 {
+                return Err(rtk_types::Outcome::Malformed.into());
+            }
+            for (_, id) in ctx
+                .tx
+                .scan::<RequestId>(CHILD, &crate::request::key(space, parent))?
+            {
+                pending.push(id);
+                let child = crate::request::key(space, id);
+                if let Some(party) = ctx.tx.get::<RequestParties>(PARTIES, &child)?
+                    && party.holder().is_none()
+                {
+                    force(ctx.tx, space, id, annotated.header_digest, at)?;
+                }
+            }
+        }
     }
     // On catch-up the claim and renewals can already be tombstones (§6.9).
     // Only project a transition that passed the same signer, authority, lease
@@ -193,8 +318,27 @@ fn stands(ctx: &mut Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<bool> {
     .is_ok())
 }
 
+/// The caller has verified the notice's sequencer signature and payload binding.
+pub(crate) fn force(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    digest: HeaderDigest,
+    at: Timestamp,
+) -> Result<()> {
+    let key = crate::request::key(space, request);
+    let mut timeline = tx
+        .get::<RequestTimeline>(TIMELINE, &key)?
+        .unwrap_or_default();
+    timeline.linked(digest, at);
+    tx.put(TIMELINE, &key, &timeline)?;
+    changed(tx, space, request)
+}
+
 pub(crate) fn known(tx: &Tx<'_>, space: SpaceId, request: RequestId) -> Result<bool> {
-    tx.exists(PARTIES, &crate::request::key(space, request))
+    let key = crate::request::key(space, request);
+    Ok(tx.exists(ACTIVE, &key)?
+        || tx.exists(PARTIES, &key)? && crate::request::load(tx, space, request)?.is_some())
 }
 
 /// §6.7: an independent quote has no request. Bind its otherwise random ID to
@@ -381,6 +525,9 @@ pub(crate) fn closure(
         }
         let mut statements = Vec::new();
         for digest in &closure.transitions {
+            if closure.linked_close == Some(*digest) {
+                continue;
+            }
             let Some(seq) =
                 tx.get::<Seq>(STATEMENT, &statement_key(header.space, request, *digest))?
             else {

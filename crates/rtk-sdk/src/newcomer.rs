@@ -108,6 +108,8 @@ pub(crate) struct Admission {
 /// an anchor names.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct State {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    requests: crate::request_close::Snapshot,
     /// Later devices inherit the original pair opening, even on readmission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     paired_at: Option<Timestamp>,
@@ -357,6 +359,7 @@ fn capture(ctx: &Ctx<'_>, space: SpaceId) -> Result<State> {
         }
     }
     Ok(State {
+        requests: crate::request_close::snapshot(ctx.tx, space)?,
         paired_at: record.paired_at,
         pending: crate::space_management::pending_changes(ctx.tx, space)?,
         audits,
@@ -515,6 +518,7 @@ pub(crate) fn epoch_started(
     crate::permission::follow_roster(ctx, space, own, &group.members, removes)?;
     crate::space_management::drop_abandoned(ctx, space, &group.members)?;
     crate::space_management::drop_left(ctx.tx, space, &group.members, removes)?;
+    crate::request_close::epoch(ctx.tx, space, at)?;
     let digest = capture(ctx, space)?.digest()?;
     let mut view = view(ctx.tx, space)?;
     view.starts.insert(group.epoch, digest);
@@ -741,6 +745,7 @@ pub(crate) fn accept(
         ctx.tx.put(crate::derivation::CONSENT, &key, projection)?;
     }
     // Whatever this device kept from an earlier stay in the space is not the space's state now.
+    crate::request_close::install(ctx.tx, space, &state.requests)?;
     crate::andon::replace(ctx.tx, space, &state.andons)?;
     crate::space_management::replace_pending(ctx.tx, space, &state.pending)?;
     for (name, audit) in &state.audits {

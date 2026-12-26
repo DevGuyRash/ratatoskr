@@ -423,6 +423,10 @@ pub struct MessageSendRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BurnChoice {
+    /// Same-space request for a message's operational or dispute close trigger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<RequestId>>")]
+    pub request: Option<RequestId>,
     #[schemars(with = "Vec<Via<BurnTrigger>>")]
     pub triggers: Vec<BurnTrigger>,
     /// Accept a trigger that may fire before the space's retention floor: the message is then

@@ -39,6 +39,8 @@ pub struct RequestParties {
     claim: Option<Claim>,
     /// The latest claim generation.
     generation: Generation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    appointment: Option<[u8; 32]>,
     closed: bool,
 }
 
@@ -49,8 +51,37 @@ impl RequestParties {
             requester: (author.device, author.principal),
             claim: None,
             generation: Generation(0),
+            appointment: None,
             closed: false,
         }
+    }
+
+    /// Resolve a sealed appointment against the signer of this exact transition.
+    pub fn take_in(
+        &mut self,
+        target: (rtk_types::SpaceId, RequestId),
+        change: StateChange,
+        author: Author,
+        generation: Generation,
+        at: Timestamp,
+    ) -> Result<bool, Error> {
+        let valid = resolve(
+            &mut self.appointment,
+            target.0,
+            target.1,
+            change,
+            author.principal,
+            self.requester.1 == author.principal,
+        )?;
+        Ok(match valid {
+            Some(StateChange::AppointedAccept(_) | StateChange::AppointedResolve(_)) => true,
+            Some(other) => self.take(other, author, generation, at),
+            None => false,
+        })
+    }
+
+    pub fn requester(&self) -> PrincipalId {
+        self.requester.1
     }
 
     /// The device that holds the claim, whether or not its lease still runs.
@@ -69,7 +100,7 @@ impl RequestParties {
     /// - A claim counts from a member that may claim, while no other claim runs.
     /// - Renewing, declining, completing and dead-lettering are the holder's, at its generation
     ///   and within its lease.
-    /// - Cancelling is the holder's or the requester device's.
+    /// - Cancelling is the holder's or the requester's.
     /// - Accepting and resolving a dispute are the requester's.
     /// - A dispute counts from anybody. It only keeps evidence longer, and an acceptance
     ///   authority that the sealed request names may raise one, whom no header shows.
@@ -116,26 +147,68 @@ impl RequestParties {
                 holds
             }
             StateChange::Complete | StateChange::Cancel => {
-                let may =
-                    holds || (change == StateChange::Cancel && self.requester.0 == author.device);
+                let may = holds
+                    || (change == StateChange::Cancel && self.requester.1 == author.principal);
                 if may {
                     self.closed = true;
                 }
                 may
             }
             StateChange::DeadLetter => holds,
-            StateChange::Accept | StateChange::ResolveDispute => {
+            StateChange::CancelDescendants | StateChange::Accept | StateChange::ResolveDispute => {
                 self.requester.1 == author.principal
             }
             StateChange::Dispute => true,
-            StateChange::CloseSpace | StateChange::RaiseRetentionFloor(_) => false,
+            StateChange::AppointedAccept(_) | StateChange::AppointedResolve(_) => false,
+            StateChange::Appoint(_)
+            | StateChange::CloseSpace
+            | StateChange::RaiseRetentionFloor(_) => false,
         }
+    }
+}
+
+/// Bind a fresh opening to one principal and one request, without listing that
+/// principal in a public header before they exercise the appointment.
+pub fn appointment(
+    space: rtk_types::SpaceId,
+    request: RequestId,
+    principal: PrincipalId,
+    opening: [u8; 16],
+) -> Result<[u8; 32], Error> {
+    Ok(rtk_proto::tagged_digest(
+        "ratatoskr.request.appointment",
+        &(space, request, principal, opening),
+    )?)
+}
+
+/// Inspect only authenticated changes. A later requester appointment supersedes the former one.
+pub fn resolve(
+    current: &mut Option<[u8; 32]>,
+    space: rtk_types::SpaceId,
+    request: RequestId,
+    change: StateChange,
+    signer: PrincipalId,
+    requester: bool,
+) -> Result<Option<StateChange>, Error> {
+    match change {
+        StateChange::Appoint(commitment) => {
+            if requester {
+                *current = Some(commitment);
+            }
+            Ok(None)
+        }
+        StateChange::AppointedAccept(opening) | StateChange::AppointedResolve(opening) => {
+            Ok((*current == Some(appointment(space, request, signer, opening)?)).then_some(change))
+        }
+        _ => Ok(Some(change)),
     }
 }
 
 /// The sequenced state changes of one request that bear on its closure.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestTimeline {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    linked_close: Option<HeaderDigest>,
     operational: Option<Transition>,
     accepted: Option<Transition>,
     disputed: Option<Transition>,
@@ -143,6 +216,14 @@ pub struct RequestTimeline {
 }
 
 impl RequestTimeline {
+    /// A checked ancestor cancellation or force notice. Never restart a running dispute window.
+    pub fn linked(&mut self, notice: HeaderDigest, at: Timestamp) {
+        if self.operational.is_none() {
+            self.record(StateChange::Cancel, notice, at);
+            self.linked_close = Some(notice);
+        }
+    }
+
     /// Only after the driver has verified every eligible claimant declined (§6.6).
     /// The final signed decline is the operational close, without a result.
     pub fn exhausted(&mut self, decline: HeaderDigest, at: Timestamp) {
@@ -160,12 +241,18 @@ impl RequestTimeline {
                     ..Self::default()
                 };
             }
-            StateChange::Accept if self.disputed.is_none() => self.accepted = transition,
+            StateChange::Accept | StateChange::AppointedAccept(_) if self.disputed.is_none() => {
+                self.accepted = transition
+            }
             StateChange::Dispute => {
                 self.disputed = transition;
                 self.resolved = None;
             }
-            StateChange::ResolveDispute if self.disputed.is_some() => self.resolved = transition,
+            StateChange::ResolveDispute | StateChange::AppointedResolve(_)
+                if self.disputed.is_some() =>
+            {
+                self.resolved = transition
+            }
             _ => {}
         }
     }
@@ -209,6 +296,7 @@ impl RequestTimeline {
         let dispute = trigger == BurnTrigger::OnDisputeClose;
         let later = [self.accepted, self.disputed, self.resolved];
         Ok(Some(RequestClosure {
+            linked_close: self.linked_close,
             request,
             transitions: std::iter::once(operational)
                 .chain(

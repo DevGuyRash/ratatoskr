@@ -657,21 +657,28 @@ impl Endpoint {
             );
             // The header states the change, so that the sequencer burns what the request's
             // closure burns (§8.4). A claimed request is cancelled once its holder stopped.
+            let me = ctx.principal()?;
             let cancelled = match command {
                 Command::Stopped {
                     request,
                     generation,
-                } => Some((request, generation)),
+                } => Some((request, rtk_proto::StateChange::Cancel, generation)),
                 Command::Cancel { request, .. } => crate::request::load(ctx.tx, space, request)?
-                    .filter(|held| {
-                        held.claim.is_none()
-                            && held.result.is_none()
-                            && held.header.statement.sender_device == ctx.inner.device
-                    })
-                    .map(|_| (request, rtk_types::Generation(0))),
+                    .filter(|held| held.requester == me)
+                    .map(|held| {
+                        (
+                            request,
+                            if held.claim.is_none() && held.result.is_none() {
+                                rtk_proto::StateChange::Cancel
+                            } else {
+                                rtk_proto::StateChange::CancelDescendants
+                            },
+                            rtk_types::Generation(0),
+                        )
+                    }),
                 _ => None,
             };
-            if let Some((request, generation)) = cancelled {
+            if let Some((request, change, generation)) = cancelled {
                 compose.request = Some(crate::outbox::RequestHeader {
                     request_id: request,
                     parent: None,
@@ -680,7 +687,7 @@ impl Endpoint {
                     capability: None,
                     effect_key: None,
                 });
-                compose.state_change = Some((rtk_proto::StateChange::Cancel, generation));
+                compose.state_change = Some((change, generation));
             }
             crate::outbox::queue(ctx, compose)
         })

@@ -274,6 +274,7 @@ impl Life {
 
 fn burn(trigger: BurnTrigger, hide_until_floor: bool) -> Option<BurnChoice> {
     Some(BurnChoice {
+        request: None,
         triggers: vec![trigger],
         hide_until_floor,
     })
@@ -628,6 +629,14 @@ async fn a_request_and_its_inputs_burn_when_it_is_cancelled() {
 impl Life {
     /// The first member asks something of `target`, or of everybody.
     async fn ask(&self, byte: u8, target: Option<PrincipalId>) -> RequestId {
+        self.ask_under(byte, target, None).await
+    }
+    async fn ask_under(
+        &self,
+        byte: u8,
+        target: Option<PrincipalId>,
+        parent: Option<RequestId>,
+    ) -> RequestId {
         let request = RequestId::from_bytes([byte; 16]);
         completed(
             self.api[0]
@@ -639,7 +648,7 @@ impl Life {
                     operation: "send".into(),
                     args: serde_json::json!({"input": byte}),
                     capability_ref: None,
-                    parent_request: None,
+                    parent_request: parent,
                     deadline: rtk_env::Clock::now(&rtk_env::SystemClock)
                         .saturating_add(DurationMs::from_hours(1)),
                     wake: WakeLevel::None,
@@ -818,8 +827,119 @@ async fn a_message_without_a_request_waits_for_none() {
     life.close().await;
 }
 
-/// PRD §8.1: a closure the sequencer cannot burn by deletes at the members when it happens,
-/// whether or not anybody reads.
+/// §8.4–6. A normal send can bind an input to one request, independently of a reply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_names_the_request_whose_end_burns_it() {
+    let life = Life::new().await;
+    life.envelope(DurationMs::ZERO, None).await;
+    let first = life.ask(195, None).await;
+    let other = life.ask(196, None).await;
+    let mut send = life.message("instructions", burn(BurnTrigger::OnOperationalClose, false));
+    let mut unknown = send.clone();
+    unknown.burn.as_mut().unwrap().request = Some(RequestId::from_bytes([197; 16]));
+    assert_outcome(
+        &life.api[0].call::<ops::MessageSend>(&unknown).await,
+        Outcome::DependencyMissing,
+    );
+    send.burn.as_mut().unwrap().request = Some(first);
+    let input = life.send(0, send).await;
+    assert_eq!(
+        life.host(input)
+            .await
+            .unwrap()
+            .header
+            .statement
+            .subject_request(),
+        first
+    );
+    life.answer(other, b"done").await;
+    assert!(life.read(1, input).await.is_ok());
+    life.answer(first, b"done").await;
+    until(async || life.host(input).await.is_none()).await;
+    for member in 0..2 {
+        life.gone(member, input).await;
+    }
+    life.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_a_parent_burns_an_unclaimed_child_input_at_the_sequencer() {
+    let life = Life::new().await;
+    life.envelope(DurationMs::ZERO, None).await;
+    let parent = life.ask(193, None).await;
+    let child = life.ask_under(194, None, Some(parent)).await;
+    let input = life
+        .about(
+            0,
+            child,
+            "child instructions",
+            Some(BurnTrigger::OnOperationalClose),
+            None,
+        )
+        .await;
+    completed(
+        life.api[0]
+            .call::<ops::RequestCancel>(&CancelRequest {
+                space: life.space(),
+                request: parent,
+                reason: "stop".into(),
+            })
+            .await,
+    );
+    until(async || life.host(input).await.is_none()).await;
+    life.gone(1, input).await;
+    life.close().await;
+}
+
+/// A sealed appointment authorizes the named party's resolution at the sequencer too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn appointed_resolution_burns_the_broker_copy() {
+    let life = Life::new().await;
+    life.envelope(DurationMs::ZERO, None).await;
+    let space = life.space();
+    let request = life.ask(198, None).await;
+    let owner = life.f.members[0].endpoint();
+    let party = life.f.members[1].endpoint();
+    life.answer(request, b"finished").await;
+    let evidence = life
+        .about(
+            0,
+            request,
+            "check this",
+            Some(BurnTrigger::OnDisputeClose),
+            None,
+        )
+        .await;
+    let appointment = owner
+        .coordinate(
+            space,
+            rtk_delivery::CoordinationCommand::AcceptanceAuthority {
+                request,
+                authority: life.f.members[1].principal(),
+            },
+        )
+        .await
+        .unwrap();
+    life.accepted(0, appointment).await;
+    let dispute = party
+        .dispute_request(space, request, "check", false)
+        .await
+        .unwrap();
+    life.accepted(1, dispute).await;
+    assert!(life.host(evidence).await.is_some());
+    let resolution = party
+        .dispute_request(space, request, "checked", true)
+        .await
+        .unwrap();
+    life.accepted(1, resolution).await;
+    until(async || life.host(evidence).await.is_none()).await;
+    for member in 0..2 {
+        life.gone(member, evidence).await;
+    }
+    life.close().await;
+}
+
+/// PRD §8.1. A forced close deletes at the members and the sequencer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_forced_close_deletes_the_inputs_before_anybody_reads() {
     let life = Life::new().await;
@@ -839,6 +959,7 @@ async fn a_forced_close_deletes_the_inputs_before_anybody_reads() {
         until(async || member.endpoint().erasure(input).await.unwrap() != rtk_sdk::Erasure::Held)
             .await;
     }
+    until(async || life.host(input).await.is_none()).await;
     life.close().await;
 }
 
@@ -1389,9 +1510,9 @@ async fn closure_redacts_a_quote_and_burns_the_edited_input() {
 }
 
 /// §7.3, §8.6: joining after the request differs from being outside its audience.
-/// No old header reached the newcomer, so no body dependent on that proof may stick.
+/// The authority snapshot carries the live lease without the request or progress body.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_missing_request_header_leaves_no_unverifiable_input() {
+async fn a_newcomer_reads_an_input_and_honors_the_existing_claim() {
     let life = Life::new().await;
     life.envelope(DurationMs::ZERO, None).await;
     let request = life.ask(224, None).await;
@@ -1434,13 +1555,20 @@ async fn a_missing_request_header_leaves_no_unverifiable_input() {
             .is_none()
     );
     assert!(late.history_entry(progress).await.unwrap().is_none());
-    let row = late.history_entry(input).await.unwrap().unwrap();
-    assert_eq!(
-        row.status,
-        rtk_sdk::HistoryStatus::Denied(Outcome::DependencyMissing)
-    );
-    assert!(late.body(input).await.is_err());
-    assert_eq!(life.find(2, "temporary instructions").await, None);
+    until(async || life.read(2, input).await.is_ok()).await;
+    let result = worker
+        .send_result(
+            space,
+            life.thread().await,
+            request,
+            rtk_proto::ResultStatus::Completed,
+            b"finished".to_vec(),
+        )
+        .await
+        .unwrap();
+    life.accepted(1, result).await;
+    life.gone(2, input).await;
+    until(async || life.host(input).await.is_none()).await;
     let next = life.send(0, life.message("independent news", None)).await;
     until(async || life.read(2, next).await.is_ok()).await;
     life.close().await;
@@ -1494,7 +1622,7 @@ async fn a_quoted_aside_does_not_supply_missing_request_authority() {
     );
     assert!(life.read(1, input).await.is_ok());
     let late = life.f.members[2].endpoint();
-    let status = late.history_entry(input).await.unwrap().unwrap().status;
+    until(async || life.read(2, input).await.is_ok()).await;
     life.answer(request, b"complete").await;
     until(async || life.host(input).await.is_none()).await;
     let next = life.send(0, life.message("still here", None)).await;
@@ -1503,14 +1631,7 @@ async fn a_quoted_aside_does_not_supply_missing_request_authority() {
     let kept = life.read(2, input).await.is_ok();
     assert!(life.read(2, aside).await.is_ok());
     life.close().await;
-    assert!(
-        !kept,
-        "request input remained readable after closure, initial status {status:?}"
-    );
-    assert_eq!(
-        status,
-        rtk_sdk::HistoryStatus::Denied(Outcome::DependencyMissing)
-    );
+    assert!(!kept, "request input remained readable after closure");
 }
 
 /// §8.3–§8.4: the final view is gone immediately. Its stored copy waits
