@@ -878,15 +878,89 @@ async fn a_saved_quorum_cannot_cut_off_later_work() {
 /// the first person may select an earlier point, appoint alone or enrol the other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_last_common_stretch_and_destination_survive_a_cut_after_each_vote() {
-    fresh_journey(false).await;
+    fresh_journey(false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_later_administrators_can_appoint_while_the_founder_is_offline() {
-    fresh_journey(true).await;
+    fresh_journey(true, false).await;
 }
 
-async fn fresh_journey(team: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn members_compare_the_two_saved_endings_and_keep_only_the_common_history() {
+    fresh_journey(true, true).await;
+}
+
+/// The extra member kept the last item before a restore. Use the shipped
+/// programs to send and to hand over that copy. Neither voter was connected
+/// to this instance. All files are in the disposable SQLite fixture.
+async fn earlier_ending(
+    env: &Env,
+    remote: &str,
+    member: &mut Daemon,
+    space: rtk_types::SpaceId,
+    last: rtk_types::Seq,
+) -> (Process, Vec<std::path::PathBuf>) {
+    let (state, _, address) = replacement_config(env, remote);
+    let original = fs::read_to_string(state.join("broker.toml"))
+        .unwrap()
+        .replace("127.0.0.1:0", address);
+    let restored = state.join("restored.toml");
+    fs::write(&restored, &original).unwrap();
+    let mut continued = original;
+    for store in ["primary.db", "authority.db", "evidence.db"] {
+        let copy = format!("earlier-{store}");
+        rusqlite::Connection::open(env.path(store))
+            .unwrap()
+            .execute("VACUUM INTO ?1", [env.path(&copy).to_str().unwrap()])
+            .unwrap();
+        continued = continued.replace(&format!("/{store}\""), &format!("/{copy}\""));
+    }
+    let prior = state.join("earlier.toml");
+    fs::write(&prior, continued).unwrap();
+    let (broker, _, mode) = Process::broker(&prior, &env.path("captures"), None, false).await;
+    assert_eq!(mode, "Serving");
+    member.restart().await;
+    let name = space.to_string();
+    done(
+        member,
+        &["send", "--space", &name, "--text", "other ending"],
+    )
+    .await;
+    let end = dropbox::search(member, space, "other ending").await[0]
+        .message
+        .seq;
+    assert_eq!(end.0, last.0 + 1);
+    let dir = env.path("saved-end");
+    done(
+        member,
+        &[
+            "bundle",
+            "export",
+            "--space",
+            &name,
+            "--after",
+            &last.0.to_string(),
+            "--output-dir",
+            dir.to_str().unwrap(),
+        ],
+    )
+    .await;
+    let mut paths = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "rtk"))
+        .collect::<Vec<_>>();
+    paths.sort();
+    assert!(!paths.is_empty());
+    drop(member.process.take());
+    drop(broker);
+    let (broker, _, mode) = Process::broker(&restored, &env.path("captures"), None, false).await;
+    assert_eq!(mode, "Serving");
+    (broker, paths)
+}
+
+async fn fresh_journey(team: bool, different: bool) {
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let configs = vec![""; if team { 4 } else { 2 }];
     let (mut people, mut old, remote) = provisioned::moderated_team(&env, &configs, 0).await;
@@ -982,6 +1056,14 @@ async fn fresh_journey(team: bool) {
         drop(owner.process.take());
     }
     drop(b.process.take());
+    let mut saved_end = Vec::new();
+    if different {
+        drop(a.process.take());
+        drop(old);
+        (old, saved_end) =
+            earlier_ending(&env, &remote, absent.as_mut().unwrap(), space, last).await;
+        a.restart().await;
+    }
     done(&a, &["send", "--space", name, "--text", "missing end"]).await;
     let omitted = dropbox::search(&a, space, "missing end").await[0]
         .message
@@ -993,6 +1075,22 @@ async fn fresh_journey(team: bool) {
     drop(old);
     fs::remove_file(state.join("broker.seed")).unwrap();
     b.restart().await;
+    if different {
+        let mut import = vec!["bundle", "import", "--file"];
+        import.extend(saved_end.iter().map(|p| p.to_str().unwrap()));
+        for _ in 0..2 {
+            let received = done(&b, &import).await;
+            assert_eq!(received["rejected"], 0, "{received}");
+            assert_eq!(received["accepted"], 1, "{received}");
+            b.restart().await;
+        }
+        assert_eq!(
+            dropbox::search(&b, space, "other ending").await[0]
+                .message
+                .seq,
+            omitted
+        );
+    }
     let (_, offer) = a
         .cli(
             &[
@@ -1049,6 +1147,14 @@ async fn fresh_journey(team: bool) {
         ] {
             assert!(words.contains(required), "{words}");
         }
+        if different {
+            assert!(
+                words.contains(&format!("conflicting records at position {}", omitted.0)),
+                "{words}"
+            );
+        } else {
+            assert!(!words.contains("conflicting records"), "{words}");
+        }
         if let Some(principal) = omitted_person {
             assert!(
                 words.contains(&principal.to_string()) && words.contains("invited again"),
@@ -1098,6 +1204,14 @@ async fn fresh_journey(team: bool) {
         assert_eq!(verified["destination"], next, "{verified}");
         assert_eq!(verified["through"], last.0);
         assert_eq!(verified["installed"], false);
+        assert_eq!(
+            verified["fork"],
+            if different {
+                json!(omitted)
+            } else {
+                Value::Null
+            }
+        );
     }
     let (_, again) = a
         .cli(
