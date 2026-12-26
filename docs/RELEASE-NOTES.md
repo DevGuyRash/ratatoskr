@@ -52,7 +52,7 @@ Tests carry out each of these on Linux, most of them with the built programs. Th
 - **Webhooks** send signed events to a test receiver and take events in.
 - **Extensions** can be added and run. One that changes something outside does it once, also after a crash, if the outside system keeps the key of each request and answers a lookup by it. A test server stood for that system. With any other system a call that broke off stays unknown until you settle it.
 - **Calls on Linux,** also through a forwarder that somebody else runs. The program labels every call "unproven in this build".
-- **Installation as a system service** (`rtk install --system`), which keeps secrets from agents under your account, in a disposable virtual machine: installing, upgrading, going back, repairing and removing. Attacks from other accounts, from agents under your account and with your own token got no key and no value.
+- **Installation as a system service** (`rtk install --system`), which keeps secrets from agents under your account, in a disposable virtual machine: installing, upgrading, going back, repairing and removing. A message wakes an agent there, which starts under your own account while you are logged in. Attacks from other accounts, from agents under your account and with your own token got no key and no value.
 
 **How fast it is,** measured with release programs on a quiet machine of GitHub's, on a version a few hours older than this one: founding an installation takes 1.4 seconds, starting it again about 5, joining a server by invitation 1.8, and a first message to somebody on another computer 3. Everything else in the first steps took less than 1.5.
 
@@ -142,7 +142,6 @@ Do not rely on these.
 **Installing and running**
 
 - **Keeping your keys from your agents on macOS and Windows.** The system install for them is written, and nobody has shown that it does what it promises there. For secrets a custodian on another machine is meant to do it, and [nobody has tried that there](#written-but-not-shown-to-work).
-- **Waking agents on a system install.** It is written, and its test in a virtual machine has not run. Hooks and file drop work there.
 - **A server that loses nothing with its disk.** Set up with an object store it [comes back](operations.md#come-back-after-the-disk-is-lost) from a backup and keeps every removal, but the messages since that backup are gone, and conversations in which anything was written since have to start anew. Members' devices write into each by themselves about every half hour, so that is nearly every one unless the backup is minutes old. An existing server cannot be changed to that.
 - **A separate authority service with everything a server's own can do.** No shipped command enrolls a person there or revokes one, and its members cannot meet by link or by request.
 - **Changing the log key or a witness of the releases.** It takes a new installation by hand, and a system install cannot take on new release keys at all.
