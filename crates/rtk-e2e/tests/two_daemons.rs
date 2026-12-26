@@ -641,6 +641,103 @@ async fn content_waits_for_a_recent_verification_and_leaves_with_it() {
     pair.bob_reads("while bob is away").await;
 }
 
+/// A member admitted without history can still find and close a standing disclosure (§13.8).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_administrator_ends_a_link_from_the_room_indicator() {
+    let pair = pair().await;
+    let space = pair.space;
+    let expiry =
+        rtk_env::Clock::now(&rtk_env::SystemClock).saturating_add(DurationMs::from_hours(2));
+    let created = completed(
+        pair.alice
+            .call::<ops::LinkCreate>(&LinkCreateRequest {
+                passphrase_transfer: None,
+                uses: Some(3),
+                shortener: None,
+                space,
+                level: rtk_types::LinkLevel::L1,
+                verb: rtk_policy::LinkVerb::Post,
+                mode: rtk_policy::RetrievalMode::Repeatable,
+                messages: vec![],
+                expiry,
+                rights: vec![],
+                gateway: None,
+                approval: None,
+                gateway_endpoint: None,
+                secret_intake: None,
+                join: None,
+                enroll: None,
+            })
+            .await,
+    );
+    let link = created.link;
+    pair.bob_joins().await;
+    let indicator = completed(
+        pair.bob
+            .call::<ops::SpaceInventory>(&SpaceRequest { space })
+            .await,
+    )
+    .exported_objects;
+    assert!(indicator.contains("1 live sealed link"));
+    assert!(indicator.contains(&link.to_string()));
+    assert!(indicator.contains(&expiry.rfc3339()));
+    let view = completed(pair.bob.call::<ops::LinkGet>(&LinkRequest { link }).await);
+    assert!(view.credential_transfer.is_none());
+    assert!(!view.public_url.contains('#'));
+
+    let principal = pair.people[1].0;
+    let role = RoleWriteRequest {
+        space,
+        role: "administrators".into(),
+        if_generation: rtk_types::Generation(0),
+        rights: vec![rtk_policy::Right::new("space:admin").unwrap()],
+        constraints: vec![],
+        holders: vec![principal],
+        parents: vec![],
+        expires: None,
+        reason: "manage outstanding links".into(),
+        stop: vec![],
+    };
+    let response = pair.alice.call::<ops::RoleCreate>(&role).await;
+    assert!(matches!(
+        response.reply,
+        Reply::Reported {
+            outcome: Outcome::DurablyQueued,
+            ..
+        }
+    ));
+    until("the new member administers the space", || async {
+        let request = AuthorityRequest {
+            space,
+            principal,
+            operation: None,
+            thread: None,
+        };
+        completed(pair.bob.call::<ops::AuthorityGet>(&request).await)
+            .rights
+            .iter()
+            .any(|r| r.as_str() == "space:admin")
+    })
+    .await;
+    completed(
+        pair.bob
+            .call::<ops::LinkRevoke>(&LinkRevokeRequest {
+                link,
+                remove_guests: false,
+            })
+            .await,
+    );
+    assert!(completed(pair.alice.call::<ops::LinkGet>(&LinkRequest { link }).await).revoked);
+    let after = completed(
+        pair.bob
+            .call::<ops::SpaceInventory>(&SpaceRequest { space })
+            .await,
+    )
+    .exported_objects;
+    assert!(!after.contains(&link.to_string()));
+    assert!(!after.contains("unverified"));
+}
+
 /// A secret drop box in the pair's space for `creator`, by its URL.
 async fn secret_box(pair: &Pair, daemon: &Daemon, creator: PrincipalId) -> String {
     let golden: serde_json::Value =

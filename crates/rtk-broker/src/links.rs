@@ -39,10 +39,11 @@ use std::sync::{Arc, OnceLock, Weak};
 /// The capabilities ordinary links travel under (§4.1): one per level, so a session that did
 /// not negotiate a level cannot create or manage links of it.
 const CAPABILITIES: [&str; 3] = ["link.l0", "link.l1", "link.l2"];
-const OPS: [&str; 10] = [
+const OPS: [&str; 11] = [
     endpoint::CREATE,
     endpoint::GET,
     endpoint::LIST,
+    endpoint::INVENTORY,
     endpoint::REVOKE,
     endpoint::INVALIDATE,
     rtk_links::tickets::REDEEM,
@@ -90,6 +91,7 @@ where
     for op in [
         endpoint::GET,
         endpoint::LIST,
+        endpoint::INVENTORY,
         endpoint::REVOKE,
         endpoint::INVALIDATE,
     ]
@@ -406,6 +408,23 @@ where
                     return Err(BrokerError::not_found());
                 }
                 rtk_codec::to_vec(&row.info(shared.now()))?
+            }
+            endpoint::INVENTORY => {
+                let query = verified::<endpoint::InventoryQuery>(request)?;
+                let store = self
+                    .member_store(&shared, caller, query.space, &restore)
+                    .await?;
+                let inventory = store
+                    .inventory(query.nonce)
+                    .await
+                    .map_err(|e| BrokerError::from_outcome(&e))?;
+                let key = shared.keys.signing().clone();
+                let signed = shared
+                    .journals
+                    .compute()
+                    .submit(move || Signed::sign(inventory, &key))?
+                    .await??;
+                rtk_codec::to_vec(&signed)?
             }
             endpoint::LIST => {
                 let query = verified::<LinkListQuery>(request)?;

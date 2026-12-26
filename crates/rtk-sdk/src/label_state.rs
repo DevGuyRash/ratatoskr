@@ -455,6 +455,9 @@ pub(crate) fn snapshot(ctx: &Ctx<'_>, space: SpaceId) -> Result<LabelStateSnapsh
             .scan::<crate::StandingPath>("standing-plaintext-path", space.as_bytes())?
             .into_iter()
             .map(|(_, path)| path)
+            // Only gateway destinations feed the plaintext label. Thousands of inert
+            // link placeholders must not crowd the actual label inputs out of a Welcome.
+            .filter(|path| path.destination.is_some())
             .collect(),
         declarations: ctx
             .tx

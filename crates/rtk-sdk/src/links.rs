@@ -55,7 +55,7 @@ const REVOCATION: &str = "link-revocation";
 const CREATE_INTENT: &str = "link-create-intent";
 const PASTE: &str = "link-paste";
 const PASTE_CONSENT: &str = "link-paste-consent";
-/// What a `link-created` control told this device of a link, its own or another member's.
+/// Routing metadata learned from a declaration or broker read. Never proof of liveness.
 const DECLARED: &str = "link-declared";
 /// The gateway an L3 link of this endpoint is served through.
 const GATEWAY: &str = "link-gateway";
@@ -259,6 +259,35 @@ pub(crate) fn note_declared(ctx: &Ctx<'_>, d: &Declaration) -> Result<()> {
     Ok(())
 }
 
+/// A broker row takes precedence over an unconfirmed member declaration. Never reset
+/// a previously observed end just because a read was in flight.
+fn remember_link(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    link: LinkId,
+    creator: PrincipalId,
+    level: LinkLevel,
+) -> Result<()> {
+    let old = ctx.tx.get::<Declared>(DECLARED, link.as_bytes())?;
+    if old
+        .as_ref()
+        .is_some_and(|d| d.space == space && d.creator == creator && d.level == level)
+    {
+        return Ok(());
+    }
+    let ended_at = old.filter(|d| d.space == space).and_then(|d| d.ended_at);
+    ctx.tx.put(
+        DECLARED,
+        link.as_bytes(),
+        &Declared {
+            space,
+            creator,
+            level,
+            ended_at,
+        },
+    )
+}
+
 /// Who created `link`, as far as this device was told of it.
 pub(crate) fn creator_of(ctx: &Ctx<'_>, link: LinkId) -> Result<Option<PrincipalId>> {
     let declared = ctx.tx.get::<Declared>(DECLARED, link.as_bytes())?;
@@ -386,7 +415,7 @@ pub(crate) fn receive_revocation(
     bytes: &[u8],
 ) -> Result<()> {
     let link: LinkId = rtk_codec::from_slice(bytes)?;
-    // A device that joined after the declaration never counted the link.
+    // A control can arrive before the first inventory read.
     let Some(declared) = ctx.tx.get::<Declared>(DECLARED, link.as_bytes())? else {
         return Ok(());
     };
@@ -1147,7 +1176,7 @@ pub(crate) fn ledger_links(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<
 }
 
 impl Endpoint {
-    /// The space of a link this endpoint created, imported, or saw declared in a space, so that
+    /// The space of a link this endpoint created, imported, listed or saw declared, so that
     /// an administrator can inspect and revoke another member's link (§13.8).
     pub async fn link_scope(&self, link: LinkId) -> Result<Option<SpaceId>> {
         self.run(move |ctx| {
@@ -2080,6 +2109,46 @@ impl BrokerClient {
         Ok(info)
     }
 
+    /// Current room indicator (§13.8). Ask the sequencer directly, even on a first
+    /// read after joining. A declaration in a Welcome or a control is no proof of serving.
+    pub async fn link_inventory(&self, space: SpaceId) -> Result<BTreeMap<LinkId, wire::LiveLink>> {
+        let nonce = self
+            .endpoint
+            .run(move |ctx| {
+                crate::space::load(ctx.tx, space)?;
+                Ok(ctx.random())
+            })
+            .await?;
+        let frame = self
+            .domain_request(
+                capability(LinkLevel::L1)?,
+                wire::INVENTORY.into(),
+                wire::InventoryQuery { space, nonce },
+            )
+            .await?;
+        let signed: Signed<wire::LinkInventory> = rtk_codec::from_slice_with_limits(
+            &frame.body,
+            rtk_codec::Limits {
+                max_seq_len: rtk_links::serving::MAX_SPACE_LINKS,
+                ..rtk_codec::Limits::DEFAULT
+            },
+        )?;
+        self.endpoint
+            .run(move |ctx| {
+                let inventory = signed.verify(&crate::sequencer::key(ctx, space)?)?;
+                if inventory.space != space || inventory.nonce != nonce {
+                    return Err(Outcome::SignatureInvalid.into());
+                }
+                let mut live = signed.statement.live;
+                live.retain(|_, item| item.expiry > ctx.now);
+                for (&link, item) in &live {
+                    remember_link(ctx, space, link, item.creator, item.level)?;
+                }
+                Ok(live)
+            })
+            .await
+    }
+
     /// The space's links of every level, in ID order after `after`, at most `limit`.
     pub async fn link_list(
         &self,
@@ -2114,7 +2183,21 @@ impl BrokerClient {
         {
             return Err(Outcome::Malformed.into());
         }
-        rows.into_iter().map(|row| summary(row, &origin)).collect()
+        // The local API addresses get/revoke by ID alone. Remember every validated page,
+        // including a consumed join ticket whose pending redemptions can still be revoked.
+        let rows = rows
+            .into_iter()
+            .map(|row| summary(row, &origin))
+            .collect::<Result<Vec<_>>>()?;
+        self.endpoint
+            .run(move |ctx| {
+                for row in &rows {
+                    let d = &row.declaration;
+                    remember_link(ctx, space, d.link, d.creator, d.level)?;
+                }
+                Ok(rows)
+            })
+            .await
     }
 
     /// The level of a link of `space` this endpoint knows, or is about to be told of: the

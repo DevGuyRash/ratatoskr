@@ -1823,11 +1823,89 @@ async fn a_role_lets_a_member_create_links() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_administrator_finds_only_real_live_links_and_ends_an_older_snapshot() {
+    let world = world().await;
+    let snapshot = made(
+        &world,
+        LinkLevel::L1,
+        rtk_links::RetrievalMode::Repeatable,
+        None,
+    )
+    .await;
+    let space = snapshot.space;
+    let link = snapshot.prepared.link;
+    let ended = made_drop(&world, drop_input(space, LinkLevel::L1, 2, &world), None).await;
+    world.client.revoke_link(space, ended.link).await.unwrap();
+
+    // A genuine member declares another link but never creates it at the broker.
+    let mut claim = snapshot.created.summary.declaration.clone();
+    claim.link = rtk_types::LinkId::from_bytes([72; 16]);
+    let owner = &world.alice.endpoint;
+    let info = owner.space_info(space).await.unwrap();
+    let notice = claim.control_message().unwrap();
+    let sent = owner
+        .send(rtk_sdk::Compose::new(
+            space,
+            info.main_thread,
+            rtk_proto::Payload::Control(notice),
+        ))
+        .await
+        .unwrap();
+    world.client.wait_accepted(sent, WAIT).await.unwrap();
+    common::eventually(owner, || async {
+        owner.link_scope(claim.link).await.unwrap() == Some(space)
+    })
+    .await;
+
+    let (bob, client) = second_member(&world, space, 317).await;
+    let live = client.link_inventory(space).await.unwrap();
+    assert_eq!(live.keys().copied().collect::<Vec<_>>(), [link]);
+    assert_eq!(live[&link].creator, world.alice.principal);
+    assert_eq!(live[&link].verb, rtk_links::LinkVerb::View);
+    assert_eq!(live[&link].level, LinkLevel::L1);
+    assert_eq!(bob.endpoint.link_scope(link).await.unwrap(), Some(space));
+    assert!(bob.endpoint.link_credential(link).await.unwrap().is_none());
+    assert!(
+        !bob.endpoint
+            .history(space)
+            .await
+            .unwrap()
+            .iter()
+            .any(|row| row.message == snapshot.message)
+    );
+    assert!(client.revoke_link(space, link).await.is_err());
+
+    let admin = [rtk_policy::Right::new("space:admin").unwrap()].into();
+    let update = owner
+        .extend_authority(&world.client, space, bob.principal, admin)
+        .await
+        .unwrap();
+    world.client.wait_accepted(update, WAIT).await.unwrap();
+    common::eventually(&bob.endpoint, || async {
+        client.revoke_link(space, link).await.is_ok()
+    })
+    .await;
+    assert!(client.link_inventory(space).await.unwrap().is_empty());
+    assert!(world.fetch(&snapshot.url, false).await.is_err());
+    client.stop().await.ok();
+    shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_space_admin_revokes_another_members_link() {
     let world = world().await;
     let space = bare_space(&world).await;
-    let (bob, bob_client) = second_member(&world, space, 315).await;
     let boxed = made_drop(&world, drop_input(space, LinkLevel::L1, 2, &world), None).await;
+    let (bob, bob_client) = second_member(&world, space, 315).await;
+    let listed = bob_client
+        .link_list(space, None, 1, world.origin())
+        .await
+        .unwrap();
+    assert_eq!(listed[0].declaration.link, boxed.link);
+    assert_eq!(
+        bob.endpoint.link_scope(boxed.link).await.unwrap(),
+        Some(space)
+    );
     let admin = [rtk_policy::Right::new("space:admin").unwrap()].into();
     let update = world
         .alice
@@ -1837,7 +1915,7 @@ async fn a_space_admin_revokes_another_members_link() {
         .unwrap();
     world.client.wait_accepted(update, WAIT).await.unwrap();
     // Bob, who made neither the link nor the space, ends it once his rights reach the broker
-    // and he has seen the link declared.
+    // after learning its ID through the list alone.
     common::eventually(&bob.endpoint, || async {
         bob.endpoint.link_scope(boxed.link).await.unwrap() == Some(space)
             && bob_client.revoke_link(space, boxed.link).await.is_ok()
