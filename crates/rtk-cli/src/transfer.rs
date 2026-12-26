@@ -239,24 +239,46 @@ fn terminal(code: &QrCode) -> String {
     output
 }
 
+struct PrintablePart {
+    name: String,
+    bytes: Vec<u8>,
+    code: QrCode,
+}
+
 async fn qr_part(
     client: &SurfaceClient,
     transfer: &CompletedTransfer,
     timeout: Duration,
-) -> Result<(Vec<u8>, QrCode), Outcome> {
+    sequence: &mut usize,
+) -> Result<PrintablePart, Outcome> {
     if transfer.size > rtk_proto::MAX_QR_PART_LEN as u64 {
         return Err(Outcome::Malformed);
     }
     let mut part = Vec::new();
     download(client, transfer.upload, transfer.size, timeout, &mut part).await?;
-    rtk_proto::QrPart::decode(&part).map_err(|err| err.outcome())?;
+    let decoded = rtk_proto::QrPart::decode(&part).map_err(|err| err.outcome())?;
+    // The daemon returns complete sequences in export order. Only the part
+    // index restarts at zero when the next signed bundle begins.
+    if decoded.index() == 0 {
+        *sequence += 1;
+    }
+    let name = format!(
+        "sequence-{:06}-part-{:03}-of-{:03}",
+        *sequence,
+        decoded.index() + 1,
+        decoded.total()
+    );
     let text = format!(
         "{QR_PREFIX}{}",
         data_encoding::BASE64URL_NOPAD.encode(&part)
     );
     let code = QrCode::encode_binary(text.as_bytes(), QrCodeEcc::Medium)
         .map_err(|_| Outcome::Malformed)?;
-    Ok((part, code))
+    Ok(PrintablePart {
+        name,
+        bytes: part,
+        code,
+    })
 }
 
 /// Write only into a new directory. A failed part never leaves a truncated file behind.
@@ -271,12 +293,13 @@ pub async fn export(
         serde_json::from_value(result.clone()).map_err(|_| Outcome::Malformed)?;
     let mut written = Vec::new();
     let mut created = false;
+    let mut sequence = 0;
     let saved = async {
         let Some(directory) = directory else {
             let mut stdout = tokio::io::stdout();
-            for (index, transfer) in transfers.iter().enumerate() {
-                let (_, code) = qr_part(client, transfer, timeout).await?;
-                let page = format!("{}/{}\n{}", index + 1, transfers.len(), terminal(&code));
+            for transfer in &transfers {
+                let part = qr_part(client, transfer, timeout, &mut sequence).await?;
+                let page = format!("{}\n{}", part.name, terminal(&part.code));
                 stdout
                     .write_all(page.as_bytes())
                     .await
@@ -299,7 +322,15 @@ pub async fn export(
         rtk_crypto::private_fs::restrict_empty_directory(directory)
             .map_err(|_| Outcome::TargetUnavailable)?;
         for (index, transfer) in transfers.iter().enumerate() {
-            let path = directory.join(format!("{:06}.rtk", index + 1));
+            let part = if qr {
+                Some(qr_part(client, transfer, timeout, &mut sequence).await?)
+            } else {
+                None
+            };
+            let name = part
+                .as_ref()
+                .map_or_else(|| format!("{:06}", index + 1), |part| part.name.clone());
+            let path = directory.join(format!("{name}.rtk"));
             let mut options = tokio::fs::OpenOptions::new();
             options.write(true).create_new(true);
             #[cfg(unix)]
@@ -309,9 +340,8 @@ pub async fn export(
                 .await
                 .map_err(|_| Outcome::TargetUnavailable)?;
             written.push(path.clone());
-            if qr {
-                let (part, code) = qr_part(client, transfer, timeout).await?;
-                file.write_all(&part)
+            if let Some(part) = part {
+                file.write_all(&part.bytes)
                     .await
                     .map_err(|_| Outcome::TargetUnavailable)?;
                 let vector = path.with_extension("svg");
@@ -321,7 +351,7 @@ pub async fn export(
                     .map_err(|_| Outcome::TargetUnavailable)?;
                 written.push(vector);
                 image
-                    .write_all(svg(&code).as_bytes())
+                    .write_all(svg(&part.code).as_bytes())
                     .await
                     .map_err(|_| Outcome::TargetUnavailable)?;
                 image

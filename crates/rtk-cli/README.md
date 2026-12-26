@@ -230,13 +230,22 @@ A message can no longer be reported once the reporter's copy has burned. `rtk re
 
 ## Offline bundles
 
-Use `rtk bundle export --space "$space" --output-dir trip` to write the signed bundle files in transport order. The directory must be new. The client creates it privately and writes numbered files beginning with `000001.rtk`. Use `--after N` to start after a sequence number, `--include-outbox` to include prepared offline sends, or `--qr` to write printable SVGs beside the numbered binary parts. The files contain ciphertext and visible transport metadata. Keep them private.
+Use `rtk bundle export --space "$space" --output-dir trip` to write the signed bundle files in transport order. The directory must be new. The client creates it privately and writes numbered files beginning with `000001.rtk`. Use `--after N` to start after a sequence number, `--include-outbox` to include prepared offline sends, or `--qr` to write printable SVGs beside the numbered binary parts. Imported messages remain readable under the usual freshness and retention rules. They never wake an agent. The files contain ciphertext and visible transport metadata. Keep them private.
 
 For a newcomer, export on the device that admitted them after they answered the invitation and the sequencer accepted the Add. Omit `--after` or choose a position before the Add. The export includes the outstanding encrypted Welcome before the messages that depend on it. No separate invitation file is needed.
 
-Run `rtk bundle export --space "$space" --qr` to print numbered codes directly in a wide Unicode terminal with ANSI colors. If lines wrap, reduce the font size or use `--output-dir trip` and print the SVGs with their white borders intact. Both forms work without extra software. With `--json` and no output directory, the command returns staged transfers. Save each scanner result as a separate text file, keeping the `RTK1:` prefix, and run `rtk bundle import --file scans/*.txt` in numbered order. Supply one complete sequence at a time (up to 256 parts). The CLI accepts scanner text and binary parts. It does not operate a camera.
+Run `rtk bundle export --space "$space" --qr` to print numbered codes directly in a wide Unicode terminal with ANSI colors. If lines wrap, reduce the font size or use `--output-dir trip` and print the SVGs with their white borders intact. Both forms work without extra software. With `--json` and no output directory, the command returns staged transfers.
 
-Run `rtk bundle import --file trip/*.rtk` on the receiving endpoint. It verifies the manifest, reports each refusal and resumes from durable progress on a repeated import. A connected endpoint can carry the original device's signed sends to its sequencer. An offline importer can retry those items after reconnecting. A legacy outbound item without a signature covering the entire send is refused. The original `--args` interface still accepts staged transfer IDs for import and returns them for export without `--output-dir`.
+Each QR sequence carries one signed bundle. For example, `sequence-000001-part-001-of-003.svg` starts the first sequence of three parts. The terminal shows the same name above each code. Save each scan with that name and the extension `.txt`, keeping the `RTK1:` prefix in the text. Import one complete sequence at a time (up to 256 parts) in sequence order. For two sequences run
+
+```sh
+rtk bundle import --file scans/sequence-000001-part-*.txt
+rtk bundle import --file scans/sequence-000002-part-*.txt
+```
+
+For binary QR parts use the same patterns with `.rtk` in the export directory. The CLI does not operate a camera.
+
+For ordinary bundle files run `rtk bundle import --file trip/*.rtk` on the receiving endpoint. It verifies the manifest, reports each refusal and resumes from durable progress on a repeated import. A connected endpoint can carry the original device's signed sends to its sequencer. An offline importer can retry those items after reconnecting. A legacy outbound item without a signature covering the entire send is refused. The original `--args` interface still accepts staged transfer IDs for import and returns them for export without `--output-dir`.
 
 ## Invitations to a group space
 

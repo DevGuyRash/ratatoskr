@@ -1134,7 +1134,7 @@ fn scan_terminal(output: &str, directory: &std::path::Path) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_bundle_export_and_import_preserve_files_and_replay_progress() {
     use std::os::unix::fs::PermissionsExt;
-    let (daemon, input) = cli_request().await;
+    let (mut daemon, input) = cli_request().await;
     let root = tempfile::tempdir().unwrap();
     let space = input.space.to_string();
     for qr in [false, true] {
@@ -1148,23 +1148,57 @@ async fn cli_bundle_export_and_import_preserve_files_and_replay_progress() {
             dir.to_str().unwrap(),
         ];
         if qr {
+            // Force the normal exporter to split a small history, without
+            // printing hundreds of codes in this process test.
+            request(&daemon, input.space, input.thread, 195).await;
+            let current = completed(daemon.call::<ops::ConfigGet>(&Empty {}).await);
+            let mut document: toml::Value = toml::from_str(&current.toml).unwrap();
+            document["operational"]["bundle-max-items"] = toml::Value::Integer(1);
+            completed(
+                daemon
+                    .call::<ops::ConfigSet>(&ConfigDocument {
+                        toml: toml::to_string(&document).unwrap(),
+                    })
+                    .await,
+            );
+            daemon.restart().await;
             args.push("--qr");
         }
         let (code, result) = daemon.cli(&args, None).await;
         assert!(code.success(), "{result}");
         let transfers: Vec<CompletedTransfer> = completed(serde_json::from_value(result).unwrap());
         assert!(!transfers.is_empty());
-        let paths: Vec<_> = transfers
-            .iter()
-            .enumerate()
-            .map(|(index, t)| {
-                let path = dir.join(format!("{:06}.rtk", index + 1));
-                let metadata = std::fs::metadata(&path).unwrap();
-                assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
-                assert_eq!(metadata.len(), t.size);
-                path
-            })
+        let mut paths: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "rtk"))
             .collect();
+        paths.sort();
+        assert_eq!(paths.len(), transfers.len());
+        let mut sequences = Vec::new();
+        for (index, (path, t)) in paths.iter().zip(&transfers).enumerate() {
+            let metadata = std::fs::metadata(path).unwrap();
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+            assert_eq!(metadata.len(), t.size);
+            if qr {
+                let part = rtk_proto::QrPart::decode(&std::fs::read(path).unwrap()).unwrap();
+                if sequences.last() != Some(&part.sequence()) {
+                    sequences.push(part.sequence());
+                    assert_eq!(part.index(), 0);
+                }
+                assert_eq!(
+                    path,
+                    &dir.join(format!(
+                        "sequence-{:06}-part-{:03}-of-{:03}.rtk",
+                        sequences.len(),
+                        part.index() + 1,
+                        part.total()
+                    ))
+                );
+            } else {
+                assert_eq!(path, &dir.join(format!("{:06}.rtk", index + 1)));
+            }
+        }
         let original = std::fs::read(&paths[0]).unwrap();
         assert!(!original.windows(4).any(|w| w == b"work"));
         assert!(!daemon.cli(&args, None).await.0.success());
@@ -1174,6 +1208,13 @@ async fn cli_bundle_export_and_import_preserve_files_and_replay_progress() {
                 .cli_human(&["bundle", "export", "--space", &space, "--qr"])
                 .await;
             assert!(code.success(), "{printed}");
+            assert!(sequences.len() >= 2, "the export must split");
+            assert!(printed.starts_with("sequence-000001-part-001-of-"));
+            assert!(
+                printed
+                    .lines()
+                    .any(|line| line.starts_with("sequence-000002-part-001-of-"))
+            );
             scan_terminal(&printed, root.path());
         }
         let paths = if qr {
@@ -1205,19 +1246,36 @@ async fn cli_bundle_export_and_import_preserve_files_and_replay_progress() {
         } else {
             paths
         };
-        let mut import = vec!["bundle", "import", "--file"];
-        import.extend(paths.iter().map(|p| p.to_str().unwrap()));
-        let (code, reply) = daemon.cli(&import, None).await;
-        assert!(code.success(), "{reply}");
-        let result: BundleResult = completed(serde_json::from_value(reply).unwrap());
-        assert_eq!(result.rejected, 0, "{result:?}");
-        assert!(
-            result.accepted + result.history > 0,
-            "the submitted request must travel"
-        );
-        let (code, reply) = daemon.cli(&import, None).await;
-        assert!(code.success(), "{reply}");
-        let replay: BundleResult = completed(serde_json::from_value(reply).unwrap());
-        assert_eq!(result, replay);
+        // Expand one documented filename pattern per invocation.
+        for number in 1..=sequences.len().max(1) {
+            let prefix = format!("sequence-{number:06}-part-");
+            let mut import = vec!["bundle", "import", "--file"];
+            import.extend(
+                paths
+                    .iter()
+                    .filter(|p| {
+                        !qr || p
+                            .file_name()
+                            .unwrap()
+                            .to_str()
+                            .unwrap()
+                            .starts_with(&prefix)
+                    })
+                    .map(|p| p.to_str().unwrap()),
+            );
+            assert!((1..=256).contains(&(import.len() - 3)));
+            let (code, reply) = daemon.cli(&import, None).await;
+            assert!(code.success(), "{reply}");
+            let result: BundleResult = completed(serde_json::from_value(reply).unwrap());
+            assert_eq!(result.rejected, 0, "{result:?}");
+            assert!(
+                result.accepted + result.history > 0,
+                "the submitted request must travel"
+            );
+            let (code, reply) = daemon.cli(&import, None).await;
+            assert!(code.success(), "{reply}");
+            let replay: BundleResult = completed(serde_json::from_value(reply).unwrap());
+            assert_eq!(result, replay);
+        }
     }
 }
