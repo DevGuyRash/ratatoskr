@@ -100,7 +100,7 @@ fn signed_version<'a>(
     ctx: &Ctx<'_>,
     statement: &'a SignedControllerStatement,
 ) -> Result<&'a ConsentManifest> {
-    let ControllerStatementBody::ConsentReplace(next) = &statement.statement.body else {
+    let ControllerStatementBody::ConsentReplace(next) = statement.statement.body.opened() else {
         return Err(Outcome::PolicyDenied.into());
     };
     if reference(ctx)?.is_none() {
@@ -111,7 +111,7 @@ fn signed_version<'a>(
         return Err(SdkError::Outcome(Outcome::NotAdmitted));
     }
     crate::governance::require_use_threshold(ctx, statement)?;
-    bounded(ctx, next)?;
+    bounded(ctx, next, ctx.now)?;
     Ok(next)
 }
 
@@ -131,13 +131,13 @@ pub(crate) fn bounded_opt_in(
     Ok(())
 }
 
-/// Refuse an agent's version with an allowance that lasts longer than one may (F3). A person sets
-/// their own ends.
-fn bounded(ctx: &Ctx<'_>, next: &ConsentManifest) -> Result<()> {
+/// Refuse an agent's version, decided `at`, with an allowance that lasts longer than one may (F3). A
+/// person sets their own ends.
+fn bounded(ctx: &Ctx<'_>, next: &ConsentManifest, at: Timestamp) -> Result<()> {
     if !is_agent(ctx)? {
         return Ok(());
     }
-    let bound = ctx.now.saturating_add(ALLOWANCE);
+    let bound = at.saturating_add(ALLOWANCE);
     if next.rules.iter().any(|rule| {
         rule.decision() == ConsentDecision::Allow
             && rule.expiry().is_none_or(|expiry| expiry > bound)
@@ -199,7 +199,7 @@ pub(crate) fn replacement(ctx: &Ctx<'_>, signed: &ConsentManifest) -> Result<Con
     if signed.principal != ctx.principal()? {
         return Err(Outcome::CasConflict.into());
     }
-    bounded(ctx, signed)?;
+    bounded(ctx, signed, ctx.now)?;
     let Some(held) = crate::ops::consent_config(ctx.tx)?.0 else {
         return Ok(signed.clone());
     };
@@ -217,6 +217,15 @@ pub(crate) fn replacement(ctx: &Ctx<'_>, signed: &ConsentManifest) -> Result<Con
         next.version = next.version.max(held.version.saturating_add(1));
     }
     Ok(next)
+}
+
+/// Refuse a version that cannot start this principal's consent anew: another principal's, one that
+/// was made from an earlier one, or one that no agent may have, whenever it was journaled `at`.
+pub(crate) fn starts_anew(ctx: &Ctx<'_>, next: &ConsentManifest, at: Timestamp) -> Result<()> {
+    if next.principal != ctx.principal()? || next.base_version.is_some() {
+        return Err(Outcome::CasConflict.into());
+    }
+    bounded(ctx, next, at)
 }
 
 /// The denials this device added on its own authority, or heard of from another one of its
@@ -311,10 +320,20 @@ pub(crate) fn take_blocks(
     next.version = held.version.saturating_add(1);
     next.issued_at = ctx.now;
     crate::identity_bindings::retain_manifest(ctx, &held)?;
-    let decision = match manifest {
-        Some(_) => Decision {
+    keep_decision(ctx, manifest.as_ref(), &next)?;
+    ctx.tx.put(kind::SINGLETON, b"consent-manifest", &next)
+}
+
+/// Let `next`, which only refuses more than `held`, leave the decision in force the one it was.
+fn keep_decision(
+    ctx: &Ctx<'_>,
+    held: Option<&ConsentManifest>,
+    next: &ConsentManifest,
+) -> Result<()> {
+    let decision = match held {
+        Some(held) => Decision {
             version: next.version,
-            ..decision(ctx, &held)?
+            ..decision(ctx, held)?
         },
         // Nobody has decided anything but the blocks, as with the reference manifest.
         None => Decision {
@@ -323,8 +342,20 @@ pub(crate) fn take_blocks(
             reference: true,
         },
     };
-    ctx.tx.put(kind::SINGLETON, DECISION, &decision)?;
-    ctx.tx.put(kind::SINGLETON, b"consent-manifest", &next)
+    ctx.tx.put(kind::SINGLETON, DECISION, &decision)
+}
+
+/// This device is about to put `next` in force, which refuses more. Where a statement in effect cannot
+/// be read here yet, it was made from the version before, and has to apply once it can be read.
+pub(crate) fn narrows(ctx: &Ctx<'_>, next: &ConsentManifest) -> Result<()> {
+    let state = crate::receive::verdict(crate::identity_journal::settle(ctx))?;
+    if let Ok(state) = state
+        && crate::identity_journal::unread(ctx, &state)?
+    {
+        let held = crate::ops::consent_config(ctx.tx)?.0;
+        keep_decision(ctx, held.as_ref(), next)?;
+    }
+    Ok(())
 }
 
 /// `next`, which `statement` puts in force, with the denials this device added that its controller
@@ -384,11 +415,10 @@ fn awaited(ctx: &Ctx<'_>) -> Result<bool> {
     Ok(crate::identity_journal::settle(ctx)?
         .pending()
         .any(|record| {
-            matches!(
-                record.statement.statement.body,
-                ControllerStatementBody::ConsentLoosen(_)
-                    | ControllerStatementBody::ConsentReplace(_)
-            )
+            let body = &record.statement.statement.body;
+            // One that cannot be read here may be a replacement.
+            matches!(body.opened(), ControllerStatementBody::ConsentSealed(_))
+                || body.next_manifest().is_some()
         }))
 }
 
@@ -487,9 +517,7 @@ impl Endpoint {
         &self,
         statement: &SignedControllerStatement,
     ) -> Result<Vec<ConsentRule>> {
-        let (ControllerStatementBody::ConsentLoosen(next)
-        | ControllerStatementBody::ConsentReplace(next)) = statement.statement.body.clone()
-        else {
+        let Some(next) = statement.statement.body.next_manifest().cloned() else {
             return Ok(Vec::new());
         };
         self.run(move |ctx| {

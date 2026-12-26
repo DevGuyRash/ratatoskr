@@ -520,6 +520,11 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
     let (status, refused) = Process::refused(&config).await;
     assert!(!status.success());
     assert!(refused.contains("went on without it"), "{refused}");
+    // A state predating the marker (or one that lost it) cannot claim the journal either.
+    std::fs::remove_file(state.join("generation")).unwrap();
+    let (status, refused) = Process::refused(&config).await;
+    assert!(!status.success());
+    assert!(refused.contains("went on without it"), "{refused}");
     // The refused start took nothing from the server that goes on.
     let mut laptop = Client::connect(new.addr, &env.ca, &laptop_id).await;
     send_text(&mut laptop, space, 1, b"to the new one").await;

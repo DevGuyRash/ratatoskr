@@ -196,6 +196,9 @@ pub struct Handover {
     pub answer: [u8; 32],
     pub approval: LinkApproval,
     pub journal: Vec<rtk_sdk::IdentityNotice>,
+    /// What the sealed consent statements in it say (§12.9).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub openings: Vec<rtk_proto::ConsentOpening>,
     /// While the change of the set waits out its objection window: when that ends.
     pub pending: Option<rtk_types::Timestamp>,
     /// The first recovery code that counts and that nobody confirmed, for the person to decide about
@@ -708,6 +711,7 @@ pub(crate) async fn admit(runtime: &EndpointRuntime, answer: &str, code: &str) -
         answer: answer.digest()?,
         approval,
         journal: endpoint.identity_notices().await.map_err(domain)?,
+        openings: endpoint.consent_openings().await.map_err(domain)?,
         pending,
         unconfirmed,
     };
@@ -933,6 +937,10 @@ pub async fn take_on(
     };
     runtime.save_bootstrap(identity)?;
     endpoint
+        .take_consent_openings(handover.openings)
+        .await
+        .map_err(domain)?;
+    endpoint
         .take_identity_notices(handover.journal)
         .await
         .map_err(domain)?;
@@ -961,7 +969,8 @@ pub(crate) async fn second_device(state: &Path) -> Result<EndpointRuntime> {
 
 /// On the second device: sign a controller statement (§12.9) with the controller keys held here,
 /// once the person confirmed exactly what it says. The body comes as JSON on the input; the
-/// signed statement goes to the daemon's `consent` or `controller` operation.
+/// signed statement goes to the daemon's `consent` or `controller` operation. One about the person's
+/// consent is signed sealed: what it says goes along beside it, and only to the person's own devices.
 pub async fn sign_statement(state: &Path) -> Result<()> {
     let runtime = second_device(state).await?;
     let mut input = DeviceInput::stdin();
@@ -989,7 +998,7 @@ pub async fn sign_statement(state: &Path) -> Result<()> {
     let endpoint = runtime.endpoint();
     let statement = ControllerStatement {
         principal: runtime.principal(),
-        body,
+        body: body.sealed(&mut rand_core::OsRng).map_err(domain)?,
         signed_at: endpoint.now(),
     };
     let shown = rtk_policy::render_statement(&statement).map_err(domain)?;

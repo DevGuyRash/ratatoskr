@@ -639,6 +639,7 @@ pub(crate) fn carries_content(payload: &Payload) -> Result<bool> {
                     crate::safety::CONTROL,
                     crate::secret_word::CONTROL,
                     crate::blocks::CONTROL,
+                    crate::openings::CONTROL,
                     crate::admission_key::RECEIVER_CONTROL,
                     crate::admission_key::KEY_CONTROL,
                     crate::ops::LOCATOR_KEY_CONTROL,
@@ -1138,13 +1139,14 @@ fn pre_send(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
 
 /// Whether `payload` only stops content from leaving the space, or a secret from being used: the end of
 /// a bridge's attachment, an author's withdrawal of a consent, a creator's word on which of its
-/// secrets stand, or a person's on whom they block, which name no content. Nothing holds it up.
+/// secrets stand, or a person's to their own devices on what they accept, which name no content. Nothing holds it up.
 fn takes_back(ctx: &Ctx<'_>, space: SpaceId, payload: &Payload) -> Result<bool> {
     match payload {
         Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
             if name == crate::bridge_approval::DETACHED_CONTROL
                 || name == crate::secret_word::CONTROL
-                || name == crate::blocks::CONTROL =>
+                || name == crate::blocks::CONTROL
+                || name == crate::openings::CONTROL =>
         {
             Ok(true)
         }

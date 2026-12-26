@@ -791,9 +791,20 @@ fn a_person_lets_a_mention_pull_their_agent_into_a_thread() {
     let accepted = machine.shared_shell(Some("bob"), &confirmed);
     assert_eq!(accepted["outcome"], "durably-queued");
     assert!(text(&accepted, "reason").contains("without a separated confirmation"));
+    let inventory = || {
+        let args = json!({"principal": null, "space": null}).to_string();
+        machine.done(Some("bob"), &["consent", "ls", "--args", &args])["mention_pulls"].clone()
+    };
+    let permissions = inventory();
+    assert_eq!(permissions.as_array().unwrap().len(), 1);
+    assert_eq!(permissions[0]["space"], space);
+    assert_eq!(permissions[0]["sender"], person);
+    assert!(!permissions[0]["device"].is_null());
+    assert!(!permissions[0]["expiry"].is_null());
     assert!(flagged("bob, please"));
 
     machine.done(Some("bob"), &["mention", "pull", "--args", &stop]);
+    assert_eq!(inventory(), json!([]));
     assert!(!flagged("bob, never mind"));
     assert_eq!(machine.refused(Some("bob"), &confirmed), "policy-denied");
     assert!(!flagged("bob, still not"));

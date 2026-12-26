@@ -1118,7 +1118,58 @@ pub(crate) fn label_facts(
     Ok(facts)
 }
 
+const FORWARDING: &str = "call-forwarding-prepared";
+
+fn disclose_forwarding(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    id: CallId,
+    operator: &OperatingParty,
+) -> Result<()> {
+    crate::derivation::disclose_locally(
+        ctx,
+        crate::derivation::LocalDisclosure {
+            space,
+            path: rtk_proto::DisclosurePath::CallForwarding(id.0),
+            recipient_class: rtk_proto::RecipientClass::NamedSink,
+            // Only encrypted media and metadata go there, never host-readable content.
+            host_operated: false,
+            // The connection lasts for this call. Metadata already seen cannot be recalled.
+            expiry: None,
+            operation: "call-forwarding",
+        },
+        &id,
+        operator,
+    )?;
+    Ok(())
+}
+
 impl Endpoint {
+    /// Record possible exposure before opening an external forwarder's control connection
+    /// (§6.14, §7.10). Use a fresh nonce for this start only.
+    pub async fn prepare_call_forwarder(
+        &self,
+        space: SpaceId,
+        id: CallId,
+        operator: OperatingParty,
+    ) -> Result<()> {
+        self.run_changed(move |ctx| {
+            ready(ctx, space)?;
+            space::require_sendable(&space::load(ctx.tx, space)?)?;
+            require_released(ctx, space)?;
+            let principal = ctx.principal()?;
+            let device = ctx.inner.device;
+            if !authority(ctx, space, principal, device)?.start {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            disclose_forwarding(ctx, space, id, &operator)?;
+            // One outstanding start per space. A failed connection leaves its possible
+            // exposure in the ledger, but the next preparation replaces this reservation.
+            ctx.tx.put(FORWARDING, space.as_bytes(), &(id, operator))
+        })
+        .await
+    }
+
     /// Check a call control against the current state, then queue it for the whole roster.
     /// The preview rolls back: acceptance at the sequencer is the commit point.
     pub async fn call_command(
@@ -1185,6 +1236,24 @@ impl Endpoint {
                 .raw()
                 .execute_batch("ROLLBACK TO call_preview; RELEASE call_preview")?;
             preview?;
+            if let CallCommand::Start {
+                id,
+                forwarded_by: Some(operator),
+                ..
+            } = &command
+            {
+                let prepared: Option<(CallId, OperatingParty)> =
+                    ctx.tx.get(FORWARDING, space.as_bytes())?;
+                if prepared
+                    .as_ref()
+                    .is_some_and(|(nonce, party)| nonce == id && party == operator)
+                {
+                    ctx.tx.delete(FORWARDING, space.as_bytes())?;
+                } else {
+                    // Direct SDK callers can announce a forwarder without using the daemon.
+                    disclose_forwarding(ctx, space, *id, operator)?;
+                }
+            }
             queue_control(ctx, space, thread, &command, wake)
         })
         .await

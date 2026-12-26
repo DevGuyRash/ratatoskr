@@ -520,8 +520,13 @@ where
         *self.inner.kept_journal.lock().unwrap() = entries.collect();
     }
 
+    /// What it holds of that journal, as it serves it to everybody.
+    pub fn journal(&self) -> Vec<rtk_broker::wire::IdentityLogEntry> {
+        self.inner.kept_journal.lock().unwrap().clone()
+    }
+
     /// Journal `event` behind what it holds. The same event again gets its first receipt.
-    fn keep_event(
+    pub fn keep_event(
         &self,
         event: rtk_proto::AuthorityEvent,
     ) -> Option<Signed<rtk_broker::wire::IdentitySequenced>> {

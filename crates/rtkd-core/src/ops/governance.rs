@@ -8,7 +8,7 @@ fn governance_refused(operation: OperationId, outcome: Outcome) -> Result<Value>
 fn statement_matches(operation: OperationId, body: &rtk_proto::ControllerStatementBody) -> bool {
     use rtk_proto::ControllerStatementBody;
     matches!(
-        (operation, body),
+        (operation, body.opened()),
         (
             OperationId::ConsentLoosen,
             ControllerStatementBody::ConsentLoosen(_)
@@ -17,6 +17,7 @@ fn statement_matches(operation: OperationId, body: &rtk_proto::ControllerStateme
         ) | (
             OperationId::ConsentReplace,
             ControllerStatementBody::ConsentReplace(_)
+                | ControllerStatementBody::ConsentReset { .. }
         ) | (
             OperationId::ConsentBridgeOptIn,
             ControllerStatementBody::BridgeOptIn { .. }
@@ -518,6 +519,17 @@ pub(super) async fn dispatch(
                     version: manifest.statement.version,
                     manifest: rtk_api::dto::Rce::new(&manifest)
                         .map_err(|_| Error::malformed("consent manifest"))?,
+                    mention_pulls: if allowances.is_some() {
+                        Some(
+                            endpoint
+                                .endpoint()
+                                .mention_pull_allowances()
+                                .await
+                                .map_err(domain)?,
+                        )
+                    } else {
+                        None
+                    },
                     allowances,
                 },
             )

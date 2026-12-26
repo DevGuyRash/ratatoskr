@@ -81,15 +81,21 @@ impl crate::Endpoint {
         .await
     }
     /// Deliberately publish into `space` the caller's rules about reaching it there, and its
-    /// operator policy, replacing what it published before. Rules of any other action, and rules
-    /// that name another space, remain local (§12.9).
+    /// contact policy, replacing what it published before. Rules of any other action, and rules
+    /// that name another space or block a principal, remain local (§12.9).
     pub async fn publish_contact_consent(&self, space: SpaceId) -> Result<crate::OutboxId> {
         self.run_changed(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
-            let (mut manifest, policy) = crate::ops::consent_config(ctx.tx)?;
+            let (mut manifest, mut policy) = crate::ops::consent_config(ctx.tx)?;
+            if let Some(policy) = &mut policy {
+                policy.contained_secret_principals.clear();
+                policy.approved_destinations.clear();
+            }
             if let Some(manifest) = &mut manifest {
                 manifest.rules.retain(|rule| {
-                    PUBLISHED_ACTIONS.contains(&rule.action()) && concerns(rule.scope(), space)
+                    PUBLISHED_ACTIONS.contains(&rule.action())
+                        && concerns(rule.scope(), space)
+                        && !crate::blocks::is_block(rule)
                 });
             }
             let principal = ctx.principal()?;

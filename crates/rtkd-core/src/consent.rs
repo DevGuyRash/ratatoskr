@@ -594,11 +594,16 @@ fn render(
             .saturating_since(now)
             .as_millis()
             .div_ceil(DAY);
-        let (what, rules) = match &record.statement.statement.body {
+        let (what, rules) = match record.statement.statement.body.opened() {
             ControllerStatementBody::ConsentLoosen(next)
-            | ControllerStatementBody::ConsentReplace(next) => {
+            | ControllerStatementBody::ConsentReplace(next)
+            | ControllerStatementBody::ConsentReset { manifest: next, .. } => {
                 ("these rules replace the ones above", next.rules.as_slice())
             }
+            ControllerStatementBody::ConsentSealed(_) => (
+                "a change of these rules that this device cannot read yet",
+                &[][..],
+            ),
             ControllerStatementBody::BridgeOptIn { .. } => ("a bridge opt-in is added", &[][..]),
             ControllerStatementBody::ControllerChange { .. } => {
                 ("the controller keys of this principal change", &[][..])
