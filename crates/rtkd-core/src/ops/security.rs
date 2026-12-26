@@ -924,13 +924,13 @@ async fn guarantees(
     selected: Option<String>,
     evidence: Option<&rtk_labels::VerifiedManifest>,
 ) -> Result<SecurityAnswer> {
-    use rtk_labels::guarantees::{Bounds, catalog, evaluate, lookup};
-    let rtk_sdk::CheckedConditions { conditions, bounds } = runtime
+    use rtk_labels::guarantees::{catalog, lookup};
+    let facts = runtime
         .endpoint()
         .checked_conditions(space)
         .await
         .map_err(domain)?;
-    let bounds = Bounds::violated(bounds);
+
     let entries = match &selected {
         Some(id) => vec![lookup(id).ok_or_else(|| Error::refused(Outcome::NotFound, "guarantee"))?],
         None => catalog().collect(),
@@ -939,15 +939,7 @@ async fn guarantees(
     let withdrawn = runtime.endpoint().withdrawals().await.map_err(domain)?;
     for entry in entries {
         let id = entry.id;
-        let view = evaluate(id, &bounds, &BTreeSet::new(), None).map_err(domain)?;
-        let unmet = view
-            .record
-            .conditions
-            .iter()
-            .filter(|condition| conditions.get(&condition.name) == Some(&false))
-            .map(|condition| condition.id.clone())
-            .collect();
-        let mut view = evaluate(id, &bounds, &unmet, evidence).map_err(domain)?;
+        let mut view = facts.view(id, evidence).map_err(domain)?;
         if let Some(statement) = withdrawn.iter().find(|w| {
             entry
                 .capabilities
@@ -967,6 +959,11 @@ async fn guarantees(
     }
     Ok(SecurityAnswer::guarantee(
         &views,
-        &conditions.into_keys().collect(),
+        &views
+            .iter()
+            .flat_map(|v| v.record.conditions.iter())
+            .filter(|c| c.holds.is_some())
+            .map(|c| c.name.clone())
+            .collect(),
     ))
 }

@@ -312,15 +312,32 @@ async fn controller_key_bound_and_private_target_explanations_have_authorized_co
                     .checked_conditions(space)
                     .await
                     .unwrap()
-                    .bounds
+                    .bounds()
+                    .violated
                     .contains(&rtk_types::Param::KtMaxStaleness);
-                assert_eq!(!result.bounds.is_empty(), failed);
+                assert_eq!(
+                    result
+                        .bounds
+                        .iter()
+                        .any(|b| b.parameter == Some(rtk_types::Param::KtMaxStaleness)),
+                    failed
+                );
                 let detail = result.detail.unwrap();
                 assert_eq!(detail["bound"]["parameter"], "kt-max-staleness");
-                assert_eq!(detail["bound"]["observations"][space.to_string()], !failed);
+                let local = &detail["bound"]["by_space"][space.to_string()];
                 assert_eq!(
-                    !detail["bound"]["guarantees"].as_array().unwrap().is_empty(),
-                    failed
+                    local["host-confidentiality"]["fresh KT head"],
+                    detail["bound"]["observations"][space.to_string()]
+                );
+                assert_eq!(
+                    local["admission"]["the admission credential and join consent are valid"],
+                    serde_json::Value::Null
+                );
+                assert!(
+                    local["admission"]
+                        .as_object()
+                        .unwrap()
+                        .contains_key("the admission credential and join consent are valid")
                 );
             }
             _ => unreachable!(),

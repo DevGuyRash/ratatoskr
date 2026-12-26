@@ -1950,6 +1950,16 @@ async fn security_questions_about_a_shared_space_are_answered_from_its_state() {
         panic!("UX-18")
     };
     assert_eq!(answer.guarantees.len(), 28);
+    let authenticity = answer
+        .guarantees
+        .iter()
+        .find(|line| line.id == "authenticity")
+        .unwrap();
+    assert_eq!(
+        authenticity.conditions["the device signing key remains uncompromised"],
+        None
+    );
+    assert_eq!(authenticity.in_force, None);
     assert!(
         answer
             .guarantees
@@ -2110,8 +2120,16 @@ async fn a_preflight_answers_from_the_consent_a_member_published() {
     let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
     let bob = f.members[1].principal();
     let predicted = async || {
-        preflight_send(&a, f.space)
-            .await
+        let preview = preflight_send(&a, f.space).await;
+        assert_eq!(
+            preview.conditions["authenticity"]["the device signing key remains uncompromised"],
+            None
+        );
+        assert_eq!(
+            preview.conditions["direct-space-lock"]["the space remains a direct space"],
+            Some(false)
+        );
+        preview
             .recipients
             .into_iter()
             .find(|recipient| recipient.principal == bob)

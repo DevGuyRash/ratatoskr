@@ -1412,19 +1412,19 @@ fn guarantee_evidence_uses_registered_capabilities() {
         conditions
             .iter()
             .find(|condition| condition.name == "fresh KT head")
-            .is_some_and(|condition| condition.holds)
+            .is_some_and(|condition| condition.holds == Some(true))
     );
     assert!(
         conditions
             .iter()
             .find(|condition| condition.name == "k independent witnesses")
-            .is_some_and(|condition| !condition.holds)
+            .is_some_and(|condition| condition.holds == Some(false))
     );
     assert!(
         conditions
             .iter()
             .find(|condition| condition.name == "independent release trust")
-            .is_some_and(|condition| condition.holds)
+            .is_some_and(|condition| condition.holds == Some(true))
     );
 
     for definition in guarantees::catalog() {

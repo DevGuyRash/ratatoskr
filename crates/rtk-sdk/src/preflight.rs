@@ -598,6 +598,7 @@ fn evaluate_in(
         }
         _ => (SnapshotSource::CacheOnly, None),
     };
+    let observations = crate::security_answers::observe(ctx, &record, &labels)?;
     let mut snapshot = PolicySnapshot {
         id: rtk_explain::SnapshotId(rtk_crypto::sha256(&rtk_codec::to_vec(&(
             space,
@@ -672,10 +673,8 @@ fn evaluate_in(
             exported_objects: ledger.exported_objects(ctx.now),
         },
         combinations,
-        bounds: rtk_labels::Bounds::violated(
-            crate::security_answers::checked_conditions(ctx, space)?.bounds,
-        ),
-        unmet_conditions: Default::default(),
+        bounds: observations.bounds(),
+        observations,
         approvals: rtk_delivery::ApprovalBook::default(),
         projections: Default::default(),
         claims: Default::default(),
@@ -772,7 +771,13 @@ fn evaluate_in(
             &snapshot.authority.member,
             &snapshot.authority.approval_profile,
         ),
-        (published, worlds, &snapshot.bounds.violated, &andons),
+        (
+            published,
+            worlds,
+            &snapshot.observations.conditions,
+            &snapshot.observations.parameters,
+            &andons,
+        ),
     ))?));
     Ok(EndpointPreview {
         report: evaluate_operation(&snapshot, &action, &descriptor, threshold, e1_available),

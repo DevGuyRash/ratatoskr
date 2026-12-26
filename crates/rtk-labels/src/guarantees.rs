@@ -269,7 +269,7 @@ pub struct GuaranteeRecord {
 pub struct Condition {
     pub id: ConditionId,
     pub name: String,
-    pub holds: bool,
+    pub holds: Option<bool>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ConditionId {
@@ -906,7 +906,7 @@ pub fn evaluate(
                 Condition {
                     id: condition,
                     name: (*name).into(),
-                    holds,
+                    holds: Some(holds),
                 }
             })
             .collect(),
@@ -967,7 +967,7 @@ pub fn evaluate(
     let unmet = record
         .conditions
         .iter()
-        .find(|condition| !condition.holds)
+        .find(|condition| condition.holds == Some(false))
         .map(|condition| condition.name.clone())
         .or_else(|| {
             unmet_conditions
@@ -1026,4 +1026,72 @@ pub fn evaluate(
             "unproven in this build".into()
         },
     })
+}
+
+/// Measurements at one endpoint, in one space (§3.9). Absence is never success.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Observations {
+    pub conditions: std::collections::BTreeMap<String, bool>,
+    pub parameters: std::collections::BTreeMap<Param, bool>,
+}
+
+pub type ConditionStates = std::collections::BTreeMap<String, Option<bool>>;
+pub type GuaranteeStates = std::collections::BTreeMap<String, ConditionStates>;
+
+impl GuaranteeView {
+    pub fn has_failure(&self) -> bool {
+        self.record
+            .conditions
+            .iter()
+            .any(|c| c.holds == Some(false))
+    }
+
+    pub fn states(&self) -> ConditionStates {
+        self.record
+            .conditions
+            .iter()
+            .map(|c| (c.name.clone(), c.holds))
+            .collect()
+    }
+}
+
+impl Observations {
+    pub fn bounds(&self) -> Bounds {
+        Bounds::violated(
+            self.parameters
+                .iter()
+                .filter_map(|(&p, &holds)| (!holds).then_some(p)),
+        )
+    }
+
+    pub fn view(
+        &self,
+        id: &str,
+        manifest: Option<&VerifiedManifest>,
+    ) -> Result<GuaranteeView, Error> {
+        let entry = lookup(id).ok_or_else(|| Error::new(Outcome::NotFound, "guarantee"))?;
+        let unmet = entry
+            .conditions
+            .iter()
+            .filter(|&&name| self.conditions.get(name) == Some(&false))
+            .map(|name| condition_id(name))
+            .collect();
+        let mut view = evaluate(id, &self.bounds(), &unmet, manifest)?;
+        for condition in &mut view.record.conditions {
+            condition.holds = self.conditions.get(&condition.name).copied();
+        }
+        // A measurement here and a property of all endpoints are distinct (e.g. burn sync).
+        for &parameter in entry.bounds {
+            view.record.conditions.push(Condition {
+                id: ConditionId::Parameter(parameter),
+                name: format!("bound:{parameter}"),
+                holds: self.parameters.get(&parameter).copied(),
+            });
+        }
+        if view.assurance.is_some() && view.record.conditions.iter().any(|c| c.holds.is_none()) {
+            view.assurance = None;
+            view.evidence_label = "conditions unobserved".into();
+        }
+        Ok(view)
+    }
 }

@@ -1796,6 +1796,7 @@ fn evaluated_preflight(
         unknown.push("future approval signatures and consumption".into());
     }
     Ok(rtk_api::dto::PreflightResult {
+        conditions: report.conditions.clone(),
         unknown,
         snapshot: rtk_api::dto::PolicySnapshotId(report.snapshot_id.0),
         cached_only: matches!(
@@ -1889,6 +1890,7 @@ async fn preflight_other(
                 .map_err(|_| Error::malformed("template preview"))?,
         );
         let result = PreflightResult {
+            conditions: Default::default(),
             unknown: vec![],
             snapshot: PolicySnapshotId(snapshot),
             cached_only: true,
@@ -2376,7 +2378,8 @@ fn secret_item(
     use rtk_explain::explain::*;
     let policy = &panel.policy;
     let guarantee = |id| {
-        rtk_labels::guarantees::evaluate(id, &rtk_labels::Bounds::ok(), &Default::default(), None)
+        rtk_labels::guarantees::Observations::default()
+            .view(id, None)
             .map_err(domain)
     };
     let mut spent = std::collections::BTreeMap::new();
