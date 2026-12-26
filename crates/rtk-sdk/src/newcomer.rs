@@ -535,8 +535,7 @@ fn handoff_key(
     Ok((AeadKey::from_bytes(Zeroizing::new(bytes)), context))
 }
 
-/// The same mandatory documents travel regardless of the allowance for optional
-/// request history. Projecting the Add and releasing it must count the same signers.
+/// Projecting the Add and releasing it must count the same signers and evidence.
 fn mandatory(
     ctx: &Ctx<'_>,
     space: SpaceId,
