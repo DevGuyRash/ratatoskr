@@ -262,6 +262,23 @@ impl EffectRunner {
         {
             return Ok(None);
         }
+        if let Some(decision) = settled {
+            // PB4 has already sequenced the response. A negative or abandoned
+            // decision also stands on its own, even if no body survives.
+            let response = self
+                .endpoint
+                .run(move |ctx| recorded_response(ctx, space, &record.statement))
+                .await?;
+            if response.is_some() || decision != Resolution::ConfirmedDone {
+                let mut log = log;
+                if let Some(contract) = &mut log.extension {
+                    contract.shown = Some(decision);
+                    log.response = response;
+                    self.save(&mut log).await?;
+                }
+                return Ok(None);
+            }
+        }
         Ok(self
             .permit_by_key(&log, attempt)
             .await?
@@ -322,6 +339,8 @@ impl EffectRunner {
 impl EffectRunner {
     /// Resume the latest E2 question under a live claim (§10.4). The executor
     /// that replaces a dead one can ask, but never inherits its authority to POST.
+    /// A complete journal answer goes straight to the pending result pass and
+    /// returns no permit, since there is nothing left to ask the service.
     pub async fn open_extension_question(
         &self,
         client: &BrokerClient,
@@ -633,7 +652,10 @@ pub(super) fn extension_status(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<Option
         return Ok(match shown {
             Resolution::ConfirmedDone => Some(ResultStatus::Completed),
             Resolution::ConfirmedNotDone => Some(ResultStatus::Failed(Outcome::Failed)),
-            Resolution::Abandoned => None,
+            // Work ended without learning whether the outside effect occurred.
+            Resolution::Abandoned => Some(ResultStatus::Failed(Outcome::OutcomeUnknown {
+                reason: None,
+            })),
         });
     }
     Ok(match &log.outcome {
@@ -665,16 +687,15 @@ fn recovered_decision(
     let Some(decision) = crate::evidence::settlement(ctx, space, attempt)? else {
         return Ok(None);
     };
-    if decision == Resolution::Abandoned
-        || ctx
-            .tx
-            .scan::<ReconciliationRecord>(FORMER_DECISION, &log_key(space, request))?
-            .iter()
-            .any(|(_, r)| {
-                r.attempt_id == attempt
-                    || r.attempt_id == NO_ATTEMPT
-                    || r.resolution != Resolution::ConfirmedNotDone
-            })
+    if ctx
+        .tx
+        .scan::<ReconciliationRecord>(FORMER_DECISION, &log_key(space, request))?
+        .iter()
+        .any(|(_, r)| {
+            r.attempt_id == attempt
+                || r.attempt_id == NO_ATTEMPT
+                || r.resolution != Resolution::ConfirmedNotDone
+        })
     {
         return Ok(None);
     }
@@ -692,11 +713,66 @@ fn recovered_decision(
         &crate::evidence::outcome_key(space, attempt),
     )? && (outcome.statement.request_id != request
         || outcome.statement.effect_id != effect
-        || outcome.statement.status == OutcomeStatus::FailedDefinite
-        || (outcome.statement.status == OutcomeStatus::Done
-            && decision != Resolution::ConfirmedDone))
+        || outcome.statement.attempt_id != attempt
+        || crate::evidence::outcome_decision(outcome.statement.status)
+            .is_some_and(|fact| fact != decision))
     {
         return Ok(None);
     }
     Ok(Some(decision))
+}
+
+/// Read only the sealed details referenced by this attempt's signed terminal
+/// outcome. An unknown response (for example a 503) is never the result.
+fn recorded_response(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    attempt: &AttemptRecord,
+) -> Result<Option<ExternalResponse>> {
+    let Some(outcome) = ctx.tx.get::<Signed<OutcomeRecord>>(
+        crate::evidence::OUTCOME,
+        &crate::evidence::outcome_key(space, attempt.attempt_id),
+    )?
+    else {
+        return Ok(None);
+    };
+    let record = &outcome.statement;
+    if record.status == OutcomeStatus::Unknown {
+        return Ok(None);
+    }
+    // A later holder may have journaled the answer it found by lookup.
+    if record.claim_generation < attempt.claim_generation
+        || (record.claim_generation == attempt.claim_generation
+            && record.executor != attempt.executor)
+    {
+        return Err(Outcome::Fenced.into());
+    }
+    let Some(seq) = record.details_seq else {
+        return Ok(None);
+    };
+    let Some(message) = crate::receive::message(ctx.tx, space, seq)?.filter(|m| {
+        matches!(
+            m.status,
+            crate::receive::MessageStatus::Validated | crate::receive::MessageStatus::Own
+        )
+    }) else {
+        return Ok(None);
+    };
+    if message.header.statement.sender_device != record.executor
+        || message.header.statement.audience
+            != crate::request::require(ctx.tx, space, attempt.request_id)?.audience()
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    if crate::dispatch::retention_gate(ctx, message.reference())?.is_err() {
+        return Ok(None);
+    }
+    let (_, body) = crate::receive::held_opened(ctx.tx, &message)?;
+    match body.payload {
+        Payload::Control(ControlPayload::OutcomeDetails {
+            attempt_id,
+            details,
+        }) if attempt_id == attempt.attempt_id => Ok(Some(rtk_codec::from_slice(&details)?)),
+        _ => Err(Outcome::PolicyDenied.into()),
+    }
 }
