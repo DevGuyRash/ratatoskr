@@ -128,7 +128,14 @@ pub enum SpaceRecoverRequest {
     /// Sign the continuous history checked here for the chosen operator's inspection.
     History { offer: String },
     /// Review the last common checkpoint. After confirmation return this person's ballot.
-    Appoint { offer: String, reports: Vec<String> },
+    Appoint {
+        offer: String,
+        reports: Vec<String>,
+        /// The old members continuing together. Omit for everyone. Both people continue in a direct space.
+        #[serde(default)]
+        #[schemars(with = "Option<Vec<Via<PrincipalId>>>")]
+        members: Option<Vec<PrincipalId>>,
+    },
     /// Check the whole quorum and retain the same appointment on retry.
     Certify { offer: String, ballots: Vec<String> },
     /// Retrieve the quorum certificate kept on this device after a restart.

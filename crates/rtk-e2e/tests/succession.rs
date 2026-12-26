@@ -779,14 +779,14 @@ async fn long_tail() {
                 .unwrap(),
         ];
         let (left, review) = owner
-            .appoint_fresh(offer.clone(), reports.clone())
+            .appoint_fresh(offer.clone(), reports.clone(), None)
             .await
             .unwrap();
         assert!(review.is_err());
         let (right, _) = b
             .member
             .endpoint
-            .appoint_fresh(offer, reports)
+            .appoint_fresh(offer, reports, None)
             .await
             .unwrap();
         assert_eq!(left, right);

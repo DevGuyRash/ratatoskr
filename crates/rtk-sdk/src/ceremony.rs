@@ -598,6 +598,17 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             if at < plan.end.0 {
                 text.push_str(&format!("Leave out positions {} through {}. Those messages will not appear in the new history.\n", at + 1, plan.end.0));
             }
+            if !plan.left_out.is_empty() {
+                let omitted = plan
+                    .left_out
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                text.push_str(&format!(
+                    "These members will stay out and can be invited again later. {omitted}\n"
+                ));
+            }
             text.push_str("The old server can never take the conversation back. This build can verify the appointment and prepare the archive but cannot yet start the fresh conversation. Keep the original journals. An outside action may already have happened. Never repeat it on the strength of this agreement. ");
             if matches!(decision, TypedDecision::FreshMembership(_)) {
                 text.push_str("Join with exactly these people at this checkpoint? Your approval lasts one hour. Old links and drop boxes do not move. Each item in the archive keeps its original access rules and burn duties.\n");

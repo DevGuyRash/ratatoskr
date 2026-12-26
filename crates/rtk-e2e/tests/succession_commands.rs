@@ -14,18 +14,10 @@ mod succession;
 use rtk_api::ops;
 use serde_json::{Value, json};
 use std::{fs, time::Duration};
-use succession::{approve, done, group, replacement_config, up};
+use succession::{
+    approve, done, group, join_group, recovery_step, replacement_config, separated, until, up,
+};
 use support::{Daemon, Process, completed};
-
-async fn until(what: &str, mut check: impl AsyncFnMut() -> bool) {
-    tokio::time::timeout(Duration::from_secs(120), async {
-        while !check().await {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("{what}"));
-}
 
 async fn receives(person: &Daemon, text: &str) {
     until(text, async || {
@@ -419,51 +411,6 @@ async fn journey(env: Env) {
     })
     .await;
     assert!(!state.join("broker.seed").exists());
-}
-
-async fn join_group(owner: &Daemon, who: &Daemon, space: rtk_types::SpaceId) {
-    use rtk_api::dto::{JoinDecisionRequest, JoinRequest, Reply, RequestRef};
-    let ask = JoinRequest {
-        space: Some(space),
-        link: None,
-        note: "joining the team".into(),
-        introduction: None,
-    };
-    let requested = std::cell::Cell::new(None);
-    until("the group accepts requests", async || {
-        if let Reply::Completed { result } = who.call::<ops::Join>(&ask).await.reply {
-            requested.set(Some(result.request));
-            return true;
-        }
-        false
-    })
-    .await;
-    let request = requested.get().unwrap();
-    let approval = JoinDecisionRequest {
-        space: None,
-        request,
-        approve: true,
-        proposal: None,
-    };
-    until("the owner receives the request", async || {
-        matches!(
-            owner.call::<ops::JoinApprove>(&approval).await.reply,
-            Reply::Reported {
-                outcome: rtk_types::Outcome::DurablyQueued,
-                ..
-            }
-        )
-    })
-    .await;
-    until("the new member holds the group", async || {
-        completed(
-            who.call::<ops::RequestGet>(&RequestRef { space, request })
-                .await,
-        )
-        .status
-        .accepted
-    })
-    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -927,37 +874,6 @@ async fn a_saved_quorum_cannot_cut_off_later_work() {
     receives(&a, "after the vote").await;
 }
 
-async fn recovery_step(person: &Daemon, args: Value) -> Value {
-    person
-        .cli(&["space", "recover", "--args", &args.to_string()], None)
-        .await
-        .1["reply"]
-        .clone()
-}
-
-async fn separated(
-    person: &Daemon,
-    key: &rtk_crypto::SigningKey,
-    device: rtk_types::DeviceId,
-    proposal: &Value,
-) -> String {
-    let (_, rendered, yes) = provisioned::confirmed(
-        person,
-        key,
-        device,
-        proposal.as_str().unwrap().parse().unwrap(),
-    )
-    .await;
-    let args = serde_json::to_string(&rtk_api::dto::ConfirmRequest {
-        proposal: proposal.as_str().unwrap().parse().unwrap(),
-        confirmation: Some(yes),
-        secret_grants: vec![],
-    })
-    .unwrap();
-    done(person, &["confirm", "--args", &args]).await;
-    rendered
-}
-
 /// §18.4. One person checked the final message. Neither the operator nor
 /// the first person may select an earlier point, appoint alone or enrol the other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -972,9 +888,12 @@ async fn two_later_administrators_can_appoint_while_the_founder_is_offline() {
 
 async fn fresh_journey(team: bool) {
     let env = Env::new(Backend::Sqlite).await.unwrap();
-    let configs = vec![""; if team { 3 } else { 2 }];
+    let configs = vec![""; if team { 4 } else { 2 }];
     let (mut people, mut old, remote) = provisioned::moderated_team(&env, &configs, 0).await;
     let mut founder = team.then(|| people.remove(0));
+    let mut absent = team.then(|| people.remove(0));
+    let mut omitted_person = None;
+    let mut survivors = Value::Null;
     let [mut a, mut b]: [Daemon; 2] = people.try_into().unwrap_or_else(|_| panic!("two voters"));
     let ka = provisioned::device_key(&mut a).await;
     let kb = provisioned::device_key(&mut b).await;
@@ -983,6 +902,7 @@ async fn fresh_journey(team: bool) {
     let space: rtk_types::SpaceId = if let Some(owner) = &mut founder {
         let key = provisioned::device_key(owner).await;
         let identity = up(owner, &remote).await;
+        survivors = json!([alice.principal, bob.principal, identity.principal]);
         later = Some((key, identity.device));
         let space = group(owner).await;
         done(
@@ -998,6 +918,9 @@ async fn fresh_journey(team: bool) {
         .await;
         join_group(owner, &a, space).await;
         join_group(owner, &b, space).await;
+        let fourth = absent.as_ref().unwrap();
+        omitted_person = Some(up(fourth, &remote).await.principal);
+        join_group(owner, fourth, space).await;
         let role = json!({"space":space,"role":"deputies","if_generation":0,"rights":["space:admin"],
             "constraints":[],"holders":[alice.principal,bob.principal],"parents":[],"expires":null,"reason":"backup administrators"});
         let (_, result) = owner
@@ -1050,6 +973,10 @@ async fn fresh_journey(team: bool) {
     let last = dropbox::search(&b, space, "agreed stretch").await[0]
         .message
         .seq;
+    if let Some(member) = &mut absent {
+        receives(member, "agreed stretch").await;
+        drop(member.process.take());
+    }
     if let Some(owner) = &mut founder {
         receives(owner, "agreed stretch").await;
         drop(owner.process.take());
@@ -1087,11 +1014,16 @@ async fn fresh_journey(team: bool) {
     }
     let first = &left["result"]["handovers"][0]["text"];
     let second = &right["result"]["handovers"][0]["text"];
-    let ask = |reports: Value| json!({"step":"appoint","offer":offer["offer"],"reports":reports});
+    let ask = |reports: Value| json!({"step":"appoint","offer":offer["offer"],"reports":reports,"members":survivors});
     for insufficient in [json!([first]), json!([first, first])] {
         let no = recovery_step(&a, ask(insufficient)).await;
         assert_eq!(no["outcome"], "policy-denied", "{no}");
         assert!(no["proposal_id"].is_null());
+    }
+    if !team {
+        let mut split = ask(json!([first, second]));
+        split["members"] = json!([alice.principal]);
+        assert_eq!(recovery_step(&a, split).await["outcome"], "policy-denied");
     }
     let mut votes = Vec::new();
     let mut next = Value::Null;
@@ -1116,6 +1048,12 @@ async fn fresh_journey(team: bool) {
             next.as_str().unwrap(),
         ] {
             assert!(words.contains(required), "{words}");
+        }
+        if let Some(principal) = omitted_person {
+            assert!(
+                words.contains(&principal.to_string()) && words.contains("invited again"),
+                "{words}"
+            );
         }
         assert!(words.contains(&format!("through {}", last.0)), "{words}");
         assert!(
@@ -1161,7 +1099,29 @@ async fn fresh_journey(team: bool) {
         assert_eq!(verified["through"], last.0);
         assert_eq!(verified["installed"], false);
     }
-    let certificate = &saved["result"]["handovers"][0]["text"];
+    let (_, again) = a
+        .cli(
+            &[
+                "operator",
+                "succession",
+                "--config",
+                config,
+                "--space",
+                name,
+            ],
+            None,
+        )
+        .await;
+    let renewed = recovery_step(
+        &a,
+        json!({"step":"certify","offer":again["offer"],"ballots":votes}),
+    )
+    .await;
+    assert_eq!(renewed["result"]["space"], next);
+    assert_ne!(renewed["result"]["handovers"], saved["result"]["handovers"]);
+    a.restart().await;
+    assert_eq!(renewed, recovery_step(&a, complete.clone()).await);
+    let certificate = &renewed["result"]["handovers"][0]["text"];
     let agree = json!({"step":"agree","certificate":certificate});
     let assemble = |agreements: Value| json!({"step":"assemble","certificate":certificate,"agreements":agreements});
     // Even all the appointment signatures cannot admit a single principal.
@@ -1190,6 +1150,10 @@ async fn fresh_journey(team: bool) {
         owner.restart().await;
         let (key, device) = later.unwrap();
         let pending = recovery_step(owner, agree.clone()).await;
+        assert_eq!(
+            pending["result"]["space"], next,
+            "returning founder: {pending}"
+        );
         separated(owner, &key, device, &pending["result"]["proposal"]).await;
         let signed = recovery_step(owner, agree.clone()).await;
         agreements.push(signed["result"]["handovers"][0]["text"].clone());
@@ -1213,5 +1177,11 @@ async fn fresh_journey(team: bool) {
                 .all(|r| r["space"] == name && r["seq"].as_u64().unwrap() <= last.0)
         );
     }
-    assert_eq!(saved, recovery_step(&a, complete).await);
+    if let Some(former) = &mut absent {
+        former.restart().await;
+        let left = recovery_step(former, agree).await;
+        assert_eq!(left["outcome"], "not-admitted", "{left}");
+        assert!(left["reason"].as_str().unwrap().contains("invited again"));
+    }
+    assert_eq!(renewed, recovery_step(&a, complete).await);
 }

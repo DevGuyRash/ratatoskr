@@ -13,8 +13,10 @@ use rtk_broker::succession::{
 };
 use rtk_delivery::SuccessionVote;
 use rtk_proto::{CeremonyConfirmation, Signed, tagged_digest};
+use rtk_types::PrincipalId;
 use rtk_types::{Generation, Outcome, ProposalId, Seq, SpaceId};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 const REVIEW: &str = "fresh-appointment-review";
 const SIGNED: &str = "fresh-appointment-vote";
@@ -24,6 +26,7 @@ const CERTIFIED: &str = "fresh-appointment";
 struct Review {
     offer: Signed<Offer>,
     reports: Vec<Signed<History>>,
+    members: Option<BTreeSet<PrincipalId>>,
 }
 
 pub(super) fn require_uncommitted(
@@ -204,7 +207,13 @@ fn examine(ctx: &mut Ctx<'_>, review: &Review) -> Result<(Plan, Signed<History>)
     unchanged_governance(ctx, proposal.space, comparison.through)?;
     let hash = checkpoint(ctx, proposal.space, comparison.through)?;
     let plan = comparison
-        .plan(proposal, &here.policy, &here.devices, hash)
+        .plan(
+            proposal,
+            &here.policy,
+            &here.devices,
+            hash,
+            review.members.clone(),
+        )
         .map_err(refused)?;
     if space::find(ctx.tx, plan.destination)?.is_some() {
         return Err(Outcome::CasConflict.into());
@@ -256,9 +265,14 @@ impl Endpoint {
         &self,
         offer: Signed<Offer>,
         reports: Vec<Signed<History>>,
+        members: Option<BTreeSet<PrincipalId>>,
     ) -> Result<(Plan, std::result::Result<Ballot, ProposalId>)> {
         self.run(move |ctx| {
-            let review = Review { offer, reports };
+            let review = Review {
+                offer,
+                reports,
+                members,
+            };
             let (plan, _) = examine(ctx, &review)?;
             let source = plan.statement.space;
             if let Some(ballot) = ctx.tx.get::<Ballot>(SIGNED, source.as_bytes())? {
@@ -314,6 +328,7 @@ impl Endpoint {
                     report,
                     vote,
                     checkpoint: plan.checkpoint,
+                    members: plan.members,
                 },
             )?;
             ctx.tx.delete(REVIEW, id.as_bytes())?;
@@ -347,7 +362,9 @@ impl Endpoint {
                 if checked(ctx, &old)? != plan {
                     return Err(Outcome::CasConflict.into());
                 }
-                return Ok((plan, old));
+                if old.offer.statement.checked_at >= certificate.offer.statement.checked_at {
+                    return Ok((plan, old));
+                }
             }
             ctx.tx.put(CERTIFIED, source.as_bytes(), &certificate)?;
             ctx.next_generation()?;
@@ -389,6 +406,9 @@ fn participant(ctx: &mut Ctx<'_>, certificate: &Certificate) -> Result<Plan> {
     let source = plan.statement.space;
     let at = plan.statement.anchor.seq;
     let held = space::load(ctx.tx, source)?;
+    if plan.left_out.contains(&ctx.principal()?) {
+        return Err(HistoryGap::LeftOut.into());
+    }
     for &member in &plan.members {
         if member != ctx.principal()? && space::consent_withdrawn(ctx, &held, member)? {
             return Err(Outcome::PolicyDenied.into());
@@ -422,7 +442,10 @@ fn participant(ctx: &mut Ctx<'_>, certificate: &Certificate) -> Result<Plan> {
             }
         }
     }
-    for n in held.joined_at.0.max(1)..=at.0 {
+    // Earlier material is covered by the first admission checkpoint,
+    // compared to this member's own record in verify_admissions.
+    let first = common.keys().next().ok_or(Outcome::Fenced)?;
+    for n in held.joined_at.0.max(first.0)..=at.0 {
         let own = receive::shown(ctx.tx, source, Seq(n))?
             .ok_or(HistoryGap::Unverified { position: n })?;
         if common
@@ -519,8 +542,16 @@ impl Endpoint {
                 },
                 ctx.inner.keys().signing(),
             )?;
-            ctx.tx
-                .put(CERTIFIED, plan.statement.space.as_bytes(), &certificate)?;
+            let key = plan.statement.space.as_bytes();
+            if ctx
+                .tx
+                .get::<Certificate>(CERTIFIED, key)?
+                .is_none_or(|old| {
+                    old.offer.statement.checked_at < certificate.offer.statement.checked_at
+                })
+            {
+                ctx.tx.put(CERTIFIED, key, &certificate)?;
+            }
             ctx.tx
                 .put(AGREED, plan.destination.as_bytes(), &agreement)?;
             ctx.tx.delete(JOIN_REVIEW, id.as_bytes())?;

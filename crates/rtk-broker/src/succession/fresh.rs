@@ -55,6 +55,7 @@ pub struct Plan {
     pub destination: SpaceId,
     pub statement: SuccessionStatement,
     pub members: BTreeSet<PrincipalId>,
+    pub left_out: BTreeSet<PrincipalId>,
     pub settings: [u8; 32],
     pub checkpoint: [u8; 32],
     pub end: Seq,
@@ -63,6 +64,7 @@ pub struct Plan {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Ballot {
+    pub members: BTreeSet<PrincipalId>,
     pub report: Signed<History>,
     pub vote: SuccessionVote,
     pub checkpoint: [u8; 32],
@@ -240,16 +242,24 @@ impl Proposal {
         devices: &Devices,
         ballots: &[Ballot],
     ) -> BrokerResult<Plan> {
-        let checkpoint = ballots.first().ok_or_else(denied)?.checkpoint;
-        if ballots
-            .iter()
-            .any(|b| b.vote.device != b.report.statement.device || b.checkpoint != checkpoint)
-        {
+        let first = ballots.first().ok_or_else(denied)?;
+        let checkpoint = first.checkpoint;
+        if ballots.iter().any(|b| {
+            b.vote.device != b.report.statement.device
+                || b.checkpoint != checkpoint
+                || b.members != first.members
+        }) {
             return Err(denied());
         }
         let reports = ballots.iter().map(|b| b.report.clone()).collect();
         let comparison = self.compare_histories(policy, devices, reports)?;
-        let plan = comparison.plan(self, policy, devices, checkpoint)?;
+        let plan = comparison.plan(
+            self,
+            policy,
+            devices,
+            checkpoint,
+            Some(first.members.clone()),
+        )?;
         let decision = Appointment {
             statement: plan.statement.clone(),
             votes: ballots.iter().map(|b| b.vote.clone()).collect(),
@@ -266,11 +276,19 @@ impl Comparison {
         policy: &SpacePolicy,
         devices: &Devices,
         checkpoint: [u8; 32],
+        members: Option<BTreeSet<PrincipalId>>,
     ) -> BrokerResult<Plan> {
+        let members = members.unwrap_or_else(|| self.members.clone());
+        if members.is_empty()
+            || !members.is_subset(&self.members)
+            || (policy.lock != rtk_identity::MembershipLock::None && members != self.members)
+        {
+            return Err(denied());
+        }
         let mut statement = proposal.statement(policy, devices)?;
         let binding = tagged_digest(
             "ratatoskr.succession.fresh/1",
-            &(&statement, self, checkpoint),
+            &(&statement, self, checkpoint, &members),
         )?;
         let mut id = [0; 16];
         id.copy_from_slice(&binding[..16]);
@@ -287,7 +305,8 @@ impl Comparison {
             previous: proposal.previous,
             destination,
             statement,
-            members: self.members.clone(),
+            left_out: self.members.difference(&members).copied().collect(),
+            members,
             settings: self.settings,
             checkpoint,
             end: self.end,

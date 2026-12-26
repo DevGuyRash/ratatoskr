@@ -342,7 +342,7 @@ impl OperationSpec {
         if self.id == IntroductionSend {
             result.push(F::NotVisible);
         }
-        if self.id == SpaceSuccession {
+        if matches!(self.id, SpaceSuccession | SpaceRecover) {
             result.extend([F::DependencyMissing, F::HeaderMismatch]);
         }
         if self.id == AttachmentRead {

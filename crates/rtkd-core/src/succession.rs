@@ -133,7 +133,7 @@ pub async fn appointment(config: &Path, encoded: &str) -> Result<serde_json::Val
         .await
         .map_err(refusal)?;
     Ok(serde_json::json!({
-        "space":plan.statement.space, "destination":plan.destination, "members":plan.members,
+        "space":plan.statement.space, "destination":plan.destination, "members":plan.members, "left_out":plan.left_out,
         "through":plan.statement.anchor.seq, "end":plan.end, "fork":plan.fork,
         "generation":plan.statement.generation, "installed":false,
         "guidance":"The quorum appointed this destination. No conversation has started. Each member must agree separately. Keep the original stores and the certificate."

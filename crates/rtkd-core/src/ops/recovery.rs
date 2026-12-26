@@ -234,7 +234,21 @@ async fn recover(
                 },
             )
         }
-        SpaceRecoverRequest::Appoint { offer, reports } => {
+        SpaceRecoverRequest::Appoint {
+            offer,
+            reports,
+            members,
+        } => {
+            let members = members
+                .map(|names| {
+                    let count = names.len();
+                    let chosen: std::collections::BTreeSet<_> = names.into_iter().collect();
+                    if chosen.len() != count {
+                        return Err(Error::malformed("Name each continuing member once."));
+                    }
+                    Ok(chosen)
+                })
+                .transpose()?;
             runtime.require_succession_route()?;
             let offer = parse(&offer, "Give the replacement operator's signed offer.")?;
             let reports = reports
@@ -242,7 +256,7 @@ async fn recover(
                 .map(|s| parse(s, "Give each voter's history text once."))
                 .collect::<Result<_>>()?;
             let (plan, vote) = endpoint
-                .appoint_fresh(offer, reports)
+                .appoint_fresh(offer, reports, members)
                 .await
                 .map_err(fresh_error)?;
             let (proposal, handovers) = match vote {

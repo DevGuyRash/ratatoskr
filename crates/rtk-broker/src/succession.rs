@@ -41,6 +41,10 @@ fn fenced() -> BrokerError {
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum HistoryGap {
     #[error(
+        "The old quorum named the people continuing together. You are outside this appointment. You can be invited again after the new group starts."
+    )]
+    LeftOut,
+    #[error(
         "This checkpoint would leave out positions {first} through {last}. This version cannot discard them and rebuild claims, balances and delivery records safely. Keep both journals and the full history. Ask the operator for a new inspection and the voters to check the full history."
     )]
     Discard { first: u64, last: u64 },
@@ -81,6 +85,7 @@ pub enum HistoryGap {
 impl rtk_types::HasOutcome for HistoryGap {
     fn outcome(&self) -> Outcome {
         match self {
+            Self::LeftOut => Outcome::NotAdmitted,
             Self::Different { .. } => Outcome::HeaderMismatch,
             Self::Unverified { .. } | Self::Admission { .. } => Outcome::DependencyMissing,
             Self::Behind { .. }

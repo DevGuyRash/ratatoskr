@@ -10,7 +10,7 @@ use rtk_api::{
 };
 use rtk_types::{Confidentiality, Discoverability};
 use serde_json::Value;
-use std::fs;
+use std::{fs, time::Duration};
 
 pub async fn up(person: &Daemon, remote: &str) -> UpResult {
     completed(
@@ -138,4 +138,90 @@ pub async fn group(a: &Daemon) -> rtk_types::SpaceId {
         .await,
     )
     .space
+}
+
+pub async fn until(what: &str, mut check: impl AsyncFnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        while !check().await {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}
+
+pub async fn join_group(owner: &Daemon, who: &Daemon, space: rtk_types::SpaceId) {
+    use rtk_api::dto::{JoinDecisionRequest, JoinRequest, Reply, RequestRef};
+    let ask = JoinRequest {
+        space: Some(space),
+        link: None,
+        note: "joining the team".into(),
+        introduction: None,
+    };
+    let requested = std::cell::Cell::new(None);
+    until("the group accepts requests", async || {
+        if let Reply::Completed { result } = who.call::<ops::Join>(&ask).await.reply {
+            requested.set(Some(result.request));
+            return true;
+        }
+        false
+    })
+    .await;
+    let request = requested.get().unwrap();
+    let approval = JoinDecisionRequest {
+        space: None,
+        request,
+        approve: true,
+        proposal: None,
+    };
+    until("the owner receives the request", async || {
+        matches!(
+            owner.call::<ops::JoinApprove>(&approval).await.reply,
+            Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+        )
+    })
+    .await;
+    until("the new member holds the group", async || {
+        completed(
+            who.call::<ops::RequestGet>(&RequestRef { space, request })
+                .await,
+        )
+        .status
+        .accepted
+    })
+    .await;
+}
+
+pub async fn recovery_step(person: &Daemon, args: Value) -> Value {
+    person
+        .cli(&["space", "recover", "--args", &args.to_string()], None)
+        .await
+        .1["reply"]
+        .clone()
+}
+
+pub async fn separated(
+    person: &Daemon,
+    key: &rtk_crypto::SigningKey,
+    device: rtk_types::DeviceId,
+    proposal: &Value,
+) -> String {
+    let (_, rendered, yes) = provisioned::confirmed(
+        person,
+        key,
+        device,
+        proposal.as_str().unwrap().parse().unwrap(),
+    )
+    .await;
+    let args = serde_json::to_string(&rtk_api::dto::ConfirmRequest {
+        proposal: proposal.as_str().unwrap().parse().unwrap(),
+        confirmation: Some(yes),
+        secret_grants: vec![],
+    })
+    .unwrap();
+    done(person, &["confirm", "--args", &args]).await;
+    rendered
 }
