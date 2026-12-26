@@ -2928,8 +2928,14 @@ impl Keyed {
         assert_eq!(up(&self.e.daemon).await.solo.space, self.e.space);
         // Restart replaces the extension process. Grants must name the live generation.
         self.installation = self.e.install_namespace("test.net").await;
-        let (request, grants) = self.e.network_call(&self.installation, &self.origin, 10).await;
-        assert_eq!(outcome_of(self.e.invoke(request, grants).await), Outcome::Failed);
+        let (request, grants) = self
+            .e
+            .network_call(&self.installation, &self.origin, 10)
+            .await;
+        assert_eq!(
+            outcome_of(self.e.invoke(request, grants).await),
+            Outcome::Failed
+        );
         self.e.daemon.restart().await;
         assert_eq!(up(&self.e.daemon).await.solo.space, self.e.space);
         request
