@@ -2026,7 +2026,20 @@ pub(crate) async fn enroll_link(
                 let client = runtime.sequencer().await?;
                 endpoint.sync_identity(&client).await.map_err(domain)?;
             }
+            let check_room = async || {
+                if own_device {
+                    crate::device_handover::check_room(
+                        endpoint,
+                        principal,
+                        admission.certificate.statement.device,
+                        true,
+                    )
+                    .await?;
+                }
+                Ok::<_, Error>(())
+            };
             let approval = if own_principal && org_authority(runtime).await.is_err() {
+                check_room().await?;
                 match admit_elsewhere(runtime, &admission).await? {
                     Some(approval) => {
                         // It was announced just now, and what is said below goes by the journal.
@@ -2048,6 +2061,7 @@ pub(crate) async fn enroll_link(
             } else {
                 // The principal's journal is read first: a re-issuance that ended it refuses this.
                 let (authority, client, _) = authority_for(runtime, principal).await?;
+                check_room().await?;
                 let approval = endpoint
                     .admit_recovered_device(admission, authority.verifying_key())
                     .await

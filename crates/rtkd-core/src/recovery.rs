@@ -48,7 +48,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{path::Path, time::Duration};
 use zeroize::Zeroizing;
 
-const MAX_TEXT: usize = 512 * 1024;
+const MAX_TEXT: usize = crate::device_handover::PAGE;
 const CODE_BYTES: usize = 16;
 /// A backup as `rtk backup create` or `rtk secret backup` hands it out.
 const MAX_BACKUP: u64 = 24 * 1024 * 1024;
@@ -197,6 +197,20 @@ fn printed<T: DeserializeOwned + Serialize>(
     field: &str,
     what: &'static str,
 ) -> Result<T> {
+    read_field(line, field, what, |encoded| {
+        let bytes = data_encoding::BASE64
+            .decode(encoded.as_bytes())
+            .map_err(|_| Error::malformed(what))?;
+        rtk_codec::from_slice(&bytes).map_err(|_| Error::malformed(what))
+    })
+}
+
+fn read_field<T>(
+    line: &[u8],
+    field: &str,
+    what: &'static str,
+    decode: impl FnOnce(&str) -> Result<T>,
+) -> Result<T> {
     let line = std::str::from_utf8(line)
         .map_err(|_| Error::malformed(what))?
         .trim();
@@ -209,10 +223,7 @@ fn printed<T: DeserializeOwned + Serialize>(
             .ok_or_else(|| Error::malformed(what))?,
         None => line,
     };
-    let bytes = data_encoding::BASE64
-        .decode(encoded.as_bytes())
-        .map_err(|_| Error::malformed(what))?;
-    rtk_codec::from_slice(&bytes).map_err(|_| Error::malformed(what))
+    decode(encoded)
 }
 
 fn text<T: Serialize>(value: &T) -> Result<String> {
@@ -744,7 +755,7 @@ pub(crate) async fn admitted(
         approval: approval.clone(),
         journal,
     };
-    Ok((text(&recovered)?, note))
+    Ok((crate::device_handover::encode(&recovered)?, note))
 }
 
 /// On the device that takes the place of the person's lost one: make its keys, take the code that
@@ -805,7 +816,11 @@ pub async fn replace(state: &Path, sealed: Option<&Sealed>) -> Result<()> {
 /// journal.
 pub async fn finish(state: &Path) -> Result<()> {
     let mut input = DeviceInput::stdin();
-    let recovered: Recovered = carried(&mut input, "handover", "recovery approval").await?;
+    let what = "recovery approval";
+    let line = input.text(crate::device_handover::MAX_REPLY, what).await?;
+    let recovered: Recovered = read_field(&line, "handover", what, |encoded| {
+        crate::device_handover::decode(encoded, what)
+    })?;
     let runtime = second_device::second_device(state).await?;
     let endpoint = runtime.endpoint();
     let principal = recovered.approval.certificate.statement.principal;

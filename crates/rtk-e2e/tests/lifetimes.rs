@@ -1,5 +1,5 @@
 //! An installation has to keep working (PRD §4.1, §4.7, §17.5), proved with the shipped `rtk` and
-//! `rtkd` under a clock the test moves. Nothing here calls the library or prepares any state: a
+//! `rtkd` under a clock the test moves. The long-journal case seeds signed notices through the SDK. Otherwise a
 //! user sets up two agents, leaves them, and uses them now and then for more than a year.
 //!
 //! It runs with the ordinary test command. It needs Linux, a C compiler as `cc`, and bubblewrap
@@ -648,15 +648,69 @@ struct Returned {
     waiting: Value,
 }
 
+enum Link {
+    Immediate,
+    LostReply,
+    LongJournal,
+}
+
+/// While the daemon is stopped, journal real changes to the classes its device declares.
+/// Fourteen 32 KiB entries exceed one 512 KiB page after base64 encoding.
+async fn long_journal(state: &std::path::Path) {
+    let runtime = rtkd_core::endpoint::EndpointRuntime::open(state)
+        .await
+        .unwrap();
+    let endpoint = runtime.endpoint();
+    let directory = state.join("broker");
+    let mut config = rtk_broker::BrokerConfig::load(&directory.join("broker.toml")).unwrap();
+    config.server.listen.set_port(0);
+    let broker = rtk_broker::launch(&config, false).await.unwrap();
+    let connector =
+        rtk_sdk::local_broker::connector(&directory, broker.local_addr.port(), endpoint.clock())
+            .unwrap();
+    let client = rtk_sdk::BrokerClient::start_bootstrap(endpoint.clone(), connector);
+    client.connected(WAIT).await.unwrap();
+    let host = rtkd_core::second_device::host_mark(runtime.principal());
+    for n in 0..14 {
+        let mut classes = rtkd_core::platform::device_classes(runtime.device());
+        classes.unmediated_paths = [format!("path-{n}-{}", "x".repeat(32 * 1024))].into();
+        endpoint
+            .state_standing(&client, host, classes, Vec::new())
+            .await
+            .unwrap();
+    }
+    let notices = endpoint.identity_notices().await.unwrap();
+    assert!(rtk_codec::to_vec(&notices).unwrap().len() > 384 * 1024);
+    client.close().await;
+    broker.shutdown().await;
+}
+
 impl Person {
     fn new() -> Self {
-        Self::link(false)
+        Self::link(Link::Immediate)
     }
 
-    fn link(lose_reply: bool) -> Self {
+    fn link(case: Link) -> Self {
         let rtkd = rtk_testkit::bin_path("rtkd", "rtkd");
         let mut home = Machine::new();
         home.done(None, &["up"]);
+        if matches!(case, Link::LongJournal) {
+            let state = home.state.clone();
+            std::thread::Builder::new()
+                .stack_size(rtk_env::STACK)
+                .spawn(move || {
+                    tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(2)
+                        .thread_stack_size(rtk_env::STACK)
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(long_journal(&state));
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+        }
         home.start();
         let up = home.done(None, &["up"]);
         let principal = text(&up, "principal").to_owned();
@@ -667,7 +721,7 @@ impl Person {
         let invitation = home.done(None, &["enroll", "--add-device"]);
         let admit = phone.join(&rtkd, &invitation);
         let admit = admit.each_ref().map(String::as_str);
-        if lose_reply {
+        if matches!(case, Link::LostReply) {
             drop(home.done(None, &admit));
             home.stop();
             home.clock.pass_days(21);
@@ -676,6 +730,14 @@ impl Person {
         }
         let admitted = home.done(None, &admit);
         let handover = text(&admitted, "handover");
+        if matches!(case, Link::LongJournal) {
+            assert!(handover.len() > 512 * 1024);
+            let state = phone.state.to_str().unwrap();
+            let mut interrupted =
+                Client::start(phone.command(&rtkd, &["device", "finish", "--state-dir", state]));
+            interrupted.say(&handover[..512 * 1024]);
+            interrupted.refusal();
+        }
         // The phone shows the code it made until the person has it on paper, and never after that.
         let finish = |confirm: bool| {
             let state = phone.state.to_str().unwrap();
@@ -690,8 +752,8 @@ impl Person {
             shown
         };
         let shown = finish(true);
-        assert_eq!(shown["controllers"].as_array().unwrap().len(), 2, "{shown}");
-        let written = text(&shown["recovery"], "code").to_owned();
+        assert_eq!(shown["controllers"].as_array().unwrap().len(), 2);
+        let written = shown["recovery"]["code"].as_str().unwrap().to_owned();
         assert!(finish(false)["recovery"].is_null());
         let phone_id = text(&shown, "device").to_owned();
         home.done(None, &["up"]);
@@ -787,7 +849,7 @@ impl Person {
     /// Another device takes the code `written` for a recovery that nobody admitted yet.
     fn takes(&self, name: &str, written: &str) -> Returned {
         let returned = self.takes_from(name, |client| client.spend(written), |command| command);
-        assert_ne!(returned.written, written, "a code works once");
+        assert!(returned.written != written, "a code works once");
         returned
     }
 
@@ -847,10 +909,24 @@ impl Person {
     }
 }
 
+/// §4.3, §4.6, §12.9. Both devices need the decisions made at the end of the journal.
+#[test]
+fn a_long_journal_reaches_both_a_linked_and_a_replacing_device() {
+    let mut person = Person::link(Link::LongJournal);
+    person.decides(&person.phone);
+    let next = person.recover("next", &person.written);
+    person.home.clock.pass(73 * HOUR);
+    let (admitted, finished) = person.ask(&next);
+    assert!(text(&admitted, "handover").len() > 512 * 1024);
+    assert_eq!(finished["controllers"].as_array().unwrap().len(), 2);
+    person.decides(&next.device);
+    person.home.stop();
+}
+
 /// §4.1, §4.3, §4.6. The phone saw no approval before the original credential expired.
 #[test]
 fn a_lost_link_reply_can_be_repeated_after_renewal() {
-    let mut person = Person::link(true);
+    let mut person = Person::link(Link::LostReply);
     person.decides(&person.phone);
     person.home.stop();
 }
