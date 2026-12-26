@@ -1,11 +1,25 @@
 use super::*;
 use rtk_proto::Audience;
 use rtk_sdk::{EffectRunner, RequestSnapshot, RequestSpec};
-use rtk_types::Generation;
-use std::collections::BTreeSet;
+use rtk_types::{Generation, WakeLevel};
+use rtk_wake::WakeRequest;
 use std::time::Duration;
 
 const BROKER_WAIT: Duration = Duration::from_secs(30);
+
+/// A request names one audience. Only an explicit wake asks to activate its members (§6.3).
+pub(super) fn wake(input: &rtk_api::dto::RequestSubmitRequest) -> Result<WakeRequest> {
+    if input.wake == WakeLevel::None {
+        return Ok(WakeRequest::none());
+    }
+    if input.targets.is_empty() {
+        return Err(Error::refused(
+            Outcome::HeaderMismatch,
+            "a request wake needs at least one principal in targets",
+        ));
+    }
+    WakeRequest::new(input.wake, input.targets.iter().copied()).map_err(domain)
+}
 
 /// Dispatch the request lifecycle through the endpoint's typed request machine. The daemon owns
 /// only DTO translation and waits for the broker acknowledgment; claim fencing, ancestry and
@@ -50,6 +64,7 @@ pub(super) async fn dispatch(
             let (outbox, request_id) = if let Some(previous) = previous {
                 previous
             } else {
+                let wake = wake(&input)?;
                 endpoint
                     .endpoint()
                     .check_acceptance_contract(
@@ -90,7 +105,7 @@ pub(super) async fn dispatch(
                 let audience = if input.targets.is_empty() {
                     Audience::ThreadSubscribers
                 } else {
-                    Audience::Principals(input.targets.into_iter().collect::<BTreeSet<_>>())
+                    Audience::Principals(input.targets.into_iter().collect())
                 };
                 endpoint
                     .endpoint()
@@ -105,7 +120,7 @@ pub(super) async fn dispatch(
                             parent: input.parent_request,
                             audience,
                             wake: input.wake,
-                            wake_targets: BTreeSet::new(),
+                            wake_targets: wake.wake_targets().clone(),
                         },
                         Some(input.request),
                         input.idempotency_key,
@@ -137,7 +152,17 @@ pub(super) async fn dispatch(
             {
                 snapshot.outcome = Some(Outcome::DurablyQueued);
             }
-            crate::api::completed(operation, view(snapshot))
+            let mut submitted = view(snapshot);
+            if input.wake != WakeLevel::None {
+                let sent = endpoint.endpoint();
+                submitted.wake = Some(rtk_api::dto::WakeTrace {
+                    requested: input.wake,
+                    granted: sent.wake_granted(outbox).await.map_err(domain)?,
+                    outcome: sent.wake_outcome(outbox).await.map_err(domain)?,
+                    tier: None,
+                });
+            }
+            crate::api::completed(operation, submitted)
         }
         (OperationId::RequestGet, Request::RequestGet(input)) => {
             let snapshot = endpoint
@@ -924,6 +949,7 @@ pub(super) fn view(snapshot: RequestSnapshot) -> rtk_api::dto::RequestView {
         result,
         outcome,
         accepted,
+        wake: None,
         waiting: None,
     }
 }

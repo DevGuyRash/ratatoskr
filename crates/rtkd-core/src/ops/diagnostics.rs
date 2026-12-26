@@ -1887,7 +1887,7 @@ async fn preflight_other(
     );
     if let PreflightAction::Request(request) = &input.action {
         action.thread = Some(request.thread);
-        action.wake_requested = request.wake;
+        action.wake_requested = super::request::wake(request)?.wake_requested();
     }
     let report = endpoint
         .evaluate_preflight(space, action, kind, input.cached_only, capability)

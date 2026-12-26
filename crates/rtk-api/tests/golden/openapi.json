@@ -26210,6 +26210,17 @@
               "string",
               "null"
             ]
+          },
+          "wake": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WakeTrace"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Broker receipt on submission when a wake was requested (§11.2)."
           }
         },
         "required": [
@@ -66084,7 +66095,7 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Submit a typed domain request with a required deadline.",
+        "summary": "Submit a typed domain request with a deadline. A wake requires distinct named targets and asks to wake each. Use empty targets and wake none for thread subscribers.",
         "x-rtk-build-refusal": null,
         "x-rtk-json-capability": "cli.json.request.submit/3",
         "x-rtk-outcome-families": [

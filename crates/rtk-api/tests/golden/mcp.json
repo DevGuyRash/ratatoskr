@@ -11114,7 +11114,7 @@
   },
   {
     "name": "request_submit",
-    "description": "Submit a typed domain request with a required deadline.",
+    "description": "Submit a typed domain request with a deadline. A wake requires distinct named targets and asks to wake each. Use empty targets and wake none for thread subscribers.",
     "inputSchema": {
       "$defs": {
         "PrincipalId": {
