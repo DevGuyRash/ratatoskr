@@ -196,9 +196,8 @@ async fn secret_entitlement(env: Env) {
     broker.stop().await;
 }
 
-/// §7.11, §18.6: a secret's revocation is for the members of its space, who read it from the
-/// broker that sequences it. It crosses to no peer, neither when it is journaled nor when a link
-/// comes back, and the link goes on carrying what does cross.
+/// §7.11, §18.6: a peer without a member never gets a secret revocation
+/// in its own authority journal, including when its link comes back.
 async fn secret_stays_home(env: Env) {
     let mut pair = Pair::new(&env).await;
     let owner = pair.b_org.identity();
@@ -4394,14 +4393,35 @@ async fn revocation_priority(env: Env) {
         let ack: AuthorityAck =
             open_or_refusal(&erin.call(&revoke_device(&erin_id, &erin_spare)).await).unwrap();
         assert!(!ack.deduplicated);
+        // Dave is still catching up. A secret end must not wait behind
+        // the backlog, even though it is addressed only to space members.
+        let handle = rtk_types::SecretHandleId::from_bytes(random16());
+        let end = RevokeSubmit {
+            id: RevocationId::from_bytes(random16()),
+            target: RevocationTarget::Secret { space, handle },
+            compromised_since: None,
+            requested_at: now(),
+        };
+        let committed: SecretRevocationAck = open_or_refusal(&alice.call(&end).await).unwrap();
+        assert!(matches!(committed, SecretRevocationAck::Committed { .. }));
+        let mut passed = None;
 
         // Count every flood message on each side of the revocation.
         let mut before = received.len();
         let mut after = 0usize;
         let mut revocation = None;
-        while revocation.is_none() || before + after < FLOOD {
+        while revocation.is_none() || passed.is_none() || before + after < FLOOD {
             match fake.recv(WAIT).await {
                 Some(PeerMessage::Deliver { frame, .. }) => {
+                    if let Ok(notice) = frame.open::<rtk_broker::wire::NoticeDeliver>()
+                        && let rtk_broker::wire::Notice::SecretRevoked(end) = notice.notice
+                    {
+                        assert_eq!(
+                            (end.space, end.handle, end.issuer, end.through),
+                            (space, handle, alice_id.principal, None)
+                        );
+                        passed.get_or_insert(received.len());
+                    }
                     if let Some(Item::Message(message)) = Item::from_frame(&frame) {
                         received.push(message.annotation.statement.message_ref());
                         if revocation.is_none() {
@@ -4424,6 +4444,10 @@ async fn revocation_priority(env: Env) {
         assert_eq!(
             received, expected,
             "every queued delivery arrives once and in order"
+        );
+        assert!(
+            passed.unwrap() < 128,
+            "the secret end also passes queued messages"
         );
         let (credential, event) = revocation.unwrap();
         assert_eq!(

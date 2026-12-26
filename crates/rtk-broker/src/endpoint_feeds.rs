@@ -263,26 +263,8 @@ where
                 };
                 match event {
                     AuthorityEvent::Revocation { target, .. } => {
-                        let (space, handle, through) = match target {
-                            rtk_proto::RevocationTarget::Secret { space, handle } => {
-                                (space, handle, None)
-                            }
-                            rtk_proto::RevocationTarget::SecretThrough {
-                                space,
-                                handle,
-                                through,
-                            } => (space, handle, Some(through)),
-                            _ => continue,
-                        };
-                        if scope == Scope::Space(space)
-                            && let Some(credential) = data.credential
-                        {
-                            revoked_secrets.insert(RevokedSecret {
-                                space,
-                                handle,
-                                issuer: credential.statement.principal_id,
-                                through,
-                            });
+                        if let Some(end) = crate::authority::secret_end(scope, target, &data) {
+                            revoked_secrets.insert(end);
                         }
                     }
                     AuthorityEvent::Burn(notice) if scope == Scope::Space(notice.space) => {
