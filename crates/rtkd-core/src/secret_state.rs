@@ -107,8 +107,10 @@ pub(crate) struct Activation {
     pub confirmation: Signed<CeremonyConfirmation>,
     /// The controllers' grants it was confirmed with.
     pub signed: Vec<Signed<rtk_secrets::policy::ControllerGrant>>,
-    /// Those to this principal, with their evidence.
-    pub own: Vec<GrantFacts>,
+    /// One verified controller statement per recipient and clause. Older
+    /// pending exchanges kept only the grants to this principal here.
+    #[serde(rename = "own")]
+    pub verified: Vec<GrantFacts>,
 }
 
 impl Record {

@@ -298,6 +298,7 @@ impl Custodian {
             Ok(Checked::Found(Box::new(txn.record(
                 keys,
                 crate::UseLedgerEntry {
+                    scope: None,
                     seq: 0,
                     use_class: None,
                     handle,

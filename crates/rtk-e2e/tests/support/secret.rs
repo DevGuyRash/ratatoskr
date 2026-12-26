@@ -925,6 +925,29 @@ impl Fixture {
         );
         assert!(burned.seq.0 > 0, "the burn is sequenced");
     }
+    /// The signed records that actually reached the space, in sequenced order.
+    pub async fn ledger(&mut self, handle: SecretHandleId) -> Vec<rtk_custodian::UseLedgerEntry> {
+        let (runtime, client) = self.offline().await;
+        let endpoint = runtime.endpoint();
+        let mut entries = Vec::new();
+        for message in endpoint.history(self.up.solo.space).await.unwrap() {
+            if message.kind == rtk_types::Kind::Control
+                && let Ok(body) = endpoint.body(message.message).await
+                && let rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) =
+                    body.payload
+                && name == "rtk.secret.use-ledger/1"
+            {
+                let entry: rtk_proto::Signed<rtk_custodian::UseLedgerEntry> =
+                    rtk_codec::from_slice(&body).unwrap();
+                if entry.statement.handle == handle {
+                    entries.push(entry.statement);
+                }
+            }
+        }
+        client.register_endpoint_state().await.unwrap();
+        client.stop().await.unwrap();
+        entries
+    }
     pub async fn stop(&mut self) {
         drop(self.daemon.process.take());
         drop(self.broker.take());

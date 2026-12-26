@@ -270,12 +270,38 @@ mod staging_envelope {
     }
 }
 
+/// Signed provenance of a use (§7.11) or a controller grant (§25 D4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerScope {
+    pub space: SpaceId,
+    pub principal: PrincipalId,
+    pub generation: rtk_types::Generation,
+    /// Only for grants. One controller statement may have several signatures.
+    pub grantee: Option<PrincipalId>,
+    pub grant_digest: Option<[u8; 32]>,
+}
+
+impl HandleRecord {
+    pub(crate) fn scope(&self, principal: PrincipalId) -> LedgerScope {
+        LedgerScope {
+            space: self.space,
+            principal,
+            generation: self.bundle.policy.generation,
+            grantee: None,
+            grant_digest: None,
+        }
+    }
+}
+
 /// One entry of the sealed use ledger (§7.11 "Use ledger"): handle, use, destination, slice
 /// ordinal or register slot, time, outcome, and the `reveal-equivalent` mark. Signed by the
 /// custodian; the endpoint sends it as a sealed control message visible to the secret's
 /// creator and recipients. It never holds the value.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct UseLedgerEntry {
+    /// Absent on historical entries and events without a caller.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<LedgerScope>,
     /// The custodian's ledger sequence.
     pub seq: u64,
     /// The secret.
@@ -315,6 +341,8 @@ impl<'de> Deserialize<'de> for UseLedgerEntry {
         struct Fields {
             seq: u64,
             handle: SecretHandleId,
+            #[serde(default)]
+            scope: rtk_proto::compat::Newer<Option<LedgerScope>>,
             use_class: Option<rtk_types::UseClass>,
             event: LedgerEvent,
             use_name: String,
@@ -332,6 +360,7 @@ impl<'de> Deserialize<'de> for UseLedgerEntry {
         Ok(Self {
             seq: fields.seq,
             handle: fields.handle,
+            scope: fields.scope.0,
             use_class: fields.use_class,
             event: fields.event,
             use_name: fields.use_name,
@@ -451,6 +480,8 @@ pub(crate) struct State {
     pub attempts: BTreeMap<[u8; 32], AttemptBinding>,
     pub twins: BTreeMap<SecretHandleId, TwinGate>,
     pub issuer_scopes: BTreeMap<VersionId, IssuerScope>,
+    pub unposted: BTreeMap<u64, rtk_types::PrincipalId>,
+    pub open_uses: BTreeMap<[u8; 32], UseLedgerEntry>,
     pub preflights: BTreeMap<[u8; 32], Preflight>,
     pub pending: BTreeMap<SecretHandleId, PendingImport>,
     pub ledger: BTreeMap<u64, Signed<UseLedgerEntry>>,
@@ -478,6 +509,8 @@ impl State {
             attempts: BTreeMap::new(),
             twins: BTreeMap::new(),
             issuer_scopes: BTreeMap::new(),
+            unposted: BTreeMap::new(),
+            open_uses: BTreeMap::new(),
             preflights: BTreeMap::new(),
             pending: BTreeMap::new(),
             ledger: BTreeMap::new(),

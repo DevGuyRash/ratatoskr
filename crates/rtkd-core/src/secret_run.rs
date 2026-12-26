@@ -435,9 +435,9 @@ mod implementation {
             self.decided.store(true, Ordering::SeqCst);
             self.binding.begun.store(true, Ordering::SeqCst);
             let answer = match self.proxy.authorize(call).await {
-                Ok(answer) => answer,
+                Ok(answer) if rtk_env::failpoint!("secret.use.after_answer").is_ok() => answer,
                 // The custodian's reply was lost: whether it reached the provider is unknown.
-                Err(_) => {
+                _ => {
                     return (
                         CallResult::Ambiguous(ExternalResponse {
                             status: None,
@@ -530,17 +530,15 @@ mod implementation {
         if clause.effect == rtk_types::EffectClass::E1 {
             return Box::pin(execute_internal(binding, proxy, request, client)).await;
         }
-        // The journal holds the digest of the use's content and a typed use's operation and
-        // parameters, never the request or the value (§7.11 step 4).
-        let arguments = match &request.parameters {
-            None => request
-                .content_digest
-                .map_or_else(Vec::new, |digest| digest.to_vec()),
-            Some(parameters) => {
-                rtk_codec::to_vec(&(&request.use_name, parameters, request.content_digest))
-                    .map_err(domain)?
-            }
-        };
+        // §7.11 step 4: both forms commit to the mounted handle and clause.
+        // Only a typed operation has parameters. Content stays behind its digest.
+        let arguments = rtk_codec::to_vec(&(
+            binding.record.policy.handle,
+            &request.use_name,
+            &request.parameters,
+            request.content_digest,
+        ))
+        .map_err(domain)?;
         let system = ProxyEffect {
             binding,
             proxy: proxy.clone(),
@@ -938,11 +936,11 @@ mod implementation {
             peer.accept_in_cell(payload, record.facts.clone(), cell).await?;
             crate::secret_state::note_held(&context.state_dir, mount.handle, record.policy.generation).await?;
             let binding = Binding { endpoint: endpoint.endpoint().clone(), peer: peer.clone(), policy_keys, principal, record, state_dir: context.state_dir.clone(), revoked, clauses, key, attestation, parameters, enforcement: report.x.class, budget, behalf, begun: begun.clone(), used: used.clone() };
-            // D4: each mounted pass-through clause's grant is recorded before any use.
+            // Recheck D4 in this cell. Only the creator publishes the grant.
             for clause in binding.clauses.iter().filter(pass_through) {
                 let grant_call = binding.call(random_id(), UseEffect::Internal, &clause.name, None, None, None).await?;
                 match peer.gate(GateCall::RecordGrant(Box::new(grant_call))).await? {
-                    GateAnswer::Grant(ledger) => binding.ledger(ledger, &client).await?,
+                    GateAnswer::Grant(_) => {},
                     GateAnswer::Refused(outcome) => return Err(peer.refusal(outcome)),
                     _ => return Err(Error::malformed("controller grant ledger")),
                 }

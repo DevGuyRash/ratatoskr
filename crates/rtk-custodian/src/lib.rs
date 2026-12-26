@@ -120,7 +120,7 @@ pub use lifecycle::Explanation;
 pub use named::{KeyEvidence, KeyPins};
 pub use net::NetworkConfig;
 pub use rotation::KeyRotation;
-pub use state::{CellAttestationRecord, CellKind, LedgerEvent, UseLedgerEntry};
+pub use state::{CellAttestationRecord, CellKind, LedgerEvent, LedgerScope, UseLedgerEntry};
 pub use store::StoreConfig;
 /// Replacing a PostgreSQL store with a restored custody backup (§7.9). A SQLite store is files,
 /// which whoever owns their directory moves.

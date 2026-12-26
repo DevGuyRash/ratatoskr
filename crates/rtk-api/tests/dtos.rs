@@ -160,7 +160,7 @@ fn secret_ingestion_transports_metadata_only_and_rejects_noncanonical_records() 
 }
 
 #[test]
-fn all_seventeen_explain_targets_are_available_through_the_same_dto() {
+fn all_explain_targets_are_available_through_the_same_dto() {
     let principal = PrincipalId::from_bytes([1; 16]);
     let registration = RegistrationId::from_bytes([2; 16]);
     let request = RequestId::from_bytes([3; 16]);
@@ -177,6 +177,10 @@ fn all_seventeen_explain_targets_are_available_through_the_same_dto() {
         ExplainTarget::Bridge(registration),
         ExplainTarget::Notify(registration),
         ExplainTarget::Secret(SecretHandleId::from_bytes([8; 16])),
+        ExplainTarget::SecretLedger {
+            handle: SecretHandleId::from_bytes([8; 16]),
+            after: 12,
+        },
         ExplainTarget::Locator(
             Rce::new(&rtk_proto::Locator {
                 key_id: rtk_proto::LocatorKeyId([9; 16]),
@@ -189,7 +193,7 @@ fn all_seventeen_explain_targets_are_available_through_the_same_dto() {
         ExplainTarget::Disclosure(LedgerId([10; 16])),
         ExplainTarget::Bound(Param::QL),
     ];
-    assert_eq!(targets.len(), 17);
+    assert_eq!(targets.len(), 18);
     for target in targets {
         assert_request(Request::Explain(ExplainRequest {
             target,

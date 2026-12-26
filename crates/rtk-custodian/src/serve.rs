@@ -316,6 +316,14 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
             .await
             .map_or_else(refused, |()| GateAnswer::Done),
         GateCall::Use(call) => GateAnswer::Use(custodian.use_secret(*call).await),
+        GateCall::ActivatedGrants {
+            space,
+            policy,
+            grants,
+        } => custodian
+            .record_activation(space, &policy, &grants)
+            .await
+            .map_or_else(refused, |()| GateAnswer::Done),
         GateCall::RecordGrant(call) => custodian
             .record_controller_grant(*call)
             .await
@@ -373,7 +381,11 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
             .await
             .map_or_else(refused, |()| GateAnswer::Done),
         GateCall::Explain { handle } => custodian
-            .explain(handle)
+            .explain_page(handle, None)
+            .await
+            .map_or_else(refused, GateAnswer::Explained),
+        GateCall::ExplainPage { handle, after } => custodian
+            .explain_page(handle, Some(after))
             .await
             .map_or_else(refused, GateAnswer::Explained),
         GateCall::AdapterClasses { operations } => {
@@ -406,6 +418,32 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
                     .collect(),
             )
         }
+        GateCall::Unposted { principal, after } => custodian
+            .read(|state, _| {
+                crate::lifecycle::ledger_page(
+                    state
+                        .unposted
+                        .range(after..)
+                        .filter(|(_, owner)| **owner == principal)
+                        .filter_map(|(seq, _)| state.ledger.get(seq)),
+                )
+            })
+            .await
+            .map_or_else(refused, GateAnswer::Ledger),
+        GateCall::Queued {
+            principal,
+            sequences,
+        } => custodian
+            .transact(|txn, _| {
+                for seq in &sequences {
+                    if txn.unposted(seq) == Some(&principal) {
+                        txn.remove_unposted(*seq);
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .map_or_else(refused, |()| GateAnswer::Done),
         GateCall::Ledger { handle, after } => custodian
             .ledger(handle, after)
             .await

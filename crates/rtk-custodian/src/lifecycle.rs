@@ -54,8 +54,39 @@ pub struct Explanation {
     pub residuals: Vec<String>,
     /// Veiled-use availability on this host.
     pub t_cell: TCellStatus,
-    /// The use ledger of this secret, signed by this custodian.
+    /// Totals for the whole local history, independent of pagination.
+    pub performed: u64,
+    pub echoed: bool,
+    /// Count charged to the current budget, including unknown outcomes.
+    pub spent: u64,
+    /// First sequence not included in this page, if any.
+    pub ledger_next: Option<u64>,
+    /// One page of the use ledger, signed by this custodian.
     pub ledger: Vec<Signed<UseLedgerEntry>>,
+}
+
+/// Leave room for the gate envelope and transport framing. Sequences are
+/// inclusive, so callers continue with the last returned sequence plus one.
+pub(crate) fn ledger_page<'a>(
+    entries: impl Iterator<Item = &'a Signed<UseLedgerEntry>>,
+) -> Result<Vec<Signed<UseLedgerEntry>>> {
+    // Explain also renders the page in JSON and in its composed trace.
+    let mut remaining = rtk_ipc::MAX_FRAME_SIZE / 32;
+    let mut page = Vec::new();
+    for entry in entries.take(64) {
+        let size = rtk_codec::to_vec(entry)?.len();
+        if size > remaining {
+            if page.is_empty() && size < rtk_ipc::MAX_FRAME_SIZE / 4 {
+                page.push(entry.clone());
+            } else if page.is_empty() {
+                return Err(Error::failed("ledger entry exceeds page"));
+            }
+            break;
+        }
+        remaining -= size;
+        page.push(entry.clone());
+    }
+    Ok(page)
 }
 
 impl Custodian {
@@ -144,6 +175,7 @@ impl Custodian {
             txn.record(
                 keys,
                 UseLedgerEntry {
+                    scope: None,
                     seq: 0,
                     use_class: None,
                     handle,
@@ -193,6 +225,7 @@ impl Custodian {
                 txn.record(
                     keys,
                     UseLedgerEntry {
+                        scope: None,
                         seq: 0,
                         use_class: None,
                         handle,
@@ -227,6 +260,7 @@ impl Custodian {
             txn.record(
                 keys,
                 UseLedgerEntry {
+                    scope: None,
                     seq: 0,
                     use_class: None,
                     handle,
@@ -341,6 +375,7 @@ impl Custodian {
                 panel.handle.expiry(),
                 labels,
             );
+            panel.handle = record.bundle.with_grant_labels(panel.handle);
             Ok(panel)
         })
         .await
@@ -348,6 +383,14 @@ impl Custodian {
 
     /// `rtk explain secret`.
     pub async fn explain(&self, handle: SecretHandleId) -> Result<Explanation> {
+        self.explain_page(handle, Some(0)).await
+    }
+
+    pub(crate) async fn explain_page(
+        &self,
+        handle: SecretHandleId,
+        after: Option<u64>,
+    ) -> Result<Explanation> {
         let record = self
             .read(|state, _| {
                 state
@@ -359,7 +402,49 @@ impl Custodian {
             .await?;
         let panel = self.panel(&record).await?;
         let custody = self.custody();
-        let ledger = self.ledger(handle, 0).await?;
+        let (ledger, ledger_next, performed, echoed, spent) = self
+            .read(|state, _| {
+                let history = state
+                    .ledger
+                    .values()
+                    .filter(|e| e.statement.handle == handle);
+                let mut performed = 0;
+                let mut echoed = false;
+                let mut spent = 0u64;
+                let policy = &record.bundle.policy;
+                for entry in history.clone().map(|e| &e.statement) {
+                    echoed |= entry.echo_detected;
+                    if entry.event == LedgerEvent::Use && entry.outcome.is_none() {
+                        performed += 1;
+                    }
+                    use rtk_secrets::budget::SpendStamp;
+                    let charge = match entry.stamp {
+                        Some(SpendStamp::Partitioned { slice, .. })
+                            if policy.budget.slices.iter().any(|s| s.id == slice) =>
+                        {
+                            1
+                        }
+                        Some(SpendStamp::Sequenced { uses, .. })
+                            if entry
+                                .scope
+                                .is_none_or(|s| s.generation == policy.generation) =>
+                        {
+                            uses
+                        }
+                        _ => 0,
+                    };
+                    spent = spent.saturating_add(charge);
+                }
+                let mut remaining = history.filter(|e| e.statement.seq >= after.unwrap_or(0));
+                let ledger = if after.is_some() {
+                    ledger_page(remaining.clone())?
+                } else {
+                    Vec::new()
+                };
+                let next = remaining.nth(ledger.len()).map(|e| e.statement.seq);
+                Ok((ledger, next, performed, echoed, spent))
+            })
+            .await?;
         let mut advice = Vec::new();
         if record.state.rotate_at_source() || record.echoes > 0 {
             advice.push(format!(
@@ -408,23 +493,28 @@ impl Custodian {
             advice,
             residuals,
             t_cell: self.inner.cells.status(),
+            ledger_next,
+            performed,
+            echoed,
+            spent,
             ledger,
         })
     }
 
-    /// The signed use-ledger entries of a secret from sequence `after` on.
+    /// One page starting at `after` inclusive. Continue after the last sequence until empty.
     pub async fn ledger(
         &self,
         handle: SecretHandleId,
         after: u64,
     ) -> Result<Vec<Signed<UseLedgerEntry>>> {
         self.read(|state, _| {
-            Ok(state
-                .ledger
-                .range(after..)
-                .filter(|(_, e)| e.statement.handle == handle)
-                .map(|(_, e)| e.clone())
-                .collect())
+            ledger_page(
+                state
+                    .ledger
+                    .range(after..)
+                    .map(|(_, e)| e)
+                    .filter(|e| e.statement.handle == handle),
+            )
         })
         .await
     }

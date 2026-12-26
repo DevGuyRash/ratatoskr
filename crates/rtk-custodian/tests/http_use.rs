@@ -334,6 +334,34 @@ async fn a_bound_http_use_places_the_credential_at_the_pinned_origin_and_returns
     assert_eq!(entry.attempt, Some(attempt_id));
     assert_eq!(entry.outcome, None);
     assert!(!entry.reveal_equivalent && !entry.echo_detected);
+    // A dropped reply can be recovered exactly, including the original
+    // signature. A different principal cannot discharge this obligation.
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    use rtk_custodian::serve::answer_gate;
+    let pending = GateCall::Unposted {
+        principal: principal(AGENT),
+        after: 0,
+    };
+    let queued = |owner| GateCall::Queued {
+        principal: owner,
+        sequences: vec![entry.seq],
+    };
+    for owner in [principal(7), principal(AGENT)] {
+        let GateAnswer::Ledger(page) = answer_gate(&world.custodian, pending.clone()).await else {
+            panic!("pending use")
+        };
+        assert_eq!(
+            page.as_slice(),
+            std::slice::from_ref(answer.ledger.as_ref().unwrap())
+        );
+        assert!(matches!(
+            answer_gate(&world.custodian, queued(owner)).await,
+            GateAnswer::Done
+        ));
+    }
+    assert!(
+        matches!(answer_gate(&world.custodian,pending).await,GateAnswer::Ledger(page) if page.is_empty())
+    );
 
     // Refusals, each typed and recorded: an E3 operation without a journaled attempt, a
     // parameter outside the clause, an operation the policy never granted.
@@ -811,6 +839,26 @@ async fn an_e3_use_resumes_after_a_crash_without_a_second_spend_or_call() {
     // Four effects, four spends: no retry spent again.
     let explanation = custodian.explain(policy.handle).await.unwrap();
     assert_eq!(explanation.handle.budget_remaining(), Some(6));
+    drop(custodian);
+    for _ in 0..2 {
+        let custodian = open().await;
+        let entries = custodian.ledger(policy.handle, 0).await.unwrap();
+        let mut spends = Vec::new();
+        for entry in entries {
+            if let Some(rtk_secrets::budget::SpendStamp::Partitioned { ordinal, .. }) =
+                entry.statement.stamp
+            {
+                assert!(entry.statement.attempt.is_some());
+                spends.push((ordinal, entry.statement.outcome));
+            }
+        }
+        let unknown = Some(Outcome::OutcomeUnknown { reason: None });
+        assert_eq!(
+            spends,
+            [(1, None), (2, unknown.clone()), (3, unknown), (4, None)]
+        );
+        assert_eq!(orders(), 3);
+    }
 }
 
 /// The custodian database files of `dir`, copied as an operator's snapshot of a stopped (here,
@@ -4357,7 +4405,20 @@ async fn only_an_admission_refusal_says_nothing_was_sent() {
         1,
         "the order reached the destination"
     );
-    assert!(matches!(failed.result, UseResult::Refused(_)), "{failed:?}");
+    assert!(matches!(failed.result, UseResult::Refused(_)));
+    let debit = &failed
+        .ledger
+        .as_ref()
+        .expect("signed even after a lost result")
+        .statement;
+    assert!(matches!(
+        debit.stamp,
+        Some(rtk_secrets::budget::SpendStamp::Partitioned { ordinal: 1, .. })
+    ));
+    assert_eq!(
+        debit.outcome,
+        Some(Outcome::OutcomeUnknown { reason: None })
+    );
     assert!(
         !failed.before_call,
         "a failure after the call never says nothing was sent"

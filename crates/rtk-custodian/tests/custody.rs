@@ -484,6 +484,175 @@ fn policy_for_token(
     )
 }
 
+/// §7.11, §21.1: lifetime history can exceed one frame. Each
+/// authenticated reply still fits, including replies about another handle.
+#[tokio::test]
+async fn long_history_pages_over_the_real_gate() {
+    use rtk_custodian::serve::gate;
+    let env = Env::new();
+    let service = env.open().await;
+    let creator = Creator::new(1);
+    let key = service.identity().custodian_key;
+    let mut first = policy_for_token(&creator, key, env.now());
+    let other = policy_for_token(&creator, key, env.now());
+    first.uses[0].name = "operation".repeat(256);
+    for policy in [&first, &other] {
+        import(&service, &creator, policy, &bearer(), env.now()).await;
+    }
+    let cell = Cell::register(&service, env.now()).await;
+    let mut call = cell.call(
+        &creator,
+        &first,
+        &first.uses[0].name,
+        &params(&[]),
+        UseEffect::Internal,
+        None,
+        env.now(),
+    );
+    call.facts.authority_allowed = false;
+    let mut total = 0;
+    let mut expected = Vec::new();
+    while total <= rtk_ipc::MAX_FRAME_SIZE {
+        let ledger = service.use_secret(call.clone()).await.ledger.unwrap();
+        total += rtk_codec::to_vec(&ledger).unwrap().len();
+        expected.push(ledger.statement.seq);
+    }
+    drop(service);
+    let sockets = serve(&env, env.open().await, &creator).await;
+    for handle in [first.handle, other.handle] {
+        let GateAnswer::Explained(summary) = gate(
+            &sockets.gate,
+            &sockets.gate_token,
+            &GateCall::Explain { handle },
+        )
+        .await
+        .unwrap() else {
+            panic!("metadata")
+        };
+        assert_eq!(summary.handle.id(), handle);
+        assert!(summary.ledger.is_empty());
+    }
+    let GateAnswer::Explained(page) = gate(
+        &sockets.gate,
+        &sockets.gate_token,
+        &GateCall::ExplainPage {
+            handle: first.handle,
+            after: 0,
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("history")
+    };
+    assert_eq!(page.ledger_next, Some(expected[page.ledger.len()]));
+    let mut actual = Vec::new();
+    let mut after = 0;
+    let mut pages = 0;
+    loop {
+        let GateAnswer::Ledger(entries) = gate(
+            &sockets.gate,
+            &sockets.gate_token,
+            &GateCall::Ledger {
+                handle: first.handle,
+                after,
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("page")
+        };
+        if entries.is_empty() {
+            break;
+        }
+        pages += 1;
+        assert!(entries[0].statement.seq >= after);
+        for entry in entries {
+            assert_eq!(entry.statement.handle, first.handle);
+            actual.push(entry.statement.seq);
+            after = entry.statement.seq + 1;
+        }
+    }
+    assert!(pages > 1);
+    assert_eq!(actual, expected);
+    sockets.shutdown.send(()).unwrap();
+    sockets.task.await.unwrap().unwrap();
+}
+
+/// Cancel only the caller, while the single blocking worker is waiting
+/// for SQLite's writer. The next operation sees the committed head.
+#[test]
+fn cancelled_import_publishes_before_another_handle_writes() {
+    use std::time::Duration;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let env = Env::new();
+            let custodian = env.open().await;
+            let creator = Creator::new(1);
+            let key = custodian.identity().custodian_key;
+            let first = policy_for_token(&creator, key, env.now());
+            let second = policy_for_token(&creator, key, env.now());
+            let writer = rusqlite::Connection::open(env.db()).unwrap();
+            writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let value = Zeroizing::new(bearer());
+            let request =
+                creator.request(&first, IngestOrigin::Import, key, value.len(), env.now());
+            let service = custodian.clone();
+            let context = creator.context();
+            let upload = tokio::spawn(async move { service.put(&context, request, value).await });
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    tokio::task::yield_now().await;
+                    if futures::poll!(Box::pin(custodian.halted())).is_pending() {
+                        break;
+                    }
+                    assert!(!upload.is_finished());
+                }
+            })
+            .await
+            .expect("import acquired the commit lock");
+            tokio::task::yield_now().await;
+            let mut behind = tokio::task::spawn_blocking(|| ());
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), &mut behind)
+                    .await
+                    .is_err()
+            );
+            upload.abort();
+            assert!(upload.await.unwrap_err().is_cancelled());
+            writer.execute_batch("ROLLBACK").unwrap();
+            behind.await.unwrap();
+            import(&custodian, &creator, &second, &bearer(), env.now()).await;
+            assert!(custodian.halted().await.is_none());
+            assert_eq!(
+                custodian
+                    .explain(second.handle)
+                    .await
+                    .unwrap()
+                    .handle
+                    .budget_remaining(),
+                Some(5)
+            );
+            let device = device_key();
+            let confirmation = creator.confirm(&device, first.handle, first.generation, env.now());
+            assert!(matches!(
+                custodian
+                    .activate(
+                        &creator.context(),
+                        first.handle,
+                        &confirmation,
+                        &device.verifying_key(),
+                        &[]
+                    )
+                    .await,
+                IngestAnswer::Sealed { .. }
+            ));
+        });
+}
+
 /// SEC-7.11-REGISTER: the same value stored again joins the lineage it has (CI-3′), whatever its new
 /// policy proposes and however it arrives, and every handle of it is usable on that one budget.
 #[tokio::test]

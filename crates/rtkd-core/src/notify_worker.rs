@@ -448,8 +448,8 @@ impl<G: Gate> SecretUse<G> {
         Ok((call, record))
     }
 
-    /// A reveal-equivalent use needs the controller's grant on the custodian's record before
-    /// its first use (PRD §7.11 D4); the record is published to the secret's space.
+    /// Recheck the controller grant in the current cell (§25 D4).
+    /// Only the creator publishes the grant, at activation.
     async fn grant(&self, handle: SecretHandleId, wanted: &BoundUse) -> Result<()> {
         let name = wanted.name.clone();
         let (call, record) = self.call(handle, wanted, UseEffect::Internal, None).await?;
@@ -465,8 +465,7 @@ impl<G: Gate> SecretUse<G> {
             .recipients
             .iter()
             .any(|recipient| recipient.agent && recipient.principal == me);
-        let key = (handle, name);
-        if !agent || !reveal_equivalent || self.uses.recorded(&key) {
+        if !agent || !reveal_equivalent {
             return Ok(());
         }
         match self
@@ -475,13 +474,12 @@ impl<G: Gate> SecretUse<G> {
             .await
             .map_err(|error| Error::refused(error.outcome(), "controller grant"))?
         {
-            GateAnswer::Grant(ledger) => self.publish(&ledger, verifies(&wanted.name)).await?,
+            GateAnswer::Grant(_) => {}
             GateAnswer::Refused(outcome) => {
                 return Err(Error::refused(outcome, "controller grant"));
             }
             _ => return Err(Error::malformed("controller grant reply")),
         }
-        self.uses.record(key);
         Ok(())
     }
 
@@ -494,14 +492,18 @@ impl<G: Gate> SecretUse<G> {
         verdict: bool,
     ) -> Result<()> {
         let runtime = self.context.endpoint()?;
-        let record = usable(&self.context, ledger.statement.handle).await?;
+        let space = match ledger.statement.scope {
+            Some(scope) if scope.principal == runtime.principal() => scope.space,
+            Some(_) => return Err(Error::refused(Outcome::PolicyDenied, "use ledger owner")),
+            None => usable(&self.context, ledger.statement.handle).await?.space,
+        };
         if verdict {
-            return crate::ops::secret::queue_ledger(runtime.endpoint(), record.space, ledger)
+            return crate::ops::secret::queue_ledger(runtime.endpoint(), space, ledger)
                 .await
                 .map(drop);
         }
         let client = runtime.sequencer().await?;
-        crate::ops::secret::post_ledger(runtime.endpoint(), &client, record.space, ledger)
+        crate::ops::secret::post_ledger(runtime.endpoint(), &client, space, ledger)
             .await
             .map(|_| ())
     }
