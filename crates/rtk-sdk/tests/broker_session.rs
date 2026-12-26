@@ -160,9 +160,27 @@ async fn a_client_that_starts_sending_works_on_in_the_spaces_it_had() {
 /// others is connected then.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_sender_that_was_away_learns_of_refusals_and_receipts() {
+    offline_reports(false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_reports_after_a_reporter_restart() {
+    offline_reports(true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_reports_after_a_temporary_read_refusal() {
+    offline_reports(false, true).await;
+}
+
+#[path = "common/report_probe.rs"]
+mod report_probe;
+use report_probe::{Probe, Watch};
+
+async fn offline_reports(cut: bool, refuse: bool) {
     let world = Deployment::start().await;
     let alice = member(&world, 7381).await;
-    let bob = member(&world, 7382).await;
+    let mut bob = member(&world, 7382).await;
     let carol = member(&world, 7383).await;
     for (one, other) in [(&alice, &bob), (&alice, &carol), (&bob, &carol)] {
         introduce(one, other).await;
@@ -171,6 +189,7 @@ async fn a_sender_that_was_away_learns_of_refusals_and_receipts() {
     let b = world.client(&bob).await;
     let c = world.client(&carol).await;
     let space = world.team((&alice, &a), &[(&bob, &b), (&carol, &c)]).await;
+    let healthy = world.team((&alice, &a), &[(&carol, &c)]).await;
     close_broker_client(b).await;
     close_broker_client(c).await;
     use rtk_proto::{ConsentAction, ConsentDecision, ConsentRule, ConsentScope, ConsentSubject};
@@ -218,7 +237,30 @@ async fn a_sender_that_was_away_learns_of_refusals_and_receipts() {
     close_broker_client(a).await;
     assert_eq!(alice.endpoint.denial(asked).await.unwrap(), None);
 
-    let b = BrokerClient::start(bob.endpoint.clone(), world.connector());
+    let dial = |cut, seen| Probe {
+        inner: world.connector(),
+        watch: Watch::Write {
+            message: asked,
+            denial: true,
+            cut,
+        },
+        seen,
+    };
+    let writes = std::sync::Arc::new(AtomicUsize::new(0));
+    if cut {
+        let first = BrokerClient::start(bob.endpoint.clone(), dial(true, writes.clone()));
+        tokio::time::timeout(WAIT, async {
+            while writes.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        first.close().await;
+        assert_eq!(count(&records(&bob), "denial-out"), 1);
+        bob.reopen(&world.pki).await;
+    }
+    let b = BrokerClient::start(bob.endpoint.clone(), dial(false, writes.clone()));
     let c = BrokerClient::start(carol.endpoint.clone(), world.connector());
     for (member, status) in [
         (
@@ -238,6 +280,7 @@ async fn a_sender_that_was_away_learns_of_refusals_and_receipts() {
         })
         .await;
     }
+    assert!(writes.load(Ordering::SeqCst) >= 1 + usize::from(cut));
     carol.endpoint.request_space_leave(space).await.unwrap();
     eventually(&carol.endpoint, || async {
         let info = carol.endpoint.space_info(space).await.unwrap();
@@ -249,10 +292,31 @@ async fn a_sender_that_was_away_learns_of_refusals_and_receipts() {
         panic!("{left:?}");
     };
     assert_eq!(left.cause, rtk_sdk::RemovalCause::Left);
+    let other = sent(&carol, &c, healthy).await;
     b.close().await;
     c.close().await;
 
-    let a = BrokerClient::start(alice.endpoint.clone(), world.connector());
+    let reads = std::sync::Arc::new(AtomicUsize::new(0));
+    let a = if refuse {
+        BrokerClient::start(
+            alice.endpoint.clone(),
+            Probe {
+                inner: world.connector(),
+                watch: Watch::Read {
+                    space,
+                    blocked: Default::default(),
+                },
+                seen: reads.clone(),
+            },
+        )
+    } else {
+        BrokerClient::start(alice.endpoint.clone(), world.connector())
+    };
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.body(other).await.is_ok()
+    })
+    .await;
+    sent(&alice, &a, healthy).await;
     eventually(&alice.endpoint, || async {
         alice.endpoint.denial(asked).await.unwrap() == Some(Outcome::DeclinedByExecutor)
     })
@@ -269,6 +333,10 @@ async fn a_sender_that_was_away_learns_of_refusals_and_receipts() {
     .await;
     let info = alice.endpoint.space_info(space).await.unwrap();
     assert!(!info.devices.contains(&carol.device), "she left before");
+    if refuse {
+        assert!(reads.load(Ordering::SeqCst) >= 2);
+    }
+    sent(&alice, &a, space).await;
     a.close().await;
 }
 
