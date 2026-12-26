@@ -106,7 +106,13 @@ async fn approve(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_people_replace_a_dead_server_and_a_closed_daemon_catches_up() {
-    let env = Env::new(Backend::Sqlite).await.unwrap();
+    journey(Env::new(Backend::Sqlite).await.unwrap()).await;
+    if let Some(env) = Env::new(Backend::Postgres).await {
+        journey(env).await;
+    }
+}
+
+async fn journey(env: Env) {
     let (mut people, mut old, remote) = provisioned::moderated_team(&env, &["", ""], 0).await;
     let mut b = people.pop().unwrap();
     let mut a = people.pop().unwrap();
@@ -168,7 +174,12 @@ async fn two_people_replace_a_dead_server_and_a_closed_daemon_catches_up() {
         b.cli(&list, None).await.1["reply"]["result"]["successors"][0]["broker"] == id
     })
     .await;
-    done(&a, &["send", "--space", space, "--text", "before"]).await;
+    let data = data_encoding::BASE64.encode(b"survives the loss");
+    let send = serde_json::json!({
+        "space":space,"text":"before","idempotency_key":rtk_types::RequestId::from_bytes([54;16]),
+        "attachments":[{"name":"before.txt","media_type":"text/plain","source":{"kind":"inline","data":data}}]
+    });
+    let sent = done(&a, &["send", "--args", &send.to_string()]).await;
     receives(&b, "before").await;
     done(&b, &["send", "--space", space, "--text", "agreed"]).await;
     receives(&a, "agreed").await;
@@ -268,6 +279,10 @@ async fn two_people_replace_a_dead_server_and_a_closed_daemon_catches_up() {
     b.restart().await;
     receives(&b, "while closed").await;
     assert_eq!(done(&b, &list).await["current"], id);
+    let read = serde_json::json!({"message":sent["message"],"index":0,"offset":0,"length":17});
+    let fetched = done(&b, &["attachment", "read", "--args", &read.to_string()]).await;
+    assert_eq!(fetched["data"], data);
+    assert_eq!(fetched["complete"], true);
     done(&b, &["send", "--space", space, "--text", "back"]).await;
     receives(&a, "back").await;
     assert!(!state.join("broker.seed").exists());
