@@ -352,6 +352,8 @@ async fn interrupted_posts() {
     let first = world.start(world.env.seed, None).await.unwrap();
     world.listen = first.local_addr();
     let mut a = Seat::new(&world.env, &world.pki, &first, 9251).await;
+    let stranger = Seat::new(&world.env, &world.pki, &first, 9252).await;
+    sdk::introduce(&a.member, &stranger.member).await;
     let e = a.member.endpoint.clone();
     let space = e.create_space(world.pki.template(rtk_policy::SpaceTemplate::Team), SpaceKind::Group).await.unwrap();
     e.publish_space(&a.client, space).await.unwrap();
@@ -377,6 +379,9 @@ async fn interrupted_posts() {
     let created = a.client.create_link(link).await.unwrap();
     let url = LinkCredential::parse(created.credential.as_ref().unwrap()).unwrap().share_url().unwrap().to_string();
     let descriptor = e.open_drop_box(&url, None, &network).await.unwrap();
+    let outside = &stranger.member.endpoint;
+    outside.open_drop_box(&url, None, &network).await.unwrap();
+    stranger.client.stop().await.unwrap();
     let receiver: age::x25519::Recipient = descriptor.receiver.age_recipient.parse().unwrap();
     let bodies = [b"landed before".as_slice(), b"accepted before", b"new post"].map(|bytes| age::encrypt(&receiver, bytes).unwrap());
     failpoints::set("dropbox.before_landing", Action::Error);
@@ -412,6 +417,7 @@ async fn interrupted_posts() {
     e.adopt_succession(proposal, decision, second.installed(space).await.unwrap()).await.unwrap();
     a.connect(&world, space, second.local_addr()).await;
     let mut landed = Vec::new();
+    let repeat = bodies[2].clone();
     for bytes in bodies {
         let drive = async {
             loop {
@@ -426,6 +432,12 @@ async fn interrupted_posts() {
         landed.push(annotation.statement.message_ref());
     }
     assert_eq!(landed[0], original[0]);
+    // A bearer can make the same post but cannot confer a new server
+    // pin. Only the member has verified this appointment.
+    assert!(matches!(
+        outside.post_deposit(link, repeat, &network).await.unwrap_err().outcome(),
+        Outcome::OutcomeUnknown { .. }
+    ));
     assert_eq!(landed, external(e.history(space).await.unwrap()));
     assert_eq!(a.client.link_get(space, link, origin).await.unwrap().redemptions, 3);
     a.client.stop().await.unwrap();
