@@ -241,6 +241,7 @@ async fn a_role_mention_reports_an_unfollowed_thread_and_offers_it() {
     let thread = completed(
         p.alice
             .call::<ops::ThreadCreate>(&ThreadCreateRequest {
+                default_burn: None,
                 space: p.space,
                 title: "deploys".into(),
                 retention: None,

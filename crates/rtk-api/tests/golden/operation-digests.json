@@ -1542,10 +1542,10 @@
     "schema": "cli.json.template.list/2"
   },
   "thread.create": {
-    "outcomes": "494b9b4419351a85043522427ab4236c04e750a867e02c37b7af7b371dae1bf0",
-    "request": "5f654952cffabf8219747fdf66d0f48e15100f5171234af4652746b61215d661",
-    "response": "05970451d3dbf7a49d12f91d56d7baa4bb3a3707cc88604d0cc91820509aa822",
-    "schema": "cli.json.thread.create/2"
+    "outcomes": "0a9e9ae2e77be3edeea17af165e356139ff3460eecebb3b085a90396e9e1c557",
+    "request": "c53e74fe335ca8637b31a94d187aa26e1386f0865feb20834c3017271d2b8baa",
+    "response": "1cbce19af6be8a2edfe4968e7218a1a780860be2c1eee172682d58ea07ddd47c",
+    "schema": "cli.json.thread.create/3"
   },
   "thread.follow": {
     "outcomes": "6a5e77a606661b3a9fa1629b1f04877e5eedfa62c1c06fd52ae109c1fdd4f1cf",

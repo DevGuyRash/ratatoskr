@@ -33059,6 +33059,17 @@
         "additionalProperties": false,
         "description": "Create an opaque thread with sealed title and optional retention.",
         "properties": {
+          "default_burn": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BurnChoice"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Replace the space default for this thread. An empty trigger list turns it off."
+          },
           "retention": {
             "anyOf": [
               {
@@ -74350,7 +74361,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.thread.create/2"
+                          "const": "cli.json.thread.create/3"
                         }
                       }
                     }
@@ -74375,9 +74386,10 @@
         },
         "summary": "Create a thread with a sealed title.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.thread.create/2",
+        "x-rtk-json-capability": "cli.json.thread.create/3",
         "x-rtk-outcome-families": [
           "bound-violated",
+          "burn-conflicts-retention-floor",
           "capability-absent",
           "capability-withdrawn",
           "cas-conflict",

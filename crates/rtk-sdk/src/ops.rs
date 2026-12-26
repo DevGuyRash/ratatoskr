@@ -888,6 +888,7 @@ pub(crate) fn apply_sequenced(
             let entitled = record
                 .policy
                 .may_write_register(&write.register, sender, at);
+            let prior = register.current().map(|value| value.seq);
             let result = register.apply(
                 message.seq,
                 write.clone(),
@@ -906,25 +907,22 @@ pub(crate) fn apply_sequenced(
                         &rtk_codec::to_vec(&(record.space, &write.register))?,
                     )?
                     .unwrap_or(rtk_delivery::RegisterHistory::All);
-                if let rtk_delivery::RegisterHistory::LatestOnly(trigger) = mode {
-                    let mut machine = rtk_delivery::Register::with_history(&write.register, mode)?;
-                    for (seq, prior, burned) in &log.writes {
-                        machine.write(*seq, prior.value.clone(), None)?;
-                        if *burned {
-                            machine.burn(*seq)?;
-                        }
-                    }
-                    for (seq, _) in machine.replacement_burns() {
-                        if ctx
-                            .tx
-                            .exists("register-replacement-burn", &seq_key(record.space, *seq))?
-                        {
-                            continue;
-                        }
+                if let (rtk_delivery::RegisterHistory::LatestOnly(trigger), Some(seq)) =
+                    (mode, prior)
+                    && !ctx
+                        .tx
+                        .exists("register-replacement-burn", &seq_key(record.space, seq))?
+                {
+                    ctx.tx.put(
+                        "register-replacement-burn",
+                        &seq_key(record.space, seq),
+                        &(trigger, annotation.statement.delivered_at, message),
+                    )?;
+                    if trigger == rtk_types::BurnTrigger::AfterAck {
                         ctx.tx.put(
-                            "register-replacement-burn",
-                            &seq_key(record.space, *seq),
-                            &(trigger, annotation.statement.delivered_at, message),
+                            "register-replaced",
+                            &seq_key(record.space, message.seq),
+                            &seq,
                         )?;
                     }
                 }
@@ -1292,7 +1290,12 @@ pub(crate) fn prepare_quote(ctx: &mut Ctx<'_>, compose: &mut Compose) -> Result<
     crate::derivation::quote_consent(ctx, target, held.sender, &body)?;
     let policy = space::load(ctx.tx, compose.space)?;
     let (inherited, retention) = limits_of(ctx, &policy, &held)?;
-    let requested = compose.burn.as_ref().unwrap_or(&policy.policy.default_burn);
+    let default = crate::request_close::without_request(crate::space_management::default_burn(
+        ctx.tx,
+        &policy,
+        compose.thread,
+    )?);
+    let requested = compose.burn.as_ref().unwrap_or(&default);
     compose.burn = Some(rtk_retention::policy::tighten(requested, &inherited));
     compose.inherited = inherited.triggers;
     compose.retention = Some(rtk_retention::policy::tighten_retention(
@@ -3153,9 +3156,8 @@ pub fn web_locator(text: &str, home_broker: &str) -> Result<String> {
     locator::web(&locator, &origin).map_err(|_| SdkError::Outcome(Outcome::Malformed))
 }
 
-fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<LocatorResolution> {
+pub(crate) fn open_locator(ctx: &Ctx<'_>, locator: &Locator) -> Result<LocatorTarget> {
     let not_visible = || SdkError::Outcome(Outcome::NotVisible);
-    let locator = locator::parse(text).map_err(|_| not_visible())?;
     // Find the key by ID in any space this endpoint is a member of.
     let keys: Vec<(Vec<u8>, LocatorKeyId)> = ctx.tx.scan(kind::LOCATOR_KEY, &[])?;
     let (storage_key, _) = keys
@@ -3168,8 +3170,18 @@ fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<LocatorResolution> {
         .ok_or_else(not_visible)?;
     let key = Zeroizing::new(key.as_slice().try_into().map_err(|_| not_visible())?);
     let target = LocatorKey::from_sealed_control(locator.key_id, key)
-        .open(&locator)
+        .open(locator)
         .map_err(|_| not_visible())?;
+    if !storage_key.starts_with(target.space.as_bytes()) {
+        return Err(not_visible());
+    }
+    Ok(target)
+}
+
+fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<LocatorResolution> {
+    let not_visible = || SdkError::Outcome(Outcome::NotVisible);
+    let locator = locator::parse(text).map_err(|_| not_visible())?;
+    let target = open_locator(ctx, &locator)?;
     // A member who received the target: the space is held, and not left.
     let record = space::find(ctx.tx, target.space)?
         .filter(|record| record.state != space::SpaceState::Removed)

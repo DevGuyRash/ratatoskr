@@ -5512,6 +5512,110 @@
     "description": "Create a thread with a sealed title.",
     "inputSchema": {
       "$defs": {
+        "BurnChoice": {
+          "additionalProperties": false,
+          "description": "When a message burns (PRD §8.3, §8.4), on top of what the space's default already requires.",
+          "properties": {
+            "hide_until_floor": {
+              "default": false,
+              "description": "Accept a trigger that may fire before the space's retention floor: the message is then\nhidden from every view at once and deleted at the floor. Without this such a send is\nrefused.",
+              "type": "boolean"
+            },
+            "triggers": {
+              "items": {
+                "$ref": "#/$defs/BurnTrigger"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "triggers"
+          ],
+          "type": "object"
+        },
+        "BurnTrigger": {
+          "oneOf": [
+            {
+              "enum": [
+                "view-once",
+                "after-ack",
+                "on-operational-close",
+                "on-dispute-close",
+                "on-space-close"
+              ],
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "after-n-reads": {
+                  "properties": {
+                    "n": {
+                      "format": "uint32",
+                      "maximum": 4294967295,
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "n"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "after-n-reads"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "at-time": {
+                  "properties": {
+                    "at": {
+                      "$ref": "#/$defs/Timestamp"
+                    }
+                  },
+                  "required": [
+                    "at"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "at-time"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "after-duration": {
+                  "properties": {
+                    "after": {
+                      "$ref": "#/$defs/DurationMs"
+                    }
+                  },
+                  "required": [
+                    "after"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "after-duration"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "DurationMs": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
         "RetentionClass": {
           "description": "Durations in milliseconds; floor must not exceed ceiling.",
           "properties": {
@@ -5545,6 +5649,17 @@
           "additionalProperties": false,
           "description": "Create an opaque thread with sealed title and optional retention.",
           "properties": {
+            "default_burn": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BurnChoice"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Replace the space default for this thread. An empty trigger list turns it off."
+            },
             "retention": {
               "anyOf": [
                 {
@@ -5567,13 +5682,30 @@
             "title"
           ],
           "type": "object"
+        },
+        "Timestamp": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.thread.create/2:request",
+      "$id": "urn:ratatoskr:cli.json.thread.create/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Create an opaque thread with sealed title and optional retention.",
       "properties": {
+        "default_burn": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BurnChoice"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Replace the space default for this thread. An empty trigger list turns it off."
+        },
         "retention": {
           "anyOf": [
             {

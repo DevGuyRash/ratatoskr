@@ -156,7 +156,7 @@ Every feature in these sections has an owner. Rows where the choice was a judgme
 | Feature ID | Name | Owning crate | Other crates touched | How an E2E or integration test proves it |
 |---|---|---|---|---|
 | DM-6.7-REPLY-REF | Sealed reply reference | rtk-proto | rtk-sdk | Integration: `reply_to` exists only in the sealed body; the canary scan finds no reply reference at the broker. |
-| DM-6.7-REPLY-RESOLVE | Reply resolution at recipient | rtk-sdk | rtk-retention | E2E: replies to visible, burned, never-seen and other-thread targets resolve to the exact PRD states. |
+| DM-6.7-REPLY-RESOLVE | Reply resolution at recipient | rtk-sdk | rtk-retention | A bare reply keeps its lifetime and renders a burned target as a tombstone. |
 | DM-6.7-QUOTE-CHECK | Quote content and class verification | rtk-sdk | rtk-crypto | E2E: a quote whose excerpt digest mismatches the original renders unverified; a matching quote renders verified. |
 | DM-6.7-BURN-SYNC-GATE | Burn-sync gate for quoted excerpts | rtk-retention | rtk-sdk, rtk-types | Harness: with the burn-feed head older than `burn-sync-max-staleness`, excerpt render and injection are refused; after sync they proceed or show redaction. |
 | DM-6.7-QUOTE-CASCADE | Quote burn cascade and redaction markers | rtk-retention | rtk-sdk, rtk-store | E2E: burning a quoted message replaces its excerpts in replies with redaction markers at every recipient. |
@@ -172,7 +172,7 @@ Every feature in these sections has an owner. Rows where the choice was a judgme
 | DM-6.9-APPROVAL-THRESHOLD | Distinct-principal k-of-n thresholds | rtk-delivery | rtk-sdk, rtk-policy, rtk-api, rtkd-core, rtk-cli, rtk-mcp | Administrators set k with `space.policy.set_threshold`.  E2E: two devices of one principal count once, bridge-asserted identities never count, k distinct principals unlock the op. |
 | DM-6.9-APPROVAL-CONSUME-REVOKE | Approval consumption and revocation at commit point | rtk-delivery | rtk-broker, rtk-store, rtk-store-pg, rtk-sdk | E2E on both backends: executors racing one approval consume it once inside the attempt-journal transaction; a revocation sequenced first blocks it. |
 | DM-6.9-REACTION | Reactions | rtk-delivery | rtk-proto, rtk-sdk, rtk-wake, rtk-broker | E2E: reactions carry no authority; the broker counts them only in Listed transparent spaces; sealed-space ranking is local. |
-| DM-6.9-PROGRESS | Progress messages | rtk-delivery | rtk-proto, rtk-sdk | E2E: progress from the claim holder updates request state; progress from a non-holder is rejected. |
+| DM-6.9-PROGRESS | Progress messages | rtk-delivery | rtk-proto, rtk-sdk | E2E: progress from the claim holder updates request state; progress from a non-holder is rejected. The inbox keeps the latest report per request and reports default to operational close. |
 | DM-6.10-SUPERSEDE | Edit as supersede | rtk-sdk | rtk-proto | E2E: only the author can supersede; readers see the latest version with its history. |
 | DM-6.10-DERIVATIONS | Specified derivations: delete, forward, pin, announce, search | rtk-sdk | rtk-retention, rtk-delivery, rtk-store | E2E: delete is an author burn, forward is a checked cross-post, pin is a notice with expiry and unpin, search is local. |
 | DM-6.10-TIMERS | Endpoint-local reminders and timers | rtk-sdk | rtkd-core, rtk-store | E2E: a reminder due while the daemon is down fires at restart marked `late`; no other device fires it. |
@@ -187,7 +187,7 @@ Every feature in these sections has an owner. Rows where the choice was a judgme
 | DM-6.12-LOCATOR-RESOLVE | Locator resolution | rtk-sdk | rtk-cli, rtk-links | E2E: `rtk open <locator>` resolves for a member; non-member and burned targets return `not-visible` uniformly. |
 | DM-6.12-R-PAGE | Static /r page | rtk-links | rtk-broker | E2E: every GET under `/r` returns a byte-identical static page and the broker logs no fragment. |
 | DM-6.13-REGISTER | Registers (state kind) | rtk-delivery | rtk-sdk, rtk-broker | E2E: two conditional writes race; one wins and the other gets `cas-conflict`; readers see the last valid write in sequence order. Between two daemons: a register restricted to a role takes writes from its current holders alone. |
-| DM-6.13-REGISTER-BURN | Register burn fallback and latest-only history | rtk-delivery | rtk-retention, rtk-store | E2E: burning the current write falls back to the previous valid write even under `history: latest-only`. |
+| DM-6.13-REGISTER-BURN | Register burn fallback and latest-only history | rtk-delivery | rtk-retention, rtk-store, rtk-sdk, rtk-broker | Burning the current write falls back to the latest surviving version. Latest-only replacement can wait for every recipient acknowledgment. |
 | DM-6.13-SPEND-REGISTER | Spend registers | rtk-delivery | rtk-secrets, rtk-custodian, rtk-broker | E2E: two custodians reserving against one sequenced spend register never exceed the budget. |
 | DM-6.14-CALL-KEYS | Call media encryption | rtk-calls | rtk-mls, rtkd-core | Integration: per-epoch SFrame keys from the MLS exporter match across participants, rotate with the epoch, and never reach the forwarder. |
 | DM-6.14-FORWARDER | Media forwarder and speaking-activity modes | rtk-calls | rtk-labels | E2E: the reference forwarder relays SFrame media between two `rtk-calls` processes; speaking activity is exposed only when the space enables it. With two shipped daemons, a program that somebody outside the space runs forwards a call, and the other member's inbox names that operator before they join. |
@@ -318,7 +318,7 @@ Every feature in these sections has an owner. Rows where the choice was a judgme
 |---|---|---|---|---|
 | SEC-8.1-BURN-PROVISIONS | Three burn provisions with fixed labels | rtk-retention | rtk-labels | Integration: each of the three provisions renders with its fixed label. |
 | SEC-8.1-CRYPTO-ERASURE | Cryptographic erasure tracking and forced MLS update after burn | rtk-sdk | rtk-mls, rtk-retention | E2E: a burn in a burn-enabled space forces an MLS update, and local erasure is reported only after the epoch advances. |
-| SEC-8.2-LEVELS | Five policy attachment levels | rtk-retention | rtk-policy | Integration: policy set at the five levels resolves by the PRD's precedence. |
+| SEC-8.2-LEVELS | Five policy attachment levels | rtk-retention | rtk-policy, rtk-sdk, rtk-api | The calculator resolves all five levels. Thread defaults replace space defaults. Separate attachment lifetimes remain open in FOLLOWUPS. |
 | SEC-8.2-RECIPIENT-COPY-BURN | Recipient-copy (local) burn | rtk-sdk | rtk-retention, rtk-store | E2E: a recipient burning its copy deletes local plaintext, keys, index and flags without affecting others. |
 | SEC-8.3-ENVELOPE | Envelope (floor F, ceiling C) validation and precedence | rtk-retention | rtk-policy | Integration: F greater than C is refused, ack and request triggers need a finite C, and the default C applies. |
 | SEC-8.3-LEGAL-HOLD | Legal hold raises F (and C) | rtk-retention | rtk-broker, rtk-policy | E2E: a legal hold raises F, and a burn trigger due during the hold does not delete. |
@@ -334,7 +334,7 @@ Every feature in these sections has an owner. Rows where the choice was a judgme
 | SEC-8.6-CHAIN | Sender hash chain with hiding content commitment | rtk-retention | rtk-crypto, rtk-sdk | E2E: a broker dropping a message mid-chain is detected by recipients; the commitment reveals nothing about content. |
 | SEC-8.6-TOMBSTONE | Tombstones with checkable burn authorization | rtk-retention | rtk-proto, rtk-sdk | Harness: a forged tombstone is rejected for each of the seven authorization forms. |
 | SEC-8.6-COMPACT-TOMBSTONES | compact-tombstones | rtk-retention | rtk-broker, rtk-store | E2E: after compaction the chain still verifies through checkpoints. |
-| SEC-8.7-CITATION-AFTER-BURN | Acceptance evidence citation after burn | rtk-retention | rtk-sdk, rtk-delivery | E2E: acceptance evidence citing a burned message renders in the stated citation form. |
+| SEC-8.7-CITATION-AFTER-BURN | Acceptance evidence citation after burn | rtk-retention | rtk-sdk, rtk-delivery | E2E: acceptance evidence citing a burned message directly or through a locator renders in the stated citation form. |
 | SEC-8.8-DERIVATIVES | Managed derivative inheritance and declassification limits | rtk-retention | rtk-labels, rtk-policy | E2E: a summary of a burn-class message inherits the class; declassification beyond the limits is refused. |
 | SEC-8.9-CONTENT-AUDIT | Content audit space configuration | rtk-retention | rtk-sdk, rtk-policy | E2E: a prospective member sees the auditor and floor before joining; triggers conflicting with the floor are rejected. |
 | SEC-8.10-UNREACHABLE | Stated burn limits (12 categories) | rtk-retention | rtk-labels, rtk-explain, rtk-cli | E2E: `rtk explain message` lists the burn-limit categories that apply. |

@@ -10542,7 +10542,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.thread.create/2"
+    "schema": "cli.json.thread.create/3"
   },
   "thread.follow": {
     "operation": "thread.follow",

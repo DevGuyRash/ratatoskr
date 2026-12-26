@@ -707,10 +707,11 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     {
         return Err(Outcome::PolicyDenied.into());
     }
+    let default_burn = crate::space_management::default_burn(ctx.tx, &record, compose.thread)?;
     let default_burn = if compose.request.is_none() {
-        crate::request_close::without_request(record.policy.default_burn.clone())
+        crate::request_close::without_request(default_burn)
     } else {
-        record.policy.default_burn.clone()
+        default_burn
     };
     let mut burn_class = match &compose.burn {
         // A message can be stricter than its space, never looser (§8.2).
@@ -727,6 +728,13 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
         {
             HeaderBurnClass::default()
         }
+        None if matches!(compose.payload, Payload::Progress(_)) => rtk_retention::policy::tighten(
+            &default_burn,
+            &HeaderBurnClass {
+                triggers: rtk_delivery::progress_burn(),
+                hide_until_floor: false,
+            },
+        ),
         None => default_burn,
     };
     // The space says which triggers its members may choose. What a message inherits from its
@@ -745,6 +753,18 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     if let Some(retention) = compose.retention {
         envelope.retention =
             rtk_retention::policy::tighten_retention(envelope.retention, retention)?;
+    }
+    // Request triggers need a finite ceiling even in a space with no default (§8.3).
+    if matches!(compose.payload, Payload::Progress(_))
+        && envelope.retention.ceiling().is_none()
+        && crate::request_close::waits(&burn_class.triggers)
+    {
+        envelope.retention = rtk_types::RetentionClass::new(
+            envelope.retention.floor(),
+            Some(ctx.operational()?.burn_ceiling),
+        )
+        .ok_or(Outcome::BurnConflictsRetentionFloor)?;
+        compose.retention = Some(envelope.retention);
     }
     rtk_retention::policy::check_send(&envelope, &burn_class, ctx.now)?;
     if let Payload::Request(request) = &compose.payload
@@ -2350,7 +2370,7 @@ fn redrive_entry(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<()> {
     if let EntryState::Prepared { header, .. } = &entry.state {
         crate::budget::check(ctx, &record, &header.statement)?;
         rtk_retention::policy::check_send(
-            &crate::space_management::thread_envelope(ctx.tx, &record, entry.meta.thread)?,
+            &crate::space_management::message_envelope(ctx.tx, &record, &header.statement)?,
             &header.statement.burn_class,
             ctx.now,
         )?;

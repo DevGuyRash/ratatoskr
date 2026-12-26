@@ -284,6 +284,20 @@ pub(crate) fn enqueue(
     let copy = RecipientCopy::new(message, me, validated.annotation().statement.delivered_at);
     ctx.tx
         .put(kind::COPY, &seq_key(message.space, message.seq), &copy)?;
+    // Coalesce the inbox and unread view, preserving each sequenced report's own
+    // retention and receipt state. Late history cannot displace a newer report.
+    if let Payload::Progress(report) = &body.payload {
+        let key = crate::request::key(message.space, report.request);
+        if let Some(previous) = ctx.tx.get::<Seq>("latest-progress", &key)? {
+            if previous >= message.seq {
+                return Ok(());
+            }
+            ctx.tx
+                .delete(kind::INBOX, &seq_key(message.space, previous))?;
+            crate::activation::clear_unread(ctx.tx, message.space, previous)?;
+        }
+        ctx.tx.put("latest-progress", &key, &message.seq)?;
+    }
     if !history_only {
         crate::activation::mark_unread(ctx.tx, message)?;
         crate::activation::arrived(ctx, &header, &validated.annotation().statement)?;
@@ -679,10 +693,9 @@ pub(crate) fn retention_gate(
             rtk_types::BurnTrigger::AfterDuration { after } => {
                 Some(replaced_at.saturating_add(after))
             }
-            rtk_types::BurnTrigger::AfterAck => ctx.tx.get::<rtk_types::Timestamp>(
-                "register-replacement-ack",
-                &seq_key(replacement.space, replacement.seq),
-            )?,
+            rtk_types::BurnTrigger::AfterAck => {
+                crate::acknowledgment::load(ctx.tx, replacement)?.map(|ack| ack.at.min(ctx.now))
+            }
             _ => None,
         };
         if let Some(at) = due {
@@ -1558,7 +1571,6 @@ impl Endpoint {
                     }
                 }
             }
-            ctx.tx.put("register-replacement-ack", &key, &ctx.now)?;
             crate::activation::clear_unread(ctx.tx, message.space, message.seq)?;
             queue_receipt(ctx, receipt)
         })

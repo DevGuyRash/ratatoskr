@@ -536,6 +536,59 @@ async fn a_fabricated_quote_is_refused_before_queueing() {
     p.close().await;
 }
 
+#[tokio::test]
+async fn bare_reply_outlives_its_target() {
+    let clock = Arc::new(ManualClock::new(SystemClock.now()));
+    let pki = Pki::new(clock.clone());
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 19042, PrincipalKind::Human).await;
+    let client = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let mut original = Compose::new(
+        space,
+        thread,
+        Payload::Text(TextPayload {
+            text: "source words".into(),
+            supersedes: None,
+        }),
+    );
+    original.burn = Some(rtk_proto::HeaderBurnClass {
+        triggers: rtk_types::BurnClass::new([rtk_types::BurnTrigger::AfterDuration {
+            after: DurationMs::from_secs(20),
+        }]),
+        hide_until_floor: false,
+    });
+    let source = alice.endpoint.send(original).await.unwrap();
+    client.wait_accepted(source, WAIT).await.unwrap();
+    let source = alice.endpoint.sent_ref(source).await.unwrap();
+    let bare = alice
+        .endpoint
+        .reply(source, thread, "independent".into(), None)
+        .await
+        .unwrap();
+    client.wait_accepted(bare, WAIT).await.unwrap();
+    let bare = alice.endpoint.sent_ref(bare).await.unwrap();
+    clock.advance(DurationMs::from_secs(20));
+    assert_eq!(
+        alice.endpoint.body(source).await.unwrap_err().outcome(),
+        Outcome::TargetBurned
+    );
+    assert_eq!(
+        alice.endpoint.reply_state(bare).await.unwrap(),
+        ReplyState::TargetBurned
+    );
+    assert!(
+        matches!(alice.endpoint.body(bare).await.unwrap().payload, Payload::Text(text) if text.text == "independent")
+    );
+    client.close().await;
+}
+
 /// PRD §8.8: a stricter current parent ceiling applies to an older source, and an
 /// offline outbox cannot renew it at the reply's later sequencing time.
 #[tokio::test]
