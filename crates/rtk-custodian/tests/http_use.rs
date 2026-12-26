@@ -811,6 +811,26 @@ async fn an_e3_use_resumes_after_a_crash_without_a_second_spend_or_call() {
     // Four effects, four spends: no retry spent again.
     let explanation = custodian.explain(policy.handle).await.unwrap();
     assert_eq!(explanation.handle.budget_remaining(), Some(6));
+    drop(custodian);
+    for _ in 0..2 {
+        let custodian = open().await;
+        let entries = custodian.ledger(policy.handle, 0).await.unwrap();
+        let mut spends = Vec::new();
+        for entry in entries {
+            if let Some(rtk_secrets::budget::SpendStamp::Partitioned { ordinal, .. }) =
+                entry.statement.stamp
+            {
+                assert!(entry.statement.attempt.is_some());
+                spends.push((ordinal, entry.statement.outcome));
+            }
+        }
+        let unknown = Some(Outcome::OutcomeUnknown { reason: None });
+        assert_eq!(
+            spends,
+            [(1, None), (2, unknown.clone()), (3, unknown), (4, None)]
+        );
+        assert_eq!(orders(), 3);
+    }
 }
 
 /// The custodian database files of `dir`, copied as an operator's snapshot of a stopped (here,
@@ -4357,7 +4377,20 @@ async fn only_an_admission_refusal_says_nothing_was_sent() {
         1,
         "the order reached the destination"
     );
-    assert!(matches!(failed.result, UseResult::Refused(_)), "{failed:?}");
+    assert!(matches!(failed.result, UseResult::Refused(_)));
+    let debit = &failed
+        .ledger
+        .as_ref()
+        .expect("signed even after a lost result")
+        .statement;
+    assert!(matches!(
+        debit.stamp,
+        Some(rtk_secrets::budget::SpendStamp::Partitioned { ordinal: 1, .. })
+    ));
+    assert_eq!(
+        debit.outcome,
+        Some(Outcome::OutcomeUnknown { reason: None })
+    );
     assert!(
         !failed.before_call,
         "a failure after the call never says nothing was sent"
