@@ -201,9 +201,11 @@ fn export(
         if !matches!(entry.state, EntryState::Prepared { .. }) {
             continue;
         }
+        let id = entry.id;
         let Some(message) = outbox::for_release(ctx, entry)? else {
             break;
         };
+        crate::transmission::exported(ctx.tx, id)?;
         items.push(BundleItem::SignedOutbound(rtk_proto::Signed::sign(
             message,
             ctx.inner.keys().signing(),

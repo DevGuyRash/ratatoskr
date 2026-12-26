@@ -2481,7 +2481,6 @@ async fn handle_frame(
         }
         inflight.read_after.remove(&space);
         inflight.catching_up.remove(&space);
-        endpoint.read_to_end().insert(space);
         // By now this device holds every message of its own that a report can be about.
         inflight.kept.insert(space, 0);
         let again = inflight.again.remove(&space).unwrap_or_default();
@@ -2501,6 +2500,22 @@ async fn handle_frame(
             }
             // As long as before, and not whole: the loss stands as it was found.
             report_regression(endpoint, status, space, held, Seq(broker)).await?;
+        } else {
+            let pending = inflight.ids.clone();
+            endpoint
+                .run(move |ctx| {
+                    // Reconcile once, here. This read says nothing about a send
+                    // admitted later in this same session.
+                    if let Some(entry) = outbox::first_open(ctx, space)?
+                        && !pending.contains(&entry.id)
+                        && crate::transmission::exhausted(ctx, entry.id)?
+                    {
+                        crate::transmission::again(ctx, entry.id)?;
+                    }
+                    Ok(())
+                })
+                .await?;
+            endpoint.read_to_end().insert(space);
         }
     } else if frame.is::<Receipts>() {
         let receipts: Receipts = frame.open()?;
@@ -2633,7 +2648,6 @@ async fn refuse(endpoint: &Endpoint, id: OutboxId, outcome: Outcome) -> Result<b
     // speaks of its own trouble: if an earlier try went without an answer, it may have the message all
     // the same (§10.1, §19).
     let waits = match outcome {
-        Outcome::TargetUnavailable => true,
         // The last one is of a broker that is closed after a restore.
         Outcome::Failed
         | Outcome::TimedOut
@@ -2684,13 +2698,21 @@ async fn refuse(endpoint: &Endpoint, id: OutboxId, outcome: Outcome) -> Result<b
                 .await
         }
         other => {
-            // The broker proved this send was refused. Its network attempt is settled even
-            // when this endpoint cannot yet record the refusal in the outbox (§10.1).
-            endpoint
-                .run(move |ctx| crate::transmission::definite_refusal(ctx, id))
-                .await?;
             endpoint
                 .run_changed(move |ctx| {
+                    // The broker did not route this attempt. The earlier
+                    // ones, or a bundle in transit, may still be accepted.
+                    if other == Outcome::TargetUnavailable {
+                        if crate::transmission::retry_unavailable(ctx, id)? {
+                            crate::transmission::definite_refusal(ctx, id)?;
+                            return Ok(false);
+                        }
+                        if crate::transmission::unanswered_before(ctx, id)? {
+                            crate::transmission::hold(ctx, id)?;
+                            return Ok(false);
+                        }
+                    }
+                    crate::transmission::definite_refusal(ctx, id)?;
                     // One that was delivered meanwhile is settled, whatever the broker says after.
                     if let Some(mut entry) =
                         outbox::load(ctx.tx, id)?.filter(outbox::OutboxEntry::waits)

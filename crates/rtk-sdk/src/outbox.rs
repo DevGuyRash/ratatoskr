@@ -338,7 +338,7 @@ pub(crate) fn store(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<()> {
         {
             crate::derivation::forget_draft(tx, &crate::store::stored_body(&bytes)?)?;
         }
-        crate::transmission::clear(tx, entry.id)?;
+        crate::transmission::settled(tx, entry.id)?;
         tx.delete(kind::OUTBOX_OPEN, &key)
     }
 }
@@ -1897,32 +1897,6 @@ pub(crate) struct PreparationFault {
     pub error: SdkError,
 }
 
-/// What the session under way knows of the spaces it sends to.
-#[derive(Default)]
-pub(crate) struct Reading {
-    /// Spaces this device has not read up to where they stand.
-    pub unread: BTreeSet<SpaceId>,
-    /// Spaces this session read to their end.
-    pub read: BTreeSet<SpaceId>,
-    /// What this session sent: the broker may still answer for it.
-    pub sent: BTreeSet<OutboxId>,
-}
-
-/// The first message of a space was tried until its retry horizon ended, and a later session read
-/// the space to its end without it: the broker does not have it. The same signed message goes again,
-/// in its place and ahead of what was written after it, however long this device was off. Should the
-/// broker have it all the same, it is one message still, and counts once (§8.6, §10.1). `false`
-/// while the broker may still answer.
-fn missing(ctx: &Ctx<'_>, entry: &OutboxEntry, reading: &Reading) -> Result<bool> {
-    let missing = reading.read.contains(&entry.space)
-        && !reading.sent.contains(&entry.id)
-        && crate::transmission::exhausted(ctx, entry.id)?;
-    if missing {
-        crate::transmission::again(ctx, entry.id)?;
-    }
-    Ok(missing)
-}
-
 /// The next frames to send: per space, the first entry not yet accepted, once prepared. Sends
 /// in one space go one at a time in their sender-chain order, so a refusal never strands a
 /// later message whose `prev_link` names a message that was never sequenced (§8.6).
@@ -1938,9 +1912,8 @@ pub(crate) fn sendable(
     ctx: &mut Ctx<'_>,
     limit: usize,
     working: &Working,
-    reading: &Reading,
+    unread: &BTreeSet<SpaceId>,
 ) -> Result<Vec<(OutboxId, SendMessage)>> {
-    let unread = &reading.unread;
     if crate::recovery_evidence::require_ready(ctx).is_err()
         || crate::contradiction::device_lost(ctx.tx)?
     {
@@ -1994,7 +1967,6 @@ pub(crate) fn sendable(
         }
         if let Some(entry) = first_open(ctx, space.space)?
             && !crate::transmission::ready(ctx, entry.id)?
-            && !missing(ctx, &entry, reading)?
         {
             continue;
         }
@@ -2203,6 +2175,23 @@ pub(crate) fn unlink_refused(ctx: &mut Ctx<'_>, refused: &OutboxEntry) -> Result
 }
 
 impl Endpoint {
+    /// Take back an ordinary text before any possible acceptance (§5.1).
+    /// A copy outside this device, including an exported bundle, cannot be
+    /// recalled. Never unlink a send with an outstanding or uncertain answer.
+    pub async fn withdraw_text(&self, id: OutboxId) -> Result<bool> {
+        self.run_changed(move |ctx| {
+            let entry = load(ctx.tx, id)?.ok_or(Outcome::NotFound)?;
+            if entry.meta.kind != Kind::Text || entry.meta.claimed_state_change.is_some() {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            if crate::transmission::may_have_left(ctx, id)? {
+                return Ok(false);
+            }
+            withdraw(ctx, id, Outcome::BurnedBeforeDelivery)
+        })
+        .await
+    }
+
     /// Prepare a bounded batch for an endpoint transport driver. Applies the current
     /// membership hold, epoch, burn and authority gates even to previously prepared entries.
     /// Returned ciphertexts retain their idempotency keys until the broker acknowledges them.
@@ -2210,8 +2199,14 @@ impl Endpoint {
         if limit == 0 || limit > 128 {
             return Err(Outcome::Overloaded.into());
         }
-        self.run(move |ctx| sendable(ctx, limit, &Working::default(), &Reading::default()))
-            .await
+        self.run(move |ctx| {
+            let batch = sendable(ctx, limit, &Working::default(), &BTreeSet::new())?;
+            for (id, _) in &batch {
+                crate::transmission::exported(ctx.tx, *id)?;
+            }
+            Ok(batch)
+        })
+        .await
     }
 
     /// [`outbox_batch`](Self::outbox_batch) for the broker client, which bounds its retries of a
@@ -2236,7 +2231,6 @@ impl Endpoint {
     > {
         let working = std::sync::Arc::new(Working::default());
         let at = working.clone();
-        let read = self.read_to_end().clone();
         self.run(move |ctx| {
             let prepared = (|| {
                 // Redrive intent and admission share the fence: no later pass can discard
@@ -2249,12 +2243,7 @@ impl Endpoint {
                 }
                 let mut unread = unread;
                 unread.extend(crate::sequencer::waiting(ctx)?);
-                let reading = Reading {
-                    unread,
-                    read,
-                    sent: ids.iter().chain(&pending).copied().collect(),
-                };
-                let candidates = sendable(ctx, limit, &at, &reading)?
+                let candidates = sendable(ctx, limit, &at, &unread)?
                     .into_iter()
                     .filter(|(id, message)| {
                         subscribed

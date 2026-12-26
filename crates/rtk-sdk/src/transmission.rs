@@ -9,6 +9,12 @@ use serde::{Deserialize, Serialize};
 const RETRY: &str = "outbox-transmission-retry";
 const REFUSALS: &str = "outbox-transmission-refusals";
 const REDRIVE: &str = "outbox-transmission-redrive";
+// Other transports can carry these bytes without this session ever seeing an acknowledgment.
+const EXPORTED: &str = "outbox-external-transport";
+pub(crate) fn exported(tx: &Tx<'_>, id: OutboxId) -> Result<()> {
+    tx.put(EXPORTED, &id.0, &())
+}
+
 const EXHAUSTED_AT: &str = "outbox-transmission-exhausted-at";
 
 #[derive(Serialize, Deserialize)]
@@ -37,6 +43,11 @@ fn current(ctx: &Ctx<'_>, id: OutboxId) -> Result<Option<Retry>> {
     } else {
         horizon
     };
+    if retry.attempts == 0 && exhausted_at.is_none() {
+        // Nothing is in doubt. Keep the refusal count across long offline
+        // intervals instead of turning it into an ambiguous redrive.
+        return Ok(Some(retry));
+    }
     if !retry.exhausted && at <= ctx.now {
         retry.exhausted = true;
         ctx.tx.put(RETRY, &id.0, &retry)?;
@@ -100,6 +111,30 @@ pub(crate) fn attempted(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
         || ctx.tx.exists(EXHAUSTED_AT, &id.0)?)
 }
 
+/// A definite routing refusal may end this send only if no earlier
+/// transmission remains unresolved. Count responses across reconnects.
+pub(crate) fn retry_unavailable(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
+    let Some(retry) = ctx.tx.get::<Retry>(RETRY, &id.0)? else {
+        return Ok(false);
+    };
+    let policy = crate::handling::policy(ctx)?;
+    Ok(
+        refusals(ctx.tx, id)?.saturating_add(1) < policy.max_attempts
+            && ctx.now < retry.started.saturating_add(policy.horizon),
+    )
+}
+
+pub(crate) fn hold(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
+    if let Some(mut retry) = ctx.tx.get::<Retry>(RETRY, &id.0)? {
+        retry.exhausted = true;
+        ctx.tx.put(RETRY, &id.0, &retry)?;
+        if !ctx.tx.exists(EXHAUSTED_AT, &id.0)? {
+            ctx.tx.put(EXHAUSTED_AT, &id.0, &ctx.now)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn exhausted(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
     Ok(current(ctx, id)?.is_some_and(|r| r.exhausted))
 }
@@ -118,6 +153,15 @@ pub(crate) fn again(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
             exhausted: false,
         },
     )
+}
+
+pub(crate) fn settled(tx: &Tx<'_>, id: OutboxId) -> Result<()> {
+    tx.delete(EXPORTED, &id.0)?;
+    clear(tx, id)
+}
+
+pub(crate) fn may_have_left(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
+    Ok(ctx.tx.exists(EXPORTED, &id.0)? || attempted(ctx, id)?)
 }
 
 pub(crate) fn clear(tx: &Tx<'_>, id: OutboxId) -> Result<()> {
@@ -143,7 +187,9 @@ pub(crate) fn definite_refusal(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
 /// broker may have it. Answered tries are taken off the count again ([`definite_refusal`]).
 pub(crate) fn unanswered_before(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
     let tries = ctx.tx.get::<Retry>(RETRY, &id.0)?;
-    Ok(tries.is_some_and(|retry| retry.attempts > 1) || ctx.tx.exists(EXHAUSTED_AT, &id.0)?)
+    Ok(tries.is_some_and(|retry| retry.attempts > 1)
+        || ctx.tx.exists(EXHAUSTED_AT, &id.0)?
+        || ctx.tx.exists(EXPORTED, &id.0)?)
 }
 
 /// How often the broker refused `id` since it was last sealed or given a new budget.
