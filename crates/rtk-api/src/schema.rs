@@ -586,6 +586,10 @@ enum ConstraintSchema {
     Operation(String),
     Target(Via<PrincipalId>),
     WakeCeiling(Via<WakeLevel>),
+    /// Role only. Each holder may wake only the listed principals.
+    WakeTargets(Vec<Via<PrincipalId>>),
+    /// Role only. Maximum grants per holder per sender budget window.
+    WakeBudget(u32),
     RateLimit {
         maximum: u64,
         window: Via<DurationMs>,

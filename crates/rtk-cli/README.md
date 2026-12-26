@@ -101,6 +101,12 @@ A wake asks to start each distinct named member. Use `"wake": "none"` to send qu
 
 The worker reads the request in its briefing, claims it with `rtk claim` and returns the answer with `rtk result` using the claim's generation. Check the result with `rtk request get --args '{"space":"space:…","request":"request:…"}'`. A wake grant alone does not prove the worker ran.
 
+### Limit which agents a role can wake
+
+In `rtk role create` or `rtk role edit`, include `{"WakeTargets":["principal:…"]}` and `{"WakeBudget":2}` in the `constraints` array to let each holder wake only the listed member, at most twice per sender budget window in this space. The default window is 60 seconds. Use the recipient’s principal ID. The broker sees the effective list and limit. These restrictions confer no rights and cannot increase the operator’s budget.
+
+All active roles, including parent roles, apply together. A recipient must be on every applicable list, and the lowest cap wins. An empty list or a zero budget permits no new wakes. Omitting a restriction removes it from that role on edit. Already granted wakes count until the window expires. The sender sees `wake-denied: no-right` for an excluded recipient and `wake-downgraded: rate-limit` for an exhausted budget. Both leave ordinary delivery intact.
+
 ### Running the worker
 
 With `confined = true` the command runs in the platform's sandbox: it sees `/usr`, its workspace and the local API, and has no other network. Where the host cannot build the sandbox the agent is not started. An agent that needs its provider's network, such as `claude -p` or `codex exec`, runs with `confined = false`. Ratatoskr then controls none of its tools, and its enforcement class is X0.

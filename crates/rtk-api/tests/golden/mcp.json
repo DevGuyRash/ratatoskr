@@ -11779,7 +11779,7 @@
   },
   {
     "name": "request_submit",
-    "description": "Ask a member to perform a registered operation such as send with JSON args. Save a fresh request ID and idempotency_key before sending. Use an absolute Unix deadline in milliseconds. Empty targets selects thread subscribers. Follow with request_get.",
+    "description": "Ask a member to perform a registered operation such as send with JSON args. Save a fresh request ID and idempotency_key before sending. Use an absolute Unix deadline in milliseconds. A wake requires distinct named targets and asks to wake each. Empty targets selects thread subscribers with wake none. Follow with request_get.",
     "inputSchema": {
       "$defs": {
         "PrincipalId": {
@@ -18401,6 +18401,38 @@
             },
             {
               "additionalProperties": false,
+              "description": "Role only. Each holder may wake only the listed principals.",
+              "properties": {
+                "WakeTargets": {
+                  "items": {
+                    "$ref": "#/$defs/PrincipalId"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "WakeTargets"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Role only. Maximum grants per holder per sender budget window.",
+              "properties": {
+                "WakeBudget": {
+                  "format": "uint32",
+                  "maximum": 4294967295,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "WakeBudget"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
               "properties": {
                 "RateLimit": {
                   "properties": {
@@ -18762,6 +18794,38 @@
             },
             {
               "additionalProperties": false,
+              "description": "Role only. Each holder may wake only the listed principals.",
+              "properties": {
+                "WakeTargets": {
+                  "items": {
+                    "$ref": "#/$defs/PrincipalId"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "WakeTargets"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Role only. Maximum grants per holder per sender budget window.",
+              "properties": {
+                "WakeBudget": {
+                  "format": "uint32",
+                  "maximum": 4294967295,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "WakeBudget"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
               "properties": {
                 "RateLimit": {
                   "properties": {
@@ -19118,6 +19182,38 @@
               },
               "required": [
                 "WakeCeiling"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Role only. Each holder may wake only the listed principals.",
+              "properties": {
+                "WakeTargets": {
+                  "items": {
+                    "$ref": "#/$defs/PrincipalId"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "WakeTargets"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Role only. Maximum grants per holder per sender budget window.",
+              "properties": {
+                "WakeBudget": {
+                  "format": "uint32",
+                  "maximum": 4294967295,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "WakeBudget"
               ],
               "type": "object"
             },

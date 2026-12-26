@@ -2491,3 +2491,54 @@ fn readme_handover_returns_the_answer_to_the_requester() {
     assert!(answered);
     machine.stop_daemon();
 }
+
+/// PRD §11.3–5. Roles narrow wake grants, never the delivery audience.
+#[test]
+fn role_wake_limits_intersect_and_do_not_spend_on_denial() {
+    let mut machine = Installation::new();
+    let sender = machine.done(None, &["up"])["principal"].take();
+    let first = machine.done(Some("bob"), &["up"])["principal"].take();
+    let second = machine.done(Some("carol"), &["up"])["principal"].take();
+    machine.run_daemon();
+    let space = community_with(&machine, &[Some("bob"), Some("carol")]);
+    let assign = |role: &str, targets: Value, maximum: u32| {
+        let args = json!({
+            "space": space, "role": role, "if_generation": 0, "rights": ["send"],
+            "constraints": [{"WakeTargets": targets}, {"WakeBudget": maximum}],
+            "holders": [sender], "parents": [], "expires": null, "reason": "limit wake traffic",
+        });
+        assert_eq!(
+            machine.refused(None, &["role", "create", "--args", &args.to_string()]),
+            "durably-queued"
+        );
+        let read = json!({"space":space, "role":role}).to_string();
+        machine.eventually("the worker sees the role", || {
+            let reply = machine.rtk(Some("bob"), &["role", "get", "--args", &read]);
+            (reply["result"]["version"] == 1).then_some(())
+        });
+    };
+    assign("limited", json!([first]), 2);
+    assign("on-call", json!([second, first]), 1);
+    let send = |id, target: &Value, text: &str| {
+        let args = json!({
+            "space": space, "thread": null, "text": text,
+            "idempotency_key": rtk_types::RequestId::from_bytes([id;16]),
+            "reply_to": null, "quote": null, "wake": "normal", "wake_targets": [target],
+            "retention": null, "burn": null, "derivative_policy": null,
+        });
+        machine.done(None, &["send", "--args", &args.to_string()])
+    };
+    let denied = send(71, &second, "outside list");
+    assert_eq!(denied["granted"], "none", "{denied}");
+    assert_eq!(denied["wake_outcome"], "wake-denied: no-right");
+    machine.receives(Some("carol"), "outside list");
+    let allowed = send(72, &first, "inside list");
+    assert_eq!(allowed["granted"], "normal", "{allowed}");
+    machine.receives(Some("bob"), "inside list");
+    // Beyond the broker's two-second coalescing window, within its sender window.
+    std::thread::sleep(Duration::from_millis(2200));
+    let limited = send(73, &first, "over budget");
+    assert_eq!(limited["granted"], "none", "{limited}");
+    assert_eq!(limited["wake_outcome"], "wake-downgraded: rate-limit");
+    machine.receives(Some("bob"), "over budget");
+}
