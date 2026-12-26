@@ -52,12 +52,28 @@ async fn older_layout(env: Env) {
     let config = rtk_broker::BrokerConfig::load(&path).unwrap();
     let broker = rtk_broker::launch(&config, false).await.unwrap();
     broker.shutdown().await;
+    let destination = env.path("replacement");
+    let mut replacement =
+        rtk_broker::BrokerConfig::load(&write_config(&env, &destination, "")).unwrap();
+    replacement.state.successor = std::num::NonZeroU32::new(1);
     // An otherwise current primary can also carry an incompatible revision.
     for change in [
         "UPDATE rtk_primary_layout SET version=0",
         "DROP TABLE rtk_primary_layout",
     ] {
         env.execute(Db::Primary, change, &[]).await;
+        // The operator inspects the external primary before claiming its fresh directory.
+        let space = rtk_types::SpaceId::from_bytes([7; 16]);
+        let error = rtk_broker::succession_offer(&replacement, space)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.outcome(), Outcome::CapabilityAbsent);
+        assert!(error.to_string().contains("development build"));
+        assert!(matches!(
+            rtk_broker::place::standing(&destination).unwrap(),
+            rtk_broker::place::Standing::Unclaimed
+        ));
         for restored in [false, true] {
             let error = rtk_broker::launch(&config, restored).await.err().unwrap();
             assert_eq!(error.outcome(), Outcome::CapabilityAbsent);
