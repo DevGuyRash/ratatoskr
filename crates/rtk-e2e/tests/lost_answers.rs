@@ -1234,7 +1234,7 @@ async fn held_progress(backend: Backend, bundle_first: bool) {
     assert!(sender.body(claim).await.is_err());
     assert!(sender.message_tombstones(claim).await.unwrap().is_empty());
     assert_eq!(world.env.query_count(Db::Primary,
-        "SELECT count(*) FROM space_log WHERE space_id=$1 AND seq=$2 AND burned=0 AND length(ciphertext)>0",
+        "SELECT count(*) FROM space_log WHERE space_id=$1 AND seq=$2 AND NOT burned AND length(ciphertext)>0",
         &[SqlParam::Bytes(space.as_bytes().to_vec()), SqlParam::Int(claim.seq.0.try_into().unwrap())]).await, 1);
     client.close().await;
     world.close().await;
