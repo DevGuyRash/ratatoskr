@@ -5477,9 +5477,18 @@ async fn submit_claim(client: &SurfaceClient, value: &mut Value) {
         Err(_) => None,
     };
 
+    const MANUAL: &str = "Carry `claim` to the operator, who runs `rtk enroll --redeem CLAIM`, then run `rtk enroll --accept APPROVAL` here with the approval that prints.";
     let carried = match answer {
-        Some(answer) => {
-            // No authority was reached, or this machine is connected to none.
+        Some(mut answer) => {
+            // Delivery is unknown. Keep both the timeout and the exact submitted claim.
+            if answer["reply"]["outcome"] == Outcome::TimedOut.to_string() {
+                answer["reply"]["result"] = serde_json::json!({
+                    "claim": claim,
+                    "next": format!("The authority may already have acted. Repeat the same command on this machine to resume, or complete enrollment by hand. {MANUAL}"),
+                });
+                *value = answer;
+                return;
+            }
             let unsent = ["target-unavailable", "policy-input-stale"]
                 .iter()
                 .any(|outcome| answer["reply"]["outcome"] == *outcome);
@@ -5501,7 +5510,7 @@ async fn submit_claim(client: &SurfaceClient, value: &mut Value) {
         Some(rtk_sdk::CLOCKS_APART) => "Set both clocks right, then repeat the same enrollment command on this machine.".into(),
         Some(rtk_sdk::DATED_AHEAD) => "Wait a minute, then repeat the same enrollment command on this machine.".into(),
         Some(rtkd_core::identity::ENROLL_TLS) => "Check the clock and server certificate, then repeat the same enrollment command on this machine.".into(),
-        _ => "Carry `claim` to the operator, who runs `rtk enroll --redeem CLAIM`, then run `rtk enroll --accept APPROVAL` here with the approval that prints. Or run the same command again when the organization's server is reachable.".into(),
+        _ => format!("{MANUAL} Or run the same command again when the organization's server is reachable."),
     });
 }
 
