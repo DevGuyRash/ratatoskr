@@ -371,7 +371,7 @@ pub(crate) fn body(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<Option<Zeroizing<
     tx.get_secret(kind::OUTBOX, &entry_key(entry.space, entry.order))
 }
 
-/// Complete a held fork draft before any header or MLS ciphertext has been prepared (§6.6).
+/// Update an unsealed draft before committing to its bytes (§6.6, §7.5).
 pub(crate) fn replace_queued_body(tx: &Tx<'_>, entry: &OutboxEntry, bytes: &[u8]) -> Result<()> {
     if !matches!(entry.state, EntryState::Queued) {
         return Err(Outcome::CasConflict.into());
@@ -1602,7 +1602,25 @@ pub(crate) fn prepare_entry(
         *record = space::load(ctx.tx, space)?;
     }
     let plaintext = pending_body(ctx.tx, &entry)?;
-    let body = crate::store::stored_body(&plaintext)?;
+    let mut body = crate::store::stored_body(&plaintext)?;
+    if let Payload::Control(rtk_proto::ControlPayload::Domain { name, body: bytes }) =
+        &mut body.payload
+        && name == crate::gateway_inventory::CONTROL
+    {
+        match verdict(crate::gateway_inventory::prepare(ctx, record, bytes))? {
+            Ok(Some(updated)) => {
+                *bytes = updated;
+                // Own acceptance and an epoch retry must read the same bytes we commit to.
+                replace_queued_body(ctx.tx, &entry, &body.to_plaintext(&[])?.1)?;
+            }
+            Ok(None) => {}
+            Err(outcome) => {
+                entry.state = EntryState::Failed(outcome);
+                store(ctx.tx, &entry)?;
+                return Ok(true);
+            }
+        }
+    }
     let (bucket, padded) = body.to_plaintext(record.policy.padding())?;
     let encoded = body.encode()?;
     let meta = &entry.meta;
