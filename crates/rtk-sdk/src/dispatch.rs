@@ -72,7 +72,7 @@ pub struct InboxEntry {
     /// A verified reply to this principal's message (§6.7).
     pub replied_to: bool,
     /// Bundle transport cannot wake, including after a hold or an explicit read (§5.1).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bundled: bool,
 }
 

@@ -1086,7 +1086,7 @@ pub(crate) enum Sequenced {
         deliver: Box<Deliver>,
         freshness: Option<Outcome>,
         // A current bundle and the network both have no freshness refusal.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         bundled: bool,
     },
     /// The acceptance of an outbox entry.
