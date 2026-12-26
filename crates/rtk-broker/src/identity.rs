@@ -996,10 +996,20 @@ where
     }
     // Everybody who shares a space with the principal reads its journal, and none of them may read
     // whom it refuses (§3.3). What was journaled before statements were sealed is served as it is.
-    if let AuthorityEvent::ControllerSetChange(statement) = &submit.event
-        && statement.statement.body.opened().is_readable_consent()
-    {
-        return Err(BrokerError::refused(Outcome::PolicyDenied));
+    if let AuthorityEvent::ControllerSetChange(statement) = &submit.event {
+        let body = statement.statement.body.opened();
+        // These local decisions never need an identity journal entry,
+        // even though they too can be signed by a controller.
+        if body.is_readable_consent()
+            || matches!(
+                body,
+                ControllerStatementBody::ConsentNarrow(_)
+                    | ControllerStatementBody::MentionPull { .. }
+                    | ControllerStatementBody::AskAnswer { .. }
+            )
+        {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
     }
     let record = match rtk_identity::IdentityEvent::from_authority(&submit.event) {
         Ok(Some(rtk_identity::IdentityEvent::Record(record))) => Some(record),

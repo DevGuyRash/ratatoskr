@@ -63,6 +63,18 @@ async fn sealed_consent(env: Env) {
         rules: Vec::new(),
         issued_at: now(),
     };
+    let narrow = ControllerStatementBody::ConsentNarrow(manifest.clone());
+    let pull = ControllerStatementBody::MentionPull {
+        space: rtk_types::SpaceId::from_bytes(random16()),
+        sender: PrincipalId::from_bytes(random16()),
+        device: alice.device,
+        base: 0,
+        expiry: now().saturating_add(DurationMs::from_days(1)),
+    };
+    let answer = ControllerStatementBody::AskAnswer {
+        proposal: rtk_types::ProposalId::from_bytes(random16()),
+        answer: rtk_proto::AskAnswer::Deny,
+    };
     let readable = ControllerStatementBody::ConsentReplace(manifest);
     let opened = readable.clone().sealed(&mut OsRng).unwrap();
     let submit = |event| IdentitySubmit {
@@ -74,7 +86,13 @@ async fn sealed_consent(env: Env) {
         unreachable!()
     };
     let closed = AuthorityEvent::ControllerSetChange(signed.closed());
-    for said in [statement(alice.principal, readable), sealed] {
+    for said in [
+        statement(alice.principal, readable),
+        sealed,
+        statement(alice.principal, narrow),
+        statement(alice.principal, pull),
+        statement(alice.principal, answer),
+    ] {
         assert_eq!(
             refused(&laptop.call(&submit(said)).await),
             Outcome::PolicyDenied
