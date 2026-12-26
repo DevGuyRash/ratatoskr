@@ -262,12 +262,12 @@ use common::{Member, Pki, WAIT, direct_space, eventually, introduce, join};
 use rtk_env::{Clock, ManualClock, SystemClock};
 use rtk_policy::{Right, SpaceTemplate};
 use rtk_proto::{
-    ApprovalDecision, ApprovalScope, Audience, DefectReport, Payload, PrincipalKind, ReactionToken,
-    Severity, TextPayload,
+    ApprovalDecision, Audience, DefectReport, Payload, PrincipalKind, ReactionToken, Severity,
+    TextPayload,
 };
 use rtk_sdk::{
-    ApprovalRequest, BrokerClient, Compose, Erasure, LocatorResolution, MentionResult, OutboxId,
-    Quoted, ReplyMeta, ReplyState, RequestSpec, SpaceKind,
+    BrokerClient, Compose, Erasure, LocatorResolution, MentionResult, OutboxId, Quoted, ReplyMeta,
+    ReplyState, RequestSpec, SpaceKind,
 };
 use rtk_types::{
     DurationMs, Generation, HasOutcome, Kind, MessageRef, Outcome, PrincipalId, SpaceId, ThreadId,
@@ -1302,15 +1302,6 @@ async fn mentions_reactions_and_approvals_carry_no_authority() {
     );
 
     // An approval of an operation whose registry entry needs a human decision is a ceremony.
-    let request = |op: &str, args: Vec<u8>| ApprovalRequest {
-        space: p.space,
-        thread: p.thread,
-        request: rtk_types::RequestId::from_bytes([7; 16]),
-        request_generation: Generation(1),
-        op: op.into(),
-        args,
-        scope: ApprovalScope::Resolved(vec![(mention.seq, mention.header_digest)]),
-    };
     // The human is shown what the arguments say, so they have to be those of the operation.
     let archive = rtk_codec::to_vec(&rtk_sdk::ArchivePlan {
         archive: rtk_sdk::ArchiveId([31; 16]),
@@ -1320,38 +1311,39 @@ async fn mentions_reactions_and_approvals_carry_no_authority() {
         custodians: Vec::new(),
     })
     .unwrap();
-    p.alice
-        .endpoint
-        .request_approval(request("declassify", archive.clone()))
-        .await
-        .unwrap();
+    let (alice, bob) = (&p.alice.endpoint, &p.bob.endpoint);
+    let hour = DurationMs::from_hours(1);
+    let until = bob.now().saturating_add(hour);
+    // Alice asks for `op`, and Bob holds what she asked for.
+    let asked = async |op: &str, args: Vec<u8>| {
+        let right = [Right::new(op).unwrap()].into();
+        let capability = alice.grant_capability(p.space, alice.device_key(), right, hour);
+        let spec = RequestSpec {
+            space: p.space,
+            thread: p.thread,
+            op: op.into(),
+            args,
+            capability: capability.await.unwrap(),
+            deadline: alice.now().saturating_add(hour),
+            parent: None,
+            audience: Audience::ThreadSubscribers,
+            wake: WakeLevel::None,
+            wake_targets: BTreeSet::new(),
+        };
+        let (id, request) = alice.request(spec).await.unwrap();
+        p.delivered(&p.alice, id, &p.bob).await;
+        bob.approval_request(p.space, request).await.unwrap()
+    };
+    let declassify = asked("declassify", archive).await;
+    bob.request_approval(declassify.clone()).await.unwrap();
+    let refused = bob.approve(declassify, ApprovalDecision::Approve, until);
     assert_eq!(
-        p.bob
-            .endpoint
-            .approve(
-                request("declassify", archive),
-                ApprovalDecision::Approve,
-                p.bob
-                    .endpoint
-                    .now()
-                    .saturating_add(DurationMs::from_hours(1)),
-            )
-            .await
-            .unwrap_err()
-            .outcome(),
+        refused.await.unwrap_err().outcome(),
         Outcome::CeremonyRequired
     );
-    let id = p
-        .bob
-        .endpoint
-        .approve(
-            request(common::CHARGE_E2, vec![3]),
-            ApprovalDecision::Approve,
-            p.bob
-                .endpoint
-                .now()
-                .saturating_add(DurationMs::from_hours(1)),
-        )
+    let charge = asked(common::CHARGE_E2, vec![3]).await;
+    let id = bob
+        .approve(charge, ApprovalDecision::Approve, until)
         .await
         .unwrap();
     let approval = p.delivered(&p.bob, id, &p.alice).await;

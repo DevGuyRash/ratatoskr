@@ -187,6 +187,9 @@ pub struct RequestSnapshot {
 /// A request for approval of a typed operation (§6.9).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApprovalRequest {
+    /// The message it was read from, for a question somebody asked: whoever that was put to hears
+    /// the answer. `None` for one this endpoint made itself.
+    pub question: Option<MessageRef>,
     /// The space.
     pub space: SpaceId,
     /// The thread.
@@ -201,6 +204,18 @@ pub struct ApprovalRequest {
     pub args: Vec<u8>,
     /// The resolved immutable scope, or a standing scope.
     pub scope: ApprovalScope,
+}
+
+impl ApprovalRequest {
+    pub(crate) fn payload(&self) -> ApprovalRequestPayload {
+        ApprovalRequestPayload {
+            op: self.op.clone(),
+            args: self.args.clone(),
+            scope: self.scope.clone(),
+            request_id: self.request,
+            request_generation: self.request_generation,
+        }
+    }
 }
 
 /// How a reply resolves at this endpoint (§6.7).
@@ -2190,19 +2205,15 @@ impl Endpoint {
     }
 
     /// Ask for approval of a typed operation (§6.9): the approver renders the operation from
-    /// its typed arguments and the resolved scope, never from prose.
+    /// its typed arguments and the resolved scope, never from prose. It goes to the parties of the
+    /// request and to whoever may approve it. `not-found` for a request this endpoint does not hold,
+    /// and `target-mismatch` for anything else than what that request asks.
     pub async fn request_approval(&self, request: ApprovalRequest) -> Result<OutboxId> {
-        self.send(Compose::new(
-            request.space,
-            request.thread,
-            Payload::ApprovalRequest(ApprovalRequestPayload {
-                op: request.op,
-                args: request.args,
-                scope: request.scope,
-                request_id: request.request,
-                request_generation: request.request_generation,
-            }),
-        ))
+        self.run_changed(move |ctx| {
+            let asked = request.payload();
+            let audience = crate::approval::asked_of(ctx, request.space, &asked)?;
+            queue_question(ctx, request.space, request.thread, asked, audience)
+        })
         .await
     }
 
@@ -2218,16 +2229,7 @@ impl Endpoint {
             if let Err(outcome) = crate::dispatch::retention_gate(ctx, held.message())? {
                 return Ok(Err(outcome));
             }
-            let args = crate::request::args(ctx.tx, space, request)?;
-            Ok(Ok(ApprovalRequest {
-                space,
-                thread: held.header.statement.thread,
-                request,
-                request_generation: crate::ceremony::REQUEST_GENERATION,
-                op: held.op.clone(),
-                args: args.to_vec(),
-                scope: crate::ceremony::operation_scope(&held.op, &args, held.message())?,
-            }))
+            held_question(ctx, &held).map(Ok)
         })
         .await?
         .map_err(SdkError::Outcome)
@@ -2237,6 +2239,8 @@ impl Endpoint {
     /// the exact operation, arguments and resolved scope. An operation whose registry entry
     /// requires a human decision gets `ceremony-required` with the proposal a conforming
     /// ceremony client completes (§20.1); see [`approve_with_ceremony`](Self::approve_with_ceremony).
+    /// The answer goes to whoever the question was put to, or without one as
+    /// [`request_approval`](Self::request_approval) does.
     pub async fn approve(
         &self,
         request: ApprovalRequest,
@@ -2244,21 +2248,30 @@ impl Endpoint {
         expiry: Timestamp,
     ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
+            let audience = crate::approval::answered_to(ctx, &request)?;
             if ctx.inner.registry.resolve(&request.op).ceremony_required {
                 // Proposed and kept; the machine path refuses (committed, so the proposal stays).
                 let value = human_approval(ctx, &request, decision, expiry)?;
-                return Ok(Err(crate::ceremony::require(
+                let refused = crate::ceremony::require(
                     ctx,
                     crate::ceremony::TypedDecision::HumanApproval(value),
                     expiry.saturating_since(ctx.now),
-                )?));
+                )?;
+                if let SdkError::CeremonyRequired(proposal) = &refused {
+                    ctx.tx.put(
+                        crate::approval::PROPOSED_AUDIENCE,
+                        proposal.as_bytes(),
+                        &audience,
+                    )?;
+                }
+                return Ok(Err(refused));
             }
             let approval = approval_statement(ctx, &request, decision, expiry)?;
             let signed = Signed::sign(approval, ctx.inner.keys().signing())?;
-            Ok(Ok(outbox::queue(
-                ctx,
-                Compose::new(request.space, request.thread, Payload::Approval(signed)),
-            )?))
+            let mut compose =
+                Compose::new(request.space, request.thread, Payload::Approval(signed));
+            compose.audience = audience;
+            Ok(Ok(outbox::queue(ctx, compose)?))
         })
         .await?
     }
@@ -2267,7 +2280,7 @@ impl Endpoint {
     /// the confirmation must sign the digest of exactly this library's rendering of the
     /// proposal, come from an active device of this principal on a separated channel (a CC-3
     /// shell gets `separation-required`), within the proposal's lifetime. The approval and the
-    /// ceremony evidence go to the space together, so the executor can check both.
+    /// ceremony evidence go out together, to the same members, so the executor can check both.
     pub async fn approve_with_ceremony(
         &self,
         proposal: rtk_types::ProposalId,
@@ -2360,6 +2373,11 @@ impl Endpoint {
                 &confirmation,
                 crate::ceremony::Separation::Required,
             )?;
+            // One proposed by a build that kept no audience has to be proposed again.
+            let audience: Audience = ctx
+                .tx
+                .get(crate::approval::PROPOSED_AUDIENCE, proposal.as_bytes())?
+                .ok_or(Outcome::NotFound)?;
             let approval = decision.approval;
             let space = approval.space_id;
             let thread = space::load(ctx.tx, space)?.main_thread;
@@ -2370,19 +2388,22 @@ impl Endpoint {
                 proposal: crate::ceremony::compact_approval(&pending)?,
                 confirmation,
             };
-            outbox::queue(
-                ctx,
-                Compose::new(
-                    space,
-                    thread,
-                    Payload::Control(ControlPayload::Domain {
-                        name: crate::approval::CEREMONY_CONTROL.into(),
-                        body: rtk_codec::to_vec(&evidence)?,
-                    }),
-                ),
-            )?;
-            let id = outbox::queue(ctx, Compose::new(space, thread, Payload::Approval(signed)))?;
+            let mut proof = Compose::new(
+                space,
+                thread,
+                Payload::Control(ControlPayload::Domain {
+                    name: crate::approval::CEREMONY_CONTROL.into(),
+                    body: rtk_codec::to_vec(&evidence)?,
+                }),
+            );
+            proof.audience = audience.clone();
+            outbox::queue(ctx, proof)?;
+            let mut answer = Compose::new(space, thread, Payload::Approval(signed));
+            answer.audience = audience;
+            let id = outbox::queue(ctx, answer)?;
             ctx.tx.delete(kind::PROPOSAL, proposal.as_bytes())?;
+            ctx.tx
+                .delete(crate::approval::PROPOSED_AUDIENCE, proposal.as_bytes())?;
             Ok(id)
         })
         .await
@@ -3490,4 +3511,34 @@ pub(crate) fn queue_request(
     });
     let id = outbox::queue(ctx, compose)?;
     Ok((id, request_id))
+}
+
+pub(crate) fn held_question(
+    ctx: &Ctx<'_>,
+    held: &crate::request::RequestRecord,
+) -> Result<ApprovalRequest> {
+    let space = held.space;
+    let request = held.request_id();
+    let args = crate::request::args(ctx.tx, space, request)?;
+    Ok(ApprovalRequest {
+        question: None,
+        space,
+        thread: held.header.statement.thread,
+        request,
+        request_generation: crate::ceremony::REQUEST_GENERATION,
+        op: held.op.clone(),
+        args: args.to_vec(),
+        scope: crate::ceremony::operation_scope(&held.op, &args, held.message())?,
+    })
+}
+pub(crate) fn queue_question(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    thread: ThreadId,
+    asked: ApprovalRequestPayload,
+    audience: rtk_proto::Audience,
+) -> Result<OutboxId> {
+    let mut compose = Compose::new(space, thread, Payload::ApprovalRequest(asked));
+    compose.audience = audience;
+    outbox::queue(ctx, compose)
 }

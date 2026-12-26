@@ -156,7 +156,7 @@ pub enum Command {
         #[command(subcommand)]
         command: AttachmentCommand,
     },
-    /// Decisions that others asked for and that wait for you as an approver.
+    /// Preview, ask for, follow and answer approval questions.
     Approval {
         #[command(subcommand)]
         command: ApprovalCommand,
@@ -313,7 +313,7 @@ pub enum Command {
     Result(JsonArgs),
     /// Accept a result.
     Accept(JsonArgs),
-    /// Decide an existing proposal. To find requests use approval list. This cannot ask for approval.
+    /// Check a proposal and report ceremony-required. Use approval propose or reject, then confirm.
     Approve(JsonArgs),
     /// Read a decision that waits for you, then confirm it with the code printed under it.
     Confirm(ConfirmArgs),
@@ -1100,7 +1100,7 @@ macro_rules! simple_group {
     };
 }
 
-simple_group!(SpaceOperation { List => SpaceList, Update => SpaceUpdate, Close => SpaceClose, Invite => SpaceInvite, InviteWithdraw => SpaceInviteWithdraw, Fork => SpaceFork, Inventory => SpaceInventory, LabelsSet => SpaceLabelsSet, AutoAdmit => SpaceAutoAdmit, PolicySetEnvelope => SpacePolicySetEnvelope, LegalHoldApply => SpaceLegalHoldApply, PolicySetPadding => SpacePolicySetPadding, Recover => SpaceRecover, Search => SpaceSearch });
+simple_group!(SpaceOperation { List => SpaceList, Update => SpaceUpdate, Close => SpaceClose, Invite => SpaceInvite, InviteWithdraw => SpaceInviteWithdraw, Fork => SpaceFork, Inventory => SpaceInventory, LabelsSet => SpaceLabelsSet, AutoAdmit => SpaceAutoAdmit, PolicySetEnvelope => SpacePolicySetEnvelope, LegalHoldApply => SpaceLegalHoldApply, PolicySetThreshold => SpacePolicySetThreshold, PolicySetPadding => SpacePolicySetPadding, Recover => SpaceRecover, Search => SpaceSearch });
 simple_group!(TemplateCommand { List => TemplateList, Get => TemplateGet, Apply => TemplateApply });
 simple_group!(RoleCommand { List => RoleList, Get => RoleGet, Create => RoleCreate, Edit => RoleEdit, ReplaceAuthority => RoleReplaceAuthority });
 simple_group!(GrantCommand { Issue => GrantIssue, Revoke => GrantRevoke, List => GrantList });
@@ -1346,7 +1346,7 @@ simple_group!(AvailabilityCommand { Declare => AvailabilityDeclare, List => Avai
 simple_group!(ThreadCommand { Create => ThreadCreate, List => ThreadList, Follow => ThreadFollow, Unfollow => ThreadUnfollow });
 simple_group!(MessageCommand { Read => MessageRead, Edit => MessageEdit, CrossPost => MessageCrossPost, Reshare => MessageReshare, Search => MessageSearch, Moderate => MessageModerate, Lineage => MessageLineage, Derived => MessageDerived });
 simple_group!(AttachmentCommand { Read => AttachmentRead });
-simple_group!(ApprovalCommand { List => ApprovalList, Propose => ApprovalPropose, Revoke => ApprovalRevoke });
+simple_group!(ApprovalCommand { Status => ApprovalStatus, Ask => ApprovalAsk, Reject => ApprovalReject, Decide => ApprovalDecide, List => ApprovalList, Propose => ApprovalPropose, Revoke => ApprovalRevoke });
 simple_group!(ProposalCommand { Get => ProposalGet });
 simple_group!(SubscriptionCommand { Request => SubscriptionRequest, List => SubscriptionList });
 simple_group!(HandlingCommand { Begin => HandlingBegin, Report => HandlingReport, Get => HandlingGet });

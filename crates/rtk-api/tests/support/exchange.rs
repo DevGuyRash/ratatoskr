@@ -54,6 +54,13 @@ pub fn exchange(client: &LocalClient, request: Request) -> Exchanged<'_> {
         Request::SpacePolicySetEnvelope(args) => unary::<ops::SpacePolicySetEnvelope>(client, args),
         Request::SpaceLegalHoldApply(args) => unary::<ops::SpaceLegalHoldApply>(client, args),
         Request::CallSetSpeakingMode(args) => unary::<ops::CallSetSpeakingMode>(client, args),
+        Request::ApprovalStatus(args) => unary::<ops::ApprovalStatus>(client, args),
+        Request::ApprovalAsk(args) => unary::<ops::ApprovalAsk>(client, args),
+        Request::ApprovalReject(args) => unary::<ops::ApprovalReject>(client, args),
+        Request::ApprovalDecide(args) => unary::<ops::ApprovalDecide>(client, args),
+        Request::SpacePolicySetThreshold(args) => {
+            unary::<ops::SpacePolicySetThreshold>(client, args)
+        }
         Request::ApprovalList(args) => unary::<ops::ApprovalList>(client, args),
         Request::ApprovalPropose(args) => unary::<ops::ApprovalPropose>(client, args),
         Request::ApprovalRevoke(args) => unary::<ops::ApprovalRevoke>(client, args),

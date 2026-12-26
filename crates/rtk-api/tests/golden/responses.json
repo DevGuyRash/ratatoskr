@@ -52,6 +52,93 @@
     },
     "schema": "cli.json.andon/2"
   },
+  "approval.ask": {
+    "operation": "approval.ask",
+    "reply": {
+      "result": {
+        "granted": "none",
+        "message": {
+          "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "seq": 7,
+          "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "requested": "none",
+        "wake_outcome": null
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.approval.ask/1"
+  },
+  "approval.decide": {
+    "operation": "approval.decide",
+    "reply": {
+      "result": {
+        "granted": "none",
+        "message": {
+          "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "seq": 7,
+          "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "requested": "none",
+        "wake_outcome": null
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.approval.decide/1"
+  },
+  "approval.reject": {
+    "operation": "approval.reject",
+    "reply": {
+      "result": {
+        "proposal": "BgJpZCNwcm9wb3NhbDphYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQVjbGFzcxJkZXN0aW5hdGlvbi1ncm93dGgGZXhwaXJ56AcIZGVjaXNpb24ACXByaW5jaXBhbCRwcmluY2lwYWw6YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEKY3JlYXRlZF9hdAA="
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.approval.reject/1"
+  },
+  "approval.status": {
+    "operation": "approval.status",
+    "reply": {
+      "result": {
+        "ask": {
+          "target": {
+            "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "original": {
+            "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "seq": 0,
+            "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "generation": 1,
+          "audience": {
+            "thread-subscribers": [
+              "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            ]
+          }
+        },
+        "operation": "spend",
+        "ceremony_required": false,
+        "threshold": 1,
+        "approvers": [],
+        "questions": [],
+        "answers": []
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.approval.status/1"
+  },
+  "space.policy.set_threshold": {
+    "operation": "space.policy.set_threshold",
+    "reply": {
+      "result": {
+        "generation": 2,
+        "seq": 1
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.space.policy.set_threshold/1"
+  },
   "approval.list": {
     "operation": "approval.list",
     "reply": {
