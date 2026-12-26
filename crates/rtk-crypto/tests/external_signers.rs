@@ -338,12 +338,41 @@ mod openpgp {
             .collect()
     }
 
+    #[test]
+    fn pgp_021_requires_a_valid_binding_and_understood_critical_subpackets() {
+        for name in ["missing", "wrong", "critical"] {
+            let mut key = dearmor(&fixture(&format!("pgp-021/{name}-cert.asc")));
+            if name == "critical" {
+                let flags = key.windows(3).position(|p| p == [2, 27, 2]).unwrap();
+                key[flags + 1] = 0x80 | 99;
+            }
+            if name == "wrong" {
+                // Damage only the direct-key signature, leaving the detached signature intact.
+                *key.last_mut().unwrap() ^= 1;
+            }
+            let cert = OpenPgpCert::from_armored(&armor("PGP PUBLIC KEY BLOCK", &key)).unwrap();
+            let signature = fixture(&format!("pgp-021/{name}-sig.asc"));
+            assert_eq!(
+                verify_openpgp_detached(
+                    &cert,
+                    &cert.fingerprint(),
+                    CONTROLLER_TEST,
+                    &statement(),
+                    &signature
+                ),
+                Err(CryptoError::VerificationFailed),
+                "{name}"
+            );
+        }
+    }
+
     // Generated once with pgp 0.21.0 and rsa 0.9.10. Each primary signed a direct-key
     // self-signature and a detached binary signature over the existing statement.bin.
     #[test]
     fn pgp_021_signatures_keep_their_statement_and_expiry() {
         for name in [
-            "legacy", "ed25519", "p256", "p384", "p521", "rsa3072", "expiry",
+            "legacy", "ed25519", "p256", "p384", "p521", "rsa3072", "expiry", "reverse", "zero",
+            "future",
         ] {
             let cert =
                 OpenPgpCert::from_armored(&fixture(&format!("pgp-021/{name}-cert.asc"))).unwrap();
@@ -359,10 +388,10 @@ mod openpgp {
                     "{name}"
                 );
             }
-            // The last certificate has two signed key lifetimes, one hour then two.
-            // The first lifetime caps the binding in the original release.
-            let expiry =
-                (name == "expiry").then_some(UNIX_EPOCH + Duration::from_secs(1_700_003_600));
+            // Both orders of one and two hours, and no limit followed by one hour.
+            // Verification itself is clock-free, including for future and expired keys.
+            let expiry = matches!(name, "expiry" | "reverse" | "zero")
+                .then_some(UNIX_EPOCH + Duration::from_secs(1_700_003_600));
             assert_eq!(cert.signing_key_expiry(&signer), Ok(expiry), "{name}");
         }
     }

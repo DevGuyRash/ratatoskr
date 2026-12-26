@@ -391,21 +391,23 @@ fn latest<'a>(signatures: impl Iterator<Item = &'a Signature>) -> Option<&'a Sig
 /// from the key's creation) or the signature's own expiry (counted from the signature's), if
 /// either is set. A zero duration means "does not expire".
 fn expiry(created: Timestamp, signature: &Signature) -> Option<SystemTime> {
-    let after = |start: Timestamp, duration: Option<pgp::types::Duration>| {
-        duration
-            .filter(|duration| duration.as_secs() != 0)
-            .map(|duration| {
-                UNIX_EPOCH
-                    + Duration::from_secs(
-                        u64::from(start.as_secs()) + u64::from(duration.as_secs()),
-                    )
+    use pgp::packet::SubpacketData;
+    // RFC 9580 §5.2.3 permits resolving conflicts this way so a binding never outlives any signed limit.
+    signature
+        .config()?
+        .hashed_subpackets()
+        .filter_map(|packet| {
+            let (start, duration) = match packet.data {
+                SubpacketData::KeyExpirationTime(d) => (created, d),
+                SubpacketData::SignatureExpirationTime(d) => (signature.created()?, d),
+                _ => return None,
+            };
+            let seconds = duration.as_secs();
+            (seconds != 0).then(|| {
+                UNIX_EPOCH + Duration::from_secs(u64::from(start.as_secs()) + u64::from(seconds))
             })
-    };
-    let key = after(created, signature.key_expiration_time());
-    let own = signature
-        .created()
-        .and_then(|signed| after(signed, signature.signature_expiration_time()));
-    earliest(key, own)
+        })
+        .min()
 }
 
 fn earliest(a: Option<SystemTime>, b: Option<SystemTime>) -> Option<SystemTime> {
