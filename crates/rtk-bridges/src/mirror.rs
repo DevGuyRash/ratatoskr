@@ -15,7 +15,7 @@ use crate::outbound::{
     PlatformTransport,
 };
 use crate::registration::{Mode, Registration};
-use crate::store::{key, scan_after};
+use crate::store::{key, put, scan_after};
 use crate::{Error, Result};
 use rtk_delivery::{BridgeAuthorization, OutboundKind};
 use rtk_policy::{DerivativeExportDecision, DerivativeKind, evaluate_derivative_export_kind};
@@ -37,7 +37,7 @@ pub struct MirrorReport {
     /// Messages posted as content.
     pub posted: usize,
     /// Messages posted as a placeholder with a locator: a secret, a view-limited message, or
-    /// an author who has not opted in for this attachment.
+    /// an author who has not opted in, or content that did not fit the platform.
     pub withheld: usize,
     /// Deletion requests made for burned posts, each with the words the UI shows.
     pub deletions: Vec<(MessageRef, String)>,
@@ -45,7 +45,7 @@ pub struct MirrorReport {
     pub deferred: Option<Outcome>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 struct Flight {
     message: MessageRef,
     request: RequestId,
@@ -62,6 +62,10 @@ struct Posted {
 
 /// Watched posts one pass looks at. A pass is bounded; the cursor carries the rest to the next.
 const WATCH_PAGE: usize = 128;
+
+fn notice_prefix(id: RegistrationId) -> Vec<u8> {
+    [b"rtk-bridges:mirror-notice:".as_slice(), id.as_bytes()].concat()
+}
 
 fn watch_prefix(id: RegistrationId) -> Vec<u8> {
     [b"rtk-bridges:mirror-watch:".as_slice(), id.as_bytes()].concat()
@@ -197,6 +201,13 @@ impl<T: PlatformTransport> Bridge<T> {
         now: Timestamp,
     ) -> Result<Delivery> {
         let Some(key) = relay else {
+            #[cfg(feature = "email")]
+            if registration.config().platform == crate::Platform::Email {
+                return delivery.fit_plain_email(
+                    &self.provision.local.namespace,
+                    &registration.config().target,
+                );
+            }
             return Ok(delivery);
         };
         #[cfg(not(feature = "openpgp"))]
@@ -222,7 +233,12 @@ impl<T: PlatformTransport> Bridge<T> {
 
     /// One outbound pass for one attachment. Errors are for this attachment only.
     pub async fn mirror_pass(&self, registration: &Registration) -> Result<MirrorReport> {
-        let pass = self.mirror_once(registration).await;
+        let mut pass = self.mirror_once(registration).await;
+        if let Ok(report) = &mut pass
+            && let Err(error) = self.queue_notices(registration).await
+        {
+            report.deferred.get_or_insert(error.0);
+        }
         let stopped = match &pass {
             Ok(report) => report.deferred.as_ref(),
             Err(error) => Some(&error.0),
@@ -296,24 +312,21 @@ impl<T: PlatformTransport> Bridge<T> {
             .await
             .map_err(mapped)?;
         for row in rows {
-            let outcome = if self.bridged(&row, me, info.main_thread) {
-                self.deliver(registration, &row, relay.as_ref(), &mut report)
-                    .await
-            } else {
-                Ok(())
-            };
-            match outcome {
-                Ok(()) => self.set_cursor(id, row.message.seq).await?,
-                Err(error) => {
-                    // A transient fault, or an effect left unresolved, stops the pass here so
-                    // order is kept; a definite refusal of this message alone moves past it.
-                    report.deferred = Some(error.0.clone());
-                    if !transient(&error.0) && self.flight(id).await?.is_none() {
-                        self.set_cursor(id, row.message.seq).await?;
-                        continue;
-                    }
+            if !self.bridged(&row, me, info.main_thread) {
+                self.set_cursor(id, row.message.seq).await?;
+                continue;
+            }
+            if let Err(error) = self
+                .deliver(registration, &row, relay.as_ref(), &mut report)
+                .await
+            {
+                // A transient fault, or an effect left unresolved, stops the pass here so
+                // order is kept; a definite refusal of this message alone moves past it.
+                report.deferred = Some(error.0.clone());
+                if transient(&error.0) || self.flight(id).await?.is_some() {
                     break;
                 }
+                self.set_cursor(id, row.message.seq).await?;
             }
         }
         Ok(report)
@@ -339,8 +352,8 @@ impl<T: PlatformTransport> Bridge<T> {
         report: &mut MirrorReport,
     ) -> Result<()> {
         let config = registration.config();
-        let Some((delivery, placeholder)) = self.plan(registration, row).await? else {
-            return Ok(());
+        let Some(delivery) = self.plan(registration, row).await? else {
+            return self.set_cursor(config.id, row.message.seq).await;
         };
         let now = self.clock.now();
         let delivery = self.sealed(registration, delivery, relay, now)?;
@@ -348,15 +361,12 @@ impl<T: PlatformTransport> Bridge<T> {
         registration.spend(row.message).await?;
         let delivery = self.host_media(registration, row.message, delivery).await?;
         let request = fresh_request();
-        self.set_flight(
-            config.id,
-            Some(Flight {
-                message: row.message,
-                request,
-                deletion: false,
-            }),
-        )
-        .await?;
+        let flight = Flight {
+            message: row.message,
+            request,
+            deletion: false,
+        };
+        self.set_flight(config.id, Some(flight)).await?;
         // Watched from before its request exists: whether or not it is ever posted, the copy
         // in the carrier burns when the message does.
         self.watch(config.id, row.message, request).await?;
@@ -375,23 +385,22 @@ impl<T: PlatformTransport> Bridge<T> {
         let outcome = self.run(registration, &delivery, request).await;
         self.settle(
             registration,
-            row.message,
-            false,
+            flight,
             outcome,
             report,
-            Some(placeholder),
+            !delivery.carries_content(),
         )
         .await
     }
 
     /// Decide what, if anything, this row becomes: `None` when it is not bridged at all
     /// (a direct space, another bridge's data, an undeclared operator), otherwise the
-    /// delivery and whether it is a placeholder.
+    /// delivery before mail protection and media hosting.
     async fn plan(
         &self,
         registration: &Registration,
         row: &MessageFacts,
-    ) -> Result<Option<(Delivery, bool)>> {
+    ) -> Result<Option<Delivery>> {
         let config = registration.config();
         let secret = row.kind == Kind::Secret;
         let locator = match self.endpoint.create_locator(row.message).await {
@@ -505,10 +514,7 @@ impl<T: PlatformTransport> Bridge<T> {
             // and would count as none.
             self.clock.now(),
         ) {
-            Ok(delivery) => {
-                let placeholder = !delivery.carries_content();
-                Ok(Some((delivery.carried_in(self.carrier), placeholder)))
-            }
+            Ok(delivery) => Ok(Some(delivery.carried_in(self.carrier))),
             // "Not bridged": nothing about it reaches the platform, not even a placeholder.
             Err(Error(Outcome::PolicyDenied | Outcome::CapabilityAbsent)) => Ok(None),
             Err(error) => Err(error),
@@ -517,7 +523,9 @@ impl<T: PlatformTransport> Bridge<T> {
 
     /// One attachment's bytes, or the unnamed marker file when it cannot be carried.
     async fn carry(&self, message: MessageRef, index: u32, info: &rtk_sdk::AttachmentInfo) -> File {
-        if info.size > MAX_FILE {
+        // Neither the carrier request nor a hosted copy can enforce an independent
+        // file deadline (§7.9, §8.2). Leave the bytes and name at the endpoint.
+        if info.expires_at.is_some() || info.erased || info.size > MAX_FILE {
             return uncarried();
         }
         match self
@@ -560,40 +568,75 @@ impl<T: PlatformTransport> Bridge<T> {
             .await
     }
 
+    /// The platform has already accepted this post. In one commit retire the
+    /// request, advance the scan and leave the author a durable notice (§17.6).
+    async fn posted(&self, id: RegistrationId, flight: Flight, placeholder: bool) -> Result<()> {
+        let message = flight.message;
+        let pending = [notice_prefix(id), message.seq.0.to_be_bytes().to_vec()].concat();
+        self.store
+            .transaction(move |tx| {
+                put(tx, &key("mirror-flight", &id)?, &None::<Flight>)?;
+                crate::bridge::boundary("bridge.mirror.retiring_flight")?;
+                put(tx, &key("mirror-cursor", &id)?, &message.seq)?;
+                put(tx, &pending, &(flight.request, message, placeholder))
+            })
+            .await
+    }
+
+    /// The endpoint outbox is a different store. Reuse the original request ID
+    /// in the source space so interruption after enqueue cannot repeat a notice.
+    async fn queue_notices(&self, registration: &Registration) -> Result<()> {
+        let id = registration.config().id;
+        let pending = self
+            .store
+            .transaction(move |tx| {
+                // One resumed flight plus this pass's new deliveries.
+                scan_after::<(RequestId, MessageRef, bool)>(
+                    tx,
+                    &notice_prefix(id),
+                    None,
+                    SCAN_LIMIT + 1,
+                )
+            })
+            .await?;
+        for (key, (request, message, placeholder)) in pending {
+            crate::bridge::boundary("bridge.mirror.before_notice")?;
+            let notice = crate::dialogue::Dialogue::Mirrored {
+                registration: id,
+                message,
+                placeholder,
+            };
+            crate::dialogue::queue(&self.endpoint, message.space, &notice, Some(request)).await?;
+            crate::bridge::boundary("bridge.mirror.after_notice")?;
+            self.store.delete(key).await?;
+        }
+        Ok(())
+    }
+
     /// Apply a finished effect: post bookkeeping on success, nothing on a definite refusal,
     /// and an unresolved effect keeps its flight (never retried silently).
     async fn settle(
         &self,
         registration: &Registration,
-        message: MessageRef,
-        deletion: bool,
+        flight: Flight,
         outcome: Result<EffectOutcome>,
         report: &mut MirrorReport,
-        placeholder: Option<bool>,
+        placeholder: bool,
     ) -> Result<()> {
         let id = registration.config().id;
+        let message = flight.message;
         match outcome {
             Ok(EffectOutcome::Done { .. } | EffectOutcome::Recovered { .. }) => {
-                self.set_flight(id, None).await?;
-                if deletion {
+                if flight.deletion {
+                    self.set_flight(id, None).await?;
                     let told = self
                         .tell_copy(registration, message, CopyState::Requested)
                         .await?;
                     self.retire(id, message).await?;
                     report.deletions.extend(told.map(|told| (message, told)));
                 } else {
-                    // A failed notice must never turn an accepted post into another attempt.
-                    let notice = crate::dialogue::Dialogue::Mirrored {
-                        registration: id,
-                        message,
-                        placeholder: placeholder == Some(true),
-                    };
-                    if let Err(error) =
-                        crate::dialogue::queue(&self.endpoint, message.space, &notice).await
-                    {
-                        report.deferred = Some(error.0);
-                    }
-                    if placeholder == Some(true) {
+                    self.posted(id, flight, placeholder).await?;
+                    if placeholder {
                         report.withheld += 1;
                     } else {
                         report.posted += 1;
@@ -610,6 +653,9 @@ impl<T: PlatformTransport> Bridge<T> {
                 Err(Error(outcome))
             }
             Ok(EffectOutcome::Abandoned) => {
+                if !flight.deletion {
+                    self.set_cursor(id, message.seq).await?;
+                }
                 self.set_flight(id, None).await?;
                 Ok(())
             }
@@ -652,30 +698,21 @@ impl<T: PlatformTransport> Bridge<T> {
                 .map_err(mapped)?;
             outcome = self.run(registration, &delivery, flight.request).await;
         }
-        let done = matches!(
-            &outcome,
-            Ok(EffectOutcome::Done { .. } | EffectOutcome::Recovered { .. })
-        );
         match self
             .settle(
                 registration,
-                flight.message,
-                flight.deletion,
+                flight,
                 outcome,
                 report,
-                Some(!delivery.carries_content()),
+                !delivery.carries_content(),
             )
             .await
         {
-            Ok(()) => {
-                if done && !flight.deletion {
-                    self.set_cursor(registration.config().id, flight.message.seq)
-                        .await?;
-                }
-                Ok(true)
-            }
+            Ok(()) => Ok(true),
             Err(error)
-                if !transient(&error.0) && !matches!(error.0, Outcome::OutcomeUnknown { .. }) =>
+                if !transient(&error.0)
+                    && !matches!(error.0, Outcome::OutcomeUnknown { .. })
+                    && self.flight(registration.config().id).await?.is_none() =>
             {
                 // A definite refusal of this one delivery: past it. A deletion is of a message the
                 // cursor passed long ago, so only its watch ends.
@@ -774,15 +811,12 @@ impl<T: PlatformTransport> Bridge<T> {
                 Err(error) => return Err(error),
             };
             let request = fresh_request();
-            self.set_flight(
-                id,
-                Some(Flight {
-                    message: posted.message,
-                    request,
-                    deletion: true,
-                }),
-            )
-            .await?;
+            let flight = Flight {
+                message: posted.message,
+                request,
+                deletion: true,
+            };
+            self.set_flight(id, Some(flight)).await?;
             let executor = self.principal().await?;
             delivery
                 .submit(
@@ -797,7 +831,7 @@ impl<T: PlatformTransport> Bridge<T> {
                 .await?;
             let outcome = self.run(registration, &delivery, request).await;
             match self
-                .settle(registration, posted.message, true, outcome, report, None)
+                .settle(registration, flight, outcome, report, false)
                 .await
             {
                 Ok(()) => {}

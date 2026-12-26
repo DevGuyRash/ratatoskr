@@ -296,7 +296,8 @@ impl Delivery {
         let mut text = text.clone();
         if addresses.contains(&None) {
             let marker = file_fallback.as_deref().ok_or(Error(Outcome::Malformed))?;
-            mark_omission(&mut text, marker, Platform::Sms);
+            let kept_text = mark_omission(&mut text, marker, Platform::Sms);
+            self.content_allowed = kept_text || addresses.iter().any(Option::is_some);
         }
         let urls: Vec<String> = addresses.into_iter().flatten().collect();
         for url in &urls {
@@ -615,8 +616,7 @@ impl Delivery {
             &checks,
             matches!(registration.config.mode, Mode::RelaySealed),
         );
-        let content_allowed =
-            route == BridgeRoute::Content && matches!(input.content, Content::Text { .. });
+        let mut content_allowed = false;
         let body = match route {
             BridgeRoute::NotBridged(o) => return Err(o.into()),
             BridgeRoute::Placeholder(_) => Body::Post {
@@ -634,12 +634,9 @@ impl Delivery {
             },
             BridgeRoute::Content => match input.content {
                 Content::Text { text, files } => {
-                    let (text, files) = bounded_content(
-                        registration.config.platform,
-                        &text,
-                        files,
-                        &input.locator,
-                    )?;
+                    let (text, files, retained) =
+                        bounded_content(registration.config.platform, &text, files, &input.locator);
+                    content_allowed = retained;
                     let file_fallback = (matches!(
                         registration.config.platform,
                         Platform::Email | Platform::Sms
@@ -663,6 +660,31 @@ impl Delivery {
         delivery.content_allowed = content_allowed;
         Ok(delivery)
     }
+    /// Plain mail normally renders at the transport. Resolve a possible file-only
+    /// fallback before journaling so a resumed post reports the same disclosure.
+    #[cfg(feature = "email")]
+    pub(crate) fn fit_plain_email(mut self, from: &str, to: &str) -> Result<Self> {
+        if let Body::Post {
+            text,
+            files,
+            file_fallback: Some(marker),
+        } = &self.body
+        {
+            let mut reduced = text.clone();
+            if !mark_omission(&mut reduced, marker, Platform::Email)
+                && crate::email::mirror_mail(from, to, text, files)?.len() > MAX_PLATFORM_FILE
+            {
+                self.body = Body::Post {
+                    text: reduced,
+                    files: Vec::new(),
+                    file_fallback: None,
+                };
+                self.content_allowed = false;
+            }
+        }
+        Ok(self)
+    }
+
     /// Only an already filtered mirror body may be wrapped in protected mail. The email
     /// module encrypts the complete MIME, including the true subject and attachment names.
     #[cfg(feature = "openpgp")]
@@ -692,25 +714,27 @@ impl Delivery {
         else {
             return Err(Outcome::PolicyDenied.into());
         };
-        let (bytes, thread) = fit_mail(text, files, file_fallback.as_deref(), |text, files| {
-            crate::email::protect(
-                from,
-                &registration.config.target,
-                date,
-                if self.content_allowed {
-                    subject
-                } else {
-                    crate::email::OUTER_SUBJECT
-                },
-                text,
-                files,
-                key,
-                now,
-                rng,
-                parent,
-            )
-            .map(|mail| mail.into_parts())
-        })?;
+        let (bytes, thread, retained) =
+            fit_mail(text, files, file_fallback.as_deref(), |text, files| {
+                crate::email::protect(
+                    from,
+                    &registration.config.target,
+                    date,
+                    if self.content_allowed {
+                        subject
+                    } else {
+                        crate::email::OUTER_SUBJECT
+                    },
+                    text,
+                    files,
+                    key,
+                    now,
+                    rng,
+                    parent,
+                )
+                .map(|mail| mail.into_parts())
+            })?;
+        self.content_allowed &= retained;
         self.body = Body::Mail(bytes);
         Ok((self, thread))
     }
@@ -987,7 +1011,7 @@ fn bounded_content(
     text: &str,
     files: Vec<File>,
     locator: &Locator,
-) -> Result<(String, Vec<File>)> {
+) -> (String, Vec<File>, bool) {
     let mut omitted_file = files.len() > MAX_PLATFORM_FILES;
     let mut total = 0usize;
     let mut accepted = Vec::with_capacity(files.len().min(MAX_PLATFORM_FILES));
@@ -1013,26 +1037,36 @@ fn bounded_content(
         }
     }
     if text.len() > 32 * 1024 {
-        return Ok((locator_placeholder(locator), vec![]));
+        return (locator_placeholder(locator), vec![], false);
     }
     let mut text = text.to_owned();
-    if omitted_file {
-        mark_omission(&mut text, &locator_placeholder(locator), platform);
-    }
-    if text.len() > platform_text_limit(platform) {
+    let kept_text = if omitted_file {
+        mark_omission(&mut text, &locator_placeholder(locator), platform)
+    } else if text.len() > platform_text_limit(platform) {
         text = locator_placeholder(locator);
-    }
-    Ok((text, accepted))
+        false
+    } else {
+        !text.is_empty()
+    };
+    let retained = kept_text || !accepted.is_empty();
+    (text, accepted, retained)
 }
-fn mark_omission(text: &mut String, marker: &str, platform: Platform) {
-    if !text.ends_with(marker) {
-        if text.len().saturating_add(marker.len() + 1) <= platform_text_limit(platform) {
-            text.push('\n');
-        } else {
-            text.clear();
-        }
-        text.push_str(marker);
+
+/// Whether original text remains beside the omission marker.
+fn mark_omission(text: &mut String, marker: &str, platform: Platform) -> bool {
+    if text.len() <= platform_text_limit(platform) && text.ends_with(marker) {
+        return text.len() > marker.len();
     }
+    if text.is_empty()
+        || text.len().saturating_add(marker.len() + 1) > platform_text_limit(platform)
+    {
+        text.clear();
+        text.push_str(marker);
+        return false;
+    }
+    text.push('\n');
+    text.push_str(marker);
+    true
 }
 
 #[cfg(feature = "email")]
@@ -1041,19 +1075,20 @@ fn fit_mail<T>(
     files: &[File],
     fallback: Option<&str>,
     mut render: impl FnMut(&str, &[File]) -> Result<(Vec<u8>, T)>,
-) -> Result<(Vec<u8>, T)> {
+) -> Result<(Vec<u8>, T, bool)> {
+    let mut retained = true;
     let mut mail = render(text, files)?;
     if mail.0.len() > MAX_PLATFORM_FILE
         && let Some(marker) = fallback
     {
         let mut reduced = text.to_owned();
-        mark_omission(&mut reduced, marker, Platform::Email);
+        retained = mark_omission(&mut reduced, marker, Platform::Email);
         mail = render(&reduced, &[])?;
     }
     if mail.0.len() > MAX_PLATFORM_FILE {
         return Err(Outcome::Malformed.into());
     }
-    Ok(mail)
+    Ok((mail.0, mail.1, retained))
 }
 
 fn locator_placeholder(locator: &Locator) -> String {
