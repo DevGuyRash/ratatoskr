@@ -2130,3 +2130,83 @@ async fn a_burn_that_waited_counts_although_its_author_lost_the_right_since() {
     );
     a.close().await;
 }
+
+/// §8.5: the authority feed can outrun the space log. A verified burn waits at most
+/// one day from observation, even if this endpoint never sees the next log position.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_authorized_burn_ahead_of_the_log_waits_exactly_one_day() {
+    use rtk_types::DurationMs;
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(
+        &rtk_env::SystemClock,
+    )));
+    let pki = common::Pki::new(clock.clone());
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 220, rtk_proto::PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 221, rtk_proto::PrincipalKind::Human).await;
+    common::introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = common::direct_space(&pki, &alice, &a, &bob).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "one day".into())
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let target = alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.body(target).await.is_ok()
+    })
+    .await;
+    b.close().await;
+    let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
+    clock.advance(DurationMs::from_secs(1));
+    let proof = pki
+        .global_burn(&broker, &alice, target, 2)
+        .await
+        .statement
+        .tombstones
+        .remove(0);
+    let annotation = broker
+        .log(space)
+        .await
+        .into_iter()
+        .find(|delivery| delivery.annotation.statement.message_ref() == target)
+        .unwrap()
+        .annotation;
+    clock.advance(DurationMs::from_secs(30));
+    broker.burn_sync_page(
+        space,
+        Ok(feed_page(
+            &pki,
+            space,
+            proof.statement.notice().unwrap(),
+            Some((proof, annotation)),
+        )),
+    );
+    let feed = BrokerClient::start_bootstrap(bob.endpoint.clone(), broker.connector());
+    feed.connected(WAIT).await.unwrap();
+    feed.synchronize_burns().await.unwrap();
+    feed.close().await;
+    assert_eq!(
+        bob.endpoint.body(target).await.unwrap_err().outcome(),
+        Outcome::NotVisible
+    );
+    clock.advance(DurationMs::from_millis(86_399_999));
+    bob.endpoint.settle_due_burns().await.unwrap();
+    assert_eq!(
+        bob.endpoint.erasure(target).await.unwrap(),
+        rtk_sdk::Erasure::Held
+    );
+    clock.advance(DurationMs::from_millis(1));
+    bob.endpoint.settle_due_burns().await.unwrap();
+    assert_eq!(
+        bob.endpoint.erasure(target).await.unwrap(),
+        rtk_sdk::Erasure::Burned
+    );
+    assert_eq!(bob.endpoint.space_info(space).await.unwrap().cursor, cursor);
+    a.close().await;
+}

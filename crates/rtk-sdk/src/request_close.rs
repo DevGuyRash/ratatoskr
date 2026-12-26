@@ -193,6 +193,10 @@ fn stands(ctx: &mut Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<bool> {
     .is_ok())
 }
 
+pub(crate) fn known(tx: &Tx<'_>, space: SpaceId, request: RequestId) -> Result<bool> {
+    tx.exists(PARTIES, &crate::request::key(space, request))
+}
+
 pub(crate) fn burns_with_request(header: &PublicHeader) -> bool {
     waits(&header.burn_class.triggers)
 }

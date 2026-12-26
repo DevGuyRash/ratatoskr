@@ -1735,6 +1735,18 @@ impl Endpoint {
             let (mut burn, retention) = limits_of(ctx, &record, &held)?;
             let header = &held.header.statement;
             burn.hide_until_floor = header.burn_class.hide_until_floor;
+            if crate::request_close::burns_with_request(header)
+                && crate::request_close::known(ctx.tx, target.space, header.subject_request())?
+            {
+                compose.request = Some(RequestHeader {
+                    request_id: header.subject_request(),
+                    parent: None,
+                    op_class: rtk_types::OpClass::Inform,
+                    effect_class: None,
+                    capability: None,
+                    effect_key: None,
+                });
+            }
             compose.inherit(burn);
             compose.retention = Some(retention);
             compose.audience = header.audience.clone();

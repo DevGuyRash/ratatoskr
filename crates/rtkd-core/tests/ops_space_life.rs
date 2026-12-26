@@ -1240,3 +1240,82 @@ async fn the_attachments_of_a_burned_message_leave_the_host() {
     assert!(stored(sent[2].1).await);
     life.close().await;
 }
+
+/// §6.7: a request's closure erases the excerpt, not the rest of a conversation.
+/// An edit of the input itself remains subject to the very same request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closure_redacts_a_quote_and_burns_the_edited_input() {
+    let life = Life::new().await;
+    life.envelope(DurationMs::ZERO, None).await;
+    let request = life.ask(222, None).await;
+    let input = life
+        .about(
+            0,
+            request,
+            "the original detail",
+            Some(BurnTrigger::OnOperationalClose),
+            None,
+        )
+        .await;
+    let mut reply = life.message("please clarify", None);
+    reply.reply_to = Some(input);
+    reply.quote = Some(QuoteInput {
+        excerpt: rtk_proto::Excerpt::Text("original detail".into()),
+    });
+    let quoted = life.send(1, reply).await;
+    let mut bare = life.message("all clear", None);
+    bare.reply_to = Some(input);
+    let bare = life.send(1, bare).await;
+    let header = life.host(quoted).await.unwrap().header.statement;
+    assert_eq!(header.parent_request, None);
+    assert_ne!(header.request_id, request);
+    assert!(
+        header
+            .burn_class
+            .triggers
+            .triggers()
+            .contains(&BurnTrigger::OnOperationalClose)
+    );
+    let edited = life.api[0]
+        .call::<ops::MessageEdit>(&MessageEditRequest {
+            message: input,
+            text: "corrected detail".into(),
+            idempotency_key: RequestId::from_bytes([223; 16]),
+            automatic: None,
+        })
+        .await;
+    assert!(
+        matches!(
+            edited.reply,
+            Reply::Completed { .. }
+                | Reply::Reported {
+                    outcome: Outcome::DurablyQueued,
+                    ..
+                }
+        ),
+        "{edited:?}"
+    );
+    until(async || life.find(1, "corrected detail").await.is_some()).await;
+    let edit = life.find(1, "corrected detail").await.unwrap();
+    assert_eq!(
+        life.host(edit)
+            .await
+            .unwrap()
+            .header
+            .statement
+            .subject_request(),
+        request
+    );
+    life.answer(request, b"complete").await;
+    for member in 0..2 {
+        life.gone(member, input).await;
+        life.gone(member, edit).await;
+        for reply in [quoted, bare] {
+            let view = life.read(member, reply).await.unwrap().reply.unwrap();
+            assert_eq!(view.target, ReplyTargetState::TargetBurned);
+            assert_eq!(view.quote, None);
+        }
+    }
+    until(async || life.host(edit).await.is_none()).await;
+    life.close().await;
+}

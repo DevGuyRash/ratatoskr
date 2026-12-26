@@ -16,7 +16,7 @@ Requirements: PRD §8.5 (burns), §8.8 (derivatives), §8.10 (what a burn cannot
 | Archive entry, restored backup, reinitialized history | `archive`, `backup`, `reinitialize` | the burn, directly |
 | Thread title, register value, notice, request arguments and keys, mentions, reactions | `burn.rs` | the burn, directly |
 | Inbox entry, view parts, the replied-to flag | `dispatch::burn_entry` | the burn, directly |
-| Quote in a reply, sent or waiting | the reply's body | the burn removes the excerpt; the reply's own limits are at least those of what it quotes |
+| Quote in a reply, sent or waiting | the reply's body | the burn removes the excerpt; the reply's own limits are at least those of what it quotes. A request closure redacts the excerpt through its target’s burn, without making the conversation a child of the request (§6.7) |
 | Edit | a message of its own | its own limits, which are those of the version it replaces. A burn of one version does not burn the others: `rtk burn` ends the version it names |
 | Summary | a sealed control | `burn_sources`, by its lineage; a draft fails |
 | Cross-post, fork | a message in another space | `burn_sources`, by its statement; a draft fails; the copy also inherits the limits. After an explicit burn of the source, a device of whoever posted the copy asks for the burn of the copy in its own space (`burn_elsewhere`, `burn_copies`), which also reaches members who are not in the source's space, and the broker. If no such device ever comes back, the copy lasts until its own limits or until somebody burns it |
