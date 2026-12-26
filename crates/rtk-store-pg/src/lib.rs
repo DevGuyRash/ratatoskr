@@ -457,6 +457,22 @@ pub struct PgSequencedTxn {
     items: Vec<SequencedItem>,
 }
 impl SequencedTxn for PgSequencedTxn {
+    async fn journal_values(
+        &mut self,
+        kind: JournalKind,
+        scope: Scope,
+        keys: &[DedupKey],
+    ) -> StoreResult<Vec<Option<Vec<u8>>>> {
+        if matches!(scope, Scope::Space(space) if space != self.space) {
+            return Err(StoreError::Fenced);
+        }
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
+        let result = journal_values(&client, kind, scope, keys).await;
+        client.finish(&mut self.client, result)
+    }
+
     async fn require_e1(&mut self) -> StoreResult<()> {
         TransactionClient::require_e1(&mut self.client).await?;
         self.require_e1 = true;
