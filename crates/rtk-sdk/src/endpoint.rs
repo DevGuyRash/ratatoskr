@@ -145,6 +145,8 @@ pub(crate) struct Inner {
     pub commit_locks: SharedLocks<crate::OutboxId>,
     /// Outbound registrations share one policy generation per carrier space.
     pub outbound_policy_locks: SharedLocks<rtk_types::SpaceId>,
+    /// One caller at a time takes the steps of a space's admission key (§13.9).
+    pub admission_locks: SharedLocks<SpaceId>,
     /// Wake state that lasts across dispatches.
     pub wake: Mutex<crate::dispatch::WakeRuntime>,
     /// The spaces whose agent was told that they are public and has not written there since. After
@@ -703,6 +705,7 @@ impl Endpoint {
                 evidence_locks: Default::default(),
                 commit_locks: Default::default(),
                 outbound_policy_locks: Default::default(),
+                admission_locks: Default::default(),
                 wake: Mutex::new(crate::dispatch::WakeRuntime::new(config.wake)),
                 told_public: Default::default(),
                 quorum: Default::default(),
