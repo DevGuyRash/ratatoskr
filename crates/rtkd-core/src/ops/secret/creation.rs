@@ -168,16 +168,31 @@ pub(super) async fn create(
         recipients: record.recipients.clone(),
         value_len: 0,
     };
+    let approval = if let Some(activation) = activation {
+        let device = activation.confirmation.statement.device;
+        Some(rtk_custodian::ingest::CreationApproval {
+            confirmation: activation.confirmation.clone(),
+            device_key: endpoint
+                .endpoint()
+                .secret_confirming_device(device)
+                .await
+                .map_err(domain)?,
+            grants: activation.signed.clone(),
+            delivery: recipients::activation_evidence(&endpoint, custodian, record, device).await?,
+        })
+    } else {
+        None
+    };
     match decision.creation {
         Creation::Generate(spec) => {
             custodian
-                .generate(record.creator.clone(), request, spec)
+                .generate(record.creator.clone(), request, spec, approval)
                 .await
         }
         Creation::Exchange(target) => {
             let activation = activation
                 .ok_or_else(|| Error::refused(Outcome::CeremonyRequired, "secret exchange"))?;
-            exchange(record, request, target, context, activation).await
+            exchange(record, request, target, context, activation, approval).await
         }
     }
 }
@@ -533,6 +548,7 @@ async fn exchange(
     target: ExchangeTarget,
     context: &Arc<DispatchContext>,
     activation: &Activation,
+    approval: Option<rtk_custodian::ingest::CreationApproval>,
 ) -> Result<IngestAnswer> {
     let endpoint = context.endpoint()?;
     if let Some(earlier) = &record.exchanging {
@@ -615,6 +631,7 @@ async fn exchange(
         .await
         .map_err(|error| Error::refused(error.outcome(), "secret exchange claim"))?;
     let system = Issuer {
+        approval,
         sealed: std::sync::OnceLock::new(),
         peer: peer(context)?,
         creator: record.creator.clone(),
@@ -649,6 +666,7 @@ async fn exchange(
 
 /// The issuer an exchange reaches, through the custodian: its code and credential stay there.
 struct Issuer<'a> {
+    approval: Option<rtk_custodian::ingest::CreationApproval>,
     // Only the custodian persists the sealed recovery result. The effect journal
     // and the completion message need the outcome alone.
     sealed: std::sync::OnceLock<IngestAnswer>,
@@ -681,6 +699,7 @@ impl ExternalSystem for Issuer<'_> {
             .exchange(
                 self.creator.clone(),
                 self.request.clone(),
+                self.approval.clone(),
                 self.target.clone(),
                 permit.attempt,
                 permit.ext_key,

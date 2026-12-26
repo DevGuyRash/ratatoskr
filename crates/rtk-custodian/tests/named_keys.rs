@@ -604,7 +604,7 @@ async fn an_import_is_sealed_to_another_custodian_only_by_name() {
             GenerateSpec::Token { bytes: 32 },
         )
         .await;
-    assert_eq!(made, IngestAnswer::Refused(Outcome::CapabilityAbsent));
+    assert_eq!(made, IngestAnswer::Refused(Outcome::CeremonyRequired));
     assert!(matches!(
         put().await,
         IngestAnswer::PendingActivation { .. }
@@ -928,4 +928,62 @@ async fn a_recipients_reveal_is_sealed_to_their_phone_and_recorded_for_the_giver
     )
     .unwrap();
     assert_eq!(opened.as_slice(), value.as_slice());
+}
+
+#[tokio::test]
+async fn generation_for_another_device_requires_the_exact_activation() {
+    let env = Env::new();
+    let now = env.now();
+    let home = env.open().await;
+    let creator = Creator::new(1);
+    let me = creator.principal;
+    let target = X25519Secret::generate(&mut OsRng).public_key();
+    let desk = Device::new(20, Some(target));
+    let phone = Device::new(3, None);
+    let controller = key(KeyClass::Controller);
+    let mut org = Org::new();
+    org.publish(me, &[&desk, &phone], &controller, now);
+    home.pin_keys(org.pins());
+    let mut policy = own_policy(&creator, target, now);
+    policy.recipients[0].device = Some(desk.id);
+    let mut request = creator.request(&policy, IngestOrigin::Generate, target, 0, now);
+    request.recipients = vec![CustodianRecipient {
+        principal: me,
+        device: desk.id,
+        custodian_key: target,
+    }];
+    let generate = async |shown: &UsePolicy| {
+        let mut signed = creator
+            .confirm_with_grants(&phone.key, shown, &[], now)
+            .statement;
+        signed.class = CeremonyClass::SecretActivation;
+        let authorization = rtk_custodian::ingest::CreationApproval {
+            confirmation: Signed::sign(signed, &phone.key).unwrap(),
+            device_key: phone.key.verifying_key(),
+            grants: vec![],
+            delivery: rtk_custodian::ingest::Delivery {
+                named: vec![
+                    org.names(me, &phone, &[&controller], now),
+                    org.names(me, &desk, &[], now),
+                ],
+                local: vec![],
+            },
+        };
+        home.generate_confirmed(
+            &creator.context(),
+            request.clone(),
+            GenerateSpec::Token { bytes: 32 },
+            Some(&authorization),
+        )
+        .await
+    };
+    let mut different = policy.clone();
+    different.recipients[0].device = Some(phone.id);
+    assert_eq!(
+        generate(&different).await,
+        IngestAnswer::Refused(Outcome::CeremonyRequired)
+    );
+    let payload = sealed(generate(&policy).await);
+    assert_eq!(payload.envelopes.len(), 1);
+    assert_eq!(payload.envelopes[0].custodian_key, target);
 }

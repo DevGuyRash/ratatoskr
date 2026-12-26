@@ -2961,6 +2961,21 @@ async fn an_exchange_is_bound_before_the_issuer_is_called_and_never_redeemed_twi
         settlement_url: None,
     };
     let tokens = || fake.seen().iter().filter(|s| s.path == "/token").count();
+    // No issuer effect occurs before authorization of a shared exchange.
+    let mut shared = policy.clone();
+    let target = rtk_crypto::X25519Secret::generate(&mut rtk_crypto::OsRng).public_key();
+    shared.recipients[0].custodian = target.into();
+    shared.budget.slices[0].custodian = target.into();
+    shared.recipients[0].device = Some(rtk_types::DeviceId::from_bytes([AGENT; 16]));
+    let offered = creator.request(&shared, IngestOrigin::Exchange, target, 0, START);
+    let home = open().await;
+    assert!(matches!(
+        home.exchange(&creator.context(), offered, spec(random32()))
+            .await,
+        IngestAnswer::Refused(Outcome::CeremonyRequired | Outcome::CapabilityAbsent)
+    ));
+    assert_eq!(tokens(), 0);
+    drop(home);
     let first = random32();
     crash_in_child(
         dir.path(),

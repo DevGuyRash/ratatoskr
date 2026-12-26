@@ -611,11 +611,13 @@ enum Command {
         evidence: rtk_custodian::ingest::Delivery,
     },
     Generate {
+        approval: Option<rtk_custodian::ingest::CreationApproval>,
         creator: rtk_custodian::protocol::CreatorContext,
         request: rtk_proto::IngestRequest,
         spec: rtk_custodian::protocol::GenerateSpec,
     },
     Exchange {
+        approval: Option<rtk_custodian::ingest::CreationApproval>,
         creator: rtk_custodian::protocol::CreatorContext,
         request: rtk_proto::IngestRequest,
         target: ExchangeTarget,
@@ -894,6 +896,7 @@ impl CustodianPeer {
         &self,
         creator: rtk_custodian::protocol::CreatorContext,
         request: rtk_proto::IngestRequest,
+        approval: Option<rtk_custodian::ingest::CreationApproval>,
         target: ExchangeTarget,
         attempt: rtk_types::AttemptId,
         ext_key: rtk_proto::ExtKey,
@@ -901,6 +904,7 @@ impl CustodianPeer {
         match decode(
             &self
                 .command(encode(&Command::Exchange {
+                    approval,
                     creator,
                     request,
                     target,
@@ -999,10 +1003,12 @@ impl CustodianPeer {
         creator: rtk_custodian::protocol::CreatorContext,
         request: rtk_proto::IngestRequest,
         spec: rtk_custodian::protocol::GenerateSpec,
+        approval: Option<rtk_custodian::ingest::CreationApproval>,
     ) -> Result<rtk_custodian::protocol::IngestAnswer> {
         match decode(
             &self
                 .command(encode(&Command::Generate {
+                    approval,
                     creator,
                     request,
                     spec,
@@ -1899,13 +1905,17 @@ impl Calls {
                 Err(error) => Answer::Refused(error.outcome),
             },
             Ok(Command::Generate {
+                approval,
                 creator,
                 request,
                 spec,
             }) => Answer::Ingest(Box::new(
-                self.custodian.generate(&creator, request, spec).await,
+                self.custodian
+                    .generate_confirmed(&creator, request, spec, approval.as_ref())
+                    .await,
             )),
             Ok(Command::Exchange {
+                approval,
                 creator,
                 request,
                 target,
@@ -1927,7 +1937,7 @@ impl Calls {
                 );
                 Answer::Ingest(Box::new(
                     self.custodian
-                        .exchange(
+                        .exchange_confirmed(
                             &creator,
                             request,
                             rtk_custodian::protocol::ExchangeSpec {
@@ -1941,6 +1951,7 @@ impl Calls {
                                 ext_key,
                                 settlement_url: target.settlement_url,
                             },
+                            approval.as_ref(),
                         )
                         .await,
                 ))

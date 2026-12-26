@@ -36,6 +36,15 @@ pub struct Delivery {
     pub local: Vec<CustodianRecipient>,
 }
 
+/// Confirmation required before creating a value for another device or principal (§7.11).
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct CreationApproval {
+    pub confirmation: Signed<CeremonyConfirmation>,
+    pub device_key: rtk_crypto::VerifyingKey,
+    pub grants: Vec<Signed<ControllerGrant>>,
+    pub delivery: Delivery,
+}
+
 /// The exposure list `rtk secret put` prints for the path used (§7.11 "import").
 pub fn exposure(source: ValueSource, unconfined_same_user_agent: bool) -> Vec<String> {
     let mut out = vec!["the rtk process, which held the value in a zeroizing buffer".to_owned()];
@@ -111,6 +120,53 @@ impl Custodian {
         .unwrap_or_else(|e| IngestAnswer::Refused(e.outcome))
     }
 
+    async fn creation_targets(
+        &self,
+        creator: &CreatorContext,
+        request: &IngestRequest,
+        approval: Option<&CreationApproval>,
+    ) -> Result<Option<Vec<CustodianRecipient>>> {
+        let bundle = PolicyBundle::decode(&request.policy)?;
+        self.check_request(creator, request, &bundle)?;
+        let policy = bundle.policy;
+        if !self.names_others(creator.principal, &request.recipients)
+            && !policy
+                .recipients
+                .iter()
+                .any(|r| r.device.is_some() && r.principal != creator.principal)
+        {
+            return Ok(None);
+        }
+        self.can_check_named_keys()?;
+        let approval = approval.ok_or_else(|| Error::from(Outcome::CeremonyRequired))?;
+        let statement = approval
+            .confirmation
+            .verify(&approval.device_key)
+            .map_err(|_| Error::from(Outcome::SignatureInvalid))?;
+        if statement.class != rtk_proto::CeremonyClass::SecretActivation
+            || statement.channel != rtk_proto::CeremonyChannel::SeparateDevice
+            || statement.confirmed_at > self.now()
+            || !activates(statement, &policy, &approval.grants)
+            || statement.rendered != activation_grant_digest(&policy, &approval.grants)
+            || creator.principal != policy.creator
+        {
+            return Err(Outcome::CeremonyRequired.into());
+        }
+        policy.validate(self.now())?;
+        self.delivery_targets(
+            creator,
+            &policy,
+            request.space,
+            &request.recipients,
+            statement,
+            &approval.device_key,
+            &approval.grants,
+            &approval.delivery,
+        )
+        .await
+        .map(Some)
+    }
+
     /// `generate`: the custodian creates the value; only its public part leaves.
     pub async fn generate(
         &self,
@@ -118,12 +174,27 @@ impl Custodian {
         request: IngestRequest,
         spec: GenerateSpec,
     ) -> IngestAnswer {
+        self.generate_confirmed(creator, request, spec, None).await
+    }
+
+    /// Verify a shared creation before generating a value or contacting its issuer.
+    pub async fn generate_confirmed(
+        &self,
+        creator: &CreatorContext,
+        request: IngestRequest,
+        spec: GenerateSpec,
+        approval: Option<&CreationApproval>,
+    ) -> IngestAnswer {
         if request.origin != IngestOrigin::Generate {
             return IngestAnswer::Refused(Outcome::PolicyDenied);
         }
         if !spec.creates(request.kind) {
             return IngestAnswer::Refused(Outcome::PolicyDenied);
         }
+        let targets = match self.creation_targets(creator, &request, approval).await {
+            Ok(targets) => targets,
+            Err(error) => return IngestAnswer::Refused(error.outcome),
+        };
         let (value, entropy, public) = match spec {
             GenerateSpec::Ed25519SigningKey => {
                 let seed: Zeroizing<[u8; 32]> = Zeroizing::new(self.random());
@@ -146,9 +217,11 @@ impl Custodian {
             GenerateSpec::Token { .. } => return IngestAnswer::Refused(Outcome::Malformed),
         };
         let answer = self
-            .create(
+            .create_from(
                 creator,
+                creator.principal,
                 request,
+                targets,
                 SecretValue::new(value),
                 Some(entropy),
                 true,
@@ -181,7 +254,18 @@ impl Custodian {
         request: IngestRequest,
         spec: ExchangeSpec,
     ) -> IngestAnswer {
-        self.exchange_inner(creator, request, spec)
+        self.exchange_confirmed(creator, request, spec, None).await
+    }
+
+    /// Verify a shared creation before generating a value or contacting its issuer.
+    pub async fn exchange_confirmed(
+        &self,
+        creator: &CreatorContext,
+        request: IngestRequest,
+        spec: ExchangeSpec,
+        approval: Option<&CreationApproval>,
+    ) -> IngestAnswer {
+        self.exchange_inner(creator, request, spec, approval)
             .await
             .unwrap_or_else(|e| IngestAnswer::Refused(e.outcome))
     }
@@ -191,6 +275,7 @@ impl Custodian {
         creator: &CreatorContext,
         request: IngestRequest,
         spec: ExchangeSpec,
+        approval: Option<&CreationApproval>,
     ) -> Result<IngestAnswer> {
         if request.origin != IngestOrigin::Exchange {
             return Err(Error::policy("exchange path"));
@@ -201,6 +286,7 @@ impl Custodian {
         }) {
             return Err(Error::malformed("exchange settlement"));
         }
+        let targets = self.creation_targets(creator, &request, approval).await?;
         // Whoever closes the key at the issuer does it only once this call is over.
         let _in_flight = match crate::settle::InFlight::hold(&self.inner, spec.ext_key.0) {
             Ok(held) => held,
@@ -302,7 +388,7 @@ impl Custodian {
             }
         };
         // From here on the issuer has issued: what fails leaves a credential that nobody holds.
-        self.keep_exchanged(creator, request, &spec, issued)
+        self.keep_exchanged(creator, request, &spec, issued, targets)
             .await
             .map_err(|error| {
                 tracing::warn!(outcome = %error.outcome, "an issued credential was not kept");
@@ -317,6 +403,7 @@ impl Custodian {
         request: IngestRequest,
         spec: &ExchangeSpec,
         (value, expires_in, issuer_scope): Issued,
+        targets: Option<Vec<CustodianRecipient>>,
     ) -> Result<IngestAnswer> {
         let twin = match &spec.twin {
             Some(twin) => Some((
@@ -336,9 +423,11 @@ impl Custodian {
         let issuer_expires =
             expires_in.and_then(|s| self.now().checked_add(rtk_types::DurationMs::from_secs(s)));
         let answer = self
-            .create(
+            .create_from(
                 creator,
+                creator.principal,
                 request,
+                targets,
                 SecretValue::new(value),
                 Some(entropy),
                 true,
@@ -800,6 +889,7 @@ impl Custodian {
             creator,
             importer,
             request,
+            None,
             value,
             estimated,
             independent,
@@ -874,6 +964,7 @@ impl Custodian {
             creator,
             depositor,
             request,
+            None,
             value,
             Some(estimated),
             false,
@@ -891,6 +982,23 @@ impl Custodian {
         bundle: &PolicyBundle,
         value: &SecretValue,
     ) -> Result<()> {
+        self.check_request(creator, request, bundle)?;
+        if crate::entropy::recognize(value.expose())
+            .is_some_and(|kinds| !kinds.contains(&request.kind))
+        {
+            return Err(Error::policy(
+                "declared kind contradicts a recognizable key format",
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_request(
+        &self,
+        creator: &CreatorContext,
+        request: &IngestRequest,
+        bundle: &PolicyBundle,
+    ) -> Result<()> {
         let policy = &bundle.policy;
         self.check_bridge_policy(policy, request.origin)?;
         policy.validate(self.now())?;
@@ -906,14 +1014,6 @@ impl Custodian {
         // The token must be signed under the creator's capability root (§4.10).
         rtk_policy::CapabilityToken::from_bytes(bundle.token.clone())?
             .revocation_ids(creator.root)?;
-        // §25 F2: refuse a declared kind that contradicts a recognizable key format.
-        if crate::entropy::recognize(value.expose())
-            .is_some_and(|kinds| !kinds.contains(&request.kind))
-        {
-            return Err(Error::policy(
-                "declared kind contradicts a recognizable key format",
-            ));
-        }
         let recipients = &policy.recipients;
         if request.recipients.len() != recipients.len()
             || request.recipients.iter().any(|r| {
@@ -955,6 +1055,7 @@ impl Custodian {
         creator: &CreatorContext,
         importer: rtk_types::PrincipalId,
         request: IngestRequest,
+        targets: Option<Vec<CustodianRecipient>>,
         value: SecretValue,
         estimated: Option<u32>,
         independent: bool,
@@ -972,14 +1073,15 @@ impl Custodian {
         let value = value.with_entropy(entropy);
         self.check_creation(creator, &request, &bundle, &value)?;
         if self.names_others(creator.principal, &request.recipients) {
-            // An import waits here, sealed to this custodian, for the ceremony that shows whose the
-            // keys are. A value made here leaves at once.
+            // Imported values wait for activation. Created values need prior approval.
             match request.origin {
                 IngestOrigin::Import | IngestOrigin::ImportFromDevice => {
                     self.can_check_named_keys()?;
                 }
                 IngestOrigin::Generate | IngestOrigin::Exchange => {
-                    self.releases_to_named_keys()?;
+                    if targets.is_none() {
+                        return Err(Outcome::CeremonyRequired.into());
+                    }
                 }
             }
         }
@@ -1125,7 +1227,7 @@ impl Custodian {
                     .seal_payload(
                         &value,
                         &bundle,
-                        &request.recipients,
+                        targets.as_deref().unwrap_or(&request.recipients),
                         &request.display_name,
                         request.origin,
                         importer,

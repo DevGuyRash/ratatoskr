@@ -275,9 +275,25 @@ async fn seal(creator: &Creator, policy: &UsePolicy, recipients: &[&Party]) -> S
         home.env.now(),
     );
     request.recipients = recipients.iter().map(|party| party.target()).collect();
+    let phone = device_key();
+    let mut confirmed = creator
+        .confirm_with_grants(&phone, policy, &[], home.env.now())
+        .statement;
+    confirmed.class = rtk_proto::CeremonyClass::SecretActivation;
+    let approval = rtk_custodian::ingest::CreationApproval {
+        confirmation: Signed::sign(confirmed, &phone).unwrap(),
+        device_key: phone.verifying_key(),
+        grants: vec![],
+        delivery: Default::default(),
+    };
     match home
         .custodian
-        .generate(&creator.context(), request, GenerateSpec::Ed25519SigningKey)
+        .generate_confirmed(
+            &creator.context(),
+            request,
+            GenerateSpec::Ed25519SigningKey,
+            Some(&approval),
+        )
         .await
     {
         // The creator's daemon adds its statement before the message goes out.

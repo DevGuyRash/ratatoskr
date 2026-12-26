@@ -503,15 +503,7 @@ async fn prepare_put(
     let releases = if others.is_empty() {
         Ok(())
     } else {
-        match metadata.origin {
-            // It waits at this custodian until its creator confirms whom it goes to.
-            IngestOrigin::Import | IngestOrigin::ImportFromDevice => {
-                recipients::checkable(&endpoint, peer(&context)?).await
-            }
-            IngestOrigin::Generate | IngestOrigin::Exchange => {
-                peer(&context)?.releases_to_named_keys()
-            }
-        }
+        recipients::checkable(&endpoint, peer(&context)?).await
     };
     if metadata
         .recipient_devices
