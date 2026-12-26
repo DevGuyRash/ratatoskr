@@ -791,6 +791,18 @@ async fn base(report: &mut Report) {
         &[&members[0].anchor, &members[1].anchor],
         "",
     );
+    // Strangers know each other by this broker's log alone, which its operator hands out with the
+    // broker's address, as for a shipped server.
+    let text = fs::read_to_string(&config).unwrap();
+    let own = text.replacen("[state]\n", "[state]\nmember_operated_log = true\n", 1);
+    assert_ne!(text, own);
+    fs::write(&config, own).unwrap();
+    let log = env.path("broker.log-trust");
+    fs::write(
+        &log,
+        rtk_codec::to_vec(&rtk_sdk::local_broker::kt_trust(&broker_state).unwrap()).unwrap(),
+    )
+    .unwrap();
     let mut broker = Command::new(program("rtk-broker"));
     broker.arg(&config).env_clear();
     let broker = Process::spawn(broker, &env.path("captures"), "broker");
@@ -824,6 +836,8 @@ async fn base(report: &mut Report) {
         brokers.extend([
             "--broker".to_owned(),
             format!("{service}={}", path.display()),
+            "--kt-trust".to_owned(),
+            format!("{service}={}", log.display()),
         ]);
     }
     let mut provisioned = release.options(&rtkd, false);
