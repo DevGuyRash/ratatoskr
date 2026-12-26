@@ -15,6 +15,7 @@ use rtk_types::{
 use std::sync::Arc;
 
 on_both! {
+    published_rights_end_at_the_deadline => rights_end;
     evidence_burns_only_after_the_dispute_window => dispute_close;
     a_closed_space_takes_nothing_new_and_stays_closed => space_close;
     acknowledgments_burn_when_the_last_recipient_gave_one => after_ack;
@@ -194,6 +195,61 @@ fn close_statement() -> Spec {
         request: RequestId::from_bytes(random16()),
         ..Spec::text()
     }
+}
+
+async fn rights_end(env: Env) {
+    use rtk_broker::wire::{AuthorityAck, BurnSubmit, PolicyChange};
+    let clock = Arc::new(rtk_env::ManualClock::new(now()));
+    let broker = env
+        .start(Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        })
+        .await;
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut member]).await;
+    let first = send_text(&mut owner, space, 1, b"one").await;
+    let second = send_text(&mut owner, space, 1, b"two").await;
+    let until = clock_now(&clock).saturating_add(DurationMs::from_secs(1));
+    let mut policy = rtk_broker::SpacePolicy::new_private(id.principal);
+    policy.generation = Generation(2);
+    let rights = ["burn", "space:admin"].map(|name| rtk_policy::Right::new(name).unwrap());
+    policy
+        .roles
+        .get_mut("member")
+        .unwrap()
+        .extend(rights.clone());
+    policy.expires.insert(
+        member.id.principal,
+        rights.map(|right| (right, until)).into(),
+    );
+    open_or_refusal::<AuthorityAck>(&owner.call(&PolicyChange { space, policy }).await).unwrap();
+    let by = member.id.clone();
+    let burn = |sent: &SendAccepted| BurnSubmit {
+        request: Signed::sign(
+            rtk_proto::BurnRequest {
+                requester: by.device,
+                requested_at: clock_now(&clock),
+                target: sequenced(sent).0,
+            },
+            &by.key,
+        )
+        .unwrap(),
+    };
+    open_or_refusal::<AuthorityAck>(&member.call(&burn(&first)).await).unwrap();
+    clock.set(until);
+    let denied = open_or_refusal::<AuthorityAck>(&member.call(&burn(&second)).await);
+    let mut close = close_statement();
+    close.policy_generation = Generation(2);
+    let closed = post(&mut member, space, 1, &close, |_| {}).await;
+    assert_eq!(denied.unwrap_err(), Outcome::PolicyDenied);
+    assert_eq!(closed, Err(Outcome::PolicyDenied));
+    post(&mut owner, space, 1, &close, |_| {}).await.unwrap();
+    owner.close().await;
+    member.close().await;
+    broker.stop().await;
 }
 
 /// PRD §8.4 `on-space-close`: the signed statement closes the space for good, whoever sends next

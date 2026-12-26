@@ -871,8 +871,7 @@ impl Endpoint {
                 policy.visibility = record.policy.policy.discoverability;
                 policy.confidentiality = record.policy.policy.confidentiality;
                 policy.webhooks = record.policy.policy.webhooks_allowed;
-                let departures = crate::local_broker::departures(ctx, &record)?;
-                let mut policy = policy.with_departures(&departures);
+                let mut policy = crate::local_broker::project_rights(ctx, &record, &policy)?;
                 crate::join::apply_listing(ctx, &record, stored.as_ref(), &mut policy)?;
                 // The broker fences on its own generation, which a listing or floor change
                 // advances without a sealed policy revision: publish its successor.

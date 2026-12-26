@@ -169,6 +169,9 @@ pub struct SpacePolicy {
     /// for everyone, and becomes readable with the card.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub awaiting_card: bool,
+    /// First instant at which a published right no longer counts (§8.4, §12.2).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub expires: BTreeMap<PrincipalId, BTreeMap<Right, Timestamp>>,
 }
 fn allowed() -> bool {
     true
@@ -238,6 +241,7 @@ impl SpacePolicy {
             budgets: BTreeMap::new(),
             webhooks: true,
             awaiting_card: false,
+            expires: BTreeMap::new(),
         }
     }
 
@@ -254,6 +258,19 @@ impl SpacePolicy {
             .filter(|right| self.webhooks || !right.as_str().starts_with("webhook"))
             .cloned()
             .collect()
+    }
+
+    /// Apply published deadlines at the time members will judge the action.
+    pub fn rights_at(&self, principal: PrincipalId, at: Timestamp) -> BTreeSet<Right> {
+        let mut held = self.rights_of(principal);
+        if let Some(ends) = self.expires.get(&principal) {
+            held.retain(|right| {
+                !ends
+                    .iter()
+                    .any(|(expired, end)| at >= *end && right.covers(expired))
+            });
+        }
+        held
     }
 
     /// Whether a control of `principal` may have changed what members may do, or whom they may let in. Nobody else's can have,
@@ -295,6 +312,7 @@ impl SpacePolicy {
     /// This policy without any member's departure from its assigned roles.
     pub fn assigned(&self) -> Self {
         let mut policy = self.clone();
+        policy.expires.clear();
         policy.assignments = self
             .assignments
             .iter()
@@ -347,7 +365,24 @@ impl SpacePolicy {
         let assigned = current.assigned();
         let mut unchanged = assigned.clone();
         unchanged.generation = self.generation;
+        // Extending a deadline confers authority just as adding the right does.
         self.assigned() == unchanged
+            && current.expires.iter().all(|(principal, ends)| {
+                ends.iter().all(|(right, end)| {
+                    self.expires
+                        .get(principal)
+                        .and_then(|e| e.get(right))
+                        .is_some_and(|new| new <= end)
+                        || !holds(&self.rights_of(*principal), right.as_str())
+                        || holds(held, right.as_str())
+                })
+            })
+            && self.expires.iter().all(|(principal, ends)| {
+                ends.iter().all(|(right, end)| {
+                    current.expires.get(principal).and_then(|e| e.get(right)) == Some(end)
+                        || !holds(&assigned.rights_of(*principal), right.as_str())
+                })
+            })
             && self
                 .assignments
                 .keys()
@@ -394,8 +429,8 @@ impl SpacePolicy {
 
     /// Whether `principal` may close the space (§8.4): an administrator of a general space, and
     /// either party of a direct or bridged one, which has no administrator (§6.11).
-    pub(crate) fn may_close(&self, principal: PrincipalId) -> bool {
-        let held = self.rights_of(principal);
+    pub(crate) fn may_close(&self, principal: PrincipalId, at: Timestamp) -> bool {
+        let held = self.rights_at(principal, at);
         match self.lock {
             MembershipLock::None => holds(&held, rights::ADMIN),
             MembershipLock::Solo(_) => false,
@@ -452,11 +487,12 @@ impl SpacePolicy {
         current: &SpacePolicy,
         principal: PrincipalId,
         floor_action: Option<&rtk_delivery::FloorAction>,
+        at: Timestamp,
     ) -> BrokerResult<()> {
         if current.generation.next() != Some(self.generation) {
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
         }
-        let held = current.rights_of(principal);
+        let held = current.rights_at(principal, at);
         // Whether the space is transparent is fixed with its MLS group (§6.2).
         if self.lock != current.lock || self.confidentiality != current.confidentiality {
             return Err(BrokerError::refused(Outcome::PolicyDenied));

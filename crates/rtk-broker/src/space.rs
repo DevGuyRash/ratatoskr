@@ -2017,7 +2017,12 @@ where
         {
             return Err(BrokerError::refused(Outcome::HeaderMismatch));
         }
-        if closing && !self.policy.may_close(caller.principal) {
+        if closing
+            && !self.policy.may_close(
+                caller.principal,
+                state.last_at.map_or(now, |last| last.max(now)),
+            )
+        {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
         let role_rights = self.rights_of(caller.principal);
@@ -4108,10 +4113,11 @@ where
             &current,
             caller.principal,
             floor_update.as_ref().map(|(action, _)| action),
+            now,
         )?;
         // Retention comes with every published policy; only an administrator's sets it.
         let retention =
-            retention.filter(|_| holds(&current.rights_of(caller.principal), rights::ADMIN));
+            retention.filter(|_| holds(&current.rights_at(caller.principal, now), rights::ADMIN));
         if policy.card.is_some()
             && (current.visibility != policy.visibility || policy.card != current.card)
         {
@@ -4360,7 +4366,7 @@ where
         authorize(
             &self.shared.registry,
             caller.principal,
-            &self.rights_of(caller.principal),
+            &self.rights_at(caller.principal, now),
             rights::BURN,
             self.space,
             None,
@@ -4524,7 +4530,11 @@ where
     /// What `principal` may do in the space by the broker's roles. A guest reads, whatever a role
     /// says; what it sends is judged by its link.
     fn rights_of(&self, principal: PrincipalId) -> BTreeSet<rtk_policy::Right> {
-        let mut rights = self.policy.rights_of(principal);
+        self.rights_at(principal, self.now())
+    }
+
+    fn rights_at(&self, principal: PrincipalId, at: Timestamp) -> BTreeSet<rtk_policy::Right> {
+        let mut rights = self.policy.rights_at(principal, at);
         if self.guest(principal).is_some() {
             rights.retain(|right| right.as_str() == rights::READ);
         }

@@ -594,16 +594,15 @@ impl SpacePolicy {
             .values()
             .filter_map(|role| role.statement.expires);
         let grants = self.grants.iter().flat_map(|grant| &grant.statement.grants);
+        // Roles end at their timestamp. A grant includes its last millisecond.
         let mut ends: Vec<_> = roles
-            .chain(grants.map(|grant| grant.expiry))
+            .chain(grants.map(|grant| grant.expiry.saturating_add(DurationMs::from_millis(1))))
             .filter(|end| *end > now)
             .collect();
         ends.sort_unstable();
-        ends.into_iter().find(|end| {
-            // A grant still counts at the instant it ends.
-            let after = end.saturating_add(DurationMs::from_millis(1));
-            !self.holds_at(principal, right, after)
-        })
+        ends.dedup();
+        ends.into_iter()
+            .find(|end| !self.holds_at(principal, right, *end))
     }
 
     pub(crate) fn permitted(&self, principal: PrincipalId, right: &str) -> bool {
