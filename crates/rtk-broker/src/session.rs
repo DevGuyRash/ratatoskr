@@ -627,37 +627,10 @@ impl Sessions {
         J: JournalStore + Clone + 'static,
     {
         let now = shared.now();
-        let verified = verify_credential(shared, &credential, now).await?;
+        let verified =
+            verify_origin(shared, &certificate, &credential, now, origin.is_some()).await?;
         let presented = credential.statement.clone();
         let statement = certificate.statement.clone();
-        if verified.principal_id != statement.principal {
-            return Err(BrokerError::refused(Outcome::NotAdmitted));
-        }
-        if origin.is_none()
-            && shared
-                .federation
-                .as_ref()
-                .is_some_and(|federation| federation.home_of(verified.org).is_some())
-        {
-            return Err(BrokerError::refused(Outcome::NotAdmitted));
-        }
-        // Whoever relays a request proves nothing of the device: the credential alone says whose it
-        // is, and a peer's org says so only of its own people (§18.1).
-        if origin.is_some()
-            && crate::identity::of_another_org(shared, verified.principal_id, verified.org).await?
-        {
-            return Err(BrokerError::refused(Outcome::NotAdmitted));
-        }
-        if origin.is_some() {
-            verified.require_home().map_err(BrokerError::refused)?;
-        }
-        verify_certificate(shared, &certificate, &verified, now, origin.is_some()).await?;
-        if shared
-            .is_revoked(statement.principal, statement.device)
-            .await?
-        {
-            return Err(BrokerError::refused(Outcome::PolicyDenied));
-        }
         let probationary = home_probationary
             || shared
                 .probationary(verified.org, verified.principal_id)
@@ -934,6 +907,52 @@ fn certified_until(
     } else {
         verified.expiry.min(now.saturating_add(RENEWAL_SESSION))
     }
+}
+
+/// A forwarding broker checks the same binding as the final sequencer before
+/// recording any return route. A local socketless device instead uses our KT.
+pub(crate) async fn verify_origin<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    certificate: &Signed<rtk_proto::DeviceCertificate>,
+    credential: &Signed<rtk_proto::PrincipalCredential>,
+    now: Timestamp,
+    remote: bool,
+) -> BrokerResult<rtk_proto::PrincipalCredential>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let verified = verify_credential(shared, credential, now).await?;
+    let statement = &certificate.statement;
+    if verified.principal_id != statement.principal {
+        return Err(BrokerError::refused(Outcome::NotAdmitted));
+    }
+    if !remote
+        && shared
+            .federation
+            .as_ref()
+            .is_some_and(|federation| federation.home_of(verified.org).is_some())
+    {
+        return Err(BrokerError::refused(Outcome::NotAdmitted));
+    }
+    // Whoever relays a request proves nothing of the device: the credential alone says whose it
+    // is, and a peer's org says so only of its own people (§18.1).
+    if remote
+        && crate::identity::of_another_org(shared, verified.principal_id, verified.org).await?
+    {
+        return Err(BrokerError::refused(Outcome::NotAdmitted));
+    }
+    if remote {
+        verified.require_home().map_err(BrokerError::refused)?;
+    }
+    verify_certificate(shared, certificate, &verified, now, remote).await?;
+    if shared
+        .is_revoked(statement.principal, statement.device)
+        .await?
+    {
+        return Err(BrokerError::refused(Outcome::PolicyDenied));
+    }
+    Ok(verified)
 }
 
 /// Verify a credential under the pinned root of its org and a currently certified authority key.

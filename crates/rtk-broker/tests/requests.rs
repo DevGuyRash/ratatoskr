@@ -2484,7 +2484,8 @@ async fn push_apns(env: Env) {
     // Another owner registering and withdrawing the same local device ID
     // must leave the member's real provider registration intact.
     let other = (owner_id.principal, member_id.device);
-    push.register(other, PushPlatform::Apns, device_token.as_bytes()).unwrap();
+    push.register(other, PushPlatform::Apns, device_token.as_bytes())
+        .unwrap();
     push.withdraw(other, PushPlatform::Apns);
     private_file(&path, &[b'x'; 8193]);
     let reader = push.clone();

@@ -5628,6 +5628,17 @@ async fn relay_routes(env: Env) {
         kt: peer_kt([f_org.id]),
         handle_domains: BTreeSet::new(),
     };
+    let alternate_key = FakePeer::key_below(a_site.id());
+    let alternate_cert = ca.issue("other.peers.test");
+    let alternate_pin = Peer {
+        key: alternate_key.verifying_key(),
+        name: "other.peers.test".into(),
+        address: ([127, 0, 0, 1], rtk_testkit::free_port()).into(),
+        orgs: [f_org.id].into(),
+        roots: vec![ca.root()],
+        kt: peer_kt([f_org.id]),
+        handle_domains: BTreeSet::new(),
+    };
     let options = || Start {
         trust: Some(vec![
             env.org.anchor.clone(),
@@ -5640,7 +5651,11 @@ async fn relay_routes(env: Env) {
     a_at_b.orgs.insert(f_org.id);
     a_at_b.kt.extend(peer_kt([f_org.id]));
     let a = a_site
-        .start(&env, vec![b_site.as_peer(&ca), f_at_a], options())
+        .start(
+            &env,
+            vec![b_site.as_peer(&ca), f_at_a, alternate_pin],
+            options(),
+        )
         .await;
     let b = b_site.start(&env, vec![a_at_b], options()).await;
     let mut fake = FakePeer::connect(&a_site, &ca, &cert, key, None).await;
@@ -5681,6 +5696,34 @@ async fn relay_routes(env: Env) {
     .await;
     open_or_refusal::<Accepted>(&response_keeping(&mut fake, 1, &mut deliveries).await[0]).unwrap();
 
+    // A second pinned peer cannot displace F. First present mismatched
+    // records, then a valid origin. Dave's delivery below still goes to F.
+    let mut alternate = FakePeer::connect(&a_site, &ca, &alternate_cert, alternate_key, None).await;
+    wait_peered(&a, alternate.id).await;
+    for (id, expected) in [
+        (61u8, Outcome::NotAdmitted),
+        (62, Outcome::TargetUnavailable),
+    ] {
+        let mut request = forwarded(
+            id.into(),
+            route(alternate.id, id),
+            space,
+            home,
+            &dave,
+            Frame::wrap(7, &read(space)).unwrap(),
+        );
+        if id == 61
+            && let PeerMessage::Request { origin, .. } = &mut request
+        {
+            origin.credential = f_org.identity().credential;
+        }
+        alternate.send(&request).await;
+        assert_eq!(
+            refused(&response(&mut alternate, id.into()).await[0]),
+            expected
+        );
+    }
+    drop(alternate);
     let send = |corr: u64, body: &[u8]| {
         Frame::wrap(corr, &message(&dave, space, 1, &Spec::text(), body)).unwrap()
     };

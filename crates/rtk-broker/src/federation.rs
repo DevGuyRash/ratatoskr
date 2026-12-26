@@ -2710,8 +2710,21 @@ where
     if !federation.speaks_for(from, origin.credential.statement.org) {
         return refused(BrokerError::refused(Outcome::NotAdmitted));
     }
-    if let Err(outcome) = origin.credential.statement.require_home() {
-        return refused(BrokerError::refused(outcome));
+    for authority in &origin.authorities {
+        if let Err(error) = shared.renew_authority(authority.clone()).await {
+            return refused(error);
+        }
+    }
+    if let Err(error) = crate::session::verify_origin(
+        shared,
+        &origin.certificate,
+        &origin.credential,
+        shared.now(),
+        true,
+    )
+    .await
+    {
+        return refused(error);
     }
     // The next broker, and each forwarding broker beyond it, must get a hop to spend.
     if route.hops_left <= 1 {
@@ -2733,7 +2746,13 @@ where
             return refused(BrokerError::refused(Outcome::TargetUnavailable));
         }
         let mut relayed = federation.relayed.lock().unwrap_or_else(|e| e.into_inner());
-        if !relayed.contains_key(&(next, device)) && relayed.len() >= RELAYS {
+        if let Some(current) = relayed.get(&(next, device)) {
+            // Only Ended, disconnect or the ordered retirement of the old
+            // home session may release this return path.
+            if current.from != from || current.home != home {
+                return refused(BrokerError::refused(Outcome::TargetUnavailable));
+            }
+        } else if relayed.len() >= RELAYS {
             return refused(BrokerError::Overloaded {
                 retry_after: DurationMs::from_millis(shared.limits.retry_after_ms),
             });
@@ -2910,8 +2929,10 @@ where
             // Only identical authenticated bindings may cross routes.
             let same = session.caller.certificate == origin.certificate
                 && session.caller.credential == origin.credential;
-            if !same && !existing.peers.contains(&peer)
-                && session.expires > shared.now() && session.closer.reason().is_none()
+            if !same
+                && !existing.peers.contains(&peer)
+                && session.expires > shared.now()
+                && session.closer.reason().is_none()
             {
                 return Err(BrokerError::refused(Outcome::NotAdmitted));
             }
