@@ -2865,3 +2865,30 @@ proptest::proptest! {
         let _ = normalize_handle(&input);
     }
 }
+
+/// §4.5, §8.6. A late reader must judge the deletion by the signed receipt.
+#[test]
+fn burn_cutover_is_at_the_receipt_even_for_an_old_rotation_date() {
+    let stamp = Timestamp::from_millis;
+    let receipt = stamp(500_000);
+    assert!(history::previous_key_may_burn(
+        receipt,
+        stamp(400_000),
+        stamp(450_000)
+    ));
+    assert!(history::previous_key_may_burn(
+        receipt,
+        receipt,
+        stamp(800_000)
+    ));
+    assert!(!history::previous_key_may_burn(
+        receipt,
+        receipt,
+        stamp(800_001)
+    ));
+    assert!(!history::previous_key_may_burn(
+        receipt,
+        stamp(500_001),
+        stamp(500_002)
+    ));
+}

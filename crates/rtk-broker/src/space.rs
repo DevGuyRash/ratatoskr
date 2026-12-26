@@ -5582,7 +5582,12 @@ where
         let lease = self.writable().await?;
         let shared = self.shared.clone();
         let now = self.now();
-        request.verify(&caller.key)?;
+        if crate::identity_admission::Vouched::abroad(&shared, caller.org) {
+            // The authenticated home checked its own journal before forwarding.
+            request.verify(&caller.key)?;
+        } else {
+            crate::identity::check_burn_key(&shared, &caller, &request, now).await?;
+        }
         let target = request.statement.target;
         if request.statement.requester != caller.device || target.space != self.space {
             return Err(BrokerError::refused(Outcome::PolicyDenied));

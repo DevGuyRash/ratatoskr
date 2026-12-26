@@ -2084,7 +2084,7 @@ pub(crate) fn verify_tombstone_with(
     if let rtk_proto::BurnAuthorization::Explicit(request) = &statement.burn_authorization
         && let Some(requester) = roster.get_mut(&request.statement.requester)
         && request.verify(&requester.key).is_err()
-        && let Some(key) = replaced_key(ctx.tx, requester.principal, request, statement.time)?
+        && let Some(key) = replaced_key(ctx, requester.principal, request, statement.time)?
     {
         requester.key = key;
     }
@@ -2292,9 +2292,6 @@ fn missing(
     .into())
 }
 
-/// How long a burn request signed before a key rotation may take to be decided.
-const REPLACED_KEY_GRACE: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(5);
-
 /// The principal and key of `device` as they were at `at`, if it was active then.
 fn device_at(
     ctx: &Ctx<'_>,
@@ -2329,26 +2326,34 @@ fn device_at(
 
 /// The key that `request` verifies with among those its device replaced after it signed it (§4.5).
 fn replaced_key(
-    tx: &Tx<'_>,
+    ctx: &Ctx<'_>,
     principal: PrincipalId,
     request: &Signed<rtk_proto::BurnRequest>,
     at: Timestamp,
 ) -> Result<Option<VerifyingKey>> {
-    let Some(facts) = load(tx, principal)? else {
+    let Some(facts) = load(ctx.tx, principal)? else {
         return Ok(None);
     };
-    Ok(facts
-        .rotations
-        .iter()
-        .map(|record| &record.rotation)
-        .find(|rotation| {
-            rotation.device == request.statement.requester
-                && request.statement.requested_at <= rotation.rotated_at
-                // The burn, too, was decided about then: the old key burns nothing later.
-                && at <= rotation.rotated_at.saturating_add(REPLACED_KEY_GRACE)
-                && request.verify(&rotation.old_key).is_ok()
-        })
-        .map(|rotation| rotation.old_key))
+    let Some(held) = facts.rotations.iter().find(|held| {
+        held.rotation.device == request.statement.requester
+            && request.verify(&held.rotation.old_key).is_ok()
+    }) else {
+        return Ok(None);
+    };
+    let own = crate::identity_journal::is_own(ctx, principal)?;
+    let journal = crate::identity_journal::entries(ctx.tx, principal, own)?;
+    let Some(replaced) = journal.iter().find(|entry| matches!(&entry.event,
+        rtk_identity::IdentityEvent::Record(rtk_identity::IdentityRecord::DeviceSet(DeviceSetChange::KeyRotated{rotation,..})) if rotation == &held.rotation)) else {
+        // A card may already name the next key. Until the receipt arrives
+        // there is no date with which to judge the old one.
+        return Err(rtk_retention::Error::Unverifiable("device key rotation receipt").into());
+    };
+    Ok(rtk_identity::history::previous_key_may_burn(
+        replaced.sequenced_at,
+        request.statement.requested_at,
+        at,
+    )
+    .then_some(held.rotation.old_key))
 }
 
 /// Resolve authenticated historical keys for an already verified proof or the held header

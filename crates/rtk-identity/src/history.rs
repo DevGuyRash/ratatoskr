@@ -1077,3 +1077,13 @@ pub fn first_binding<'a>(
     }
     None
 }
+
+/// §4.5, §8.6. Allow five minutes to decide a request already signed when
+/// the journal replaced the key. The date on the rotation cannot move this cut.
+pub fn previous_key_may_burn(
+    replaced: Timestamp,
+    requested: Timestamp,
+    decided: Timestamp,
+) -> bool {
+    requested <= replaced && decided <= replaced.saturating_add(rtk_types::DurationMs::from_mins(5))
+}

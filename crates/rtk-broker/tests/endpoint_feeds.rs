@@ -15,6 +15,7 @@ use rtk_types::{Generation, MessageRef, Outcome, SecretHandleId, SpaceId};
 
 on_both! {
     burns_and_secret_revocations_are_read_incrementally_from_cursors => incremental;
+    a_burn_crossing_a_key_change_goes_by_the_journal_clock => across_rotation;
 }
 
 fn burn(by: &Identity, space: SpaceId, accepted: &SendAccepted) -> BurnSubmit {
@@ -344,4 +345,63 @@ async fn a_refresh_in_flight_at_removal_cannot_disclose_a_later_burn() {
     member.close().await;
     owner.close().await;
     broker.stop().await;
+}
+
+/// §4.5, §8.6. Both requests were signed before the rotation was sequenced.
+/// Only the one decided within the in-flight allowance may delete anything.
+async fn across_rotation(env: Env) {
+    use rtk_broker::wire::{IdentityReceipt, IdentitySubmit};
+    use rtk_identity::{DeviceKeyRotation, DeviceSetChange, IdentityEvent, IdentityRecord};
+    use rtk_types::DurationMs;
+    let alice_id = env.org.identity();
+    let bob_id = env.org.identity();
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let broker = env
+        .start(Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        })
+        .await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let a = send_text(&mut alice, space, 1, b"first").await;
+    let b = send_text(&mut alice, space, 1, b"second").await;
+    let (first, second) = (burn(&alice_id, space, &a), burn(&alice_id, space, &b));
+    let new =
+        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Device);
+    let rotated_at = alice_id
+        .certificate
+        .statement
+        .issued_at
+        .saturating_add(DurationMs::from_millis(1));
+    let rotation = DeviceKeyRotation::sign(
+        alice_id.device,
+        &alice_id.key,
+        new.verifying_key(),
+        rotated_at,
+    )
+    .unwrap();
+    let change = DeviceSetChange::KeyRotated {
+        principal: alice_id.principal,
+        rotation,
+    };
+    let event = IdentityEvent::Record(IdentityRecord::DeviceSet(change))
+        .to_authority()
+        .unwrap();
+    clock.advance(DurationMs::from_secs(30));
+    let reply = alice
+        .call(&IdentitySubmit {
+            event,
+            authority: None,
+        })
+        .await;
+    let receipt = open_or_refusal::<IdentityReceipt>(&reply).unwrap();
+    assert!(first.request.statement.requested_at <= receipt.receipt.statement.sequenced_at);
+    open_or_refusal::<AuthorityAck>(&alice.call(&first).await).unwrap();
+    clock.advance(DurationMs::from_mins(6));
+    assert_eq!(
+        open_or_refusal::<AuthorityAck>(&alice.call(&second).await).err(),
+        Some(Outcome::PolicyInputStale)
+    );
 }

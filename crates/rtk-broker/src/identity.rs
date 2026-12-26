@@ -1922,3 +1922,42 @@ where
         entry: digest,
     })
 }
+
+/// A session can outlive its device key. Check at its home, also before
+/// forwarding a burn to the broker that sequences the space (§4.5, §8.6).
+pub(crate) async fn check_burn_key<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    caller: &Caller,
+    request: &Signed<rtk_proto::BurnRequest>,
+    now: rtk_types::Timestamp,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    request.verify(&caller.key)?;
+    if request.statement.requester != caller.device {
+        return Err(BrokerError::refused(Outcome::PolicyDenied));
+    }
+    let known = recoveries(shared, caller.principal).await?;
+    let stale = || BrokerError::refused(Outcome::PolicyInputStale);
+    if let Some((position, _)) = known
+        .rotations
+        .iter()
+        .find(|(_, rotation)| rotation.device == caller.device && rotation.old_key == caller.key)
+    {
+        let (_, replaced, _) = known
+            .history
+            .iter()
+            .find(|(p, _, _)| p == position)
+            .ok_or_else(stale)?;
+        if !rtk_identity::history::previous_key_may_burn(
+            *replaced,
+            request.statement.requested_at,
+            now,
+        ) {
+            return Err(stale());
+        }
+    }
+    Ok(())
+}
