@@ -14,6 +14,30 @@ pub(super) struct ExtensionLookup {
     pub destination: [u8; 32],
     pub retention: DurationMs,
     pub shown: Option<Resolution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<Replay>,
+}
+
+// The control may outlive the request. Losing the request's effect key
+// must also make the saved body unreadable.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Replay {
+    pub source: RequestId,
+    pub remaining: u32,
+    pub nonce: [u8; 12],
+    #[serde(with = "serde_bytes")]
+    pub ciphertext: Vec<u8>,
+}
+
+pub(super) fn replay_key(key: &EffectKey, effect: EffectId) -> Result<rtk_crypto::AeadKey> {
+    let mut bytes = Zeroizing::new([0; 32]);
+    rtk_crypto::hkdf_sha256(
+        effect.as_bytes(),
+        key.expose_secret(),
+        b"rtk-sdk.extension-replay/1",
+        bytes.as_mut(),
+    )?;
+    Ok(rtk_crypto::AeadKey::from_bytes(bytes))
 }
 
 impl ExtensionLookup {
@@ -23,6 +47,7 @@ impl ExtensionLookup {
             retention,
             destination,
             shown: None,
+            replay: None,
         }
     }
 
@@ -55,7 +80,15 @@ pub(crate) fn receive_extension_target(
     executor: DeviceId,
     bytes: &[u8],
 ) -> Result<()> {
-    if let Ok((attempt, target)) = rtk_codec::from_slice::<(AttemptId, [u8; 32])>(bytes) {
+    if let Ok((attempt, target, replay)) =
+        rtk_codec::from_slice::<(AttemptId, [u8; 32], Option<Replay>)>(bytes)
+    {
+        let key = target_key(space, executor, attempt);
+        ctx.tx.put(EXTENSION_TARGET_CONTROL, &key, &target)?;
+        if let Some(replay) = replay {
+            ctx.tx.put("extension-replay", &key, &replay)?;
+        }
+    } else if let Ok((attempt, target)) = rtk_codec::from_slice::<(AttemptId, [u8; 32])>(bytes) {
         ctx.tx.put(
             EXTENSION_TARGET_CONTROL,
             &target_key(space, executor, attempt),
@@ -179,7 +212,7 @@ impl EffectRunner {
     }
 
     /// The caller holds the effect's lock.
-    async fn question(
+    pub(super) async fn question(
         &self,
         client: &BrokerClient,
         space: SpaceId,
@@ -337,6 +370,40 @@ impl EffectRunner {
 }
 
 impl EffectRunner {
+    /// Read the original adapter input only for a still-open question. The
+    /// runner checks its commitment again before admitting a new attempt.
+    pub async fn extension_replay(
+        &self,
+        client: &BrokerClient,
+        asked: &EffectPermit,
+    ) -> Result<Option<(Zeroizing<Vec<u8>>, RequestId, u32)>> {
+        let (space, request) = (asked.space, asked.request);
+        let _guard = self.lock(space, request).await;
+        let Some((current, None)) = self.question(client, space, request).await? else {
+            return Ok(None);
+        };
+        if current.attempt != asked.attempt || current.ext_key != asked.ext_key {
+            return Ok(None);
+        }
+        let log = self.log(space, request).await?;
+        let Some(contract) = log.extension else {
+            return Ok(None);
+        };
+        let Some(replay) = contract.replay else {
+            return Ok(None);
+        };
+        let key = self.effect_key(space, request).await?;
+        Ok(Some((
+            replay_key(&key, log.effect)?.open(
+                &rtk_crypto::AeadNonce(replay.nonce),
+                &contract.destination,
+                &replay.ciphertext,
+            )?,
+            replay.source,
+            replay.remaining,
+        )))
+    }
+
     /// Resume the latest E2 question under a live claim (§10.4). The executor
     /// that replaces a dead one can ask, but never inherits its authority to POST.
     /// A complete journal answer goes straight to the pending result pass and
@@ -414,7 +481,15 @@ impl EffectRunner {
         else {
             return Ok(None);
         };
-        let contract = ExtensionLookup::new(prefix, retention, destination);
+        let mut contract = ExtensionLookup::new(prefix, retention, destination);
+        let executor = record.statement.executor;
+        contract.replay = self
+            .endpoint
+            .run(move |ctx| {
+                ctx.tx
+                    .get("extension-replay", &target_key(space, executor, attempt))
+            })
+            .await?;
         let key = self.effect_key(space, request).await?;
         let args = self.args(space, request).await?;
         let expected = rtk_crypto::args_commitment(

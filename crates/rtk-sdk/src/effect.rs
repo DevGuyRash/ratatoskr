@@ -213,6 +213,10 @@ pub trait ExternalSystem: Send + Sync {
     fn extension_lookup(&self) -> Option<&str> {
         None
     }
+    /// Exact E2 input, authorizing request and prepaid sends including this one.
+    fn extension_replay(&self) -> Option<(&[u8], RequestId, u32)> {
+        None
+    }
     /// Whether what a call returns is for its caller alone, as what a credential reads is (§7.11
     /// steps 7-8). The response then stays in this device's attempt log, where the same request
     /// reads it again. The space is told how the call ended and nothing derived from the response:
@@ -1182,7 +1186,18 @@ impl EffectRunner {
         // state off each caller's poll stack instead of requiring a larger runtime stack.
         // Retention has its own explicit/daemon owner. Cleanup failure after an acknowledged
         // external call must not replace that effect's durable outcome with an unrelated error.
-        Box::pin(self.execute(client, space, request, system)).await
+        Box::pin(self.execute(client, space, request, system, None)).await
+    }
+
+    /// Continue only the question just looked up, never a later decision or
+    /// another invocation. Keep the lock through the new journal reservation.
+    pub async fn resume_extension<S: ExternalSystem>(
+        &self,
+        client: &BrokerClient,
+        asked: &EffectPermit,
+        system: &S,
+    ) -> Result<EffectOutcome> {
+        Box::pin(self.execute(client, asked.space, asked.request, system, Some(asked))).await
     }
 
     async fn execute<S: ExternalSystem>(
@@ -1191,8 +1206,29 @@ impl EffectRunner {
         space: SpaceId,
         request: RequestId,
         system: &S,
+        resume: Option<&EffectPermit>,
     ) -> Result<EffectOutcome> {
         let _guard = self.lock(space, request).await;
+        if let Some(asked) = resume {
+            let Some((current, None)) = self.question(client, space, request).await? else {
+                return Err(Outcome::Fenced.into());
+            };
+            let Some((_, source, sends)) = system.extension_replay() else {
+                return Err(Outcome::PolicyDenied.into());
+            };
+            let saved = self
+                .log(space, request)
+                .await?
+                .extension
+                .and_then(|c| c.replay);
+            if current.attempt != asked.attempt
+                || current.ext_key != asked.ext_key
+                || sends == 0
+                || !saved.is_some_and(|r| r.source == source && r.remaining == sends)
+            {
+                return Err(Outcome::Fenced.into());
+            }
+        }
         if self.endpoint.broker_regressed()
             || self
                 .endpoint
@@ -1271,25 +1307,51 @@ impl EffectRunner {
         }
         let mut machine = self.machine(&log, classification).await?;
         let effect_key = self.effect_key(space, request).await?;
-        // A replacement knows the signed lookup service but cannot reconstruct
-        // the guest's URL. Bind it by a keyed identifier, never publish the URL.
-        let extension = system
-            .extension_lookup()
-            .map(|prefix| -> Result<_> {
-                let target = rtk_crypto::args_commitment(
+        // Bind the exact guest input and its prepaid allowance, including for
+        // re-invocations. A replacement cannot substitute a different body.
+        let extension = if let Some(prefix) = system.extension_lookup() {
+            let replay = system.extension_replay();
+            let destination = match replay {
+                Some((input, ..)) => rtk_crypto::args_commitment(
+                    &effect_key,
+                    "extension.replay",
+                    input,
+                    system.target(),
+                    &log.effect,
+                )?,
+                None => rtk_crypto::args_commitment(
                     &effect_key,
                     "extension.target",
                     &(),
                     system.target(),
                     &log.effect,
-                )?;
-                Ok(settlement::ExtensionLookup::new(
-                    prefix,
-                    system.declaration().external_retention,
-                    target,
-                ))
-            })
-            .transpose()?;
+                )?,
+            };
+            let mut contract = settlement::ExtensionLookup::new(
+                prefix,
+                system.declaration().external_retention,
+                destination,
+            );
+            if let Some((input, source, sends)) = replay {
+                let nonce = self
+                    .endpoint
+                    .run(|ctx| Ok(rtk_crypto::AeadNonce::random(ctx.rng)))
+                    .await?;
+                contract.replay = Some(settlement::Replay {
+                    nonce: nonce.0,
+                    source,
+                    remaining: sends,
+                    ciphertext: settlement::replay_key(&effect_key, log.effect)?.seal(
+                        &nonce,
+                        &destination,
+                        input,
+                    )?,
+                });
+            }
+            Some(contract)
+        } else {
+            None
+        };
         let target = extension
             .as_ref()
             .map_or_else(|| system.target().to_owned(), |contract| contract.target());
@@ -2931,6 +2993,29 @@ impl<S: ExternalSystem> Run<'_, S> {
     ) -> Result<RunStep> {
         let space = log.space;
         let request = log.request;
+        // Reserve before PB1. A later holder cannot prove that a journaled
+        // attempt never left. A fresh invocation has its own prepaid budget.
+        if let Some(contract) = &mut self.extension
+            && let Some(replay) = &mut contract.replay
+        {
+            let Some(left) = replay.remaining.checked_sub(1) else {
+                return Ok(std::ops::ControlFlow::Break(EffectOutcome::unknown(false)));
+            };
+            replay.remaining = left;
+            let now = self.runner.endpoint.now();
+            if self
+                .runner
+                .attempt_copies(log.effect, true)
+                .await?
+                .iter()
+                .any(|r| {
+                    now < r.statement.time
+                        || now.saturating_since(r.statement.time) >= contract.retention
+                })
+            {
+                return Ok(std::ops::ControlFlow::Break(EffectOutcome::unknown(false)));
+            }
+        }
         // Stale authority (or a restore not yet resynchronized) starts no new E2/E3 attempt.
         let held = self.held.clone();
         let approvals = self
@@ -3152,7 +3237,7 @@ impl<S: ExternalSystem> Run<'_, S> {
                 log.thread,
                 Payload::Control(ControlPayload::Domain {
                     name: EXTENSION_TARGET_CONTROL.into(),
-                    body: rtk_codec::to_vec(&(attempt, contract.destination))?,
+                    body: rtk_codec::to_vec(&(attempt, contract.destination, &contract.replay))?,
                 }),
             );
             copy.audience = self.held.audience();

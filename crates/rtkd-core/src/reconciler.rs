@@ -5,7 +5,7 @@
 //! nobody shows stays in the reconciliation inbox, for a person or a named reconciler
 //! (`rtk reconcile`).
 //!
-//! It never makes the call again. An answer that shows nothing for certain, such as "not found"
+//! Only an extension E2 call can continue under its original allowance. An answer that shows nothing for certain, such as "not found"
 //! from a shortener that may still be working on the request, settles nothing.
 use crate::{
     Error, Result,
@@ -275,18 +275,8 @@ async fn extension_calls(
             else {
                 return Ok(Pass::Open);
             };
-            // A crash at PB2 cannot have left a call in flight, but only
-            // this executor knows that, and only for its own one attempt.
-            let never_started = effect.executor == Some(endpoint.device())
-                && effect.attempt == Some(permit.attempt)
-                && effect.call_started == Some(false)
-                && runner
-                    .known_attempts(effect.space, effect.request)
-                    .await
-                    .map_err(domain)?
-                    == [permit.attempt];
             let Some(shown) = extensions
-                .looked_up(operation, &permit, never_started)
+                .looked_up(operation, &permit, endpoint.endpoint(), &client)
                 .await
             else {
                 return Ok(Pass::Unanswered);

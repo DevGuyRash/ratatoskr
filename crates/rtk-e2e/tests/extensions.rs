@@ -3205,7 +3205,7 @@ async fn an_e2_effect_interrupted_after_its_outcome_only_needs_the_result() {
 
 /// PB2 is after the journal acknowledgement and before the one-call permit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_e2_effect_interrupted_before_start_is_absent_on_lookup() {
+async fn an_e2_effect_interrupted_before_start_continues_after_lookup() {
     let mut k = Keyed::start(KEEPS_KEYS, None, Budgets::default()).await;
     k.e.daemon
         .restart_with_failpoints("executor.pb2=error")
@@ -3220,13 +3220,43 @@ async fn an_e2_effect_interrupted_before_start_is_absent_on_lookup() {
     assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
     k.result(
         request,
-        rtk_proto::ResultStatus::Failed(Outcome::Failed),
-        &[],
+        rtk_proto::ResultStatus::Completed,
+        br#"{"outcome":1}"#,
     )
     .await;
     assert!(k.fake.counts().lookups > 0);
-    assert_eq!(k.fake.counts().requests, 0);
+    assert_eq!(k.fake.counts().requests, 1);
     assert!(k.unknown().await.effects.is_empty());
+}
+
+/// A crash after a transient failure spends the first permit even if
+/// the guest never saw a response. Only one more POST is prepaid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interrupted_e2_resumes_the_original_post_under_the_same_key() {
+    let mut k = Keyed::start(KEEPS_KEYS, None, Budgets::default()).await;
+    k.e.daemon
+        .restart_with_failpoints("executor.pb3=error")
+        .await;
+    assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
+    k.fake.queue(rtk_testkit::Disposition::FailBefore(503));
+    let (request, grants) = k.e.network_call(&k.installation, &k.origin, 10).await;
+    assert!(matches!(
+        k.e.invoke(request, grants).await,
+        Reply::Reported { .. }
+    ));
+    k.e.daemon.restart().await;
+    assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
+    k.result(
+        request,
+        rtk_proto::ResultStatus::Completed,
+        br#"{"outcome":1}"#,
+    )
+    .await;
+    assert_redrive(&k.fake.requests());
+    assert_eq!(
+        (k.fake.counts().requests, k.fake.counts().performed),
+        (2, 1)
+    );
 }
 
 /// A missing key alone permits a same-key retry inside the invocation. A final

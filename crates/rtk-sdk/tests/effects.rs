@@ -4745,6 +4745,11 @@ async fn a_replacement_finishes_an_extension_for_an_offline_requester() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_continues_the_interrupted_extension_with_its_remaining_send() {
+    extension_handover(End::Resume).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_different_device_delivers_after_the_settler_is_lost_and_returns() {
     extension_handover(End::Settled).await;
 }
@@ -4796,6 +4801,7 @@ async fn second_holder_with_the_answer_finishes_after_the_third_disappears() {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum End {
+    Resume,
     Interrupted,
     Settled,
     Outage,
@@ -4818,7 +4824,8 @@ async fn extension_handover(end: End) {
     let expected = match end {
         End::Refused | End::NotSent | End::NotDone => ResultStatus::Failed(Outcome::Failed),
         End::Abandoned => ResultStatus::Failed(Outcome::OutcomeUnknown { reason: None }),
-        End::Interrupted
+        End::Resume
+        | End::Interrupted
         | End::Settled
         | End::Outage
         | End::Returning
@@ -4847,6 +4854,13 @@ async fn extension_handover(end: End) {
         }
         fn extension_lookup(&self) -> Option<&str> {
             Some(&self.1)
+        }
+        fn extension_replay(&self) -> Option<(&[u8], RequestId, u32)> {
+            Some((
+                b"one authorized call",
+                RequestId::from_bytes([7; 16]),
+                if self.2 == End::Resume { 1 } else { 2 },
+            ))
         }
         async fn call(
             &self,
@@ -4911,7 +4925,11 @@ async fn extension_handover(end: End) {
     let system = Extension(
         HttpSystem::new(network, Limits::default(), e2_target(&fake)),
         prefix.clone(),
-        end,
+        if end == End::Resume {
+            End::Interrupted
+        } else {
+            end
+        },
     );
     let bob = EffectRunner::new(t.bob.endpoint.clone());
     bob.claim(&t.b, space, request, Generation(1))
@@ -4919,7 +4937,7 @@ async fn extension_handover(end: End) {
         .unwrap();
     if end == End::Refused {
         fake.queue(Disposition::FailBefore(422));
-    } else if matches!(end, End::NotDone | End::Abandoned) {
+    } else if matches!(end, End::Resume | End::NotDone | End::Abandoned) {
         fake.queue(Disposition::FailBefore(503));
     }
     let boundary = if pb4 { "executor.pb4" } else { "executor.pb3" };
@@ -5012,7 +5030,7 @@ async fn extension_handover(end: End) {
     );
     t.clock.advance(DurationMs::from_mins(11));
     t.carol.endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
-    if end != End::Interrupted {
+    if !matches!(end, End::Interrupted | End::Resume) {
         t.c.synchronize_evidence(space).await.unwrap();
         assert!(
             t.carol
@@ -5046,6 +5064,29 @@ async fn extension_handover(end: End) {
         .open_extension_question(&t.c, space, request, &prefix, retention)
         .await
         .unwrap();
+    if end == End::Resume {
+        let permit = question.unwrap();
+        let saved = replacement
+            .extension_replay(&t.c, &permit)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.2, 1);
+        let mut system = system;
+        system.2 = End::Resume;
+        let result = replacement
+            .resume_extension(&t.c, &permit, &system)
+            .await
+            .unwrap();
+        assert!(matches!(result, EffectOutcome::Done { .. }));
+        assert_eq!((fake.counts().requests, fake.counts().performed), (2, 1));
+        use rtk_testkit::ExternalRequest::{Lookup, Send};
+        assert!(
+            matches!(fake.requests().as_slice(), [Send(Some(first)), Lookup(key), Send(Some(next))] if first == key && key == next)
+        );
+        t.c.close().await;
+        return;
+    }
     if original_returns {
         // Carol disappears after acquiring generation two, before the GET.
         assert!(question.is_some());
@@ -5055,6 +5096,15 @@ async fn extension_handover(end: End) {
             End::Interrupted | End::Settled | End::Outage | End::SecondReturns
         ) {
             let permit = question.unwrap();
+            if end == End::Interrupted {
+                let saved = replacement
+                    .extension_replay(&t.c, &permit)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(saved.0.as_slice(), b"one authorized call");
+                assert_eq!(saved.2, 1);
+            }
             assert_eq!(permit.executor, t.bob.device);
             let rtk_sdk::LookupAnswer::Found(response) = system.lookup(&permit).await else {
                 panic!("the original key finds the charge")

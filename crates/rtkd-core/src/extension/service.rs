@@ -1509,9 +1509,10 @@ impl Extensions {
         &self,
         operation: &rtk_wasm::OperationDescriptor,
         permit: &rtk_sdk::EffectPermit,
-        never_started: bool,
+        endpoint: &Endpoint,
+        client: &BrokerClient,
     ) -> Option<rtk_sdk::Shown> {
-        looked_up(&self.network, operation, permit, never_started).await
+        looked_up(&self.network, operation, permit, endpoint, client).await
     }
 
     /// Stop every instance and retire what it declared. A declaration that cannot be retired
