@@ -295,6 +295,12 @@ fn conclude(parts: &[Part], results: &std::path::Path, failures: Vec<String>) ->
             .collect::<Vec<_>>()
             .join("\n")
     });
+    let agents = format!(
+        "workspace-tests;{}-{}",
+        std::env::consts::ARCH,
+        std::env::consts::OS
+    );
+    evidence::reach::publish(results, &agents, judged.is_ok())?;
     let mut binaries = Vec::new();
     for program in package::programs() {
         let binary = results.join("binaries").join(program.file_name());

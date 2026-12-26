@@ -431,3 +431,88 @@ fn a_named_group_is_bound_to_the_completed_test_and_backend_skips_block_publicat
     .unwrap();
     assert!(published().is_empty());
 }
+
+#[test]
+fn reach_publication_requires_a_complete_class_in_one_run() {
+    use xtask::ci::{Features, Outcome, Program, Record};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let programs = root.join("programs");
+    std::fs::create_dir(&programs).unwrap();
+    let fixture = |package: &str, name: &str, cases: &[&str]| {
+        let program = Program {
+            package: package.into(),
+            kind: "test".into(),
+            name: name.into(),
+            features: Features::Workspace,
+        };
+        let id = program.id();
+        let log = cases
+            .iter()
+            .map(|case| format!("test {case} ... ok\n"))
+            .collect::<String>();
+        std::fs::write(programs.join(format!("{id}.log")), log).unwrap();
+        std::fs::write(
+            programs.join(format!("{id}.sha256")),
+            xtask::supply::digest(id.as_bytes()),
+        )
+        .unwrap();
+        std::fs::write(
+            programs.join(format!("{id}.json")),
+            serde_json::to_vec(&Record {
+                program,
+                outcome: Outcome::Passed,
+                seconds: 1,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    };
+    let publish = || {
+        evidence::reach::publish(root, "fixture", true).unwrap();
+        serde_json::from_slice::<serde_json::Value>(
+            &std::fs::read(root.join("tested-agents.json")).unwrap(),
+        )
+        .unwrap()
+    };
+    let paste = "rtk_paste_prints_a_url_that_opens_once_and_a_passphrase_makes_it_l2";
+    fixture("rtk-e2e", "links", &[paste]);
+    fixture(
+        "rtk-e2e",
+        "gateway",
+        &[
+            "an_operator_brings_a_gateway_into_service_and_takes_it_out_again",
+            "a_header_only_client_leaves_a_message_in_a_drop_box_of_the_gateway",
+        ],
+    );
+    fixture("rtk-gateway", "process", &["standalone_gateway::sqlite"]);
+    assert_eq!(publish()["tested"], serde_json::json!({}));
+    fixture(
+        "rtk-e2e",
+        "links",
+        &[
+            paste,
+            "rtk_link_create_makes_a_drop_box_whose_deposits_the_daemon_screens",
+        ],
+    );
+    let report = publish();
+    assert!(report["tested"]["reach.r0"].is_string());
+    assert!(report["tested"]["reach.r2"].is_string());
+    assert!(report["tested"]["reach.r1"].is_null());
+    fixture(
+        "rtk-gateway",
+        "process",
+        &["standalone_gateway_with_handle::sqlite"],
+    );
+    let report = publish();
+    assert_eq!(report["tested"].as_object().unwrap().len(), 3);
+    assert_eq!(report["tested"]["reach.r1"], "scripted curl");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("agents-evidence.json")).unwrap()).unwrap();
+    assert_eq!(manifest["manifest"]["build_hash"], report["build_hash"]);
+    assert_eq!(manifest["manifest"]["results"].as_array().unwrap().len(), 3);
+    evidence::reach::publish(root, "fixture", false).unwrap();
+    let failed: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("tested-agents.json")).unwrap()).unwrap();
+    assert_eq!(failed["tested"], serde_json::json!({}));
+}

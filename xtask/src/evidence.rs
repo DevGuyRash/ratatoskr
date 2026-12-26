@@ -1,5 +1,6 @@
 //! PRD §21.4/§23.2: publish actual capability-bound results for exact artifact/configuration
 //! pairs. Ordinary test success never grants runtime-fault, interoperability or review status.
+pub mod reach;
 use rtk_crypto::{KeyClass, SigningKey, StatementClass};
 use rtk_labels::evidence::{EvidenceKind, EvidenceManifest, ResultRecord, RunOutcome};
 use serde::Serialize;
@@ -419,6 +420,22 @@ fn write_test_result(
         .join("capability-runs")
         .join(format!("{hash_text}-{config_text}"));
     std::fs::create_dir_all(&scope).map_err(|e| e.to_string())?;
+    let bytes = test_result(hash, configuration, case, target, outcome)?;
+    // Rust module paths contain colons, which cannot name a file on Windows.
+    let result_hash = rtk_crypto::sha256(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    std::fs::write(scope.join(format!("{result_hash}.rce")), bytes).map_err(|e| e.to_string())
+}
+
+fn test_result(
+    hash: [u8; 32],
+    configuration: &str,
+    case: &str,
+    target: &str,
+    outcome: RunOutcome,
+) -> Result<Vec<u8>, String> {
     let completed_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| e.to_string())?
@@ -442,11 +459,5 @@ fn write_test_result(
         kind: EvidenceKind::Implementation,
         outcome,
     };
-    let bytes = rtk_codec::to_vec(&run).map_err(|e| e.to_string())?;
-    // Rust module paths contain colons, which cannot name a file on Windows.
-    let result_hash = rtk_crypto::sha256(&bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
-    std::fs::write(scope.join(format!("{result_hash}.rce")), bytes).map_err(|e| e.to_string())
+    rtk_codec::to_vec(&run).map_err(|e| e.to_string())
 }
