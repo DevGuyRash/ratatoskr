@@ -120,6 +120,14 @@ impl Statement for ProjectionEnd {
 }
 
 impl ProjectionEnd {
+    /// The ordered ciphertext hashes of the separately keyed destination blobs.
+    pub fn files(salt: [u8; 16], hashes: &[[u8; 32]]) -> Result<[u8; 32], ProtoError> {
+        if hashes.len() > 64 {
+            return Err(ProtoError::Invalid("projection files"));
+        }
+        tagged_digest("ratatoskr.projection-files", &(salt, hashes))
+    }
+
     pub fn selection(salt: [u8; 16], sources: &[MessageRef]) -> Result<[u8; 32], ProtoError> {
         if sources.is_empty()
             || sources.len() > 64

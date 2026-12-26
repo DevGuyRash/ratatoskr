@@ -206,6 +206,7 @@ pub enum StateChange {
     FollowBurn {
         salt: [u8; 16],
         grant: [u8; 32],
+        files: [u8; 32],
     },
     /// Requester's salted commitment to its sealed acceptance appointment (§6.5).
     Appoint([u8; 32]),

@@ -3676,6 +3676,53 @@ where
             }
             Ok(vec![Frame::wrap(0, &wire::ProjectionStatus { end })?])
         }
+        wire::ops::REMOVE_PROJECTION_FILES => {
+            let files: wire::RemoveProjectionFiles = frame.open()?;
+            let header = &files.header.statement;
+            let space = header.space;
+            member_of(shared, &caller, space).await?;
+            let Some(rtk_proto::StateChange::FollowBurn {
+                salt,
+                files: commitment,
+                ..
+            }) = header.claimed_state_change
+            else {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            };
+            let bytes = shared
+                .journals
+                .authority_state(
+                    rtk_proto::Scope::Space(space),
+                    crate::journal::burn_key(files.seq),
+                )
+                .await?
+                .ok_or_else(BrokerError::not_found)?;
+            let notice: rtk_proto::BurnNotice = decode(&bytes)?;
+            if header.kind != rtk_types::Kind::External
+                || notice.space != space
+                || notice.seq != files.seq
+                || notice.header_digest != files.header.digest()?
+                || notice.trigger_class == rtk_proto::BurnTriggerClass::PerPrincipal
+                || rtk_proto::ProjectionEnd::files(salt, &files.hashes)? != commitment
+            {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+            for hash in files.hashes {
+                if shared.blobs.owner_of(space, &hash).await? == Some(header.sender_device)
+                    && let Err(error) = shared.blobs.delete(space, &hash).await
+                    && error.outcome() != Outcome::NotFound
+                {
+                    return Err(error);
+                }
+            }
+            Ok(vec![Frame::wrap(
+                0,
+                &wire::Accepted {
+                    seq: None,
+                    data: None,
+                },
+            )?])
+        }
         wire::ops::PROJECTION_BURN => {
             let burn: wire::ProjectionBurn = frame.open()?;
             let ack = ask_session(session, retry, handle(shared, burn.target.space), |reply| {
@@ -4478,6 +4525,14 @@ pub(crate) fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
                 .ok()?
                 .sources
                 .first()?
+                .space
+        }
+        (AUTHORITY_CAP, wire::ops::REMOVE_PROJECTION_FILES) => {
+            frame
+                .open::<wire::RemoveProjectionFiles>()
+                .ok()?
+                .header
+                .statement
                 .space
         }
         (AUTHORITY_CAP, wire::ops::PROJECTION_BURN) => {

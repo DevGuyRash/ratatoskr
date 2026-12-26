@@ -104,6 +104,7 @@ pub mod ops {
     /// [`BurnSubmit`](super::BurnSubmit).
     pub const BURN: &str = "authority.burn";
     pub const CHECK_PROJECTION: &str = "authority.check-projection";
+    pub const REMOVE_PROJECTION_FILES: &str = "authority.remove-projection-files";
     pub const PROJECTION_BURN: &str = "authority.projection-burn";
     /// [`RevokeSubmit`](super::RevokeSubmit).
     pub const REVOKE: &str = "authority.revoke";
@@ -817,6 +818,14 @@ pub struct ProjectionStatus {
 pub struct ProjectionBurn {
     pub target: MessageRef,
     pub end: Signed<rtk_proto::ProjectionEnd>,
+}
+
+/// The actual burned header and the opening of its signed file selection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveProjectionFiles {
+    pub header: SignedHeader,
+    pub seq: Seq,
+    pub hashes: Vec<[u8; 32]>,
 }
 
 /// An explicit burn by a holder of `burn` (§8.4): the signed request names the message.
@@ -1644,6 +1653,11 @@ frame_body!(
     "authority.projection-status"
 );
 frame_body!(ProjectionBurn, AUTHORITY_CAP, ops::PROJECTION_BURN);
+frame_body!(
+    RemoveProjectionFiles,
+    AUTHORITY_CAP,
+    ops::REMOVE_PROJECTION_FILES
+);
 frame_body!(IdentitySubmit, AUTHORITY_CAP, ops::IDENTITY_SUBMIT);
 frame_body!(IdentityReceipt, AUTHORITY_CAP, ops::IDENTITY_RECEIPT);
 frame_body!(IdentityLogRead, AUTHORITY_CAP, ops::IDENTITY_LOG);

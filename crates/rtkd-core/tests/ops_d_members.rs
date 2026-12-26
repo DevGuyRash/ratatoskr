@@ -1790,6 +1790,22 @@ async fn transparent_copy(moderator: bool, reader: bool) {
             }),
         );
         compose.derivative_policy.cross_post = rtk_proto::DerivativeValue::Allow;
+        if reader && source == sealed {
+            compose.attachments.push(
+                team.alice
+                    .endpoint
+                    .prepare_attachment(
+                        source,
+                        std::io::Cursor::new(b"projected file".to_vec()),
+                        "copy.txt".into(),
+                        "text/plain".into(),
+                        1024,
+                        team.a.as_ref(),
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
         let id = team.alice.endpoint.send(compose).await.unwrap();
         let seq = team.a.wait_accepted(id, WAIT).await.unwrap();
         let message = team.alice.endpoint.sent_ref(id).await.unwrap();
@@ -1930,6 +1946,11 @@ async fn transparent_copy(moderator: bool, reader: bool) {
     let Payload::External(public) = &body.payload else {
         panic!("a copy: {body:?}");
     };
+    let file = body.attachments.first().map(|a| a.sealed.ciphertext_hash);
+    if reader {
+        use rtk_sdk::BlobTransport;
+        assert!(team.b.get(forum, file.unwrap(), 0).await.is_ok());
+    }
     let shown = rtk_codec::to_vec(public).unwrap();
     let names = |id: &str| shown.windows(id.len()).any(|part| part == id.as_bytes());
     assert!(!names(&source.to_string()));
@@ -1965,11 +1986,8 @@ async fn transparent_copy(moderator: bool, reader: bool) {
     let told = notes().await;
     assert_eq!(told.len(), 1);
     assert!(told[0].seq > copy.seq, "there is no note before the copy");
-    if moderator {
+    if moderator && !reader {
         for destination in [source, forum] {
-            if reader && destination == forum {
-                continue;
-            }
             let mut rights = team
                 .alice
                 .endpoint
@@ -2040,25 +2058,44 @@ async fn transparent_copy(moderator: bool, reader: bool) {
             .await
             .unwrap();
     };
-    if moderator {
-        team.a.stop().await.unwrap();
-        if reader {
-            use rtk_types::HasOutcome;
-            assert_eq!(
-                team.bob
-                    .endpoint
-                    .request_burn(copy)
-                    .await
-                    .unwrap_err()
-                    .outcome(),
-                Outcome::PolicyDenied
-            );
+    if reader {
+        use rtk_types::HasOutcome;
+        assert_eq!(
             team.bob
                 .endpoint
-                .burn_local(input.sources[0])
+                .request_burn(copy)
                 .await
-                .unwrap();
-        }
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyDenied
+        );
+        // The destination reader has no subscription at the source when it burns.
+        let owner = &team.alice.endpoint;
+        let removal = owner
+            .queue_native_removal(source, team.bob.device)
+            .await
+            .unwrap();
+        team.a.flush();
+        owner.commit_native_change(&team.a, removal).await.unwrap();
+        eventually(owner, || async {
+            !owner
+                .space_info(source)
+                .await
+                .unwrap()
+                .devices
+                .contains(&team.bob.device)
+        })
+        .await;
+        owner.burn_own_copy(input.sources[0]).await.unwrap();
+        assert_eq!(team.b.burn_copies().await.unwrap(), 0);
+        assert!(team.bob.endpoint.body(copy).await.is_ok());
+        team.a
+            .burn(owner.request_burn(input.sources[0]).await.unwrap())
+            .await
+            .unwrap();
+        team.a.stop().await.unwrap();
+    } else if moderator {
+        team.a.stop().await.unwrap();
         assert_eq!(team.b.burn_copies().await.unwrap(), 0);
         assert!(
             team.bob
@@ -2088,28 +2125,43 @@ async fn transparent_copy(moderator: bool, reader: bool) {
     // The copy's broker is asked as well: it would go on showing the words, and members who are
     // not in the source's space would keep them.
     let relay = if moderator { &team.b } else { &team.a };
-    eventually(&team.bob.endpoint, || async {
-        !team
-            .bob
-            .endpoint
-            .message_tombstones(input.sources[0])
-            .await
-            .unwrap()
-            .is_empty()
-    })
-    .await;
-    if !moderator {
-        assert_eq!(relay.burn_copies().await.unwrap(), 0);
-        for endpoint in [&team.alice.endpoint, &team.bob.endpoint] {
-            assert!(endpoint.body(copy).await.is_err());
-            assert_eq!(
-                endpoint.erasure(copy).await.unwrap(),
-                rtk_sdk::Erasure::Held
-            );
+    if reader {
+        eventually(&team.bob.endpoint, || async {
+            relay.burn_copies().await.unwrap() == 1
+        })
+        .await;
+        assert!(
+            team.bob
+                .endpoint
+                .message_tombstones(input.sources[0])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    } else {
+        eventually(&team.bob.endpoint, || async {
+            !team
+                .bob
+                .endpoint
+                .message_tombstones(input.sources[0])
+                .await
+                .unwrap()
+                .is_empty()
+        })
+        .await;
+        if !moderator {
+            assert_eq!(relay.burn_copies().await.unwrap(), 0);
+            for endpoint in [&team.alice.endpoint, &team.bob.endpoint] {
+                assert!(endpoint.body(copy).await.is_err());
+                assert_eq!(
+                    endpoint.erasure(copy).await.unwrap(),
+                    rtk_sdk::Erasure::Held
+                );
+            }
+            floor(DurationMs::ZERO).await;
         }
-        floor(DurationMs::ZERO).await;
+        assert_eq!(relay.burn_copies().await.unwrap(), 1);
     }
-    assert_eq!(relay.burn_copies().await.unwrap(), 1);
     assert_eq!(relay.burn_copies().await.unwrap(), 0);
     let signer = if moderator {
         team.bob.device
@@ -2127,6 +2179,17 @@ async fn transparent_copy(moderator: bool, reader: bool) {
     .await;
     let proofs = endpoint.message_tombstones(copy).await.unwrap();
     if reader {
+        use rtk_sdk::BlobTransport;
+        use rtk_types::HasOutcome;
+        team.b.burn_copies().await.unwrap();
+        assert_eq!(
+            team.b
+                .get(forum, file.unwrap(), 0)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::NotFound
+        );
         let proof = &proofs[0].statement;
         let rtk_proto::BurnAuthorization::Projection(end) = &proof.burn_authorization else {
             panic!("expected a scoped projection burn")

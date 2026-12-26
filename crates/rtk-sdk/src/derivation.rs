@@ -33,7 +33,9 @@ const CONSENT_QUEUED: &str = "derivative-consent-queued";
 const EXPORTED: &str = "derived-effect";
 const SOURCE: &str = "derived-source";
 const COPIES: &str = "derived-copies";
-/// Destination copies awaiting a signed burn by this device, if it has the right.
+/// Ciphertext references awaiting a global burn and their removal requests afterwards.
+const FILES: &str = "projection-files";
+const REMOVE: &str = "projection-files-remove";
 const WATCH: &str = "projection-burn-watch";
 const POLL: &str = "projection-burn-cursor";
 const BURNS: &str = "derived-copy-burns";
@@ -939,8 +941,14 @@ fn bind_burn(ctx: &mut Ctx<'_>, compose: &mut Compose, sources: &[MessageRef]) -
     let selection = rtk_proto::ProjectionEnd::selection(salt, sources)?;
     let grant =
         rtk_proto::ProjectionEnd::grant(crate::sequencer::key(ctx, sources[0].space)?, selection)?;
+    let hashes: Vec<_> = compose
+        .attachments
+        .iter()
+        .map(|a| a.attachment.sealed.ciphertext_hash)
+        .collect();
+    let files = rtk_proto::ProjectionEnd::files(salt, &hashes)?;
     compose.state_change = Some((
-        rtk_proto::StateChange::FollowBurn { salt, grant },
+        rtk_proto::StateChange::FollowBurn { salt, grant, files },
         rtk_types::Generation(0),
     ));
     compose.derived_from.extend(sources.iter().copied());
@@ -1423,8 +1431,8 @@ impl ExternalSystem for ExportSystem {
                 let copy = carry(ctx, manifest, payloads, permit.space, event)?;
                 let mut compose =
                     Compose::new(plan.destination, plan.thread, Payload::External(copy));
-                bind_burn(ctx, &mut compose, &plan.sources)?;
                 compose.attachments = attachments;
+                bind_burn(ctx, &mut compose, &plan.sources)?;
                 compose.retention = Some(retained);
                 // Retention ceilings become absolute inherited triggers so waiting in the outbox
                 // cannot reset the source's lifetime.
@@ -1512,6 +1520,15 @@ pub(crate) fn record(
             != rtk_proto::tagged_digest("ratatoskr.sdk.derivative-content", &content.payloads)?
     {
         return Err(Outcome::TargetMismatch.into());
+    }
+    if !body.attachments.is_empty() {
+        let hashes: Vec<_> = body
+            .attachments
+            .iter()
+            .map(|a| a.sealed.ciphertext_hash)
+            .collect();
+        ctx.tx
+            .put(FILES, &seq_key(reference.space, reference.seq), &hashes)?;
     }
     attribute(ctx, reference, reference, &content.manifest)
 }
@@ -1750,7 +1767,7 @@ impl Endpoint {
             if !ctx.tx.exists(FORK_ATTACHMENTS, &key)? {
                 return Ok(());
             }
-            let entry =
+            let mut entry =
                 crate::outbox::load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
             if let crate::outbox::EntryState::Failed(outcome) = &entry.state {
                 return Err(outcome.clone().into());
@@ -1774,6 +1791,17 @@ impl Endpoint {
             let event = value.event_id.clone();
             *value = carry(ctx, manifest, content.payloads, source, event)?;
             body.attachments = attachments.into_iter().map(|a| a.attachment).collect();
+            let Some(rtk_proto::StateChange::FollowBurn { salt, files, .. }) =
+                &mut entry.meta.claimed_state_change
+            else {
+                return Err(Outcome::HeaderMismatch.into());
+            };
+            let hashes: Vec<_> = body
+                .attachments
+                .iter()
+                .map(|a| a.sealed.ciphertext_hash)
+                .collect();
+            *files = rtk_proto::ProjectionEnd::files(*salt, &hashes)?;
             let (_, bytes) = body.to_plaintext(&[])?;
             crate::outbox::replace_queued_body(ctx.tx, &entry, &bytes)?;
             ctx.tx.delete("fork-copy-retry", &id.0)?;
@@ -1886,6 +1914,26 @@ pub(crate) fn burn_elsewhere(ctx: &Ctx<'_>, source: MessageRef) -> Result<()> {
         return Ok(());
     }
     let prefix = seq_key(source.space, source.seq);
+    if let Some(hashes) = ctx.tx.get::<Vec<[u8; 32]>>(FILES, &prefix)? {
+        let held = crate::receive::held(ctx.tx, source)?;
+        if held.reference() == source
+            && matches!(
+                held.header.statement.claimed_state_change,
+                Some(rtk_proto::StateChange::FollowBurn { .. })
+            )
+        {
+            ctx.tx.put(
+                REMOVE,
+                &prefix,
+                &rtk_broker::wire::RemoveProjectionFiles {
+                    seq: source.seq,
+                    header: held.header,
+                    hashes,
+                },
+            )?;
+        }
+        ctx.tx.delete(FILES, &prefix)?;
+    }
     let mut after = None;
     loop {
         let rows =
@@ -2056,7 +2104,31 @@ impl BrokerClient {
                 })
                 .await?;
         }
-        Ok(burned + self.poll_copies().await?)
+        let burned = burned + self.poll_copies().await?;
+        let files = self
+            .endpoint
+            .run(|ctx| {
+                ctx.tx
+                    .scan_after::<rtk_broker::wire::RemoveProjectionFiles>(REMOVE, &[], None, 8)
+            })
+            .await?;
+        for (key, request) in files {
+            let answer: Result<rtk_broker::wire::Accepted> = self
+                .request(&request, std::time::Duration::from_secs(5))
+                .await;
+            match answer {
+                Ok(_) => {
+                    self.endpoint
+                        .run(move |ctx| ctx.tx.delete(REMOVE, &key))
+                        .await?
+                }
+                Err(error) if crate::receive::item_error(&error) => {
+                    tracing::debug!(outcome=%error.outcome(),"projection file cleanup deferred")
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(burned)
     }
 }
 
