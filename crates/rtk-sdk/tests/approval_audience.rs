@@ -48,6 +48,7 @@ struct World {
     b: BrokerClient,
     c: BrokerClient,
     d: BrokerClient,
+    r: BrokerClient,
     space: SpaceId,
     thread: ThreadId,
     fake: ExternalFake,
@@ -84,13 +85,14 @@ async fn world(seed: u64) -> World {
     }
     let connect =
         |member: &Member| BrokerClient::start(member.endpoint.clone(), broker.connector());
-    let (a, b, c, d) = (
+    let (a, b, c, d, r) = (
         connect(&alice),
         connect(&bob),
         connect(&carol),
         connect(&dave),
+        connect(&robot),
     );
-    for client in [&a, &b, &c, &d] {
+    for client in [&a, &b, &c, &d, &r] {
         client.connected(WAIT).await.unwrap();
     }
     let space = alice
@@ -135,6 +137,7 @@ async fn world(seed: u64) -> World {
         b,
         c,
         d,
+        r,
         space,
         fake,
     };
@@ -172,13 +175,15 @@ impl World {
         for member in [&self.alice, &self.carol, &self.dave] {
             common::confirm_growth(member, self.space).await;
         }
-        let bob = &self.bob.endpoint;
-        bob.acknowledge_membership(self.space, None).await.ok();
+        for agent in [&self.bob, &self.robot] {
+            let agent = &agent.endpoint;
+            agent.acknowledge_membership(self.space, None).await.ok();
+        }
     }
 
-    /// Wait until everybody who is connected has read up to `seq`.
+    /// Wait until everybody who was there from the start has read up to `seq`.
     async fn through(&self, seq: Seq) {
-        for member in [&self.alice, &self.bob, &self.carol, &self.dave] {
+        for member in [&self.alice, &self.bob, &self.carol, &self.dave, &self.robot] {
             read_to(member, self.space, seq).await;
         }
     }
@@ -324,7 +329,7 @@ impl World {
     }
 
     async fn close(self) {
-        for client in [self.a, self.b, self.c, self.d] {
+        for client in [self.a, self.b, self.c, self.d, self.r] {
             client.close().await;
         }
     }
@@ -383,7 +388,7 @@ fn done(ran: Result<EffectOutcome, SdkError>) {
 /// An approver who joins the space now, with a client of their own.
 async fn joins(w: &World, seed: u64) -> (Member, BrokerClient) {
     let erin = Member::enroll(&w.pki, seed, PrincipalKind::Human).await;
-    for member in [&w.alice, &w.bob, &w.carol, &w.dave] {
+    for member in [&w.alice, &w.bob, &w.carol, &w.dave, &w.robot] {
         introduce(member, &erin).await;
     }
     let e = BrokerClient::start(erin.endpoint.clone(), w.broker.connector());
@@ -393,6 +398,19 @@ async fn joins(w: &World, seed: u64) -> (Member, BrokerClient) {
         .await;
     w.settle_growth().await;
     (erin, e)
+}
+
+/// Bob starts nothing after a header that nobody signed, until the members have compared what they
+/// hold. They do that when somebody joins.
+async fn goes_on(w: &World, seed: u64) -> (Member, BrokerClient) {
+    let bob = &w.bob.endpoint;
+    assert!(bob.space_info(w.space).await.unwrap().agents_held);
+    let joined = joins(w, seed).await;
+    eventually(bob, || async {
+        !bob.space_info(w.space).await.unwrap().agents_held
+    })
+    .await;
+    joined
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -438,7 +456,9 @@ async fn a_private_requests_approval_stays_with_its_parties_and_the_people_who_a
         heard.push(message);
     }
     for message in heard {
-        cannot_read(&w.dave, message).await;
+        for other in [&w.dave, &w.robot] {
+            cannot_read(other, message).await;
+        }
         for party in [&w.alice, &w.bob] {
             party.endpoint.body(message).await.unwrap();
         }
@@ -480,19 +500,19 @@ async fn an_approver_who_came_later_answers_whoever_that_question_was_put_to() {
     read_to(&erin, w.space, guess).await;
     answers.push(confirm(&erin, &e, proposal).await);
 
-    // The server lets a header that nobody signed stand under the ID.
-    let mut forged = w.item(asked[3]).await.header;
-    forged.statement.audience = everybody();
-    let forged = w.broker.sequence_header(w.space, forged).await;
-    read_to(&erin, w.space, forged).await;
+    // The server lets a header that Dave signed stand under the ID.
+    let signed = w.dave_signs(asked[3]).await;
+    let signed = w.broker.sequence_header(w.space, signed).await;
+    read_to(&erin, w.space, signed).await;
     questions.push(w.bob_asks(id(4)).await);
     read_to(&erin, w.space, questions[3]).await;
     answers.push(answer(&erin, &e, w.at(questions[3]).await).await);
 
-    // And one that Dave signed.
-    let signed = w.dave_signs(asked[4]).await;
-    let signed = w.broker.sequence_header(w.space, signed).await;
-    read_to(&erin, w.space, signed).await;
+    // And one that nobody signed.
+    let mut forged = w.item(asked[4]).await.header;
+    forged.statement.audience = everybody();
+    let forged = w.broker.sequence_header(w.space, forged).await;
+    read_to(&erin, w.space, forged).await;
     questions.push(w.bob_asks(id(5)).await);
     read_to(&erin, w.space, questions[4]).await;
     answers.push(answer(&erin, &e, w.at(questions[4]).await).await);
@@ -505,15 +525,17 @@ async fn an_approver_who_came_later_answers_whoever_that_question_was_put_to() {
     assert_eq!(said.len(), 2 * answers.len());
     for (n, (what, message, audience)) in said.into_iter().enumerate() {
         assert_eq!(audience, concerned, "{what} {}", n / 2 + 1);
-        read_to(&w.dave, w.space, message.seq).await;
-        cannot_read(&w.dave, message).await;
+        read_to(&w.robot, w.space, message.seq).await;
+        cannot_read(&w.robot, message).await;
     }
     w.through(*answers.last().unwrap()).await;
+    let (_, f) = goes_on(&w, 8220).await;
     for n in 1..=5 {
         done(w.runs(id(n), &w.system).await);
     }
     assert_eq!(w.fake.counts().performed, 5);
     e.close().await;
+    f.close().await;
     w.close().await;
 }
 
@@ -543,7 +565,8 @@ async fn a_private_cross_post_is_asked_about_as_privately() {
     let consent = w.a.wait_accepted(consent.await.unwrap(), WAIT).await;
     w.through(consent.unwrap()).await;
 
-    for (request, forged) in [(id(1), false), (id(2), true)] {
+    let mut earlier = None;
+    for request in [id(1), id(2)] {
         let text = TextPayload {
             text: "to be copied".into(),
             supersedes: None,
@@ -562,16 +585,17 @@ async fn a_private_cross_post_is_asked_about_as_privately() {
             projection: false,
         };
         let args = rtk_codec::to_vec(&plan).unwrap();
-        if forged {
+        let forged = earlier.is_some();
+        if let Some(earlier) = earlier {
             // The server lets a header that nobody signed stand under the ID before the request.
-            let mut header = w.item(source).await.header;
-            header.statement.kind = rtk_types::Kind::Request;
+            let mut header = w.item(earlier).await.header;
             header.statement.request_id = request;
             header.statement.ancestry_digest = rtk_proto::AncestryDigest::root(&w.space, &request);
+            header.statement.audience = Audience::ThreadSubscribers;
             let at = w.broker.sequence_header(w.space, header).await;
             w.through(at).await;
         }
-        w.asks(request, "cross-post", args, &[&w.bob]).await;
+        earlier = Some(w.asks(request, "cross-post", args, &[&w.bob]).await);
         let question = w.bob_asks(request).await;
         let asked = bob.approval_request(w.space, request).await.unwrap();
         let ApprovalScope::Resolved(scope) = asked.scope else {
@@ -587,8 +611,15 @@ async fn a_private_cross_post_is_asked_about_as_privately() {
             assert_eq!(audience, three, "{what}, forged first: {forged}");
             cannot_read(&w.dave, message).await;
         }
+        let newcomer = match forged {
+            true => Some(goes_on(&w, 8310).await),
+            false => None,
+        };
         let system = bob.export_system(plan).await.unwrap();
         done(w.runs(request, &system).await);
+        if let Some((_, client)) = newcomer {
+            client.close().await;
+        }
     }
     w.close().await;
 }
@@ -698,7 +729,7 @@ async fn what_names_no_audience_is_refused_and_sends_nothing() {
     for (question, outcome) in [
         (unasked, Outcome::NotFound),
         (changed, Outcome::TargetMismatch),
-        (elsewhere, Outcome::NotFound),
+        (elsewhere, Outcome::NotVisible),
     ] {
         let refused = propose(&w.carol, question).await.unwrap_err();
         assert_eq!(refused.outcome(), outcome);
