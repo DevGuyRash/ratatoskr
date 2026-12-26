@@ -583,15 +583,15 @@
   },
   "directory.edit": {
     "outcomes": "d82725ac15bd420066b3b05902b471b55711b5fe4636f04eca9d03f3bd9c334f",
-    "request": "4e11f0499d3062c1019c14bce6ab1ad9511714c2b9d6e3a4fac5a4c2a8515165",
-    "response": "cd3b63cf6eaf232e924967b489adb97b17a407020d59ea7a71c7696e6cf35f0f",
-    "schema": "cli.json.directory.edit/2"
+    "request": "30e44f3d2360c1b33080184940873bf13196260373c590ff48d2f36ff2177de0",
+    "response": "6cecfcfe47c44de9c8a86e59a00c8fa47ff707ba79a6aa4d885539ddd1b29701",
+    "schema": "cli.json.directory.edit/3"
   },
   "directory.list": {
     "outcomes": "d82725ac15bd420066b3b05902b471b55711b5fe4636f04eca9d03f3bd9c334f",
-    "request": "6fc46cbe2c904826cc8701c9537abcc8bf1e34d12e6ad99cb7834f76c2bf0106",
-    "response": "541b7ba361cb7adab71c9942635ddf1d9cee0f7c81a436c8245cfbad71134881",
-    "schema": "cli.json.directory.list/2"
+    "request": "6459f2c916b57d09d383da8c338542768e9f9adeacb5b47fa53ae6526c4b4159",
+    "response": "c42e14aaed02787b1c92916612efb347ef0b7960849de9d7dbe55be6192b1cce",
+    "schema": "cli.json.directory.list/3"
   },
   "directory.search": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",

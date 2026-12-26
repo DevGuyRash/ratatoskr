@@ -438,6 +438,11 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
     );
     assert!(loss.text().starts_with(&recovery_loss("the recovery code")));
 
+    let (status, schema) = asked.daemon.cli(&["reconcile", "--schema"], None).await;
+    assert!(status.success(), "{schema}");
+    for field in ["request", "attempt", "resolution", "note"] {
+        assert!(schema["properties"][field].is_object(), "{field}: {schema}");
+    }
     let inbox = asked
         .ask(
             &["reconcile"],

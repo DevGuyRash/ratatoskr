@@ -2627,6 +2627,74 @@ async fn check_bridged_pair(world: World, managed: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_controller_can_withdraw_each_class_without_losing_the_listing() {
+    use rtk_env::{Clock, ManualClock, SystemClock};
+    use rtk_sdk::CardEdit;
+    use rtk_types::{EnforcementClass, ReachClass, WakeTier};
+
+    let clock = ManualClock::new(SystemClock.now());
+    let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
+    let member = Member::enroll(&pki, 311, PrincipalKind::Human).await;
+    let world = connect_world(pki, member).await;
+    world
+        .client
+        .list_principal(CardEdit {
+            name: Some("Worker".into()),
+            accepts_introductions: Some(true),
+            wake_tier: Some(Some(WakeTier::D)),
+            declared_enforcement: Some(Some(EnforcementClass::X1)),
+            declared_reach: Some(Some(ReachClass::R3)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    for (edit, tier, enforcement) in [
+        (
+            CardEdit {
+                declared_reach: Some(None),
+                ..Default::default()
+            },
+            Some(WakeTier::D),
+            Some(EnforcementClass::X1),
+        ),
+        (
+            CardEdit {
+                declared_enforcement: Some(None),
+                ..Default::default()
+            },
+            Some(WakeTier::D),
+            None,
+        ),
+        (
+            CardEdit {
+                wake_tier: Some(None),
+                ..Default::default()
+            },
+            None,
+            None,
+        ),
+    ] {
+        clock.advance(DurationMs::from_hours(1));
+        world.client.edit_listing(edit).await.unwrap();
+        let response = world
+            .plain(&format!("{}/v1/directory?q=Worker", world.origin()), false)
+            .await;
+        assert_eq!(response.status, 200);
+        let cards: Vec<rtk_proto::Signed<rtk_proto::Card>> =
+            rtk_codec::from_slice(&response.body).unwrap();
+        assert_eq!(cards.len(), 1);
+        let card = cards[0].verify(&world.alice.endpoint.device_key()).unwrap();
+        let availability = card.availability.unwrap();
+        assert!(availability.accepts_introductions);
+        assert_eq!(availability.wake_tier, tier);
+        assert_eq!(availability.declared_enforcement, enforcement);
+        assert_eq!(availability.declared_reach, None);
+    }
+    shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn published_cards_disclose_org_enrollment_only_for_managed_agents() {
     for managed in [false, true] {
         let pki = broker_pki();
@@ -3444,7 +3512,7 @@ async fn a_space_card_is_edited_by_policy_and_survives_a_new_admission_key() {
     // A space declares no availability of its own.
     let own_tier = PolicyChange {
         card: Some(CardEdit {
-            wake_tier: Some(rtk_types::WakeTier::A),
+            wake_tier: Some(Some(rtk_types::WakeTier::A)),
             ..Default::default()
         }),
         ..Default::default()

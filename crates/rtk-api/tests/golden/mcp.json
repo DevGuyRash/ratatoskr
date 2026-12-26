@@ -33747,7 +33747,7 @@
         },
         "CardEdit": {
           "additionalProperties": false,
-          "description": "The card fields that are edited. An absent field keeps what the card says; an empty string\nremoves the gateway or hides the handle. A space's name, join mode, admission key, label and\negress summary follow from the space, and it declares no availability or handle.",
+          "description": "Set wake_tier, declared_enforcement, declared_reach or declared_disclosure to null to withdraw it.\nThe card fields that are edited. An absent field keeps what the card says; an empty string\nremoves the gateway or hides the handle. A space's name, join mode, admission key, label and\negress summary follow from the space, and it declares no availability or handle.",
           "properties": {
             "accepted_operations": {
               "items": {
@@ -33943,7 +33943,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.directory.list/2:request",
+      "$id": "urn:ratatoskr:cli.json.directory.list/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "List or edit a card.",
@@ -34041,7 +34041,7 @@
         },
         "CardEdit": {
           "additionalProperties": false,
-          "description": "The card fields that are edited. An absent field keeps what the card says; an empty string\nremoves the gateway or hides the handle. A space's name, join mode, admission key, label and\negress summary follow from the space, and it declares no availability or handle.",
+          "description": "Set wake_tier, declared_enforcement, declared_reach or declared_disclosure to null to withdraw it.\nThe card fields that are edited. An absent field keeps what the card says; an empty string\nremoves the gateway or hides the handle. A space's name, join mode, admission key, label and\negress summary follow from the space, and it declares no availability or handle.",
           "properties": {
             "accepted_operations": {
               "items": {
@@ -34237,7 +34237,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.directory.edit/2:request",
+      "$id": "urn:ratatoskr:cli.json.directory.edit/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "List or edit a card.",

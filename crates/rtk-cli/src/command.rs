@@ -3683,7 +3683,6 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Accept(_) => OperationId::Accept,
         Command::Approve(_) => OperationId::Approve,
         Command::Confirm(_) => OperationId::Confirm,
-        Command::Reconcile(args) if args.args.is_none() => OperationId::SecurityAnswer,
         Command::Reconcile(_) => OperationId::Reconcile,
         Command::Security(_) => OperationId::SecurityAnswer,
         Command::Explain(_) => OperationId::Explain,
@@ -4575,6 +4574,23 @@ where
         }
     };
     if cli.schema {
+        // Local commands have no API request. Their error reporting can borrow an
+        // operation ID, but its schema would describe an unrelated request.
+        if matches!(
+            &cli.command,
+            Command::Completion(_)
+                | Command::Connect(_)
+                | Command::Operator { .. }
+                | Command::Ext {
+                    command: ExtCommand::Provision(_)
+                }
+                | Command::Daemon {
+                    command: DaemonCommand::Run
+                }
+        ) {
+            eprintln!("This command has no API argument schema. Use --help for its options.");
+            return 2;
+        }
         emit_line(
             operation_hint(&cli.command)
                 .spec()

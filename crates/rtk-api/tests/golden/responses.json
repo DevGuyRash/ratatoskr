@@ -1383,7 +1383,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.directory.edit/2"
+    "schema": "cli.json.directory.edit/3"
   },
   "directory.list": {
     "operation": "directory.list",
@@ -1395,7 +1395,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.directory.list/2"
+    "schema": "cli.json.directory.list/3"
   },
   "directory.search": {
     "operation": "directory.search",

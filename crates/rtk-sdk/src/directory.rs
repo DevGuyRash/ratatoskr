@@ -28,17 +28,18 @@ pub struct PrincipalDisclosure {
 }
 
 /// The card fields a controller edits. An absent field keeps what the card says.
+/// For optional declarations, `Some(None)` withdraws and `Some(Some(value))` publishes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CardEdit {
-    pub declared_disclosure: Option<PrincipalDisclosure>,
+    pub declared_disclosure: Option<Option<PrincipalDisclosure>>,
     pub name: Option<String>,
     pub description: Option<String>,
     pub capabilities: Option<Vec<CapabilityId>>,
     pub accepted_operations: Option<Vec<String>>,
     pub accepts_introductions: Option<bool>,
-    pub wake_tier: Option<WakeTier>,
-    pub declared_enforcement: Option<rtk_types::EnforcementClass>,
-    pub declared_reach: Option<rtk_types::ReachClass>,
+    pub wake_tier: Option<Option<WakeTier>>,
+    pub declared_enforcement: Option<Option<rtk_types::EnforcementClass>>,
+    pub declared_reach: Option<Option<rtk_types::ReachClass>>,
     /// The origin of the gateway the principal operates (§17.4); empty removes it.
     pub gateway: Option<String>,
     /// The principal's own handle, which the caller has resolved to it; empty hides it.
@@ -166,7 +167,7 @@ pub(crate) fn check_edit(edit: &CardEdit) -> Result<()> {
                 && origin.len() <= 256
     };
     let name = |name: &str| !name.trim().is_empty() && plain(name, 256) && !name.contains('\n');
-    if let Some(disclosure) = &edit.declared_disclosure
+    if let Some(Some(disclosure)) = &edit.declared_disclosure
         && (!plain(&disclosure.history, 1024)
             || disclosure.history.trim().is_empty()
             || disclosure.history.contains('\n')
@@ -226,7 +227,8 @@ fn compose(ctx: &Ctx<'_>, previous: Option<&Card>, edit: CardEdit) -> Result<Car
     description.retain(|text| !text.trim().is_empty());
     description.extend(disclosures(ctx)?);
     let (label, label_history, egress) = match edit.declared_disclosure {
-        Some(d) => (Some(d.label), d.history, Some(d.egress)),
+        Some(Some(d)) => (Some(d.label), d.history, Some(d.egress)),
+        Some(None) => (None, String::new(), None),
         None => previous
             .map(|old| (old.label, old.label_history.clone(), old.egress.clone()))
             .unwrap_or_default(),
@@ -258,13 +260,15 @@ fn compose(ctx: &Ctx<'_>, previous: Option<&Card>, edit: CardEdit) -> Result<Car
                 .accepts_introductions
                 .or(shown.map(|shown| shown.accepts_introductions))
                 .unwrap_or(false),
-            wake_tier: edit.wake_tier.or(shown.and_then(|shown| shown.wake_tier)),
+            wake_tier: edit
+                .wake_tier
+                .unwrap_or_else(|| shown.and_then(|shown| shown.wake_tier)),
             declared_enforcement: edit
                 .declared_enforcement
-                .or(shown.and_then(|shown| shown.declared_enforcement)),
+                .unwrap_or_else(|| shown.and_then(|shown| shown.declared_enforcement)),
             declared_reach: edit
                 .declared_reach
-                .or(shown.and_then(|shown| shown.declared_reach)),
+                .unwrap_or_else(|| shown.and_then(|shown| shown.declared_reach)),
         }),
         gateway: edit
             .gateway
