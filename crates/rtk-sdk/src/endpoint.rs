@@ -398,7 +398,7 @@ pub(crate) fn install(
 #[derive(Clone, Copy)]
 pub(crate) enum Preview {
     Cached,
-    Current(rtk_types::SpaceId, rtk_types::Seq),
+    Current(rtk_proto::CursorEnd),
 }
 
 tokio::task_local! {
@@ -418,11 +418,10 @@ impl Endpoint {
 
     /// Require the transaction that evaluates the action to cover the observed log head.
     pub(crate) async fn preview_at<F: std::future::Future>(
-        space: rtk_types::SpaceId,
-        head: rtk_types::Seq,
+        head: rtk_proto::CursorEnd,
         reads: F,
     ) -> F::Output {
-        PREVIEW.scope(Preview::Current(space, head), reads).await
+        PREVIEW.scope(Preview::Current(head), reads).await
     }
 
     pub(crate) async fn inspect<T, F>(&self, apply: F) -> Result<T>

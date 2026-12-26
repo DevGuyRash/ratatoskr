@@ -237,6 +237,7 @@ pub struct PreflightResult {
     pub secrets: Vec<SecretPrediction>,
     pub aggregate_rate: Option<u64>,
     #[schemars(with = "Via<EffectClass>")]
+    /// Operation class. Check `unavailable` for store.e1 before relying on E1 durability.
     pub effect: EffectClass,
     pub approval_required: bool,
     pub ceremony_required: bool,

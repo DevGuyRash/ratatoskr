@@ -31,6 +31,7 @@ pub enum SnapshotSource {
 pub enum NotEvaluatedReason {
     UnpublishedConsent,
     SecretEvaluatorNotWired,
+    MissingPrimaryDurability,
     MissingClaimSnapshot,
     MissingBudgetSnapshot,
     MissingAdmissionSnapshot,
@@ -328,6 +329,8 @@ pub struct SecretReport {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct EffectReport {
+    /// What the operation requires, even if the deployment cannot provide it.
+    pub declared: rtk_types::EffectClass,
     pub classification: Result<EffectClassification, Outcome>,
     /// Registry floor. The effective space threshold is `required_approvers`.
     pub approval_requirement: rtk_policy::ApprovalRequirement,
@@ -404,7 +407,13 @@ fn authority(
 /// references expose no ability to spend, claim, consume approvals, read once or write journals.
 pub fn evaluate(snapshot: &PolicySnapshot, action: &Action) -> PreflightReport {
     let descriptor = snapshot.registry.resolve(&action.operation.op);
-    evaluate_operation(snapshot, action, &descriptor, 0)
+    evaluate_operation(
+        snapshot,
+        action,
+        &descriptor,
+        0,
+        Some(action.effect.synchronous_durability),
+    )
 }
 
 /// The owning driver can refine the registry floor with the space's operation policy.
@@ -413,6 +422,7 @@ pub fn evaluate_operation(
     action: &Action,
     descriptor: &rtk_policy::OperationDescriptor,
     threshold: usize,
+    e1_available: Option<bool>,
 ) -> PreflightReport {
     let mut declaration = action.effect;
     declaration.class = Some(descriptor.effect_class);
@@ -420,8 +430,13 @@ pub fn evaluate_operation(
     declaration.external_retention = descriptor
         .external_retention_window
         .unwrap_or(rtk_types::DurationMs::ZERO);
+    declaration.synchronous_durability = e1_available == Some(true);
     let classification =
-        rtk_delivery::classify_operation(Some(declaration)).map_err(|e| e.outcome());
+        if descriptor.effect_class == rtk_types::EffectClass::E1 && e1_available.is_none() {
+            Err(Outcome::Unknown)
+        } else {
+            rtk_delivery::classify_operation(Some(declaration)).map_err(|e| e.outcome())
+        };
     let requirement = rtk_policy::ApprovalRequirement::for_operation(descriptor);
     let required_approvers =
         action
@@ -514,8 +529,18 @@ pub fn evaluate_operation(
     for outcome in &burn_conflicts {
         decision.include(&Decision::Refused(outcome.clone()));
     }
-    if let Err(outcome) = &classification {
-        decision.include(&Decision::Refused(outcome.clone()));
+    // Ordinary text remains sendable on asynchronous stores (§19). It loses
+    // the guarantee, whereas an explicit E1 request cannot proceed.
+    if let Err(outcome) = &classification
+        && !matches!(action.kind, ActionKind::Text(_))
+    {
+        if *outcome == Outcome::Unknown {
+            decision.include(&Decision::Unknown(
+                NotEvaluatedReason::MissingPrimaryDurability,
+            ));
+        } else {
+            decision.include(&Decision::Refused(outcome.clone()));
+        }
     }
     decision.include(&approval);
     decision.include(&action_decision);
@@ -538,6 +563,7 @@ pub fn evaluate_operation(
         recipients,
         burn_conflicts,
         effect: EffectReport {
+            declared: descriptor.effect_class,
             classification,
             approval_requirement: requirement,
             required_approvers,

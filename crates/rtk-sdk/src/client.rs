@@ -643,10 +643,10 @@ impl BrokerClient {
         reads: F,
     ) -> Result<F::Output> {
         let head = self.preview_head(space, timeout).await?;
-        Ok(Endpoint::preview_at(space, head, reads).await)
+        Ok(Endpoint::preview_at(head, reads).await)
     }
 
-    async fn preview_head(&self, space: SpaceId, timeout: Duration) -> Result<Seq> {
+    async fn preview_head(&self, space: SpaceId, timeout: Duration) -> Result<CursorEnd> {
         Endpoint::preview_reads(async {
             tokio::time::timeout(timeout, async {
                 let mut changes = self.endpoint.changes();
@@ -670,7 +670,7 @@ impl BrokerClient {
                         .await
                         .map_err(|_| SdkError::Outcome(Outcome::TargetUnavailable))?;
                 }
-                Ok(end.through)
+                Ok(end)
             })
             .await
             .unwrap_or(Err(SdkError::Outcome(Outcome::TimedOut)))

@@ -314,7 +314,11 @@ fn classification(
     held: &crate::request::RequestRecord,
 ) -> Result<rtk_delivery::EffectClassification> {
     let descriptor = ctx.inner.registry.resolve(&held.op);
-    Ok(classify_operation(Some(delivery_effect(&descriptor)))?)
+    // This class describes the local transactional retry queue for an already
+    // sequenced request. The broker checks its own durability at each E1 commit.
+    let mut effect = delivery_effect(&descriptor);
+    effect.synchronous_durability = true;
+    Ok(classify_operation(Some(effect))?)
 }
 
 pub(crate) fn delivery_effect(descriptor: &rtk_policy::OperationDescriptor) -> EffectDeclaration {
@@ -323,7 +327,7 @@ pub(crate) fn delivery_effect(descriptor: &rtk_policy::OperationDescriptor) -> E
         stance: descriptor.e3_stance,
         duplicate_tolerant: descriptor.e3_stance == rtk_types::E3Stance::AtLeastOnce,
         internal_transaction_dedup_fence: true,
-        synchronous_durability: true,
+        synchronous_durability: false,
         durable_external_keys: false,
         external_lookup: false,
         external_retention: DurationMs::ZERO,
