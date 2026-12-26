@@ -606,8 +606,20 @@ pub(crate) fn may_hear_of_change(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<b
 /// Take a sealed `entry` the broker does not have out of the chain, and every later one with it.
 fn queue_again(ctx: &mut Ctx<'_>, mut entry: OutboxEntry) -> Result<()> {
     unlink_refused(ctx, &entry)?;
-    entry.state = EntryState::Queued;
+    unseal(ctx, &mut entry)?;
     store(ctx.tx, &entry)
+}
+
+/// `entry` gives up its signature. If no copy of it could be taken any more, it is again one that
+/// nobody else has, and can be withdrawn.
+fn unseal(ctx: &Ctx<'_>, entry: &mut OutboxEntry) -> Result<()> {
+    if crate::transmission::may_have_left(ctx, entry.id)?
+        && crate::transmission::can_recall(ctx, entry)?
+    {
+        crate::transmission::settled(ctx.tx, entry.id)?;
+    }
+    entry.state = EntryState::Queued;
+    Ok(())
 }
 
 /// `header` was sequenced although this device had given its place in the chain away: a copy that
@@ -2415,12 +2427,10 @@ pub(crate) fn unlink_refused(ctx: &mut Ctx<'_>, refused: &OutboxEntry) -> Result
     for mut entry in later {
         record.chain_position = record.chain_position.saturating_sub(1);
         match entry.kind {
-            EntryKind::Message => {
-                entry.state = match burn_refusal(ctx.tx, &entry)? {
-                    Some(outcome) => EntryState::Failed(outcome),
-                    None => EntryState::Queued,
-                };
-            }
+            EntryKind::Message => match burn_refusal(ctx.tx, &entry)? {
+                Some(outcome) => entry.state = EntryState::Failed(outcome),
+                None => unseal(ctx, &mut entry)?,
+            },
             EntryKind::Commit(_) => {
                 space::store(ctx.tx, &record)?;
                 space::commit_refused(ctx, &entry)?;

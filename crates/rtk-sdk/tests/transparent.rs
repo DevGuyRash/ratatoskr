@@ -780,13 +780,27 @@ async fn what_was_written_before_a_listing_waits_for_its_author() {
     pair.say(&pair.bob, b, "hello").await;
 
     // To decline withdraws the message.
+    let allowed = pair
+        .bob
+        .endpoint
+        .publish_derivative_consent(pair.space, rtk_proto::DerivativeValue::WithinSpace)
+        .await
+        .unwrap();
+    let seq = pair
+        .b
+        .as_ref()
+        .unwrap()
+        .wait_accepted(allowed, WAIT)
+        .await
+        .unwrap();
+    pair.reaches(&pair.bob, seq).await;
     let waiting = pair.overtaken("better not said").await;
     // A withdrawal carries no public content. It reaches the sequencer even while the
     // exported draft is held, and moving it ahead cannot take that draft out of the decision.
     let end = pair
         .bob
         .endpoint
-        .announce_detached(pair.space, rtk_types::RegistrationId::from_bytes([42; 16]))
+        .publish_derivative_consent(pair.space, rtk_proto::DerivativeValue::Deny)
         .await
         .unwrap();
     pair.b
