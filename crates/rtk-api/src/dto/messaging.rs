@@ -1176,6 +1176,14 @@ pub struct BundleExportRequest {
     /// Stage encoded QR parts instead of bundle files. Each part retains its sequence metadata.
     #[serde(default)]
     pub qr: bool,
+    /// For QR only. Release the previous parts and pass its next_cursor unchanged. Start again on bundle-stale.
+    pub cursor: Option<String>,
+}
+
+impl BundleExportRequest {
+    /// Shared by raw API refusals and the CLI when it follows a cursor internally.
+    pub const RESTART_QR: &'static str =
+        "The conversation changed. Discard the partial QR export and begin again.";
 }
 
 /// Import ordered bundle files or the encoded parts of one QR sequence, never caller-reassembled bytes.

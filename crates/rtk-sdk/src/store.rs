@@ -24,6 +24,9 @@ use zeroize::Zeroizing;
 
 use crate::error::{Result, SdkError};
 
+// Includes files beside the database. Revision 3 uses bare IDs in filenames.
+// Individual RCE payloads have their own, unchanged codec version.
+const ENDPOINT_LAYOUT: u32 = 0x5254_4b03;
 pub(crate) const RECORD_VERSION_KEY: &[u8] = b"sdk-record-version";
 pub(crate) const LABEL_INPUT_CACHE: &str = "label-input-cache";
 
@@ -295,6 +298,43 @@ pub(crate) struct Db {
     gate: Arc<Mutex<()>>,
 }
 
+// Only a new, empty store may acquire the current marker (§4.2, §22.8).
+fn has_layout(db: &rusqlite::Connection) -> Result<bool> {
+    let marker: Option<Vec<u8>> = db
+        .query_row(
+            "SELECT value FROM sdk_records WHERE kind=?1 AND key=?2",
+            params![kind::SINGLETON, RECORD_VERSION_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(bytes) = marker {
+        if stored::<u32>(kind::SINGLETON, &bytes)? == ENDPOINT_LAYOUT {
+            return Ok(true);
+        }
+    } else if !db.query_row("SELECT EXISTS(SELECT 1 FROM sdk_records)", [], |row| {
+        row.get::<_, bool>(0)
+    })? {
+        return Ok(false);
+    }
+    Err(SdkError::IncompatibleInstallation)
+}
+
+impl crate::Endpoint {
+    /// Check an existing endpoint before starting services or changing adjacent files.
+    /// Opening the endpoint checks again in the initialization transaction.
+    pub fn check_layout(path: &std::path::Path) -> Result<()> {
+        let db = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        // An interrupted first setup can leave a database without SDK tables.
+        if db.table_exists(None, "sdk_records")? {
+            has_layout(&db)?;
+        }
+        Ok(())
+    }
+}
+
 impl Db {
     pub(crate) fn new(store: EndpointStore, device_key: [u8; 32]) -> Result<Self> {
         let db = Db {
@@ -303,22 +343,12 @@ impl Db {
         };
         db.txn(|tx| {
             tx.raw().execute_batch(SCHEMA)?;
+            if !has_layout(tx.raw())? {
+                tx.put(kind::SINGLETON, RECORD_VERSION_KEY, &ENDPOINT_LAYOUT)?;
+            }
             // Derived label inputs are disposable across builds; never migrate a cache layout.
             tx.delete_prefix(LABEL_INPUT_CACHE, &[])?;
             tx.delete_prefix(kind::DEVICE_PRINCIPAL, &[])?;
-            // PRD §4.2/§22.8: old signed/persisted layouts require an explicit migration.
-            // Refuse before loading MLS or partially opening a legacy space collection.
-            let version: Option<u32> = tx.get(kind::SINGLETON, RECORD_VERSION_KEY)?;
-            match version {
-                Some(rtk_codec::RECORD_VERSION) => {},
-                Some(_) => return Err(Outcome::CapabilityAbsent.into()),
-                None => {
-                    let legacy: bool = tx.raw().query_row(
-                        "SELECT EXISTS(SELECT 1 FROM sdk_records WHERE kind IN ('space','join','airlock','gateway-inventory','admission-data'))", [], |row| row.get(0))?;
-                    if legacy { return Err(Outcome::CapabilityAbsent.into()); }
-                    tx.put(kind::SINGLETON, RECORD_VERSION_KEY, &rtk_codec::RECORD_VERSION)?;
-                }
-            }
             crate::burn::discard_timed_evidence(tx)
         })?;
         Ok(db)

@@ -1013,6 +1013,87 @@ fn counts_views(
     );
 }
 
+/// The Incident template keeps evidence for 30 days even when viewing it triggers a burn (§8.3).
+#[test]
+fn embedded_views_explain_when_hidden_evidence_is_deleted() {
+    use common::{Member, WAIT, eventually, introduce};
+    use rtk_env::{Clock, ManualClock, SystemClock};
+    use rtk_proto::{HeaderBurnClass, Payload, TextPayload};
+    use rtk_sdk::{BrokerClient, Compose};
+    use rtk_types::{BurnClass, BurnTrigger};
+    let rt = runtime();
+    let now = SystemClock.now();
+    let pki = common::Pki::new(Arc::new(ManualClock::new(now)));
+    let broker = pki.sqlite_broker();
+    let (bob, messages) = rt.block_on(async {
+        let alice = Member::enroll(&pki, 883, PrincipalKind::Human).await;
+        let bob = Member::enroll(&pki, 884, PrincipalKind::Human).await;
+        introduce(&alice, &bob).await;
+        let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+        let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+        a.connected(WAIT).await.unwrap();
+        b.connected(WAIT).await.unwrap();
+        let space = alice
+            .endpoint
+            .create_audited_space(
+                pki.template(rtk_policy::SpaceTemplate::Incident),
+                bob.principal,
+            )
+            .await
+            .unwrap();
+        common::join(&pki, &alice, &a, &bob, space).await;
+        let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+        let mut messages = Vec::new();
+        for (op, trigger) in [
+            ("take-view", BurnTrigger::ViewOnce),
+            (
+                "receive",
+                BurnTrigger::AfterDuration {
+                    after: DurationMs::from_days(30),
+                },
+            ),
+        ] {
+            let mut compose = Compose::new(
+                space,
+                thread,
+                Payload::Text(TextPayload {
+                    text: op.into(),
+                    supersedes: None,
+                }),
+            );
+            compose.burn = Some(HeaderBurnClass {
+                triggers: BurnClass::new([trigger]),
+                hide_until_floor: true,
+            });
+            let id = alice.endpoint.send(compose).await.unwrap();
+            a.wait_accepted(id, WAIT).await.unwrap();
+            let message = alice.endpoint.sent_ref(id).await.unwrap();
+            eventually(&bob.endpoint, || async {
+                bob.endpoint.inbox_entry(message).await.unwrap().is_some()
+            })
+            .await;
+            messages.push((op, message));
+        }
+        a.close().await;
+        b.close().await;
+        (bob, messages)
+    });
+    let config = prepare_existing(bob.endpoint.clone()).unwrap();
+    let client = success(rtk_client_create(config));
+    success(rtk_free(config));
+    for (op, message) in messages {
+        let view = value(client, json!({"op":op, "message":message}));
+        assert_eq!(view["payload"]["text"]["text"], op);
+        assert_eq!(
+            view["burn_label"],
+            rtk_retention::derivatives::hide_until_floor_label(
+                now.saturating_add(DurationMs::from_days(30))
+            )
+        );
+    }
+    success(rtk_free(client));
+}
+
 #[test]
 fn an_embedded_app_takes_each_view_once_across_a_persons_devices() {
     use common::{Member, WAIT, eventually, introduce};

@@ -601,9 +601,9 @@ pub(crate) fn merge_e1_state(current: Option<Vec<u8>>, restored: Vec<u8>) -> Bro
         restored.roster_version = restored.roster_version.max(current.roster_version);
         restored.policy_generation = restored.policy_generation.max(current.policy_generation);
         restored.noticed_through = restored.noticed_through.max(current.noticed_through);
+        restored.pending_floor = restored.pending_floor.max(current.pending_floor);
         restored.last_at = restored.last_at.max(current.last_at);
         restored.wake_seq = current.wake_seq;
-        restored.pending_retention = current.pending_retention;
         let latest = |changes: &AuthorityChanges| changes.last.0;
         restored.changes = [restored.changes, current.changes]
             .into_iter()
@@ -615,12 +615,21 @@ pub(crate) fn merge_e1_state(current: Option<Vec<u8>>, restored: Vec<u8>) -> Bro
 
 enum Accepting<'a> {
     Preview,
-    Message(&'a rtk_proto::PublicHeader, Timestamp),
+    Message(&'a rtk_proto::PublicHeader),
     Membership(&'a MembershipCommit),
 }
 
 /// One entry per checked device, true when enrollment reports it inactive.
 type EnrollmentChecks = BTreeMap<(PrincipalId, DeviceId), bool>;
+
+/// Inputs from the same acquisition of the fence used for acceptance.
+struct AcceptanceFence<T> {
+    txn: T,
+    state: SpaceState,
+    prior: Option<Acceptance>,
+    enrollment: EnrollmentChecks,
+    now: Timestamp,
+}
 
 #[derive(Default)]
 struct ClaimChange {
@@ -688,6 +697,78 @@ struct Readmission {
 struct Leaving {
     /// Where the stay it ends began: it says nothing about a later one.
     joined_at: Seq,
+}
+
+/// §9.1. The sequencer fence protects both the log and its sender heads. Older
+/// spaces have no heads. Walk them once, backwards so a burn supplies its signed
+/// header before we reach the erased row. Only the final header and count matter
+/// for each sender, since each header already commits to its predecessor.
+async fn rebuild_heads(tx: &mut impl SequencedTxn, next: Seq) -> BrokerResult<()> {
+    let mut erased = BTreeMap::new();
+    let mut senders = BTreeMap::new();
+    for n in (1..next.0).rev() {
+        let header = match tx.ciphertext(Seq(n)).await? {
+            Some(bytes) => match LogRecord::decode(&bytes)? {
+                LogRecord::Message(m) => m.header,
+                LogRecord::Commit(c) => c.header,
+                LogRecord::Notice(notice) => {
+                    if let Some(proof) = notice.burn_proof {
+                        let tombstone = proof.0.statement;
+                        erased.insert(tombstone.seq, tombstone.signed_header);
+                    }
+                    continue;
+                }
+            },
+            None => erased
+                .remove(&Seq(n))
+                .ok_or(BrokerError::Failed("missing sender history"))?,
+        };
+        let entry = senders
+            .entry(header.statement.sender_device)
+            .or_insert((0u64, header));
+        entry.0 += 1;
+    }
+    for (sender, (position, header)) in senders {
+        let link = header.statement.prev_link.next(position, &header)?;
+        tx.put(
+            StateTable::Registers,
+            state_key("sender-head", sender.as_bytes()),
+            encode(&(position, link))?,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn advance_sender(
+    tx: &mut impl SequencedTxn,
+    next: Seq,
+    header: &rtk_proto::SignedHeader,
+) -> BrokerResult<()> {
+    let key = state_key("sender-head", header.statement.sender_device.as_bytes());
+    let mut stored = tx.get(StateTable::Registers, key).await?;
+    if stored.is_none() {
+        let ready = state_key("sender-heads-ready", &[]);
+        if tx.get(StateTable::Registers, ready).await?.is_none() {
+            rebuild_heads(tx, next).await?;
+            tx.put(StateTable::Registers, ready, encode(&true)?).await?;
+            stored = tx.get(StateTable::Registers, key).await?;
+        }
+    }
+    let (position, link) = match stored {
+        Some(bytes) => decode::<(u64, rtk_proto::ChainLink)>(&bytes)?,
+        None => (0, rtk_proto::ChainLink::GENESIS),
+    };
+    if header.statement.prev_link != link {
+        return Err(BrokerError::refused(Outcome::HeaderMismatch));
+    }
+    let position = position
+        .checked_add(1)
+        .ok_or(BrokerError::Failed("sender position overflow"))?;
+    let link = link.next(position, header)?;
+    tx.put(StateTable::Registers, key, encode(&(position, link))?)
+        .await?;
+    Ok(())
 }
 
 /// One bridge attachment's admission handoff, kept until it lapses (PRD §17.6, §4.3).
@@ -1166,8 +1247,9 @@ where
         Ok(lease)
     }
 
-    /// The cancellation boundary is fence acquisition, before any transaction writes.
-    /// Once acquired, the actor owns the operation through publication even if its caller ends.
+    /// The cancellation boundary is acquisition of the fence used to write.
+    /// A discarded discovery transaction does not admit the operation. Once
+    /// admitted, the actor owns it through publication even if its caller ends.
     async fn begin(&mut self, lease: SequencerLease) -> BrokerResult<P::Txn> {
         let primary = self.shared.journals.primary.clone();
         let Some((closer, expires)) = self.command_session.take() else {
@@ -1387,7 +1469,10 @@ where
                     Ok(seq)
                 }
                 .await;
-                let _ = reply.send(self.fenced(result).await);
+                let result = self.fenced(result).await;
+                if rtk_env::failpoint!("broker.before_member_transport_reply").is_ok() {
+                    let _ = reply.send(result);
+                }
             }
             Command::ReadClaim {
                 caller,
@@ -1396,7 +1481,10 @@ where
                 reply,
             } => {
                 let result = self.read_claim(&caller, message, request).await;
-                let _ = reply.send(self.fenced(result).await);
+                let result = self.fenced(result).await;
+                if rtk_env::failpoint!("broker.before_read_claim_reply").is_ok() {
+                    let _ = reply.send(result);
+                }
             }
             Command::DeliveryState {
                 target,
@@ -2050,7 +2138,7 @@ where
             changes: None,
             last_at: None,
             wake_seq: None,
-            pending_retention: None,
+            pending_floor: None,
         });
         let mut roster = match txn.get(StateTable::Registers, roster_key()).await? {
             Some(bytes) => decode::<Roster>(&bytes)?,
@@ -2154,6 +2242,58 @@ where
         Ok(())
     }
 
+    async fn require_open_at(&mut self, txn: &mut P::Txn) -> BrokerResult<()> {
+        self.closure = txn
+            .get(StateTable::Registers, crate::closure::key())
+            .await?
+            .map(|bytes| decode(&bytes))
+            .transpose()?;
+        self.require_open()
+    }
+
+    /// The actor could not hold the writer during repair. Recheck the caller
+    /// against the applied records on the new connection, keeping any stricter
+    /// restriction supplied by its home. The roster and policy are synced by
+    /// version, but the retention deadline can change without either version.
+    async fn recheck_acceptance(
+        &mut self,
+        tx: &mut P::Txn,
+        caller: &mut Caller,
+        lease: SequencerLease,
+    ) -> BrokerResult<()> {
+        let scope = Scope::Space(self.space);
+        let shared = &self.shared;
+        shared.journals.require_not_fail_closed()?;
+        if shared.leases.held(scope) != Some(lease) {
+            return Err(BrokerError::refused(Outcome::Fenced));
+        }
+        if shared
+            .journal_revoked(Some(tx), caller.principal, caller.device)
+            .await?
+        {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        caller.probationary |= shared
+            .probationary_at(Some(tx), caller.org, caller.principal)
+            .await?;
+        self.retention_policy = shared
+            .journals
+            .authority_at(Some(tx), scope, crate::retention_policy::key())
+            .await?
+            .map(|bytes| decode(&bytes))
+            .transpose()?;
+        if let Some(bytes) = tx
+            .get(
+                StateTable::Registers,
+                crate::retention_policy::deadline_key(),
+            )
+            .await?
+        {
+            self.retention_next = decode(&bytes)?;
+        }
+        Ok(())
+    }
+
     /// Discover the authority dependencies under the fence, after deduplication and
     /// before charging a budget or changing any state. Repair and enrollment calls
     /// need their own writers. If any are needed, drop this transaction and repeat
@@ -2161,23 +2301,38 @@ where
     async fn begin_acceptance(
         &mut self,
         lease: SequencerLease,
-        caller: &Caller,
+        caller: &mut Caller,
         dedup: rtk_proto::DedupKey,
         input: Accepting<'_>,
-    ) -> BrokerResult<(P::Txn, SpaceState, Option<Acceptance>, EnrollmentChecks)> {
+    ) -> BrokerResult<AcceptanceFence<P::Txn>> {
         let mut enrollment = EnrollmentChecks::new();
-        loop {
+        let mut retry = false;
+        let (txn, state, prior, now) = loop {
+            let session = self.command_session.clone();
             let mut tx = self.begin(lease).await?;
             let state = self.sync(&mut tx).await?;
             self.member(caller)?;
-            if let Some(bytes) = tx.get_dedup(dedup).await? {
-                return Ok((tx, state, Some(decode(&bytes)?), enrollment));
+            if retry {
+                self.recheck_acceptance(&mut tx, caller, lease).await?;
             }
+            let now = self.now();
+            if let Some((closer, expires)) = &session
+                && let Some(reason) = crate::session::ended(closer, *expires, now)
+            {
+                return Err(BrokerError::refused(reason));
+            }
+            let prior = tx
+                .get_dedup(dedup)
+                .await?
+                .map(|bytes| decode(&bytes))
+                .transpose()?;
             let journals = &self.shared.journals;
             // With no outstanding repair or enrollment call, the fenced
             // lookups below already have everything they need.
-            if self.shared.enrollment.is_none() && !journals.has_blocked_scope() {
-                return Ok((tx, state, None, enrollment));
+            if prior.is_some()
+                || (self.shared.enrollment.is_none() && !journals.has_blocked_scope())
+            {
+                break (tx, state, prior, now);
             }
             let mut principals = BTreeSet::new();
             let mut devices = BTreeSet::new();
@@ -2196,7 +2351,7 @@ where
                         }
                     }
                 }
-                Accepting::Message(header, now) => {
+                Accepting::Message(header) => {
                     if header.kind == Kind::Request
                         && let Audience::Principals(targets) = &header.audience
                     {
@@ -2243,22 +2398,43 @@ where
             }
             principals.extend(devices.iter().map(|&(p, _)| p));
             principals.retain(|p| journals.needs_repair(Scope::Principal(*p)));
-            devices
-                .retain(|pair| self.shared.enrollment.is_some() && !enrollment.contains_key(pair));
-            if principals.is_empty() && devices.is_empty() {
-                return Ok((tx, state, None, enrollment));
+            let need_enrollment = self.shared.enrollment.is_some()
+                && devices.iter().any(|pair| !enrollment.contains_key(pair));
+            if principals.is_empty() && !need_enrollment {
+                break (tx, state, None, now);
             }
             drop(tx);
+            self.command_session = session;
+            retry = true;
             for principal in principals {
                 journals.settle(Scope::Principal(principal)).await?;
             }
+            if self.shared.enrollment.is_none() {
+                continue;
+            }
+            // No earlier enrollment answer spans another repair wait.
+            if self
+                .shared
+                .inactive(caller.principal, caller.device)
+                .await?
+            {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+            enrollment.clear();
             for (principal, device) in devices {
                 enrollment.insert(
                     (principal, device),
                     self.shared.inactive(principal, device).await?,
                 );
             }
-        }
+        };
+        Ok(AcceptanceFence {
+            txn,
+            state,
+            prior,
+            enrollment,
+            now,
+        })
     }
 
     /// Enrollment was checked before this transaction. Re-read the monotonic
@@ -2285,7 +2461,7 @@ where
     /// Accept, deduplicate, schedule and fan out one application message (§10.1, §6.4).
     async fn send(
         &mut self,
-        caller: Caller,
+        mut caller: Caller,
         message: SendMessage,
         proven_parent: Option<ParentAncestry>,
         decision: Option<crate::metadata::Decision>,
@@ -2295,8 +2471,6 @@ where
         let shared = self.shared.clone();
         let header = message.header.statement.clone();
         let digest = message.header.digest()?;
-        let now = self.now();
-        let mut retention_next = self.retention_deadline(&header, now)?;
         let (epoch, body) = self.read_content(&caller, &message).await?;
         let key = SendKey {
             sender_device: caller.device,
@@ -2306,12 +2480,19 @@ where
         };
         let dedup = send_dedup_key(&key)?;
         let input = if decision.is_some() {
-            Accepting::Message(&header, now)
+            Accepting::Message(&header)
         } else {
             Accepting::Preview
         };
-        let (mut txn, mut state, prior, enrollment) =
-            self.begin_acceptance(lease, &caller, dedup, input).await?;
+        let AcceptanceFence {
+            mut txn,
+            mut state,
+            prior,
+            enrollment,
+            now,
+        } = self
+            .begin_acceptance(lease, &mut caller, dedup, input)
+            .await?;
         if let Some(prior) = prior {
             drop(txn);
             if prior.header_digest != digest {
@@ -2319,6 +2500,7 @@ where
             }
             return self.accepted(prior.seq, true).await.map(Some);
         }
+        let mut retention_next = self.retention_deadline(&header, now)?;
         let Some(policy_decision) = decision else {
             // Release both the actor and its writer while the caller runs
             // the guest. The commit pass repeats all checks under the fence.
@@ -2331,12 +2513,7 @@ where
         if header.effect_class == Some(EffectClass::E1) || header.budget_claim.is_some() {
             txn.require_e1().await?;
         }
-        self.closure = txn
-            .get(StateTable::Registers, crate::closure::key())
-            .await?
-            .map(|bytes| decode(&bytes))
-            .transpose()?;
-        self.require_open()?;
+        self.require_open_at(&mut txn).await?;
         crate::mls::check_epoch(epoch, state.epoch)?;
         if header.policy_generation != self.policy.generation {
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
@@ -2345,7 +2522,7 @@ where
         let before_send = state;
         let accepted_at = state.stamp(now);
         if let Some(deadline) = header.retention_class.attachment_deadline() {
-            let envelope = retention::retention_envelope(&header, self.retention_policy)?;
+            let envelope = retention::retention_envelope(&header, self.retention_policy, state.pending_floor)?;
             rtk_retention::policy::check_attachment_floor(
                 envelope.retention.with_attachment_deadline(Some(deadline)),
                 accepted_at,
@@ -2372,23 +2549,31 @@ where
         {
             return Err(BrokerError::refused(Outcome::HeaderMismatch));
         }
-        let revising = header.claimed_state_change == Some(StateChange::RetentionPolicy);
-        if revising
-            && (header.kind != Kind::Control
-                || header.op_class != OpClass::Control
-                || header.audience != rtk_proto::Audience::ThreadSubscribers
-                || !holds(&self.rights_of(caller.principal), rights::ADMIN)
-                || !self
-                    .policy
-                    .unexpired(caller.principal, rights::ADMIN, accepted_at))
+        if closing
+            && !self.policy.may_close(
+                caller.principal,
+                state.last_at.map_or(now, |last| last.max(now)),
+            )
         {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
-        if closing && state.pending_retention.is_some() {
-            return Err(BrokerError::refused(Outcome::PolicyInputStale));
-        }
-        if closing && !self.policy.may_close(caller.principal, accepted_at) {
-            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        if let Some(StateChange::RaiseRetentionFloor(_)) = header.claimed_state_change {
+            if header.kind != Kind::Control
+                || header.op_class != OpClass::Control
+                || header.audience != Audience::ThreadSubscribers
+                || header.burn_class != Default::default()
+            {
+                return Err(BrokerError::refused(Outcome::HeaderMismatch));
+            }
+            if !holds(
+                &self.rights_at(
+                    caller.principal,
+                    state.last_at.map_or(now, |last| last.max(now)),
+                ),
+                rights::ADMIN,
+            ) {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
         }
         let role_rights = self.rights_of(caller.principal);
         let registry = &shared.registry;
@@ -2449,7 +2634,7 @@ where
             closed_external,
         } = if let Some(change) = header.claimed_state_change
             && !closing
-            && !revising
+            && !matches!(change, StateChange::RaiseRetentionFloor(_))
         {
             self.apply_claim(&mut txn, &caller, &header, change, now, &enrollment)
                 .await?
@@ -2471,7 +2656,7 @@ where
         }
         self.check_dispatch_consent(&mut txn, &caller, &header, now)
             .await?;
-        let (grants, wake, pending_wakes) = self
+        let (grants, joins, wake, pending_wakes) = self
             .grant_wakes(
                 &caller,
                 &header,
@@ -2502,13 +2687,25 @@ where
                 return Err(BrokerError::Overloaded { retry_after });
             }
         };
+        advance_sender(&mut txn, state.next_seq, &message.header).await?;
         let mut next = state;
+        if let Some(StateChange::RaiseRetentionFloor(floor)) = header.claimed_state_change {
+            let prior = state.pending_floor.filter(|(generation, _)| {
+                self.retention_policy
+                    .is_none_or(|(published, _)| published <= *generation)
+            });
+            next.pending_floor = Some((
+                header.policy_generation,
+                prior.map_or(floor, |(_, old)| old.max(floor)),
+            ));
+        }
         let record = LogRecord::Message(MessageRecord {
             header: message.header,
             mls: message.mls,
             accepted_at,
             epoch,
             grants,
+            joins,
             wake,
             post: None,
         });
@@ -2552,9 +2749,6 @@ where
         next.next_seq = Seq(acceptance.seq.0 + 1);
         if pending_wakes.is_some() {
             next.wake_seq = Some(acceptance.seq);
-        }
-        if revising {
-            next.pending_retention = Some(acceptance.seq);
         }
         if header.op_class == OpClass::Control
             && self.guest(caller.principal).is_none()
@@ -3364,8 +3558,8 @@ where
             StateChange::Accept
             | StateChange::Dispute
             | StateChange::ResolveDispute
-            | StateChange::CloseSpace
-            | StateChange::RetentionPolicy => {
+            | StateChange::RaiseRetentionFloor(_)
+            | StateChange::CloseSpace => {
                 return Ok(ClaimChange::default());
             }
         }
@@ -3585,17 +3779,19 @@ where
         ceiling: WakeLevel,
     ) -> BrokerResult<(
         BTreeMap<PrincipalId, WakeLevel>,
+        BTreeMap<PrincipalId, WakeLevel>,
         Option<Outcome>,
         Option<PendingWakes>,
     )> {
         let request = WakeRequest::new(header.wake_requested, header.wake_targets.iter().copied())?;
         if request.wake_requested() == WakeLevel::None {
-            return Ok((BTreeMap::new(), None, None));
+            return Ok((BTreeMap::new(), BTreeMap::new(), None, None));
         }
         if caller.probationary && request.wake_targets().len() > 1 {
             // A probationary identity never multicasts (§13.3): waking several principals with
             // one message is refused for all of them, never silently trimmed.
             return Ok((
+                BTreeMap::new(),
                 BTreeMap::new(),
                 Some(Outcome::WakeDenied {
                     reason: Some(rtk_types::WakeReason::NoRight),
@@ -3615,6 +3811,7 @@ where
         let rights = wake_rights(role_rights, caller.probationary);
         let members = self.roster.principals();
         let mut grants = BTreeMap::new();
+        let mut joins = BTreeMap::new();
         // The reduction the sender reads is that of the target granted least.
         let mut outcome: Option<(WakeLevel, Outcome)> = None;
         let mut reduce = |granted: WakeLevel, reduced: Outcome| {
@@ -3680,6 +3877,16 @@ where
                     now,
                 ));
             }
+            if let Some(covering) = grant.coalesced_level {
+                // The covering grant may be higher than this sender or recipient allows.
+                joins.insert(
+                    *target,
+                    covering
+                        .min(rights.authorized_level(grant.requested, *target))
+                        .min(consent_ceiling)
+                        .min(quiet),
+                );
+            }
             if grant.granted != WakeLevel::None {
                 grants.insert(*target, grant.granted);
                 let _ = pending.cycles.record_edge(now, caller.principal, *target);
@@ -3688,7 +3895,7 @@ where
                 reduce(grant.granted, reduced);
             }
         }
-        Ok((grants, outcome.map(|(_, outcome)| outcome), Some(pending)))
+        Ok((grants, joins, outcome.map(|(_, outcome)| outcome), Some(pending)))
     }
 
     /// Write one pointer per recipient queue (§15.1); a recipient at its queue limit gets none
@@ -4011,7 +4218,7 @@ where
     /// Sequence an MLS commit with its roster delta (one commit per epoch, §7, APX-A-MLS-DS).
     async fn commit(
         &mut self,
-        caller: Caller,
+        mut caller: Caller,
         commit: MembershipCommit,
         envelope: Envelope,
         vouched: Vouched,
@@ -4021,7 +4228,6 @@ where
         let shared = self.shared.clone();
         let header = commit.header.statement.clone();
         let digest = commit.header.digest()?;
-        let now = self.now();
         if header.op_class != OpClass::Membership || envelope.content_type != ContentType::Commit {
             return Err(BrokerError::refused(Outcome::HeaderMismatch));
         }
@@ -4032,8 +4238,14 @@ where
             idempotency_key: header.idempotency_key,
         };
         let dedup = send_dedup_key(&key)?;
-        let (mut txn, state, prior, enrollment) = self
-            .begin_acceptance(lease, &caller, dedup, Accepting::Membership(&commit))
+        let AcceptanceFence {
+            mut txn,
+            state,
+            prior,
+            enrollment,
+            now,
+        } = self
+            .begin_acceptance(lease, &mut caller, dedup, Accepting::Membership(&commit))
             .await?;
         if let Some(prior) = prior {
             drop(txn);
@@ -4043,7 +4255,7 @@ where
             return self.accepted(prior.seq, true).await;
         }
         if !commit.adds.is_empty() {
-            self.require_open()?;
+            self.require_open_at(&mut txn).await?;
         }
         crate::mls::check_epoch(envelope.epoch, state.epoch)?;
         // Something sequenced since, or the time, may have taken the right this commit rests on. What
@@ -4251,6 +4463,7 @@ where
         let decision = self.accept(&machine, now, &request)?;
         let acceptance = match decision {
             SequencerDecision::Accepted(acceptance) => {
+                advance_sender(&mut txn, state.next_seq, &commit.header).await?;
                 // Last, so that a commit that is refused or repeated costs nobody a join.
                 self.limit_joins(&mut txn, &caller, &commit, &validations, now)
                     .await?;
@@ -4993,8 +5206,8 @@ where
         policy.check_change(
             &current,
             caller.principal,
-            at,
             floor_update.as_ref().map(|(action, _)| action),
+            at,
         )?;
         if policy.succession.is_some() && shared.appointed.is_none() {
             shared
@@ -5002,16 +5215,8 @@ where
                 .retain_member_projection(&shared.state_directory)?;
         }
         // Retention comes with every published policy; only an administrator's sets it.
-        let retention = retention.filter(|_| current.administers(caller.principal, at));
-        if retention.is_some()
-            && self.state.pending_retention.is_some_and(|pending| {
-                policy
-                    .retention_through
-                    .is_none_or(|through| through < pending || through >= self.state.next_seq)
-            })
-        {
-            return Err(BrokerError::refused(Outcome::PolicyInputStale));
-        }
+        let retention =
+            retention.filter(|_| holds(&current.rights_at(caller.principal, at), rights::ADMIN));
         if policy.card.is_some()
             && (current.visibility != policy.visibility || policy.card != current.card)
         {
@@ -5074,7 +5279,6 @@ where
             self.floor = floor;
         }
         if let Some(retention) = retention {
-            self.state.pending_retention = None;
             self.retention_policy = Some((self.policy.generation, retention));
             // The authority commit already changed the envelope. Even if deriving or
             // persisting its schedule fails, the live actor must service the new policy.
@@ -5248,13 +5452,10 @@ where
                 Err(BrokerError::refused(Outcome::PolicyDenied))
             };
         }
-        if !self.policy.unexpired(caller.principal, rights::BURN, now) {
-            return Err(BrokerError::refused(Outcome::PolicyDenied));
-        }
         authorize(
             &self.shared.registry,
             caller.principal,
-            &self.rights_of(caller.principal),
+            &self.rights_at(caller.principal, now),
             rights::BURN,
             self.space,
             None,
@@ -5308,9 +5509,6 @@ where
                     }
                 };
                 self.may_burn(&caller, &header.statement, now)?;
-                if self.state.pending_retention.is_some() {
-                    return Err(BrokerError::refused(Outcome::PolicyInputStale));
-                }
                 // The signed header carries the message's retention envelope (§6.3,
                 // §8.3). Refuse before journaling any suppression or publishing a notice.
                 let current = shared
@@ -5319,20 +5517,11 @@ where
                     .await?
                     .map(|bytes| decode::<(Generation, rtk_types::RetentionClass)>(&bytes))
                     .transpose()?;
-                let envelope = match current {
-                    Some((generation, retention)) => rtk_retention::policy::Envelope {
-                        retention: rtk_retention::policy::live_retention(
-                            retention,
-                            header.statement.retention_class,
-                        )
-                        .map_err(|e| BrokerError::from_outcome(&e))?,
-                        generation,
-                    },
-                    None => rtk_retention::policy::Envelope {
-                        retention: header.statement.retention_class,
-                        generation: header.statement.policy_generation,
-                    },
-                };
+                let envelope = retention::retention_envelope(
+                    &header.statement,
+                    current,
+                    self.state.pending_floor,
+                )?;
                 if now
                     < envelope
                         .floor_at(record.accepted_at())
@@ -5435,7 +5624,11 @@ where
     /// What `principal` may do in the space by the broker's roles. A guest reads, whatever a role
     /// says; what it sends is judged by its link.
     fn rights_of(&self, principal: PrincipalId) -> BTreeSet<rtk_policy::Right> {
-        let mut rights = self.policy.rights_of(principal);
+        self.rights_at(principal, self.now())
+    }
+
+    fn rights_at(&self, principal: PrincipalId, at: Timestamp) -> BTreeSet<rtk_policy::Right> {
+        let mut rights = self.policy.rights_at(principal, at);
         if self.guest(principal).is_some() {
             rights.retain(|right| right.as_str() == rights::READ);
         }
@@ -6681,7 +6874,7 @@ where
     let keys = shared.keys.clone();
     let job_record = record.clone();
     let (seq, generation, burns) = (committed.seq, committed.generation, committed.burns);
-    let frames = run_compute(shared, move || {
+    let (frames, joins) = run_compute(shared, move || {
         let signer = keys.signer();
         let mut frames = BTreeMap::new();
         for class in classes(&job_record) {
@@ -6689,10 +6882,25 @@ where
                 frames.insert(class, frame);
             }
         }
-        Ok(frames)
+        // Share the ciphertext even when every target has a different signed proof.
+        let mut joins = BTreeMap::new();
+        if let LogRecord::Message(m) = &*job_record
+            && !m.joins.is_empty()
+        {
+            let message = rtk_types::MessageRef {
+                space,
+                seq,
+                header_digest: m.header.digest()?,
+            };
+            for (&recipient, &level) in &m.joins {
+                joins.insert(recipient, signer.join(message, recipient, level)?);
+            }
+        }
+        Ok((frames, joins))
     })
     .await?;
     Ok(LiveItem {
+        joins,
         space,
         seq,
         burns,

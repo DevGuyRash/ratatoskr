@@ -334,9 +334,6 @@ pub(crate) fn enqueue(
     }
     if !history_only {
         crate::activation::mark_unread(ctx.tx, message)?;
-        if !bundled {
-            crate::activation::arrived(ctx, &header, &validated.annotation().statement)?;
-        }
     }
     index_entry(
         ctx.tx,
@@ -1107,12 +1104,9 @@ fn gate(
             Some(message.seq),
         )
     };
-    // A wake above the one that was granted joins nothing: the broker refused it.
-    let joined =
-        joined.filter(|covering| level_under(WakeLevel::Interrupt) <= covering.wake_granted);
     let granted = joined
         .as_ref()
-        .map_or(annotation.wake_granted, |covering| covering.wake_granted);
+        .map_or(annotation.wake_granted, |join| join.statement.level);
     let cycles = runtime.cycles.entry(message.space).or_default();
     let dispatch = rtk_wake::dispatch_wake(
         &mut runtime.endpoint,
@@ -1317,7 +1311,13 @@ fn gate(
         crate::safety::start_interrupt(ctx, message, payload)?;
     }
     let gates = match &joined {
-        Some(covering) => GatesPassed::attest_joined(&validated, level, covering),
+        Some(join) => GatesPassed::attest_joined(
+            &validated,
+            level,
+            me,
+            join,
+            &crate::sequencer::key(ctx, message.space)?,
+        ),
         None => GatesPassed::attest(&validated, level),
     };
     let inherited_constraints = if header.kind == Kind::Request {

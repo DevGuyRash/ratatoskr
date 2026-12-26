@@ -1272,7 +1272,7 @@ async fn scenario(mut env: Env) {
                 gateway_endpoint.clone(),
             )
         };
-        let retained = |principal: rtk_types::PrincipalId| -> usize {
+        let retained = |principal: rtk_types::PrincipalId| -> i64 {
             rusqlite::Connection::open(&copy)
                 .unwrap()
                 .query_row(

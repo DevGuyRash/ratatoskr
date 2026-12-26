@@ -57,6 +57,12 @@ pub struct Envelope {
     pub generation: Generation,
 }
 
+/// A configured default cannot shorten a mandatory retention floor (§8.3).
+/// Explicit finite ceilings are validated separately and never discarded.
+pub fn default_ceiling(floor: DurationMs, configured: DurationMs) -> Option<DurationMs> {
+    (configured >= floor).then_some(configured)
+}
+
 impl Envelope {
     pub fn new(
         floor: DurationMs,
@@ -65,7 +71,7 @@ impl Envelope {
         generation: Generation,
     ) -> Result<Self, Error> {
         let ceiling = match ceiling {
-            Ceiling::Default if burn_enabled => Some(defaults::BURN_CEILING),
+            Ceiling::Default if burn_enabled => default_ceiling(floor, defaults::BURN_CEILING),
             Ceiling::Default | Ceiling::Infinite => None,
             Ceiling::Finite(c) => Some(c),
         };

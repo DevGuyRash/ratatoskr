@@ -396,3 +396,223 @@ async fn import_reports_the_missing_position_and_stale_text_history() {
     drop((a, b));
     fixture.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn qr_export_reuses_transfer_slots_across_a_long_conversation() {
+    let fixture = governance::Fixture::with_members(2).await;
+    let space = fixture.space;
+    let alice = &fixture.members[0];
+    let api = api::Api::start(fixture.dirs[0].path(), alice.clone()).await;
+    let sender = alice.endpoint();
+    let info = sender.space_info(space).await.unwrap();
+    let a = alice.sequencer().await.unwrap();
+    let bob = &fixture.members[1];
+    bob.sequencer().await.unwrap().stop().await.unwrap();
+    let mut receiver = rtk_sdk::QrReceiver::new(bob.endpoint().clone());
+    let mut messages = Vec::new();
+    // The text alone needs more than 256 symbols at 1024 bytes each.
+    for i in 0..17 {
+        let id = sender
+            .send_text(
+                space,
+                info.main_thread,
+                format!("{i} {}", "word ".repeat(3200)),
+            )
+            .await
+            .unwrap();
+        a.wait_accepted(id, governance::WAIT).await.unwrap();
+        messages.push(sender.sent_ref(id).await.unwrap());
+    }
+    let last = sender
+        .send_text(space, info.main_thread, "end".into())
+        .await
+        .unwrap();
+    let end = a.wait_accepted(last, governance::WAIT).await.unwrap();
+    messages.push(sender.sent_ref(last).await.unwrap());
+    assert_eq!(
+        bob.endpoint().space_info(space).await.unwrap().cursor,
+        info.cursor
+    );
+    let mut request = BundleExportRequest {
+        spaces: vec![space],
+        after: Some(info.cursor),
+        include_outbox: false,
+        qr: true,
+        cursor: None,
+    };
+    let mut count = 0;
+    let mut sequences = 0;
+    let mut late = None;
+    let mut first_cursor = None;
+    loop {
+        let page = api::completed(api.call::<ops::BundleExport>(&request).await);
+        let parts = page.items;
+        assert!(parts.len() <= 256);
+        if request.cursor.is_none() {
+            // The first sequence fits once, but not twice. A failed attempt
+            // must leave the spare slots free and the first page intact.
+            assert!(parts.len() > 128 && parts.len() < 256);
+            assert!(matches!(
+                api.call::<ops::BundleExport>(&request).await.reply,
+                Reply::Reported {
+                    outcome: Outcome::Overloaded,
+                    ..
+                }
+            ));
+            let probe = TransferId([43; 16]);
+            api::completed(
+                api.call::<ops::BlobWrite>(&BlobWriteRequest {
+                    upload: probe,
+                    offset: 0,
+                    data: vec![1],
+                    complete: true,
+                })
+                .await,
+            );
+            api::completed(
+                api.call::<ops::BlobRemove>(&BlobRequest { upload: probe })
+                    .await,
+            );
+        }
+        count += parts.len();
+        let total = parts.len();
+        for (index, part) in parts.into_iter().enumerate() {
+            let chunk = api::completed(
+                api.call::<ops::BlobRead>(&BlobReadRequest {
+                    upload: part.upload,
+                    offset: 0,
+                    length: u32::try_from(part.size).unwrap(),
+                })
+                .await,
+            );
+            assert!(chunk.complete);
+            assert_eq!(
+                receiver.scan(&chunk.data).await.unwrap().is_some(),
+                index + 1 == total
+            );
+            api::completed(
+                api.call::<ops::BlobRemove>(&BlobRequest {
+                    upload: part.upload,
+                })
+                .await,
+            );
+        }
+        sequences += 1;
+        assert!(sequences <= 18);
+        let Some(cursor) = page.next_cursor else {
+            break;
+        };
+        if sequences == 1 {
+            first_cursor = Some(cursor.clone());
+            // Shrink the already exported prefix by multiple messages, so
+            // repacking from the beginning would move the next boundary.
+            for &message in &messages[..2] {
+                bob.endpoint().body(message).await.unwrap();
+                sender.burn_local(message).await.unwrap();
+                assert!(sender.body(message).await.is_err());
+            }
+            let id = sender
+                .send_text(space, info.main_thread, "after snapshot".into())
+                .await
+                .unwrap();
+            a.wait_accepted(id, governance::WAIT).await.unwrap();
+            late = Some(sender.sent_ref(id).await.unwrap());
+        }
+        request.cursor = Some(cursor);
+    }
+    assert!(count > 256 && sequences >= 2);
+    assert!(bob.endpoint().body(late.unwrap()).await.is_err());
+    assert_eq!(bob.endpoint().space_info(space).await.unwrap().cursor, end);
+    for message in messages {
+        bob.endpoint().body(message).await.unwrap();
+    }
+    drop(receiver);
+    // A different scan is still at the first boundary. A deletion in
+    // its unread suffix must be reported instead of silently skipping it.
+    request.cursor = first_cursor;
+    sender
+        .burn_local(sender.sent_ref(last).await.unwrap())
+        .await
+        .unwrap();
+    let reply = api.call::<ops::BundleExport>(&request).await;
+    assert!(matches!(reply.reply, Reply::Reported {
+        outcome: Outcome::BundleStale, reason: Some(reason), ..
+    } if reason.contains("begin again")));
+    request.after = Some(end);
+    request.cursor = None;
+    assert!(
+        !api::completed(api.call::<ops::BundleExport>(&request).await)
+            .items
+            .is_empty()
+    );
+    api.close().await;
+    drop(a);
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_outbox_sends_in_a_published_page_are_beyond_recall() {
+    let fixture = governance::Fixture::with_members(2).await;
+    let space = fixture.space;
+    let bob = &fixture.members[1];
+    bob.sequencer().await.unwrap().stop().await.unwrap();
+    let api = api::Api::start(fixture.dirs[1].path(), bob.clone()).await;
+    let sender = bob.endpoint();
+    let info = sender.space_info(space).await.unwrap();
+    let mut settings = sender.operational_defaults().await.unwrap();
+    settings.bundle_max_items = 1;
+    sender
+        .configure_operational_defaults(settings)
+        .await
+        .unwrap();
+    let send = |text: &str| sender.send_text(space, info.main_thread, text.to_owned());
+    let first = send("first page").await.unwrap();
+    let second = send("later page").await.unwrap();
+    let mut request = BundleExportRequest {
+        spaces: vec![space],
+        after: Some(info.cursor),
+        include_outbox: true,
+        qr: true,
+        cursor: None,
+    };
+    let page = api::completed(api.call::<ops::BundleExport>(&request).await);
+    assert!(page.next_cursor.is_some());
+    assert!(!sender.withdraw_text(first).await.unwrap());
+    assert!(sender.withdraw_text(second).await.unwrap());
+
+    // Leave the first page staged and use every remaining transfer slot.
+    for index in page.items.len()..256 {
+        api::completed(
+            api.call::<ops::BlobWrite>(&BlobWriteRequest {
+                upload: TransferId((index as u128).to_be_bytes()),
+                offset: 0,
+                data: Vec::new(),
+                complete: true,
+            })
+            .await,
+        );
+    }
+    // Put the new send in the refused page alongside the first, which
+    // remains in the offline outbox until the broker acknowledges it.
+    let mut settings = sender.operational_defaults().await.unwrap();
+    settings.bundle_max_items = 2;
+    sender
+        .configure_operational_defaults(settings)
+        .await
+        .unwrap();
+    for qr in [true, false] {
+        request.qr = qr;
+        let refused = send("no room").await.unwrap();
+        assert!(matches!(
+            api.call::<ops::BundleExport>(&request).await.reply,
+            Reply::Reported {
+                outcome: Outcome::Overloaded,
+                ..
+            }
+        ));
+        assert!(sender.withdraw_text(refused).await.unwrap());
+    }
+    assert!(!sender.withdraw_text(first).await.unwrap());
+    api.close().await;
+    fixture.close().await;
+}

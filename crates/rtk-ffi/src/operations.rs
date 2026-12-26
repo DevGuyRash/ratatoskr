@@ -368,6 +368,7 @@ fn render_body(body: SealedBodyView) -> Result<Value, SdkError> {
             author_verified: shared.author_verified,
         }),
         "lineage" => body.lineage,
+        "burn_label" => body.burn_label,
         "attachments" => body.attachments,
         "reply_to" => body.reply_to,
         "reply" => reply,

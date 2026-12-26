@@ -27,6 +27,7 @@ pub(crate) struct LiveItem {
     pub(crate) burns: u64,
     pub(crate) record: Arc<LogRecord>,
     pub(crate) frames: BTreeMap<ViewClass, Frame>,
+    pub(crate) joins: BTreeMap<rtk_types::PrincipalId, rtk_proto::Signed<rtk_proto::WakeJoin>>,
 }
 
 /// How many recent burns a space keeps by position.
@@ -95,11 +96,29 @@ impl Burns {
 
 impl LiveItem {
     /// The frame `recipient` receives, if any.
-    pub(crate) fn frame_for(&self, recipient: Recipient) -> Option<&Frame> {
-        match classify(&self.record, self.seq, recipient) {
-            ViewClass::Skip => None,
-            class => self.frames.get(&class),
+    pub(crate) fn frame_for(
+        &self,
+        recipient: Recipient,
+        joins: bool,
+    ) -> BrokerResult<Option<Frame>> {
+        let class = classify(&self.record, self.seq, recipient).negotiated(joins);
+        if let ViewClass::Joined(principal) = class {
+            let delivery = self
+                .frames
+                .get(&ViewClass::Message(rtk_types::WakeLevel::None))
+                .ok_or(BrokerError::Failed("missing delivery"))?
+                .open()?;
+            let join = self
+                .joins
+                .get(&principal)
+                .ok_or(BrokerError::Failed("missing joined wake"))?
+                .clone();
+            return Ok(Some(Frame::wrap(
+                0,
+                &rtk_proto::JoinedDelivery { delivery, join },
+            )?));
         }
+        Ok(self.frames.get(&class).cloned())
     }
 }
 

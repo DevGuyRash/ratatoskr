@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use rtk_proto::{BrokerId, Frame, caps, ops as core_ops};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
 use rtk_types::{DurationMs, OrgId, PrincipalId, SpaceId};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, oneshot};
 use tokio::task::JoinSet;
 
 use crate::config::Limits;
@@ -95,8 +95,8 @@ pub(crate) enum Placed {
     Here(Frame),
     /// In a lane. Its answer comes from [`Lanes::answers`].
     Waits,
-    /// Nowhere, with the answer that says so.
-    Full(Frame),
+    /// A placement refusal or the result awaited by a synchronous POST.
+    Answer(Vec<Frame>),
 }
 
 pub(crate) fn overloaded(limits: &Limits) -> BrokerError {
@@ -116,10 +116,18 @@ fn bytes(frames: &[Frame]) -> usize {
     frames.iter().map(|frame| frame.body.len()).sum()
 }
 
+/// A POST can wait for its own answer without blocking the scheduler.
+/// WSS and live HTTPS instead collect answers from the connection.
+struct Request {
+    keys: Vec<Lane>,
+    frame: Frame,
+    post: Option<oneshot::Sender<Vec<Frame>>>,
+}
+
 #[derive(Default)]
 pub(crate) struct Lanes {
     active: HashSet<Lane>,
-    waiting: VecDeque<(Vec<Lane>, Frame)>,
+    waiting: VecDeque<Request>,
     queued: HashSet<Lane>,
     waiting_bytes: usize,
     running: JoinSet<(Vec<Lane>, Vec<Frame>)>,
@@ -138,21 +146,42 @@ impl Lanes {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
-        let Some(lanes) = lanes_for(&frame, server.shared.federation.as_deref()) else {
+        let Some(keys) = lanes_for(&frame, server.shared.federation.as_deref()) else {
             return Placed::Here(frame);
         };
+        self.enqueue(
+            server,
+            session,
+            Request {
+                keys,
+                frame,
+                post: None,
+            },
+        )
+    }
+
+    fn enqueue<P, J>(
+        &mut self,
+        server: &Arc<Server<P, J>>,
+        session: &Arc<Session>,
+        request: Request,
+    ) -> Placed
+    where
+        P: PrimaryStore + JournalApplier + Clone + 'static,
+        J: JournalStore + Clone + 'static,
+    {
         let limits = &server.shared.limits;
-        if self.ready(&lanes) {
-            self.run(server, session, lanes, frame);
+        if self.ready(&request.keys) {
+            self.run(server, session, request);
             return Placed::Waits;
         }
-        let bytes = self.waiting_bytes.saturating_add(frame.body.len());
+        let bytes = self.waiting_bytes.saturating_add(request.frame.body.len());
         if self.waiting.len() >= WAITING || bytes > limits.max_body_bytes {
-            return Placed::Full(later(limits, frame.corr));
+            return Placed::Answer(vec![later(limits, request.frame.corr)]);
         }
         self.waiting_bytes = bytes;
-        self.queued.extend(lanes.iter().copied());
-        self.waiting.push_back((lanes, frame));
+        self.queued.extend(request.keys.iter().copied());
+        self.waiting.push_back(request);
         Placed::Waits
     }
 
@@ -187,32 +216,27 @@ impl Lanes {
         if !self.waiting.is_empty() {
             self.queued.clear();
             for _ in 0..self.waiting.len() {
-                let Some((keys, frame)) = self.waiting.pop_front() else {
+                let Some(request) = self.waiting.pop_front() else {
                     break;
                 };
-                if self.ready(&keys) {
-                    self.waiting_bytes -= frame.body.len();
-                    self.run(server, session, keys, frame);
+                if self.ready(&request.keys) {
+                    self.waiting_bytes -= request.frame.body.len();
+                    self.run(server, session, request);
                 } else {
-                    self.queued.extend(keys.iter().copied());
-                    self.waiting.push_back((keys, frame));
+                    self.queued.extend(request.keys.iter().copied());
+                    self.waiting.push_back(request);
                 }
             }
         }
         Some(Ok(answers))
     }
 
-    fn run<P, J>(
-        &mut self,
-        server: &Arc<Server<P, J>>,
-        session: &Arc<Session>,
-        lanes: Vec<Lane>,
-        frame: Frame,
-    ) where
+    fn run<P, J>(&mut self, server: &Arc<Server<P, J>>, session: &Arc<Session>, request: Request)
+    where
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
-        self.active.extend(lanes.iter().copied());
+        self.active.extend(request.keys.iter().copied());
         let (server, session) = (server.clone(), session.clone());
         let answered = self.answered.clone();
         self.running.spawn(async move {
@@ -222,8 +246,22 @@ impl Lanes {
                 router,
                 ..
             } = &*server;
+            let Request {
+                keys: lanes,
+                frame,
+                post,
+            } = request;
+            if post.as_ref().is_some_and(oneshot::Sender::is_closed) {
+                // The caller went away before this queued request started.
+                return (lanes, Vec::new());
+            }
             let (corr, asks) = (frame.corr, only_asks(frame.cap.as_str(), &frame.op));
             let mut answers = dispatch(shared, sessions, router, &session, frame).await;
+            if let Some(reply) = post {
+                // Synchronous responses use the POST's own byte budget.
+                let _ = reply.send(answers);
+                return (lanes, Vec::new());
+            }
             let before = answered.fetch_add(bytes(&answers), Ordering::Relaxed);
             let most = shared.limits.max_body_bytes.saturating_mul(ANSWERED);
             if asks && before > 0 && before.saturating_add(bytes(&answers)) > most {
@@ -280,20 +318,16 @@ fn lanes_for(
     (!spaces.is_empty()).then(|| spaces.into_iter().map(Lane::Space).collect())
 }
 
-/// A client receiving live answers on poll/events can leave a request with the
-/// same scheduler WSS uses. The POST waits only for placement in the lane.
-pub(crate) struct HttpLanes(
-    tokio::sync::mpsc::Sender<(Frame, tokio::sync::oneshot::Sender<Placed>)>,
-);
+/// Both POST modes share the same admission order and per-space queues.
+pub(crate) struct HttpLanes(tokio::sync::mpsc::Sender<(Request, oneshot::Sender<Placed>)>);
 
 impl HttpLanes {
-    pub(crate) fn start<P, J>(server: &Arc<Server<P, J>>, session: &Arc<Session>) -> Self
+    fn start<P, J>(server: &Arc<Server<P, J>>, session: &Arc<Session>) -> Self
     where
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
-        let (tx, mut rx) =
-            tokio::sync::mpsc::channel::<(Frame, tokio::sync::oneshot::Sender<Placed>)>(1);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(Request, oneshot::Sender<Placed>)>(1);
         let (owner, session) = (server.clone(), session.clone());
         server.shared.tracker.spawn(async move {
             let live = session.outbox.lock().await.tx.clone();
@@ -307,9 +341,9 @@ impl HttpLanes {
             let serve = async {
                 loop {
                     tokio::select! {
-                        Some((frame, reply)) = rx.recv() => {
+                        Some((request, reply)) = rx.recv() => {
                             if session.ended(owner.shared.now()).is_some() {return;}
-                            let _ = reply.send(lanes.place(&owner, &session, frame));
+                            let _ = reply.send(lanes.enqueue(&owner, &session, request));
                         }
                         Some(answers) = lanes.answers(&owner, &session) => {
                             let Ok(answers) = answers else {
@@ -337,14 +371,47 @@ impl HttpLanes {
         Self(tx)
     }
 
-    pub(crate) async fn place(&self, limits: &Limits, frame: Frame) -> Placed {
+    pub(crate) async fn place<P, J>(
+        server: &Arc<Server<P, J>>,
+        session: &Arc<Session>,
+        frame: Frame,
+        live: bool,
+    ) -> Placed
+    where
+        P: PrimaryStore + JournalApplier + Clone + 'static,
+        J: JournalStore + Clone + 'static,
+    {
+        let Some(keys) = lanes_for(&frame, server.shared.federation.as_deref()) else {
+            return Placed::Here(frame);
+        };
+        let lanes = session
+            .http_lanes
+            .get_or_init(|| Self::start(server, session));
         let corr = frame.corr;
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        if self.0.try_send((frame, tx)).is_ok()
-            && let Ok(placed) = rx.await
+        let (post, response) = (!live).then(oneshot::channel).unzip();
+        let (tx, rx) = oneshot::channel();
+        // Concurrent posts can arrive together. Wait for admission on the
+        // bounded channel, then apply the same queue limits as WSS.
+        if lanes
+            .0
+            .send((Request { keys, frame, post }, tx))
+            .await
+            .is_err()
         {
-            return placed;
+            return Placed::Answer(vec![later(&server.shared.limits, corr)]);
         }
-        Placed::Full(later(limits, corr))
+        match (rx.await, response) {
+            (Ok(Placed::Waits), Some(response)) => {
+                if let Ok(answers) = response.await {
+                    return Placed::Answer(answers);
+                }
+            }
+            (Ok(placed), _) => return placed,
+            (Err(_), _) => {}
+        }
+        // After handoff, loss of the scheduler is no evidence of nonexecution.
+        let mut answer = refusal(&crate::session::unanswered());
+        answer.corr = corr;
+        Placed::Answer(vec![answer])
     }
 }

@@ -93,3 +93,85 @@ async fn stale_authority_admits_a_protective_hold_but_not_a_retention_relaxation
         rtk_sdk::OutboxStatus::Queued
     );
 }
+
+#[path = "common/world.rs"]
+mod world;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_policy_publishes_the_floor_and_the_end_of_a_burn_role() {
+    use common::WAIT;
+    use rtk_broker::wire::{LogRecord, Notice};
+    use rtk_store::PrimaryStore;
+    let world = world::world().await;
+    let space = world::bare_space(&world).await;
+    let (bob, client) = world::second_member(&world, space, 317).await;
+    let alice = &world.alice.endpoint;
+    let until = alice.now().saturating_add(DurationMs::from_mins(10));
+    let burn = rtk_policy::Right::new("burn").unwrap();
+    let role = rtk_sdk::RoleWrite {
+        role: "temporary".into(),
+        expected: Generation(0),
+        rights: [burn.clone()].into(),
+        constraints: Default::default(),
+        holders: [bob.principal].into(),
+        parents: Vec::new(),
+        expires: Some(until),
+        reason: "temporary moderation".into(),
+        stop: Default::default(),
+    };
+    let id = alice
+        .write_role(space, role, rtk_sdk::RoleMutation::Create)
+        .await
+        .unwrap();
+    let seq = world.client.wait_accepted(id, WAIT).await.unwrap();
+    common::eventually(alice, || async {
+        alice.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    let base = alice.space_info(space).await.unwrap().policy_generation;
+    let floor = DurationMs::from_hours(1);
+    let change = PolicyChange {
+        retention: RetentionClass::new(floor, None),
+        ..Default::default()
+    };
+    let (id, _) = alice
+        .change_space_policy(space, base, change)
+        .await
+        .unwrap();
+    let seq = world.client.wait_accepted(id, WAIT).await.unwrap();
+    common::eventually(alice, || async {
+        alice.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    alice
+        .publish_managed_policy(&world.client, space)
+        .await
+        .unwrap();
+    let log = world
+        .primary
+        .read_space_from(space, rtk_types::Seq(1), 100)
+        .await
+        .unwrap();
+    let records: Vec<_> = log
+        .iter()
+        .map(|item| LogRecord::decode(&item.ciphertext).unwrap())
+        .collect();
+    assert!(records.iter().any(|record| matches!(record, LogRecord::Message(m)
+        if m.header.statement.claimed_state_change == Some(rtk_proto::StateChange::RaiseRetentionFloor(floor)))));
+    let policy = records
+        .iter()
+        .rev()
+        .find_map(|record| match record {
+            LogRecord::Notice(n) => match &n.notice {
+                Notice::Policy(p) => Some(p),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(policy.expires[&bob.principal][&burn], until);
+    assert!(policy.rights_at(bob.principal, alice.now()).contains(&burn));
+    assert!(!policy.rights_at(bob.principal, until).contains(&burn));
+    client.close().await;
+    world::shutdown(world).await;
+}

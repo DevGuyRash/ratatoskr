@@ -88,6 +88,9 @@ struct State {
 #[derive(Default)]
 struct Told {
     silent_reads: bool,
+    omit_next_read: bool,
+    readers: BTreeSet<u64>,
+    departed: Option<(DeviceId, Seq)>,
     unrelated_end: bool,
     after_page: Option<Notice>,
     /// Its record ends here.
@@ -96,19 +99,41 @@ struct Told {
     instead: BTreeMap<Seq, Option<NoticeDeliver>>,
     /// The positions whose message is sent as its header alone.
     bare: BTreeSet<Seq>,
+    /// Preserve signed joins on cursor reads as well as live delivery.
+    joined: BTreeSet<Seq>,
 }
 
-/// A stored item as `principal` receives it.
-fn stored(bytes: &[u8], principal: Option<rtk_types::PrincipalId>) -> Frame {
-    if let Ok(notice) = rtk_codec::from_slice::<NoticeDeliver>(bytes) {
-        return Frame::wrap(0, &notice).unwrap();
+/// Route the same signed decision on live delivery and replay.
+fn delivery_frame(
+    deliver: &Deliver,
+    recipient: rtk_types::PrincipalId,
+    joined: bool,
+    key: &SigningKey,
+) -> Frame {
+    let delivery = routed(deliver, recipient);
+    let header = &delivery.header.statement;
+    if joined && header.wake_targets.contains(&recipient) {
+        let join = Signed::sign(
+            rtk_proto::WakeJoin {
+                message: delivery.annotation.statement.message_ref(),
+                recipient,
+                level: header.wake_requested,
+            },
+            key,
+        )
+        .unwrap();
+        Frame::wrap(0, &rtk_proto::JoinedDelivery { delivery, join }).unwrap()
+    } else {
+        Frame::wrap(0, &delivery).unwrap()
     }
-    let deliver: Deliver = rtk_codec::from_slice(bytes).unwrap();
-    let deliver = principal.map_or_else(|| deliver.clone(), |to| routed(&deliver, to));
-    Frame::wrap(0, &deliver).unwrap()
 }
 
 type BlobChunkKey = (SpaceId, [u8; 32], u32);
+
+struct ResumeProbe {
+    retry_after: Option<DurationMs>,
+    attempts: mpsc::Sender<(std::time::Instant, SessionResume)>,
+}
 
 struct Inner<P, J> {
     blobs: StdMutex<BTreeMap<BlobChunkKey, Vec<u8>>>,
@@ -152,6 +177,8 @@ struct Inner<P, J> {
     retry_after: StdMutex<Option<DurationMs>>,
     trouble: StdMutex<Option<Outcome>>,
     ungranted_wakes: AtomicU64,
+    joined_wakes: AtomicU64,
+    offers_joins: AtomicBool,
     /// By operation.
     answers: StdMutex<BTreeMap<&'static str, Answer>>,
     /// What the next questions about a quorum wake are answered; met, once this is used up.
@@ -164,6 +191,7 @@ struct Inner<P, J> {
     unreadable: StdMutex<BTreeMap<SpaceId, u64>>,
     /// How many more resumes of a space are refused, with everything else they name.
     busy: StdMutex<BTreeMap<SpaceId, u64>>,
+    resume_probe: StdMutex<Option<ResumeProbe>>,
     /// Reports to refuse, by the space they are about.
     unreported: StdMutex<BTreeMap<SpaceId, (u64, Outcome)>>,
     denial_refusals: StdMutex<BTreeMap<MessageRef, u64>>,
@@ -277,6 +305,8 @@ where
                 retry_after: StdMutex::default(),
                 trouble: StdMutex::new(None),
                 ungranted_wakes: AtomicU64::new(0),
+                joined_wakes: AtomicU64::new(0),
+                offers_joins: AtomicBool::new(false),
                 answers: StdMutex::default(),
                 quorum_answers: StdMutex::default(),
                 fence_next: AtomicU64::new(0),
@@ -284,6 +314,7 @@ where
                 told: StdMutex::default(),
                 unreadable: StdMutex::default(),
                 busy: StdMutex::default(),
+                resume_probe: StdMutex::default(),
                 unreported: StdMutex::default(),
                 denial_refusals: StdMutex::default(),
                 reported: StdMutex::default(),
@@ -723,8 +754,14 @@ where
         *self.inner.quorum_answers.lock().unwrap() = answers.into_iter().collect();
     }
 
-    /// Sequence the next `count` messages that ask for a wake without granting one, as a broker
-    /// does for a wake that joins an earlier one (§11.5) and for one it refuses.
+    pub fn offer_joins(&self) {
+        self.inner.offers_joins.store(true, Ordering::SeqCst);
+    }
+
+    pub fn join_wakes(&self, count: u64) {
+        self.inner.joined_wakes.store(count, Ordering::SeqCst);
+    }
+
     pub fn grant_no_wake(&self, count: u64) {
         self.inner.ungranted_wakes.store(count, Ordering::SeqCst);
     }
@@ -817,6 +854,19 @@ where
         self.inner.unreadable.lock().unwrap().insert(space, count);
     }
 
+    /// Overload the first nonempty resume and observe it and the individual retries.
+    pub fn overload_resume(
+        &self,
+        delay: DurationMs,
+    ) -> mpsc::Receiver<(std::time::Instant, SessionResume)> {
+        let (attempts, rx) = mpsc::channel(SESSION_QUEUE);
+        *self.inner.resume_probe.lock().unwrap() = Some(ResumeProbe {
+            retry_after: Some(delay),
+            attempts,
+        });
+        rx
+    }
+
     /// Refuse the next `count` resumes that name `space`, as a busy one does. Its reads are answered.
     pub fn refuse_resumes(&self, space: SpaceId, count: u64) {
         self.inner.busy.lock().unwrap().insert(space, count);
@@ -872,18 +922,58 @@ where
 
     /// Serve one session on `transport`.
     pub fn serve<T: FrameTransport + 'static>(&self, transport: T, exporter: Option<[u8; 32]>) {
+        self.serve_route(transport, exporter, None);
+    }
+
+    fn serve_route<T: FrameTransport + 'static>(
+        &self,
+        transport: T,
+        exporter: Option<[u8; 32]>,
+        except: Option<SpaceId>,
+    ) {
         let broker = self.clone();
         let mut tasks = self.inner.tasks.lock().unwrap();
         tasks.spawn(async move {
-            let _ = broker.session(transport, exporter).await;
+            let _ = broker.session(transport, exporter, except).await;
         });
     }
 
     /// A connector over in-memory transports.
     pub fn connector(&self) -> MemoryConnector<P, J> {
         MemoryConnector {
+            except: None,
             broker: self.clone(),
         }
+    }
+
+    pub fn omit_next_read(&self, space: SpaceId) {
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(space)
+            .or_default()
+            .omit_next_read = true;
+    }
+
+    pub fn readers(&self, space: SpaceId) -> usize {
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .get(&space)
+            .map_or(0, |t| t.readers.len())
+    }
+
+    // Former members can read through their removal, never beyond it.
+    pub fn departed_at(&self, space: SpaceId, device: DeviceId, until: Seq) {
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(space)
+            .or_default()
+            .departed = Some((device, until));
     }
 
     pub fn append_after_page(&self, space: SpaceId, notice: Notice) {
@@ -1077,12 +1167,23 @@ where
                 Some(None) => {}
                 Some(Some(notice)) => frames.push(Frame::wrap(0, notice).unwrap()),
                 None => {
-                    let mut frame = stored(&item.ciphertext, principal);
-                    if told.is_some_and(|told| told.bare.contains(&item.seq)) {
-                        let mut deliver: Deliver = frame.open().unwrap();
-                        deliver.mls.clear();
-                        frame = Frame::wrap(0, &deliver).unwrap();
+                    if let Ok(notice) = rtk_codec::from_slice::<NoticeDeliver>(&item.ciphertext) {
+                        frames.push(Frame::wrap(0, &notice).unwrap());
+                        continue;
                     }
+                    let mut deliver: Deliver = rtk_codec::from_slice(&item.ciphertext).unwrap();
+                    if told.is_some_and(|told| told.bare.contains(&item.seq)) {
+                        deliver.mls.clear();
+                    }
+                    let frame = match principal {
+                        Some(to) => delivery_frame(
+                            &deliver,
+                            to,
+                            told.is_some_and(|told| told.joined.contains(&item.seq)),
+                            &self.inner.key,
+                        ),
+                        None => Frame::wrap(0, &deliver).unwrap(),
+                    };
                     frames.push(frame);
                 }
             }
@@ -1285,6 +1386,7 @@ where
         &self,
         mut transport: T,
         exporter: Option<[u8; 32]>,
+        except: Option<SpaceId>,
     ) -> Result<(), TransportError> {
         // Proof-of-possession handshake (§4.9).
         let hello: ClientHello = transport.recv().await?.open()?;
@@ -1294,7 +1396,13 @@ where
         let offer = CapabilityOffer::local(
             rtk_proto::mandatory().map(|d| d.capability_id()).chain(
                 ["space.direct", "locator", "register", "store.e1"]
-                    .iter()
+                    .into_iter()
+                    .chain(
+                        self.inner
+                            .offers_joins
+                            .load(Ordering::SeqCst)
+                            .then_some(rtk_types::capabilities::WAKE_JOIN),
+                    )
                     .filter_map(|id| id.parse().ok()),
             ),
         )
@@ -1387,7 +1495,7 @@ where
                     let FrameBatch { frames, .. } = statement.clone();
                     let mut end = false;
                     for inner in frames {
-                        if let Some(reply) = self.handle(number, device, inner, &mut end).await {
+                        if let Some(reply) = self.handle(number, device, inner, &mut end, except).await {
                             for frame in reply {
                                 transport.send(frame).await?;
                             }
@@ -1412,6 +1520,7 @@ where
         device: DeviceId,
         frame: Frame,
         end: &mut bool,
+        except: Option<SpaceId>,
     ) -> Option<Vec<Frame>> {
         if let Some(answer) = self.inner.answers.lock().unwrap().get(frame.op.as_str()) {
             let key = *self.inner.keys.lock().unwrap().get(&device)?;
@@ -1494,12 +1603,31 @@ where
         }
         if frame.is::<rtk_proto::CursorRead>() {
             let read: rtk_proto::CursorRead = frame.open().ok()?;
+            if except == Some(read.space) {
+                return Some(vec![
+                    Frame::wrap(
+                        frame.corr,
+                        &Refused {
+                            outcome: Outcome::TargetUnavailable,
+                        },
+                    )
+                    .ok()?,
+                ]);
+            }
             let (principal, selected_e1) = {
                 let mut state = self.inner.state.lock().await;
                 let handle = state.sessions.get_mut(&session)?;
                 handle.cursor_reads.insert(read.space);
                 (handle.principal, handle.selected_e1)
             };
+            self.inner
+                .told
+                .lock()
+                .unwrap()
+                .entry(read.space)
+                .or_default()
+                .readers
+                .insert(session);
             if self
                 .inner
                 .told
@@ -1509,6 +1637,23 @@ where
                 .is_some_and(|told| told.silent_reads)
             {
                 return Some(Vec::new());
+            }
+            if self.inner.told.lock().unwrap()
+                .get_mut(&read.space)
+                .is_some_and(|t| std::mem::take(&mut t.omit_next_read))
+            {
+                return None;
+            }
+            let departed = self
+                .inner
+                .told
+                .lock()
+                .unwrap()
+                .get(&read.space)
+                .and_then(|t| t.departed);
+            if departed.is_some_and(|(who, until)| who == device && read.after >= until) {
+                let outcome = Outcome::NotFound;
+                return Some(vec![Frame::wrap(frame.corr, &Refused { outcome }).ok()?]);
             }
             let max = usize::try_from(read.max).ok()?;
             let refused = {
@@ -1578,6 +1723,19 @@ where
         }
         if frame.is::<SessionResume>() {
             let resume: SessionResume = frame.open().ok()?;
+            if !resume.cursors.is_empty()
+                && let Some(probe) = self.inner.resume_probe.lock().unwrap().as_mut()
+            {
+                probe
+                    .attempts
+                    .try_send((std::time::Instant::now(), resume.clone()))
+                    .unwrap();
+                if let Some(retry_after) = probe.retry_after.take() {
+                    return Some(vec![
+                        Frame::wrap(frame.corr, &Overloaded { retry_after }).ok()?,
+                    ]);
+                }
+            }
             let refused = resume.cursors.iter().any(|cursor| {
                 let mut busy = self.inner.busy.lock().unwrap();
                 let left = busy.entry(cursor.space).or_default();
@@ -1594,7 +1752,7 @@ where
                     unreadable.get(&cursor.space).is_some_and(|left| *left > 0)
                 };
                 // As the product's broker: a space it can't read now it does not stream either.
-                if unreadable {
+                if unreadable || except == Some(cursor.space) {
                     continue;
                 }
                 {
@@ -1659,6 +1817,11 @@ where
         }
         if frame.is::<SendMessage>() {
             let send: SendMessage = frame.open().ok()?;
+            assert_ne!(
+                except,
+                Some(send.header.statement.space),
+                "send on the wrong route"
+            );
             self.inner.send_attempts.fetch_add(1, Ordering::SeqCst);
             if self
                 .inner
@@ -2357,6 +2520,12 @@ where
         // As the broker does: no item is dated before the one it follows.
         let now = now.max(log.last_at);
         log.last_at = now;
+        let joined = header.wake_requested != WakeLevel::None
+            && self
+                .inner
+                .joined_wakes
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok();
         let withheld = header.wake_requested != WakeLevel::None
             && self
                 .inner
@@ -2369,7 +2538,7 @@ where
                 seq: acceptance.seq,
                 generation: acceptance.generation,
                 delivered_at: now,
-                wake_granted: if withheld {
+                wake_granted: if withheld || joined {
                     WakeLevel::None
                 } else {
                     header.wake_requested
@@ -2445,11 +2614,21 @@ where
             log.epoch += 1;
         }
         log.senders.insert(acceptance.seq, device);
+        if joined {
+            self.inner
+                .told
+                .lock()
+                .unwrap()
+                .entry(header.space)
+                .or_default()
+                .joined
+                .insert(acceptance.seq);
+        }
         self.inner.accepted.fetch_add(1, Ordering::SeqCst);
         for (number, handle) in &state.sessions {
             if Some(*number) != session && handle.spaces.contains(&header.space) {
-                let routed = routed(&deliver, handle.principal);
-                let _ = handle.outbound.try_send(Frame::wrap(0, &routed).unwrap());
+                let frame = delivery_frame(&deliver, handle.principal, joined, &self.inner.key);
+                let _ = handle.outbound.try_send(frame);
             }
         }
         let receipt = self.accepted_receipt(&deliver, now);
@@ -2499,6 +2678,14 @@ fn rand_bytes(seed: u64) -> [u8; 16] {
 /// A connector that opens in-memory sessions with the test broker.
 pub struct MemoryConnector<P, J> {
     broker: TestBroker<P, J>,
+    except: Option<SpaceId>,
+}
+
+impl<P, J> MemoryConnector<P, J> {
+    pub fn except(mut self, space: SpaceId) -> Self {
+        self.except = Some(space);
+        self
+    }
 }
 
 impl<P, J> Connector for MemoryConnector<P, J>
@@ -2510,7 +2697,7 @@ where
 
     async fn connect(&mut self) -> rtk_sdk::Result<(MemoryTransport, Option<[u8; 32]>)> {
         let (client, server) = MemoryTransport::pair(SESSION_QUEUE, MAX_FRAME_LEN);
-        self.broker.serve(server, None);
+        self.broker.serve_route(server, None, self.except);
         Ok((client, None))
     }
 }

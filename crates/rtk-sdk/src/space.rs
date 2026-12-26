@@ -612,12 +612,13 @@ impl SpacePolicy {
             .values()
             .filter_map(|role| role.statement.expires);
         let grants = self.grants.iter().flat_map(|grant| &grant.statement.grants);
+        // Roles end at their timestamp. A grant includes its last millisecond.
         let mut ends: Vec<_> = roles
-            // A grant includes its last millisecond. A role ends at its expiry.
             .chain(grants.map(|grant| grant.expiry.saturating_add(DurationMs::from_millis(1))))
             .filter(|end| *end > now)
             .collect();
         ends.sort_unstable();
+        ends.dedup();
         ends.into_iter()
             .find(|end| !self.holds_at(principal, right, *end))
     }
@@ -5644,7 +5645,9 @@ pub(crate) fn record_commit(
         let removes: Vec<DeviceId> = summary.removes.iter().map(|r| r.device).collect();
         crate::calls::commit_applied(ctx, space, summary.to_epoch, admitted_at, &adds, &removes)?;
     }
-    if record.state != SpaceState::Removed {
+    if record.state == SpaceState::Removed {
+        outbox::removed(ctx, space)?;
+    } else {
         let at = (seq, admitted_at);
         let removes = &summary.removes;
         crate::newcomer::epoch_started(ctx, space, at, &summary.committer, None, &adds, removes)?;

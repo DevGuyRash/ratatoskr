@@ -727,17 +727,21 @@ impl Endpoint {
                 let rights = space::expected_rights(&next, principal);
                 next.rights.insert(principal, rights);
             }
-            policy_shape(ctx, &next, &group)?;
-            check_floor_change(&record.policy, &next)?;
-            crate::auto_admit::choose(ctx, &record, &next, stated)?;
+            // Validate allowed triggers against the ceiling this policy will carry (§8.3).
             if next.retention_ceiling.is_none()
                 && next
                     .retention_options
                     .as_ref()
                     .is_some_and(|options| !options.allowed_triggers.is_empty())
             {
-                next.retention_ceiling = Some(ctx.operational()?.burn_ceiling);
+                next.retention_ceiling = rtk_retention::policy::default_ceiling(
+                    next.retention_floor,
+                    ctx.operational()?.burn_ceiling,
+                );
             }
+            policy_shape(ctx, &next, &group)?;
+            check_floor_change(&record.policy, &next)?;
+            crate::auto_admit::choose(ctx, &record, &next, stated)?;
             next.envelope()?
                 .validate_default(&next.default_burn, ctx.now)?;
             if next.retention_options.as_ref().is_some_and(|options| {
@@ -790,7 +794,7 @@ impl Endpoint {
                 group: group.clone(),
                 statement,
             };
-            let mut control = Compose::new(
+            let mut compose = Compose::new(
                 space,
                 record.main_thread,
                 Payload::Control(ControlPayload::Domain {
@@ -798,13 +802,10 @@ impl Endpoint {
                     body: rtk_codec::to_vec(&change)?,
                 }),
             );
-            if change.policy.retention_floor != record.policy.retention_floor
-                || change.policy.retention_ceiling != record.policy.retention_ceiling
-            {
-                control.state_change =
-                    Some((rtk_proto::StateChange::RetentionPolicy, Generation(0)));
+            if let Some(raise) = raised_floor(&record.policy, &change.policy)? {
+                compose.state_change = Some((raise, Generation(0)));
             }
-            let carrier = crate::outbox::queue(ctx, control)?;
+            let carrier = crate::outbox::queue(ctx, compose)?;
             crate::outbox::note_change(ctx, space, carrier)?;
             let outbox = if group != record.group {
                 crate::outbox::require_lasting(ctx, &record, "space:admin")?;
@@ -1010,8 +1011,7 @@ impl Endpoint {
                 policy.confidentiality = record.policy.policy.confidentiality;
                 policy.webhooks = record.policy.policy.webhooks_allowed;
                 policy.succession = record.policy.succession.clone();
-                let departures = crate::local_broker::departures(ctx, &record)?;
-                let mut policy = policy.with_departures(&departures);
+                let mut policy = crate::local_broker::project_rights(ctx, &record, &policy)?;
                 crate::join::apply_listing(ctx, &record, Some(&stored), &mut policy)?;
                 if snapshot.retention == Some(retention) && stored == policy {
                     ctx.tx.put(SETTLED, space.as_bytes(), &revision)?;
@@ -1020,9 +1020,6 @@ impl Endpoint {
                 // The broker fences on its own generation, which a listing or floor change
                 // advances without a sealed policy revision: publish its successor.
                 policy.generation = stored.generation.next().ok_or(Outcome::PolicyDenied)?;
-                if administers(&record.policy, ctx.principal()?, ctx.now) {
-                    policy.retention_through = Some(record.cursor);
-                }
                 Ok(Some((policy, retention, revision)))
             })
             .await?;
@@ -1096,7 +1093,7 @@ impl Endpoint {
             })
             .await?;
         let made = changes.len();
-        changes.retain(|(space, _)| self.read_to_end().contains(space));
+        changes.retain(|(space, _)| self.inner.read_to_end.contains(space, None));
         let mut left = made - changes.len();
         for (space, change) in changes {
             let Err(error) = self.publish_managed_policy(client, space).await else {
@@ -1308,7 +1305,22 @@ pub(crate) fn check_send(record: &SpaceRecord, class: &HeaderBurnClass) -> Resul
     Ok(())
 }
 
-pub(crate) fn apply(ctx: &mut Ctx<'_>, space: SpaceId, author: &Author, body: &[u8]) -> Result<()> {
+fn raised_floor(
+    current: &SpacePolicy,
+    next: &SpacePolicy,
+) -> Result<Option<rtk_proto::StateChange>> {
+    let floor = next.envelope()?.retention.floor();
+    Ok((floor > current.envelope()?.retention.floor())
+        .then_some(rtk_proto::StateChange::RaiseRetentionFloor(floor)))
+}
+
+pub(crate) fn apply(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    author: &Author,
+    body: &[u8],
+    claim: Option<rtk_proto::StateChange>,
+) -> Result<()> {
     let change: Change = rtk_codec::from_slice(body)?;
     let mut record = space::load(ctx.tx, space)?;
     let sender = author.principal;
@@ -1318,6 +1330,9 @@ pub(crate) fn apply(ctx: &mut Ctx<'_>, space: SpaceId, author: &Author, body: &[
     let device = change.statement.statement.creator_device;
     author.made(&change.statement, sender, device)?;
     check_change(ctx, space, &change)?;
+    if raised_floor(&record.policy, &change.policy)? != claim {
+        return Err(Outcome::HeaderMismatch.into());
+    }
     let next = keep_governance(&record.policy, change.policy.clone());
     require_author(&record, &next, &change.group, sender, ctx.now)?;
     if change.group == record.group {

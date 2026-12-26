@@ -1121,3 +1121,110 @@ async fn independent_groups_open_together_and_commit_in_order() {
     a.close().await;
     b.close().await;
 }
+
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review_removal_behind_waiting_add_is_not_a_broker_restore() {
+    let pki = &common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(pki, 551, PrincipalKind::Human).await;
+    let bob = Member::enroll(pki, 552, PrincipalKind::Agent).await;
+    let carol = Member::enroll(pki, 553, PrincipalKind::Agent).await;
+    introduce(&alice, &bob).await;
+    introduce(&alice, &carol).await;
+    // Carol knows Bob (she joins his group); Bob does not know Carol yet.
+    carol
+        .endpoint
+        .record_principal(bob.facts.clone())
+        .await
+        .unwrap();
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
+    for client in [&a, &b, &c] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    common::join(pki, &alice, &a, &bob, space).await;
+    b.close().await;
+    let thread = bob.endpoint.space_info(space).await.unwrap().main_thread;
+    let exported = bob
+        .endpoint
+        .send_text(space, thread, "already handed out".into())
+        .await
+        .unwrap();
+    assert!(
+        bob.endpoint
+            .outbox_batch(16)
+            .await
+            .unwrap()
+            .iter()
+            .any(|(id, _)| *id == exported)
+    );
+    let waiting = bob
+        .endpoint
+        .send_text(
+            space,
+            bob.endpoint.space_info(space).await.unwrap().main_thread,
+            "wait for the add".into(),
+        )
+        .await
+        .unwrap();
+    // Carol is added before Bob has her identity facts: the Add carries the device claim, and no card
+    // that says who she is.
+    alice.endpoint.admit_without_card(space).await.unwrap();
+    common::join(pki, &alice, &a, &carol, space).await;
+    let remove = alice
+        .endpoint
+        .remove_device(space, bob.device)
+        .await
+        .unwrap();
+    let until = a.wait_accepted(remove, WAIT).await.unwrap();
+    broker.departed_at(space, bob.device, until);
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    // Two ordered round trips behind the driver's page and its last look.
+    for _ in 0..2 {
+        let page: rtk_proto::CursorEnd = b
+            .request(
+                &rtk_proto::CursorRead {
+                    space,
+                    after: Seq(until.0 - 1),
+                    max: 1,
+                },
+                WAIT,
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.through, until);
+    }
+    bob.endpoint
+        .record_principal(carol.facts.clone())
+        .await
+        .unwrap();
+    assert!(!bob.endpoint.broker_regressed());
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().state == SpaceState::Removed
+    })
+    .await;
+    assert_eq!(
+        bob.endpoint.space_position(space).await.unwrap().cursor,
+        until
+    );
+    assert_eq!(
+        bob.endpoint.outbox_status(waiting).await.unwrap(),
+        rtk_sdk::OutboxStatus::Failed(Outcome::NotAdmitted)
+    );
+    assert_eq!(
+        bob.endpoint.outbox_status(exported).await.unwrap(),
+        rtk_sdk::OutboxStatus::Failed(Outcome::OutcomeUnknown { reason: None })
+    );
+    assert!(bob.endpoint.outbox_batch(16).await.unwrap().is_empty());
+    for client in [a, b, c] {
+        client.close().await;
+    }
+}

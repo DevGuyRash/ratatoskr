@@ -30068,6 +30068,13 @@
                 }
               ]
             },
+            "cursor": {
+              "description": "For QR only. Release the previous parts and pass its next_cursor unchanged. Start again on bundle-stale.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "include_outbox": {
               "type": "boolean"
             },
@@ -30100,7 +30107,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.bundle.export/4:request",
+      "$id": "urn:ratatoskr:cli.json.bundle.export/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Export bundles as caller-owned staged bytes; callers write files or render QR parts.",
@@ -30113,6 +30120,13 @@
             {
               "type": "null"
             }
+          ]
+        },
+        "cursor": {
+          "description": "For QR only. Release the previous parts and pass its next_cursor unchanged. Start again on bundle-stale.",
+          "type": [
+            "string",
+            "null"
           ]
         },
         "include_outbox": {

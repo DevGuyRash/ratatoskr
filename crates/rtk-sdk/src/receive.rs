@@ -1126,6 +1126,8 @@ pub(crate) enum Sequenced {
     /// A delivered item; a bundle import also says how fresh it is.
     Delivery {
         deliver: Box<Deliver>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        join: Option<Box<Signed<rtk_proto::WakeJoin>>>,
         freshness: Option<Outcome>,
         // A current bundle and the network both have no freshness refusal.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1488,6 +1490,7 @@ fn burned_ahead(
         }),
         freshness: None,
         bundled: false,
+        join: None,
     })))
 }
 
@@ -1702,12 +1705,15 @@ pub(crate) fn shown(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<Option<Sign
 }
 /// Try again the items that waited for their time. A driver calls this periodically.
 pub(crate) fn retry_early(ctx: &mut Ctx<'_>) -> Result<()> {
-    for (key, deadline) in ctx.tx.scan::<Timestamp>(REQUEST_WAIT, &[])? {
+    for (key, (position, deadline)) in ctx.tx.scan::<(Seq, Timestamp)>(REQUEST_WAIT, &[])? {
         if deadline <= ctx.clock {
-            ctx.tx.delete(REQUEST_WAIT, &key)?;
             let space = SpaceId::from_bytes(crate::store::exact(&key, "waiting request space")?);
-            if space::find(ctx.tx, space)?.is_some() {
+            if space::find(ctx.tx, space)?
+                .is_some_and(|r| r.cursor.0.checked_add(1) == Some(position.0))
+            {
                 drain(ctx, space, &mut Vec::new())?;
+            } else {
+                ctx.tx.delete(REQUEST_WAIT, &key)?;
             }
         }
     }
@@ -1735,6 +1741,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             deliver,
             freshness,
             bundled,
+            join,
         } => {
             let annotation = deliver.annotation.clone();
             let header = deliver.header.clone();
@@ -1774,8 +1781,11 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                         .raw()
                         .execute_batch("ROLLBACK TO rtk_item; RELEASE rtk_item")?;
                     if let Processed::WaitUntil(deadline) = wait {
-                        ctx.tx
-                            .put(REQUEST_WAIT, statement.space.as_bytes(), &deadline)?;
+                        ctx.tx.put(
+                            REQUEST_WAIT,
+                            statement.space.as_bytes(),
+                            &(statement.seq, deadline),
+                        )?;
                     }
                     return Ok(Step::Waiting);
                 }
@@ -1812,8 +1822,8 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             }
             queue_report(ctx, &report)?;
             reports.push(report);
-            if live {
-                crate::activation::granted(ctx.tx, &statement)?;
+            if live && let Some(join) = join {
+                crate::activation::arrived(ctx, &header.statement, &statement, &join)?;
             }
             follow_chain(ctx, &annotation, &header, before)?;
             // What a signed header states holds for every member, whoever may read the body.
@@ -2384,6 +2394,9 @@ pub(crate) fn accept_entry(
     let mut record = space::load(ctx.tx, entry.space)?;
     record.cursor = record.cursor.max(statement.seq);
     space::store(ctx.tx, &record)?;
+    if record.state == SpaceState::Removed {
+        outbox::removed(ctx, entry.space)?;
+    }
     Ok(())
 }
 
@@ -2728,6 +2741,28 @@ fn foreign_delivery(
         Payload::Request(request) => Some(request.deadline),
         _ => None,
     };
+    // The signed item was opened and its historical sender checked.
+    // A request already waiting on local input has a local cutoff too,
+    // whether it is a feed, a replay or maintenance that wakes it.
+    if let Some(deadline) = deadline
+        && ctx.clock >= deadline
+        && ctx
+            .tx
+            .get::<(Seq, Timestamp)>(REQUEST_WAIT, record.space.as_bytes())?
+            == Some((seq, deadline))
+    {
+        return Ok(Processed::Done(deny(
+            ctx,
+            &annotation,
+            &header,
+            &mls,
+            sender.principal,
+            (!history_only).then_some(&record.policy),
+            4,
+            Outcome::TimedOut,
+            receipts,
+        )?));
+    }
     let waiting_control = matches!(&opened.body().payload,
         Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
             if name == space::ADMISSION_CONTROL);
@@ -3260,13 +3295,14 @@ impl Endpoint {
     /// past a gap is held until the gap closes.
     pub async fn process_delivery(&self, deliver: Deliver) -> Result<Vec<DeliveryReport>> {
         let opening = self.prepare_opening(&deliver).await;
-        self.apply_delivery(deliver, opening).await
+        self.apply_delivery(deliver, opening, None).await
     }
 
     pub(crate) async fn apply_delivery(
         &self,
         deliver: Deliver,
         opening: Option<crate::opening::Opening>,
+        join: Option<Signed<rtk_proto::WakeJoin>>,
     ) -> Result<Vec<DeliveryReport>> {
         self.run_changed(move |ctx| {
             ctx.opening = opening;
@@ -3275,6 +3311,7 @@ impl Endpoint {
                     ctx,
                     Sequenced::Delivery {
                         deliver: Box::new(deliver),
+                        join: join.map(Box::new),
                         freshness: None,
                         bundled: false,
                     },

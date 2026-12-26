@@ -741,15 +741,10 @@ where
     let budget = server.shared.limits.max_body_bytes;
     let retry_after = rtk_types::DurationMs::from_millis(server.shared.limits.retry_after_ms);
     let mut size = 0usize;
-    // A signed opt-in preserves synchronous answers for request-only clients.
-    // Recovery suppresses the live channel, so keep its cursor answers in the POST.
-    let lanes = (server.shared.journals.mode() != crate::journal::ServingMode::FailClosed
-        && query_value(&parts.uri, "live") == Some("1"))
-    .then(|| {
-        session
-            .http_lanes
-            .get_or_init(|| crate::lanes::HttpLanes::start(&server, &session))
-    });
+    // The signed opt-in selects the return path only. Recovery suppresses
+    // the live channel, so keep its cursor answers in the POST.
+    let live = server.shared.journals.mode() != crate::journal::ServingMode::FailClosed
+        && query_value(&parts.uri, "live") == Some("1");
     let mut responses = Vec::new();
     for frame in requests {
         // A request in the batch after the session ended (a `session.close` earlier in the
@@ -764,27 +759,21 @@ where
             responses.push(answer);
             continue;
         }
-        let frame = if let Some(lanes) = lanes {
-            match lanes.place(&server.shared.limits, frame).await {
-                Placed::Here(frame) => frame,
-                Placed::Waits => continue,
-                Placed::Full(reply) => {
-                    responses.push(reply);
-                    continue;
-                }
+        let answers = match crate::lanes::HttpLanes::place(&server, &session, frame, live).await {
+            Placed::Here(frame) => {
+                dispatch(
+                    &server.shared,
+                    &server.sessions,
+                    &server.router,
+                    &session,
+                    frame,
+                )
+                .await
             }
-        } else {
-            frame
+            Placed::Waits => continue,
+            Placed::Answer(answers) => answers,
         };
-        for response in dispatch(
-            &server.shared,
-            &server.sessions,
-            &server.router,
-            &session,
-            frame,
-        )
-        .await
-        {
+        for response in answers {
             size = size.saturating_add(response.body.len());
             responses.push(response);
         }
@@ -2226,7 +2215,7 @@ where
                         dispatch(shared, &server.sessions, &server.router, session, frame).await
                     }
                     Placed::Waits => Vec::new(),
-                    Placed::Full(answer) => vec![answer],
+                    Placed::Answer(answers) => answers,
                 };
                 for response in responses {
                     ws_send(ws, &response, write_timeout).await?;

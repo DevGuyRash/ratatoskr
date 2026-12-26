@@ -1909,17 +1909,15 @@ async fn a_refusal_that_cannot_be_recorded_holds_the_client_after_the_bound() {
     b.close().await;
 }
 
-/// The bound counts the refusals that could not be recorded, and only a recorded refusal ends the
-/// count. A broker that answers `overloaded` between them records nothing: the message goes again,
-/// and the refusal it meets next is still one more that cannot be recorded. So the client holds
-/// after the bound, however the broker interleaves its retryable answers, instead of sending the
-/// message for ever (§10.1: retries are bounded).
+/// A terminal routing refusal survives a local failure and restart.
+/// The healthy replacement broker must never receive the refused bytes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn refusals_that_cannot_be_recorded_hold_the_client_between_retryable_answers() {
+async fn a_final_routing_refusal_survives_local_failure_without_retransmission() {
     let _serial = FAILPOINTS.lock().await;
     let Pair {
         broker,
-        alice,
+        mut alice,
+        pki,
         a,
         space,
         ..
@@ -1932,11 +1930,12 @@ async fn refusals_that_cannot_be_recorded_hold_the_client_between_retryable_answ
         .await
         .unwrap();
 
+    short_backoff(&alice, 1);
     let failure = RefuseOutboxClose::on(&alice);
     let sessions = Arc::new(AtomicUsize::new(0));
     let replies = Arc::new(Refusals {
         sequence: vec![
-            rtk_broker::BrokerError::Refused(Outcome::PolicyDenied),
+            rtk_broker::BrokerError::Refused(Outcome::TargetUnavailable),
             rtk_broker::BrokerError::Refused(Outcome::Overloaded),
         ],
         // Hold the reply across maintenance to expose a premature retransmission.
@@ -1957,27 +1956,24 @@ async fn refusals_that_cannot_be_recorded_hold_the_client_between_retryable_answ
         !replies.overlap.load(Ordering::SeqCst),
         "resent before the prior reply"
     );
-    // A refusal for each attempt, and the answers between them: no more.
-    assert_eq!(
-        replies.sent.load(Ordering::SeqCst),
-        2 * MAX_APPLY_ATTEMPTS as usize - 1
-    );
+    // One network attempt, however many times the local write failed.
+    assert_eq!(replies.sent.load(Ordering::SeqCst), 1);
     assert_eq!(
         alice.endpoint.outbox_status(id).await.unwrap(),
         OutboxStatus::Queued
     );
 
     failure.lift();
-    let b = BrokerClient::start(
-        alice.endpoint.clone(),
-        RefusingBroker::denied(broker.connector()),
-    );
+    a.close().await;
+    alice.reopen(&pki).await;
+    let before = broker.send_attempts();
+    let b = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     common::eventually(&alice.endpoint, || async {
         alice.endpoint.outbox_status(id).await.unwrap()
-            == OutboxStatus::Failed(Outcome::PolicyDenied)
+            == OutboxStatus::Failed(Outcome::TargetUnavailable)
     })
     .await;
-    a.close().await;
+    assert_eq!(broker.send_attempts(), before);
     b.close().await;
 }
 

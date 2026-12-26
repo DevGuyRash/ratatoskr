@@ -1968,6 +1968,7 @@ async fn run(
     let state_dir = state_dir.canonicalize()?;
     // Before anything of it reaches the network.
     let _operator = rtkd_core::server::hold_operator(&state_dir)?;
+    rtkd_core::endpoint::EndpointRuntime::check_layout(&state_dir)?;
     if installed.is_some() {
         config.require_installed()?;
     } else {

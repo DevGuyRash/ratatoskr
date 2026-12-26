@@ -399,6 +399,31 @@ async fn a_message_burns_once_every_recipient_acknowledged_it() {
         life.gone(member, message).await;
     }
     until(async || life.host(message).await.is_none()).await;
+    // The device's own burn acknowledgment is not the broker's deletion claim.
+    let sender = life.f.members[0].endpoint();
+    until(async || {
+        sender.receipts(message).await.unwrap().iter().any(|r| {
+            r.kind() == rtk_proto::ReceiptKind::Burned
+                && matches!(r.issuer(), rtk_proto::Issuer::Broker(_))
+        })
+    })
+    .await;
+    let trace = completed(
+        life.api[0]
+            .call::<ops::Explain>(&ExplainRequest {
+                target: ExplainTarget::Message(message),
+                diagram: false,
+            })
+            .await,
+    );
+    assert_eq!(trace.target, ExplainTarget::Message(message));
+    assert!(!trace.burns.is_empty());
+    assert!(
+        trace
+            .denials
+            .iter()
+            .any(|d| d.outcome == Outcome::TargetBurned)
+    );
     life.close().await;
 }
 
