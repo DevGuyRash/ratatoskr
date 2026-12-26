@@ -88,7 +88,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             ));
         }
         loop {
-            let tx = self
+            let mut tx = self
                 .primary
                 .begin_apply(
                     JournalKind::Authority,
@@ -96,7 +96,11 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
                     Some(self.lease),
                 )
                 .await?;
+            // Keep the scope fence across the comparison, including when a durable
+            // revocation has yet to apply, without holding SQLite's shard writer.
+            tx.release_writer().await?;
             let head = self.authority.head(Scope::Space(self.space)).await?;
+            tx.reacquire_writer().await?;
             if tx.head().position == head.position && tx.head().hash == head.hash {
                 return Ok(tx);
             }

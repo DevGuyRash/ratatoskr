@@ -69,3 +69,56 @@ async fn another_space_delivers_while_evidence_or_closure_waits_for_the_head() {
     recipient.close().await;
     broker.stop().await;
 }
+
+/// §13.4, §19. Serving a link first compares the applied authority head with
+/// the independent journal, even when the requested link turns out to be absent.
+#[cfg(feature = "gateway-links")]
+#[tokio::test]
+async fn a_link_head_check_keeps_the_scope_but_releases_the_sqlite_writer() {
+    use rtk_store::{JournalStore, PrimaryStore, RestoreDecision, SequencedTxn, SequencerLease};
+    use rtk_types::{LinkId, Seq, SpaceId};
+    let primary = SqlitePrimaryStore::in_memory().unwrap();
+    let journal = Counting::new(SqliteJournalStore::in_memory().unwrap());
+    let busy = SpaceId::from_bytes([1; 16]);
+    let quiet = SpaceId::from_bytes([2; 16]);
+    let lease = SequencerLease::new(Generation(1), rtk_proto::BrokerId::from_bytes([3; 32]));
+    for space in [busy, quiet] {
+        primary
+            .advance_generation(space, lease.generation, lease.holder)
+            .await
+            .unwrap();
+    }
+    journal
+        .advance_generation(Scope::Space(busy), lease.generation, lease.holder)
+        .await
+        .unwrap();
+    let store = rtk_links::serving::LinkStore {
+        primary: &primary,
+        authority: &journal,
+        space: busy,
+        lease,
+        restore: &RestoreDecision::Serve,
+        clock: &rtk_env::SystemClock,
+        apply: rtk_links::serving::apply_authority,
+    };
+    let (entered, release) = journal.hold_head(Scope::Space(busy));
+    let send = async {
+        entered.await.unwrap();
+        let mut tx = primary.sequenced(quiet, lease).await.unwrap();
+        tx.append_ciphertext(rtk_proto::DedupKey([4; 32]), vec![5])
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(
+            primary.read_space_from(quiet, Seq(1), 1).await.unwrap()[0].ciphertext,
+            [5]
+        );
+        release.send(()).unwrap();
+    };
+    let (found, ()) = tokio::time::timeout(WAIT, async {
+        tokio::join!(store.find(LinkId::from_bytes([6; 16])), send)
+    })
+    .await
+    .unwrap();
+    assert!(found.unwrap().is_none());
+}
