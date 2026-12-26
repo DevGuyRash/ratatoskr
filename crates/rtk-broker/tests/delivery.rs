@@ -4128,8 +4128,6 @@ async fn timed_blob_holds(env: Env) {
     let broker = env.start(start()).await;
     let owner = env.org.identity();
     let other = env.org.identity();
-    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
-    let mut b = Client::connect(broker.addr, &env.ca, &other).await;
     let mut retained = Vec::new();
     for (offset, authorized, publish) in [
         (4999, true, false),
@@ -4137,6 +4135,10 @@ async fn timed_blob_holds(env: Env) {
         (5001, true, false),
         (4999, false, false),
     ] {
+        // A fresh subscription queue keeps the previous space's deliveries
+        // out of the Welcome and cursor checks in space_with.
+        let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+        let mut b = Client::connect(broker.addr, &env.ca, &other).await;
         let (space, _) = space_with(&mut a, &mut [&mut b]).await;
         let until = clock.now().saturating_add(DurationMs::from_secs(5));
         let mut uploads = vec![];
@@ -4243,9 +4245,9 @@ async fn timed_blob_holds(env: Env) {
         } else {
             assert_eq!(refused(&a.call(&read(uploads[0])).await), Outcome::NotFound);
         }
+        a.close().await;
+        b.close().await;
     }
-    a.close().await;
-    b.close().await;
     broker.stop().await;
     let broker = env.start(start()).await;
     let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
