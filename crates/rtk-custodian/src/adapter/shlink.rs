@@ -1,5 +1,5 @@
-//! Closed Shlink REST grammar. The key stays in custody; only principal-owned instances
-//! are admitted until a listed shared server has genuine cross-key isolation evidence.
+//! PRD §13.7 and Appendix E5. Shared qualification addresses only the holder's disposable
+//! mapping. Probe replies never include rows, visits, redirect targets or raw errors.
 //! Deterministic aliases do not establish a retention horizon, so creation remains manual E3.
 //! Deletion is E2 (§10.6): the lookup shows whether the name still leads to the link, and
 //! deleting it again changes nothing.
@@ -11,6 +11,75 @@ use rtk_net::{Destination, Origin};
 use rtk_secrets::policy::{Destination as PolicyDestination, UseForm};
 use rtk_types::{Outcome, Timestamp};
 use serde::Deserialize;
+
+/// A shared operation has no credential-bearing plan outside the holder.
+#[derive(Clone)]
+pub struct Shared(pub(crate) Action);
+
+#[derive(Clone)]
+pub(crate) enum Action {
+    Begin(String),
+    Test(Probe, String),
+    Report(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Probe {
+    Lookup,
+    Visits,
+    List,
+    Edit,
+    Delete,
+}
+
+impl Probe {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Lookup => "lookup",
+            Self::Visits => "visits",
+            Self::List => "list",
+            Self::Edit => "edit",
+            Self::Delete => "delete",
+        }
+    }
+
+    pub(crate) fn request(self, path: &str, slug: &str) -> HttpPlan {
+        let (method, path, body) = match self {
+            Self::Lookup => (Method::GET, path.into(), vec![]),
+            Self::Visits => (Method::GET, format!("{path}/visits"), vec![]),
+            Self::List => (
+                Method::GET,
+                format!("/rest/v3/short-urls?searchTerm={slug}"),
+                vec![],
+            ),
+            Self::Edit => (
+                Method::PATCH,
+                path.into(),
+                br#"{"longUrl":"https://probe.invalid/edited"}"#.to_vec(),
+            ),
+            Self::Delete => (Method::DELETE, path.into(), vec![]),
+        };
+        request(method, path, body)
+    }
+
+    pub(crate) fn isolated(self, status: u16, body: &[u8]) -> bool {
+        if self != Self::List {
+            // An unauthenticated request proves nothing about author isolation.
+            return matches!(status, 403 | 404);
+        }
+        #[derive(Deserialize)]
+        struct Listing {
+            #[serde(rename = "shortUrls")]
+            urls: Rows,
+        }
+        #[derive(Deserialize)]
+        struct Rows {
+            data: Vec<serde::de::IgnoredAny>,
+        }
+        status == 200
+            && serde_json::from_slice::<Listing>(body).is_ok_and(|r| r.urls.data.is_empty())
+    }
+}
 
 /// The closed adapter exposes no general request, header, listing or visit-data operation.
 pub struct Adapter;
@@ -66,21 +135,24 @@ impl BoundAdapter for Adapter {
                 let _ = params.hosting;
                 (Method::GET, "/rest/health".into(), Vec::new())
             }
+            probe => {
+                let action = match probe {
+                    shlink::Operation::ProbeBegin(_) => Action::Begin(alias(input)?),
+                    shlink::Operation::ProbeLookup(p) => Action::Test(Probe::Lookup, p.run),
+                    shlink::Operation::ProbeVisits(p) => Action::Test(Probe::Visits, p.run),
+                    shlink::Operation::ProbeList(p) => Action::Test(Probe::List, p.run),
+                    shlink::Operation::ProbeEdit(p) => Action::Test(Probe::Edit, p.run),
+                    shlink::Operation::ProbeDelete(p) => Action::Test(Probe::Delete, p.run),
+                    shlink::Operation::ProbeReport(p) => Action::Report(p.run),
+                    _ => return Err(outside()),
+                };
+                if input.operation.effect != rtk_types::EffectClass::E1 && input.ext_key.is_none() {
+                    return Err(outside());
+                }
+                return Ok(Plan::Shlink(Shared(action)));
+            }
         };
-        let mut headers = vec![(header::ACCEPT, HeaderValue::from_static("application/json"))];
-        if !body.is_empty() {
-            headers.push((
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json"),
-            ));
-        }
-        Ok(Plan::Http(HttpPlan {
-            method,
-            path,
-            headers,
-            body,
-            credential: true,
-        }))
+        Ok(Plan::Http(request(method, path, body)))
     }
 
     fn finish(&self, input: &PlanInput<'_>, result: StepResult<'_>) -> Result<Finish> {
@@ -151,30 +223,69 @@ impl BoundAdapter for Adapter {
                 serde_json::json!({"deleted":true})
             }
             shlink::Operation::Health(_) => {
-                if !(200..300).contains(&status) {
-                    return Err(fixed_error());
-                }
-                #[derive(Deserialize)]
-                struct Health {
-                    version: String,
-                }
-                let health: Health = serde_json::from_slice(body).map_err(|_| fixed_error())?;
-                if health.version.is_empty()
-                    || health.version.len() > 128
-                    || !health.version.bytes().all(|byte| {
-                        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')
-                    })
-                {
-                    return Err(fixed_error());
-                }
-                serde_json::json!({"version":health.version})
+                serde_json::json!({"version":version(status, body)?})
             }
+            _ => return Err(outside()),
         };
         Ok(Finish::Output(shlink::project(
             input.operation.name,
             &value,
         )?))
     }
+}
+
+pub(crate) fn version(status: u16, body: &[u8]) -> Result<String> {
+    if !(200..300).contains(&status) {
+        return Err(fixed_error());
+    }
+    #[derive(Deserialize)]
+    struct Health {
+        version: String,
+    }
+    let health: Health = serde_json::from_slice(body).map_err(|_| fixed_error())?;
+    if health.version.is_empty()
+        || health.version.len() > 128
+        || !health
+            .version
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+    {
+        return Err(fixed_error());
+    }
+    Ok(health.version)
+}
+
+pub(crate) fn request(method: Method, path: String, body: Vec<u8>) -> HttpPlan {
+    let mut headers = vec![(header::ACCEPT, HeaderValue::from_static("application/json"))];
+    if !body.is_empty() {
+        headers.push((
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        ));
+    }
+    HttpPlan {
+        method,
+        path,
+        headers,
+        body,
+        credential: true,
+    }
+}
+
+const TARGET: &str = "https://probe.invalid/original";
+
+pub(crate) fn disposable(slug: &str, expiry: Timestamp) -> Result<HttpPlan> {
+    let body = serde_json::to_vec(&serde_json::json!({
+        "longUrl":TARGET, "customSlug":slug, "maxVisits":1, "tags":[],
+        "validUntil":rtk_links::shortener::expiry_text(expiry).map_err(|_| outside())?,
+        "findIfExists":false, "crawlable":false, "forwardQuery":false,
+    }))
+    .map_err(|_| outside())?;
+    Ok(request(Method::POST, "/rest/v3/short-urls".into(), body))
+}
+
+pub(crate) fn intact(body: &[u8], origin: &Origin, slug: &str, expiry: Timestamp) -> bool {
+    checked_response(body, origin, slug, TARGET, expiry, 1, Some(&[])).is_ok()
 }
 
 fn tags(encoded: &str) -> Result<Vec<String>> {
@@ -333,7 +444,11 @@ fn checked_response(
     {
         return Err(fixed_error());
     }
-    short_slug(&expected, origin)?;
+    if let Some(run) = slug.strip_prefix("probe-") {
+        check_slug(run)?;
+    } else {
+        short_slug(&expected, origin)?;
+    }
     Ok(expected)
 }
 

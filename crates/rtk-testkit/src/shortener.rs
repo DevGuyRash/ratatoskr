@@ -26,6 +26,7 @@ pub struct ShortenerFake {
 
 struct Inner {
     origin: String,
+    version: String,
     now: Timestamp,
     urls: BTreeMap<String, Entry>,
 }
@@ -61,6 +62,7 @@ impl ShortenerFake {
     pub async fn start(ca: &TestCa, now: Timestamp) -> Self {
         let state = Arc::new(Mutex::new(Inner {
             origin: String::new(),
+            version: "rtk-shlink-fake/1".into(),
             now,
             urls: BTreeMap::new(),
         }));
@@ -72,6 +74,17 @@ impl ShortenerFake {
 
     pub fn url(&self) -> String {
         self.server.base_url()
+    }
+
+    pub fn set_version(&self, version: &str) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .version = version.into();
+    }
+
+    pub fn spki(&self) -> [u8; 32] {
+        self.server.spki()
     }
 
     pub fn set_now(&self, now: Timestamp) {
@@ -134,7 +147,7 @@ async fn serve(
     if path == "/rest/health" && method == Method::GET {
         return json_response(
             StatusCode::OK,
-            json!({"status": "pass", "version": "rtk-shlink-fake/1"}),
+            json!({"status": "pass", "version": state.version}),
         );
     }
     if !path.starts_with("/rest/") {

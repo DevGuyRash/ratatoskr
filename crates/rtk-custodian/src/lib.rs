@@ -90,6 +90,8 @@ pub mod lifecycle;
 pub mod model;
 mod named;
 mod net;
+#[cfg(feature = "adapter-http")]
+mod shlink;
 pub use model::ModelReservation;
 pub mod protocol;
 mod relay;

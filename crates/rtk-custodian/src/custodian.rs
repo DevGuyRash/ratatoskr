@@ -62,6 +62,8 @@ impl CustodianConfig {
 }
 
 pub(crate) struct Inner {
+    #[cfg(feature = "adapter-http")]
+    pub shlink: crate::shlink::Listings,
     #[cfg(feature = "adapter-platform")]
     pub platform_sessions: crate::adapter::platform::Sessions,
     pub verifier: Option<crate::verifier::VerifierConfig>,
@@ -209,6 +211,8 @@ impl Custodian {
                 let inner = Arc::new(Inner {
                     #[cfg(feature = "adapter-platform")]
                     platform_sessions: Default::default(),
+                    #[cfg(feature = "adapter-http")]
+                    shlink: Default::default(),
                     verifier,
                     keys: Arc::new(keys),
                     key_store: counter_store,
@@ -265,6 +269,8 @@ impl Custodian {
         let inner = Arc::new(Inner {
             #[cfg(feature = "adapter-platform")]
             platform_sessions: Default::default(),
+            #[cfg(feature = "adapter-http")]
+            shlink: Default::default(),
             verifier,
             keys: Arc::new(keys),
             key_store: counter_store,

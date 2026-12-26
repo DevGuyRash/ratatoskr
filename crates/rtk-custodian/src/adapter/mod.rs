@@ -169,6 +169,9 @@ pub enum Plan {
     /// A modeled AWS request re-signed inside the custodian.
     #[cfg(feature = "adapter-aws")]
     Aws(aws::AwsPlan),
+    /// A Shlink operation that needs the holder's private isolation state (§25 E5).
+    #[cfg(feature = "adapter-http")]
+    Shlink(shlink::Shared),
     /// Send an HTTP request to the pinned destination.
     Http(HttpPlan),
     /// Sign or MAC exactly these adapter-built bytes with the key, under the manifest's scheme.
@@ -187,6 +190,8 @@ pub enum Plan {
 impl Plan {
     pub(crate) fn uses_network(&self) -> bool {
         match self {
+            #[cfg(feature = "adapter-http")]
+            Self::Shlink(_) => true,
             Self::Http(_) => true,
             #[cfg(feature = "adapter-platform")]
             Self::Platform(plan) => plan.uses_network(),

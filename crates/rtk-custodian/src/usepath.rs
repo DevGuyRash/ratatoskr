@@ -1644,6 +1644,17 @@ impl Custodian {
                         .execute_aws(aws.clone(), &prepared.clause.destination, value, received)
                         .await;
                 }
+                #[cfg(feature = "adapter-http")]
+                Plan::Shlink(shared) => {
+                    return Box::pin(self.execute_shlink(
+                        shared,
+                        &input,
+                        &record.bundle.policy,
+                        value,
+                        received,
+                    ))
+                    .await;
+                }
                 Plan::Http(http) => {
                     let (status, body) = self
                         .send_http(
