@@ -176,13 +176,14 @@ fn installed_state() -> Result<&'static Path> {
 /// This alone makes no class claim. The gateway checks publication at startup.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub async fn installed_evidence() -> Result<serde_json::Value> {
+    evidence(installed_state()?).await
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) async fn evidence(state: &Path) -> Result<serde_json::Value> {
     use rtk_sdk::services::custodian::protocol::GateCall;
-    let reply = rtk_sdk::secret_driver::installed::exchange(
-        installed_state()?,
-        None,
-        GateCall::Conformance,
-    )
-    .await?;
+    let reply =
+        rtk_sdk::secret_driver::installed::exchange(state, None, GateCall::Conformance).await?;
     reply.verified.ok_or(Outcome::UnsupportedForRecipient)?;
     let digest = crate::custodian::verified_digest(&reply.identity, reply.answer, reply.verified)?;
     Ok(serde_json::json!([reply.identity, digest]))
@@ -190,15 +191,15 @@ pub async fn installed_evidence() -> Result<serde_json::Value> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub async fn installed() -> Result<()> {
+    let state = installed_state()?;
     tokio::select! {
-        result=run_installed()=>result,
+        result=run_installed(state,state)=>result,
         ()=crate::custodian::parent_closed()=>Err(Outcome::TargetUnavailable.into()),
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-async fn run_installed() -> Result<()> {
-    let state = installed_state()?;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) async fn run_installed(state: &Path, channel: &Path) -> Result<()> {
     let path = state.join("gateway.json");
     if !path.try_exists().map_err(|_| Outcome::Failed)? {
         println!("{}", serde_json::json!({"provisioning":true}));
@@ -213,7 +214,7 @@ async fn run_installed() -> Result<()> {
             "installed gateway requires its own state and service custodian",
         ));
     }
-    let peer = crate::CustodianClient::installed(state).await?;
+    let peer = crate::CustodianClient::installed(channel).await?;
     run_owned(config, None, Some(peer)).await
 }
 

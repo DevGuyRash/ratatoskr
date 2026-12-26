@@ -1,6 +1,8 @@
 //! Installed R1 custody (§7.11, §17.5). Only curl runs for the delegate. The other
 //! participant signs a fresh webhook and gives its verification key to the gateway.
 use crate::{common, group, sdk};
+#[cfg(windows)]
+use crate::{installed_service::Operator, proof::Proof};
 use rtk_crypto::{KeyClass, KeyStore, OsRng, SigningKey, rand_core::RngCore};
 use rtk_env::{Clock, SystemClock};
 use rtk_proto::{CustodianRecipient, IngestOrigin, IngestRequest, PrincipalKind, Signed};
@@ -28,24 +30,36 @@ use rtk_types::{
 };
 use sdk::{Member, WAIT, eventually};
 use serde_json::{Value, json};
+use std::{fs, io::Write, path::Path, process::Command, time::Duration};
+#[cfg(unix)]
 use std::{
-    fs,
-    io::Write,
     os::unix::fs::{MetadataExt, PermissionsExt, chown},
-    path::Path,
-    process::{Command, Stdio},
-    time::Duration,
+    process::Stdio,
 };
 use zeroize::Zeroizing;
+#[cfg(windows)]
+fn admin(action: &str) -> Command {
+    let mut c = Command::new(PROGRAM);
+    c.arg("service")
+        .arg(rtkd_core::service::Service::Gateway.state())
+        .arg(action);
+    c
+}
 #[path = "../../../rtk-sdk/tests/common/gifts.rs"]
 mod gifts;
 
 pub const PROOF: &str = "curl as the operator's agent distinguishes a signed webhook from a changed one through the installed gateway. Neither that account nor another can read the gateway's keys or custodian store. Weakened separation withdraws SC-2 live and at restart";
+#[cfg(unix)]
 const ACCOUNT: &str = "rtk-gateway";
+#[cfg(unix)]
 const STATE: &str = "/var/lib/rtk-gateway";
+#[cfg(unix)]
 const PROGRAM: &str = "/opt/ratatoskr/rtk-gateway";
+#[cfg(windows)]
+const PROGRAM: &str = r"C:\Program Files\Ratatoskr\rtk-gateway.exe";
 const USE: &str = "bound:webhook-verify:verify";
 
+#[cfg(unix)]
 fn command(user: &str, program: &str) -> Command {
     #[cfg(target_os = "linux")]
     {
@@ -57,6 +71,7 @@ fn command(user: &str, program: &str) -> Command {
     }
 }
 
+#[cfg(unix)]
 fn stage(name: &str, bytes: &[u8]) {
     let state = Path::new(STATE);
     let path = state.join(name);
@@ -73,12 +88,29 @@ fn provision(
     broker: &common::TestBroker,
 ) -> String {
     let snapshot = sdk::process::snapshot(member, pki.now());
+    #[cfg(unix)]
     let state = Path::new(STATE);
-    let keys = state.join("endpoint-keys");
-    fs::create_dir(&keys).unwrap();
-    fs::set_permissions(&keys, fs::Permissions::from_mode(0o700)).unwrap();
-    let owner = fs::metadata(state).unwrap();
-    chown(&keys, Some(owner.uid()), Some(owner.gid())).unwrap();
+    #[cfg(windows)]
+    let staging = rtk_testkit::private_tempdir().unwrap();
+    #[cfg(windows)]
+    let state = staging.path();
+    #[cfg(windows)]
+    let stage = |name: &str, bytes: &[u8]| {
+        rtk_crypto::private_fs::create(state.join(name))
+            .unwrap()
+            .write_all(bytes)
+            .unwrap();
+    };
+    #[cfg(windows)]
+    rtk_crypto::private_fs::directory(state.join("endpoint-keys")).unwrap();
+    #[cfg(unix)]
+    {
+        let keys = state.join("endpoint-keys");
+        fs::create_dir(&keys).unwrap();
+        fs::set_permissions(&keys, fs::Permissions::from_mode(0o700)).unwrap();
+        let owner = fs::metadata(state).unwrap();
+        chown(&keys, Some(owner.uid()), Some(owner.gid())).unwrap();
+    }
     for (source, dest) in [
         ("machine-key", "endpoint-keys/machine.key"),
         ("keys", "endpoint-keys/keys"),
@@ -105,8 +137,12 @@ fn provision(
         "tls_certificate":state.join("server.crt"),"tls_key":state.join("server.key")
     })).unwrap());
     let staged = state.join("staged.json");
+    #[cfg(unix)]
+    let mut declare = command(ACCOUNT, PROGRAM);
+    #[cfg(windows)]
+    let mut declare = Command::new(PROGRAM);
     assert!(
-        command(ACCOUNT, PROGRAM)
+        declare
             .arg("declare")
             .arg(&staged)
             .args(["gateway test operator", "installed gateway"])
@@ -114,11 +150,15 @@ fn provision(
             .unwrap()
             .success()
     );
+    #[cfg(unix)]
     fs::rename(staged, state.join("gateway.json")).unwrap();
+    #[cfg(windows)]
+    assert!(admin("provision").arg(&staged).status().unwrap().success());
     origin
 }
 
 async fn delegate(space: SpaceId, handle: SecretHandleId) -> Zeroizing<String> {
+    #[cfg(unix)]
     let state = Path::new(STATE);
     let args = rtk_api::dto::DelegateCreateRequest {
         principal: Some(PrincipalId::from_bytes([62; 16])),
@@ -134,9 +174,13 @@ async fn delegate(space: SpaceId, handle: SecretHandleId) -> Zeroizing<String> {
     };
     let end = tokio::time::Instant::now() + Duration::from_secs(120);
     loop {
-        let output = command(ACCOUNT, PROGRAM)
-            .arg("call")
-            .arg(state.join("gateway.json"))
+        #[cfg(unix)]
+        let mut call = command(ACCOUNT, PROGRAM);
+        #[cfg(unix)]
+        call.arg("call").arg(state.join("gateway.json"));
+        #[cfg(windows)]
+        let mut call = admin("call");
+        let output = call
             .args(["delegate.create", &serde_json::to_string(&args).unwrap()])
             .output()
             .unwrap();
@@ -144,12 +188,20 @@ async fn delegate(space: SpaceId, handle: SecretHandleId) -> Zeroizing<String> {
             let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
             let result = &answer["reply"]["result"];
             assert_eq!(result["secrets"], json!([handle]));
-            let path = state
-                .join("delegate-handoffs")
-                .join(result["credential_proposal"].as_str().unwrap());
-            let token = Zeroizing::new(fs::read_to_string(&path).unwrap());
-            fs::remove_file(path).unwrap();
-            return token;
+            let id = result["credential_proposal"].as_str().unwrap();
+            #[cfg(unix)]
+            {
+                let path = state.join("delegate-handoffs").join(id);
+                let token = Zeroizing::new(fs::read_to_string(&path).unwrap());
+                fs::remove_file(path).unwrap();
+                return token;
+            }
+            #[cfg(windows)]
+            {
+                let token = admin("handoff").arg(id).output().unwrap();
+                assert!(token.status.success());
+                return Zeroizing::new(String::from_utf8(token.stdout).unwrap());
+            }
         }
         assert!(
             tokio::time::Instant::now() < end,
@@ -161,6 +213,8 @@ async fn delegate(space: SpaceId, handle: SecretHandleId) -> Zeroizing<String> {
 }
 
 struct Agent<'a> {
+    #[cfg(windows)]
+    proof: Proof,
     user: &'a str,
     ca: &'a Path,
     origin: &'a str,
@@ -180,42 +234,54 @@ impl Agent<'_> {
         let request = json!({"space":self.space,"handle":self.handle,"request":RequestId::from_bytes([request;16]),"use_name":USE,
         "args":{"parameters":{"msg_id":"event-1","timestamp":sent,"signature":format!("v1,{signature}")},"content_base64":data_encoding::BASE64.encode(body)},
         "deadline":now.saturating_add(DurationMs::from_mins(5))});
-        let mut child = command(self.user, "/usr/bin/curl")
-            .args([
-                "-q",
-                "--noproxy",
-                "*",
-                "--silent",
-                "--show-error",
-                "--include",
-                "--max-time",
-                "75",
-                "--cacert",
-            ])
-            .arg(self.ca)
-            .args([
-                "--header",
-                "@-",
-                "--header",
-                "Content-Type: application/json",
-                "--data-binary",
-                &request.to_string(),
-            ])
-            .arg(format!("{}/v1/operations/secret.use", self.origin))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        writeln!(
-            child.stdin.take().unwrap(),
-            "Authorization: Bearer {}",
-            self.bearer.as_str()
-        )
-        .unwrap();
-        let output = child.wait_with_output().unwrap();
-        assert!(output.status.success());
-        assert!(self.scanner.scan(&output.stdout).is_empty());
-        let (headers, body) = std::str::from_utf8(&output.stdout)
+        let body = request.to_string();
+        let url = format!("{}/v1/operations/secret.use", self.origin);
+        let args = [
+            "-q",
+            "--noproxy",
+            "*",
+            "--silent",
+            "--show-error",
+            "--include",
+            "--max-time",
+            "75",
+            "--cacert",
+            self.ca.to_str().unwrap(),
+            "--header",
+            "@-",
+            "--header",
+            "Content-Type: application/json",
+            "--data-binary",
+            &body,
+            &url,
+        ];
+        let header = Zeroizing::new(format!("Authorization: Bearer {}", self.bearer.as_str()));
+        #[cfg(unix)]
+        let stdout = {
+            let mut child = command(self.user, "/usr/bin/curl")
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            writeln!(child.stdin.take().unwrap(), "{}", header.as_str()).unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success());
+            output.stdout
+        };
+        #[cfg(windows)]
+        let stdout = {
+            let (ok, out, err) = self.proof.as_user(
+                self.user,
+                Path::new(r"C:\Windows\System32\curl.exe"),
+                &args,
+                &header,
+            );
+            assert!(ok, "{err}");
+            out.into_bytes()
+        };
+        assert!(self.scanner.scan(&stdout).is_empty());
+        let (headers, body) = std::str::from_utf8(&stdout)
             .unwrap()
             .split_once("\r\n\r\n")
             .unwrap();
@@ -234,6 +300,7 @@ impl Agent<'_> {
     }
 }
 
+#[cfg(unix)]
 fn files(root: &Path, out: &mut Vec<std::path::PathBuf>) {
     for item in fs::read_dir(root).unwrap() {
         let item = item.unwrap();
@@ -246,7 +313,9 @@ fn files(root: &Path, out: &mut Vec<std::path::PathBuf>) {
     }
 }
 
+#[cfg(unix)]
 fn private(agent: &Agent<'_>, other: &str) {
+    #[cfg(unix)]
     let state = Path::new(STATE);
     let mut keys = Vec::new();
     files(&state.join("endpoint-keys"), &mut keys);
@@ -286,7 +355,7 @@ fn private(agent: &Agent<'_>, other: &str) {
     }
 }
 
-pub async fn journey(user: &str, other: &str) {
+pub async fn journey(user: &str, other: &str, #[cfg(windows)] proof: Proof) {
     let mut env = common::Env::new(common::Backend::Sqlite).await.unwrap();
     let group::Group {
         pki,
@@ -302,6 +371,9 @@ pub async fn journey(user: &str, other: &str) {
     .await;
     group::allow_gifts(&member, &client, space, &sender).await;
     client.close().await;
+    #[cfg(windows)]
+    let evidence = admin("evidence").output().unwrap();
+    #[cfg(unix)]
     let evidence = command(ACCOUNT, PROGRAM)
         .arg("installed-evidence")
         .output()
@@ -341,14 +413,27 @@ pub async fn journey(user: &str, other: &str) {
         &key,
     ))
     .await;
+    #[cfg(windows)]
+    let ca_path = {
+        let path = proof.program("gateway-ca.pem");
+        fs::write(&path, env.ca.cert_pem()).unwrap();
+        path
+    };
+    #[cfg(unix)]
     let mut ca = tempfile::NamedTempFile::new_in("/tmp").unwrap();
-    ca.write_all(env.ca.cert_pem().as_bytes()).unwrap();
-    ca.as_file()
-        .set_permissions(fs::Permissions::from_mode(0o644))
-        .unwrap();
+    #[cfg(unix)]
+    let ca_path = {
+        ca.write_all(env.ca.cert_pem().as_bytes()).unwrap();
+        ca.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o644))
+            .unwrap();
+        ca.path().to_owned()
+    };
     let agent = Agent {
+        #[cfg(windows)]
+        proof,
         user,
-        ca: ca.path(),
+        ca: &ca_path,
         origin: &origin,
         space,
         handle,
@@ -366,15 +451,54 @@ pub async fn journey(user: &str, other: &str) {
             "{answer}"
         );
     }
-    private(&agent, other);
-    weakened(&agent, &key).await;
-    fs::remove_file(Path::new(STATE).join("gateway.json")).unwrap();
+    #[cfg(windows)]
+    {
+        for user in [user, other] {
+            let (ok, _, _) = agent.proof.as_user(
+                user,
+                Path::new(PROGRAM),
+                &[
+                    "service",
+                    rtkd_core::service::Service::Gateway
+                        .state()
+                        .to_str()
+                        .unwrap(),
+                    "evidence",
+                ],
+                "",
+            );
+            assert!(!ok);
+        }
+        agent.proof.gateway_isolated(&agent.scanner);
+        assert_eq!(
+            agent.judge(key.as_slice(), 3, "SC-2")["reply"]["result"]["output"]["valid"],
+            true
+        );
+        agent.proof.weaken(true);
+        assert_eq!(
+            agent.judge(key.as_slice(), 4, "SC-3")["reply"]["outcome"],
+            "unsupported-for-recipient"
+        );
+        agent.proof.restart_gateway();
+        assert_eq!(
+            agent.judge(key.as_slice(), 5, "SC-3")["reply"]["outcome"],
+            "unsupported-for-recipient"
+        );
+        agent.proof.weaken(false);
+    }
+    #[cfg(unix)]
+    {
+        private(&agent, other);
+        weakened(&agent, &key).await;
+        fs::remove_file(Path::new(STATE).join("gateway.json")).unwrap();
+    }
     sender_client.close().await;
     broker.stop().await;
 }
 
 // The issuer and the credential stay the same. Only the custodian's
 // private directory changes, first with the gateway live and then across startup.
+#[cfg(unix)]
 async fn weakened(agent: &Agent<'_>, key: &[u8; 32]) {
     let root = Path::new("/var/lib/rtk-gateway-custodian");
     struct Restore<'a>(&'a Path, fs::Permissions);

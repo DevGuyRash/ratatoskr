@@ -54,10 +54,15 @@ pub async fn gateway_service(stop: impl Future<Output = ()>) -> Result<()> {
     let installation = peer.installation();
     let program = installation.gateway_program()?;
     let state = service.state();
+    #[cfg(windows)]
+    rtk_crypto::private_fs::directory(&state)?;
     let listener =
         rtk_ipc::PeerListener::bind(state.join("use.sock"), rtk_ipc::current_user_id()).await?;
-    let mut child = tokio::process::Command::new(program)
-        .arg("installed")
+    let mut command = tokio::process::Command::new(program);
+    command.arg("installed");
+    #[cfg(windows)]
+    command.arg(&state);
+    let mut child = command
         .env_remove("CREDENTIALS_DIRECTORY")
         .env_remove("NOTIFY_SOCKET")
         .stdin(Stdio::piped())

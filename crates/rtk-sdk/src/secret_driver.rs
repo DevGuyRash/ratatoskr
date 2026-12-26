@@ -252,7 +252,10 @@ pub trait Gate: Sync {
 pub mod bound;
 #[cfg(feature = "gateway")]
 mod execution;
-#[cfg(all(feature = "gateway", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "gateway",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 pub mod installed;
 #[cfg(feature = "gateway")]
 mod reception;

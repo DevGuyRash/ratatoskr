@@ -234,7 +234,6 @@ async fn serve_call(
     };
     // Description is public evidence, not an instruction to change the class
     // of a use already in flight. The gateway verifies it before each request.
-    #[cfg(unix)]
     if service == Service::Gateway && command == encode(&Command::Describe)?.as_slice() {
         stream.send(&encode(&calls.answer(command).await?)?).await?;
         return Ok(());
@@ -262,7 +261,6 @@ async fn serve_call(
     calls.custodian.establish_conformance(established);
     // A simultaneous call with fresh evidence must never lend its class to
     // this request if our own check failed.
-    #[cfg(unix)]
     if service == Service::Gateway
         && !established
         && matches!(decode::<Command>(command), Ok(Command::Gate(call)) if call.needs_class())
@@ -379,7 +377,6 @@ impl ServicePeer {
             ))
         } else {
             whole.and_then(|()| {
-                #[cfg(unix)]
                 if self.service == Service::Gateway {
                     self.installation.verify_gateway_account()?;
                 }
@@ -577,7 +574,7 @@ impl ServicePeer {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod gateway;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use gateway::gateway_service;

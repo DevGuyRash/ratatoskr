@@ -29,7 +29,7 @@ mod install;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod installation;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use install::{GatewayRelease, SystemInstaller, uninstall};
+pub use install::{SystemInstaller, uninstall};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use installation::configuration;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -85,6 +85,14 @@ macro_rules! administrator {
 }
 pub(crate) use administrator;
 
+/// The gateway follows its own authenticated release log (§25 B2).
+#[derive(Clone, Debug)]
+pub struct GatewayRelease {
+    pub executable: PathBuf,
+    pub release: PathBuf,
+    pub trust: Option<PathBuf>,
+}
+
 /// Where the installed executable lives: root-owned, so that no service or agent identity can
 /// replace what runs.
 pub const PREFIX: &str = "/opt/ratatoskr";
@@ -124,26 +132,19 @@ const RUNTIME: &str = if cfg!(target_os = "macos") {
 pub enum Service {
     Endpoint,
     Bridge(BridgePlatform),
-    #[cfg(not(windows))]
     Gateway,
 }
 impl Service {
     pub fn name(self) -> String {
         match self {
             Self::Endpoint => "endpoint".into(),
-            #[cfg(not(windows))]
             Service::Gateway => "gateway".into(),
             Self::Bridge(platform) => format!("bridge-{}", platform.as_str()),
         }
     }
     pub fn parse(name: &str) -> Result<Self> {
         if name == "gateway" {
-            #[cfg(not(windows))]
             return Ok(Self::Gateway);
-            #[cfg(windows)]
-            return Err(Error::absent(
-                "installed gateway custody is unavailable on Windows",
-            ));
         }
         if name == "endpoint" {
             return Ok(Self::Endpoint);
@@ -163,7 +164,6 @@ impl Service {
     pub fn unit(self) -> String {
         match self {
             Self::Endpoint => "rtkd-run.service".into(),
-            #[cfg(not(windows))]
             Service::Gateway => "rtkd-gateway.service".into(),
             Self::Bridge(_) => format!("rtkd-{}.service", self.name()),
         }
@@ -171,7 +171,6 @@ impl Service {
     pub fn custodian_unit(self) -> String {
         match self {
             Self::Endpoint => "rtkd-custodian.service".into(),
-            #[cfg(not(windows))]
             Service::Gateway => "rtkd-custodian-gateway.service".into(),
             Self::Bridge(_) => format!("rtkd-custodian-{}.service", self.name()),
         }
@@ -180,7 +179,6 @@ impl Service {
     /// socket. It has no daemon API or operator seed.
     pub(crate) fn credentials(self) -> &'static [&'static str] {
         match self {
-            #[cfg(not(windows))]
             Self::Gateway => &["link"],
             _ => &["link", "api"],
         }
@@ -188,7 +186,6 @@ impl Service {
     /// The gateway's key store is private even from the other custodians.
     pub fn custody_account(self) -> &'static str {
         match self {
-            #[cfg(not(windows))]
             Self::Gateway => "rtk-gateway-custodian",
             _ => CUSTODIAN_USER,
         }
@@ -505,7 +502,6 @@ impl SystemInstall {
                     user: &user,
                     command: match service {
                         Service::Endpoint => format!("{executable} run --service"),
-                        #[cfg(not(windows))]
                         Service::Gateway => format!("{executable} gateway-service"),
                         Service::Bridge(platform) => {
                             format!("{executable} bridge {} --service", platform.as_str())

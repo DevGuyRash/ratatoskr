@@ -70,13 +70,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-/// The gateway follows its own authenticated release log (§25 B2).
-#[derive(Clone, Debug)]
-pub struct GatewayRelease {
-    pub executable: PathBuf,
-    pub release: PathBuf,
-    pub trust: Option<PathBuf>,
-}
+use super::GatewayRelease;
 
 /// What to install. Options left out of an upgrade keep what is installed.
 #[derive(Clone, Debug)]

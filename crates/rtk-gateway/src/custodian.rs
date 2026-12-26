@@ -30,7 +30,7 @@ enum Peer {
 
 enum Transport {
     Remote(custodian::remote::RemoteClient),
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     Installed(PathBuf),
 }
 struct Separate {
@@ -42,7 +42,7 @@ impl Separate {
     fn class(&self) -> CustodianClass {
         match &self.client {
             Transport::Remote(_) => CustodianClass::Sc1,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Transport::Installed(_) => CustodianClass::Sc2,
         }
     }
@@ -60,7 +60,7 @@ impl Separate {
                     .map_err(|e| Error::new(e.outcome, e.reason))?;
                 Ok((answer, seen.accepted_digest().ok()))
             }
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Transport::Installed(state) => {
                 let reply =
                     rtk_sdk::secret_driver::installed::exchange(state, digest, call).await?;
@@ -100,7 +100,7 @@ pub(crate) fn verified_digest(
 }
 
 impl CustodianClient {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) async fn installed(state: &Path) -> Result<Self> {
         let reply = rtk_sdk::secret_driver::installed::exchange(
             state,

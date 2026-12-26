@@ -72,7 +72,6 @@ pub(super) fn definitions(executable: &str, services: &BTreeSet<Service>) -> Vec
         let (name, user) = (service.name(), service.user());
         let mut own = vec![executable];
         match service {
-            #[cfg(not(windows))]
             Service::Gateway => own.push("gateway-service"),
             Service::Endpoint => own.push("run"),
             Service::Bridge(platform) => own.extend(["bridge", platform.as_str()]),

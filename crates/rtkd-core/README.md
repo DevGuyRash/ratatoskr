@@ -96,7 +96,7 @@ What differs from Linux:
 
 ## Windows system install
 
-The Windows installer supports the endpoint and bridges. It refuses the gateway with `capability-absent`.
+The Windows installer supports the endpoint, bridges and an optional [gateway](../rtk-gateway/README.md#same-machine-custody). The gateway and its custodian have separate virtual accounts. Only an elevated administrator can provision the gateway or collect its one-time delegate handoffs.
 
 **Do not count on it yet.** The [installation test](../rtk-e2e/tests/system_install_windows.rs) started the services under separate virtual accounts and completed a secret’s creation and use. Copying the running services’ files for inspection failed with sharing violations. Upgrade and removal remain unverified.
 
