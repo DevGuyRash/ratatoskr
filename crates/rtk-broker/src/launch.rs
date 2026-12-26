@@ -401,6 +401,7 @@ async fn offline(config: &BrokerConfig, job: Job) -> BrokerResult<Opened> {
         return Err(BrokerError::refused(rtk_types::Outcome::CapabilityAbsent));
     }
     let _held = hold(&config.state.dir).await?;
+    config.check_primary_layout().await?;
     if standing(config, false)?.is_some() {
         return Err(BrokerError::refused(rtk_types::Outcome::Fenced));
     }

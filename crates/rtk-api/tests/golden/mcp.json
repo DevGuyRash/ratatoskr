@@ -33072,6 +33072,135 @@
     }
   },
   {
+    "name": "space_succession",
+    "description": "Name, check, approve or follow a replacement for a space on the surviving stores.",
+    "inputSchema": {
+      "$defs": {
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "SuccessionRequest": {
+          "additionalProperties": false,
+          "description": "Naming, inspecting, approving and following a replacement for an intact direct space or group (PRD §18.4).",
+          "properties": {
+            "approve": {
+              "default": false,
+              "type": "boolean"
+            },
+            "follow": {
+              "default": false,
+              "description": "Carry a quorum to a member that did not vote.",
+              "type": "boolean"
+            },
+            "name": {
+              "description": "Replace the entire eligible list. Omit to inspect it.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "offers": {
+              "default": [],
+              "description": "Candidate-signed checkpoints and optional votes carried outside the failed service.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "quorum": {
+              "description": "A strict majority of current group administrators, or a higher threshold.",
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            },
+            "votes": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "space"
+          ],
+          "type": "object"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.space.succession/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Naming, inspecting, approving and following a replacement for an intact direct space or group (PRD §18.4).",
+      "properties": {
+        "approve": {
+          "default": false,
+          "type": "boolean"
+        },
+        "follow": {
+          "default": false,
+          "description": "Carry a quorum to a member that did not vote.",
+          "type": "boolean"
+        },
+        "name": {
+          "description": "Replace the entire eligible list. Omit to inspect it.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "offers": {
+          "default": [],
+          "description": "Candidate-signed checkpoints and optional votes carried outside the failed service.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "quorum": {
+          "description": "A strict majority of current group administrators, or a higher threshold.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        },
+        "votes": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "space"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
     "name": "space_recovery",
     "description": "Show what stops work in a space, whose evidence says so, and how its members can go on.",
     "inputSchema": {

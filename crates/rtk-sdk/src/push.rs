@@ -41,7 +41,7 @@ impl Record {
         match answer {
             None => PushStatus::Pending(self.platform),
             Some(Ok(())) => PushStatus::Registered(self.platform),
-            Some(Err(outcome)) => PushStatus::Refused(self.platform, *outcome),
+            Some(Err(outcome)) => PushStatus::Refused(self.platform, outcome.clone()),
         }
     }
 }

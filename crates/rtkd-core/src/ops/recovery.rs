@@ -17,14 +17,14 @@ const SPACE_LOST: &str = "If whoever runs the server says that it was restored f
 /// who goes on; a welcome carries the group's whole roster.
 const MAX_TEXT: usize = 768 * 1024;
 
-fn text<T: Serialize>(value: &T) -> Result<String> {
+pub(super) fn text<T: Serialize>(value: &T) -> Result<String> {
     let text = data_encoding::BASE64.encode(&rtk_codec::to_vec(value).map_err(domain)?);
     if text.len() > MAX_TEXT {
         return Err(Error::refused(Outcome::Overloaded, "recovery text size"));
     }
     Ok(text)
 }
-fn parse<T: DeserializeOwned + Serialize>(text: &str, what: &'static str) -> Result<T> {
+pub(super) fn parse<T: DeserializeOwned + Serialize>(text: &str, what: &'static str) -> Result<T> {
     if text.len() > MAX_TEXT * 2 {
         return Err(Error::malformed(what));
     }
@@ -44,7 +44,7 @@ pub(super) async fn dispatch(
     let endpoint = context.endpoint()?;
     match (operation, request) {
         (OperationId::SpaceSuccession, Request::SpaceSuccession(input)) => {
-            let result = succession(operation, &endpoint, input).await;
+            let result = succession(operation, &context, &endpoint, input).await;
             context
                 .changes
                 .send_modify(|value| *value = value.wrapping_add(1));
@@ -604,15 +604,24 @@ pub(super) async fn confirm(
                     };
                     Error::refused(error.outcome(), reason)
                 })?;
-            let info = endpoint.space_info(statement.space).await.map_err(domain)?;
-            return crate::api::completed(
-                operation,
+            let committed = if endpoint
+                .spaces()
+                .await
+                .map_err(domain)?
+                .contains(&statement.space)
+            {
+                let info = endpoint.space_info(statement.space).await.map_err(domain)?;
                 rtk_api::dto::Committed {
                     generation: info.policy_generation,
                     seq: info.cursor,
-                },
-            )
-            .map(Some);
+                }
+            } else {
+                rtk_api::dto::Committed {
+                    generation: statement.generation,
+                    seq: statement.anchor.seq,
+                }
+            };
+            return crate::api::completed(operation, committed).map(Some);
         }
         _ => return Ok(None),
     };
@@ -709,8 +718,45 @@ fn why(error: Outcome) -> &'static str {
     }
 }
 
+// Only the bridge can inspect its own link decisions and original registration.
+// Give no details of its attachment, credentials, diary or other conversations.
+async fn pair_evidence(
+    _context: &DispatchContext,
+    runtime: &EndpointRuntime,
+    bridge: rtk_types::PrincipalId,
+    _space: rtk_types::SpaceId,
+) -> &'static str {
+    if runtime.principal() != bridge {
+        return "Ask the bridge operator to check the first invitation, both policies and the original account link against current enrollment.";
+    }
+    #[cfg(all(any(unix, windows), feature = "notify"))]
+    if _context.state_dir.join("bridge-role/bridge.db").is_file()
+        && let Ok(store) = crate::bridge_role::store(_context)
+    {
+        return match store.pair_voters(runtime.endpoint(), _space).await {
+            Ok(voters) if voters.len() == 1 => {
+                "The original unlinked pair requires its counterpart’s vote."
+            }
+            Ok(_) => {
+                "Both the counterpart and the linked person must vote, even if the linked person never joined."
+            }
+            Err(rtk_bridges::Error(Outcome::NotAdmitted)) => {
+                "Check the counterpart’s admission and the linked person’s enrolled device. A missing device cannot reduce the vote."
+            }
+            Err(rtk_bridges::Error(Outcome::PolicyInputStale)) => {
+                "The original link or policy cannot be confirmed. Check for a changed link and let both policies catch up."
+            }
+            Err(_) => {
+                "Check the original invitation, membership lock, distinct roles, signed account link and live registrations. The voter list is unverified."
+            }
+        };
+    }
+    "The original bridge records are unavailable here. A missing member cannot prove that a platform account is unlinked."
+}
+
 async fn succession(
     operation: OperationId,
+    context: &DispatchContext,
     runtime: &EndpointRuntime,
     input: rtk_api::dto::SuccessionRequest,
 ) -> Result<Value> {
@@ -720,14 +766,30 @@ async fn succession(
     use rtk_proto::{BrokerId, Signed};
     let space = input.space;
     let endpoint = runtime.endpoint();
+    let pin = endpoint.pair_service(space).await.map_err(domain)?;
+    if pin.is_some()
+        || (!endpoint.spaces().await.map_err(domain)?.contains(&space)
+            && (!input.offers.is_empty()
+                || endpoint
+                    .succession_vote(space)
+                    .await
+                    .map_err(domain)?
+                    .is_some()))
+    {
+        return Box::pin(super::pair_succession::dispatch(
+            operation, context, runtime, input, pin,
+        ))
+        .await;
+    }
     let info = endpoint.space_info(space).await.map_err(domain)?;
     match info.kind {
         rtk_sdk::SpaceKind::Direct { .. } | rtk_sdk::SpaceKind::Group => {}
-        rtk_sdk::SpaceKind::BridgedPair { .. } => {
+        rtk_sdk::SpaceKind::BridgedPair { bridge, .. } => {
+            let evidence = pair_evidence(context, runtime, bridge, space).await;
             return Err(Error::Explained {
                 outcome: Outcome::CapabilityAbsent,
                 reason: format!(
-                    "{} This version cannot move a bridged conversation. A vote cannot move the bridge’s private delivery records. The counterpart and any linked person with enrolled devices must agree. The bridge cannot vote. Ask the bridge operator to keep those records and check any unfinished posts.",
+                    "{} {evidence} The bridge cannot vote. No votes taken. Before loss the bridge needed a separately approved home server for its private delivery records and original attachment, and a separate connection for this conversation. This version cannot verify that continuity. Keep the records and check unfinished posts before retrying.",
                     info.label_text
                 ),
             });
@@ -983,6 +1045,7 @@ async fn succession(
             space,
             current: HEXLOWER.encode(current.as_bytes()),
             successors,
+            offer: None,
             vote: own.as_ref().map(text).transpose()?,
             guidance: format!("{rule} {guidance}").trim().into(),
         },

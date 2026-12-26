@@ -39,6 +39,7 @@ pub(crate) use notify::saved_preferences;
 pub(crate) use recovery::DEVICE_LOSS;
 mod custodian;
 mod org_root;
+mod pair_succession;
 mod recovery;
 mod reminder;
 mod reports;

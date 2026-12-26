@@ -1432,6 +1432,8 @@ pub struct OperatorFileArgs {
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum OperatorFileKind {
+    /// A dedicated server and the exact bridged conversation it may serve.
+    PairService,
     KtTrust,
     Monitoring,
     PublicFetch,
@@ -1499,6 +1501,7 @@ fn operator_file(command: &OperatorCommand, state: &Path) -> Result<Value, Local
         return Err(Outcome::Malformed.into());
     };
     let file = match target.kind {
+        OperatorFileKind::PairService => OperatorFile::PairService,
         OperatorFileKind::KtTrust => OperatorFile::KtTrust,
         OperatorFileKind::Monitoring => OperatorFile::Monitoring,
         OperatorFileKind::PublicFetch => OperatorFile::PublicFetch,

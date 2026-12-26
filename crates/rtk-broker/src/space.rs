@@ -2190,6 +2190,29 @@ where
                 .keys
                 .retain_member_projection(&shared.state_directory)?;
         }
+        if let Some(pair) = policy
+            .succession
+            .as_ref()
+            .and_then(|plan| plan.pair.as_ref())
+        {
+            if pair.bridge != caller.principal
+                || !matches!(
+                    caller.certificate.statement.key_custody,
+                    rtk_types::KeyCustody::OperatedBy(_)
+                )
+            {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+            if let Some((person, device, key)) = pair.represented
+                && !shared.kt.entry(person)?.is_some_and(|entry| {
+                    entry.devices.iter().any(|cert| {
+                        cert.principal == person && cert.device == device && cert.device_key == key
+                    })
+                })
+            {
+                return Err(BrokerError::refused(Outcome::NotAdmitted));
+            }
+        }
         let creator_rights = policy.rights_of(caller.principal);
         if policy.generation != Generation(1)
             || !holds(&creator_rights, rights::ADMIN)
@@ -2259,7 +2282,10 @@ where
             // ever been sealed. An old space cannot infer this from a listing.
             if matches!(
                 policy.lock,
-                rtk_identity::MembershipLock::Pair { .. } | rtk_identity::MembershipLock::None
+                rtk_identity::MembershipLock::Pair { .. }
+                    | rtk_identity::MembershipLock::BridgedPair { .. }
+                    | rtk_identity::MembershipLock::UnlinkedBridgedPair { .. }
+                    | rtk_identity::MembershipLock::None
             ) {
                 txn.put(
                     StateTable::Registers,
@@ -5341,6 +5367,15 @@ where
         let current = self.policy.clone();
         let policy = change.policy;
         policy.validate(self.space)?;
+        if policy.succession != current.succession
+            && matches!(
+                current.lock,
+                rtk_identity::MembershipLock::BridgedPair { .. }
+                    | rtk_identity::MembershipLock::UnlinkedBridgedPair { .. }
+            )
+        {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
         if policy.succession != current.succession
             && policy
                 .succession

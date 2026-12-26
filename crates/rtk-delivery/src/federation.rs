@@ -64,7 +64,9 @@ impl SuccessionQuorum {
                 counterpart,
                 represented,
                 bridge,
-            } if counterpart != bridge && represented.is_none_or(|p| p != *bridge) => {
+            } if counterpart != bridge
+                && represented.is_none_or(|p| p != *bridge && p != *counterpart) =>
+            {
                 let mut s = BTreeSet::from([*counterpart]);
                 if let Some(p) = represented {
                     s.insert(*p);

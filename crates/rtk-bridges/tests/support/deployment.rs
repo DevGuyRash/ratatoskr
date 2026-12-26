@@ -129,8 +129,11 @@ impl Deployment {
     }
     /// As [`Self::start`], with every endpoint, the broker and the test PKI reading `clock`.
     pub async fn start_on(clock: Arc<dyn rtk_env::Clock>) -> Self {
+        Self::with_key(clock, SEED).await
+    }
+
+    pub async fn with_key(clock: Arc<dyn rtk_env::Clock>, seed: [u8; 32]) -> Self {
         let mut pki = sdk::Pki::new(clock);
-        let seed = SEED;
         let keys = BrokerKeys::from_seed(&seed, "bridges-test").unwrap();
         // The members pin exactly the broker that serves them.
         pki.broker = broker_signer(&seed);

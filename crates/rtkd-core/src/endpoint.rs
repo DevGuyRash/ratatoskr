@@ -65,8 +65,8 @@ pub struct EndpointRuntime {
     /// The org's root and authority key, where they replaced those it was founded with (§18.6).
     replaced: Option<Arc<crate::org_root::Reissue>>,
     broker: Arc<Mutex<Option<BrokerSession>>>,
-    /// Only a voted successor can be contacted, at the provisioned address.
-    successors:
+    /// A verified appointment or a dedicated pair, each on its own route.
+    pub(crate) successors:
         Arc<Mutex<std::collections::BTreeMap<rtk_types::SpaceId, Arc<rtk_sdk::BrokerClient>>>>,
     monitor: Arc<Mutex<Option<crate::monitoring::Monitor>>>,
     /// The source of [`kt_reader`](Self::kt_reader), and the route it was made for.
@@ -749,6 +749,18 @@ impl EndpointRuntime {
                     .map_err(|_| Error::malformed("principal id"))?,
             ),
         };
+        // Separate provisioning is an operator action at both ends, never a
+        // transport address supplied by a platform account or an invitation.
+        let pair_path = state_dir.join("pair-service.rce");
+        if pair_path.try_exists()? {
+            let pin: rtk_sdk::pair_service::PairService =
+                rtk_codec::from_slice(&std::fs::read(pair_path)?)
+                    .map_err(Error::unreadable("pair service provisioning"))?;
+            let home = load_remote_provision(&state_dir)?.ok_or_else(|| {
+                Error::absent("A dedicated pair needs an independently provisioned home server.")
+            })?;
+            endpoint.provision_pair(home, pin).await.map_err(domain)?;
+        }
         // A client of a standalone broker reaches it as its provisioning says.
         let remote = load_remote_provision(&state_dir)?.map(|provision| RemoteRoute {
             endpoint: provision.endpoint,
@@ -1336,16 +1348,22 @@ impl EndpointRuntime {
         Ok(())
     }
 
-    async fn successor_route(&self) -> Result<RemoteRoute> {
-        let provision = load_remote_provision(&self.state_dir)?.ok_or_else(|| {
-            Error::absent("The operator must supply the original remote server provision.")
-        })?;
+    async fn successor_route(&self, space: rtk_types::SpaceId) -> Result<RemoteRoute> {
+        let provision = match self.endpoint.pair_service(space).await.map_err(domain)? {
+            Some(pin) => pin.service,
+            None => load_remote_provision(&self.state_dir)?.ok_or_else(|| {
+                Error::absent("The operator must supply the original remote server provision.")
+            })?,
+        };
         let lan = crate::lan::Lan::load(&self.state_dir)?;
         provisioned_route(provision, lan.as_ref()).await
     }
 
-    pub(crate) async fn successor_network(&self) -> Result<(String, rtk_net::Network)> {
-        let route = self.successor_route().await?;
+    pub(crate) async fn successor_network(
+        &self,
+        space: rtk_types::SpaceId,
+    ) -> Result<(String, rtk_net::Network)> {
+        let route = self.successor_route(space).await?;
         let origin = route.origin()?;
         let network = route.network(&rtk_net::Destination::parse(&origin).map_err(domain)?)?;
         Ok((origin, network))
@@ -1357,7 +1375,12 @@ impl EndpointRuntime {
         &self,
         space: rtk_types::SpaceId,
     ) -> Result<Arc<rtk_sdk::BrokerClient>> {
-        if self.endpoint.has_successor(space).await.map_err(domain)? {
+        if self
+            .endpoint
+            .uses_space_session(space)
+            .await
+            .map_err(domain)?
+        {
             let clients = self.successors.lock().await;
             return clients.get(&space).cloned().ok_or_else(|| {
                 Error::refused(Outcome::TargetUnavailable,"The replacement has not connected yet. Ask the operator to start it at the original address.")
@@ -1378,7 +1401,7 @@ impl EndpointRuntime {
                         continue;
                     }
                     let connect = async {
-                        let route = self.successor_route().await?;
+                        let route = self.successor_route(space).await?;
                         let connector = routed_connector(&route)?;
                         let client = rtk_sdk::BrokerClient::start_successor(
                             self.endpoint.clone(),
@@ -2071,7 +2094,12 @@ impl EndpointRuntime {
 
     async fn publish_broker_spaces(&self, client: &rtk_sdk::BrokerClient) -> Result<()> {
         for space in self.endpoint.spaces().await.map_err(domain)? {
-            if self.endpoint.has_successor(space).await.map_err(domain)? {
+            if self
+                .endpoint
+                .uses_space_session(space)
+                .await
+                .map_err(domain)?
+            {
                 continue;
             }
             match self.endpoint.publish_space(client, space).await {

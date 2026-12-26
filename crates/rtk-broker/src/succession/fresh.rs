@@ -292,6 +292,7 @@ impl Proposal {
             Some(first.members.clone()),
         )?;
         let decision = Appointment {
+            continuity: None,
             statement: plan.statement.clone(),
             votes: ballots.iter().map(|b| b.vote.clone()).collect(),
         };

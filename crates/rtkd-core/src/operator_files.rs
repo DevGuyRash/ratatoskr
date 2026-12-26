@@ -23,6 +23,8 @@ const CHANGED: &str = "the file changed since it was read; show it again";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OperatorFile {
+    /// The original dedicated pair server, roles and eligible successors (§18.4).
+    PairService,
     /// The key-transparency log, VRF key and witnesses this machine trusts.
     KtTrust,
     /// Where the daemon watches its principal's key-transparency entry and the operator's
@@ -135,6 +137,7 @@ impl OperatorFile {
     /// The name the reading program looks for in its state directory.
     pub fn name(self) -> &'static str {
         match self {
+            Self::PairService => "pair-service.rce",
             Self::KtTrust => "kt-trust.rce",
             Self::Monitoring => crate::monitoring::FILE,
             Self::PublicFetch => rtk_sdk::public_fetch::FILE,
@@ -170,6 +173,7 @@ impl OperatorFile {
 
     fn value(self, bytes: &[u8]) -> Result<Value> {
         let mut value = match self {
+            Self::PairService => decoded::<rtk_sdk::pair_service::PairService>(bytes),
             Self::KtTrust => decoded::<rtk_sdk::KtTrust>(bytes),
             Self::Monitoring => decoded::<crate::monitoring::MonitoringConfiguration>(bytes),
             #[cfg(feature = "ohttp")]
@@ -195,6 +199,7 @@ impl OperatorFile {
         let mut value = shown.value;
         text_to_bytes(&mut value)?;
         let bytes = match self {
+            Self::PairService => encoded::<rtk_sdk::pair_service::PairService>(value),
             Self::KtTrust => encoded::<rtk_sdk::KtTrust>(value),
             Self::Monitoring => encoded::<crate::monitoring::MonitoringConfiguration>(value),
             #[cfg(feature = "ohttp")]
@@ -251,14 +256,14 @@ impl OperatorFile {
         let mut file = rtk_crypto::private_fs::create(&candidate)?;
         std::io::Write::write_all(&mut file, bytes)?;
         file.sync_all()?;
-        self.check(trial.path(), &candidate)?;
+        self.check(trial.path(), &candidate, held)?;
         writer.replace(held, tempfile::TempPath::try_from_path(candidate)?, CHANGED)?;
         rtk_crypto::private_fs::sync_directory(parent)?;
         Ok(())
     }
 
     /// Load the candidate as the program that reads it does at its start.
-    fn check(self, directory: &Path, candidate: &Path) -> Result<()> {
+    fn check(self, directory: &Path, candidate: &Path, held: Option<&[u8]>) -> Result<()> {
         match self {
             // An operator who writes the pins by hand is shown no warning, so they must name
             // independent witnesses whatever else the reader accepts.
@@ -270,6 +275,20 @@ impl OperatorFile {
                         .map_err(|_| Outcome::PolicyDenied)
                 })
                 .map_err(|outcome| Error::refused(outcome, "key-transparency trust")),
+            Self::PairService => {
+                let pin: rtk_sdk::pair_service::PairService =
+                    rtk_codec::from_slice(&std::fs::read(candidate)?)
+                        .map_err(Error::unreadable("pair service"))?;
+                if let Some(bytes) = held {
+                    let installed = rtk_codec::from_slice(bytes)
+                        .map_err(Error::unreadable("installed pair service"))?;
+                    pin.check_reinstall(&installed).map_err(|error| {
+                        Error::refused(error.outcome(), "Keep the original pair service and voters. Use the appointment procedure to change sequencers.")
+                    })?;
+                }
+                pin.service.validate().and_then(|()| pin.plan()).map(drop)
+                    .map_err(|error| Error::refused(error.outcome(), "Check the two distinct servers, the original roles, the linked device and the eligible replacements."))
+            }
             Self::Monitoring => crate::monitoring::load(directory)?
                 .ok_or_else(|| Error::malformed("monitoring configuration"))?
                 .network()

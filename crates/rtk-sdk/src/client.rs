@@ -1949,7 +1949,20 @@ async fn run_session<T: FrameTransport>(
         // Compare the state as reopened, before adopting an appointment
         // advances the local counter. No scoped work is released until the
         // verified decision below actually pins this key.
-        if endpoint.startup_state() == crate::StartupState::Synchronizing {
+        let pair = endpoint.pair_service(space).await?.is_some();
+        let unpublished = pair
+            && endpoint
+                .run(move |ctx| {
+                    let record = crate::space::load(ctx.tx, space)?;
+                    Ok(record.joined_at == Seq(0)
+                        && record.cursor == Seq(0)
+                        && !ctx
+                            .tx
+                            .exists(crate::native_broker::PUBLISHED_SPACE, space.as_bytes())?)
+                })
+                .await?;
+        if !unpublished && (pair || endpoint.startup_state() == crate::StartupState::Synchronizing)
+        {
             let (nonce, query) = endpoint
                 .run(move |ctx| {
                     let state = crate::recovery_evidence::one_space(ctx, space)?;
@@ -2383,7 +2396,8 @@ async fn resume<T: FrameTransport>(
                 }
                 if native
                     && record.policy.creator == principal
-                    && !initial_spaces.contains(&record.space)
+                    && (!initial_spaces.contains(&record.space)
+                        || crate::pair_service::space(ctx.tx)? == Some(record.space))
                     && !ctx.tx.exists(
                         crate::native_broker::PUBLISHED_SPACE,
                         record.space.as_bytes(),

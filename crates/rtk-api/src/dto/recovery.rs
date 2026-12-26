@@ -263,6 +263,8 @@ pub struct SuccessionView {
     pub space: SpaceId,
     pub current: String,
     pub successors: Vec<SuccessorView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer: Option<String>,
     pub vote: Option<String>,
     pub guidance: String,
 }

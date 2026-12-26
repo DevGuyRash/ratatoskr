@@ -145,6 +145,69 @@ pub struct Plan {
     pub brokers: BTreeSet<BrokerId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<AdministratorVote>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair: Option<PairRule>,
+}
+
+/// Fixed at creation. The represented voter's enrollment never adds a member.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairRule {
+    pub bridge: PrincipalId,
+    pub counterpart: PrincipalId,
+    pub represented: Option<(PrincipalId, DeviceId, VerifyingKey)>,
+    pub home: BrokerId,
+    pub binding: [u8; 32],
+}
+
+/// The bridge attests to its continuing home service, original link and completed
+/// admission. This signature cannot count as a vote. No notebook data travels.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Continuity {
+    pub device: DeviceId,
+    pub checked_at: Timestamp,
+    pub previous: VerifyingKey,
+    pub prior: Option<Signed<Installed>>,
+    pub plan: Plan,
+    pub statement: SuccessionStatement,
+}
+impl Continuity {
+    /// The first report starts at the pin. Every later one carries the
+    /// predecessor's installation receipt, including its exact prior ballot.
+    pub fn predecessor(&self) -> BrokerResult<BrokerId> {
+        let previous = BrokerId::from_key(&self.previous);
+        match &self.prior {
+            None if self.previous == self.plan.origin => {}
+            Some(proof) if self.plan.brokers.contains(&previous) => {
+                let prior = &proof.verify(&self.previous)?.0;
+                if prior.space != self.statement.space
+                    || prior.new_broker != previous
+                    || prior.generation >= self.statement.generation
+                    || prior.anchor.seq > self.statement.anchor.seq
+                {
+                    return Err(fenced());
+                }
+            }
+            _ => return Err(fenced()),
+        }
+        if previous == self.statement.new_broker {
+            return Err(fenced());
+        }
+        Ok(previous)
+    }
+}
+impl Statement for Continuity {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.pair.continuity", KeyClass::Device)
+    }
+}
+
+pub const CONTINUITY_WINDOW: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(5);
+
+/// A command file carries at most one vote and its prerequisite.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PairBallot {
+    pub vote: SuccessionVote,
+    pub continuity: Signed<Continuity>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +218,34 @@ pub struct AdministratorVote {
 
 impl Plan {
     pub fn quorum(&self, lock: &MembershipLock) -> BrokerResult<SuccessionQuorum> {
+        if let Some(pair) = &self.pair {
+            let represented = pair.represented.map(|(p, _, _)| p);
+            let valid = match (lock, represented) {
+                (
+                    MembershipLock::UnlinkedBridgedPair {
+                        bridge,
+                        counterpart,
+                    },
+                    None,
+                ) => (*bridge, *counterpart) == (pair.bridge, pair.counterpart),
+                (MembershipLock::BridgedPair { parties }, Some(person)) => {
+                    *parties == BTreeSet::from([pair.bridge, pair.counterpart, person])
+                }
+                _ => false,
+            };
+            if !valid
+                || self.group.is_some()
+                || pair.home == BrokerId::from_key(&self.origin)
+                || self.brokers.contains(&pair.home)
+            {
+                return Err(denied());
+            }
+            return Ok(SuccessionQuorum::Bridged {
+                bridge: pair.bridge,
+                counterpart: pair.counterpart,
+                represented,
+            });
+        }
         match (lock, &self.group) {
             (MembershipLock::Pair { first, second }, None) => Ok(SuccessionQuorum::Direct {
                 first: *first,
@@ -197,6 +288,14 @@ impl Plan {
     }
 
     pub fn rule(&self) -> String {
+        if let Some(pair) = &self.pair {
+            return if pair.represented.is_some() {
+                "The counterpart and the linked person must agree. The bridge cannot vote."
+            } else {
+                "The counterpart must agree. The bridge cannot vote."
+            }
+            .into();
+        }
         match &self.group {
             Some(group) => format!(
                 "{} of the {} current administrators must agree.",
@@ -243,6 +342,8 @@ pub type Devices = BTreeMap<DeviceId, (PrincipalId, VerifyingKey)>;
 pub struct Appointment {
     pub statement: SuccessionStatement,
     pub votes: Vec<SuccessionVote>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuity: Option<Signed<Continuity>>,
 }
 
 /// The successor acknowledges the exact statement only after applying it.
@@ -336,7 +437,25 @@ impl Proposal {
                     || crate::policy::holds(&policy.rights_of(*p), crate::policy::rights::ADMIN)
             })
             .collect();
-        if actual != electorate {
+        if let Some(pair) = &plan.pair {
+            let required = BTreeSet::from([pair.bridge, pair.counterpart]);
+            if !required.is_subset(&actual)
+                || !actual.is_subset(&required.union(&electorate).copied().collect())
+                || (self.previous != BrokerId::from_key(&plan.origin)
+                    && !plan.brokers.contains(&self.previous))
+            {
+                return Err(denied());
+            }
+            if let Some((person, device, key)) = pair.represented {
+                if actual.contains(&person) {
+                    if devices.get(&device) != Some(&(person, key)) {
+                        return Err(denied());
+                    }
+                } else if devices.contains_key(&device) || keys.contains(&key) {
+                    return Err(denied());
+                }
+            }
+        } else if actual != electorate {
             return Err(denied());
         }
         Ok(SuccessionStatement {
@@ -375,6 +494,25 @@ impl Proposal {
         if decision.statement != statement || decision.votes.len() != required {
             return Err(denied());
         }
+        let mut voters = devices.clone();
+        match (&plan.pair, &decision.continuity) {
+            (None, None) => {}
+            (Some(pair), Some(signed)) => {
+                let (principal, key) = devices.get(&signed.statement.device).ok_or_else(denied)?;
+                let proof = signed.verify(key)?;
+                if *principal != pair.bridge
+                    || proof.plan != *plan
+                    || proof.statement != statement
+                    || proof.predecessor()? != self.previous
+                {
+                    return Err(denied());
+                }
+                if let Some((person, device, key)) = pair.represented {
+                    voters.insert(device, (person, key));
+                }
+            }
+            _ => return Err(denied()),
+        }
         verify_succession(
             &statement,
             &decision.votes,
@@ -388,7 +526,7 @@ impl Proposal {
                     .brokers
                     .clone(),
                 quorum,
-                devices: devices
+                devices: voters
                     .iter()
                     .map(|(&device, &(principal, key))| {
                         (
@@ -498,6 +636,22 @@ async fn source<T: ApplyTxn>(tx: &mut T) -> BrokerResult<Source> {
             return Err(denied());
         }
         devices.insert(device, (cert.principal, cert.device_key));
+    }
+    if let Some(pair) = &plan.pair {
+        let mut creators = roster
+            .members
+            .values()
+            .filter(|entry| entry.joined_at == Seq(0));
+        let creator = creators.next().ok_or_else(denied)?;
+        if creators.next().is_some()
+            || creator.principal != pair.bridge
+            || !matches!(
+                creator.certificate.statement.key_custody,
+                rtk_types::KeyCustody::OperatedBy(_)
+            )
+        {
+            return Err(denied());
+        }
     }
     let blobs = tx
         .get_sequenced(StateTable::Registers, crate::blob::inventory_key())
@@ -751,6 +905,13 @@ async fn check_companions<
     journals: &Journals<P, J>,
     target: SpaceId,
 ) -> BrokerResult<()> {
+    let dedicated = journals
+        .authority_state(Scope::Space(target), policy_key())
+        .await?
+        .map(|bytes| decode::<SpacePolicy>(&bytes))
+        .transpose()?
+        .and_then(|policy| policy.succession)
+        .is_some_and(|plan| plan.pair.is_some());
     for scope in journals.authority.scopes().await? {
         if let Scope::Space(id) = scope
             && id != target
@@ -761,7 +922,7 @@ async fn check_companions<
                     .await?
                     .ok_or_else(fenced)?,
             )?;
-            if !matches!(policy.lock, MembershipLock::Solo(_)) {
+            if dedicated || !matches!(policy.lock, MembershipLock::Solo(_)) {
                 return Err(BrokerError::refused(Outcome::CapabilityAbsent));
             }
         }
@@ -859,10 +1020,55 @@ async fn check_devices<P: JournalApplier + Clone + 'static, J: JournalStore + Cl
     journals: &Journals<P, J>,
     source: &Source,
 ) -> BrokerResult<()> {
-    for (device, (principal, _)) in &source.devices {
-        if journals.is_revoked(*principal, *device).await? {
+    if let Some((person, device, _)) = source
+        .policy
+        .succession
+        .as_ref()
+        .and_then(|plan| plan.pair.as_ref())
+        .and_then(|rule| rule.represented)
+    {
+        check_removal(journals, person, device).await?;
+        if journals.is_revoked(person, device).await? {
             return Err(BrokerError::refused(Outcome::NotAdmitted));
         }
+    }
+    for (device, (principal, _)) in &source.devices {
+        check_removal(journals, *principal, *device).await?;
+        if journals.is_revoked(*principal, *device).await? {
+            tracing::info!("a device or principal at the proposed checkpoint was revoked");
+            return Err(BrokerError::refused(Outcome::NotAdmitted));
+        }
+    }
+    Ok(())
+}
+
+/// The principal's authority can advance independently of the space (§4.7).
+/// Reconcile a late suffix before trusting a negative revocation lookup, including
+/// on a session that was already open when the entry arrived.
+pub(crate) async fn check_removal<P, J>(
+    journals: &Journals<P, J>,
+    principal: PrincipalId,
+    device: DeviceId,
+) -> BrokerResult<()>
+where
+    P: JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let scope = Scope::Principal(principal);
+    let applied = journals
+        .primary
+        .applied_head(JournalKind::Authority, scope)
+        .await?;
+    if !agrees(applied, journals.authority.head(scope).await?) {
+        journals.repair(scope).await?;
+    }
+    if journals
+        .authority_state(scope, crate::journal::removed_device_key(device))
+        .await?
+        .is_some()
+    {
+        tracing::info!("the surviving authority records a device removal");
+        return Err(BrokerError::refused(Outcome::NotAdmitted));
     }
     Ok(())
 }
@@ -937,6 +1143,7 @@ where
             let history = files(journals, space).await?;
             if pending.is_none() && current.is_some() {
                 if history.current.as_ref().map(BrokerId::from_key) != owner
+                    || history.devices.is_empty()
                     || history.past.is_empty()
                 {
                     return Err(fenced());
@@ -1079,7 +1286,13 @@ where
         let now = clock.now();
         let at = source.state.last_at.map_or(now, |last| last.max(now));
         plan.check_administrators(&source.policy, &source.devices, at)?;
+        if let Some(proof) = &decision.continuity
+            && !proof.statement.checked_at.is_fresh(at, CONTINUITY_WINDOW)
+        {
+            return Err(BrokerError::refused(Outcome::PolicyStaleSyncRequired));
+        }
         history.decided_at = Some(at);
+        history.devices.clone_from(&source.devices);
         tx.put(StateTable::Registers, history_key(), encode(&history)?)
             .await?;
         tx.transfer_space(lease.holder, source.state.next_seq, encode(decision)?)
@@ -1087,6 +1300,9 @@ where
         rtk_env::failpoint!("succession.after_primary").map_err(|_| fenced())?;
     }
     if resuming {
+        if history.devices != source.devices {
+            return Err(fenced());
+        }
         plan.check_administrators(
             &source.policy,
             &source.devices,
@@ -1143,11 +1359,55 @@ where
 
 #[derive(Default, Serialize, Deserialize)]
 struct History {
+    /// The exact map verified against the quorum's anchor under the transfer
+    /// fence. A later Add or key rotation cannot expand this appointment.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    devices: Devices,
     #[serde(default)]
     decided_at: Option<Timestamp>,
     current: Option<VerifyingKey>,
     past: Vec<crate::audit::Tenure>,
 }
+
+/// An appointment authenticates an existing membership in this space only.
+/// The installed map fixes the key and the live roster still has to hold the
+/// very certificate presented, including the certified client class.
+pub(crate) async fn check_member<P, J>(
+    shared: &std::sync::Arc<crate::context::Shared<P, J>>,
+    space: SpaceId,
+    certificate: &Signed<rtk_proto::DeviceCertificate>,
+    org: rtk_types::OrgId,
+) -> BrokerResult<()>
+where
+    P: JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let cert = &certificate.statement;
+    let history = files(&shared.journals, space).await?;
+    if history.current != Some(shared.keys.verifying_key()) || history.devices.is_empty() {
+        return Err(fenced());
+    }
+    let refused = || {
+        tracing::info!(
+            "the appointment and current membership do not establish this device certificate"
+        );
+        BrokerError::refused(Outcome::NotAdmitted)
+    };
+    if history.devices.get(&cert.device) != Some(&(cert.principal, cert.device_key)) {
+        return Err(refused());
+    }
+    let entry = crate::space::listed(shared, (cert.principal, cert.device), space)
+        .await?
+        .ok_or_else(refused)?;
+    if entry.certificate != *certificate
+        || matches!(entry.journal_admission, Some(crate::wire::JournalAdmission::Admitted(receipt))
+            if receipt.statement.validation.statement.permission.statement.org != org)
+    {
+        return Err(refused());
+    }
+    check_removal(&shared.journals, cert.principal, cert.device).await
+}
+
 fn history_key() -> DedupKey {
     state_key("succession.audit", &[])
 }

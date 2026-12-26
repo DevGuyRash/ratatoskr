@@ -83,6 +83,7 @@ pub(crate) struct Route {
     sequencer: VerifyingKey,
     others: Vec<(VerifyingKey, String)>,
     appointed: bool,
+    dedicated: bool,
     origin: Option<String>,
 }
 
@@ -134,8 +135,9 @@ impl Route {
                 }
             }
         }
-        let appointed = sequencer != home && crate::succession::current(ctx.tx, space)?.is_some();
-        let origin = if appointed {
+        let dedicated = crate::pair_service::space(ctx.tx)? == Some(space);
+        let appointed = sequencer != home && !crate::succession::moves(ctx.tx, space)?.is_empty();
+        let origin = if appointed || dedicated {
             ctx.tx
                 .get::<(VerifyingKey, String)>("label-successor-origin", space.as_bytes())?
                 .filter(|(key, _)| *key == sequencer)
@@ -148,6 +150,7 @@ impl Route {
             sequencer,
             others,
             appointed,
+            dedicated,
             origin,
         })
     }
@@ -211,7 +214,24 @@ impl Route {
         if self.home == self.sequencer && self.others.is_empty() {
             return Vec::new();
         }
-        let mut lines = if self.appointed {
+        let mut lines = if self.dedicated {
+            let role = if self.appointed {
+                "Member-appointed replacement"
+            } else {
+                "Dedicated pair server"
+            };
+            let origin = self.origin.as_deref().unwrap_or("");
+            vec![
+                format!(
+                    "{role} {:?} sees membership, who writes and when, and sealed control headers. Operator statement {origin}/v1/operator-statement",
+                    BrokerId::from_key(&self.sequencer)
+                ),
+                format!(
+                    "Your home broker {:?} continues to serve other spaces.",
+                    BrokerId::from_key(&self.home)
+                ),
+            ]
+        } else if self.appointed {
             let id = BrokerId::from_key(&self.sequencer);
             let origin = self.origin.as_deref().unwrap_or("");
             vec![

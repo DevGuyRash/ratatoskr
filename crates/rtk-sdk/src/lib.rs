@@ -208,6 +208,7 @@ mod mention;
 mod monetary;
 mod native_broker;
 mod newcomer;
+pub mod pair_service;
 mod partner;
 pub mod provision;
 mod sequencer;

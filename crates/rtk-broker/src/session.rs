@@ -62,6 +62,7 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | "endpoint.startup"
                 | crate::succession::INSTALLED
                 | "endpoint.feeds"
+                | crate::endpoint_feeds::SPACE_FEEDS
                 | "burn.sync"
                 | crate::read_claim::READ_CLAIM
                 | crate::retention_policy::READ
@@ -174,6 +175,7 @@ pub(crate) fn only_asks(cap: &str, op: &str) -> bool {
                 | wire::ops::READMITTERS_READ
                 | wire::ops::BRIDGE_HANDOFF_READ
                 | "endpoint.feeds"
+                | crate::endpoint_feeds::SPACE_FEEDS
                 | "endpoint.evidence"
                 | "burn.sync"
         ),
@@ -1000,6 +1002,10 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    // A space appointment never authorizes enrollment into a new home log.
+    if shared.appointed.is_some() {
+        return Ok(());
+    }
     let Some(service) = &shared.enrollment else {
         return Ok(());
     };
@@ -1038,7 +1044,10 @@ where
 ///   state of which devices and keys exist (the identity authority publishes it, §7.6): the
 ///   certificate must be listed there exactly, whoever admitted it (the device itself, another
 ///   device, the recovery signer, or the org's enrollment service).
-/// - Without an entry, only a certificate the org's identity authority signed itself (org
+/// - An appointed sequencer additionally requires the installed binding and
+///   the live roster certificate for every device, including org enrollments.
+///   Together they attest to an existing admission even without a hosted entry.
+/// - Otherwise, without an entry, only a certificate the org's identity authority signed itself (org
 ///   enrollment of an agent or service, §4.2) authenticates the binding.
 /// - A proxied session's device (`vouched`) was authenticated by its home broker, a pinned peer
 ///   homing the device's org, against that org's KT, which this broker does not host (§18.1).
@@ -1057,6 +1066,10 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    if let Some(space) = shared.appointed {
+        crate::succession::check_member(shared, space, certificate, credential.org).await?;
+    }
+    let appointed = shared.appointed.is_some();
     let kt = shared.kt.clone();
     let trust = match crate::org_root::trust(shared, credential.org).await {
         Ok(trust) => Some(trust),
@@ -1090,7 +1103,7 @@ where
         {
             return Err(refused());
         }
-        let listed = entry.is_some() || vouched;
+        let listed = entry.is_some() || vouched || appointed;
         let trusted = || trust.as_ref().ok_or_else(refused)?.known(entry.is_some());
         match statement.admitted_by {
             rtk_proto::Admitter::OrgEnrollment(org) => {
@@ -1123,7 +1136,7 @@ where
                     entry.devices.iter().any(|listed| listed.device == admitter)
                 });
                 // The home broker looked at a proxied device in its own log.
-                if own || admitter_removed || vouched {
+                if own || admitter_removed || vouched || appointed {
                     return Ok(());
                 }
                 // A parent or separate human approved the agent. Its key is not a member of the new
@@ -1160,8 +1173,8 @@ where
 
 impl Session {
     /// Revalidate durable authority at the action boundary, even if a post-commit close was
-    /// interrupted. Raw recovery cursor reads may proceed while authority is unavailable,
-    /// but a known revocation always ends the session.
+    /// interrupted. Only a home broker may allow recovery cursor reads while
+    /// authority is unavailable. A known revocation always ends the session.
     async fn current<P, J>(&self, shared: &Shared<P, J>, recovery_read: bool) -> BrokerResult<()>
     where
         P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -1173,6 +1186,19 @@ impl Session {
         rtk_env::failpoint!("broker.session_standing")
             .map_err(|_| BrokerError::refused(Outcome::JournalUnavailable))?;
         crate::device_sessions::check(shared, self).await?;
+        if shared.appointed.is_some() {
+            crate::succession::check_removal(
+                &shared.journals,
+                self.caller.principal,
+                self.caller.device,
+            )
+            .await
+            .inspect_err(|error| {
+                if error.outcome() == Outcome::NotAdmitted {
+                    self.closer.close(Outcome::NotAdmitted);
+                }
+            })?;
+        }
         match shared
             .is_revoked(self.caller.principal, self.caller.device)
             .await
@@ -1182,7 +1208,7 @@ impl Session {
                 Err(BrokerError::refused(Outcome::PolicyDenied))
             }
             Ok(false) => Ok(()),
-            Err(_) if recovery_read => Ok(()),
+            Err(_) if recovery_read && shared.appointed.is_none() => Ok(()),
             Err(error) => Err(error),
         }
     }
@@ -2372,9 +2398,11 @@ where
         (caps::SIGNATURE_BINDING, crate::endpoint_evidence::EVIDENCE_GAP) => Ok(vec![
             crate::endpoint_evidence::gap(shared, &caller, &frame).await?,
         ]),
-        (caps::SIGNATURE_BINDING, "endpoint.feeds") => Ok(vec![
-            crate::endpoint_feeds::handle(shared, &caller, &frame).await?,
-        ]),
+        (caps::SIGNATURE_BINDING, "endpoint.feeds" | crate::endpoint_feeds::SPACE_FEEDS) => {
+            Ok(vec![
+                crate::endpoint_feeds::handle(shared, &caller, &frame).await?,
+            ])
+        }
         (caps::SIGNATURE_BINDING, "burn.sync") => Ok(vec![
             crate::burn_feed::handle(shared, &caller, &frame).await?,
         ]),
@@ -4042,7 +4070,7 @@ pub fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
             let spaces: Vec<_> = epochs.iter().map(|(space, _)| *space).collect();
             return Some(spaces);
         }
-        (caps::SIGNATURE_BINDING, "endpoint.feeds") => {
+        (caps::SIGNATURE_BINDING, "endpoint.feeds" | crate::endpoint_feeds::SPACE_FEEDS) => {
             let query: Signed<crate::endpoint_feeds::FeedQuery> = wire::decode(&frame.body).ok()?;
             return Some(query.statement.spaces);
         }

@@ -123,6 +123,9 @@ where
     Ok(head)
 }
 
+/// A dedicated original sequencer has no authority to refresh home feeds.
+pub const SPACE_FEEDS: &str = "endpoint.space-feeds";
+
 pub(crate) async fn handle<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &crate::Caller,
@@ -135,7 +138,9 @@ where
     shared.journals.require_not_fail_closed()?;
     let signed: Signed<FeedQuery> = crate::wire::decode(&frame.body)?;
     let query = signed.verify(&caller.key)?;
+    let scoped = shared.appointed.is_some() || frame.op == SPACE_FEEDS;
     if query.device != caller.device
+        || (scoped && query.spaces.len() != 1)
         || query.spaces.len() > 1024
         || query.spaces.iter().collect::<BTreeSet<_>>().len() != query.spaces.len()
     {
@@ -149,7 +154,7 @@ where
     let mut at = shared.now();
     let mut logs = Vec::with_capacity(query.spaces.len());
     // A replacement answers only for the space it was appointed to.
-    let mut scopes = if shared.appointed.is_some() {
+    let mut scopes = if scoped {
         BTreeMap::new()
     } else {
         BTreeMap::from([
@@ -313,8 +318,7 @@ where
             position,
             hash: rtk_proto::tagged_digest("ratatoskr.sdk.authority-head-set-private/2", &heads)?,
         };
-        let kt = (shared.appointed.is_none() && shared.kt.require_complete().is_ok())
-            .then(|| shared.kt.head());
+        let kt = (!scoped && shared.kt.require_complete().is_ok()).then(|| shared.kt.head());
         Some(Signed::sign(
             AuthorityFeeds {
                 revocation_head: Some((head, at)),

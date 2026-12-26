@@ -1499,6 +1499,12 @@
     "response": "e292e01a2912ff45bd43bf575b4e07fca5b2c797c243803b5e19b44949509e2a",
     "schema": "cli.json.space.search/1"
   },
+  "space.succession": {
+    "outcomes": "a26b577920cc6325cabd056ee08e8082ec3f4cfdc04bde0662b370ee99e48ac7",
+    "request": "e8fe63c59213dd299cdb7d17628f1ada5d79a7631cb8bb4b794848df73d116f3",
+    "response": "cf08aa8f477ee7157fc42b10b31c071fd6979cd5a65283625d424438048ab5b3",
+    "schema": "cli.json.space.succession/1"
+  },
   "space.update": {
     "outcomes": "d82725ac15bd420066b3b05902b471b55711b5fe4636f04eca9d03f3bd9c334f",
     "request": "ee6996b624f83a4124287890f471d69c867cab08f479cbf7ee038f5815ac98b1",

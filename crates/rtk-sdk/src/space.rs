@@ -1723,6 +1723,55 @@ impl Endpoint {
             .await
     }
 
+    /// Begin a bridged conversation and sign its first invitation in one
+    /// transaction. After interruption, the dedicated service can only resume
+    /// the unpublished creation it already holds (§6.11, §17.6).
+    pub async fn begin_bridged_pair(
+        &self,
+        template: TemplateDocument,
+        pair: SpaceKind,
+    ) -> Result<(SpaceId, Signed<Invitation>)> {
+        const FIRST: &[u8] = b"pair-first-invitation";
+        self.run_changed(move |ctx| {
+            let SpaceKind::BridgedPair {
+                bridge,
+                counterpart,
+                ..
+            } = &pair
+            else {
+                return Err(Outcome::PolicyDenied.into());
+            };
+            if *bridge != ctx.principal()? || ctx.delegate.is_some() {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            if let Some(id) = crate::pair_service::space(ctx.tx)?
+                && load(ctx.tx, id)?.policy.kind == pair
+            {
+                if ctx
+                    .tx
+                    .exists(crate::native_broker::PUBLISHED_SPACE, id.as_bytes())?
+                {
+                    return Err(Outcome::Fenced.into());
+                }
+                let invitation = ctx
+                    .tx
+                    .get(kind::SINGLETON, FIRST)?
+                    .ok_or(Outcome::DependencyMissing)?;
+                return Ok((id, invitation));
+            }
+            let who = *counterpart;
+            let id = create_space(ctx, template, pair, None)?;
+            let first = load(ctx.tx, id)?.policy.generation;
+            begin_broker_generation(ctx.tx, id, first, first)?;
+            let invitation = invite(ctx, id, who, None)?;
+            if crate::pair_service::space(ctx.tx)? == Some(id) {
+                ctx.tx.put(kind::SINGLETON, FIRST, &invitation)?;
+            }
+            Ok((id, invitation))
+        })
+        .await
+    }
+
     /// Create a general space that declares `auditor` as its auditor member (§8.9), as the
     /// `incident` template requires: everyone sees the declaration before joining, and the
     /// auditor's duty is outside consent (§12.9).
@@ -2694,7 +2743,8 @@ pub(crate) fn plan_edited_space(
         space.as_bytes(),
         &seed,
     )?;
-    let (policy, group) = initial_policy(template, kind, me, capability_root, auditor)?;
+    let (mut policy, group) = initial_policy(template, kind, me, capability_root, auditor)?;
+    policy.succession = crate::pair_service::initial(ctx, space, &policy.kind)?;
     let statement = Signed::sign(
         PolicyStatement {
             generation: Generation(1),
@@ -2728,6 +2778,7 @@ pub(crate) fn materialize(ctx: &mut Ctx<'_>, planned: ProposedSpace) -> Result<S
     let cert = identity.certificate.statement.clone();
     let group_policy = planned.group.clone();
     let space = planned.space;
+    crate::pair_service::bind(ctx, space, &planned.policy.kind)?;
     with_mls(ctx, |p, v| {
         Group::create(p, space, signer, &cert, group_policy, v)?;
         Ok(())
@@ -3278,7 +3329,7 @@ fn verify_invitation_signature(
     let statement = &invitation.statement;
     // Said before anything of the invitation is taken up, so that nobody consents to a space whose
     // broker this endpoint could not check (§18.1).
-    crate::sequencer::named(ctx, statement.sequencer)?;
+    crate::pair_service::invited(ctx, statement)?;
     let key = facts::device_key(
         ctx.tx,
         ctx.now,
@@ -3704,7 +3755,7 @@ fn consider_by(
             let statement = &invitation.statement;
             let direct = matches!(statement.group.membership, MembershipLock::Pair(..));
             let who = crate::Who::of(ctx, statement.inviter)?;
-            let foreign_sequencer = crate::sequencer::named(ctx, statement.sequencer)?
+            let foreign_sequencer = crate::pair_service::invited(ctx, statement)?
                 .map(|partner| rtk_proto::BrokerId::from_key(&partner.key));
             let decision = if introduction && direct {
                 crate::ceremony::TypedDecision::IntroductionAccept(
@@ -4961,7 +5012,7 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
     let added_at = welcome.commit.statement.delivered_at;
     let right = verify_invitation_signature(ctx, &invitation, added_at)?;
     let statement = invitation.statement.clone();
-    let sequencer = crate::sequencer::named(ctx, statement.sequencer)?;
+    let sequencer = crate::pair_service::invited(ctx, &statement)?;
     let known = find(ctx.tx, statement.space)?;
     // Who sequences a space this device has been in stays the same.
     if known.is_some() && crate::sequencer::partner(ctx.tx, statement.space)? != sequencer {
@@ -4975,6 +5026,7 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
     }
     // The position the invitee's history starts after: the Add commit's broker-signed
     // annotation over the inviting device's signed membership header (§4.3, §6.3).
+    crate::pair_service::bind(ctx, statement.space, &statement.policy.kind)?;
     crate::sequencer::joined(ctx, statement.space, sequencer)?;
     let commit = crate::sequencer::verify_item(ctx, &welcome.commit)?.clone();
     crate::receive::dated(ctx.tx, &welcome.commit)?;

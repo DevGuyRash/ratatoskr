@@ -6,6 +6,8 @@ mod common;
 mod dropbox;
 #[path = "support/provisioned.rs"]
 mod provisioned;
+#[path = "support/replacement.rs"]
+mod replacement;
 mod support;
 
 use common::{Backend, Env};
@@ -32,6 +34,10 @@ async fn receives(person: &Daemon, text: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_people_replace_a_dead_server_and_a_closed_daemon_catches_up() {
     journey(Env::new(Backend::Sqlite).await.unwrap()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_closed_daemon_catches_up_after_server_loss() {
     if let Some(env) = Env::new(Backend::Postgres).await {
         journey(env).await;
     }
@@ -114,6 +120,7 @@ async fn journey(env: Env) {
     let mut a = people.pop().unwrap();
     let ka = provisioned::device_key(&mut a).await;
     let kb = provisioned::device_key(&mut b).await;
+    let outsider = provisioned::outside_service(&mut b).await;
     let (owner, other) = (up(&a, &remote).await, up(&b, &remote).await);
     let (_, unsupported) = a
         .cli(
@@ -136,6 +143,14 @@ async fn journey(env: Env) {
     })
     .await;
     let (state, replacement, address) = replacement_config(&env, &remote);
+    let peer = replacement::member(&b, kb.clone());
+    let other_key = replacement::new_key(&peer, peer.device);
+    let addr = address.parse().unwrap();
+    common::Client::connect(addr, &env.ca, &outsider)
+        .await
+        .close()
+        .await;
+    replacement::not_admitted(&env, addr, &other_key).await;
     let config = replacement.to_str().unwrap();
     let operator = ["operator", "succession", "--config", config];
     let (_, key) = a.cli(&operator, None).await;
@@ -241,8 +256,7 @@ async fn journey(env: Env) {
     );
     let (_, installed) = a.cli(&install(second), None).await;
     assert_eq!(installed["installed"], true, "{installed}");
-    let (_new, addr, mode) =
-        Process::broker(&replacement, &env.path("captures"), None, false).await;
+    let (new, addr, mode) = Process::broker(&replacement, &env.path("captures"), None, false).await;
     assert_eq!(mode, "Serving");
     assert_eq!(addr.to_string(), address);
     until("creator follows the installed server", async || {
@@ -259,6 +273,11 @@ async fn journey(env: Env) {
     assert_eq!(fetched["complete"], true);
     done(&b, &["send", "--space", space, "--text", "back"]).await;
     receives(&a, "back").await;
+    drop(new);
+    let (new, _, mode) = Process::broker(&replacement, &env.path("captures"), None, false).await;
+    assert_eq!(mode, "Serving");
+    done(&a, &["send", "--space", space, "--text", "after restart"]).await;
+    receives(&b, "after restart").await;
     // Even the daemon that restarted without a home session can fetch
     // the successor's own statement, verified against its installed key.
     let args = json!({"space":space}).to_string();
@@ -411,12 +430,35 @@ async fn journey(env: Env) {
     })
     .await;
     assert!(!state.join("broker.seed").exists());
+    drop(a.process.take());
+    drop(b.process.take());
+    let creator = replacement::member(&a, ka);
+    replacement::restart_checks(
+        &env,
+        new,
+        &replacement,
+        addr,
+        space_id,
+        [&creator, &peer],
+        &outsider,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_of_three_administrators_appoint_and_an_ordinary_member_follows() {
+    group_journey(Env::new(Backend::Sqlite).await.unwrap()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_group_member_follows_and_writes() {
+    if let Some(env) = Env::new(Backend::Postgres).await {
+        group_journey(env).await;
+    }
+}
+
+async fn group_journey(env: Env) {
     use rtk_api::dto::AuthorityRequest;
-    let env = Env::new(Backend::Sqlite).await.unwrap();
     let (people, mut old, remote) =
         provisioned::moderated_team(&env, &["", "", "", "", ""], 0).await;
     let [mut a, mut b, mut c, mut d, former]: [Daemon; 5] =
@@ -718,6 +760,8 @@ async fn two_of_three_administrators_appoint_and_an_ordinary_member_follows() {
         received[0].text.as_deref(),
         Some("delivered after takeover")
     );
+    c.restart().await;
+    replacement::receipt(&poster, &certificate, url, link, &c, &d, group).await;
     // The administrator's daemon dies after queuing the first Remove.
     // No home server remains. No second request should be necessary.
     let readers = async || {
