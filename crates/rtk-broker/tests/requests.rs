@@ -1392,8 +1392,9 @@ async fn shared_wake_budget(env: Env) {
         send_text(&mut client, space, 1, b"load actor").await;
         (broker, client)
     };
+    // Neither contender should reuse the setup broker’s older tenure marker.
     let ((a, mut first), (b, mut second)) =
-        tokio::join!(load("state", &owner), load("other-state", &sibling));
+        tokio::join!(load("first-state", &owner), load("other-state", &sibling));
 
     // Reverse the winner in the next budget window to exercise both caches.
     for (via_first, elapsed_ms, granted) in [
