@@ -680,7 +680,7 @@ async fn prepare_put(
             Outcome::CeremonyRequired,
             Some(proposal.id),
             Some(&format!(
-                "Confirm activation to generate the secret. It expires by {} including the space's retention limit.",
+                "Confirm activation to generate the secret. It expires by {} including the space's retention limit measured from proposal creation.",
                 policy.expires.rfc3339()
             )),
         );
@@ -1798,7 +1798,7 @@ pub fn render_activation(
         ));
     }
     text.push_str("If it is for another of your devices, compare the key with what `rtk custodian get` shows there.\n");
-    text.push_str("This deadline includes the space's retention ceiling at creation. A burn, revocation or shorter retention policy can end use sooner.\n");
+    text.push_str("This deadline includes the space's retention ceiling measured from proposal creation. A burn, revocation or shorter retention policy can end use sooner.\n");
     use std::fmt::Write;
     if shared(&policy) {
         let _ = writeln!(

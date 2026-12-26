@@ -4508,6 +4508,7 @@ async fn secret_put_and_confirmation_show_the_spaces_earlier_deadline() {
     ] {
         assert!(shown.contains(&deadline.rfc3339()));
         assert!(shown.contains("retention"));
+        assert!(shown.contains("from proposal creation"));
     }
     let confirmation = fixture.confirm(&proposal).await;
     completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);

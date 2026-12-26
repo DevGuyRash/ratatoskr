@@ -230,7 +230,7 @@ async fn upload(
     };
     if let IngestAnswer::PendingActivation { exposure } = &mut result {
         exposure.push(format!(
-            "Expires by {} including the space's retention limit.",
+            "Expires by {} including the space's retention limit measured from proposal creation.",
             bundle.policy.expires.rfc3339()
         ));
     }
