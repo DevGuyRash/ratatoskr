@@ -90,6 +90,7 @@ async fn a_withdrawn_mechanism_is_refused_by_every_member_it_reaches() {
         .await
         .expect("nothing is withdrawn by an untrusted statement");
 
+    let old_locator = alice.endpoint.create_space_locator(space).await.unwrap();
     let signed = Signed::sign(statement(&locator), &pki.release).unwrap();
     assert!(
         alice
@@ -130,6 +131,9 @@ async fn a_withdrawn_mechanism_is_refused_by_every_member_it_reaches() {
             .outcome(),
         withdrawn
     );
+    assert_eq!(alice.endpoint.create_space_locator(space).await.unwrap_err().outcome(), withdrawn);
+    assert!(matches!(alice.endpoint.resolve_locator(old_locator).await, Err(error) if error.outcome() == withdrawn));
+    assert_eq!(alice.endpoint.rotate_locator_key(space).await.unwrap_err().outcome(), withdrawn);
     // A broker-routed use of it is refused before anything is sent.
     assert_eq!(
         a.domain_request(
@@ -477,4 +481,26 @@ async fn withdrawing_a_mandatory_mechanism_stops_what_rests_on_it() {
     );
     a.close().await;
     again.close().await;
+}
+
+#[tokio::test]
+async fn withdrawal_stops_local_template_and_register_use_without_retiring_existing_spaces() {
+    let pki = common::system_pki();
+    let member = Member::enroll(&pki, 9891, PrincipalKind::Human).await;
+    let endpoint = &member.endpoint;
+    let template = pki.template(SpaceTemplate::Team);
+    let space = endpoint.create_space(template.clone(), SpaceKind::Group).await.unwrap();
+    let thread = endpoint.space_info(space).await.unwrap().main_thread;
+    let team: CapabilityId = "template.team".parse().unwrap();
+    let register: CapabilityId = "register".parse().unwrap();
+    for id in [&team, &register] {
+        endpoint.withdraw_capability(Signed::sign(CapabilityWithdrawal {
+            capability: id.clone(), withdrawn_at: pki.now(), reason: "found broken".into()
+        }, &pki.release).unwrap()).await.unwrap();
+    }
+    assert_eq!(endpoint.create_space(template, SpaceKind::Group).await.unwrap_err().outcome(), Outcome::CapabilityWithdrawn { id: team });
+    let withdrawn = Outcome::CapabilityWithdrawn { id: register };
+    assert_eq!(endpoint.write_register(space, thread, "topic".into(), vec![1], None).await.unwrap_err().outcome(), withdrawn);
+    assert!(matches!(endpoint.register(space, "topic".into()).await, Err(error) if error.outcome() == withdrawn));
+    assert_eq!(endpoint.space_info(space).await.unwrap().main_thread, thread);
 }

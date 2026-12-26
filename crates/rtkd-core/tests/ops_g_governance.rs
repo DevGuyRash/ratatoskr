@@ -2192,11 +2192,11 @@ async fn a_signed_withdrawal_is_applied_spread_and_refused_through_the_api() {
         .unwrap()
         .1;
     let locator: rtk_types::CapabilityId = "locator".parse().unwrap();
-    let withdrawal = |key: &rtk_crypto::SigningKey| CapabilityWithdrawRequest {
+    let withdrawal = |key: &rtk_crypto::SigningKey, capability: &rtk_types::CapabilityId| CapabilityWithdrawRequest {
         statement: Rce::new(
             &rtk_proto::Signed::sign(
                 rtk_policy::CapabilityWithdrawal {
-                    capability: locator.clone(),
+                    capability: capability.clone(),
                     withdrawn_at: f.members[0].endpoint().now(),
                     reason: "found broken".into(),
                 },
@@ -2211,19 +2211,19 @@ async fn a_signed_withdrawal_is_applied_spread_and_refused_through_the_api() {
         rtk_crypto::KeyClass::ReleaseSigner,
     );
     reported(
-        a.call::<ops::CapabilityWithdraw>(&withdrawal(&stranger))
+        a.call::<ops::CapabilityWithdraw>(&withdrawal(&stranger, &locator))
             .await,
         Outcome::PolicyDenied,
     );
     let applied = api::completed(
-        a.call::<ops::CapabilityWithdraw>(&withdrawal(release))
+        a.call::<ops::CapabilityWithdraw>(&withdrawal(release, &locator))
             .await,
     );
     assert_eq!(applied.capability, locator);
     assert!(applied.newly_withdrawn);
     assert!(
         !api::completed(
-            a.call::<ops::CapabilityWithdraw>(&withdrawal(release))
+            a.call::<ops::CapabilityWithdraw>(&withdrawal(release, &locator))
                 .await
         )
         .newly_withdrawn
@@ -2260,6 +2260,17 @@ async fn a_signed_withdrawal_is_applied_spread_and_refused_through_the_api() {
         )
     })
     .await;
+    let mut create = requiring;
+    create.required_capabilities.clear();
+    let team = create.template.clone();
+    api::completed(a.call::<ops::CapabilityWithdraw>(&withdrawal(release, &team)).await);
+    let before = f.members[0].endpoint().spaces().await.unwrap();
+    let refused = Outcome::CapabilityWithdrawn { id: team };
+    reported(a.call::<ops::SpaceCreate>(&create).await, refused.clone());
+    let apply = TemplateApplyRequest { create };
+    reported(a.call::<ops::TemplateApply>(&apply).await, refused.clone());
+    reported(a.call::<ops::Preflight>(&PreflightRequest { action: PreflightAction::Template(apply), cached_only: true }).await, refused);
+    assert_eq!(f.members[0].endpoint().spaces().await.unwrap(), before);
     a.close().await;
     b.close().await;
     f.close().await;
