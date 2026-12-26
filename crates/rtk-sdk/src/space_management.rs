@@ -878,17 +878,7 @@ impl Endpoint {
         removing: bool,
     ) -> Result<Vec<DeviceId>> {
         self.run(move |ctx| {
-            let record = space::load(ctx.tx, space)?;
-            space::require_sendable(&record)?;
-            let me = ctx.principal()?;
-            if removing && me != principal && !record.policy.holds_at(me, "space:admin", ctx.now) {
-                return Err(Outcome::PolicyDenied.into());
-            }
-            let devices: Vec<_> = space::roster(ctx, space)?
-                .into_iter()
-                .filter(|c| c.principal == principal)
-                .map(|c| c.device)
-                .collect();
+            let devices = managed_devices(ctx, space, principal, removing)?;
             if devices.is_empty() {
                 return Err(Outcome::NotFound.into());
             }
@@ -1493,7 +1483,125 @@ pub(crate) fn queue_removal(
     Ok(id)
 }
 
+fn managed_devices(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    principal: PrincipalId,
+    removing: bool,
+) -> Result<Vec<DeviceId>> {
+    let record = space::load(ctx.tx, space)?;
+    space::require_sendable(&record)?;
+    let me = ctx.principal()?;
+    if removing && me != principal && !record.policy.holds_at(me, "space:admin", ctx.now) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(space::roster(ctx, space)?
+        .into_iter()
+        .filter(|c| c.principal == principal)
+        .map(|c| c.device)
+        .collect())
+}
+
+// Each order covers exactly one admission. Consuming the row in the same transaction
+// as the Remove also retires it when another member acted, including a replacement Add.
+const ORDERED: &str = "ordered-member-removal";
+
+#[derive(Serialize, Deserialize)]
+struct OrderedRemoval {
+    joined: Seq,
+    principal: PrincipalId,
+    device: DeviceId,
+    since: Option<Seq>,
+}
+
+pub(crate) fn clear_order(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    device: DeviceId,
+) -> Result<()> {
+    tx.delete(ORDERED, &pending_key(space, device))
+}
+
+fn resume_order(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<OutboxId>> {
+    let record = space::load(ctx.tx, space)?;
+    if record.pending_commit.is_some() || !record.is_operational() {
+        return Ok(None);
+    }
+    let me = ctx.principal()?;
+    let members = space::roster(ctx, space)?;
+    for (key, order) in ctx.tx.scan::<OrderedRemoval>(ORDERED, space.as_bytes())? {
+        if record.joined_at != order.joined
+            || (me != order.principal && !record.policy.holds_at(me, "space:admin", ctx.now))
+            || !members
+                .iter()
+                .any(|m| (m.principal, m.device) == (order.principal, order.device))
+            || crate::acknowledgment::member_since(ctx.tx, space, order.device)? != order.since
+        {
+            ctx.tx.delete(ORDERED, &key)?;
+            continue;
+        }
+        return queue_removal(ctx, space, order.device).map(Some);
+    }
+    Ok(None)
+}
+
 impl Endpoint {
+    /// Freeze the admissions the operator saw and queue the first Remove in one transaction.
+    /// Maintenance can finish an interrupted order, never a later stay of the same device.
+    pub async fn order_removal(
+        &self,
+        space: SpaceId,
+        principal: PrincipalId,
+        only: Option<DeviceId>,
+    ) -> Result<Vec<(DeviceId, Option<Seq>)>> {
+        self.run_changed(move |ctx| {
+            let devices = managed_devices(ctx, space, principal, true)?;
+            let mut members = Vec::new();
+            for device in devices
+                .into_iter()
+                .filter(|d| only.is_none_or(|id| id == *d))
+            {
+                if device == ctx.inner.device {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                let since = crate::acknowledgment::member_since(ctx.tx, space, device)?;
+                members.push((device, since));
+            }
+            if let Some(&(first, _)) = members.first() {
+                crate::permission::end(ctx, space, crate::permission::Which::Person(principal))?;
+                let joined = space::load(ctx.tx, space)?.joined_at;
+                queue_removal(ctx, space, first)?;
+                for &(device, since) in &members {
+                    ctx.tx.put(
+                        ORDERED,
+                        &pending_key(space, device),
+                        &OrderedRemoval {
+                            joined,
+                            principal,
+                            device,
+                            since,
+                        },
+                    )?;
+                }
+            }
+            Ok(members)
+        })
+        .await
+    }
+
+    /// Whether the order still covers any of the given devices.
+    pub async fn removal_pending(&self, space: SpaceId, devices: Vec<DeviceId>) -> Result<bool> {
+        self.run(move |ctx| {
+            for device in devices {
+                if ctx.tx.exists(ORDERED, &pending_key(space, device))? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+        .await
+    }
+
     /// Queue a native broker removal atomically with its wire-binding marker. The generic
     /// outbox driver cannot send this commit as an ordinary application message.
     pub async fn queue_native_removal(&self, space: SpaceId, device: DeviceId) -> Result<OutboxId> {
@@ -1562,7 +1670,14 @@ impl Endpoint {
                     if let Some(id) = pending_native(ctx.tx, record.space)?
                         && !crate::contact::admits_with(ctx, record.space, id)?
                     {
-                        left.push((record.space, id));
+                        left.push((record.space, Some(id)));
+                    } else if record.pending_commit.is_none()
+                        && !ctx
+                            .tx
+                            .scan::<OrderedRemoval>(ORDERED, record.space.as_bytes())?
+                            .is_empty()
+                    {
+                        left.push((record.space, None));
                     }
                 }
                 Ok(left)
@@ -1570,6 +1685,17 @@ impl Endpoint {
             .await?;
         // Side by side, so that one that gets no answer again keeps no other space waiting.
         let finished = left.into_iter().map(async |(space, id)| {
+            let id = match id {
+                Some(id) => id,
+                None => match self.run_changed(move |ctx| resume_order(ctx, space)).await {
+                    Ok(Some(id)) => id,
+                    Ok(None) => return,
+                    Err(error) => {
+                        tracing::warn!(target: "rtk_service", %space, outcome = %rtk_types::HasOutcome::outcome(&error), "could not resume member removal");
+                        return;
+                    }
+                },
+            };
             let one = crate::endpoint::shared_lock(&self.inner.commit_locks, id);
             let Ok(_one) = one.try_lock() else {
                 return;
@@ -1773,6 +1899,12 @@ impl Endpoint {
                         if let Some(mut entry) = crate::outbox::load(ctx.tx, id)?
                             && matches!(entry.state, crate::outbox::EntryState::Prepared { .. })
                         {
+                            if !matches!(outcome, Outcome::EpochStale | Outcome::PolicyInputStale)
+                                && let crate::outbox::EntryKind::Commit(purpose) = &entry.kind
+                                && let space::CommitPurpose::Remove { device } = **purpose
+                            {
+                                clear_order(ctx.tx, entry.space, device)?;
+                            }
                             crate::outbox::unlink_refused(ctx, &entry)?;
                             space::commit_refused(ctx, &entry)?;
                             entry.state = crate::outbox::EntryState::Failed(outcome);
