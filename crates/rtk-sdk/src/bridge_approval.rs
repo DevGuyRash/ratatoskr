@@ -453,6 +453,22 @@ fn decidable<S: Standing + serde::de::DeserializeOwned>(
     })
 }
 
+/// Whether the request closed after the question about it was put, as the signed headers tell a
+/// device that does not hold the request. One that was taken up again asks anew.
+fn closed_since(ctx: &crate::endpoint::Ctx<'_>, request: &ApprovalRequest) -> Result<bool> {
+    let Some(question) = request.question else {
+        return Ok(false);
+    };
+    let Some(asked) = crate::receive::message(ctx.tx, question.space, question.seq)? else {
+        return Ok(false);
+    };
+    let asked_at = asked.annotation.statement.delivered_at;
+    Ok(
+        crate::request_close::closed_at(ctx.tx, request.space, request.request)?
+            .is_some_and(|closed| asked_at <= closed),
+    )
+}
+
 /// For an ordinary operation the executor excludes the original requester (§6.9).
 /// A later member may have only the question. Until it knows the original sender
 /// it excludes the asker, so other approvers can still answer the typed question.
@@ -482,6 +498,7 @@ pub(crate) fn can_answer(
                 crate::safety::header_record(ctx, space, request.request)?
                     .map_or(asker, |header| header.sender)
                     != member
+                    && !closed_since(ctx, request)?
             }
         },
     })

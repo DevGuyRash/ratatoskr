@@ -326,6 +326,18 @@ impl Endpoint {
     }
 }
 
+/// When the operation of `request` closed, as far as the signed headers tell.
+pub(crate) fn closed_at(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    request: RequestId,
+) -> Result<Option<Timestamp>> {
+    let timeline = tx
+        .get::<RequestTimeline>(TIMELINE, &crate::request::key(space, request))?
+        .unwrap_or_default();
+    Ok(timeline.closes_at(BurnTrigger::OnOperationalClose)?)
+}
+
 /// When `trigger` fired for a message with `header`, if the request it belongs to closed by `now`.
 pub(crate) fn fired_at(
     tx: &Tx<'_>,
