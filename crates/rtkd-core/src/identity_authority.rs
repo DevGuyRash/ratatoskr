@@ -19,7 +19,7 @@ pub(crate) type LocalAuthority = Authority<SqlitePrimaryStore, SqliteJournalStor
 pub(crate) async fn open(
     runtime: &EndpointRuntime,
     state_dir: &Path,
-) -> Result<(Arc<LocalAuthority>, Option<Arc<SigningKey>>)> {
+) -> Result<Arc<LocalAuthority>> {
     if state_dir.join("remote-broker.rce").try_exists()? {
         return Err(Error::refused(
             Outcome::TargetUnavailable,
@@ -36,14 +36,13 @@ pub(crate) async fn open(
         .map_err(domain)?
         .authority;
     let mut open = runtime.identity_authority.lock().await;
-    if let Some((authority, controller)) = open.as_ref()
+    if let Some(authority) = open.as_ref()
         && authority.configuration().authority == certificate
     {
-        return Ok((authority.clone(), controller.clone()));
+        return Ok(authority.clone());
     }
     *open = None;
-    let (authority, controller) = open_local(runtime, state_dir).await?;
-    let opened = (Arc::new(authority), controller.map(Arc::new));
+    let opened = Arc::new(open_local(runtime, state_dir).await?);
     *open = Some(opened.clone());
     Ok(opened)
 }
@@ -147,10 +146,7 @@ fn under_root(
     Ok(next)
 }
 
-async fn open_local(
-    runtime: &EndpointRuntime,
-    state_dir: &Path,
-) -> Result<(LocalAuthority, Option<SigningKey>)> {
+async fn open_local(runtime: &EndpointRuntime, state_dir: &Path) -> Result<LocalAuthority> {
     let directory = state_dir.join("identity-authority");
     rtk_ipc::ensure_secure_socket_dir(&directory)?;
     let keys = runtime.identity_keys()?;
@@ -161,11 +157,14 @@ async fn open_local(
     // Absent once the principal's controllers are on another device: the authority is configured
     // and has adopted the principal by then.
     let [working, recovery] = crate::second_device::CONTROLLER_KEYS;
-    let controller = keys.signing_key(working).map_err(domain)?;
     let operator = || {
-        controller
-            .as_ref()
-            .ok_or_else(|| Error::denied("local authority controller"))
+        runtime
+            .identity_keys()?
+            .signing_key(working)
+            .map_err(domain)?
+            .ok_or_else(|| {
+                Error::refused(Outcome::SeparationRequired, "local authority controller")
+            })
     };
     let identity = runtime.endpoint().identity().await.map_err(domain)?;
     let org = identity.credential.statement.org;
@@ -367,12 +366,12 @@ async fn open_local(
             .await
             .map_err(domain)?;
     }
-    Ok((authority, controller))
+    Ok(authority)
 }
 
 fn command<T: serde::Serialize>(
     authority: &LocalAuthority,
-    signer: &SigningKey,
+    signer: SigningKey,
     action: T,
     now: rtk_types::Timestamp,
 ) -> Result<Signed<OperatorCommand<T>>> {
@@ -387,9 +386,28 @@ fn command<T: serde::Serialize>(
             expiry: now.saturating_add(DurationMs::from_mins(5)),
             action,
         },
-        signer,
+        &signer,
     )
     .map_err(domain)
+}
+
+/// A rename and its optional forward are separate decisions. Read the set and the key
+/// for each signature, so no private copy survives the wait for the authority.
+async fn sign_handle(
+    runtime: &EndpointRuntime,
+    request: &impl Statement,
+) -> Result<(rtk_crypto::VerifyingKey, rtk_crypto::Signature)> {
+    let set = runtime.endpoint().controller_set().await.map_err(domain)?;
+    let controller = runtime.controller_for(&set)?.ok_or_else(|| {
+        Error::refused(
+            Outcome::SeparationRequired,
+            "this machine cannot sign the handle request with a current controller key",
+        )
+    })?;
+    let signature = controller
+        .sign(request.statement_class(), request)
+        .map_err(domain)?;
+    Ok((controller.verifying_key(), signature))
 }
 
 pub(crate) async fn handle(
@@ -418,25 +436,7 @@ pub(crate) async fn handle(
             "organization identity authority",
         ));
     }
-    let (authority, controller) = open(runtime, state_dir).await?;
-    let controller = controller.ok_or_else(|| {
-        Error::refused(
-            Outcome::SeparationRequired,
-            "this principal's controllers are on another device, and a handle needs their signature",
-        )
-    })?;
-    let controllers = runtime
-        .endpoint()
-        .principal_controller_set(principal)
-        .await
-        .map_err(domain)?;
-    if controllers.use_threshold() != 1
-        || !controllers
-            .keys()
-            .contains(&rtk_proto::KeyMaterial::Ed25519(controller.verifying_key()))
-    {
-        return Err(Error::denied("available handle controller"));
-    }
+    let authority = open(runtime, state_dir).await?;
     if let Some(ref from) = from {
         match authority
             .resolve_handle(principal, from)
@@ -462,11 +462,9 @@ pub(crate) async fn handle(
             .now()
             .saturating_add(DurationMs::from_mins(5)),
     };
-    let signature = controller
-        .sign(request.statement_class(), &request)
-        .map_err(domain)?;
+    let signature = sign_handle(runtime, &request).await?;
     let event = authority
-        .request_handle(request, vec![(controller.verifying_key(), signature)])
+        .request_handle(request, vec![signature])
         .await
         .map_err(domain)?;
     if let (Some(old_handle), Some(until)) = (from, forward_until) {
@@ -480,11 +478,9 @@ pub(crate) async fn handle(
             },
             issued_at: runtime.endpoint().now(),
         };
-        let signature = controller
-            .sign(forward.statement_class(), &forward)
-            .map_err(domain)?;
+        let signature = sign_handle(runtime, &forward).await?;
         authority
-            .publish_forward(forward, vec![(controller.verifying_key(), signature)])
+            .publish_forward(forward, vec![signature])
             .await
             .map_err(domain)?;
     }
@@ -578,7 +574,7 @@ pub(crate) async fn revoke(
     // the private handle authority only for a device it actually certified or adopted.
     // A later admission belongs to the principal journal alone.
     if !state_dir.join("remote-broker.rce").try_exists()? {
-        let (authority, _) = open(runtime, state_dir).await?;
+        let authority = open(runtime, state_dir).await?;
         let held = authority
             .principal(runtime.principal())
             .await

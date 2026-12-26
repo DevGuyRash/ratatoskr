@@ -976,7 +976,43 @@ fn a_person_who_lost_the_device_that_decides_gets_another_with_their_code() {
 
     // The first replacement arrived after the local authority adopted this principal.
     let last = person.recover("last", &next.written);
+    // Give the first replacement the pending announcement. Its keys still decide when
+    // it shows the request, but the window closes before the person confirms.
+    let (_, before) = person.ask(&next);
+    assert_eq!(before["controllers"].as_array().unwrap().len(), 2);
+    assert_eq!(before["objection_until"], last.waiting["objection_until"]);
+    let of = json!({"principal": person.principal}).to_string();
+    let view: rtk_api::dto::ControllerView = serde_json::from_value(
+        person
+            .home
+            .done(None, &["controller", "get", "--args", &of]),
+    )
+    .unwrap();
+    let body = rtk_proto::ControllerStatementBody::ControllerChange {
+        base_version: view.controller_set.decode().unwrap().version(),
+        change: rtk_proto::ControllerSetChange::SetThresholds {
+            use_threshold: 2,
+            change_threshold: 2,
+        },
+        proposed_at: rtk_types::Timestamp::from_millis(
+            (SystemTime::now().duration_since(UNIX_EPOCH).unwrap() + person.home.clock.moved())
+                .as_millis() as u64,
+        ),
+    };
+    let mut signing = Client::start(next.device.command(
+        &person.rtkd,
+        &[
+            "device",
+            "sign",
+            "--state-dir",
+            next.device.state.to_str().unwrap(),
+        ],
+    ));
+    signing.say(&serde_json::to_string(&body).unwrap());
+    let shown = signing.next();
     person.home.clock.pass(73 * HOUR);
+    signing.say(&format!("CONFIRM {}", text(&shown, "code")));
+    assert!(signing.refusal().contains("separation-required"));
     person.decides(&last.device);
     let (_, current) = person.ask(&last);
     let previous = text(&decides, "device");
