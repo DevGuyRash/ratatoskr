@@ -1784,7 +1784,7 @@ async fn late_after_the_end(env: Env) {
 
 async fn two_neighbors(env: &Env, same_org: bool) -> (TestBroker, Org, FakePeer, FakePeer) {
     let ca = PeerCa::new();
-    let site = Site::main(&env, &ca, "r.peers.test", env.org.id, "r.example");
+    let site = Site::main(env, &ca, "r.peers.test", env.org.id, "r.example");
     let (h_org, q_org) = (Org::new(false), Org::new(false));
     let (h_key, q_key) = (
         FakePeer::key_below(site.id()),
