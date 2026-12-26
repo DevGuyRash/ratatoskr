@@ -1623,10 +1623,38 @@ fn read_file(receiver: &Machine, space: &str, name: &str, bytes: &[u8]) {
     assert_eq!(chunk["data"], data_encoding::BASE64.encode(bytes));
 }
 
+fn accept_partner_group(guest: &Machine, controller: &second_device::SecondDevice, space: &str) {
+    let proposal = guest.wait_within(INTRODUCED, &["airlock", "list"], |airlock| {
+        let invitation = airlock["held"]
+            .as_array()?
+            .iter()
+            .find(|held| held["space"] == space)?;
+        invitation["proposal"].as_str().map(str::to_owned)
+    });
+    let ask = json!({"proposal": proposal}).to_string();
+    let proposal = guest.done(&["proposal", "get", "--args", &ask]);
+    let (shown, confirmation) = controller.confirm(&rtkd(), "confirm", &proposal.to_string());
+    assert!(
+        shown.to_string().contains("metadata for the entire space"),
+        "{shown}"
+    );
+    let accepted = guest.rtk(&["confirm", "--args", &confirmation]);
+    assert_eq!(accepted["reply"]["outcome"], "durably-queued", "{accepted}");
+    let query = json!({"space": space}).to_string();
+    guest.wait_within(INTRODUCED, &["space", "get", "--args", &query], |view| {
+        (view["space"] == space).then_some(())
+    });
+}
+
 /// The public box and the reservation belong to the creator's server.
 /// The redeeming person stays connected to their own (§13.5, §13.8, §18.7).
-fn partner_guest(host: &Machine, guest: &Machine, other: &Server) {
-    let phone = add_phone(host);
+fn partner_guest(
+    host: &Machine,
+    phone: &second_device::SecondDevice,
+    guest: &Machine,
+    controller: &second_device::SecondDevice,
+    other: &Server,
+) {
     let team = host.done(&["space", "create", "--name", "Visiting"]);
     let space = team["space"].as_str().unwrap();
     let made = host.done(&["invite", space, "--link"]);
@@ -1646,31 +1674,12 @@ fn partner_guest(host: &Machine, guest: &Machine, other: &Server) {
     assert_eq!(redeem(guest)["result"]["request"], view["request"]);
     approve_ticket(
         host,
-        &phone,
+        phone,
         link,
         "/join/redeemers/0",
         view["code"].as_str().unwrap(),
     );
-    let proposal = guest.wait_for(&["airlock", "list"], |airlock| {
-        let invitation = airlock["held"]
-            .as_array()?
-            .iter()
-            .find(|held| held["space"] == space)?;
-        invitation["proposal"].as_str().map(str::to_owned)
-    });
-    let shown = guest.rtk(&["confirm", &proposal]);
-    let decision = shown["reply"]["reason"].as_str().unwrap();
-    assert!(
-        decision.contains("metadata for the entire space"),
-        "{decision}"
-    );
-    let (_, code) = decision.rsplit_once("Code: ").unwrap();
-    let accepted = guest.rtk(&["confirm", &proposal, "--code", code]);
-    assert_eq!(accepted["reply"]["outcome"], "durably-queued", "{accepted}");
-    let query = json!({"space": space}).to_string();
-    guest.wait_for(&["space", "get", "--args", &query], |view| {
-        (view["space"] == space).then_some(())
-    });
+    accept_partner_group(guest, controller, space);
     say(guest, space, "one guest from another server");
     hears(host, "one guest from another server");
     say(host, space, "hello to our visitor");
@@ -1807,7 +1816,31 @@ fn people_of_two_servers_talk_once_their_operators_peered() {
     hears(&nils, "greetings from example.org");
     say(&nils, &space, "greetings from example.net");
     hears(&petra, "greetings from example.net");
-    partner_guest(&here.machine, &nils, &there);
+    let phone = add_phone(&here.machine);
+    let controller = add_phone(&nils);
+    let create = ["space", "create", "--name", "Visitors"];
+    // The organization declares the second device's class asynchronously.
+    let group = here.machine.wait_within(INTRODUCED, &create, |made| {
+        made["space"].as_str().map(str::to_owned)
+    });
+    here.machine.done(&["invite", &group, &nils_id]);
+    accept_partner_group(&nils, &controller, &group);
+    say(&nils, &group, "a member of both spaces");
+    hears(&here.machine, "a member of both spaces");
+    here.machine.done(&["space", "remove", &group, &nils_id]);
+    let removed = json!({"space": group}).to_string();
+    nils.wait_within(INTRODUCED, &["space", "get", "--args", &removed], |view| {
+        (view["removed"] == true && view["removal"]["signed"] == true).then_some(())
+    });
+    say(&here.machine, &group, "only the remaining members");
+    hears(&here.machine, "only the remaining members");
+    say(&petra, &space, "still in the direct space");
+    hears(&nils, "still in the direct space");
+    let query = json!({"query": "only the remaining members", "page": {"limit": 10}});
+    let result = nils.done(&["message", "search", "--args", &query.to_string()]);
+    assert_eq!(result["items"], json!([]), "{result}");
+
+    partner_guest(&here.machine, &phone, &nils, &controller, &there);
 
     // Only the sequencer stays online. Confirm local acceptance while the
     // other side is down, and let the other side catch up without resending.
