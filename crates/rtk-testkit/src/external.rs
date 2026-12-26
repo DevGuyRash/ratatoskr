@@ -141,6 +141,14 @@ impl ExternalFake {
         lock(&self.state).queued.push_back(disposition);
     }
 
+    /// Fence a missing key, including any delayed POST, and attest final absence
+    /// on subsequent lookups. A normal 404 makes no such promise.
+    pub fn confirm_absence(&self, key: &str) {
+        let mut ledger = lock(&self.state);
+        assert!(!ledger.performed_by_key.contains_key(key));
+        ledger.absent.insert(key.to_owned());
+    }
+
     /// Sends and lookups in the order the fake handled them.
     pub fn requests(&self) -> Vec<ExternalRequest> {
         lock(&self.state).requests.clone()
@@ -186,6 +194,7 @@ struct Ledger {
     /// Conforming mode only: key → (outcome, when it was recorded).
     retained: HashMap<String, (u64, Instant)>,
     queued: VecDeque<Disposition>,
+    absent: std::collections::HashSet<String>,
 }
 
 impl Ledger {
@@ -227,6 +236,9 @@ async fn effect(
         let mut ledger = lock(&shared.ledger);
         ledger.requests.push(ExternalRequest::Send(key.clone()));
         ledger.counts.requests += 1;
+        if key.as_ref().is_some_and(|k| ledger.absent.contains(k)) {
+            return status_response(409);
+        }
         let disposition = ledger.queued.pop_front();
         if let Some(Disposition::FailBefore(status)) = disposition {
             return status_response(status);
@@ -278,6 +290,9 @@ async fn lookup(State(shared): State<Shared>, Path(key): Path<String>) -> Respon
     };
     match found {
         Some(outcome) => outcome_response(outcome, false),
+        None if ledger.absent.contains(&key) => {
+            (StatusCode::NOT_FOUND, "confirmed-not-done").into_response()
+        }
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
