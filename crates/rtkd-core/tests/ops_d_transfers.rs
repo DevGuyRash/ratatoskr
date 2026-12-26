@@ -343,12 +343,28 @@ async fn incomplete_and_expired_qr_sequences_never_report_a_successful_import() 
         .rejected,
         0
     );
-    let meta_file = upload_dir(daemon.state.path(), uploads[0]).join("meta");
-    let mut meta: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&meta_file).unwrap()).unwrap();
-    meta["created_at"] =
-        (rtk_env::Clock::now(&rtk_env::SystemClock).as_millis() - 11 * 60 * 1000).into();
-    std::fs::write(&meta_file, serde_json::to_vec(&meta).unwrap()).unwrap();
+    let age = |upload| {
+        let meta_file = upload_dir(daemon.state.path(), upload).join("meta");
+        let mut meta: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&meta_file).unwrap()).unwrap();
+        meta["created_at"] =
+            (rtk_env::Clock::now(&rtk_env::SystemClock).as_millis() - 11 * 60 * 1000).into();
+        std::fs::write(&meta_file, serde_json::to_vec(&meta).unwrap()).unwrap();
+    };
+    // An older ordinary file must not start the QR clock.
+    age(file.upload);
+    let mixed = completed(
+        daemon
+            .call::<ops::BundleImport>(&BundleImportRequest {
+                uploads: std::iter::once(file.upload)
+                    .chain(uploads.iter().copied())
+                    .collect(),
+            })
+            .await,
+    );
+    assert_eq!(mixed.rejected, 0);
+    // The second part was scanned first, even though it is submitted second.
+    age(uploads[1]);
     let expired = completed(
         daemon
             .call::<ops::BundleImport>(&BundleImportRequest {
@@ -363,14 +379,25 @@ async fn incomplete_and_expired_qr_sequences_never_report_a_successful_import() 
             parameter: Param::BundleReassemblyTimeout
         }]
     );
-    refused(
+    for upload in uploads {
+        refused(
+            daemon
+                .call::<ops::BlobRead>(&BlobReadRequest {
+                    upload,
+                    offset: 0,
+                    length: 1,
+                })
+                .await,
+            Outcome::NotFound,
+        );
+    }
+    completed(
         daemon
             .call::<ops::BlobRead>(&BlobReadRequest {
-                upload: uploads[0],
+                upload: file.upload,
                 offset: 0,
                 length: 1,
             })
             .await,
-        Outcome::NotFound,
     );
 }
