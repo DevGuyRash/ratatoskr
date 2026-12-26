@@ -7,7 +7,31 @@ use super::CapabilityKind::{Optional, SpaceRequired};
 /// or never does.
 pub const SPACE_TRANSPARENT: &str = "space.transparent";
 
+/// Negotiated delivery of a recipient's signed wake coalescing decision (§11.5).
+pub const WAKE_JOIN: &str = "wake.join";
+
+/// A group locked to a bridge and its recorded parties (§6.11).
+pub const SPACE_BRIDGED_PAIR: &str = "space.bridged-pair";
+
+/// The shared control semantics of every SDK space, including note-to-self (§23.4).
+/// Additions and semantic changes require a fresh identifier and control inventory.
+pub const SPACE_CONTROLS: &str = "space.controls/1";
+
 pub(super) const ENTRIES: &[CapabilityDef] = &[
+    CapabilityDef {
+        id: SPACE_CONTROLS,
+        kind: SpaceRequired,
+        semantics: "Members agree on the first shared space and device control vocabulary and its application rules, with call controls conditional on call.sframe (§23.4).",
+        bounds: &[],
+        withdrawn: false,
+    },
+    CapabilityDef {
+        id: WAKE_JOIN,
+        kind: Optional,
+        semantics: "A joined delivery carries the broker's signed wake decision for this message and recipient (§11.5).",
+        bounds: &[],
+        withdrawn: false,
+    },
     CapabilityDef {
         id: "space.direct",
         kind: SpaceRequired,
@@ -16,7 +40,7 @@ pub(super) const ENTRIES: &[CapabilityDef] = &[
         withdrawn: false,
     },
     CapabilityDef {
-        id: "space.bridged-pair",
+        id: SPACE_BRIDGED_PAIR,
         kind: SpaceRequired,
         semantics: "A bridged pair space locked to a bridge, the platform user it represents, and one counterpart; never called direct (§6.11).",
         bounds: &[],

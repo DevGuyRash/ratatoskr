@@ -125,12 +125,41 @@ impl JsonLinesSink {
         if ends_mid_line(&mut file)? {
             file.write_all(b"\n")?;
         }
-        Ok(Self {
+        Ok(Self::from_file(file))
+    }
+
+    /// Each traced restart gets a separate stream. The caller creates each file
+    /// exclusively with the platform's private-file permissions.
+    pub fn create_run(path: &Path, create: impl Fn(&Path) -> io::Result<File>) -> io::Result<Self> {
+        let mut candidate = path.to_owned();
+        let mut index = 0u64;
+        loop {
+            match create(&candidate) {
+                Ok(file) => return Ok(Self::from_file(file)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    index = index.checked_add(1).ok_or(error)?;
+                    candidate = path.with_extension(format!("{index}.jsonl"));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// A new private file or a file already positioned for append.
+    pub fn from_file(file: File) -> Self {
+        Self {
             state: Mutex::new(FileState {
                 file,
                 first_error: None,
             }),
-        })
+        }
+    }
+
+    /// The daemon and its local broker opt in separately at startup (§15.4).
+    pub const DECISION_TRACE: &'static str = "RTK_DECISION_TRACE";
+
+    pub fn requested() -> bool {
+        std::env::var_os(Self::DECISION_TRACE).is_some_and(|value| value == "1")
     }
 
     /// The write error that stopped the sink, if any. No record is written after it, since

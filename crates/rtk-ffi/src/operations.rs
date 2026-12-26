@@ -191,6 +191,12 @@ pub(crate) async fn execute(
             }
         }
         Request::Admit { offer } => {
+            if let Some(client) = broker {
+                let invitation = &offer.invitation.statement;
+                endpoint
+                    .prepare_introductions(client, None, invitation.space, invitation.invitee)
+                    .await?;
+            }
             let pending = endpoint.admit(*offer).await?;
             object! {
                 "space" => pending.space,
@@ -211,7 +217,14 @@ pub(crate) async fn execute(
                 })
                 .await?,
         )?,
-        Request::AcceptWelcome { welcome } => encoded(endpoint.accept_welcome(*welcome).await?)?,
+        Request::AcceptWelcome { welcome } => {
+            if welcome.stored.is_some() {
+                endpoint
+                    .meet_members(&welcome, broker.ok_or(Outcome::TargetUnavailable)?, None)
+                    .await?;
+            }
+            encoded(endpoint.accept_welcome(*welcome).await?)?
+        }
         Request::Send {
             space,
             thread,
@@ -348,6 +361,14 @@ fn render_body(body: SealedBodyView) -> Result<Value, SdkError> {
     };
     Ok(object! {
         "payload" => payload,
+        "shared" => body.shared.map(|shared| rtk_api::dto::SharedFrom {
+            original: shared.original,
+            author: shared.author,
+            sent_at: shared.sent_at,
+            author_verified: shared.author_verified,
+        }),
+        "lineage" => body.lineage,
+        "burn_label" => body.burn_label,
         "attachments" => body.attachments,
         "reply_to" => body.reply_to,
         "reply" => reply,

@@ -20,8 +20,8 @@ use rtk_proto::{
     SealedBody, Signed, SignedAnnotation, SignedHeader, StateChange, TextPayload,
 };
 use rtk_types::{
-    DeviceId, Generation, HasOutcome, HeaderDigest, Kind, MessageRef, Outcome, PrincipalId,
-    RequestId, Seq, SpaceId, ThreadId, Timestamp, WakeLevel,
+    BurnTrigger, DeviceId, Generation, HasOutcome, HeaderDigest, Kind, MessageRef, Outcome,
+    PrincipalId, RequestId, Seq, SpaceId, ThreadId, Timestamp, WakeLevel,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -55,26 +55,23 @@ pub(crate) fn queue_result(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     thread: ThreadId,
-    request: RequestId,
-    status: ResultStatus,
-    output: Vec<u8>,
-    possible_duplicates: u64,
+    result: ResultPayload,
+    expected: Option<Generation>,
+    reply_to: Option<MessageRef>,
 ) -> Result<OutboxId> {
+    let request = result.request;
     let held = crate::request::require(ctx.tx, space, request)?;
     let claim = held
         .claim
-        .filter(|claim| claim.device == ctx.inner.device)
+        .filter(|claim| {
+            claim.device == ctx.inner.device && expected.is_none_or(|g| claim.generation == g)
+        })
         .ok_or(SdkError::Outcome(Outcome::Fenced))?;
-    let mut compose = Compose::new(
-        space,
-        thread,
-        Payload::Result(ResultPayload {
-            possible_duplicates,
-            request,
-            status,
-            output,
-        }),
-    );
+    let mut compose = Compose::new(space, thread, Payload::Result(result));
+    compose.reply_to = reply_to;
+    if reply_to.is_some() && ctx.delegate.is_some() {
+        compose.automatic = Some(true);
+    }
     compose.audience = held.audience();
     crate::derivation::narrow_to_decision(ctx, space, &mut compose.derivative_policy)?;
     compose.request = Some(RequestHeader {
@@ -181,6 +178,8 @@ pub struct RequestSnapshot {
     pub outcome: Option<Outcome>,
     pub result: Option<(ResultStatus, MessageRef)>,
     pub claim: Option<(DeviceId, Generation, Timestamp)>,
+    /// A decline releases the device but never resets the fence.
+    pub last_generation: Generation,
     /// Sequencer deadline, including earlier renewals that extended it further.
     pub claim_expires_at: Option<Timestamp>,
 }
@@ -188,6 +187,9 @@ pub struct RequestSnapshot {
 /// A request for approval of a typed operation (§6.9).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApprovalRequest {
+    /// The message it was read from, for a question somebody asked: whoever that was put to hears
+    /// the answer. `None` for one this endpoint made itself.
+    pub question: Option<MessageRef>,
     /// The space.
     pub space: SpaceId,
     /// The thread.
@@ -202,6 +204,18 @@ pub struct ApprovalRequest {
     pub args: Vec<u8>,
     /// The resolved immutable scope, or a standing scope.
     pub scope: ApprovalScope,
+}
+
+impl ApprovalRequest {
+    pub(crate) fn payload(&self) -> ApprovalRequestPayload {
+        ApprovalRequestPayload {
+            op: self.op.clone(),
+            args: self.args.clone(),
+            scope: self.scope.clone(),
+            request_id: self.request,
+            request_generation: self.request_generation,
+        }
+    }
 }
 
 /// How a reply resolves at this endpoint (§6.7).
@@ -337,6 +351,42 @@ fn register_key(space: SpaceId, name: &str) -> Vec<u8> {
     key
 }
 
+// A fallback can be replaced repeatedly (§6.13). Keep the earliest known deadline
+// in the existing row format. Older rows may still name an acknowledgment directly.
+pub(crate) fn replacement_deadline(ctx: &Ctx<'_>, key: &[u8]) -> Result<Option<Timestamp>> {
+    let Some((trigger, start, replacement)) = ctx
+        .tx
+        .get::<(BurnTrigger, Timestamp, MessageRef)>("register-replacement-burn", key)?
+    else {
+        return Ok(None);
+    };
+    Ok(match trigger {
+        BurnTrigger::AtTime { at } => Some(at),
+        BurnTrigger::AfterDuration { after } => Some(start.saturating_add(after)),
+        BurnTrigger::AfterAck => {
+            crate::acknowledgment::load(ctx.tx, replacement)?.map(|ack| ack.at.min(ctx.now))
+        }
+        _ => None,
+    })
+}
+
+pub(crate) fn retire_by(
+    ctx: &Ctx<'_>,
+    prior: Seq,
+    replacement: MessageRef,
+    deadline: Timestamp,
+) -> Result<()> {
+    let key = seq_key(replacement.space, prior);
+    if replacement_deadline(ctx, &key)?.is_none_or(|old| deadline < old) {
+        ctx.tx.put(
+            "register-replacement-burn",
+            &key,
+            &(BurnTrigger::AtTime { at: deadline }, deadline, replacement),
+        )?;
+    }
+    Ok(())
+}
+
 /// The register's current value under the retention decision in force now: a write whose
 /// trigger elapsed burns here, and the register falls back to the write before it.
 pub(crate) fn current_register(
@@ -344,10 +394,29 @@ pub(crate) fn current_register(
     space: SpaceId,
     register: &str,
 ) -> Result<std::result::Result<Option<RegisterValue>, Outcome>> {
+    if let Err(outcome) = receive::verdict(crate::withdrawal::require_named(ctx.tx, "register"))? {
+        return Ok(Err(outcome));
+    }
     let key = register_key(space, register);
     loop {
         let log = register_log(ctx.tx, &key)?;
-        let Some(current) = register_state(&log, register).current().cloned() else {
+        let current = register_state(&log, register).current().cloned();
+        if let Some(sink) = ctx.inner.trace.get() {
+            let input = rtk_delivery::trace::Input::Register(
+                log.writes
+                    .iter()
+                    .map(|(seq, _, burned)| (*seq, *burned))
+                    .collect(),
+            );
+            sink.record(rtk_env::TraceRecord::new(
+                input.machine(),
+                rtk_codec::to_vec(&input).unwrap_or_default(),
+                rtk_delivery::trace::encode(&Ok(current.as_ref().map(|v| v.seq)))
+                    .unwrap_or_default(),
+                ctx.now,
+            ));
+        }
+        let Some(current) = current else {
             return Ok(Ok(None));
         };
         let decision = match receive::message(ctx.tx, space, current.seq)? {
@@ -453,7 +522,7 @@ pub(crate) fn apply_sequenced(
         }
     }
     crate::reshare::record(ctx, annotation, header, body)?;
-    crate::attachment::record(ctx.tx, message, body)?;
+    crate::attachment::record(ctx, message, body)?;
     if !header.statement.burn_class.is_per_principal() {
         crate::search::index(ctx.tx, message, body)?;
     }
@@ -538,6 +607,17 @@ pub(crate) fn apply_sequenced(
                 if let Err(error) = crate::reputation::apply_response(
                     ctx,
                     message,
+                    sender,
+                    header.statement.sender_device,
+                    bytes,
+                ) {
+                    return Ok(Some(void(error)?));
+                }
+            }
+            crate::reputation::SHARED_CONTROL if !own && !history_only => {
+                if let Err(error) = crate::reputation::receive_shared(
+                    ctx,
+                    record,
                     sender,
                     header.statement.sender_device,
                     bytes,
@@ -657,6 +737,14 @@ pub(crate) fn apply_sequenced(
                 let device = header.statement.sender_device;
                 crate::space_archive::receive_page(ctx, record, (device, sender), bytes)?;
             }
+            crate::effect::EXTENSION_TARGET if !history_only => {
+                crate::effect::receive_extension_target(
+                    ctx,
+                    record.space,
+                    header.statement.sender_device,
+                    bytes,
+                )?;
+            }
             crate::effect::DISCLOSURE_CONTROL => {
                 crate::effect::receive_disclosure(ctx, record.space, sender, bytes)?;
             }
@@ -759,7 +847,7 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
-            LOCATOR_KEY_CONTROL => {
+            LOCATOR_KEY_CONTROL if locators_enabled(ctx.tx)? => {
                 // Every key is kept; a key becomes the one new locators use when it is the
                 // space's first, or a `space:admin` holder rotated to it (§6.12).
                 let first = current_locator_key(ctx.tx, record.space)?.is_none();
@@ -881,12 +969,18 @@ pub(crate) fn apply_sequenced(
             crate::reputation::defect_reported(ctx, message, &header.statement.audience)?;
         }
         Payload::State(write) => {
+            if let Err(outcome) =
+                receive::verdict(crate::withdrawal::require_named(ctx.tx, "register"))?
+            {
+                return Ok(own.then_some(outcome));
+            }
             let key = register_key(record.space, &write.register);
             let mut log = register_log(ctx.tx, &key)?;
             let mut register = register_state(&log, &write.register);
             let entitled = record
                 .policy
                 .may_write_register(&write.register, sender, at);
+            let prior = register.current().map(|value| value.seq);
             let result = register.apply(
                 message.seq,
                 write.clone(),
@@ -905,26 +999,25 @@ pub(crate) fn apply_sequenced(
                         &rtk_codec::to_vec(&(record.space, &write.register))?,
                     )?
                     .unwrap_or(rtk_delivery::RegisterHistory::All);
-                if let rtk_delivery::RegisterHistory::LatestOnly(trigger) = mode {
-                    let mut machine = rtk_delivery::Register::with_history(&write.register, mode)?;
-                    for (seq, prior, burned) in &log.writes {
-                        machine.write(*seq, prior.value.clone(), None)?;
-                        if *burned {
-                            machine.burn(*seq)?;
-                        }
-                    }
-                    for (seq, _) in machine.replacement_burns() {
-                        if ctx
-                            .tx
-                            .exists("register-replacement-burn", &seq_key(record.space, *seq))?
-                        {
-                            continue;
-                        }
-                        ctx.tx.put(
-                            "register-replacement-burn",
-                            &seq_key(record.space, *seq),
-                            &(trigger, annotation.statement.delivered_at, message),
-                        )?;
+                if let (rtk_delivery::RegisterHistory::LatestOnly(trigger), Some(seq)) =
+                    (mode, prior)
+                {
+                    // Each acknowledgment waits independently. Only verified evidence
+                    // supplies a deadline, even if this replacement itself burns first.
+                    match trigger {
+                        BurnTrigger::AfterAck => ctx.tx.put(
+                            "register-replaced",
+                            &seq_key(record.space, message.seq),
+                            &seq,
+                        )?,
+                        BurnTrigger::AtTime { at } => retire_by(ctx, seq, message, at)?,
+                        BurnTrigger::AfterDuration { after } => retire_by(
+                            ctx,
+                            seq,
+                            message,
+                            annotation.statement.delivered_at.saturating_add(after),
+                        )?,
+                        _ => return Err(Outcome::PolicyDenied.into()),
                     }
                 }
             }
@@ -1291,7 +1384,12 @@ pub(crate) fn prepare_quote(ctx: &mut Ctx<'_>, compose: &mut Compose) -> Result<
     crate::derivation::quote_consent(ctx, target, held.sender, &body)?;
     let policy = space::load(ctx.tx, compose.space)?;
     let (inherited, retention) = limits_of(ctx, &policy, &held)?;
-    let requested = compose.burn.as_ref().unwrap_or(&policy.policy.default_burn);
+    let default = crate::request_close::without_request(crate::space_management::default_burn(
+        ctx.tx,
+        &policy,
+        compose.thread,
+    )?);
+    let requested = compose.burn.as_ref().unwrap_or(&default);
     compose.burn = Some(rtk_retention::policy::tighten(requested, &inherited));
     compose.inherited = inherited.triggers;
     compose.retention = Some(rtk_retention::policy::tighten_retention(
@@ -1335,6 +1433,8 @@ pub(crate) fn prepare_reply(ctx: &mut Ctx<'_>, compose: &Compose) -> Result<u32>
     };
     if automatic {
         automatic_reply(ctx, &held, chain)?;
+    } else {
+        directed(ctx, target)?;
     }
     Ok(chain.depth.saturating_add(1))
 }
@@ -1408,6 +1508,8 @@ fn prepare_edit(ctx: &mut Ctx<'_>, original: MessageRef, automatic: Option<bool>
         let chain = chain_of(ctx.tx, held.reference())?;
         if automatic != Some(false) {
             automatic_reply(ctx, &held, chain)?;
+        } else {
+            directed(ctx, held.reference())?;
         }
         depth = depth.max(chain.depth.saturating_add(1));
     }
@@ -1429,6 +1531,18 @@ fn replies_automatically(ctx: &mut Ctx<'_>, author: PrincipalId) -> Result<bool>
             .is_none_or(|facts| facts.credential.statement.kind != Human))
 }
 
+pub(crate) const REPLY_REVIEW: &[u8] = b"controller-reply-review";
+
+fn directed(ctx: &Ctx<'_>, target: MessageRef) -> Result<()> {
+    if ctx.preview.is_some() {
+        return Ok(());
+    }
+    if ctx.tx.get::<MessageRef>(kind::SINGLETON, REPLY_REVIEW)? == Some(target) {
+        ctx.tx.delete(kind::SINGLETON, REPLY_REVIEW)?;
+    }
+    Ok(())
+}
+
 /// §6.7 rule 6 and §25 C1: automatic replies stop at the depth cap, and in a chain whose depth
 /// cannot be verified each sender gets a few in each thread and window. Past either the agent
 /// asks its controller. The count is kept in the transaction that queues the reply, so only a
@@ -1439,7 +1553,8 @@ fn automatic_reply(
     chain: rtk_wake::ReplyDepth,
 ) -> Result<()> {
     let limits = ctx.operational()?;
-    rtk_wake::check_auto_reply_depth(u64::from(chain.depth), None, limits.max_auto_reply_depth)?;
+    rtk_wake::check_auto_reply_depth(u64::from(chain.depth), None, limits.max_auto_reply_depth)
+        .map_err(|_| SdkError::ReplyStopped(target.reference()))?;
     if chain.verified {
         return Ok(());
     }
@@ -1451,13 +1566,22 @@ fn automatic_reply(
     let mut times: Vec<Timestamp> = ctx.tx.get(kind::AUTO_REPLY, &key)?.unwrap_or_default();
     times.retain(|at| ctx.now.saturating_since(*at) < budget.per);
     if times.len() as u64 >= budget.count {
-        return Err(rtk_wake::WakeError::ReplyDepthLimit.into());
+        return Err(SdkError::ReplyStopped(target.reference()));
+    }
+    if ctx.preview.is_some() {
+        return Ok(());
     }
     times.push(ctx.now);
     ctx.tx.put(kind::AUTO_REPLY, &key, &times)
 }
 
 impl Endpoint {
+    /// Latest automatic reply awaiting the local controller's direction (§6.7).
+    pub async fn reply_review(&self) -> Result<Option<MessageRef>> {
+        self.run(|ctx| ctx.tx.get(kind::SINGLETON, REPLY_REVIEW))
+            .await
+    }
+
     /// Configure this principal's consent manifest and operator allow-lists (§12.9, F3). A
     /// later manifest must narrow the previous one; loosening needs a controller statement.
     pub async fn configure_consent(
@@ -1666,6 +1790,18 @@ impl Endpoint {
             let (mut burn, retention) = limits_of(ctx, &record, &held)?;
             let header = &held.header.statement;
             burn.hide_until_floor = header.burn_class.hide_until_floor;
+            if crate::request_close::burns_with_request(header)
+                && crate::request_close::known(ctx.tx, target.space, header.subject_request())?
+            {
+                compose.request = Some(RequestHeader {
+                    request_id: header.subject_request(),
+                    parent: None,
+                    op_class: rtk_types::OpClass::Inform,
+                    effect_class: None,
+                    capability: None,
+                    effect_key: None,
+                });
+            }
             compose.inherit(burn);
             compose.retention = Some(retention);
             compose.audience = header.audience.clone();
@@ -1982,8 +2118,37 @@ impl Endpoint {
         status: ResultStatus,
         output: Vec<u8>,
     ) -> Result<OutboxId> {
-        self.run_changed(move |ctx| queue_result(ctx, space, thread, request, status, output, 0))
-            .await
+        self.run_changed(move |ctx| {
+            queue_result(
+                ctx,
+                space,
+                thread,
+                ResultPayload {
+                    request,
+                    status,
+                    output,
+                    possible_duplicates: 0,
+                },
+                None,
+                None,
+            )
+        })
+        .await
+    }
+
+    /// Complete the named generation, optionally replying to an independent message (§6.7).
+    pub async fn result_at(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        result: ResultPayload,
+        generation: Generation,
+        reply_to: Option<MessageRef>,
+    ) -> Result<OutboxId> {
+        self.run_changed(move |ctx| {
+            queue_result(ctx, space, thread, result, Some(generation), reply_to)
+        })
+        .await
     }
 
     /// The result a held request received, if any.
@@ -2014,10 +2179,20 @@ impl Endpoint {
             crate::safety::retire(ctx, space, &lifecycle)?;
             // Until somebody takes the request, an executor's refusal is what became of it.
             let open = record.claim.is_none() && record.result.is_none();
-            let declined = match open && record.requester == ctx.principal()? {
-                true => crate::client::denial(ctx.tx, record.message())?,
-                false => None,
-            };
+            let last_generation = record.last_generation(ctx.tx)?;
+            let mut outcome = lifecycle.outcome_at(ctx.now);
+            if open && outcome == Some(Outcome::DurablyQueued) {
+                if last_generation != Generation(0) {
+                    outcome = Some(Outcome::DeclinedByExecutor);
+                }
+                if record.requester == ctx.principal()? {
+                    // An exhaustion report can arrive ahead of the signed declines.
+                    // Only the ordered history establishes closure and authorizes erasure.
+                    outcome = crate::client::denial(ctx.tx, record.message())?
+                        .filter(|o| *o != Outcome::NoWillingExecutor)
+                        .or(outcome);
+                }
+            }
             Ok(Some(RequestSnapshot {
                 space: record.space,
                 message: record.message(),
@@ -2026,7 +2201,8 @@ impl Endpoint {
                 deadline: record.deadline,
                 state: lifecycle.state(),
                 accepted: lifecycle.accepted(),
-                outcome: declined.or(lifecycle.outcome_at(ctx.now)),
+                last_generation,
+                outcome,
                 result: record.result,
                 claim_expires_at: record.claim.map(|claim| claim.expires()),
                 claim: record
@@ -2112,6 +2288,7 @@ impl Endpoint {
             if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
                 return Err(Outcome::NotVisible.into());
             }
+            crate::withdrawal::require_named(ctx.tx, "register")?;
             let mut cursor = after.map(|seq| seq_key(space, seq));
             let mut refs = Vec::new();
             loop {
@@ -2146,19 +2323,15 @@ impl Endpoint {
     }
 
     /// Ask for approval of a typed operation (§6.9): the approver renders the operation from
-    /// its typed arguments and the resolved scope, never from prose.
+    /// its typed arguments and the resolved scope, never from prose. It goes to the parties of the
+    /// request and to whoever may approve it. `not-found` for a request this endpoint does not hold,
+    /// and `target-mismatch` for anything else than what that request asks.
     pub async fn request_approval(&self, request: ApprovalRequest) -> Result<OutboxId> {
-        self.send(Compose::new(
-            request.space,
-            request.thread,
-            Payload::ApprovalRequest(ApprovalRequestPayload {
-                op: request.op,
-                args: request.args,
-                scope: request.scope,
-                request_id: request.request,
-                request_generation: request.request_generation,
-            }),
-        ))
+        self.run_changed(move |ctx| {
+            let asked = request.payload();
+            let audience = crate::approval::asked_of(ctx, request.space, &asked)?;
+            queue_question(ctx, request.space, request.thread, asked, audience)
+        })
         .await
     }
 
@@ -2174,16 +2347,7 @@ impl Endpoint {
             if let Err(outcome) = crate::dispatch::retention_gate(ctx, held.message())? {
                 return Ok(Err(outcome));
             }
-            let args = crate::request::args(ctx.tx, space, request)?;
-            Ok(Ok(ApprovalRequest {
-                space,
-                thread: held.header.statement.thread,
-                request,
-                request_generation: crate::ceremony::REQUEST_GENERATION,
-                op: held.op.clone(),
-                args: args.to_vec(),
-                scope: crate::ceremony::operation_scope(&held.op, &args, held.message())?,
-            }))
+            held_question(ctx, &held).map(Ok)
         })
         .await?
         .map_err(SdkError::Outcome)
@@ -2193,6 +2357,8 @@ impl Endpoint {
     /// the exact operation, arguments and resolved scope. An operation whose registry entry
     /// requires a human decision gets `ceremony-required` with the proposal a conforming
     /// ceremony client completes (§20.1); see [`approve_with_ceremony`](Self::approve_with_ceremony).
+    /// The answer goes to whoever the question was put to, or without one as
+    /// [`request_approval`](Self::request_approval) does.
     pub async fn approve(
         &self,
         request: ApprovalRequest,
@@ -2200,21 +2366,30 @@ impl Endpoint {
         expiry: Timestamp,
     ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
+            let audience = crate::approval::answered_to(ctx, &request)?;
             if ctx.inner.registry.resolve(&request.op).ceremony_required {
                 // Proposed and kept; the machine path refuses (committed, so the proposal stays).
                 let value = human_approval(ctx, &request, decision, expiry)?;
-                return Ok(Err(crate::ceremony::require(
+                let refused = crate::ceremony::require(
                     ctx,
                     crate::ceremony::TypedDecision::HumanApproval(value),
                     expiry.saturating_since(ctx.now),
-                )?));
+                )?;
+                if let SdkError::CeremonyRequired(proposal) = &refused {
+                    ctx.tx.put(
+                        crate::approval::PROPOSED_AUDIENCE,
+                        proposal.as_bytes(),
+                        &audience,
+                    )?;
+                }
+                return Ok(Err(refused));
             }
             let approval = approval_statement(ctx, &request, decision, expiry)?;
             let signed = Signed::sign(approval, ctx.inner.keys().signing())?;
-            Ok(Ok(outbox::queue(
-                ctx,
-                Compose::new(request.space, request.thread, Payload::Approval(signed)),
-            )?))
+            let mut compose =
+                Compose::new(request.space, request.thread, Payload::Approval(signed));
+            compose.audience = audience;
+            Ok(Ok(outbox::queue(ctx, compose)?))
         })
         .await?
     }
@@ -2223,7 +2398,7 @@ impl Endpoint {
     /// the confirmation must sign the digest of exactly this library's rendering of the
     /// proposal, come from an active device of this principal on a separated channel (a CC-3
     /// shell gets `separation-required`), within the proposal's lifetime. The approval and the
-    /// ceremony evidence go to the space together, so the executor can check both.
+    /// ceremony evidence go out together, to the same members, so the executor can check both.
     pub async fn approve_with_ceremony(
         &self,
         proposal: rtk_types::ProposalId,
@@ -2316,6 +2491,11 @@ impl Endpoint {
                 &confirmation,
                 crate::ceremony::Separation::Required,
             )?;
+            // One proposed by a build that kept no audience has to be proposed again.
+            let audience: Audience = ctx
+                .tx
+                .get(crate::approval::PROPOSED_AUDIENCE, proposal.as_bytes())?
+                .ok_or(Outcome::NotFound)?;
             let approval = decision.approval;
             let space = approval.space_id;
             let thread = space::load(ctx.tx, space)?.main_thread;
@@ -2326,19 +2506,22 @@ impl Endpoint {
                 proposal: crate::ceremony::compact_approval(&pending)?,
                 confirmation,
             };
-            outbox::queue(
-                ctx,
-                Compose::new(
-                    space,
-                    thread,
-                    Payload::Control(ControlPayload::Domain {
-                        name: crate::approval::CEREMONY_CONTROL.into(),
-                        body: rtk_codec::to_vec(&evidence)?,
-                    }),
-                ),
-            )?;
-            let id = outbox::queue(ctx, Compose::new(space, thread, Payload::Approval(signed)))?;
+            let mut proof = Compose::new(
+                space,
+                thread,
+                Payload::Control(ControlPayload::Domain {
+                    name: crate::approval::CEREMONY_CONTROL.into(),
+                    body: rtk_codec::to_vec(&evidence)?,
+                }),
+            );
+            proof.audience = audience.clone();
+            outbox::queue(ctx, proof)?;
+            let mut answer = Compose::new(space, thread, Payload::Approval(signed));
+            answer.audience = audience;
+            let id = outbox::queue(ctx, answer)?;
             ctx.tx.delete(kind::PROPOSAL, proposal.as_bytes())?;
+            ctx.tx
+                .delete(crate::approval::PROPOSED_AUDIENCE, proposal.as_bytes())?;
             Ok(id)
         })
         .await
@@ -2911,9 +3094,11 @@ impl Endpoint {
                     thread.unwrap_or(record.main_thread),
                     Payload::DefectReport(report),
                 );
-                compose.wake_targets = owners.clone();
-                compose.wake_targets.remove(&ctx.principal()?);
-                if !compose.wake_targets.is_empty() {
+                // Defects have no request lease. Pick one stable owner other than
+                // the reporter, keeping the full role as the report's audience.
+                let me = ctx.principal()?;
+                if let Some(owner) = owners.iter().find(|owner| **owner != me) {
+                    compose.wake_targets.insert(*owner);
                     compose.wake = if recurring {
                         WakeLevel::Urgent
                     } else {
@@ -3033,8 +3218,18 @@ pub enum LocatorResolution {
     Space(SpaceId),
 }
 
+// Optional key maintenance must not prevent unrelated space creation or admission.
+fn locators_enabled(tx: &Tx<'_>) -> Result<bool> {
+    match crate::withdrawal::require_named(tx, "locator") {
+        Ok(()) => Ok(true),
+        Err(SdkError::Outcome(Outcome::CapabilityWithdrawn { .. })) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// Create and distribute a new locator key for a space; members keep every key it has had.
 fn new_locator_key(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<OutboxId> {
+    crate::withdrawal::require_named(ctx.tx, "locator")?;
     let body = new_locator_key_body(ctx, record.space)?;
     outbox::queue(
         ctx,
@@ -3061,11 +3256,17 @@ fn new_locator_key_body(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Zeroizing<V
 /// The locator key a space is created with (§6.12): its members receive it with their
 /// admission, so every member seals locators under one current key.
 pub(crate) fn initial_locator_key(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
-    new_locator_key_body(ctx, space).map(|_| ())
+    if locators_enabled(ctx.tx)? {
+        new_locator_key_body(ctx, space)?;
+    }
+    Ok(())
 }
 
 /// After an admission, send the current locator key again so the newcomer holds it (§6.12).
 pub(crate) fn redistribute_locator_key(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    if !locators_enabled(ctx.tx)? {
+        return Ok(());
+    }
     let Some((id, key)) = current_locator_key(ctx.tx, space)? else {
         return Ok(());
     };
@@ -3122,6 +3323,7 @@ fn seal_locator(
 }
 
 fn seal_locator_artifact(ctx: &mut Ctx<'_>, target: LocatorTarget) -> Result<Locator> {
+    crate::withdrawal::require_named(ctx.tx, "locator")?;
     let (id, key) = current_locator_key(ctx.tx, target.space)?
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
     let key = Zeroizing::new(crate::store::exact(&key, "locator key")?);
@@ -3146,9 +3348,9 @@ pub fn web_locator(text: &str, home_broker: &str) -> Result<String> {
     locator::web(&locator, &origin).map_err(|_| SdkError::Outcome(Outcome::Malformed))
 }
 
-fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<LocatorResolution> {
+pub(crate) fn open_locator(ctx: &Ctx<'_>, locator: &Locator) -> Result<LocatorTarget> {
+    crate::withdrawal::require_named(ctx.tx, "locator")?;
     let not_visible = || SdkError::Outcome(Outcome::NotVisible);
-    let locator = locator::parse(text).map_err(|_| not_visible())?;
     // Find the key by ID in any space this endpoint is a member of.
     let keys: Vec<(Vec<u8>, LocatorKeyId)> = ctx.tx.scan(kind::LOCATOR_KEY, &[])?;
     let (storage_key, _) = keys
@@ -3161,8 +3363,18 @@ fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<LocatorResolution> {
         .ok_or_else(not_visible)?;
     let key = Zeroizing::new(key.as_slice().try_into().map_err(|_| not_visible())?);
     let target = LocatorKey::from_sealed_control(locator.key_id, key)
-        .open(&locator)
+        .open(locator)
         .map_err(|_| not_visible())?;
+    if !storage_key.starts_with(target.space.as_bytes()) {
+        return Err(not_visible());
+    }
+    Ok(target)
+}
+
+fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<LocatorResolution> {
+    let not_visible = || SdkError::Outcome(Outcome::NotVisible);
+    let locator = locator::parse(text).map_err(|_| not_visible())?;
+    let target = open_locator(ctx, &locator)?;
     // A member who received the target: the space is held, and not left.
     let record = space::find(ctx.tx, target.space)?
         .filter(|record| record.state != space::SpaceState::Removed)
@@ -3181,7 +3393,24 @@ fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<LocatorResolution> {
         LocatorKind::Space => return Err(SdkError::Outcome(Outcome::TargetMismatch)),
         _ => {}
     }
-    let held = receive::message(ctx.tx, target.space, target.seq)?.ok_or_else(not_visible)?;
+    let Some(held) = receive::message(ctx.tx, target.space, target.seq)? else {
+        if target.kind == LocatorKind::Thread
+            && let Some(thread) = crate::derivation::shared_thread(
+                ctx,
+                MessageRef {
+                    space: target.space,
+                    seq: target.seq,
+                    header_digest: target.header_digest,
+                },
+            )?
+        {
+            return Ok(LocatorResolution::Thread {
+                space: target.space,
+                thread,
+            });
+        }
+        return Err(not_visible());
+    };
     // Header possession is not receipt of the target (§6.12). A burned body retains its
     // authenticated sender certificate; metadata-only burn notices never acquire one.
     if !(held.has_content()
@@ -3437,4 +3666,34 @@ pub(crate) fn queue_request(
     });
     let id = outbox::queue(ctx, compose)?;
     Ok((id, request_id))
+}
+
+pub(crate) fn held_question(
+    ctx: &Ctx<'_>,
+    held: &crate::request::RequestRecord,
+) -> Result<ApprovalRequest> {
+    let space = held.space;
+    let request = held.request_id();
+    let args = crate::request::args(ctx.tx, space, request)?;
+    Ok(ApprovalRequest {
+        question: None,
+        space,
+        thread: held.header.statement.thread,
+        request,
+        request_generation: crate::ceremony::REQUEST_GENERATION,
+        op: held.op.clone(),
+        args: args.to_vec(),
+        scope: crate::ceremony::operation_scope(&held.op, &args, held.message())?,
+    })
+}
+pub(crate) fn queue_question(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    thread: ThreadId,
+    asked: ApprovalRequestPayload,
+    audience: rtk_proto::Audience,
+) -> Result<OutboxId> {
+    let mut compose = Compose::new(space, thread, Payload::ApprovalRequest(asked));
+    compose.audience = audience;
+    outbox::queue(ctx, compose)
 }

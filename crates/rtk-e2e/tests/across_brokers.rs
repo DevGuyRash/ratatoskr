@@ -172,6 +172,14 @@ impl Org {
         let shown = self.reply(&["confirm", proposal]).await;
         let decision = shown["reason"].as_str().unwrap();
         assert!(decision.contains("of another organization"), "{decision}");
+        assert!(
+            decision.contains("Another organization's broker runs this space"),
+            "{decision}"
+        );
+        assert!(
+            decision.contains("membership, who writes and when"),
+            "{decision}"
+        );
         let (_, code) = decision.rsplit_once("Code: ").unwrap();
         let said = self.reply(&["confirm", proposal, "--code", code]).await;
         assert_eq!(said["outcome"], "durably-queued", "{said}");
@@ -182,7 +190,20 @@ impl Org {
         let ask = json!({ "space": space }).to_string();
         eventually("the space opens", || async {
             let reply = self.reply(&["space", "get", "--args", &ask]).await;
-            (reply["status"] == "completed").then_some(())
+            if reply["status"] != "completed" {
+                return None;
+            }
+            let label = reply["result"]["label_text"].as_str().unwrap();
+            assert!(
+                label.contains("Another organization's broker runs this space"),
+                "{label}"
+            );
+            assert!(label.contains("metadata for the entire space"), "{label}");
+            assert!(
+                label.contains("https://") && label.contains("/v1/operator-statement"),
+                "{label}"
+            );
+            Some(())
         })
         .await;
     }
@@ -351,6 +372,7 @@ async fn open_space(org: &Org) -> SpaceId {
         confidentiality: Confidentiality::Sealed,
         discoverability: Discoverability::Unlisted,
         required_capabilities: vec![],
+        required_proven: Vec::new(),
         retention: None,
         policy: Some(policy),
         profile: CryptoProfile::Standard,

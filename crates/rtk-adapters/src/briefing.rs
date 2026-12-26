@@ -418,6 +418,11 @@ impl Briefing {
     /// never dropped silently, and stays unread. The wakes go first: nothing else takes the room
     /// they need to be named.
     pub fn render(&self, limit: usize) -> Rendered {
+        self.render_with_more_notices(limit, 0)
+    }
+
+    /// Include notices beyond the endpoint's assembly limit in the section's omission count.
+    pub fn render_with_more_notices(&self, limit: usize, more_notices: usize) -> Rendered {
         // A long text leaves room for the ones after it.
         let share = limit / 5;
         let mut page = Page {
@@ -482,18 +487,18 @@ impl Briefing {
             .iter()
             .map(SecretHandleInfo::item)
             .collect();
-        for (title, items) in [
-            ("Open requests:\n", &self.open_requests),
-            ("Active notices:\n", &self.active_notices),
-            ("Followed registers:\n", &self.followed_registers),
-            ("Secret handles:\n", &secrets),
+        for (title, items, extra) in [
+            ("Open requests:\n", &self.open_requests, 0),
+            ("Active notices:\n", &self.active_notices, more_notices),
+            ("Followed registers:\n", &self.followed_registers, 0),
+            ("Secret handles:\n", &secrets, 0),
         ] {
             page.text.push_str(title);
             let omitted = items
                 .iter()
                 .filter(|item| !page.add(&item.render(share), 0))
                 .count();
-            page.count(omitted, "more, not shown for length");
+            page.count(omitted.saturating_add(extra), "more, not shown for length");
             if title.starts_with("Open requests") {
                 page.count(
                     self.unreadable_requests,

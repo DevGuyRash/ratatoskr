@@ -64,7 +64,10 @@ async fn answer(question: SecurityQuestion, context: &DispatchContext) -> Result
             SecurityAnswer::verification(endpoint.verification_answer(space).await.map_err(domain)?)
         }
         SecurityQuestion::Burn { message } => {
+            endpoint.message_trace(message).await.map_err(domain)?;
+            let missing = synchronize(&runtime, &[message.space]).await;
             SecurityAnswer::burn(endpoint.burn_consequences(message).await.map_err(domain)?)
+                .without(missing)
         }
         SecurityQuestion::Revocation { revocation } => {
             self::revocation(context, &runtime, revocation.into()).await?
@@ -92,14 +95,18 @@ async fn answer(question: SecurityQuestion, context: &DispatchContext) -> Result
                 .without(unplaced)
         }
         SecurityQuestion::Guarantee { space, guarantee } => {
-            guarantees(&runtime, space, guarantee).await?
+            let evidence = context.config.verified_evidence(&context.state_dir).await?;
+            guarantees(&runtime, space, guarantee, evidence.as_ref()).await?
         }
     })
 }
 
 /// Read the evidence journals of `spaces`, and name those that could not be read: effects of
 /// other executors there may be missing from an answer built on what is held here.
-async fn synchronize(runtime: &EndpointRuntime, spaces: &[rtk_types::SpaceId]) -> Vec<String> {
+pub(super) async fn synchronize(
+    runtime: &EndpointRuntime,
+    spaces: &[rtk_types::SpaceId],
+) -> Vec<String> {
     let deadline = tokio::time::Instant::now() + EVIDENCE_WAIT;
     let missing = |space: &rtk_types::SpaceId, why: Outcome| {
         format!(
@@ -134,11 +141,14 @@ async fn readers(runtime: &EndpointRuntime, space: rtk_types::SpaceId) -> Result
             error.outcome()
         ));
     }
-    let inventory = runtime
+    let mut inventory = runtime
         .endpoint()
         .space_inventories(space)
         .await
         .map_err(domain)?;
+    if let Err(error) = super::labels::room_links(runtime, space, &mut inventory.exported).await {
+        unknown.push(format!("current live links ({})", error.outcome()));
+    }
     unknown.extend(
         inventory
             .plaintext
@@ -238,23 +248,29 @@ fn public_card(card: rtk_proto::Card) -> Result<ux::PublicCard> {
         capabilities: card.capabilities.iter().map(ToString::to_string).collect(),
         accepts_introductions: availability.map(|declared| declared.accepts_introductions),
         wake_tier: availability
-            .map(|declared| kebab(&declared.wake_tier))
+            .and_then(|declared| declared.wake_tier)
+            .map(|tier| kebab(&tier))
             .transpose()?,
         join_mode: card.join_mode.map(|mode| kebab(&mode)).transpose()?,
         bridges: card
             .egress
-            .bridges
-            .iter()
-            .map(|bridge| {
-                Ok(format!(
-                    "{}, {}",
-                    kebab(&bridge.platform)?,
-                    kebab(&bridge.mode)?
-                ))
+            .as_ref()
+            .map(|egress| {
+                egress
+                    .bridges
+                    .iter()
+                    .map(|bridge| {
+                        Ok(format!(
+                            "{}, {}",
+                            kebab(&bridge.platform)?,
+                            kebab(&bridge.mode)?
+                        ))
+                    })
+                    .collect::<Result<Vec<_>>>()
             })
-            .collect::<Result<_>>()?,
-        webhooks: card.egress.webhooks,
-        notify_registrations: card.egress.notify_registrations,
+            .transpose()?,
+        webhooks: card.egress.as_ref().map(|e| e.webhooks),
+        notify_registrations: card.egress.as_ref().map(|e| e.notify_registrations),
         name: card.name,
         description: card.description,
         accepted_operations: card.accepted_operations,
@@ -296,29 +312,18 @@ async fn live_handles(
     space: rtk_types::SpaceId,
 ) -> (Vec<rtk_types::LinkId>, Vec<String>) {
     let mut handles = Vec::new();
-    let mut after = None;
     let read = async {
-        let client = runtime.sequencer().await?;
-        loop {
-            let page = client
-                .link_list(space, after, 256, "https://locator.invalid".into())
-                .await
-                .map_err(domain)?;
-            let Some(last) = page.last() else {
-                return Ok::<_, Error>(());
-            };
-            after = Some(last.declaration.link);
-            let now = runtime.endpoint().now();
-            handles.extend(
-                page.iter()
-                    .filter(|link| {
-                        link.declaration.level == rtk_types::LinkLevel::L0
-                            && link.declaration.expiry > now
-                            && link.state == rtk_links::machine::State::Live
-                    })
-                    .map(|link| link.declaration.link),
-            );
-        }
+        let live = runtime
+            .sequencer()
+            .await?
+            .link_inventory(space)
+            .await
+            .map_err(domain)?;
+        handles.extend(
+            live.into_iter()
+                .filter_map(|(id, link)| (link.level == rtk_types::LinkLevel::L0).then_some(id)),
+        );
+        Ok::<_, Error>(())
     }
     .await;
     let unknown = read
@@ -360,7 +365,13 @@ async fn link_panel(runtime: &EndpointRuntime, link: rtk_types::LinkId) -> Resul
         verb: kebab(&declaration.verb)?,
         retrieval_mode: kebab(&declaration.mode)?,
         expiry: declaration.expiry,
-        live: !observed.revoked && declaration.expiry > runtime.endpoint().now(),
+        live: runtime
+            .sequencer()
+            .await?
+            .link_inventory(declaration.space)
+            .await
+            .map_err(|_| Error::refused(Outcome::PolicyInputStale, "current link status unknown"))?
+            .contains_key(&link),
         uses_allowed: declaration.uses,
         redemptions: observed.redemptions,
         fetches: observed.fetches,
@@ -720,10 +731,26 @@ async fn revocation(
     runtime: &EndpointRuntime,
     id: rtk_proto::RevocationId,
 ) -> Result<SecurityAnswer> {
+    let (_, record) = diagnostics::committed_revocation(runtime, id).await?;
+    let observed = revocation_observations(context, runtime, &record).await?;
+    Ok(SecurityAnswer::revocation(observed.answer).without(observed.unknown))
+}
+
+pub(super) struct RevocationObservations {
+    pub answer: ux::RevocationAnswer,
+    pub unknown: Vec<String>,
+    pub disclosures: Vec<rtk_proto::LedgerId>,
+}
+
+pub(super) async fn revocation_observations(
+    context: &DispatchContext,
+    runtime: &EndpointRuntime,
+    record: &rtk_identity::RevocationRecord,
+) -> Result<RevocationObservations> {
     use rtk_proto::RevocationTarget;
     let endpoint = runtime.endpoint();
-    let (_, record) = diagnostics::committed_revocation(runtime, id).await?;
-    let effects = rtk_identity::revocation_effects(&record).map_err(domain)?;
+    let mut disclosures = Vec::new();
+    let effects = rtk_identity::revocation_effects(record).map_err(domain)?;
     let mut stopped: Vec<String> = [
         (effects.end_sessions, "its sessions"),
         (effects.fence_claims, "its claims"),
@@ -793,7 +820,7 @@ async fn revocation(
                 _ => BTreeSet::new(),
             };
             let mut readable = 0_usize;
-            let mut disclosed = 0_usize;
+
             for space in endpoint.spaces().await.map_err(domain)? {
                 let roster = endpoint
                     .space_inventories(space)
@@ -814,18 +841,20 @@ async fn revocation(
                         .map_err(domain)?;
                     let Some(last) = page.last() else { break };
                     after = Some(last.intent.statement.ledger_id);
-                    disclosed += page
-                        .iter()
-                        .filter(|entry| {
-                            devices.contains(&entry.intent.statement.actor)
-                                && entry.outcome.as_ref().is_none_or(|outcome| {
-                                    outcome.statement.status
-                                        != rtk_proto::OutcomeStatus::FailedDefinite
-                                })
-                        })
-                        .count();
+                    disclosures.extend(
+                        page.iter()
+                            .filter(|entry| {
+                                devices.contains(&entry.intent.statement.actor)
+                                    && entry.outcome.as_ref().is_none_or(|outcome| {
+                                        outcome.statement.status
+                                            != rtk_proto::OutcomeStatus::FailedDefinite
+                                    })
+                            })
+                            .map(|entry| entry.intent.statement.ledger_id),
+                    );
                 }
             }
+            let disclosed = disclosures.len();
             if readable > 0 {
                 escaped.push(format!(
                     "whatever it read in {readable} space{} it is still a member of here",
@@ -844,13 +873,16 @@ async fn revocation(
     let stops_at = effects
         .invalidate_tokens
         .then(|| record.sequenced_at.saturating_add(LONGEST_TOKEN));
-    Ok(SecurityAnswer::revocation(ux::RevocationAnswer {
-        stopped_now: stopped,
-        stops_at,
-        already_escaped: escaped,
-        rotate_at_source: rotate,
+    Ok(RevocationObservations {
+        answer: ux::RevocationAnswer {
+            stopped_now: stopped,
+            stops_at,
+            already_escaped: escaped,
+            rotate_at_source: rotate,
+        },
+        disclosures,
+        unknown,
     })
-    .without(unknown))
 }
 
 async fn recovery_loss(
@@ -890,6 +922,7 @@ async fn guarantees(
     runtime: &EndpointRuntime,
     space: rtk_types::SpaceId,
     selected: Option<String>,
+    evidence: Option<&rtk_labels::VerifiedManifest>,
 ) -> Result<SecurityAnswer> {
     use rtk_labels::guarantees::{Bounds, catalog, evaluate, lookup};
     let rtk_sdk::CheckedConditions { conditions, bounds } = runtime
@@ -898,17 +931,14 @@ async fn guarantees(
         .await
         .map_err(domain)?;
     let bounds = Bounds::violated(bounds);
-    let ids: Vec<&'static str> = match &selected {
-        Some(id) => vec![
-            lookup(id)
-                .ok_or_else(|| Error::refused(Outcome::NotFound, "guarantee"))?
-                .id,
-        ],
-        None => catalog().map(|entry| entry.id).collect(),
+    let entries = match &selected {
+        Some(id) => vec![lookup(id).ok_or_else(|| Error::refused(Outcome::NotFound, "guarantee"))?],
+        None => catalog().collect(),
     };
     let mut views = Vec::new();
-    for id in ids {
-        // No verified evidence manifest is consulted, so no assurance is claimed from one.
+    let withdrawn = runtime.endpoint().withdrawals().await.map_err(domain)?;
+    for entry in entries {
+        let id = entry.id;
         let view = evaluate(id, &bounds, &BTreeSet::new(), None).map_err(domain)?;
         let unmet = view
             .record
@@ -917,7 +947,23 @@ async fn guarantees(
             .filter(|condition| conditions.get(&condition.name) == Some(&false))
             .map(|condition| condition.id.clone())
             .collect();
-        views.push(evaluate(id, &bounds, &unmet, None).map_err(domain)?);
+        let mut view = evaluate(id, &bounds, &unmet, evidence).map_err(domain)?;
+        if let Some(statement) = withdrawn.iter().find(|w| {
+            entry
+                .capabilities
+                .contains(&w.statement.capability.as_str())
+        }) {
+            let outcome = Outcome::CapabilityWithdrawn {
+                id: statement.statement.capability.clone(),
+            };
+            view.assurance = None;
+            view.evidence_label = "unavailable".into();
+            view.unavailable = Some(rtk_labels::guarantees::UnavailableReason {
+                reason: outcome.to_string(),
+                outcome: Some(outcome),
+            });
+        }
+        views.push(view);
     }
     Ok(SecurityAnswer::guarantee(
         &views,

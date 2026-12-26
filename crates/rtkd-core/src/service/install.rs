@@ -338,6 +338,11 @@ impl SystemInstaller {
             }
         }
         put(executable(), binary, 0o755);
+        put(
+            Service::Endpoint.configured("release-history", "rce"),
+            super::release_history(channel)?,
+            0o644,
+        );
         let signers = channel.signers().map_err(|error| {
             Error::refused(rtk_types::HasOutcome::outcome(&error), "release signers")
         })?;
@@ -658,7 +663,15 @@ impl SystemInstaller {
         if old.is_none() {
             new.push((CUSTODIAN_USER.into(), custody_root()));
         }
+        #[cfg(target_os = "macos")]
+        for service in services.difference(known) {
+            manager::check_new_service(*service)?;
+        }
         for (user, state) in new {
+            #[cfg(target_os = "macos")]
+            if Path::new(RUNTIME).join(&user).try_exists()? {
+                return Err(Error::denied("service runtime directory already exists"));
+            }
             if manager::account_exists(root, &user)? {
                 return Err(Error::denied("system service account already exists"));
             }

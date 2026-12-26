@@ -212,6 +212,31 @@ pub fn custody_root() -> PathBuf {
     Path::new("/var/lib").join(CUSTODIAN_USER)
 }
 
+/// Only public trust history leaves the installer's private directory. The same installation
+/// supplies every service, including bridges, and replaces this file with the executable.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn release_history(channel: &rtk_kt::ReleaseChannel) -> Result<Vec<u8>> {
+    let history = channel
+        .history()
+        .map_err(|e| Error::refused(rtk_types::HasOutcome::outcome(&e), "release history"))?;
+    rtk_codec::to_vec(&history).map_err(|_| Error::malformed("release history"))
+}
+
+pub(crate) fn monitor_channel(state: &Path) -> Result<Option<rtk_kt::channel::MonitorChannel>> {
+    use rtk_kt::channel::MonitorChannel;
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    if Service::of_state(state).is_some() || Service::of_state(&state.canonicalize()?).is_some() {
+        return configuration(Service::Endpoint, "release-history")?
+            .map(|bytes| {
+                let history = rtk_codec::from_slice(&bytes)
+                    .map_err(|_| Error::malformed("installed release history"))?;
+                Ok(MonitorChannel::System(std::sync::Arc::new(history)))
+            })
+            .transpose();
+    }
+    Ok(Some(MonitorChannel::Database(state.join("release.db"))))
+}
+
 /// What the administrator pinned for the custodian of `service` to check a named key with (§7.6,
 /// §17.5): the root of its org, from the broker's connection, and the log, each as the installer
 /// put it there. `None` where the installation was given no such connection. One that runs its own

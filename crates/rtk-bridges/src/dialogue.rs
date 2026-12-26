@@ -97,6 +97,12 @@ pub enum Dialogue {
         registration: RegistrationId,
         proposal: ProposalId,
     },
+    /// Bridge to the space: the platform accepted content or just a placeholder (§21.1).
+    Mirrored {
+        registration: RegistrationId,
+        message: MessageRef,
+        placeholder: bool,
+    },
     /// Bridge to everyone: what became of its copy of a burned message. The last one about a message
     /// counts.
     CopyBurned {
@@ -120,6 +126,16 @@ pub async fn send(
     space: rtk_types::SpaceId,
     dialogue: &Dialogue,
 ) -> Result<MessageRef> {
+    let outbox = queue(endpoint, space, dialogue).await?;
+    client.wait_accepted(outbox, WAIT).await.map_err(mapped)?;
+    endpoint.sent_ref(outbox).await.map_err(mapped)
+}
+
+pub(crate) async fn queue(
+    endpoint: &Endpoint,
+    space: SpaceId,
+    dialogue: &Dialogue,
+) -> Result<rtk_sdk::OutboxId> {
     let info = endpoint.space_info(space).await.map_err(mapped)?;
     let mut compose = Compose::new(
         space,
@@ -130,9 +146,7 @@ pub async fn send(
         }),
     );
     compose.wake = WakeLevel::None;
-    let outbox = endpoint.send(compose).await.map_err(mapped)?;
-    client.wait_accepted(outbox, WAIT).await.map_err(mapped)?;
-    endpoint.sent_ref(outbox).await.map_err(mapped)
+    endpoint.send(compose).await.map_err(mapped)
 }
 
 /// What this endpoint holds of the dialogue in `space` after `after`: the message, its sender and
@@ -223,6 +237,7 @@ impl Dialogue {
             | Self::PairDeclined { registration, .. }
             | Self::PairJoined { registration, .. }
             | Self::OperationTaken { registration, .. }
+            | Self::Mirrored { registration, .. }
             | Self::CopyBurned { registration, .. } => *registration,
         }
     }

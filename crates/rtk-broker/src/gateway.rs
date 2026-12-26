@@ -10,8 +10,8 @@ use rtk_links::{
     queue::{PostResult, Standing},
     serving::BrokerSigner,
 };
-use rtk_proto::{Frame, Refused, Scope, Signed, Statement};
-use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore, StateTable};
+use rtk_proto::{Frame, Refused, Signed, Statement};
+use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
 use rtk_types::{HasOutcome, Outcome, SpaceId};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock, Weak};
@@ -313,25 +313,6 @@ where
         ),
     })
 }
-pub(crate) async fn roster<P, J>(
-    shared: &Shared<P, J>,
-    space: SpaceId,
-) -> BrokerResult<crate::wire::Roster>
-where
-    P: PrimaryStore + JournalApplier + Clone + 'static,
-    J: JournalStore + Clone + 'static,
-{
-    let mut tx = shared
-        .journals
-        .primary
-        .begin_apply(JournalKind::Authority, Scope::Space(space), None)
-        .await?;
-    let bytes = tx
-        .get_sequenced(StateTable::Registers, crate::space::roster_key())
-        .await?
-        .ok_or_else(BrokerError::not_found)?;
-    crate::wire::decode(&bytes)
-}
 async fn facts<P, J>(
     shared: &Shared<P, J>,
     d: &rtk_links::machine::Declaration,
@@ -352,9 +333,14 @@ where
 {
     fn handle(&self, request: ServiceRequest) -> crate::Pending<'_, Vec<Frame>> {
         Box::pin(async move {
-            let release = tokio::time::Instant::now() + std::time::Duration::from_millis(25);
-            let result = self.process(&request).await;
-            tokio::time::sleep_until(release).await;
+            let operation = self.process(&request);
+            let result = match request.frame.op.as_str() {
+                READ | INSPECT => crate::links::lookup_frame(operation, Outcome::NotFound).await,
+                POST | STANDING => {
+                    crate::links::lookup_frame(operation, Outcome::TargetUnavailable).await
+                }
+                _ => operation.await,
+            };
             match result {
                 Ok(frame) => vec![frame],
                 Err(error) => Frame::wrap(

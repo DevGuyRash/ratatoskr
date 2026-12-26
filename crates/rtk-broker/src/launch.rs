@@ -84,7 +84,7 @@ pub fn operator_statement(config: &OperatorConfig) -> OperatorStatement {
         at_rest_encryption: config.at_rest_encryption.clone(),
         backup_retention_ms: config
             .backup_retention_days
-            .map(|days| days.saturating_mul(86_400_000)),
+            .and_then(|days| days.checked_mul(86_400_000)),
         legal_demand_policy: config.legal_demand_policy.clone(),
         transparency_report_cadence: config.transparency_report_cadence.clone(),
         gateway_configs: config.gateway_configs.clone(),
@@ -721,6 +721,7 @@ where
     .embedded(config.state.embedded)
     .postgres(postgres)
     .enrollment(enrollment)
+    .suppressed_cards(config.suppressed_cards.clone())
     .moderators(config.operator.moderators.iter().copied());
     let broker = match metadata {
         Some(extension) => broker.metadata_extension(extension),
@@ -808,7 +809,20 @@ where
         Some(path) => broker.journal_witnessing(witnessing(&config.state_path(path))?),
         None => broker,
     };
+    let trace = if rtk_env::JsonLinesSink::requested() {
+        let sink = rtk_env::JsonLinesSink::create_run(
+            &config.state.dir.join("broker-decisions.jsonl"),
+            |path| rtk_crypto::private_fs::create(path),
+        )
+        .map_err(|error| BrokerError::Config(format!("decision trace: {error}")))?;
+        Some(Arc::new(sink))
+    } else {
+        None
+    };
     let broker = broker.start().await?;
+    if let Some(trace) = trace {
+        broker.trace_decisions(trace);
+    }
     let bootstrap = async {
         if !entries.is_empty() && !broker.restore_report().kt_complete {
             // A fail-closed broker still serves cursor reads (§19 step 3).

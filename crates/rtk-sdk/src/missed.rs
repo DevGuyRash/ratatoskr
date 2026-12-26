@@ -125,45 +125,6 @@ fn gaps(tx: &Tx<'_>, space: SpaceId) -> Result<Gaps> {
         .collect()
 }
 
-/// The released endpoint kept positions, but no state from before them. Agreement
-/// recorded by that version cannot stand in for the missing content. A fresh
-/// admission is the only way to reconstruct such a cut.
-pub(crate) fn upgrade(tx: &Tx<'_>, now: Timestamp) -> Result<()> {
-    #[derive(Serialize, Deserialize)]
-    struct PreviousGap {
-        epoch: u64,
-        agreed: bool,
-    }
-    #[derive(Serialize, Deserialize)]
-    struct Previous {
-        missed: BTreeMap<Seq, PreviousGap>,
-        rest: Option<(Seq, PreviousGap)>,
-        asked: u32,
-        asked_at: Option<Timestamp>,
-    }
-    const PREVIOUS: &str = "newcomer-gaps";
-    for (key, old) in tx.scan::<Previous>(PREVIOUS, &[])? {
-        let space = SpaceId::from_bytes(crate::store::exact(&key, "space of missed controls")?);
-        for (seq, gap) in old.missed.into_iter().chain(old.rest) {
-            let missed = Gap {
-                epoch: gap.epoch,
-                sender: None,
-                takes_away: true,
-                hole: true,
-                received: false,
-                since: now,
-                overtaken: true,
-            };
-            tx.put(MISSED, &seq_key(space, seq), &missed)?;
-            if hole(tx, space)?.is_none() {
-                tx.put(HOLE, &key, &seq)?;
-            }
-        }
-        tx.delete(PREVIOUS, &key)?;
-    }
-    Ok(())
-}
-
 /// The first hole of `space`: while there is one this device may be behind the members, its state is
 /// `unchecked` (§7.7) and its agents start nothing.
 pub(crate) fn hole(tx: &Tx<'_>, space: SpaceId) -> Result<Option<Seq>> {
@@ -174,16 +135,17 @@ pub(crate) fn hole(tx: &Tx<'_>, space: SpaceId) -> Result<Option<Seq>> {
 pub(crate) fn any(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
     tx.any_with_prefix(MISSED, space.as_bytes())
 }
-/// Whether `principal` may have taken back in `space` what it gave there itself (an approval, its
-/// consent to derivatives, the reach of its request) without this device having read it.
+/// Whether `principal` may have taken back in `space` what it gave there itself at `given` (an
+/// approval, its consent to derivatives, the reach of its request) without this device having read it.
 pub(crate) fn may_have_taken_back(
     tx: &Tx<'_>,
     space: SpaceId,
     principal: PrincipalId,
+    given: Seq,
 ) -> Result<bool> {
-    Ok(gaps(tx, space)?
-        .values()
-        .any(|gap| gap.takes_away && gap.sender.is_none_or(|sender| sender == principal)))
+    Ok(gaps(tx, space)?.iter().any(|(seq, gap)| {
+        *seq > given && gap.takes_away && gap.sender.is_none_or(|sender| sender == principal)
+    }))
 }
 
 /// Refuse a commit of this device that rests on a right while it may have lost that right without

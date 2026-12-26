@@ -44,7 +44,7 @@ projection = [
 
 [[operations]]
 name = "delete"
-effect = "E3"
+effect = "E2"
 class = "MRA-3"
 safe_idempotent = false
 params = [

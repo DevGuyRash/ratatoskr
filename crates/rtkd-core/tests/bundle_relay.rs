@@ -311,3 +311,204 @@ async fn a_courier_can_change_nothing_in_a_relayed_send() {
     drop((a, alice, bob, members, dirs));
     broker.shutdown().await;
 }
+
+/// The public import response distinguishes buffered text from refusals
+/// and carries a manifest warning even if every individual item succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn import_reports_the_missing_position_and_stale_text_history() {
+    let fixture = governance::Fixture::with_members(2).await;
+    let space = fixture.space;
+    let (alice, bob) = (&fixture.members[0], &fixture.members[1]);
+    let reader = api::Api::start(fixture.dirs[1].path(), bob.clone()).await;
+    let sender = alice.endpoint();
+    let thread = sender.space_info(space).await.unwrap().main_thread;
+    let a = alice.sequencer().await.unwrap();
+    let b = bob.sequencer().await.unwrap();
+    b.stop().await.unwrap();
+    let before = bob.endpoint().space_info(space).await.unwrap().cursor;
+    let mut messages = Vec::new();
+    for text in ["first", "second", "third"] {
+        let id = sender.send_text(space, thread, text.into()).await.unwrap();
+        a.wait_accepted(id, governance::WAIT).await.unwrap();
+        messages.push(sender.sent_ref(id).await.unwrap());
+    }
+    assert_eq!(messages[0].seq.0, before.0 + 1);
+    let file = sender
+        .export_bundle_with_options(space, before, rtk_proto::MAX_BUNDLE_LEN, 100, false)
+        .await
+        .unwrap()
+        .remove(0);
+    let source = UnverifiedBundle::decode(&file)
+        .unwrap()
+        .verify(&sender.device_key())
+        .unwrap();
+    let seal = |items, stamp| {
+        rtk_proto::Bundle::seal(
+            &fixture.devices[0],
+            sender.device(),
+            space,
+            stamp,
+            1,
+            1,
+            items,
+        )
+        .unwrap()
+        .encode()
+        .unwrap()
+    };
+    let mut stamp = source.manifest().stamp;
+    let tail = seal(source.items()[1..].to_vec(), stamp);
+    let waiting = import(&reader, 81, &tail).await;
+    assert_eq!(
+        (waiting.accepted, waiting.history, waiting.rejected),
+        (0, 0, 0)
+    );
+    assert_eq!(
+        waiting.waiting,
+        [BundleWait {
+            space,
+            position: messages[0].seq,
+            count: 2
+        }]
+    );
+    assert!(bob.endpoint().body(messages[2]).await.is_err());
+
+    stamp.policy_generation = rtk_types::Generation(0);
+    let stale = seal(vec![source.items()[0].clone()], stamp);
+    let result = import(&reader, 82, &stale).await;
+    assert_eq!(
+        (result.accepted, result.history, result.rejected),
+        (0, 1, 0)
+    );
+    assert!(result.waiting.is_empty());
+    assert!(result.outcomes.contains(&Outcome::BundleStale));
+    assert_eq!(
+        bob.endpoint()
+            .inbox_entry(messages[0])
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        rtk_sdk::InboxState::HistoryOnly
+    );
+    assert!(bob.endpoint().body(messages[2]).await.is_ok());
+    reader.close().await;
+    drop((a, b));
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn qr_export_reuses_transfer_slots_across_a_long_conversation() {
+    let fixture = governance::Fixture::with_members(2).await;
+    let space = fixture.space;
+    let alice = &fixture.members[0];
+    let api = api::Api::start(fixture.dirs[0].path(), alice.clone()).await;
+    let sender = alice.endpoint();
+    let info = sender.space_info(space).await.unwrap();
+    let a = alice.sequencer().await.unwrap();
+    let bob = &fixture.members[1];
+    bob.sequencer().await.unwrap().stop().await.unwrap();
+    let mut receiver = rtk_sdk::QrReceiver::new(bob.endpoint().clone());
+    let mut messages = Vec::new();
+    // The text alone needs more than 256 symbols at 1024 bytes each.
+    for i in 0..17 {
+        let id = sender
+            .send_text(
+                space,
+                info.main_thread,
+                format!("{i} {}", "word ".repeat(3200)),
+            )
+            .await
+            .unwrap();
+        a.wait_accepted(id, governance::WAIT).await.unwrap();
+        messages.push(sender.sent_ref(id).await.unwrap());
+    }
+    let last = sender
+        .send_text(space, info.main_thread, "end".into())
+        .await
+        .unwrap();
+    let end = a.wait_accepted(last, governance::WAIT).await.unwrap();
+    messages.push(sender.sent_ref(last).await.unwrap());
+    assert_eq!(
+        bob.endpoint().space_info(space).await.unwrap().cursor,
+        info.cursor
+    );
+    let mut request = BundleExportRequest {
+        spaces: vec![space],
+        after: Some(info.cursor),
+        include_outbox: false,
+        qr: true,
+        qr_sequence: 0,
+    };
+    let mut count = 0;
+    loop {
+        let parts = api::completed(api.call::<ops::BundleExport>(&request).await);
+        if parts.is_empty() {
+            break;
+        }
+        assert!(parts.len() <= 256);
+        if request.qr_sequence == 0 {
+            // The first sequence fits once, but not twice. A failed attempt
+            // must leave the spare slots free and the first page intact.
+            assert!(parts.len() > 128 && parts.len() < 256);
+            assert!(matches!(
+                api.call::<ops::BundleExport>(&request).await.reply,
+                Reply::Reported {
+                    outcome: Outcome::Overloaded,
+                    ..
+                }
+            ));
+            let probe = TransferId([43; 16]);
+            api::completed(
+                api.call::<ops::BlobWrite>(&BlobWriteRequest {
+                    upload: probe,
+                    offset: 0,
+                    data: vec![1],
+                    complete: true,
+                })
+                .await,
+            );
+            api::completed(
+                api.call::<ops::BlobRemove>(&BlobRequest { upload: probe })
+                    .await,
+            );
+        }
+        count += parts.len();
+        let total = parts.len();
+        for (index, part) in parts.into_iter().enumerate() {
+            let chunk = api::completed(
+                api.call::<ops::BlobRead>(&BlobReadRequest {
+                    upload: part.upload,
+                    offset: 0,
+                    length: u32::try_from(part.size).unwrap(),
+                })
+                .await,
+            );
+            assert!(chunk.complete);
+            assert_eq!(
+                receiver.scan(&chunk.data).await.unwrap().is_some(),
+                index + 1 == total
+            );
+            api::completed(
+                api.call::<ops::BlobRemove>(&BlobRequest {
+                    upload: part.upload,
+                })
+                .await,
+            );
+        }
+        request.qr_sequence += 1;
+        assert!(request.qr_sequence <= 18);
+    }
+    assert!(count > 256 && request.qr_sequence >= 2);
+    assert_eq!(bob.endpoint().space_info(space).await.unwrap().cursor, end);
+    for message in messages {
+        bob.endpoint().body(message).await.unwrap();
+    }
+    drop(receiver);
+    request.after = Some(rtk_types::Seq(end.0 - 1));
+    request.qr_sequence = 0;
+    assert!(!api::completed(api.call::<ops::BundleExport>(&request).await).is_empty());
+    api.close().await;
+    drop(a);
+    fixture.close().await;
+}

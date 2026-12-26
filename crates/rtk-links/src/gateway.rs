@@ -158,6 +158,7 @@ impl GatewayStore {
                 expiry: d.expiry,
                 ip: request.ip,
             };
+            begin_effect();
             let permit = authorize(claim.clone(), deposit).await?;
             let key = self.broker_key;
             // The broker says that the link was redeemed. An answer that does not prove it is no
@@ -209,6 +210,7 @@ impl GatewayStore {
             }
             self.authenticate(&request)?;
             self.row.check(&facts.await?, clock.now())?;
+            begin_effect();
             let read = prepare_read().await?;
             if read.link != request.link
                 || read.space != self.row.declaration().space

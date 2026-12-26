@@ -36,6 +36,18 @@ For a local installation without a running daemon, pass the same `--state-dir` t
 
 `rtk device alerts` lists what key transparency shows under your principal that this device did not add. If you added an entry yourself, name its `id` in `rtk device accept-alerts --args '{"alerts":["…"]}'` and confirm the proposal from a separated device. A device you link from this one raises no alert here. It also lists a first recovery code in your identity journal that was not made on this device, says when it was recorded, whether others accept it and what you can do; until you accept it, every `rtk` command reminds you. It counts already, so you can link your first separated device while it stands, and then accept it there. `rtkd device check-code --key KEY` on a computer of your own says whether the code on your paper is the one it names. `rtk daemon status` keeps saying which code was accepted, when and on which device. If that was not you, somebody else decides for your identity: ask whoever runs your organization to issue it anew.
 
+## Asking for approval
+
+For a request this endpoint holds, run `rtk --json approval status --args '{"space":"…","request":"…"}'`. Inspect the operation and the recipients in `reply.result.ask.audience` before sharing the arguments. A principals list is explicit. For thread subscribers the list shows the current space roster, and membership can change before delivery. The approvers are candidates under the current policy. They can include people outside the original request. Check the threshold and whether a ceremony is required.
+
+Pass the complete `reply.result.ask` object to `rtk approval ask --args @ask.json`. The endpoint takes the operation, arguments and scope from the original request. On `cas-conflict` inspect a fresh preview. On `durably-queued` do not repeat the send. Poll the same `approval status` command for sequenced question references and signed answers. These match the request and current policy, so repeated questions about the same operation can share an answer. Revoked answers disappear. Check expiry. Even a signed agreement can lack ceremony evidence or have been spent. The executor checks authority and the threshold at commit. Use `rtk request get` for the result of the work.
+
+For a human decision, find the question with `rtk approval list`, then run `rtk approval propose --args '{"message":MESSAGE}'` to agree or `rtk approval reject --args '{"message":MESSAGE}'` to refuse. Check the decision and typed arguments and [confirm the proposal on a separate device](#confirming-a-decision). The older `rtk approve` checks a proposal and reports that a ceremony is required. Where no ceremony is required, inspect the approval-request message in the inbox and use `rtk approval decide --args '{"message":MESSAGE,"decision":"reject"}'` or choose `"approve"`. This signs and queues the decision immediately.
+
+An administrator can run `rtk space policy-set-threshold --args '{"space":"…","if_generation":1,"threshold":2}'` using the current policy generation from `rtk space get SPACE`. Choose a positive count of distinct principals. Check that enough members can actually decide, especially where only people can sign.
+
+The local operations are `approval.status`, `approval.ask`, `approval.list`, `approval.propose`, `approval.reject`, `approval.decide` and `space.policy.set_threshold`. MCP uses the same arguments and replaces dots with underscores.
+
 ## Reporting defects
 
 `rtk defect report --args @report.json` sends `target`, `steps`, `observed`, `expected` and `severity` to the owner role of `space`, whoever holds it. To have recurring errors fingerprinted, add the shipped watcher with `rtk --state-dir DIR ext provision --template error-watcher`, restart the daemon, and install it in a space with `rtk ext install`. `rtk ext provision --module FILE --manifest FILE` adds a module of your own, and with `--broker-policy FILE` makes it the header policy of this machine's broker.
@@ -107,9 +119,9 @@ rtk adapter hooks install claude-code   # or codex; also: inspect, remove
 
 Every other session is left alone. Codex runs the hooks only after you review them with `/hooks`.
 
-## Finding a space
+## Finding a space or principal
 
-Run `rtk directory search --args '{"query":"project","page":{"limit":10}}'` to search published space cards. Unlisted spaces require the exact space ID. The CLI prints the host visibility warning before the first direct fetch. A configured oblivious relay keeps the request on the relayed path.
+Run `rtk directory search --args '{"query":"project","page":{"limit":10}}'` to search published space and principal cards. Unlisted spaces require the exact space ID. The CLI prints the host visibility warning before the first direct fetch. A configured oblivious relay keeps the request on the relayed path.
 
 A card of somebody you never met is checked against its owner's current key-transparency entry. One that cannot be checked is left out, and the command says how many were.
 
@@ -118,13 +130,17 @@ A card of somebody you never met is checked against its owner's current key-tran
 Nothing is in the directory until you put it there. A name given to `rtk up` or `rtk enroll` stays on your device.
 
 ```sh
-rtk directory list --args '{"card":{"name":"Ada","description":"Reviews Rust","wake_tier":"D","accepts_introductions":true}}'
+rtk directory list --args '{"card":{"name":"Ada","description":"Reviews Rust","wake_tier":"D","declared_enforcement":"X1","declared_reach":"R3","accepts_introductions":true}}'
 rtk directory edit --args '{"card":{"description":"Reviews Rust and Go"}}'
 rtk directory card
 rtk directory unlist
 ```
 
-`directory card` shows who can find you and the card exactly as the public sees it. The declared availability (`wake_tier` and `accepts_introductions`) changes at most once an hour; a refused change says how long to wait. The daemon's owner lists its agents by naming one in `principal`. An agent cannot list itself.
+Omit a field to keep its current value. To withdraw one declaration and keep the listing, run `rtk directory edit --args '{"card":{"declared_reach":null}}'`. The same applies to `declared_enforcement`, `wake_tier` and `declared_disclosure`. Withdrawing the disclosure removes the label, history and egress summary together. The hourly limit on class changes applies to withdrawals too.
+
+Search shows the name, principal ID and three independent declarations. In this example D means activation, X1 covers mediated tools only and R3 means a local member endpoint. A signature authenticates the publisher. It does not establish that the agent is running or that its confinement works. A missing class is unknown. A controller can also publish `"declared_disclosure":{"label":"transparent","history":"transparent since creation","bridges":[{"platform":"chat","mode":"mirror"}],"webhooks":1,"notify_registrations":0}` inside `card`. This describes the principal's declared policy. It never aggregates private spaces.
+
+`directory card` shows your listing policy and card even if the operator suppresses it. The three classes and introduction policy change at most once an hour. A refused change says how long to wait. The daemon's owner lists its agents by naming one in `principal`. An agent cannot list itself.
 
 Add `space` to list, edit or unlist a space instead. That takes the `list` right and nothing more. The space's name, label, history line and egress summary follow from the space, so only the other fields can be written. Listed by an administrator, a space that so far only took invitations takes join requests as well, unless its policy says otherwise; a holder of `list` alone leaves that as it is.
 
@@ -213,14 +229,30 @@ A message can no longer be reported once the reporter's copy has burned. `rtk re
 - **A member's own signatures conflict.** The others go on in a new space without it. One of them runs the step `propose`, confirms the proposal and hands each other member their text. Each runs `answer` with it, confirms, runs `answer` again and hands the answer back. The proposer runs `complete` with all answers and hands out the welcome texts, and each member runs `join`. Nothing can be sent in the stopped space, so carry the texts over another channel. They hold no key and no message content. An answer is good for an hour; `answer` makes a new one. Only messages from before the fork can carry over (`carry`). Whoever proposes owns the new space, and its settings start from the template: the decision names the owner and anybody who is left out.
 - **The broker's own signatures conflict.** The space needs a new sequencer first, and `propose` answers `fenced`.
 - **The evidence names nobody.** One member's false statement can stop a space without proving who lied, and so can what a broker withheld or damaged. So can a change its author had no right to make: whether they had it is known only from what the broker delivered. `disputed_with` says whose statement or act this device disagreed with, which proves nothing against them. Compare over another channel what the others see, then go on the same way, with everybody who goes on named in `members`. Members can stop at different positions: if somebody's `answer` is `policy-denied`, let them propose. A member whose own copy was not stopped can answer, too. Only a device that found the transparency log itself in conflict can't: it admits nobody anywhere until its trust is set up again.
+- **This device missed a change of the space** (`missing-control`, or `agents_held` in `rtk space get`). It may have been an emergency stop, so its agents start nothing there. It asks the other members for a copy by itself, and if none can be had it asks somebody who may invite to let it in again. Nobody's word ends it, nor does time. If everybody who may invite missed the same change, or nobody else is left, go on in a new space: one of you runs `propose` with everybody who goes on named in `members`. The old space does not have to be stopped for that. An emergency stop does not carry over, so raise it again if it still has to hold.
 - **The broker lost part of its record.** This device sends nothing in the space the loss is in, and starts no work with outside effects in any space. Messages in other spaces go on, unless the loss is in the broker's record of this device itself: then nothing is sent anywhere. That ends when the broker has its record again, or when a person confirms the step `acknowledge-regression`, for the space or, without `space`, for the broker's record of this device. The space the loss is in stays held even then, because the broker would give a new message a position this device already holds. Go on with its members in a new space.
 - **A request is `outcome-unknown: evidence-gap`.** It is never run again. `acknowledge-evidence-gap` records that a person knows, as `acknowledge-contradiction` does for a stopped space.
 
 ## Offline bundles
 
-Use `rtk bundle export --space "$space" --output-dir trip` to write the signed bundle files in transport order. The directory must be new. The client creates it privately and writes numbered files beginning with `000001.rtk`. Use `--after N` to start after a sequence number, `--include-outbox` to include prepared offline sends, or `--qr` to write encoded QR parts. The files contain ciphertext and visible transport metadata. Keep them private.
+Use `rtk bundle export --space "$space" --output-dir trip` to write the signed bundle files in transport order. The directory must be new. The client creates it privately and writes numbered files beginning with `000001.rtk`. Use `--after N` to start after a sequence number, `--include-outbox` to include prepared offline sends, or `--qr` to write printable SVGs beside the numbered binary parts. Imported messages remain readable under the usual freshness and retention rules. They never wake an agent. The files contain ciphertext and visible transport metadata. Keep them private.
 
-Run `rtk bundle import --file trip/*.rtk` on the receiving endpoint. It verifies the manifest, reports each refusal and resumes from durable progress on a repeated import. A connected endpoint can carry the original device's signed sends to its sequencer. An offline importer can retry those items after reconnecting. A legacy outbound item without a signature covering the entire send is refused. The original `--args` interface still accepts staged transfer IDs for import and returns them for export without `--output-dir`.
+For a newcomer, export on the device that admitted them after they answered the invitation and the sequencer accepted the Add. Omit `--after` or choose a position before the Add. The export includes the outstanding encrypted Welcome before the messages that depend on it. No separate invitation file is needed.
+
+Run `rtk bundle export --space "$space" --qr` to print numbered codes directly in a wide Unicode terminal with ANSI colors. If lines wrap, reduce the font size or use `--output-dir trip` and print the SVGs with their white borders intact. Both forms work without extra software. The CLI releases each sequence before fetching the next. With `--json` and no output directory, the command returns staged transfers for one sequence. Use `--args` to set `qr_sequence` starting at zero, read and remove the transfers, then increment it until the list is empty.
+
+Each QR sequence carries one signed bundle. For example, `sequence-000001-part-001-of-003.svg` starts the first sequence of three parts. The terminal shows the same name above each code. Save each scan with that name and the extension `.txt`, keeping the `RTK1:` prefix in the text. Import one complete sequence at a time (up to 256 parts) in sequence order. For two sequences run
+
+```sh
+rtk bundle import --file scans/sequence-000001-part-*.txt
+rtk bundle import --file scans/sequence-000002-part-*.txt
+```
+
+For binary QR parts use the same patterns with `.rtk` in the export directory. The CLI does not operate a camera.
+
+The import report separates accepted, history and rejected items. A `bundle-stale` or `offline-stale` warning applies to the file even when no individual message failed. Each `waiting` entry gives the space, first missing sequence position and number of items kept behind it at import. A repeated file reports the original disposition of retained items. Supply the missing prefix or reconnect for erasure evidence. If any items were rejected with `dependency-missing` because the receiver could not keep them, import that file again after filling the gap.
+
+For ordinary bundle files run `rtk bundle import --file trip/*.rtk` on the receiving endpoint. It verifies the manifest, reports each refusal and resumes from durable progress on a repeated import. A connected endpoint can carry the original device's signed sends to its sequencer. An offline importer can retry those items after reconnecting. A legacy outbound item without a signature covering the entire send is refused. The original `--args` interface still accepts staged transfer IDs for import and returns them for export without `--output-dir`.
 
 ## Invitations to a group space
 

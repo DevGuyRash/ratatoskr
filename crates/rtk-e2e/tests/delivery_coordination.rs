@@ -139,6 +139,7 @@ async fn lifecycle_acceptance_and_dispute_are_durable_and_guarded() {
     let closed = completed(
         daemon
             .call::<ops::Result>(&ResultRequest {
+                reply_to: None,
                 space,
                 generation: Generation(1),
                 result: ResultInput {
@@ -779,6 +780,106 @@ async fn summaries_are_readable_and_searchable_with_author_consent_and_burn_with
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owner_confirmation_survives_restart_and_only_releases_concurrency() {
+    use rtk_delivery::{
+        BudgetCommand as C, BudgetId, BudgetMode, BudgetView, CostInput, CredentialControl,
+        PriceTable,
+    };
+    async fn apply(daemon: &Daemon, command: C) -> BudgetView {
+        completed(
+            daemon
+                .call::<ops::BudgetApply>(&BudgetRequest {
+                    command: Rce::new(&command).unwrap(),
+                })
+                .await,
+        )
+        .decode()
+        .unwrap()
+    }
+    let mut daemon = Daemon::start_person().await;
+    let up = UpRequest {
+        broker: None,
+        display_name: None,
+    };
+    let space = completed(daemon.call::<ops::Up>(&up).await).solo.space;
+    let thread = completed(
+        daemon
+            .call::<ops::ThreadList>(&PageRequest {
+                space: Some(space),
+                cursor: None,
+                limit: 10,
+            })
+            .await,
+    )
+    .items[0]
+        .thread;
+    let first = request(&daemon, space, thread, 211).await.request;
+    let ledger = BudgetId([240; 16]);
+    apply(
+        &daemon,
+        C::Create {
+            ledger,
+            mode: BudgetMode::Strict,
+            control: CredentialControl::Controlled,
+            ceiling: 30,
+            concurrency: 1,
+        },
+    )
+    .await;
+    apply(
+        &daemon,
+        C::Prices {
+            ledger,
+            prices: PriceTable {
+                version: Generation(1),
+                input_price: 1,
+                output_price: 2,
+            },
+        },
+    )
+    .await;
+    let reserve = |request| C::Reserve {
+        ledger,
+        space,
+        request,
+        input: CostInput {
+            max_input: Some(4),
+            max_output: Some(3),
+            provider_output_cap: true,
+            tool_cost: Some(0),
+        },
+    };
+    apply(&daemon, reserve(first)).await;
+    apply(
+        &daemon,
+        C::Ambiguous {
+            ledger,
+            request: first,
+        },
+    )
+    .await;
+    let confirm = C::ConfirmGenerationEnded {
+        ledger,
+        request: first,
+    };
+    let receipt = apply(&daemon, confirm.clone())
+        .await
+        .generation_ended
+        .unwrap();
+    daemon.restart().await;
+    completed(daemon.call::<ops::Up>(&up).await);
+    let view = apply(&daemon, confirm).await;
+    assert_eq!(view.generation_ended, Some(receipt));
+    assert_eq!((view.settled, view.disputed, view.headroom), (10, 10, 20));
+    let second = request(&daemon, space, thread, 213).await.request;
+    let view = apply(&daemon, reserve(second)).await;
+    assert_eq!(
+        (view.reserved, view.settled, view.disputed, view.headroom),
+        (10, 10, 10, 10)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_budget_slices_survive_restart_and_uncontrolled_spend_has_no_finite_bound() {
     use rtk_delivery::{BudgetCommand as C, BudgetId, BudgetMode, BudgetView, CredentialControl};
     let mut daemon = Daemon::start().await;
@@ -1092,57 +1193,100 @@ async fn cli_claims_expire_at_the_sequencers_deadline_and_cannot_be_revived() {
     assert_eq!(value["operation"], "claim.release");
 }
 
+/// §8.4: cancellation closes the work, but the request remains reportable until
+/// the dispute is resolved. Read the actual original message across the transition.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cli_bundle_export_and_import_preserve_files_and_replay_progress() {
-    use std::os::unix::fs::PermissionsExt;
-    let (daemon, input) = cli_request().await;
-    let root = tempfile::tempdir().unwrap();
-    let space = input.space.to_string();
-    for qr in [false, true] {
-        let dir = root.path().join(if qr { "qr" } else { "files" });
-        let mut args = vec![
-            "bundle",
-            "export",
-            "--space",
-            &space,
-            "--output-dir",
-            dir.to_str().unwrap(),
-        ];
-        if qr {
-            args.push("--qr");
-        }
-        let (code, result) = daemon.cli(&args, None).await;
-        assert!(code.success(), "{result}");
-        let transfers: Vec<CompletedTransfer> = completed(serde_json::from_value(result).unwrap());
-        assert!(!transfers.is_empty());
-        let paths: Vec<_> = transfers
-            .iter()
-            .enumerate()
-            .map(|(index, t)| {
-                let path = dir.join(format!("{:06}.rtk", index + 1));
-                let metadata = std::fs::metadata(&path).unwrap();
-                assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
-                assert_eq!(metadata.len(), t.size);
-                path
+async fn dispute_resolution_burns_the_cancelled_request() {
+    let daemon = Daemon::start().await;
+    let solo = completed(
+        daemon
+            .call::<ops::Up>(&UpRequest {
+                broker: None,
+                display_name: None,
             })
-            .collect();
-        let original = std::fs::read(&paths[0]).unwrap();
-        assert!(!original.windows(4).any(|w| w == b"work"));
-        assert!(!daemon.cli(&args, None).await.0.success());
-        assert_eq!(std::fs::read(&paths[0]).unwrap(), original);
-        let mut import = vec!["bundle", "import", "--file"];
-        import.extend(paths.iter().map(|p| p.to_str().unwrap()));
-        let (code, reply) = daemon.cli(&import, None).await;
-        assert!(code.success(), "{reply}");
-        let result: BundleResult = completed(serde_json::from_value(reply).unwrap());
-        assert_eq!(result.rejected, 0, "{result:?}");
-        assert!(
-            result.accepted + result.history > 0,
-            "the submitted request must travel"
-        );
-        let (code, reply) = daemon.cli(&import, None).await;
-        assert!(code.success(), "{reply}");
-        let replay: BundleResult = completed(serde_json::from_value(reply).unwrap());
-        assert_eq!(result, replay);
-    }
+            .await,
+    )
+    .solo;
+    let space = solo.space;
+    let thread = completed(
+        daemon
+            .call::<ops::ThreadList>(&PageRequest {
+                space: Some(space),
+                ..Default::default()
+            })
+            .await,
+    )
+    .items[0]
+        .thread;
+    completed(
+        daemon
+            .call::<ops::SpacePolicySetEnvelope>(&EnvelopeRequest {
+                space,
+                if_generation: solo.policy_generation,
+                retention: rtk_types::RetentionClass::new(
+                    DurationMs::ZERO,
+                    Some(DurationMs::from_days(30)),
+                )
+                .unwrap(),
+                allowed_triggers: vec![BurnTriggerKind::OnDisputeClose],
+                default_burn: Some(rtk_types::BurnTrigger::OnDisputeClose),
+                compact_tombstones: false,
+                force_mls_update: true,
+                reporting: false,
+                auditor: None,
+            })
+            .await,
+    );
+    let request = request(&daemon, space, thread, 211).await.request;
+    let reference = RequestRef { space, request };
+    let original = completed(daemon.call::<ops::RequestGet>(&reference).await);
+    let Some(ReadableMessage::Readable { message, .. }) = original.request else {
+        panic!("the new request is readable");
+    };
+    let content = MessageRequest {
+        message: message.message,
+    };
+    completed(
+        daemon
+            .call::<ops::RequestCancel>(&CancelRequest {
+                space,
+                request,
+                reason: "work stopped".into(),
+            })
+            .await,
+    );
+    let dispute = DisputeRequest {
+        space,
+        request,
+        reason: "check what was cancelled".into(),
+        evidence: vec![],
+    };
+    assert_eq!(
+        completed(daemon.call::<ops::RequestDispute>(&dispute).await).state,
+        RequestStateView::Disputed
+    );
+    completed(daemon.call::<ops::MessageRead>(&content).await);
+    let args = serde_json::to_string(&dispute).unwrap();
+    let (status, reply) = daemon
+        .cli(&["request", "resolve", "--args", &args], None)
+        .await;
+    assert!(status.success(), "{reply}");
+    assert_eq!(
+        completed(serde_json::from_value::<Response<RequestView>>(reply).unwrap()).state,
+        RequestStateView::DisputeClosed
+    );
+    tokio::time::timeout(support::WAIT, async {
+        loop {
+            if let Reply::Reported {
+                outcome: Outcome::TargetBurned,
+                ..
+            } = daemon.call::<ops::MessageRead>(&content).await.reply
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("resolved evidence burned");
 }

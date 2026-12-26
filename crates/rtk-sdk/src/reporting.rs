@@ -29,6 +29,7 @@ pub(crate) const CONTROL: &str = "rtk-sdk.reporting/1";
 /// A member's offer to receive them.
 pub(crate) const OFFER_CONTROL: &str = "rtk-sdk.report-offer/1";
 const OFFER: &str = "report-offer";
+pub(crate) const EVIDENCE: &str = "header-mismatch-evidence";
 const DONE: &str = "report-effect";
 const PRESERVED: &str = "preserved-report";
 const KEY: &str = "rtk-sdk.moderator";
@@ -582,7 +583,7 @@ impl Endpoint {
         .await
     }
     /// The moderator this device could still preserve a report of `message` for: another
-    /// member's message it can read, in a space whose moderator receives reports from it.
+    /// member's message or verified header mismatch, in a space whose moderator receives reports from it.
     pub async fn preservable(&self, message: MessageRef) -> Result<Option<PrincipalId>> {
         self.run(move |ctx| {
             let me = ctx.principal()?;
@@ -590,13 +591,11 @@ impl Endpoint {
                 Ok(recipient) => recipient.statement.principal,
                 Err(_) => return Ok(None),
             };
-            let readable = crate::receive::message(ctx.tx, message.space, message.seq)?
-                .is_some_and(|held| {
-                    held.reference() == message && held.sender != me && held.has_content()
-                });
-            Ok((readable
+            let other = crate::receive::message(ctx.tx, message.space, message.seq)?
+                .is_some_and(|held| held.reference() == message && held.sender != me);
+            Ok((other
                 && preserved(ctx, message)?.is_none()
-                && crate::dispatch::retention_gate(ctx, message)?.is_ok())
+                && crate::dispatch::report_gate(ctx, message)?.is_ok())
             .then_some(recipient))
         })
         .await
@@ -655,8 +654,7 @@ impl Endpoint {
             let completed = ctx.tx.scan::<Vec<u8>>(DONE, &[])?;
             for packet in report.packets() {
                 if preserved(ctx, packet.source)?.as_ref() != Some(packet) {
-                    crate::dispatch::retention_gate(ctx, packet.source)?
-                        .map_err(SdkError::Outcome)?;
+                    crate::dispatch::report_gate(ctx, packet.source)?.map_err(SdkError::Outcome)?;
                 }
                 let encoded = rtk_codec::to_vec(packet)?;
                 if !completed.iter().any(|(_, known)| known == &encoded) {
@@ -810,15 +808,21 @@ impl ExternalSystem for ReportSystem {
                 }
                 // The source was checked against the record this endpoint holds when the system
                 // was made: a record that is gone now is a fault of its storage.
-                crate::receive::held(ctx.tx, plan.source)?;
-                crate::dispatch::retention_gate(ctx, plan.source)?.map_err(SdkError::Outcome)?;
-                let held = crate::receive::message(ctx.tx, plan.source.space, plan.source.seq)?
-                    .filter(|m| m.reference() == plan.source && m.has_content())
-                    .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-                // The source is this endpoint's own record of a message it validated: its body is
-                // read, and opened against the commitment it was validated under, as the
-                // storage returns it.
-                let (_, body) = crate::receive::held_opened(ctx.tx, &held)?;
+                let held = crate::receive::held(ctx.tx, plan.source)?;
+                crate::dispatch::report_gate(ctx, plan.source)?.map_err(SdkError::Outcome)?;
+                let (_, body) = if held.has_content() {
+                    crate::receive::held_opened(ctx.tx, &held)?
+                } else {
+                    let key = crate::store::seq_key(plan.source.space, plan.source.seq);
+                    let bytes = ctx
+                        .tx
+                        .get_secret(EVIDENCE, &key)?
+                        .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+                    crate::receive::check_opening(ctx.tx, &held, bytes)?
+                };
+                if body.has_timed_attachments() {
+                    return Err(Outcome::PolicyDenied.into());
+                }
                 let recipient = &recipient.statement;
                 let policy = ReportPolicy {
                     enabled: true,

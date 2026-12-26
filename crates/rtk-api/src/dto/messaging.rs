@@ -4,6 +4,22 @@ use rtk_types::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+// The signed encoding omits webhooks_allowed when true for compatibility.
+// Show its value on the editable JSON surface without changing signed bytes.
+pub(super) fn visible_policy<S: serde::Serializer>(
+    policy: &Option<rtk_policy::TemplatePolicy>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if serializer.is_human_readable()
+        && let Some(policy) = policy
+    {
+        let mut value = serde_json::to_value(policy).map_err(serde::ser::Error::custom)?;
+        value["webhooks_allowed"] = policy.webhooks_allowed.into();
+        return value.serialize(serializer);
+    }
+    policy.serialize(serializer)
+}
+
 /// Create a space from a capability-identified template; policy is evaluated by the daemon.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -17,9 +33,14 @@ pub struct SpaceCreateRequest {
     pub discoverability: Discoverability,
     #[schemars(with = "Vec<Via<CapabilityId>>")]
     pub required_capabilities: Vec<CapabilityId>,
+    /// Require proof for these capabilities from every member, in addition to support.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<Via<CapabilityId>>")]
+    pub required_proven: Vec<CapabilityId>,
     #[schemars(with = "Option<Via<RetentionClass>>")]
     pub retention: Option<RetentionClass>,
     /// Full edited template policy; evaluated together with the explicit constraints above.
+    #[serde(serialize_with = "super::messaging::visible_policy")]
     #[schemars(with = "Option<Via<rtk_policy::TemplatePolicy>>")]
     pub policy: Option<rtk_policy::TemplatePolicy>,
     #[serde(default)]
@@ -52,6 +73,11 @@ pub enum VerifiedWithinPolicy {
 /// Current visible space and its earned label.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SpaceView {
+    /// Full applied template policy (§6.15). Older daemons omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(serialize_with = "super::messaging::visible_policy")]
+    #[schemars(with = "Option<Via<rtk_policy::TemplatePolicy>>")]
+    pub template_policy: Option<rtk_policy::TemplatePolicy>,
     /// Current claim followed by declared destinations, immutable history and exported objects.
     #[serde(default)]
     pub label_text: String,
@@ -222,6 +248,10 @@ pub struct SpaceUpdateRequest {
     pub retention: Option<RetentionClass>,
     #[schemars(with = "Option<Vec<Via<CapabilityId>>>")]
     pub required_capabilities: Option<Vec<CapabilityId>>,
+    /// Require proof for these capabilities from every member, in addition to support.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<Via<CapabilityId>>")]
+    pub required_proven: Vec<CapabilityId>,
     #[schemars(with = "Option<Via<rtk_policy::TemplatePolicy>>")]
     pub policy: Option<rtk_policy::TemplatePolicy>,
     pub profile: Option<CryptoProfile>,
@@ -258,6 +288,8 @@ pub struct RegisterWriters {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadCreateRequest {
+    /// Replace the space default for this thread. An empty trigger list turns it off.
+    pub default_burn: Option<BurnChoice>,
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
     pub title: String,
@@ -311,6 +343,10 @@ pub enum DmRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AttachmentInput {
+    /// Additional absolute deadline for a message attachment (§8.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<Timestamp>>")]
+    pub expires_at: Option<Timestamp>,
     pub name: String,
     pub media_type: String,
     pub source: AttachmentSource,
@@ -560,6 +596,10 @@ pub enum BrokerQuietHours {
 /// Sequenced message and the separately reported wake result.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SendResult {
+    /// Keep this key with the original arguments for message.send retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<RequestId>>")]
+    pub idempotency_key: Option<RequestId>,
     #[schemars(with = "Via<MessageRef>")]
     pub message: MessageRef,
     #[schemars(with = "Via<WakeLevel>")]
@@ -573,6 +613,12 @@ pub struct SendResult {
 /// Attachment metadata; content is read by message reference and index.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AttachmentInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<Timestamp>>")]
+    pub expires_at: Option<Timestamp>,
+    /// This endpoint has erased the key. No assertion about any other copy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub erased: bool,
     pub index: u32,
     pub name: String,
     pub media_type: String,
@@ -667,6 +713,9 @@ pub struct AckRequest {
     /// Say `acted-upon` instead of `acknowledged-by-agent` (PRD §9.2). Neither implies the other.
     #[serde(default)]
     pub acted_upon: bool,
+    /// Keep a moderator-only report before an acknowledgment that may burn this message (§9.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserve_for_report: Option<bool>,
 }
 
 /// Read or long-poll a bounded page. A stream uses exactly these parameters.
@@ -753,6 +802,17 @@ pub struct ClaimRequest {
     pub lease: DurationMs,
 }
 
+/// The last observed device fence for work that is still open.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ClaimView {
+    #[schemars(with = "Via<DeviceId>")]
+    pub device: DeviceId,
+    #[schemars(with = "Via<Generation>")]
+    pub generation: Generation,
+    #[schemars(with = "Via<Timestamp>")]
+    pub expires: Timestamp,
+}
+
 /// One valid claim generation, with an explicit lease expiry.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ClaimResult {
@@ -770,6 +830,10 @@ pub struct ClaimResult {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ResultRequest {
+    /// Optional conversational target, independent of the request being completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<MessageRef>>")]
+    pub reply_to: Option<MessageRef>,
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
     #[schemars(with = "Via<Generation>")]
@@ -937,6 +1001,8 @@ pub struct AndonsInForce {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct InterruptRequest {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub target: PrincipalId,
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
     #[schemars(with = "Via<rtk_proto::InterruptPayload>")]
@@ -960,6 +1026,9 @@ pub struct BurnRequest {
 /// the latest.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BurnResult {
+    /// The message's disclosure ledger and limits of deletion, when readable here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disclosures: Option<rtk_labels::ux::DisclosureAnswer>,
     #[schemars(with = "Via<Generation>")]
     pub generation: Generation,
     #[schemars(with = "Via<Seq>")]
@@ -1107,6 +1176,9 @@ pub struct BundleExportRequest {
     /// Stage encoded QR parts instead of bundle files. Each part retains its sequence metadata.
     #[serde(default)]
     pub qr: bool,
+    /// Zero-based QR sequence. Release its parts before requesting the next. An empty page ends the export.
+    #[serde(default)]
+    pub qr_sequence: u32,
 }
 
 /// Import ordered bundle files or the encoded parts of one QR sequence, never caller-reassembled bytes.
@@ -1132,9 +1204,19 @@ fn bundle_uploads<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Transfer
     Ok(uploads)
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BundleWait {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<Seq>")]
+    pub position: Seq,
+    pub count: u64,
+}
+
 /// Bundle progress and exact per-item outcomes, including stale history.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BundleResult {
+    pub waiting: Vec<BundleWait>,
     pub accepted: u64,
     pub history: u64,
     pub rejected: u64,

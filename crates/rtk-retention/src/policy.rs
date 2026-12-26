@@ -46,7 +46,9 @@ pub fn live_retention(
     } else {
         ceiling
     };
-    RetentionClass::new(floor, ceiling).ok_or(Error::Refused(Outcome::BurnConflictsRetentionFloor))
+    RetentionClass::new(floor, ceiling)
+        .map(|class| class.with_attachment_deadline(sent.attachment_deadline()))
+        .ok_or(Error::Refused(Outcome::BurnConflictsRetentionFloor))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +187,17 @@ pub fn trigger_deadline(
     }
 }
 
+/// Check the signed attachment limit at the sequencer's timestamp (§8.3).
+/// A later read or retry uses the original stamp, never its local clock.
+pub fn check_attachment_floor(class: RetentionClass, sequenced_at: Timestamp) -> Result<(), Error> {
+    if let Some(at) = class.attachment_deadline()
+        && at < add(sequenced_at, class.floor())?
+    {
+        return Err(Error::Refused(Outcome::BurnConflictsRetentionFloor));
+    }
+    Ok(())
+}
+
 /// Pure preflight: it never claims a read or writes any record.
 pub fn check_send(
     envelope: &Envelope,
@@ -286,8 +299,12 @@ impl AcceptanceContract {
         let end = self.retain_until()?;
         let conflict = || Error::Refused(Outcome::BurnConflictsAcceptanceContract);
         if envelope
-            .ceiling_at(sequenced_at)?
+            .retention
+            .attachment_deadline()
             .is_some_and(|at| at < end)
+            || envelope
+                .ceiling_at(sequenced_at)?
+                .is_some_and(|at| at < end)
         {
             return Err(conflict());
         }
@@ -397,7 +414,7 @@ impl TriggerFacts {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum BurnDecision {
     Keep,
     Hide {

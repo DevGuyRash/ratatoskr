@@ -319,7 +319,7 @@ impl Db {
                     tx.put(kind::SINGLETON, RECORD_VERSION_KEY, &rtk_codec::RECORD_VERSION)?;
                 }
             }
-            Ok(())
+            crate::burn::discard_timed_evidence(tx)
         })?;
         Ok(db)
     }
@@ -328,11 +328,19 @@ impl Db {
     /// state included. A storage `outcome-unknown` may have committed; checkpoint-pending proves
     /// it did. Callers reload durable state and retry only through their idempotency contract.
     pub(crate) fn txn<T>(&self, apply: impl FnOnce(&Tx<'_>) -> Result<T>) -> Result<T> {
+        self.transaction(false, apply)
+    }
+
+    pub(crate) fn transaction<T>(
+        &self,
+        preview: bool,
+        apply: impl FnOnce(&Tx<'_>) -> Result<T>,
+    ) -> Result<T> {
         // EndpointStore truncates the WAL after committing. SQLite serializes writes but
         // not that post-commit checkpoint against another independently opened handle.
         let _gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
         let mut failure = None;
-        let result = self.store.with_txn(|tx| {
+        let run = |tx: &Transaction<'_>| {
             let lookup = record_lookup(tx);
             match apply(&Tx {
                 tx,
@@ -344,7 +352,12 @@ impl Db {
                     Err(StoreError::Invalid("transaction rolled back".into()))
                 }
             }
-        });
+        };
+        let result = if preview {
+            self.store.inspect(run)
+        } else {
+            self.store.with_txn(run)
+        };
         match (result, failure) {
             (Ok(value), _) => Ok(value),
             (Err(_), Some(error)) => Err(error),
@@ -543,6 +556,8 @@ impl Tx<'_> {
                 | "label-admission"
                 | "label-member-host-parties"
                 | "label-current-devices"
+                | kind::PARTNER_ORG
+                | "label-operator-signer"
                 | "label-operator-effects"
                 | "label-operator-parties"
                 | "standing-plaintext-path"

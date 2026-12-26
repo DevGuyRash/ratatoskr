@@ -44,6 +44,35 @@ fn future_ciphertext_waits_for_commits_and_then_decrypts() {
 }
 
 #[test]
+fn signed_support_does_not_meet_a_proof_requirement() {
+    let w = World::new();
+    let mut alice = w.device(1);
+    let mut bob = w.device(2);
+    let id: CapabilityId = "register".parse().unwrap();
+    let old = GroupPolicy {
+        required: [id.clone()].into(),
+        ..Default::default()
+    };
+    let group = alice.create(&w, space(), old.clone());
+    invite(&w, group, &mut alice, &mut bob);
+    let mut next = old.clone();
+    next.required_proven.insert(id.clone());
+    let encoded = next.encode().unwrap();
+    assert_ne!(encoded, old.encode().unwrap());
+    assert_eq!(GroupPolicy::decode(&encoded).unwrap(), next);
+    let header = alice.header(space());
+    {
+        let tx = alice.store.transaction();
+        let p = Provider::new(&w.crypto, &mut alice.rng, &tx);
+        let error = group
+            .update_policy(&p, &alice.signer, &header, &next, &w.validation())
+            .unwrap_err();
+        assert_eq!(error.outcome(), Outcome::UnsupportedRequirement { id });
+    }
+    assert_eq!(alice.info(&w, group).policy, old);
+}
+
+#[test]
 fn policy_update_is_visible_to_the_sender_and_receiver_before_merge() {
     let w = World::new();
     let mut alice = w.device(1);
@@ -204,6 +233,16 @@ fn welcome_policy_and_ciphersuite_must_match_the_invitation() {
         (
             &messages.welcome,
             GroupPolicy {
+                required_proven: ["register".parse().unwrap()].into(),
+                ..Default::default()
+            },
+            Outcome::UnsupportedRequirement {
+                id: "register".parse().unwrap(),
+            },
+        ),
+        (
+            &messages.welcome,
+            GroupPolicy {
                 history: HistoryPolicy::ReShare,
                 ..Default::default()
             },
@@ -280,7 +319,8 @@ fn creating_a_group_requires_the_selected_suite_in_the_signed_registry() {
 }
 #[test]
 fn bridged_pair_lock_accepts_only_the_recorded_parties_in_real_groups() {
-    let w = World::new();
+    let mut w = World::new();
+    let required: CapabilityId = "space.bridged-pair".parse().unwrap();
     let mut bridge = w.device_for(
         1,
         PrincipalId::from_bytes([1; 16]),
@@ -293,6 +333,7 @@ fn bridged_pair_lock_accepts_only_the_recorded_parties_in_real_groups() {
         &w,
         space(),
         GroupPolicy {
+            required: [required.clone()].into(),
             membership: MembershipLock::BridgedPair {
                 bridge: bridge.certificate.principal,
                 platform: "matrix".into(),
@@ -303,6 +344,31 @@ fn bridged_pair_lock_accepts_only_the_recorded_parties_in_real_groups() {
             ..Default::default()
         },
     );
+    // An otherwise eligible party whose signed leaf lacks the mechanism cannot join.
+    assert!(w.supported.remove(&required));
+    let kp = linked.key_package(&w);
+    w.supported.insert(required.clone());
+    let consent = linked.consent(&w, &kp, space(), bridge.certificate.principal);
+    let header = bridge.header(space());
+    {
+        let tx = bridge.store.transaction();
+        let p = Provider::new(&w.crypto, &mut bridge.rng, &tx);
+        let error = group
+            .add_member(
+                &p,
+                &bridge.signer,
+                &header,
+                &consent,
+                &w.validation(),
+                |_| Ok(()),
+            )
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.outcome(),
+            Outcome::UnsupportedRequirement { id: required }
+        );
+    }
     invite(&w, group, &mut bridge, &mut linked);
     let (commit, header, consent) = invite(&w, group, &mut bridge, &mut counterpart);
     linked.process_commit(&w, group, &commit, &header, &[consent]);

@@ -933,3 +933,53 @@ async fn every_survivor_comes_into_the_space_a_recovery_makes() {
     }
     shutdown(world).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removing_a_holder_suspends_intake_before_any_maintenance() {
+    let asking = Asking::new(9871).await;
+    let world = &asking.world;
+    let space = asking.space;
+    let alice = asking.alice();
+    let (bob, client) = second_member(world, space, 9872).await;
+    give_role(world, space, &bob, &["invite"]).await;
+    let read = async || {
+        asking
+            .client
+            .space_join_key(&asking.carol.endpoint, space, None)
+            .await
+    };
+    eventually(alice, || async {
+        let _ = bob.endpoint.maintain_admission_keys(&client).await;
+        let _ = alice.maintain_admission_keys(&world.client).await;
+        let Ok(key) = bob.endpoint.admission_public_key(space).await else {
+            return false;
+        };
+        read()
+            .await
+            .is_ok_and(|published| published.public == key.public)
+    })
+    .await;
+    let key = read().await.unwrap();
+    let request = RequestId::from_bytes([87; 16]);
+    let sealed = asking
+        .carol
+        .endpoint
+        .prepare_join_request_with_key(space, request, key.clone(), "please".into())
+        .await
+        .unwrap();
+    let remove = alice.remove_device(space, bob.device).await.unwrap();
+    world.client.wait_accepted(remove, WAIT).await.unwrap();
+    assert!(read().await.is_err());
+    let result = asking
+        .client
+        .join_request(space, request, sealed, None, None, WAIT)
+        .await;
+    assert_eq!(result.unwrap_err().outcome(), Outcome::NotAdmitted);
+    eventually(alice, || async {
+        let _ = alice.maintain_admission_keys(&world.client).await;
+        read().await.is_ok_and(|fresh| fresh.public != key.public)
+    })
+    .await;
+    client.stop().await.ok();
+    asking.close().await;
+}

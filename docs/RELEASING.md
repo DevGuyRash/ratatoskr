@@ -79,7 +79,7 @@ Do this for every line, that is, for every name in `packages.json`:
 6. The signers sign the next release, or the current one once more, with the new channel file, and the log operator publishes it from `NEWLOG` ([steps](#release-a-version)). From then on use only the new channel files. Every published package carries the change.
 7. Serve the new `package.rce` at the old address, for as long as installations may still have to follow.
 
-If a signer is replaced later who signed a change of trust, `publish` may refuse the rotation: installations count only the signers in force, for older changes as well. Then a signer who stays signs the same change with `sign-trust`, and the log operator adds it with `change-trust`.
+If a signer is replaced later who signed a change of trust, `publish` may refuse the rotation: installations count only the signers in force, for older changes as well. Then a signer who stays signs the same change with `sign-trust`, and the log operator runs `rtkd release change-trust --state-dir ACTIVELOG --active-channel CURRENT.rce --signature EXTRA.trust`. Use the state directory and channel file you publish with today, even when the signed change was several logs ago. This command only adds signatures to a change already in that history.
 
 ### What an installation has to do
 
@@ -92,6 +92,8 @@ Nothing but its next update, whichever channel file it has:
 | System install (`rtk install --system`) | the next `rtk install --system --executable RTKD --release release.rce`. `--release-trust` can be left out, or name the new one. The installer says that the log changed. The services keep their keys and secrets |
 
 A new channel file or `--release-trust` alone moves no installation to another trust. If the signers' change is missing, the update is refused.
+
+An operator-statement monitor configured in `monitoring.rce` follows the changes accepted in the same state directory's `release.db` when its pin belongs to that line. On a system installation the installer supplies the public trust history to the services when it installs the executable. Keep the consistency endpoint available at its configured address. A change of witnesses alone still requires consistency with the last observed head.
 
 ### Too few signers or witnesses are left
 
@@ -173,7 +175,7 @@ Two of three is the default of the PRD (§3.9). `rtkd release channel` refuses f
 8. The log operator publishes each package and single program: `rtkd release publish --state-dir LOG --channel CHANNEL --artifact FILE --signature A.sig --signature B.sig --output SERVED`. It refuses anything the threshold did not sign, before logging it. It writes `package.rce`, which installations fetch, and `release.rce`, the record for a package handed over as a file.
 9. The log operator publishes `packages.json`, `inventory.json`, the evidence manifest of each program and the source archive beside the packages. They say what a release was built from and what is proven about it. A release may not be described without its evidence manifests (PRD §23.2).
 10. The log operator serves `package.rce` at the channel's endpoint. The server needs no trust: it can only withhold an update for as long as the last witnessed head is accepted, at most 24 hours. After that every check fails and says so.
-11. **Every signer publishes the SHA-256 of each package and single program,** from the `packages.json` they built and signed, in a place that they alone control. Not on the download server, not in this repository, and not in an account that another signer or the log operator can change. [Whoever installs for the first time](#before-the-first-installation) compares with it.
+11. Provide an independent authenticated copy of the public channel file to [first-time installers](#before-the-first-installation). Keep the fresh `release.rce` beside each download.
 
 **Run `rtkd release publish` again without a package at least every twelve hours for each line.** Installations refuse a witnessed head older than the channel allows, at most 24 hours. The same command also finishes a release that was interrupted or found too few witnesses.
 
@@ -183,24 +185,15 @@ These steps are for the first signed release. There is none to install yet.
 
 ### Before the first installation
 
-A first package brings the trust files that everything later is checked against. Whoever can change the package on its server can change those files too, and then every later check passes. So before you install, compare the package with something that did not come from the same place.
+Use a verifier you already trust, for example `rtkd` built from independently verified source. Get the public channel file for the intended package and platform through an independent trusted channel. Neither the program inside the download nor a channel file supplied only by the download server can authenticate that download.
 
-1. Download the package from the one official place, which [the owner has not chosen yet](#what-the-owner-has-to-supply). Do not install or open it.
-2. Print its SHA-256 with a tool your system already has:
+Download the package and its current `release.rce`. In a directory only you can write, run the following command with a new output name.
 
-   ```sh
-   sha256sum ./ratatoskr_1.2.3_amd64.deb                      # Linux
-   shasum -a 256 ./ratatoskr-1.2.3-macos-aarch64.tar.gz       # macOS
-   ```
+```sh
+rtkd release verify-first --channel trusted.rce --record release.rce --artifact download --output verified.deb
+```
 
-   ```powershell
-   Get-FileHash -Algorithm SHA256 .\ratatoskr-1.2.3-windows-x86_64.tar.gz    # Windows
-   ```
-
-3. Get the SHA-256 of that same file from **two release signers**, or as many as a release needs if that is more, each from the signer's own place. A value beside the download, or two copies of one page, proves nothing. Neither does a link on the download page: learn where the signers publish from somebody you trust who already uses Ratatoskr, or ask a signer by voice.
-4. Compare all 64 characters with both. Capital letters make no difference. If one differs, or you cannot get two, do not install: delete the file and tell the signers.
-
-This shows that both signers released exactly this file. Do it again on every machine that installs for the first time, or carry the compared file there, and also before you [install anew under a new trust](#too-few-signers-or-witnesses-are-left). Nothing on your system enforces it. An [update](#update) needs none of this, because the installed program checks it.
+Install only the file this command creates. For macOS and Windows choose an output name ending in `.tar.gz`. The command checks the signed genesis and its operator reviews, follows authenticated changes from that pin and checks the package bytes, threshold signatures and fresh witnessed inclusion at the end of the log. It refuses a missing genesis or existing output. It prints the verified version and digest. Repeat this step for a fresh installation or a new pin. An existing installation uses [Update](#update) to keep its rollback protection.
 
 ### Install
 
@@ -270,10 +263,10 @@ This is the one list of what needs a person, an account or a machine that this r
 
 The witnesses take longest, so start with them.
 
-3. **Three witness operators** that meet the §25 A2 terms: verified identity, no common control, a signed statement of jurisdiction, address retention and roles, and durable state that cannot be rolled back. Each must have co-signed this log for **30 days** before the first release. To start it, publish a private build to the log and keep that day's `release.rce`: its witnessed head is the evidence. Nothing checks these terms for you yet. `rtk-kt` can (`WitnessList::validate_genesis`), but no command collects the signed review it reads.
+3. **Three witness operators** that meet the §25 A2 terms: verified identity, no common control, a signed statement of jurisdiction, address retention and roles, and durable state that cannot be rolled back. Each must have co-signed this log for **30 days** before the first release. To start it, publish a private build to the log and keep that day's `release.rce`: its witnessed head is the evidence. For each public line give `rtkd release channel` the additional argument `--genesis genesis.json`. The file holds `list` (the version-zero `rtk_kt::WitnessList` with no predecessor, exactly the channel's witnesses and quorum) and `members` (one `rtk_kt::CuratedPoolMember` per witness). The release threshold must sign each review and the list using `sign_pool_curation` and `sign_witness_list`. Include the signed operator statements, identity and durable-state review references, two co-signed checkpoints at least 30 days apart and their consistency proof. The channel command checks and embeds the evidence. Read it back with `rtkd release show --channel FILE`. The software checks the attestations. The reviewers must establish the real-world facts. Private builds can omit genesis while gathering history.
 4. **Release signers and their keys.** At least three people, each with their own machine, none of whom operates a broker for others or a witness. A threshold of two survives the loss of one. They alone make their keys, with `rtkd release signer-key`. The same people sign when the log or a witness is replaced. That was only tried with test keys, so rehearse it once with the real parties on a line that nobody uses.
 5. **A log operator** with the log key, a server for the packages, a domain for the origins, and the CA certificate of that server.
-6. **One official place for downloads, and a place of each signer's own** for the [SHA-256 that a first installation is compared with](#before-the-first-installation). Name the download place in README.md and in that section. The signers' places have to become known in some other way than through it.
+6. **One official place for downloads** and an independent trusted source for the verifier and [channel pins](#before-the-first-installation).
 7. **A decision on two advisories.** RUSTSEC-2026-0387 and RUSTSEC-2026-0620 pass `cargo xtask ci` through reviewed exceptions in `deny.toml`. Accept those for a public release, or wait for the [upgrade that removes them](FOLLOWUPS.md#the-release-and-its-evidence).
 8. **Build machines** for the six platforms, registered as `ratatoskr-release-PLATFORM` and prepared as the [xtask README](../xtask/README.md#github-actions) describes. Register none before runs from outside contributors need your approval: a pull request from a fork can bring a workflow that asks for one of them. No reproducible build exists yet for any platform, and no complete test run for macOS, AArch64 or Windows.
 9. **Platform signatures.** An Apple Developer ID for an installer that macOS opens, an Authenticode certificate for Windows, and a signing key for the APT repository that serves the `.deb` files. The macOS and Windows installers themselves are not written: they can only be built and tried on those systems with those certificates. For macOS that takes a paid membership in Apple's Developer Program, a certificate "Developer ID Application" to sign `rtk`, `rtkd` and `rtk-mcp` with Apple's hardened runtime, one "Developer ID Installer" for the package, and a key for Apple's notary service, which has to accept each release. Signing changes a program's bytes, so sign first, and then prove, record and log exactly the signed `rtkd`. Until then macOS stops programs that were downloaded with a browser, and only the [archive](#before-the-first-installation) can be offered.

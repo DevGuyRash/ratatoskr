@@ -54,6 +54,18 @@ async fn every_get_and_post_path_includes_fact_lookup_in_the_uniform_floor() {
         );
         assert_floor(start);
     }
+    // Neither a negative answer that arrives after the deadline nor a stalled
+    // projection may delay the response or start a later redemption.
+    for method in [Method::Get, Method::Post] {
+        let start = tokio::time::Instant::now();
+        let late = async {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            panic!("lookup continued past the release boundary")
+        };
+        let reply = store.serve(request(method), late, &broker).await.unwrap();
+        assert_eq!(reply.status(), 404);
+        assert_floor(start);
+    }
     let redemption =
         ticket::Redemption::sign(id(90), creator(), device(), None, &signer()).unwrap();
     let credential = ticket::TicketCredential::generate(&mut SeededRng::from_u64(90));

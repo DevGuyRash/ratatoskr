@@ -55,10 +55,15 @@ pub struct NaiveAgent {
 
 impl NaiveAgent {
     pub fn new(reach: Reach, ca: &TestCa) -> Self {
+        Self::trusting(reach, ca.cert_der())
+    }
+
+    /// An embedded broker supplies its own root instead of a test CA.
+    pub fn trusting(reach: Reach, root: rustls::pki_types::CertificateDer<'static>) -> Self {
         Self {
             reach,
             client: reqwest::Client::builder()
-                .use_preconfigured_tls(ca.client_config())
+                .use_preconfigured_tls(TestCa::trusting(root))
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(10))

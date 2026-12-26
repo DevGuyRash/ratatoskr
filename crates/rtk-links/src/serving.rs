@@ -65,6 +65,37 @@ pub async fn apply_link_end<T: ApplyTxn>(
     Ok(())
 }
 
+/// Bounded index scan. A stored candidate still needs the broker's action-time checks.
+pub struct InventoryRows<T> {
+    pub tx: T,
+    space: SpaceId,
+    pub now: Timestamp,
+    rows: std::collections::btree_map::IntoIter<LinkId, Timestamp>,
+}
+impl<T: ApplyTxn> InventoryRows<T> {
+    pub async fn next_candidate(&mut self) -> Result<Option<LinkRecord>> {
+        for (id, expiry) in self.rows.by_ref() {
+            if expiry <= self.now {
+                continue;
+            }
+            let bytes = self
+                .tx
+                .get_sequenced(StateTable::Registers, row_key(id))
+                .await?
+                .ok_or_else(|| Error::new(Outcome::JournalUnavailable, "missing indexed link"))?;
+            let row: LinkRecord = decode(&bytes)?;
+            let d = row.declaration();
+            if d.link != id || d.space != self.space || d.expiry != expiry {
+                return Err(Error::new(Outcome::Fenced, "link index mismatch"));
+            }
+            if row.state(self.now) == State::Live {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
+    }
+}
+
 /// Current restore health is a required assembly input. Following backup restore it must come
 /// from `rtk_store::decide_restore`, not a user/configuration assertion.
 pub struct LinkStore<'a, P: JournalApplier, J> {
@@ -88,7 +119,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             ));
         }
         loop {
-            let tx = self
+            let mut tx = self
                 .primary
                 .begin_apply(
                     JournalKind::Authority,
@@ -96,7 +127,11 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
                     Some(self.lease),
                 )
                 .await?;
+            // Keep the scope fence across the comparison, including when a durable
+            // revocation has yet to apply, without holding SQLite's shard writer.
+            tx.release_writer().await?;
             let head = self.authority.head(Scope::Space(self.space)).await?;
+            tx.reacquire_writer().await?;
             if tx.head().position == head.position && tx.head().hash == head.hash {
                 return Ok(tx);
             }
@@ -209,20 +244,38 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             sealed_declaration,
         )
         .await?;
+        rtk_store::audit::Observation {
+            action: rtk_store::audit::Action::LinkCreated {
+                link: id,
+                exports_content: row.declaration.verb == LinkVerb::View
+                    && row.declaration.level != LinkLevel::L0,
+            },
+            actor: row.declaration.device,
+            at: self.clock.now(),
+            generation: self.lease.generation,
+        }
+        .apply(&mut tx)
+        .await?;
         tx.commit().await?;
         Ok(())
+    }
+    /// Scan candidates and their serving inputs under the same authority fence (§13.8).
+    pub async fn inventory_rows(&self) -> Result<InventoryRows<P::ApplyTxn>> {
+        let mut tx = self.current().await?;
+        let index = space_index(&mut tx, self.space).await?;
+        Ok(InventoryRows {
+            tx,
+            space: self.space,
+            now: self.clock.now(),
+            rows: index.0.into_iter(),
+        })
     }
     /// The space's links in ID order after `after`, at most `limit` (the space index is
     /// bounded; see [`MAX_SPACE_LINKS`]). Each is read under the fence, so an entry whose row
     /// is gone is skipped rather than reported.
     pub async fn list(&self, after: Option<LinkId>, limit: usize) -> Result<Vec<LinkRecord>> {
         let mut tx = self.current().await?;
-        let index: SpaceIndex = tx
-            .get_sequenced(StateTable::Registers, index_key(self.space))
-            .await?
-            .map(|bytes| decode(&bytes))
-            .transpose()?
-            .unwrap_or_default();
+        let index = space_index(&mut tx, self.space).await?;
         let ids: Vec<LinkId> = index
             .0
             .keys()
@@ -380,6 +433,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             tx.put(gate_key(request.link), encode(&row.serving_gate())?)
                 .await?;
         }
+        begin_effect();
         tx.commit().await?;
         Ok(pages::response(
             200,
@@ -466,6 +520,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             .compute
             .submit(move || Signed::sign(crate::gateway::ReadPermit { request, at: now }, &key))?
             .await??;
+        begin_effect();
         tx.commit().await?;
         Ok(permit)
     }
@@ -835,6 +890,18 @@ fn index_key(space: SpaceId) -> DedupKey {
         &[b"ratatoskr.link.space-index/1".as_slice(), space.as_bytes()].concat(),
     ))
 }
+async fn space_index<T: ApplyTxn>(tx: &mut T, space: SpaceId) -> Result<SpaceIndex> {
+    let index: SpaceIndex = tx
+        .get_sequenced(StateTable::Registers, index_key(space))
+        .await?
+        .map(|bytes| decode(&bytes))
+        .transpose()?
+        .unwrap_or_default();
+    if index.0.len() > MAX_SPACE_LINKS {
+        return Err(Error::new(Outcome::Overloaded, "space link limit"));
+    }
+    Ok(index)
+}
 async fn index_link<T: ApplyTxn>(
     tx: &mut T,
     space: SpaceId,
@@ -842,12 +909,7 @@ async fn index_link<T: ApplyTxn>(
     expiry: Timestamp,
     now: Timestamp,
 ) -> Result<()> {
-    let mut index: SpaceIndex = tx
-        .get_sequenced(StateTable::Registers, index_key(space))
-        .await?
-        .map(|bytes| decode(&bytes))
-        .transpose()?
-        .unwrap_or_default();
+    let mut index = space_index(tx, space).await?;
     if index.0.len() >= MAX_SPACE_LINKS {
         let horizon = now
             .checked_sub(rtk_types::defaults::LEDGER_DETAIL_RETENTION)
@@ -870,12 +932,55 @@ pub(crate) fn gate_key(id: LinkId) -> DedupKey {
     key(b"ratatoskr.link.serving-gate/1", id)
 }
 
-/// Covers fact lookup, validation, storage and every hidden result with one response floor.
+tokio::task_local! {
+    // One request, including nested serving calls. No state passes to other tasks.
+    static EFFECT: std::cell::Cell<bool>;
+}
+
+/// Stop timing out the lookup before handing off a commit or a request that might
+/// consume a use. A late acknowledgement is never evidence of a missing link.
+pub fn begin_effect() {
+    let _ = EFFECT.try_with(|effect| effect.set(true));
+}
+
+/// Bound a single link lookup (§13.4, §13.9), starting before index lookup and actor
+/// startup. The binding owns response padding. Nested store calls share this deadline.
+/// Only wrap reads and serving calls that mark their first irreversible step.
+pub async fn lookup_until<T>(
+    deadline: tokio::time::Instant,
+    operation: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    if EFFECT.try_with(|_| ()).is_ok() {
+        return Some(operation.await);
+    }
+    EFFECT
+        .scope(std::cell::Cell::new(false), async {
+            tokio::pin!(operation);
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(deadline) => {
+                    if EFFECT.with(std::cell::Cell::get) {
+                        Some(operation.await)
+                    } else {
+                        None
+                    }
+                }
+                result = &mut operation => Some(result),
+            }
+        })
+        .await
+}
+
+/// A standalone store call owns the response boundary. A binding that started
+/// earlier holds the outer answer instead, including paths that never reach a store.
 pub(crate) async fn uniform<T>(
     operation: impl std::future::Future<Output = Result<T>>,
 ) -> Result<T> {
+    if EFFECT.try_with(|_| ()).is_ok() {
+        return operation.await;
+    }
     let release = tokio::time::Instant::now() + std::time::Duration::from_millis(25);
-    let result = operation.await;
+    let result = lookup_until(release, operation).await;
     tokio::time::sleep_until(release).await;
-    result
+    result.unwrap_or_else(|| Err(Error::hidden()))
 }

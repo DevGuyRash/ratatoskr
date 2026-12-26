@@ -422,7 +422,9 @@ where
         let Some(space) = self.proven_space(&shared, link, credential.hash()).await? else {
             return Ok(LinkAnswer::NotFound);
         };
-        self.warm(&shared, space).await?;
+        if !self.served_space(&shared, space).await? {
+            return Ok(LinkAnswer::NotFound);
+        }
         let store = store(&shared, space, &RestoreDecision::Serve)?;
         let found = store
             .find(link)

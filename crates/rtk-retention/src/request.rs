@@ -128,7 +128,7 @@ impl RequestParties {
                 self.requester.1 == author.principal
             }
             StateChange::Dispute => true,
-            StateChange::CloseSpace => false,
+            StateChange::CloseSpace | StateChange::RaiseRetentionFloor(_) => false,
         }
     }
 }
@@ -143,6 +143,12 @@ pub struct RequestTimeline {
 }
 
 impl RequestTimeline {
+    /// Only after the driver has verified every eligible claimant declined (§6.6).
+    /// The final signed decline is the operational close, without a result.
+    pub fn exhausted(&mut self, decline: HeaderDigest, at: Timestamp) {
+        self.record(StateChange::Cancel, decline, at);
+    }
+
     /// Add the change `header` claims, sequenced at `at`. A dead-lettered request can be redriven
     /// and close again: its acceptance and dispute then run from the latest close.
     pub fn record(&mut self, change: StateChange, header: HeaderDigest, at: Timestamp) {

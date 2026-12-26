@@ -234,6 +234,13 @@ pub enum BundleItem {
     /// change none of it. It carries no authority by itself: the sequencer checks it exactly as a
     /// send from that device.
     SignedOutbound(Signed<SendMessage>),
+    /// The same HPKE-sealed Welcome and bindings as the introduction service (§5.1).
+    SealedWelcome {
+        introduction: rtk_types::IntroductionId,
+        invitee: DeviceId,
+        #[serde(with = "serde_bytes")]
+        sealed: Vec<u8>,
+    },
 }
 
 impl Statement for SendMessage {

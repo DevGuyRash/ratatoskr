@@ -147,6 +147,8 @@ impl Catalog {
                     op.human_ceremony,
                 )
                 .map_err(refused)?;
+                let adapter = super::effect::declaration(op);
+                descriptor.keyed_lookup = adapter.durable_external_keys && adapter.external_lookup;
                 descriptor.external_retention_window = op.external_retention;
                 registry.register(descriptor).map_err(refused)?;
             }

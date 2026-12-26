@@ -252,6 +252,9 @@ pub struct GrowthDecision {
 /// Joining a space whose invitation waits in the airlock.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AirlockDecision {
+    /// Pinned from the signed invitation, absent for home and older proposals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreign_sequencer: Option<rtk_proto::BrokerId>,
     /// The space.
     pub space: SpaceId,
     /// Who invited.
@@ -266,6 +269,9 @@ pub struct AirlockDecision {
 /// proposes a direct space.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntroductionDecision {
+    /// Pinned from the signed invitation, absent for home and older proposals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreign_sequencer: Option<rtk_proto::BrokerId>,
     /// The introducing principal.
     pub sender: crate::Who,
     pub invitation_digest: [u8; 32],
@@ -304,18 +310,7 @@ pub struct EvidenceGapDecision {
     pub request: RequestId,
 }
 
-/// Settling a request that is `outcome-unknown: evidence-gap`, as its reconciler (§10.2).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GapResolution {
-    /// The space.
-    pub space: SpaceId,
-    /// The request.
-    pub request: RequestId,
-    /// The latest attempt on record, which the decision is about; `None` when there is none.
-    pub attempt: Option<rtk_types::AttemptId>,
-    /// What is recorded about it.
-    pub resolution: rtk_proto::Resolution,
-}
+pub use rtk_proto::GapResolution;
 
 /// A proposal with its rendering: exactly the text a conforming client shows and the digest its
 /// confirmation signs.
@@ -514,6 +509,10 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             }
         }
         TypedDecision::AirlockAsk(airlock) => {
+            if let Some(id) = airlock.foreign_sequencer {
+                text.push_str(&crate::operator_labels::exposure(true, id));
+                text.push('\n');
+            }
             if let crate::SpaceKind::BridgedPair {
                 bridge,
                 platform,
@@ -557,6 +556,10 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             text.push_str(&format!("Invitation digest: {}\nConfidentiality: {:?}; visibility: {:?}; minimum label: {:?}. Retention floor: {} milliseconds; ceiling: {:?}; auditor: {:?}.\n", hex(&airlock.invitation_digest), airlock.policy.policy.confidentiality, airlock.policy.policy.discoverability, airlock.policy.policy.min_label, airlock.policy.retention_floor.as_millis(), airlock.policy.retention_ceiling, airlock.policy.auditor));
         }
         TypedDecision::IntroductionAccept(intro) => {
+            if let Some(id) = intro.foreign_sequencer {
+                text.push_str(&crate::operator_labels::exposure(true, id));
+                text.push('\n');
+            }
             text.push_str(&format!(
                 "Who asks: {}.\nThey share no space with you, and propose a direct space {} with \
                  you, locked to you and them.\nAccept the introduction?\n",
@@ -605,7 +608,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             }
             let policy = &plan.template.policy;
             text.push_str(&format!("The new space starts from {}. Confidentiality: {:?}; discoverability: {:?}; joining: {:?}; label it aims at: {:?}. Everybody but its owner joins as an ordinary member.\nSettings do not carry over: the old space's retention limits, approval threshold, declared moderator and how recently members must have compared their views return to what the template says, and its owner sets them again.\n", plan.template.template.id(), policy.confidentiality, policy.discoverability, policy.join_mode, policy.min_label));
-            text.push_str("The old space stays stopped. No role, grant, approval, claim, effect key or message key carries over.\n");
+            text.push_str("The old space stays as it is. No role, grant, emergency stop, approval, claim, effect key or message key carries over: raise a stop again in the new space if it still has to hold.\n");
         }
         TypedDecision::AcknowledgeContradiction(contradiction) => {
             text.push_str(&format!(
@@ -634,25 +637,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             ));
         }
         TypedDecision::ReconcileEvidenceGap(gap) => {
-            text.push_str(&format!(
-                "Request {} in space {} is outcome-unknown: evidence-gap. The record of what was \
-                 attempted for it is incomplete or was already decided about, so nobody can tell \
-                 from it whether its effect happened.\n{}\n{}\n",
-                gap.request,
-                gap.space,
-                gap.attempt.map_or_else(
-                    || "No attempt is on record here.".to_owned(),
-                    |attempt| format!("The latest attempt on record here is {attempt}."),
-                ),
-                match gap.resolution {
-                    rtk_proto::Resolution::ConfirmedDone =>
-                        "Record that it happened? It will not be run again.",
-                    rtk_proto::Resolution::ConfirmedNotDone =>
-                        "Record that it did not happen? It may then be run once more, which repeats the effect if it did happen.",
-                    rtk_proto::Resolution::Abandoned =>
-                        "Abandon it? It will not be run again, and whether it happened stays unknown.",
-                }
-            ));
+            return Ok(gap.render(proposal.id, proposal.expiry));
         }
     }
     text.push_str(&format!(
@@ -1108,8 +1093,18 @@ pub(crate) fn separated_device(
     principal: PrincipalId,
     device: DeviceId,
 ) -> Result<()> {
+    separated_device_at(ctx, principal, device, ctx.now)
+}
+
+/// A decision replayed after the posture expired was made at the confirmation time.
+pub(crate) fn separated_device_at(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    device: DeviceId,
+    at: Timestamp,
+) -> Result<()> {
     let refused = || SdkError::Outcome(Outcome::SeparationRequired);
-    let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, device, ctx.now)?
+    let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, device, at)?
         .filter(|p| p.principal == principal)
         .ok_or_else(refused)?;
     if posture.declaration.controller_separation == rtk_types::ControllerSeparation::Cc3 {

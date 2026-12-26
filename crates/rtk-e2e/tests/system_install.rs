@@ -1,4 +1,3 @@
-#![cfg(target_os = "linux")]
 //! The Linux system install, proved where it can be: root, real accounts, systemd, socket peer
 //! credentials and file permissions in a disposable guest (PRD §17.5, §7.11, §20.1, §25 F2).
 //!
@@ -10,29 +9,35 @@
 //! says that this run leaves SC-2 unproven.
 //!
 //! The proof is a base, the installation up to SC-2, and parts that each start from what the base
-//! left, in a guest of their own ([`system_install::PARTS`]). Named on the command line, only those
+//! left, in a guest of their own ([`system_install::select`]). Named on the command line, only those
 //! parts run, on the base an earlier run left for the same builds; that proves nothing by itself.
 //!
 //! A passing run of all of it writes `system-install-proof.json` to the target directory: the exact build it
 //! proved and the steps it passed. `release-records sign` takes it to sign that build's
-//! conformance record. It also names what it does not cover: [`system_install::OPEN`] lists the parts
-//! that do not pass yet, which run only when they are named.
+//! conformance record.
+#[cfg(target_os = "linux")]
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
+#[cfg(target_os = "linux")]
 #[path = "support/guest.rs"]
 mod guest;
+#[cfg(target_os = "linux")]
 #[path = "../examples/release-records.rs"]
 mod release_records;
+#[cfg(target_os = "linux")]
 #[path = "support/mod.rs"]
 mod support;
+#[cfg(target_os = "linux")]
 #[path = "support/system_install.rs"]
 mod system_install;
 
+#[cfg(target_os = "linux")]
 use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
 
+#[cfg(target_os = "linux")]
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
@@ -45,12 +50,14 @@ fn main() {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn host(arguments: &[&str]) {
     let named: Vec<&str> = arguments
         .iter()
         .copied()
         .filter(|argument| !argument.starts_with('-'))
         .collect();
+    let parts = system_install::select(&named).unwrap_or_else(|error| panic!("{error}"));
     if let Some(reason) = guest::unavailable() {
         assert!(
             std::env::var_os("RTK_ALLOW_SKIP_GUEST").is_some_and(|value| value == "1"),
@@ -58,29 +65,6 @@ fn host(arguments: &[&str]) {
         );
         println!("test system_install ... skipped, SC-2 is unproven in this run: {reason}");
         return;
-    }
-    let open = system_install::OPEN;
-    let parts: Vec<&str> = system_install::PARTS
-        .into_iter()
-        .filter(|part| named.is_empty() || named.contains(part))
-        .chain(
-            open.map(|(part, ..)| part)
-                .into_iter()
-                .filter(|part| named.contains(part)),
-        )
-        .collect();
-    if parts.is_empty() {
-        println!(
-            "system_install: no part has this name; the parts are {:?}, and not passing yet {:?}",
-            system_install::PARTS,
-            open.map(|(part, ..)| part)
-        );
-        return;
-    }
-    if named.is_empty() {
-        for (part, claim, known) in open {
-            println!("test system_install {part} ... ignored, {claim}: {known}");
-        }
     }
     let target = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
     let work = tempfile::Builder::new()
@@ -128,7 +112,7 @@ fn host(arguments: &[&str]) {
         std::fs::write(&builds, digests).unwrap();
     }
     // Each guest has four gigabytes: two at a time.
-    let waiting = std::sync::Mutex::new(parts.into_iter());
+    let waiting = std::sync::Mutex::new(parts.iter().copied());
     let next = || waiting.lock().unwrap().next();
     let finished: Vec<_> = std::thread::scope(|scope| {
         let runners: Vec<_> = (0..2)
@@ -152,7 +136,7 @@ fn host(arguments: &[&str]) {
     assert_eq!(failed, 0, "{failed} parts of the proof failed");
     reports.extend(finished.into_iter().map(Result::unwrap));
     if !named.is_empty() {
-        println!("test system_install ... only {named:?} passed; SC-2 is unproven in this run");
+        println!("test system_install ... only {parts:?} passed; SC-2 is unproven in this run");
         return;
     }
 
@@ -175,10 +159,7 @@ fn host(arguments: &[&str]) {
         .find(|init| !init.is_null())
         .expect("a veiled use ran")
         .clone();
-    proof["not_covered"] = open
-        .map(|(_, claim, known)| serde_json::json!({"claim": claim, "known": known}))
-        .to_vec()
-        .into();
+    proof["not_covered"] = serde_json::json!([]);
     let proof_file = target.parent().unwrap().join("system-install-proof.json");
     std::fs::write(&proof_file, serde_json::to_vec_pretty(&proof).unwrap()).unwrap();
     signs_records(work.path(), &proof_file);
@@ -191,6 +172,7 @@ fn host(arguments: &[&str]) {
 
 /// Put `built` at `to` without its symbols. They are nearly half of it, and the guest reads, hashes
 /// and copies each program many times.
+#[cfg(target_os = "linux")]
 fn stage(built: &Path, to: &Path) {
     let stripped = std::process::Command::new("strip")
         .arg("--strip-all")
@@ -202,6 +184,7 @@ fn stage(built: &Path, to: &Path) {
 }
 
 /// The directory the guest of `part` sees at `/proof`: the builds, and what the base left.
+#[cfg(target_os = "linux")]
 fn share(work: &Path, part: &str, base: Option<&Path>) -> PathBuf {
     let share = work.join(part);
     std::fs::create_dir_all(share.join("bin")).unwrap();
@@ -217,6 +200,7 @@ fn share(work: &Path, part: &str, base: Option<&Path>) -> PathBuf {
 }
 
 /// Run `part` in a guest of its own, print what it said, and give its report.
+#[cfg(target_os = "linux")]
 fn ran(share: &Path, part: &str) -> serde_json::Value {
     let console = guest::boot(share, Duration::from_secs(90 * 60));
     let log = std::fs::read_to_string(share.join("log")).unwrap_or_default();
@@ -230,6 +214,7 @@ fn ran(share: &Path, part: &str) -> serde_json::Value {
 
 /// Whoever ships the build turns this proof into the records an installer verifies, and cannot
 /// with a proof of other bytes.
+#[cfg(target_os = "linux")]
 fn signs_records(share: &Path, proof: &Path) {
     let desk = share.join("release-desk");
     let output = share.join("records");
@@ -273,3 +258,6 @@ fn signs_records(share: &Path, proof: &Path) {
         .is_err()
     );
 }
+
+#[cfg(not(target_os = "linux"))]
+fn main() {}

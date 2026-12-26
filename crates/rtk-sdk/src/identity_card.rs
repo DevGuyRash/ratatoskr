@@ -36,7 +36,7 @@ const MAX_CANDIDATE: usize = 64 * 1024;
 const MAX_INLINE: usize = 256 * 1024;
 /// The most a Welcome takes: every exchange that carries one relays it in one frame, of 1 MiB
 /// unless the broker's operator chose more, beside its sender's own card.
-const MAX_WELCOME: usize = 768 * 1024;
+pub(crate) const MAX_WELCOME: usize = 768 * 1024;
 /// What the tree of a group takes in the MLS part of a Welcome, by member, before there is one.
 pub(crate) const TREE: usize = 1024;
 /// The most a newcomer takes in of cards left at the broker.
@@ -49,6 +49,7 @@ const EXCHANGE: DurationMs = DurationMs::from_days(14);
 const KEPT: DurationMs = DurationMs::from_days(28);
 const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// The cards left at the broker for the newcomers of a space.
+const SNAPSHOT: &str = "introduction-card-snapshot";
 const STORED: &str = "stored-introductions";
 /// The members a Welcome introduces, by its commit.
 const FOR_WELCOME: &str = "welcome-introductions";
@@ -366,7 +367,9 @@ pub(crate) fn introductions(
         .tx
         .get(STORED, space.as_bytes())?
         .ok_or(Outcome::CasConflict)?;
-    if stored.until < ctx.now.saturating_add(EXCHANGE) {
+    if stored.until < ctx.now.saturating_add(EXCHANGE)
+        || !ctx.tx.exists(SNAPSHOT, &stored.place.hash)?
+    {
         return Err(Outcome::CasConflict.into());
     }
     // A newcomer learns who the members are, and not who left.
@@ -390,6 +393,29 @@ pub(crate) fn introductions(
     })
 }
 
+/// For an offline recipient, include the same snapshot the online Welcome points at.
+/// Later arrivals are not disclosed and updated inline cards supersede the snapshot.
+pub(crate) fn portable(ctx: &Ctx<'_>, mut welcome: crate::Welcome) -> Result<crate::Welcome> {
+    if let Some(place) = welcome.stored.take() {
+        let bytes: serde_bytes::ByteBuf = ctx
+            .tx
+            .get(SNAPSHOT, &place.hash)?
+            .ok_or(Outcome::PolicyInputStale)?;
+        let cards: Vec<IdentityCard> = crate::store::decode(&bytes)?;
+        let inline: BTreeSet<_> = welcome
+            .introductions
+            .iter()
+            .map(IdentityCard::principal)
+            .collect();
+        welcome.introductions.extend(
+            cards
+                .into_iter()
+                .filter(|card| !inline.contains(&card.principal())),
+        );
+    }
+    Ok(welcome)
+}
+
 /// The members `welcome` introduces: in it, and at the broker as [`Endpoint::meet_members`] read them.
 pub(crate) fn introduced(ctx: &Ctx<'_>, welcome: &crate::Welcome) -> Result<BTreeSet<PrincipalId>> {
     let mut introduced: BTreeSet<_> = welcome
@@ -410,17 +436,30 @@ pub(crate) fn introduced(ctx: &Ctx<'_>, welcome: &crate::Welcome) -> Result<BTre
 pub(crate) fn require_carried(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
-    invitation: &Signed<crate::Invitation>,
+    offer: &crate::JoinOffer,
     mls: usize,
     introductions: &Introductions,
 ) -> Result<()> {
     // The checkpoint names the head of each device's chain.
     const HEAD: usize = 128;
+    let roster = crate::space::roster(ctx, space)?;
+    // Labels travel in the sealed handoff. The Add's carrier has yet to sequence
+    // the candidate's declaration, so include it in the estimate here.
+    let mut labels = crate::label_state::snapshot(ctx, space, &roster)?;
+    if let Some(d) = &offer.egress {
+        labels
+            .declarations
+            .retain(|(_, old)| old.statement.device != d.statement.device);
+        labels
+            .declarations
+            .push((rtk_types::Seq(u64::MAX), d.clone()));
+    }
     let size = [
         mls,
+        rtk_codec::to_vec(&labels)?.len(),
         crate::newcomer::state_size(ctx, space)?,
-        rtk_codec::to_vec(invitation)?.len(),
-        crate::space::roster(ctx, space)?.len() * HEAD,
+        rtk_codec::to_vec(&offer.invitation)?.len(),
+        roster.len() * HEAD,
         rtk_codec::to_vec(introductions)?.len(),
     ]
     .into_iter()
@@ -436,11 +475,11 @@ pub(crate) fn hold(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     commit: crate::OutboxId,
-    invitation: &Signed<crate::Invitation>,
+    offer: &crate::JoinOffer,
     mls: usize,
     introductions: &Introductions,
 ) -> Result<()> {
-    require_carried(ctx, space, invitation, mls, introductions)?;
+    require_carried(ctx, space, offer, mls, introductions)?;
     ctx.tx.put(FOR_WELCOME, &commit.0, introductions)
 }
 
@@ -667,7 +706,7 @@ impl Endpoint {
         let blob = self
             .prepare_attachment(
                 space,
-                std::io::Cursor::new(cards),
+                std::io::Cursor::new(cards.clone()),
                 "introductions".into(),
                 "application/octet-stream".into(),
                 MAX_STORED,
@@ -693,6 +732,8 @@ impl Endpoint {
             tracing::debug!(outcome = %error.outcome(), "stored introductions have no expiry at the broker");
         }
         self.run(move |ctx| {
+            ctx.tx
+                .put(SNAPSHOT, &place.hash, serde_bytes::Bytes::new(&cards))?;
             if let Some(older) = ctx.tx.get::<Stored>(STORED, space.as_bytes())? {
                 // A Welcome that names it may still be on its way.
                 let replaced = [space.as_bytes().as_slice(), &older.place.hash].concat();
@@ -740,7 +781,18 @@ impl Endpoint {
                 failure.get_or_insert(error);
                 continue;
             }
-            self.run(move |ctx| ctx.tx.delete(STORED, &key)).await?;
+            self.run(move |ctx| {
+                ctx.tx.delete(SNAPSHOT, &hash)?;
+                if ctx
+                    .tx
+                    .get::<Stored>(STORED, &key)?
+                    .is_some_and(|current| current.place.hash == hash)
+                {
+                    ctx.tx.delete(STORED, &key)?;
+                }
+                Ok(())
+            })
+            .await?;
         }
         failure.map_or(Ok(()), Err)
     }

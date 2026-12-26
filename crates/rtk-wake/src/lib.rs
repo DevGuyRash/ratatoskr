@@ -207,7 +207,7 @@ impl WakeRequest {
 }
 
 /// The set of principals a role proof permits a sender to wake.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WakeTargetScope {
     /// The role may wake any principal in the message audience.
     Any,
@@ -234,7 +234,7 @@ impl WakeTargetScope {
 /// both the broker and endpoint; this crate never interprets role or capability tokens. Validity
 /// intervals must come from the caller's authenticated, sequenced role history, including every
 /// tightening through the message sequence; an obsolete proof alone cannot establish its end.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WakeRights {
     /// The highest ordinary wake level; capped at `urgent` when evaluated.
     pub ceiling: WakeLevel,
@@ -336,7 +336,7 @@ impl WakeGrant {
 
 /// A fixed-window counter used for sender, recipient, group, role and ping limits. A zero-length
 /// window is deny-all; it can never be interpreted as an unlimited policy.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct WakeBudget {
     capacity: u32,
     used: u32,
@@ -395,7 +395,7 @@ impl WakeBudget {
 }
 
 /// Role bucket identity. Kept separate from space IDs and principal IDs.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 pub struct RoleId(String);
 impl RoleId {
     pub fn new(name: &str) -> Result<Self, WakeError> {
@@ -406,7 +406,7 @@ impl RoleId {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 enum BudgetKey {
     Sender(PrincipalId),
     Recipient(PrincipalId),
@@ -416,7 +416,7 @@ enum BudgetKey {
 
 /// Hierarchical wake budgets. Sender and recipient buckets are mandatory: unseen principals get
 /// the configured defaults rather than an unlimited path. Group and role buckets stay optional.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct WakeBudgetLedger {
     default_sender: WakeBudget,
     default_recipient: WakeBudget,
@@ -660,7 +660,11 @@ pub fn grant_wake(input: WakeGrantInput<'_>) -> Result<WakeGrant, WakeError> {
         });
     }
 
-    if let Some(covering_level) = coalescer.covering_level(now, recipient, granted) {
+    // Each safe-point request has its own deadline and report. It cannot borrow a
+    // previous grant, even when two requests arrive within one briefing window.
+    if requested != WakeLevel::Interrupt
+        && let Some(covering_level) = coalescer.covering_level(now, recipient, granted)
+    {
         return Ok(WakeGrant {
             requested,
             granted: WakeLevel::None,
@@ -1123,7 +1127,7 @@ pub fn validate_hop_count(
 }
 
 /// Cycle detection over authenticated wakes, scoped to one space. Drivers record each non-duplicate granted wake once. Self-wakes are ignored; a cycle must repeat every edge at least `min_traversals` times without an inactivity gap of `window` on that edge. State exhaustion fails closed with `overloaded`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct WakeCycleDetector {
     edges: BTreeMap<PrincipalId, BTreeMap<PrincipalId, (Timestamp, u64)>>,
     quarantined: BTreeSet<PrincipalId>,
@@ -1535,4 +1539,83 @@ pub fn resolve_mention(
         result.wake_outcome = Some(Outcome::Overloaded);
     }
     Ok(result)
+}
+
+/// Durable §11.2/§11.5 history of a broker space. Only sender and recipient
+/// buckets are configured by the broker. Names and operator limits stay out of
+/// the checkpoint, so a restart uses today's limits with the actual charges.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct WakeHistory {
+    charges: Vec<(PrincipalId, bool, Timestamp, u32)>,
+    covering: BTreeMap<PrincipalId, (Timestamp, WakeLevel)>,
+    edges: BTreeMap<PrincipalId, BTreeMap<PrincipalId, (Timestamp, u64)>>,
+    quarantined: BTreeSet<PrincipalId>,
+}
+
+impl WakeHistory {
+    pub fn capture(
+        budgets: &WakeBudgetLedger,
+        coalescer: &WakeCoalescer,
+        cycles: &WakeCycleDetector,
+        now: Timestamp,
+    ) -> Self {
+        let charges = budgets
+            .buckets
+            .iter()
+            .filter_map(|(key, budget)| {
+                let (principal, sender) = match key {
+                    BudgetKey::Sender(p) => (*p, true),
+                    BudgetKey::Recipient(p) => (*p, false),
+                    _ => return None,
+                };
+                let start = budget.window_started?;
+                (now.saturating_since(start) < budget.window).then_some((
+                    principal,
+                    sender,
+                    start,
+                    budget.used,
+                ))
+            })
+            .collect();
+        Self {
+            charges,
+            covering: coalescer.entries.clone(),
+            edges: cycles.edges.clone(),
+            quarantined: cycles.quarantined.clone(),
+        }
+    }
+
+    pub fn restore(
+        self,
+        sender: WakeBudget,
+        recipient: WakeBudget,
+        window: DurationMs,
+    ) -> (WakeBudgetLedger, WakeCoalescer, WakeCycleDetector) {
+        let mut ledger = WakeBudgetLedger::new(sender, recipient);
+        for (principal, sending, started, used) in self.charges {
+            let (key, mut bucket) = if sending {
+                (BudgetKey::Sender(principal), ledger.default_sender.clone())
+            } else {
+                (
+                    BudgetKey::Recipient(principal),
+                    ledger.default_recipient.clone(),
+                )
+            };
+            bucket.window_started = Some(started);
+            bucket.used = used;
+            ledger.buckets.insert(key, bucket);
+        }
+        (
+            ledger,
+            WakeCoalescer {
+                window,
+                entries: self.covering,
+            },
+            WakeCycleDetector {
+                edges: self.edges,
+                quarantined: self.quarantined,
+                ..Default::default()
+            },
+        )
+    }
 }

@@ -31,15 +31,19 @@ use rtk_types::{
 use rtk_wake::QuorumDecision;
 
 on_both! {
+    a_reconciliation_must_match_the_evidence_at_append => reconcile_evidence;
+    only_completed_external_content_deliveries_are_declassifications => exports;
     a_commit_yields_only_to_a_change_of_authority => overtaken_commit;
     a_change_of_authority_counts_by_what_its_sender_could_do_then => overtaken_by_former_editors;
     apns_uses_h2_and_rotating_credential_handles_for_content_free_pings => push_apns;
     requests_carry_authenticated_ancestry_within_the_hop_limit => ancestry;
     one_claim_generation_is_valid_and_stale_holders_are_fenced => claims;
+    only_the_requester_can_cancel_between_workers => cancel_between_workers;
     operator_force_close_is_journaled_idempotent_and_fences_new_attempts => force_close_requests;
     floor_changes_are_authorized_and_no_ops_keep_the_generation => floor_changes;
     an_editor_of_named_roles_realigns_enforced_rights_and_nothing_else => realigned_rights;
     a_lapsed_or_given_up_claim_authorizes_no_attempt => lapsed_claims;
+    same_lease_actors_share_the_last_wake_token => shared_wake_budget;
     wake_grants_never_exceed_the_request_and_are_signed_apart => wakes;
     an_interrupt_needs_its_own_right => interrupts;
     recipients_consent_filters_bound_wakes_and_dispatch => consent_filters;
@@ -422,6 +426,12 @@ async fn realigned_rights(env: Env) {
         &mut [&mut editor, &mut subject],
     )
     .await;
+    let read = rtk_broker::retention_policy::Read { space };
+    let outsider_id = env.org.identity();
+    let mut outsider = Client::connect(broker.addr, &env.ca, &outsider_id).await;
+    assert_eq!(refused(&outsider.call(&read).await), Outcome::NotFound);
+    outsider.close().await;
+
     let urgent = || Spec::text().wake(WakeLevel::Urgent, [owner_id.principal]);
     let accepted: SendAccepted =
         open_or_refusal(&send(&mut subject, space, &urgent(), b"before").await).unwrap();
@@ -457,7 +467,7 @@ async fn realigned_rights(env: Env) {
     assigning
         .assignments
         .insert(editor_id.principal, BTreeSet::from(["owner".to_owned()]));
-    // It neither passes on what it does not hold nor takes an assigned role's right away.
+    // It neither passes on what it does not hold nor takes away the assigned right to send.
     let beyond = next(
         &initial,
         Departure {
@@ -488,8 +498,31 @@ async fn realigned_rights(env: Env) {
         open_or_refusal(&send(&mut subject, space, &spec, b"after").await).unwrap();
     assert_eq!(accepted.wake, None, "granted as asked");
 
+    // A role editor can lower even the default wake ceiling without silencing the sender.
+    let quiet = next(
+        &raised,
+        Departure {
+            withheld: [right("wake:normal")].into(),
+            ..Default::default()
+        },
+    );
+    open_or_refusal::<AuthorityAck>(&editor.call(&change(&quiet)).await).unwrap();
+    let observed: rtk_broker::retention_policy::Current =
+        open_or_refusal(&subject.call(&read).await).unwrap();
+    assert_eq!(observed.space, space);
+    assert_eq!(observed.policy, quiet);
+    let mut spec = urgent();
+    spec.policy_generation = quiet.generation;
+    let accepted: SendAccepted =
+        open_or_refusal(&send(&mut subject, space, &spec, b"quiet").await).unwrap();
+    assert_eq!(
+        accepted.wake.as_ref().map(ToString::to_string).as_deref(),
+        Some("wake-denied: no-right")
+    );
+    assert_eq!(accepted.annotation.statement.wake_granted, WakeLevel::None);
+
     // The next alignment replaces the last one whole. An administrator publishes any.
-    let muted = withholding(&raised);
+    let muted = withholding(&quiet);
     open_or_refusal::<AuthorityAck>(&owner.call(&change(&muted)).await).unwrap();
     let mut spec = Spec::text();
     spec.policy_generation = muted.generation;
@@ -587,6 +620,38 @@ async fn ancestry(env: Env) {
 
     owner.close().await;
     reader.close().await;
+    broker.stop().await;
+}
+
+async fn cancel_between_workers(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut first = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut second = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut first, &mut second]).await;
+    let request = Spec::request(EffectClass::E3);
+    open_or_refusal::<SendAccepted>(&send(&mut owner, space, &request, b"work").await).unwrap();
+    for change in [StateChange::Claim, StateChange::Decline] {
+        let spec = Spec::claim(request.request, change, Generation(1));
+        open_or_refusal::<SendAccepted>(&send(&mut first, space, &spec, b"work").await).unwrap();
+    }
+
+    let mut cancel = Spec::claim(request.request, StateChange::Cancel, Generation(0));
+    cancel.kind = Kind::Control;
+    assert_eq!(
+        refused(&send(&mut second, space, &cancel, b"stop").await),
+        Outcome::Fenced
+    );
+    open_or_refusal::<SendAccepted>(&send(&mut owner, space, &cancel, b"stop").await).unwrap();
+    let takeover = Spec::claim(request.request, StateChange::Claim, Generation(2));
+    assert_eq!(
+        refused(&send(&mut second, space, &takeover, b"mine").await),
+        Outcome::Fenced
+    );
+
+    owner.close().await;
+    first.close().await;
+    second.close().await;
     broker.stop().await;
 }
 
@@ -785,7 +850,13 @@ async fn wakes(env: Env) {
     let reader_id = env.org.identity();
     let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
     let mut member = Client::connect(broker.addr, &env.ca, &member_id).await;
-    let mut reader = Client::connect(broker.addr, &env.ca, &reader_id).await;
+    let mut reader = Client::connect_offering(
+        broker.addr,
+        &env.ca,
+        &reader_id,
+        &[rtk_types::capabilities::WAKE_JOIN.parse().unwrap()],
+    )
+    .await;
     let policy = with_reader(owner_id.principal, reader_id.principal);
     let (space, _) = space_with_policy(&mut owner, policy, &mut [&mut member, &mut reader]).await;
 
@@ -850,12 +921,40 @@ async fn wakes(env: Env) {
             "coalesced"
         );
     }
-    let at_reader = items_through(&mut reader, last, WAIT).await;
-    let woken = at_reader
-        .iter()
-        .filter(|item| wake_of(item) != WakeLevel::None)
-        .count();
-    assert_eq!(woken, 1, "one wake, five deliveries");
+    let first = items_through(&mut reader, last - 4, WAIT).await;
+    assert_eq!(wake_of(first.last().unwrap()), WakeLevel::Urgent);
+    for seq in last - 3..=last {
+        let frame = reader.next(WAIT).await.unwrap();
+        let joined: rtk_proto::JoinedDelivery = frame.open().unwrap();
+        let proof = joined.join.verify(&broker.key).unwrap();
+        assert_eq!(proof.message.seq.0, seq);
+        assert_eq!(proof.recipient, reader_id.principal);
+        assert_eq!(proof.level, WakeLevel::Urgent);
+        assert_eq!(
+            proof.message,
+            joined.delivery.annotation.statement.message_ref()
+        );
+        assert_eq!(
+            joined.delivery.annotation.statement.wake_granted,
+            WakeLevel::None
+        );
+    }
+
+    // Replay the same position with and without the optional capability.
+    let read = rtk_proto::CursorRead {
+        space,
+        after: Seq(last - 1),
+        max: 1,
+    };
+    let replay: rtk_proto::JoinedDelivery = reader.call(&read).await.open().unwrap();
+    assert_eq!(
+        replay.join.verify(&broker.key).unwrap().message.seq,
+        Seq(last)
+    );
+    reader.close().await;
+    let mut reader = Client::connect(broker.addr, &env.ca, &reader_id).await;
+    let legacy: rtk_proto::Deliver = reader.call(&read).await.open().unwrap();
+    assert_eq!(legacy, replay.delivery);
 
     for client in [owner, member, reader] {
         client.close().await;
@@ -1212,6 +1311,63 @@ async fn quiet_hours(env: Env) {
     broker.stop().await;
 }
 
+/// §11.2 and the sequencer fence. Both actors are live before either spends
+/// a token. Space the sends beyond coalescing so it cannot hide a double grant.
+async fn shared_wake_budget(env: Env) {
+    let clock = Arc::new(rtk_env::ManualClock::new(now()));
+    let start = || Start {
+        clock: Some(clock.clone()),
+        limits: Limits {
+            wake_sender_budget: 1,
+            wake_recipient_budget: 1,
+            wake_budget_window_ms: 5_000,
+            wake_window_ms: 1000,
+            ..Limits::default()
+        },
+        ..Start::default()
+    };
+    let a = env.start(start()).await;
+    let stores = Stores {
+        state: "other-state".into(),
+        ..Stores::main(&env)
+    };
+    let b = env.start_with(&stores, env.seed, start(), None).await;
+    let owner = env.org.identity();
+    let agent = env.org.identity();
+    let mut first = Client::connect(a.addr, &env.ca, &owner).await;
+    let mut second = Client::connect(b.addr, &env.ca, &owner).await;
+    let mut recipient = Client::connect(a.addr, &env.ca, &agent).await;
+    let (space, _) = space_with(&mut first, &mut [&mut recipient]).await;
+    send_text(&mut second, space, 1, b"load second actor").await;
+
+    let wake = Spec::text().wake(WakeLevel::Normal, [agent.principal]);
+    // Reverse the winner in the next budget window to exercise both caches.
+    for (via_first, elapsed_ms, granted) in [
+        (true, 0, true),
+        (false, 1001, false),
+        (true, 1001, false),
+        (false, 5_001, true),
+        (true, 1001, false),
+    ] {
+        clock.advance(DurationMs::from_millis(elapsed_ms));
+        let client = if via_first { &mut first } else { &mut second };
+        let accepted: SendAccepted =
+            open_or_refusal(&send(client, space, &wake, b"wake").await).unwrap();
+        assert!(!accepted.deduplicated);
+        assert_eq!(
+            accepted.wake,
+            (!granted).then_some(Outcome::WakeDowngraded {
+                reason: Some(WakeReason::RateLimit),
+            })
+        );
+    }
+    first.close().await;
+    second.close().await;
+    recipient.close().await;
+    a.stop().await;
+    b.stop().await;
+}
+
 /// Two brokers on the same stores: the one that grants a space's wakes goes by the quiet hours and
 /// the consent filter (§11.2, §12.9) that a member gave the other, though it asked before.
 async fn another_broker(env: Env) {
@@ -1417,6 +1573,10 @@ async fn quorums(env: Env) {
         QuorumDecision::Fired
     );
 
+    let met = state(&mut second, &claimed).await.unwrap();
+    let unmet = state(&mut second, &unclaimed).await.unwrap();
+    assert_eq!(unmet.arrived, [ids[2].principal].into());
+
     // One member's conditions leave room for the others', and decided ones make room in time.
     let later = rtk_env::Clock::now(&*clock).saturating_add(DurationMs::from_hours(1));
     let more = |id| QuorumWatch {
@@ -1442,6 +1602,16 @@ async fn quorums(env: Env) {
         ..more(18)
     };
     state(&mut second, &after).await.unwrap();
+
+    // Registering another watch reclaimed the old slots while the watcher was away.
+    assert_eq!(state(&mut second, &claimed).await.unwrap(), met);
+    assert_eq!(state(&mut second, &unclaimed).await.unwrap(), unmet);
+    let another = QuorumWatch {
+        deadline: after.deadline,
+        ..watch(19, QuorumTarget::Message(message), 1)
+    };
+    state(&mut owner, &another).await.unwrap();
+    assert_eq!(state(&mut owner, &both).await.unwrap(), fired);
 
     // A burn takes the count with it: nobody can ask who acknowledged the message.
     let burn = rtk_proto::Signed::sign(
@@ -2720,5 +2890,240 @@ async fn host_ingest(env: Env) {
     let broker = env.start(Start::default()).await;
     let https = Https::new(broker.addr, &env.ca);
     assert_eq!(post(&https, &late, "too late").await, 404);
+    broker.stop().await;
+}
+
+async fn exports(env: Env) {
+    use rtk_proto::{
+        AttemptAck, AttemptAppend, AttemptEvent, DisclosureIntent, DisclosurePath, DisclosureState,
+        EvidenceEvent, OutcomeRecord, OutcomeStatus, Signed,
+    };
+    use rtk_retention::audit::{AuditKind, AuditSubject};
+    let broker = env.start(Start::default()).await;
+    let id = env.org.identity();
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut client]).await;
+    owner.close().await;
+    let mut expected = 0;
+    for (path, status, state, exported) in [
+        (
+            DisclosurePath::Webhook,
+            OutcomeStatus::FailedDefinite,
+            DisclosureState::Rejected,
+            false,
+        ),
+        (
+            DisclosurePath::Webhook,
+            OutcomeStatus::Unknown,
+            DisclosureState::Possible,
+            false,
+        ),
+        (
+            DisclosurePath::Projection,
+            OutcomeStatus::Done,
+            DisclosureState::Acknowledged,
+            false,
+        ),
+        (
+            DisclosurePath::Webhook,
+            OutcomeStatus::Done,
+            DisclosureState::Acknowledged,
+            true,
+        ),
+        (
+            DisclosurePath::Bridge("mirror".into()),
+            OutcomeStatus::Done,
+            DisclosureState::Acknowledged,
+            true,
+        ),
+    ] {
+        let request = request_and_claim(&mut client, space, EffectClass::E3).await;
+        let mut append = attempt(&id, space, request, Generation(1), EffectClass::E3);
+        let EvidenceEvent::Attempt(a) = &append.event else {
+            unreachable!()
+        };
+        let mut record = a.record().statement.clone();
+        let ledger_id = rtk_proto::LedgerId::from_bytes(random16());
+        record.disclosure_ref = Some(ledger_id);
+        let intent = DisclosureIntent {
+            ledger_id,
+            attempt_id: record.attempt_id,
+            space,
+            object: rtk_proto::DisclosedObject::Space,
+            recipient_class: if matches!(path, DisclosurePath::Bridge(_)) {
+                rtk_proto::RecipientClass::NamedPlatform
+            } else {
+                rtk_proto::RecipientClass::NamedSink
+            },
+            path,
+            host_operated: false,
+            actor: id.device,
+            time: record.time,
+            expiry: None,
+        };
+        append.event = EvidenceEvent::Attempt(Box::new(
+            AttemptEvent::new(
+                Signed::sign(record.clone(), &id.key).unwrap(),
+                Some(Signed::sign(intent, &id.key).unwrap()),
+                Default::default(),
+            )
+            .unwrap(),
+        ));
+        open_or_refusal::<AttemptAck>(&client.call(&append).await).unwrap();
+        let count = |events: Vec<rtk_retention::audit::AuditEvent>| {
+            events
+                .iter()
+                .filter(|e| {
+                    e.kind == AuditKind::Declassified
+                        && e.actor == Some(id.device)
+                        && e.subject == AuditSubject::Space(space)
+                })
+                .count()
+        };
+        assert_eq!(count(broker.audited(space).await), expected);
+        let outcome = OutcomeRecord {
+            attempt_id: record.attempt_id,
+            effect_id: record.effect_id,
+            request_id: request,
+            claim_generation: Generation(1),
+            executor: id.device,
+            time: now(),
+            status,
+            details_seq: Some(Seq(1)),
+            disclosure_state: Some(state),
+        };
+        let result = AttemptAppend {
+            space,
+            event: EvidenceEvent::Outcome(Signed::sign(outcome, &id.key).unwrap()),
+        };
+        for _ in 0..2 {
+            open_or_refusal::<AttemptAck>(&client.call(&result).await).unwrap();
+        }
+        expected += usize::from(exported);
+        assert_eq!(count(broker.audited(space).await), expected);
+    }
+    client.close().await;
+    broker.stop().await;
+}
+
+/// §10.2 and §20.1. The same authorized caller can resolve an ordinary unknown,
+/// but a missing attempt or an earlier decision changes what the journal requires.
+async fn reconcile_evidence(env: Env) {
+    use rtk_proto::{
+        AttemptAck, AttemptAppend, CeremonyChannel, CeremonyClass, CeremonyConfirmation,
+        CeremonyDecision, EvidenceEvent, Proposal, ReconciliationCeremony, ReconciliationRecord,
+        Resolution, Signed,
+    };
+    let broker = env.start(Start::default()).await;
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut member]).await;
+    let request = request_and_claim(&mut owner, space, EffectClass::E3).await;
+    let append = attempt(&id, space, request, Generation(1), EffectClass::E3);
+    let EvidenceEvent::Attempt(a) = &append.event else {
+        unreachable!()
+    };
+    let attempt_id = a.record().statement.attempt_id;
+    let time = now();
+    let token = ReconciliationRecord {
+        attempt_id,
+        request_id: request,
+        effect_id: a.record().statement.effect_id,
+        resolution: Resolution::Abandoned,
+        reconciler: id.device,
+        time,
+        next_attempt_epoch: None,
+        ceremony: None,
+    };
+    let submit = async |client: &mut Client, record: ReconciliationRecord| {
+        let event = EvidenceEvent::Reconciliation(Signed::sign(record, &id.key).unwrap());
+        open_or_refusal::<AttemptAck>(&client.call(&AttemptAppend { space, event }).await)
+    };
+    assert_eq!(
+        submit(&mut owner, token.clone()).await.unwrap_err(),
+        Outcome::PolicyDenied
+    );
+    open_or_refusal::<AttemptAck>(&owner.call(&append).await).unwrap();
+
+    let confirm = |previous: Option<Resolution>| {
+        let proposal = Proposal {
+            id: rtk_types::ProposalId::from_bytes(random16()),
+            class: CeremonyClass::AcknowledgeEvidenceGap,
+            principal: id.principal,
+            created_at: time,
+            expiry: time.saturating_add(DurationMs::from_hours(1)),
+            decision: Vec::new(),
+        };
+        let replaces = if previous.is_some() {
+            "This replaces the previous decision of abandoned.\n"
+        } else {
+            ""
+        };
+        let text = format!(
+            "Request {request} in space {space} is outcome-unknown: evidence-gap. The record of what was attempted for it is incomplete or was already decided about, so nobody can tell from it whether its effect happened.\nThe latest attempt on record here is {attempt_id}.\nRecord that it happened? It will not be run again.\n{replaces}Proposal {}; decide before {}.\n",
+            proposal.id,
+            proposal.expiry.rfc3339()
+        );
+        let confirmation = Signed::sign(
+            CeremonyConfirmation {
+                proposal: proposal.id,
+                class: proposal.class,
+                decision: CeremonyDecision::Confirm,
+                channel: CeremonyChannel::SeparateDevice,
+                device: id.device,
+                confirmed_at: time,
+                rendered: rtk_proto::rendered_digest(&proposal, &text).unwrap(),
+            },
+            &id.key,
+        )
+        .unwrap();
+        ReconciliationRecord {
+            resolution: Resolution::ConfirmedDone,
+            ceremony: Some(Box::new(ReconciliationCeremony {
+                created_at: time,
+                expiry: proposal.expiry,
+                confirmation,
+                previous,
+            })),
+            ..token.clone()
+        }
+    };
+    let concurrent = confirm(None);
+    let ack = submit(&mut owner, token.clone()).await.unwrap();
+    assert!(ack.reconciliation.is_some());
+    assert!(
+        submit(&mut owner, token.clone())
+            .await
+            .unwrap()
+            .deduplicated
+    );
+    assert_eq!(
+        submit(&mut owner, concurrent).await.unwrap_err(),
+        Outcome::PolicyInputStale
+    );
+    let confirmed = confirm(Some(Resolution::Abandoned));
+    let mut changed = confirmed.clone();
+    changed.resolution = Resolution::Abandoned;
+    assert_eq!(
+        submit(&mut owner, changed).await.unwrap_err(),
+        Outcome::PolicyDenied
+    );
+    assert!(
+        submit(&mut owner, confirmed)
+            .await
+            .unwrap()
+            .reconciliation
+            .is_some()
+    );
+    let mut reversal = token;
+    reversal.time = time.saturating_add(DurationMs::from_secs(1));
+    assert_eq!(
+        submit(&mut owner, reversal).await.unwrap_err(),
+        Outcome::PolicyDenied
+    );
+    member.close().await;
+    owner.close().await;
     broker.stop().await;
 }

@@ -377,31 +377,42 @@ async fn scenario(mut env: Env) {
     client.wait_accepted(export, WAIT).await.unwrap();
     let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
     let sender = sdk::Member::enroll(&pki, 816, PrincipalKind::Human).await;
-    let sender_identity = sender.endpoint.identity().await.unwrap();
-    broker
-        .running
-        .kt_append(
-            rtk_kt::LookupIdentifier::Principal(sender.principal),
-            rtk_kt::KtEntry {
-                principal: sender.principal,
-                devices: vec![sender_identity.certificate.statement.clone()],
-                custodian_keys: Vec::new(),
-                credentials: vec![sender_identity.credential.statement.clone()],
-                controller_set: sender_identity.credential.statement.controller_set.clone(),
-                attributes: Vec::new(),
-            },
-        )
-        .await;
-    sdk::introduce(&member, &sender).await;
-    let sender_client = BrokerClient::start_gateway(sender.endpoint.clone(), connector());
-    sender_client.connected(WAIT).await.unwrap();
-    sdk::join(&pki, &member, &client, &sender, space).await;
-    let consent = sender
-        .endpoint
-        .publish_derivative_consent(space, DerivativeValue::Allow)
-        .await
-        .unwrap();
-    sender_client.wait_accepted(consent, WAIT).await.unwrap();
+    let second = sdk::Member::enroll(&pki, 817, PrincipalKind::Human).await;
+    let third = sdk::Member::enroll(&pki, 818, PrincipalKind::Human).await;
+    sdk::introduce(&sender, &third).await;
+    sdk::introduce(&second, &third).await;
+    sdk::introduce(&sender, &second).await;
+    let enroll_author = async |author: &sdk::Member| {
+        let identity = author.endpoint.identity().await.unwrap();
+        broker
+            .running
+            .kt_append(
+                rtk_kt::LookupIdentifier::Principal(author.principal),
+                rtk_kt::KtEntry {
+                    principal: author.principal,
+                    devices: vec![identity.certificate.statement.clone()],
+                    custodian_keys: Vec::new(),
+                    credentials: vec![identity.credential.statement.clone()],
+                    controller_set: identity.credential.statement.controller_set.clone(),
+                    attributes: Vec::new(),
+                },
+            )
+            .await;
+        sdk::introduce(&member, author).await;
+        let connection = BrokerClient::start_gateway(author.endpoint.clone(), connector());
+        connection.connected(WAIT).await.unwrap();
+        sdk::join(&pki, &member, &client, author, space).await;
+        let consent = author
+            .endpoint
+            .publish_derivative_consent(space, DerivativeValue::Allow)
+            .await
+            .unwrap();
+        connection.wait_accepted(consent, WAIT).await.unwrap();
+        connection
+    };
+    let third_client = enroll_author(&third).await;
+    let second_client = enroll_author(&second).await;
+    let sender_client = enroll_author(&sender).await;
     let mut hidden = Compose::new(
         space,
         thread,
@@ -498,6 +509,59 @@ async fn scenario(mut env: Env) {
     .await;
     assert!(member.endpoint.inbox_entry(hidden).await.unwrap().is_some());
     assert!(member.endpoint.inbox_entry(secret).await.unwrap().is_some());
+    sdk::eventually(&second.endpoint, || async {
+        second.endpoint.inbox_entry(source).await.unwrap().is_some()
+    })
+    .await;
+    let mut update = Compose::new(
+        space,
+        thread,
+        Payload::Text(TextPayload {
+            text: "Another author's update".into(),
+            supersedes: None,
+        }),
+    );
+    update.derivative_policy.snapshot = DerivativeValue::Allow;
+    let update = second.endpoint.send(update).await.unwrap();
+    second_client.wait_accepted(update, WAIT).await.unwrap();
+    let update = second.endpoint.sent_ref(update).await.unwrap();
+    sdk::eventually(&member.endpoint, || async {
+        member.endpoint.inbox_entry(update).await.unwrap().is_some()
+    })
+    .await;
+    // A weekend of consecutive positions, between two readable updates.
+    // Keep the exact references from the sender, independently of inbox order.
+    let mut withheld = vec![asked, source];
+    for i in 0..300 {
+        let mut note = Compose::new(
+            space,
+            thread,
+            Payload::Text(TextPayload {
+                text: format!("Weekend note {i}"),
+                supersedes: None,
+            }),
+        );
+        note.derivative_policy.snapshot = DerivativeValue::Allow;
+        let id = sender.endpoint.send(note).await.unwrap();
+        sender_client.wait_accepted(id, WAIT).await.unwrap();
+        withheld.push(sender.endpoint.sent_ref(id).await.unwrap());
+    }
+    let mut last = Compose::new(
+        space,
+        thread,
+        Payload::Text(TextPayload {
+            text: "Monday update".into(),
+            supersedes: None,
+        }),
+    );
+    last.derivative_policy.snapshot = DerivativeValue::Allow;
+    let last = second.endpoint.send(last).await.unwrap();
+    second_client.wait_accepted(last, WAIT).await.unwrap();
+    let monday = second.endpoint.sent_ref(last).await.unwrap();
+    sdk::eventually(&member.endpoint, || async {
+        member.endpoint.inbox_entry(monday).await.unwrap().is_some()
+    })
+    .await;
     let other_thread = sender
         .endpoint
         .create_thread(space, "outside the registration thread".into())
@@ -527,9 +591,12 @@ async fn scenario(mut env: Env) {
     .await;
     member
         .endpoint
-        .apply_burn_feed(space, Vec::new(), pki.burn_head(space, source.seq))
+        .apply_burn_feed(space, Vec::new(), pki.burn_head(space, monday.seq))
         .await
         .unwrap();
+    // A receipt by the member does not consume a delegate's pending read.
+    member.endpoint.dispatch(source).await.unwrap();
+    member.endpoint.acknowledge(source).await.unwrap();
     let key = http_signatures::HolderKey::generate(&mut rtk_crypto::OsRng);
     let holder = rtk_crypto::VerifyingKey::from_bytes(&key.public_key().to_bytes()).unwrap();
     let token = member
@@ -748,13 +815,19 @@ async fn scenario(mut env: Env) {
         data_encoding::BASE64URL_NOPAD.encode(&no_claim_token.0)
     );
     private(&path("no-claim.token"), &no_claim_token.0);
-    config.delegates.push(DelegateFile {
-        registration: config.delegates[0].registration.clone(),
-        token_file: path("no-claim.token"),
-    });
+    // Expire these registrations before the longer-lived signed capability.
+    let expires = pki.now().saturating_add(DurationMs::from_mins(15));
     config.delegates.push(DelegateFile {
         registration: DelegateRegistration {
-            principal: rtk_types::PrincipalId::from_bytes([84; 16]),
+            expires: Some(expires),
+            ..config.delegates[0].registration.clone()
+        },
+        token_file: path("no-claim.token"),
+    });
+    let bearer_principal = rtk_types::PrincipalId::from_bytes([84; 16]);
+    config.delegates.push(DelegateFile {
+        registration: DelegateRegistration {
+            principal: bearer_principal,
             holder: member.endpoint.device_key(),
             signature_key: None,
             space,
@@ -762,7 +835,7 @@ async fn scenario(mut env: Env) {
             rights: Default::default(),
             assistant: None,
             services: vec!["scripted R1 fetch client".into()],
-            expires: None,
+            expires: Some(expires),
         },
         token_file: path("bearer.token"),
     });
@@ -869,7 +942,9 @@ async fn scenario(mut env: Env) {
         let mut copy = rtk_crypto::private_fs::create(inventory_reader.join(target)).unwrap();
         std::io::copy(&mut key, &mut copy).unwrap();
     }
-    let (gateway_endpoint, _) = sdk::process::open(&inventory_reader).await;
+    let reader_clock = std::sync::Arc::new(rtk_env::ManualClock::new(pki.now()));
+    let (gateway_endpoint, _) =
+        sdk::process::open_with_pki(&inventory_reader, sdk::Pki::new(reader_clock.clone())).await;
     let inventories = gateway_endpoint.gateway_inventories(space).await.unwrap();
     assert_eq!(inventories.len(), 1);
     let inventory = &inventories[0];
@@ -975,11 +1050,10 @@ async fn scenario(mut env: Env) {
             "missing {recipient}"
         );
     }
-    drop(gateway_endpoint);
-    // The sender's daemon has slept: the `allow` that the gateway holds of them is two hours old.
-    {
+    // Both authors' permissions are initially stale at the gateway.
+    for principal in [sender.principal, second.principal] {
         let database = rusqlite::Connection::open(state.path().join("endpoint.db")).unwrap();
-        let author = rtk_codec::to_vec(&(space, sender.principal)).unwrap();
+        let author = rtk_codec::to_vec(&(space, principal)).unwrap();
         let held: Vec<u8> = database
             .query_row(
                 "SELECT value FROM sdk_records WHERE kind='derivative-consent' AND key=?1",
@@ -1001,39 +1075,252 @@ async fn scenario(mut env: Env) {
     }
     let child = start(&path("config.json")).await;
     let network = sdk::loopback_network(&env.ca, pki.clock.clone(), &[port]);
-    // §12.9: a delegate is refused what they opened only until they renewed that. The inbox passes
-    // over what no renewal opens, stops before the first message that waits for it, and goes on there.
-    let inbox_from = async |cursor: serde_json::Value, wait: u64| {
-        let page = serde_json::json!({"page":{"space":space,"cursor":cursor,"limit":128},"wait":wait,"mentioned":false,"replied_to":false});
-        let url = format!("{origin}/v1/operations/inbox");
+    // §12.9: both surfaces pass the sleeping author's messages without losing them.
+    let inbox_from = async |watch: bool, cursor: serde_json::Value, wait: u64, limit: u32| {
+        let page = serde_json::json!({"page":{"space":space,"cursor":cursor,"limit":limit},"wait":wait,"mentioned":false,"replied_to":false});
+        let op = if watch { "inbox.watch" } else { "inbox" };
+        let url = format!("{origin}/v1/operations/{op}");
         let answer = http(&network, url, Some(page), Some(&bearer_header), None).await;
-        let mut answer: serde_json::Value = serde_json::from_slice(&answer.body).unwrap();
+        let body = std::str::from_utf8(&answer.body).unwrap();
+        let data = if watch {
+            assert!(body.contains("event: end"), "{body}");
+            body.strip_prefix("event: response\ndata: ")
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap()
+        } else {
+            body
+        };
+        let mut answer: serde_json::Value = serde_json::from_str(data).unwrap();
         assert_eq!(answer["reply"]["status"], "completed", "{answer}");
         answer["reply"]["result"].take()
     };
-    let held_up = inbox_from(serde_json::Value::Null, 0).await;
-    assert_eq!(held_up["messages"], serde_json::json!([]), "{held_up}");
-    let cursor = held_up["next_cursor"].clone();
-    let still = inbox_from(cursor.clone(), 200).await;
-    assert_eq!(still, held_up, "it stays there while nobody renews");
+    // Start immediately before the last 128 weekend notes. The 129th wait
+    // is Monday. Check that each renewal actually reached the gateway.
+    let generation = |principal: rtk_types::PrincipalId| {
+        let database = rusqlite::Connection::open(state.path().join("endpoint.db")).unwrap();
+        let bytes: Vec<u8> = database
+            .query_row(
+                "SELECT value FROM sdk_records WHERE kind='derivative-consent' AND key=?1",
+                [rtk_codec::to_vec(&(space, principal)).unwrap()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        rtk_codec::from_slice::<rtk_policy::ConsentProjection>(&bytes)
+            .unwrap()
+            .cg
+    };
+    let renew = async |author: &sdk::Member, connection: &BrokerClient| {
+        let previous = generation(author.principal);
+        let id = author
+            .endpoint
+            .publish_derivative_consent(space, DerivativeValue::Allow)
+            .await
+            .unwrap();
+        connection.wait_accepted(id, WAIT).await.unwrap();
+        tokio::time::timeout(WAIT, async {
+            while generation(author.principal) == previous {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    let mut tail = serde_json::json!(withheld[withheld.len() - 129].seq.0.to_string());
+    for _ in 0..2 {
+        let page = inbox_from(false, tail, 0, 128).await;
+        assert_eq!(page["messages"], serde_json::json!([]));
+        tail = page["next_cursor"].clone();
+    }
+    renew(&second, &second_client).await;
+    for poll in 0..3 {
+        renew(&third, &third_client).await;
+        let page = inbox_from(false, tail, 0, 128).await;
+        let messages = page["messages"].as_array().unwrap();
+        if poll == 1 {
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0]["message"], serde_json::json!(monday));
+        } else {
+            assert!(messages.is_empty(), "{page}");
+        }
+        tail = page["next_cursor"].clone();
+    }
+    // Fork from 65 old scan positions. The oldest checkpoint must expire
+    // explicitly and the newest must still advance without losing its wait.
+    let mut forks = Vec::new();
+    for note in &withheld[2..67] {
+        let start = serde_json::json!((note.seq.0 - 1).to_string());
+        let page = inbox_from(false, start, 0, 1).await;
+        assert!(
+            page["next_cursor"]
+                .as_str()
+                .unwrap()
+                .starts_with("withheld.")
+        );
+        forks.push(page["next_cursor"].clone());
+    }
+    let expired = http(&network,format!("{origin}/v1/operations/inbox"),
+        Some(serde_json::json!({"page":{"space":space,"cursor":forks[0],"limit":1},"wait":0,"mentioned":false,"replied_to":false})),
+        Some(&bearer_header),None).await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&expired.body).unwrap()["reply"]["outcome"],
+        "not-found"
+    );
+    let latest = inbox_from(false, forks.pop().unwrap(), 0, 1).await;
+    assert!(
+        latest["next_cursor"]
+            .as_str()
+            .unwrap()
+            .starts_with("withheld.")
+    );
+    // Verify the displaced snapshots were actually reclaimed.
+    {
+        let database = rusqlite::Connection::open(state.path().join("gateway.db")).unwrap();
+        let retained: i64 = database
+            .query_row(
+                "SELECT count(*) FROM inbox_checkpoints WHERE principal=?1",
+                [bearer_principal.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(retained, 64);
+    }
+    let mut cursors = Vec::new();
+    for watch in [false, true] {
+        let mut cursor = serde_json::Value::Null;
+        let mut visible = Vec::new();
+        for _ in 0..4 {
+            let page = inbox_from(watch, cursor, 0, 128).await;
+            cursor = page["next_cursor"].clone();
+            assert!(cursor.as_str().unwrap().len() <= 128, "{cursor}");
+            visible.extend(
+                page["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|m| m["message"].clone()),
+            );
+        }
+        assert_eq!(visible, [update, monday].map(|m| serde_json::json!(m)));
+        let still = inbox_from(watch, cursor, if watch { 0 } else { 200 }, 1).await;
+        assert_eq!(still["messages"], serde_json::json!([]), "{still}");
+        let waiting = still["next_cursor"].as_str().unwrap();
+        assert!(
+            waiting
+                .strip_prefix("withheld.")
+                .unwrap()
+                .parse::<rtk_types::RequestId>()
+                .is_ok()
+        );
+        cursors.push((watch, still["next_cursor"].clone()));
+    }
+    let signed_page = |cursor: serde_json::Value| {
+        serde_json::json!({
+            "page":{"space":space,"cursor":cursor,"limit":128},"wait":0,"mentioned":false,"replied_to":false
+        })
+    };
+    let signed_inbox = format!("{origin}/v1/operations/inbox");
+    let foreign = http(
+        &network,
+        signed_inbox.clone(),
+        Some(signed_page(cursors[0].1.clone())),
+        Some(&authorization),
+        Some((&key, &key_id, "foreign-inbox")),
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&foreign.body).unwrap()["reply"]["outcome"],
+        "not-found"
+    );
+    let mut filtered = signed_page(cursors[0].1.clone());
+    filtered["mentioned"] = serde_json::json!(true);
+    let changed = http(
+        &network,
+        signed_inbox.clone(),
+        Some(filtered),
+        Some(&bearer_header),
+        None,
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&changed.body).unwrap()["reply"]["outcome"],
+        "not-found"
+    );
+    let signed = http(
+        &network,
+        signed_inbox.clone(),
+        Some(signed_page(serde_json::Value::Null)),
+        Some(&no_claim_header),
+        Some((&key, &key_id, "signed-inbox")),
+    )
+    .await;
+    let signed = serde_json::from_slice::<serde_json::Value>(&signed.body).unwrap();
+    let signed_cursor = signed["reply"]["result"]["next_cursor"].clone();
+    assert!(signed_cursor.as_str().unwrap().starts_with("withheld."));
+    // Both readers stopped partway through retrying a backlog larger than two pages.
+    stop(child).await;
+    // Advance only a stopped copy of the gateway registry. The bearer loses
+    // its last credential. The signed reader still has its other credential.
+    {
+        let copy = inventory_reader.join("gateway.db");
+        std::fs::copy(state.path().join("gateway.db"), &copy).unwrap();
+        let reopen = || {
+            rtk_gateway::AuthStore::new(
+                rtk_store::EndpointStore::open(&copy).unwrap(),
+                pki.pool.clone(),
+                gateway_endpoint.clone(),
+            )
+        };
+        let retained = |principal: rtk_types::PrincipalId| -> usize {
+            rusqlite::Connection::open(&copy)
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM inbox_checkpoints WHERE principal=?1 AND space=?2",
+                    rusqlite::params![principal.as_bytes(), space.as_bytes()],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(reopen().registrations().await.unwrap().len(), 3);
+        assert!(retained(bearer_principal) > 0);
+        let shared = retained(delegate);
+        assert!(shared > 0);
+        reader_clock.set(expires);
+        let remaining = reopen().registrations().await.unwrap();
+        assert_eq!(remaining, [config.delegates[0].registration.clone()]);
+        assert_eq!(retained(bearer_principal), 0);
+        assert_eq!(retained(delegate), shared);
+    }
+    drop(gateway_endpoint);
+    let child = start(&path("config.json")).await;
     let renewed = sender
         .endpoint
         .publish_derivative_consent(space, DerivativeValue::Allow)
         .await
         .unwrap();
     sender_client.wait_accepted(renewed, WAIT).await.unwrap();
-    let resumed = inbox_from(cursor, 30_000).await;
-    let resumed: Vec<_> = resumed["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|message| message["message"].clone())
-        .collect();
-    assert_eq!(
-        resumed,
-        [asked, source].map(|message| serde_json::to_value(message).unwrap()),
-        "nothing they opened is lost"
-    );
+    assert!(withheld.windows(2).all(|pair| pair[0].seq < pair[1].seq));
+    for (watch, mut cursor) in cursors {
+        let mut recovered = Vec::<rtk_types::MessageRef>::new();
+        for limit in [1, 128, 128, 128] {
+            let page = inbox_from(watch, cursor, if watch { 0 } else { 30_000 }, limit).await;
+            let messages = page["messages"].as_array().unwrap();
+            assert!(
+                !messages.is_empty() && messages.len() <= limit as usize,
+                "{page}"
+            );
+            for message in messages {
+                recovered.push(serde_json::from_value(message["message"].clone()).unwrap());
+            }
+            cursor = page["next_cursor"].clone();
+            assert!(cursor.as_str().unwrap().len() <= 128, "{cursor}");
+        }
+        assert_eq!(recovered, withheld);
+        assert!(!cursor.as_str().unwrap().starts_with("withheld."));
+        let drained = inbox_from(watch, cursor, 0, 128).await;
+        assert_eq!(drained["messages"], serde_json::json!([]), "{drained}");
+    }
     let address = config.listen;
     for headers in [
         "GET / HTTP/1.1\r\nHost: wrong.example\r\nConnection: close\r\n\r\n".to_owned(),
@@ -1640,7 +1927,18 @@ async fn scenario(mut env: Env) {
     )
     .unwrap();
     let (reader, _) = sdk::process::open(&inventory_reader).await;
-    let disclosures = reader.gateway_disclosures(space, 128).await.unwrap();
+    // Ledger IDs are random. A single page can miss either service or a forbidden read.
+    let mut disclosures = reader.gateway_disclosures(space, 128).await.unwrap();
+    while let Some(last) = disclosures.last() {
+        let page = reader
+            .gateway_disclosures_after(space, Some(last.intent.statement.ledger_id), 128)
+            .await
+            .unwrap();
+        if page.is_empty() {
+            break;
+        }
+        disclosures.extend(page);
+    }
     assert!(
         !disclosures
             .iter()
@@ -1781,6 +2079,18 @@ async fn scenario(mut env: Env) {
         .unwrap();
     let revoked: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(revoked["reply"]["result"]["state"], "revoked", "{revoked}");
+    let denied = http(
+        &network,
+        signed_inbox,
+        Some(signed_page(signed_cursor)),
+        Some(&authorization),
+        Some((&key, &key_id, "revoked-inbox")),
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&denied.body).unwrap()["outcome"],
+        "policy-denied"
+    );
     let read = http(
         &network,
         format!("{origin}/v1/operations/message.read"),
@@ -1832,6 +2142,8 @@ async fn scenario(mut env: Env) {
         let mut host = host;
         host.kill().await.unwrap();
     }
+    third_client.close().await;
+    second_client.close().await;
     sender_client.close().await;
     broker.stop().await;
 }

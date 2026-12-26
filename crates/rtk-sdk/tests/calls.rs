@@ -1835,6 +1835,31 @@ async fn a_starter_that_may_start_no_call_keeps_none() {
     t.close().await;
 }
 
+/// A transport may already be carrying the start. Withdrawing it now would fork the chain.
+#[tokio::test]
+async fn an_exported_start_cannot_be_withdrawn() {
+    let mut t = Team::new().await;
+    t.rights(t.b.principal, true, true).await;
+    let (space, thread) = (t.space, t.thread);
+    let away = std::mem::replace(&mut t.bc, t.ac.clone());
+    let Ok(away) = std::sync::Arc::try_unwrap(away) else {
+        panic!("nobody else holds B's client");
+    };
+    // Its driver has to be gone, or it can still hand the start to the sequencer.
+    away.close().await;
+    let start = t.b.endpoint.call_command(space, thread, start_command());
+    let start = start.await.unwrap();
+    let batch = t.b.endpoint.outbox_batch(128).await.unwrap();
+    assert!(batch.iter().any(|(id, _)| *id == start));
+    assert!(!t.b.endpoint.withdraw_call_start(start).await.unwrap());
+    t.bc = std::sync::Arc::new(BrokerClient::start(
+        t.b.endpoint.clone(),
+        t._broker.connector(),
+    ));
+    t.bc.wait_accepted(start, WAIT).await.unwrap();
+    t.close().await;
+}
+
 /// B's start never leaves its device, and B is told that it failed. It does not ring once the
 /// sequencer is there again.
 #[tokio::test]

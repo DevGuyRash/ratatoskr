@@ -114,7 +114,7 @@ pub(super) async fn diagnostic(
 pub(super) async fn delivery(
     context: &DispatchContext,
     view: &rtk_api::dto::NotifyView,
-) -> serde_json::Value {
+) -> (serde_json::Value, Vec<rtk_types::Timestamp>) {
     #[cfg(feature = "notify")]
     {
         enabled::delivery(context, view).await
@@ -122,7 +122,7 @@ pub(super) async fn delivery(
     #[cfg(not(feature = "notify"))]
     {
         let _ = (context, view);
-        serde_json::Value::Null
+        (serde_json::Value::Null, Vec::new())
     }
 }
 
@@ -217,17 +217,21 @@ pub(crate) mod enabled {
     pub(super) async fn delivery(
         context: &DispatchContext,
         view: &NotifyView,
-    ) -> serde_json::Value {
+    ) -> (serde_json::Value, Vec<rtk_types::Timestamp>) {
         let mut spaces = Vec::new();
+        let mut delivered = Vec::new();
         for destination in &view.destinations {
             let status = async {
                 let registration =
                     Registration::open(store(context, destination.space).ok()?, view.registration)
                         .await
                         .ok()?;
+                let history = registration.delivered_notices().await.ok()?;
+                delivered.extend_from_slice(&history);
                 let retry = registration.retry().await.ok()?;
                 Some(serde_json::json!({
                     "space": destination.space,
+                    "delivered": history,
                     "pending": registration.pending().await.ok()?.len(),
                     "in_flight": registration.flight().await.ok()?.is_some(),
                     "failures": retry.failures,
@@ -238,7 +242,8 @@ pub(crate) mod enabled {
             .await;
             spaces.push(status.unwrap_or(serde_json::Value::Null));
         }
-        serde_json::Value::Array(spaces)
+        delivered.sort_unstable();
+        (serde_json::Value::Array(spaces), delivered)
     }
     pub(super) async fn diagnostic(
         context: &DispatchContext,
@@ -351,8 +356,10 @@ pub(crate) mod enabled {
             .map_err(domain)?,
         );
         Ok(BridgeStore::new(
-            rtk_store::EndpointStore::open(directory.join(format!("{space}.db")))
-                .map_err(domain)?,
+            rtk_store::EndpointStore::open(
+                directory.join(format!("{}.db", space.to_bare_string())),
+            )
+            .map_err(domain)?,
             pool,
         ))
     }

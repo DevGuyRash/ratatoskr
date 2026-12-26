@@ -3,7 +3,7 @@
 use crate::{BrokerClient, Endpoint, Result, SdkError, WssConnector};
 use rtk_crypto::VerifyingKey;
 use rtk_env::Clock;
-use rtk_types::{HasOutcome, Outcome, PrincipalId, SpaceId};
+use rtk_types::{HasOutcome, Outcome, SpaceId};
 use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
 pub use rtk_broker::wire::TrustAnchor;
@@ -102,6 +102,19 @@ pub fn prepare(directory: &Path, anchor: TrustAnchor, port: u16) -> Result<()> {
         }
         Err(error) => return Err(io(error)),
     };
+    // The journal lock limits restore age. Only the owner can declare how long backups survive.
+    #[derive(Default, serde::Deserialize, serde::Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Storage {
+        at_rest_encryption: Option<String>,
+        backup_retention_days: Option<u64>,
+    }
+    let storage: Storage = match std::fs::read_to_string(directory.join("storage.toml")) {
+        Ok(text) => toml::from_str(&text).map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Storage::default(),
+        Err(error) => return Err(io(error)),
+    };
+    let storage = toml::to_string(&storage).map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
     let config = format!(
         "[server]\nlisten = \"127.0.0.1:{port}\"\ntls_cert = \"tls.pem\"\ntls_key = \"tls-key.pem\"\n\
          [state]\ndir = {path}\nmember_operated_log = true\nembedded = true\n\
@@ -112,19 +125,10 @@ pub fn prepare(directory: &Path, anchor: TrustAnchor, port: u16) -> Result<()> {
          client_ip_retention = \"local owner storage\"\nsession_log_retention = \"local owner storage\"\n\
          audit_log_retention = \"local owner storage\"\ndelivery_record_retention = \"local owner storage\"\n\
          link_webhook_log_retention = \"local owner storage\"\njoin_request_retention = \"local owner storage\"\n\
-         call_metadata_retention = \"local owner storage\"\nat_rest_encryption = \"operating system storage\"\n\
+         call_metadata_retention = \"local owner storage\"\n{storage}\n\
          legal_demand_policy = \"local owner\"\ntransparency_report_cadence = \"none\"\nroles = []\n"
     );
-    let parsed = rtk_broker::BrokerConfig::parse(&config).map_err(refused)?;
-    // The store's lock bounds how old a backup may be when it is restored (§25 C3), so what
-    // it covers is the backup retention this broker declares.
-    let config = match &parsed.journal.object_store {
-        Some(store) => format!(
-            "{config}backup_retention_days = {}\n",
-            store.backup_retention_days()
-        ),
-        None => config,
-    };
+    rtk_broker::BrokerConfig::parse(&config).map_err(refused)?;
     std::fs::write(directory.join("broker.toml"), config).map_err(io)
 }
 
@@ -263,13 +267,18 @@ fn private_write(path: &Path, bytes: &[u8]) -> Result<()> {
 pub fn connector(directory: &Path, port: u16, clock: Arc<dyn Clock>) -> Result<WssConnector> {
     let destination = rtk_net::Destination::parse(&format!("wss://127.0.0.1:{port}/v1/ws"))?;
     let mut policy = rtk_net::NetworkPolicy::default();
-    policy.allowed_ports.insert((rtk_net::Protocol::Wss, port));
-    policy
-        .internal_destinations
-        .push(rtk_net::InternalDestination {
-            origin: destination.origin().clone(),
-            addresses: [std::net::Ipv4Addr::LOCALHOST.into()].into(),
-        });
+    for route in [
+        &destination,
+        &WssConnector::https_destination(&destination)?,
+    ] {
+        policy.allowed_ports.insert((route.protocol(), port));
+        policy
+            .internal_destinations
+            .push(rtk_net::InternalDestination {
+                origin: route.origin().clone(),
+                addresses: [std::net::Ipv4Addr::LOCALHOST.into()].into(),
+            });
+    }
     let certificate = std::fs::read(directory.join("tls.der")).map_err(io)?;
     let tls = rtk_net::tls::ClientTls::new(
         rtk_net::tls::TrustRoots::Private(vec![certificate.into()]),
@@ -402,7 +411,7 @@ pub(crate) fn initial_policy(
         .ok_or(Outcome::PolicyDenied)?
         .extend(crate::space::rights(&crate::space::LINK_RIGHTS));
     policy.lock = crate::space::admission_lock(&record.group);
-    let mut policy = policy.with_departures(&departures(ctx, record)?);
+    let mut policy = project_rights(ctx, record, &policy)?;
     // The initial notice precedes the first sealed admission-key distribution.
     // Publish a Listed card only after the current holders share its key (§13.9).
     if record.policy.policy.discoverability != rtk_types::Discoverability::Private {
@@ -421,12 +430,14 @@ pub(crate) fn initial_policy(
 /// (§11.3, §12.2): named roles, grants for the whole space and authority revisions, over exactly
 /// the rights the broker enforces from the header or orders commits by. An expired role or grant departs no more, so
 /// the projection is derived afresh each time it is published.
-pub(crate) fn departures(
+pub(crate) fn project_rights(
     ctx: &crate::endpoint::Ctx<'_>,
     record: &crate::space::SpaceRecord,
-) -> Result<BTreeMap<PrincipalId, rtk_broker::policy::Departure>> {
+    base: &rtk_broker::SpacePolicy,
+) -> Result<rtk_broker::SpacePolicy> {
     use rtk_broker::policy::{Departure, rights};
     let mut departures = BTreeMap::new();
+    let mut expires = BTreeMap::new();
     for principal in record.policy.rights.keys() {
         let expected = crate::space::expected_rights(&record.policy, *principal);
         let ceiling = crate::authority::wake_restriction(record, *principal, ctx.now);
@@ -451,6 +462,15 @@ pub(crate) fn departures(
                         &rtk_policy::Right::new(*name)?,
                     )?;
             }
+            if may
+                && matches!(name, rights::BURN | rights::ADMIN | rights::SEND)
+                && let Some(end) = record.policy.runs_out(*principal, name, ctx.now)
+            {
+                expires
+                    .entry(*principal)
+                    .or_insert_with(BTreeMap::new)
+                    .insert(rtk_policy::Right::new(name)?, end);
+            }
             let by_default = names
                 .iter()
                 .any(|name| crate::governance::covers(&expected, name));
@@ -465,7 +485,9 @@ pub(crate) fn departures(
             departures.insert(*principal, departure);
         }
     }
-    Ok(departures)
+    let mut policy = base.with_departures(&departures);
+    policy.expires = expires;
+    Ok(policy)
 }
 
 impl Endpoint {
@@ -485,7 +507,7 @@ impl Endpoint {
                 else {
                     return Ok(None);
                 };
-                let mut policy = held.with_departures(&departures(ctx, &record)?);
+                let mut policy = project_rights(ctx, &record, &held)?;
                 let mine = held.rights_of(ctx.principal()?);
                 if policy == held
                     || !record.is_operational()

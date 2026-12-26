@@ -5,6 +5,7 @@ use rtk_types::Generation;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+pub(super) const FENCED: &str = "Stop work. Check the device, generation and expiry with rtk request get --args using space and request. Never retry a stale generation.";
 const BROKER_WAIT: Duration = Duration::from_secs(30);
 
 /// Dispatch the request lifecycle through the endpoint's typed request machine. The daemon owns
@@ -87,11 +88,7 @@ pub(super) async fn dispatch(
                     .endpoint()
                     .encode_arguments(&input.operation, &input.args)
                     .map_err(domain)?;
-                let audience = if input.targets.is_empty() {
-                    Audience::ThreadSubscribers
-                } else {
-                    Audience::Principals(input.targets.into_iter().collect::<BTreeSet<_>>())
-                };
+                let (audience, wake_targets) = routing(&input.targets);
                 endpoint
                     .endpoint()
                     .request_with_contract_idempotent(
@@ -105,7 +102,7 @@ pub(super) async fn dispatch(
                             parent: input.parent_request,
                             audience,
                             wake: input.wake,
-                            wake_targets: BTreeSet::new(),
+                            wake_targets,
                         },
                         Some(input.request),
                         input.idempotency_key,
@@ -154,6 +151,7 @@ pub(super) async fn dispatch(
             crate::api::completed(
                 operation,
                 rtk_api::dto::RequestDetail {
+                    claim: claim_view(&snapshot),
                     status: view(snapshot),
                     request,
                     result,
@@ -209,16 +207,16 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?
                 .ok_or_else(|| Error::refused(Outcome::NotFound, "request"))?;
-            let generation = input.generation.unwrap_or_else(|| {
-                if operation == OperationId::ClaimRenew {
-                    snapshot.claim.map_or(Generation(1), |claim| claim.1)
-                } else {
-                    snapshot
-                        .claim
-                        .and_then(|claim| claim.1.next())
-                        .unwrap_or(Generation(1))
-                }
-            });
+            let generation = input
+                .generation
+                .or_else(|| {
+                    if operation == OperationId::ClaimRenew {
+                        snapshot.claim.map(|claim| claim.1)
+                    } else {
+                        snapshot.last_generation.next()
+                    }
+                })
+                .ok_or_else(|| Error::refused(Outcome::Fenced, FENCED))?;
             let client = endpoint.sequencer().await?;
             if operation == OperationId::Claim {
                 EffectRunner::new(endpoint.endpoint().clone())
@@ -254,7 +252,7 @@ pub(super) async fn dispatch(
                         .is_some_and(|claim| claim.0 == endpoint.device() && claim.1 == generation)
                 })
                 .and_then(|request| request.claim_expires_at)
-                .ok_or_else(|| Error::refused(Outcome::Fenced, "claim projection"))?;
+                .ok_or_else(|| Error::refused(Outcome::Fenced, FENCED))?;
             crate::api::completed(
                 operation,
                 rtk_api::dto::ClaimResult {
@@ -274,7 +272,7 @@ pub(super) async fn dispatch(
                 .ok_or_else(|| Error::refused(Outcome::NotFound, "request"))?;
             let claim = snapshot
                 .claim
-                .ok_or_else(|| Error::refused(Outcome::Fenced, "claim"))?;
+                .ok_or_else(|| Error::refused(Outcome::Fenced, FENCED))?;
             let generation = input.generation.unwrap_or(claim.1);
             let id = endpoint
                 .endpoint()
@@ -300,20 +298,35 @@ pub(super) async fn dispatch(
                 .claim
                 .is_some_and(|claim| claim.0 == endpoint.device() && claim.1 == input.generation)
             {
-                return Err(Error::refused(Outcome::Fenced, "result claim generation"));
+                return Err(Error::refused(Outcome::Fenced, FENCED));
             }
             let output = rtk_sdk::encode_json(&input.result.output).map_err(domain)?;
-            let outbox = endpoint
+            let outbox = match endpoint
                 .endpoint()
-                .send_result(
+                .result_at(
                     input.space,
                     snapshot.thread,
-                    input.result.request,
-                    input.result.status,
-                    output,
+                    rtk_proto::ResultPayload {
+                        request: input.result.request,
+                        status: input.result.status,
+                        output,
+                        possible_duplicates: 0,
+                    },
+                    input.generation,
+                    input.reply_to,
                 )
                 .await
-                .map_err(domain)?;
+            {
+                Err(rtk_sdk::SdkError::ReplyStopped(_)) => {
+                    return crate::api::reported(
+                        operation,
+                        Outcome::PolicyDenied,
+                        None,
+                        Some(super::message::REPLIES_STOPPED),
+                    );
+                }
+                result => result.map_err(domain)?,
+            };
             let client = endpoint.sequencer().await?;
             client
                 .wait_accepted(outbox, BROKER_WAIT)
@@ -337,6 +350,19 @@ pub(super) async fn dispatch(
                 .command
                 .decode()
                 .map_err(|_| Error::malformed("budget command"))?;
+            if matches!(
+                command,
+                rtk_delivery::BudgetCommand::ConfirmGenerationEnded { .. }
+            ) {
+                let caller = context
+                    .caller
+                    .ok_or_else(|| Error::denied("budget operator required"))?;
+                if !context.agents.is_owner(caller.token).await {
+                    return Err(Error::denied(
+                        "only the installation owner can confirm generation ended",
+                    ));
+                }
+            }
             let view = endpoint
                 .endpoint()
                 .monetary_budget(command)
@@ -909,6 +935,18 @@ async fn readable(
     }
 }
 
+pub(super) fn claim_view(snapshot: &RequestSnapshot) -> Option<rtk_api::dto::ClaimView> {
+    if snapshot.state != rtk_delivery::RequestState::Submitted {
+        return None;
+    }
+    let (device, generation, _) = snapshot.claim?;
+    Some(rtk_api::dto::ClaimView {
+        device,
+        generation,
+        expires: snapshot.claim_expires_at?,
+    })
+}
+
 pub(super) fn view(snapshot: RequestSnapshot) -> rtk_api::dto::RequestView {
     let state = snapshot.state.into();
     let accepted = snapshot.accepted;
@@ -926,4 +964,16 @@ pub(super) fn view(snapshot: RequestSnapshot) -> rtk_api::dto::RequestView {
         accepted,
         waiting: None,
     }
+}
+
+/// The request surface selects an audience but has no independent wake target list.
+pub(super) fn routing(
+    targets: &[rtk_types::PrincipalId],
+) -> (Audience, BTreeSet<rtk_types::PrincipalId>) {
+    let audience = if targets.is_empty() {
+        Audience::ThreadSubscribers
+    } else {
+        Audience::Principals(targets.iter().copied().collect())
+    };
+    (audience, BTreeSet::new())
 }

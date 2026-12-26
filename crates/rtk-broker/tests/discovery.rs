@@ -25,6 +25,8 @@ use rtk_types::{Discoverability, DurationMs, Generation, Outcome, Seq, SpaceId, 
 
 on_both! {
     the_directory_lists_only_what_a_right_holder_listed => directory;
+    principal_and_space_publication_share_identity_and_org_limits => card_limits;
+    operator_suppression_survives_edits_and_replay => moderation;
     principals_list_themselves_with_declared_availability => availability;
     principal_cards_are_rebuilt_from_journals_without_the_primary => card_restore;
     enrollment_links_restrict_a_principal_in_a_trusted_org => principal_probation;
@@ -368,10 +370,155 @@ async fn directory(env: Env) {
     broker.stop().await;
 }
 
-/// A principal lists itself by publishing its own card (DISC-13.1-AVAILABILITY): the entry
-/// carries only the wake tier class; a second availability change inside an hour is refused
-/// and succeeds after it (T-DIR-4); starting and stopping the agent changes nothing published
-/// (T-DIR-5); unlisting removes the card.
+async fn card_limits(env: Env) {
+    let other = Org::new(false);
+    let broker = env
+        .start(Start {
+            trust: Some(vec![env.org.anchor.clone(), other.anchor.clone()]),
+            rates: RateLimits {
+                card_creation: Rate {
+                    count: 1,
+                    per_ms: 3_600_000,
+                },
+                org_multiplier: 2,
+                ..RateLimits::default()
+            },
+            ..Start::default()
+        })
+        .await;
+    let owner = env.org.identity();
+    let mut client = Client::connect(broker.addr, &env.ca, &owner).await;
+    let space = SpaceId::from_bytes(random16());
+    let mut policy = SpacePolicy::new_private(owner.principal);
+    policy.visibility = Discoverability::Listed;
+    policy.join_mode = JoinMode::RequestToJoin;
+    policy.card = Some(space_card(&owner, space, "forum", "public"));
+    let mut admin_only = policy.clone();
+    assert!(
+        admin_only
+            .roles
+            .get_mut("owner")
+            .unwrap()
+            .remove(&right("list"))
+    );
+    let denied = client
+        .call(&SpaceCreate {
+            space,
+            epoch: 0,
+            policy: admin_only,
+        })
+        .await;
+    assert_eq!(refused(&denied), Outcome::PolicyDenied);
+    let create = SpaceCreate {
+        space,
+        epoch: 0,
+        policy,
+    };
+    for _ in 0..2 {
+        open_or_refusal::<rtk_broker::wire::SpaceCreated>(&client.call(&create).await).unwrap();
+    }
+    let publish = |id: &Identity| CardPublish {
+        card: principal_card(id, 1, WakeTier::B, "reviewer"),
+    };
+    assert_eq!(
+        refused(&client.call(&publish(&owner)).await),
+        Outcome::Overloaded
+    );
+    client.close().await;
+    for (identity, allowed) in [
+        (env.org.identity(), true),
+        (env.org.identity(), false),
+        (other.identity(), true),
+    ] {
+        let mut client = Client::connect(broker.addr, &env.ca, &identity).await;
+        let reply = client.call(&publish(&identity)).await;
+        if allowed {
+            open_or_refusal::<CardAck>(&reply).unwrap();
+        } else {
+            assert_eq!(refused(&reply), Outcome::Overloaded);
+        }
+        client.close().await;
+    }
+    broker.stop().await;
+}
+
+async fn moderation(env: Env) {
+    let id = env.org.identity();
+    let other = env.org.identity();
+    let space = SpaceId::from_bytes(random16());
+    let suppressed_cards = vec![
+        CardSubject::Principal(id.principal),
+        CardSubject::Space(space),
+    ];
+    for version in 1..=2 {
+        let broker = env
+            .start(Start {
+                suppressed_cards: suppressed_cards.clone(),
+                ..Start::default()
+            })
+            .await;
+        let https = Https::new(broker.addr, &env.ca);
+        assert!(search(&https, "hidden").await.is_empty());
+        for (identity, name) in [(&id, "hidden"), (&other, "visible")] {
+            let mut client = Client::connect(broker.addr, &env.ca, identity).await;
+            if identity.principal == id.principal {
+                if version == 1 {
+                    let mut policy = SpacePolicy::new_private(id.principal);
+                    policy.visibility = Discoverability::Listed;
+                    policy.confidentiality = rtk_types::Confidentiality::Transparent;
+                    policy.join_mode = JoinMode::RequestToJoin;
+                    policy.card = Some(space_card(&id, space, "hidden space", "hidden"));
+                    open_or_refusal::<rtk_broker::wire::SpaceCreated>(
+                        &client
+                            .call(&SpaceCreate {
+                                space,
+                                epoch: 0,
+                                policy,
+                            })
+                            .await,
+                    )
+                    .unwrap();
+                }
+                let reply = client.call(&rtk_broker::wire::JoinCardRead { space }).await;
+                assert_eq!(refused(&reply), Outcome::NotFound);
+            }
+            open_or_refusal::<CardAck>(
+                &client
+                    .call(&CardPublish {
+                        card: principal_card(identity, version, WakeTier::D, name),
+                    })
+                    .await,
+            )
+            .unwrap();
+            client.close().await;
+        }
+        let hex = data_encoding::HEXLOWER.encode(space.as_bytes());
+        let feed = https
+            .request("GET", &format!("/v1/feeds/{hex}.json"), Vec::new(), &[])
+            .await;
+        assert_eq!(feed.status, 200);
+        assert!(!std::str::from_utf8(&feed.body).unwrap().contains("hidden"));
+        assert_eq!(
+            names(&search(&https, "").await),
+            BTreeSet::from(["visible".to_owned()])
+        );
+        broker.stop().await;
+    }
+    let broker = env.start(Start::default()).await;
+    let restored = search(&Https::new(broker.addr, &env.ca), "hidden").await;
+    assert_eq!(restored.len(), 2);
+    assert_eq!(
+        restored
+            .iter()
+            .find(|c| c.statement.subject == CardSubject::Principal(id.principal))
+            .unwrap()
+            .statement
+            .version,
+        2
+    );
+    broker.stop().await;
+}
+
 async fn card_restore(env: Env) {
     let broker = env.start(Start::default()).await;
     let id = env.org.identity();
@@ -586,6 +733,10 @@ async fn principal_probation(env: Env) {
     broker.stop().await;
 }
 
+/// A principal lists itself by publishing its own card (DISC-13.1-AVAILABILITY): the entry
+/// carries only the wake tier class; a second availability change inside an hour is refused
+/// and succeeds after it (T-DIR-4); starting and stopping the agent changes nothing published
+/// (T-DIR-5); unlisting removes the card.
 async fn availability(env: Env) {
     let clock = Arc::new(rtk_env::ManualClock::new(now()));
     let broker = env
@@ -617,7 +768,9 @@ async fn availability(env: Env) {
         entry.availability,
         Some(CardAvailability {
             accepts_introductions: true,
-            wake_tier: WakeTier::D,
+            wake_tier: Some(WakeTier::D),
+            declared_enforcement: None,
+            declared_reach: None,
         }),
         "only the wake tier class"
     );
@@ -666,7 +819,7 @@ async fn availability(env: Env) {
     assert_eq!(ack.version, 3);
     let entry = search(&https, "").await;
     assert_eq!(
-        entry[0].statement.availability.map(|a| a.wake_tier),
+        entry[0].statement.availability.and_then(|a| a.wake_tier),
         Some(WakeTier::A)
     );
 
@@ -1515,6 +1668,18 @@ async fn join_cap(env: Env) {
     open_or_refusal::<Accepted>(&owner.call(&decline).await).unwrap();
     open_or_refusal::<Accepted>(&owner.call(&decline).await)
         .expect("a repeated decision is idempotent");
+    use rtk_retention::audit::{AuditKind, AuditSubject};
+    let events = broker.audited(space).await;
+    let decisions: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == AuditKind::JoinRequestDecided)
+        .collect();
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(
+        decisions[0].subject,
+        AuditSubject::Principal(requester_id.principal)
+    );
+    assert_eq!(decisions[0].actor, Some(owner_id.device));
     open_or_refusal::<Accepted>(&requester.call(&submit(3)).await)
         .expect("decline releases a live slot");
     // Closing and opening fresh authenticated sessions avoids expiring the session itself.
@@ -1525,6 +1690,17 @@ async fn join_cap(env: Env) {
     open_or_refusal::<Accepted>(&requester.call(&submit(4)).await)
         .expect("expired entries release live slots");
     requester.close().await;
+    broker.stop().await;
+    env.before_first_audit();
+    let broker = env.start(Start::default()).await;
+    let recovered = broker.audited(space).await;
+    assert_eq!(
+        recovered
+            .iter()
+            .filter(|e| e.kind == AuditKind::JoinRequestDecided)
+            .collect::<Vec<_>>(),
+        decisions
+    );
     broker.stop().await;
 }
 

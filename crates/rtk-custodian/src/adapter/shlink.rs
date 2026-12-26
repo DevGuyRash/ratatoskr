@@ -1,6 +1,8 @@
 //! Closed Shlink REST grammar. The key stays in custody; only principal-owned instances
 //! are admitted until a listed shared server has genuine cross-key isolation evidence.
-//! Deterministic aliases do not establish a retention horizon, so writes remain manual E3.
+//! Deterministic aliases do not establish a retention horizon, so creation remains manual E3.
+//! Deletion is E2 (§10.6): the lookup shows whether the name still leads to the link, and
+//! deleting it again changes nothing.
 use super::schema::{fixed_error, outside, shlink};
 use super::{AdapterManifest, BoundAdapter, Finish, HttpPlan, Plan, PlanInput, StepResult};
 use crate::{Error, Result};
@@ -51,7 +53,7 @@ impl BoundAdapter for Adapter {
             }
             shlink::Operation::Delete(params) => {
                 let _ = params.hosting;
-                // An actual E3 attempt is mandatory even for best-effort cleanup.
+                // A journaled attempt is mandatory even for best-effort cleanup.
                 alias(input)?;
                 let slug = short_slug(&params.short_url, &origin)?;
                 (
@@ -116,7 +118,10 @@ impl BoundAdapter for Adapter {
             shlink::Operation::Lookup(params) => {
                 let expiry = mapping(input, &params.long_url, params.expiry_ms)?;
                 check_slug(&params.slug)?;
-                if status == 404 {
+                if status == 404
+                    || (200..300).contains(&status)
+                        && leads_elsewhere(body, &origin, &params.slug, &params.long_url)?
+                {
                     serde_json::json!({"found":false,"short_url":""})
                 } else if (200..300).contains(&status) {
                     let url = checked_response(
@@ -284,6 +289,28 @@ struct Meta {
     max_visits: i64,
 }
 
+/// Whether the name that was asked for certainly has another destination now. The answer says only
+/// that: the other destination stays here. Without one, or with redirect rules, nothing is certain.
+fn leads_elsewhere(bytes: &[u8], origin: &Origin, slug: &str, long: &str) -> Result<bool> {
+    // Whoever changed the destination may have dropped the expiry and the visit limit too.
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Leads {
+        short_code: String,
+        short_url: String,
+        long_url: String,
+        has_redirect_rules: bool,
+    }
+    let leads: Leads = serde_json::from_slice(bytes).map_err(|_| fixed_error())?;
+    Ok(leads.short_code == slug
+        && leads.short_url == format!("{}/{slug}", origin.as_str())
+        && !leads.has_redirect_rules
+        && leads.long_url != long
+        && leads.long_url.parse::<http::Uri>().is_ok_and(|other| {
+            matches!(other.scheme_str(), Some("http" | "https")) && other.host().is_some()
+        }))
+}
+
 fn checked_response(
     bytes: &[u8],
     origin: &Origin,
@@ -311,10 +338,10 @@ fn checked_response(
 }
 
 fn response_error(input: &PlanInput<'_>) -> Error {
-    if input.operation.effect == rtk_types::EffectClass::E3 {
-        unknown()
-    } else {
+    if input.operation.effect == rtk_types::EffectClass::E1 {
         fixed_error()
+    } else {
+        unknown()
     }
 }
 

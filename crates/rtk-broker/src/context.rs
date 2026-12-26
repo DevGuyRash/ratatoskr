@@ -48,6 +48,7 @@ pub(crate) type Consents = HashMap<PrincipalId, (Vec<u8>, Arc<BrokerConsentFilte
 
 /// Broker-wide state.
 pub(crate) struct Shared<P, J> {
+    pub trace: std::sync::OnceLock<Arc<dyn rtk_env::TraceSink>>,
     pub(crate) enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
     /// Requests of devices without an identity, for their org's authority to take (§4.2).
     pub(crate) enrollment_relay: crate::enrollment_relay::Relay,
@@ -90,7 +91,7 @@ pub(crate) struct Shared<P, J> {
     pub(crate) offer: rtk_proto::CapabilityOffer,
     pub(crate) secret_revocations: Option<Arc<dyn crate::router::SecretRevocations>>,
     /// An operator-installed policy over message headers (§16.1).
-    pub(crate) metadata: Option<Arc<dyn crate::metadata::MetadataExtension>>,
+    pub(crate) metadata: Option<crate::metadata::Policies>,
     /// Who moderates transparent spaces for the operator (§13.1).
     pub(crate) moderators: std::collections::BTreeSet<PrincipalId>,
 }
@@ -112,6 +113,21 @@ where
 
     pub(crate) fn now(&self) -> Timestamp {
         self.clock.now()
+    }
+
+    /// One §13.3 allowance across principal and space card creation.
+    pub(crate) fn charge_card(&self, caller: &Caller, now: Timestamp) -> BrokerResult<()> {
+        let rate = self.rates.card_creation;
+        if self
+            .limiter
+            .allow_identity("card-creation", caller, rate, &self.rates, now)
+        {
+            Ok(())
+        } else {
+            Err(crate::BrokerError::Overloaded {
+                retry_after: DurationMs::from_millis(rate.per_ms),
+            })
+        }
     }
 
     pub(crate) fn broker_id(&self) -> BrokerId {
@@ -140,19 +156,42 @@ where
         principal: PrincipalId,
         device: DeviceId,
     ) -> BrokerResult<bool> {
-        {
-            let revoked = self.revoked.lock().unwrap_or_else(|e| e.into_inner());
-            if revoked.contains(&(principal, None)) || revoked.contains(&(principal, Some(device)))
-            {
-                return Ok(true);
-            }
-        }
-        if let Some(service) = &self.enrollment
-            && !service.active(principal, device).await?
-        {
+        if self.inactive(principal, device).await? {
             return Ok(true);
         }
-        let revoked = self.journals.is_revoked(principal, device).await?;
+        self.journal_revoked(None, principal, device).await
+    }
+
+    /// Check the external enrollment service only outside a store transaction.
+    pub(crate) async fn inactive(
+        &self,
+        principal: PrincipalId,
+        device: DeviceId,
+    ) -> BrokerResult<bool> {
+        if self.cached_revocation(principal, device) {
+            return Ok(true);
+        }
+        match &self.enrollment {
+            Some(service) => Ok(!service.active(principal, device).await?),
+            None => Ok(false),
+        }
+    }
+
+    fn cached_revocation(&self, principal: PrincipalId, device: DeviceId) -> bool {
+        let revoked = self.revoked.lock().unwrap_or_else(|e| e.into_inner());
+        revoked.contains(&(principal, None)) || revoked.contains(&(principal, Some(device)))
+    }
+
+    pub(crate) async fn journal_revoked(
+        &self,
+        tx: Option<&mut P::Txn>,
+        principal: PrincipalId,
+        device: DeviceId,
+    ) -> BrokerResult<bool> {
+        if self.cached_revocation(principal, device) {
+            return Ok(true);
+        }
+        let revoked = self.journals.is_revoked_at(tx, principal, device).await?;
         if revoked {
             self.revoked
                 .lock()
@@ -169,9 +208,17 @@ where
         &self,
         principal: PrincipalId,
     ) -> BrokerResult<Option<Arc<BrokerConsentFilter>>> {
+        self.consent_at(None, principal).await
+    }
+
+    pub(crate) async fn consent_at(
+        &self,
+        tx: Option<&mut P::Txn>,
+        principal: PrincipalId,
+    ) -> BrokerResult<Option<Arc<BrokerConsentFilter>>> {
         let Some(stored) = self
             .journals
-            .authority_state(Scope::Principal(principal), consent_filter_key())
+            .authority_at(tx, Scope::Principal(principal), consent_filter_key())
             .await?
         else {
             return Ok(None);
@@ -209,10 +256,11 @@ where
     /// grant: another broker of the cluster may have taken the last choice.
     pub(crate) async fn quiet_hours_ceiling(
         &self,
+        tx: &mut P::Txn,
         principal: PrincipalId,
         now: rtk_types::Timestamp,
     ) -> BrokerResult<rtk_types::WakeLevel> {
-        let choice = self.journals.quiet_hours(principal).await?;
+        let choice = self.journals.quiet_hours_at(Some(tx), principal).await?;
         let hours = choice.and_then(|(_, hours)| hours);
         Ok(rtk_wake::quiet_hours_ceiling(hours.as_ref(), now))
     }
@@ -281,12 +329,21 @@ where
         org: OrgId,
         principal: PrincipalId,
     ) -> BrokerResult<bool> {
+        self.probationary_at(None, org, principal).await
+    }
+    pub(crate) async fn probationary_at(
+        &self,
+        tx: Option<&mut P::Txn>,
+        org: OrgId,
+        principal: PrincipalId,
+    ) -> BrokerResult<bool> {
         if self.anchor(org).is_some_and(|anchor| anchor.probationary) {
             return Ok(true);
         }
         let status = self
             .journals
-            .authority_state(
+            .authority_at(
+                tx,
                 Scope::Principal(principal),
                 crate::authority::principal_status_key(org),
             )

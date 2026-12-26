@@ -204,6 +204,14 @@ impl Running {
         webhooks: &str,
         custody: Option<Custody>,
     ) -> Self {
+        Self::with_solo(kind, webhooks, custody, false).await
+    }
+    async fn with_solo(
+        kind: rtk_proto::PrincipalKind,
+        webhooks: &str,
+        custody: Option<Custody>,
+        named: bool,
+    ) -> Self {
         let clock = OffsetClock::default();
         let mut base = Base::build_as(Arc::new(clock.clone()), Platform::Slack, kind).await;
         // Alice's daemon reaches its broker over a road that can be cut.
@@ -284,6 +292,29 @@ impl Running {
         // As `rtkd run` does before it serves anything: her note-to-self space, where what her
         // endpoint does outside is journaled, is known to the broker.
         let runtime = alice.context.endpoint().unwrap();
+        if named {
+            runtime
+                .endpoint()
+                .create_named_space(
+                    runtime
+                        .release_template(rtk_policy::SpaceTemplate::Solo)
+                        .unwrap(),
+                    rtk_sdk::SpaceKind::Solo,
+                    rtk_sdk::space_management::CreationOptions {
+                        name: "private notes".into(),
+                        policy: None,
+                        confidentiality: rtk_types::Confidentiality::Sealed,
+                        discoverability: rtk_types::Discoverability::Private,
+                        retention: None,
+                        group: Default::default(),
+                        witness_k: None,
+                        kt_max_staleness: None,
+                        verified_within: None,
+                    },
+                )
+                .await
+                .unwrap();
+        }
         let (solo, _) = runtime.ensure_solo().await.unwrap();
         runtime.publish_space(solo).await.unwrap();
         let worker = WebhookWorker::start(alice.context.clone(), custody.gate());
@@ -360,6 +391,18 @@ impl Running {
             age_recipient: None,
         }
     }
+    async fn explain(&self, registration: RegistrationId) -> rtk_api::dto::ExplainResult {
+        completed(
+            self.alice
+                .call::<ops::Explain>(&rtk_api::dto::ExplainRequest {
+                    target: rtk_api::dto::ExplainTarget::Webhook(registration),
+                    diagram: false,
+                })
+                .await
+                .reply,
+        )
+    }
+
     /// What Alice is shown. A session that a jump in time ended is opened again meanwhile.
     async fn view(&self, registration: RegistrationId) -> WebhookView {
         let deadline = tokio::time::Instant::now() + PATIENCE;
@@ -520,6 +563,11 @@ impl Running {
     }
     async fn close(self) {
         self.stop_worker().await;
+        let state = &self.alice.context.state_dir;
+        assert_eq!(
+            rtk_testkit::unportable_names(state).unwrap(),
+            Vec::<std::path::PathBuf>::new()
+        );
         self.alice.close().await;
         self.bob.close().await;
         self.custody.close().await;
@@ -861,6 +909,32 @@ async fn ping() {
         header(&seen[1], "webhook-id")
     );
     assert_eq!(seen[0].body, seen[1].body);
+    awaited("signed ping acceptance", || async {
+        r.view(view.registration).await.last_ping_delivery.is_some()
+    })
+    .await;
+    let claim = r
+        .view(view.registration)
+        .await
+        .last_ping_delivery
+        .unwrap()
+        .decode()
+        .unwrap();
+    let receipt = claim
+        .verify(&r.base.world.pki.broker.verifying_key())
+        .unwrap();
+    assert_eq!(receipt.kind(), rtk_proto::ReceiptKind::WebhookDelivered);
+    let trace = r.explain(view.registration).await.registration.unwrap();
+    assert_eq!(trace.notices.len(), 1);
+    assert_eq!(trace.notices[0].at, receipt.observed_at());
+    assert_eq!(trace.deliveries, trace.notices);
+    assert_eq!(
+        receipt.subject(),
+        &rtk_proto::ReceiptSubject::Ping {
+            registration: view.registration,
+            event: header(&seen[1], "webhook-id").to_owned()
+        }
+    );
     r.says("the launch code is swordfish", |_| {}).await;
     let seen = r.sink.wait_for(3, PATIENCE).await;
     for delivery in &seen {
@@ -1925,6 +1999,18 @@ async fn egress() {
     assert!(body.contains("the build is green") && body.contains("untrusted"));
     assert!(body.contains(&r.base.bob.principal.to_string()));
     assert!(!body.contains("said before there was a webhook"));
+    awaited("the confirmed egress delivery", || async {
+        r.explain(id).await.registration.unwrap().deliveries.len() == 1
+    })
+    .await;
+    assert!(
+        !r.explain(id)
+            .await
+            .detail
+            .unwrap()
+            .to_string()
+            .contains("the build is green")
+    );
     // The disclosure was in Alice's ledger before it left.
     let (solo, _) = r
         .alice
@@ -2095,6 +2181,80 @@ async fn egress() {
     r.says("after the removal", |_| {}).await;
     tokio::time::sleep(ROUND).await;
     assert_eq!(r.sink.deliveries().len(), 5);
+    r.close().await;
+}
+
+#[test]
+fn changing_the_default_solo_does_not_repeat_an_unresolved_delivery() {
+    world::on_large_stack(changed_solo);
+}
+async fn changed_solo() {
+    let _serial = SERIAL.lock().await;
+    let r = Running::with_solo(rtk_proto::PrincipalKind::Human, "", None, true).await;
+    r.grant(&["webhook:register:egress"]).await;
+    let view = approved(
+        &r,
+        &WebhookRegisterRequest {
+            stance: WebhookStance::E3AtMostOnce,
+            ..r.request(WebhookKind::Egress)
+        },
+    )
+    .await;
+    let id = view.registration;
+    r.prove(&view).await;
+    let runtime = r.alice.context.endpoint().unwrap();
+    let (original, _) = runtime.ensure_solo().await.unwrap();
+    let message = r.unanswered(id, "one unresolved delivery").await;
+    let row = r
+        .becomes(id, message, WebhookUndeliveredState::OutcomeUnknown)
+        .await;
+    r.stop_worker().await;
+    let copy = runtime
+        .endpoint()
+        .request_message(original, row.request.unwrap())
+        .await
+        .unwrap();
+
+    // An unnamed solo outranks the named one regardless of the two random IDs. The old
+    // request has also expired, so looking in the new space would start a fresh attempt.
+    let preferred = runtime
+        .endpoint()
+        .create_space(
+            runtime
+                .release_template(rtk_policy::SpaceTemplate::Solo)
+                .unwrap(),
+            rtk_sdk::SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    runtime.publish_space(preferred).await.unwrap();
+    assert_eq!(runtime.ensure_solo().await.unwrap().0, preferred);
+    assert_ne!(original, preferred);
+    r.base.pass_time(&r.clock, DurationMs::from_mins(40)).await;
+    r.road.is(OPEN);
+    r.start_worker();
+    let next = r.says("a later event", |_| {}).await;
+    awaited("the later event to reach the sink", || async {
+        r.sink.deliveries().len() >= 2 && r.undelivered(id, next).await.is_none()
+    })
+    .await;
+    assert_eq!(
+        r.undelivered(id, message).await.unwrap().request,
+        row.request
+    );
+    r.reconciles(&row, rtk_proto::Resolution::ConfirmedDone)
+        .await;
+    awaited("the original copy to be retired", || async {
+        r.undelivered(id, message).await.is_none()
+            && runtime.endpoint().erasure(copy).await.unwrap() != rtk_sdk::Erasure::Held
+    })
+    .await;
+    let seen = r.sink.deliveries();
+    assert_eq!(seen.len(), 2);
+    assert_ne!(
+        header(&seen[0], "webhook-id"),
+        header(&seen[1], "webhook-id")
+    );
     r.close().await;
 }
 
@@ -2291,6 +2451,95 @@ async fn stopped() {
         !r.keeps("fifth secret")
     })
     .await;
+    r.close().await;
+}
+
+#[test]
+fn a_provisional_burn_pauses_a_retry_without_replaying_finished_events() {
+    world::on_large_stack(paused_retry);
+}
+
+async fn paused_retry() {
+    let _serial = SERIAL.lock().await;
+    let (r, id) = repeatable().await;
+    r.road.is(CLOSED);
+    let waiting = r.says("held until checked", |_| {}).await;
+    awaited("a frozen event awaiting retry", || async {
+        r.keeps("held until checked")
+            && r.undelivered(id, waiting)
+                .await
+                .is_some_and(|row| row.reason.is_some())
+    })
+    .await;
+    r.stop_worker().await;
+    let event = r.undelivered(id, waiting).await.unwrap().event;
+
+    // Model the interval between the feed and the log in this endpoint's durable state.
+    // The SDK compaction test drives the signed proof itself, including contradiction.
+    #[derive(serde::Serialize)]
+    struct Waiting {
+        decided: rtk_types::Timestamp,
+        since: rtk_types::Timestamp,
+        authorized: bool,
+    }
+    let now = r.base.alice.endpoint.now();
+    let mut key = waiting.space.as_bytes().to_vec();
+    key.extend_from_slice(&waiting.seq.0.to_be_bytes());
+    let db = rusqlite::Connection::open(&r.base.alice.db).unwrap();
+    db.execute(
+        "INSERT INTO sdk_records(kind,key,value) VALUES ('burn-waiting',?1,?2)",
+        rusqlite::params![
+            &key,
+            rtk_codec::to_vec(&Waiting {
+                decided: now.saturating_add(DurationMs::from_hours(1)),
+                since: now,
+                authorized: false,
+            })
+            .unwrap()
+        ],
+    )
+    .unwrap();
+    r.road.is(OPEN);
+    r.base.pass_time(&r.clock, DurationMs::from_mins(2)).await;
+    r.start_worker();
+    awaited("a temporary burn deferral", || async {
+        r.undelivered(id, waiting).await.is_some_and(|row| {
+            row.state == WebhookUndeliveredState::Retrying
+                && row.reason == Some(Outcome::PolicyInputStale)
+        })
+    })
+    .await;
+    assert!(r.keeps("held until checked"));
+    let other = r.says("unaffected", |_| {}).await;
+    r.sink.wait_for(1, PATIENCE).await;
+    awaited("the unaffected delivery to finish", || async {
+        r.undelivered(id, other).await.is_none()
+    })
+    .await;
+    r.stop_worker().await;
+    let seen = r.sink.deliveries();
+    assert_eq!(seen.len(), 1);
+    assert_ne!(header(&seen[0], "webhook-id"), event);
+
+    // An eligible space with the hold lifted. A space still contradicted must not send.
+    assert_eq!(
+        db.execute(
+            "DELETE FROM sdk_records WHERE kind='burn-waiting' AND key=?1",
+            [&key]
+        )
+        .unwrap(),
+        1
+    );
+    r.base.pass_time(&r.clock, DurationMs::from_mins(1)).await;
+    r.start_worker();
+    let seen = r.sent_again(id, waiting, 2).await;
+    assert_eq!(header(&seen[1], "webhook-id"), event);
+    awaited("the retry to finish", || async {
+        r.undelivered(id, waiting).await.is_none()
+    })
+    .await;
+    assert!(!r.keeps("held until checked"));
+    assert_eq!(r.sink.deliveries().len(), 2);
     r.close().await;
 }
 
@@ -2541,6 +2790,18 @@ async fn ingest() {
     .await;
     let held = external().await;
     assert_eq!(held.len(), 2);
+    let history = r
+        .explain(view.registration)
+        .await
+        .registration
+        .unwrap()
+        .deliveries;
+    assert_eq!(history.len(), 2, "only distinct authenticated events");
+    assert!(
+        history
+            .iter()
+            .all(|step| step.stage == rtk_api::dto::TraceStage::Accepted)
+    );
     assert!(held[0].contains("the pump stopped") && held[1].contains("started again"));
     // Each says how it was verified and who could have made it up.
     assert!(held.iter().all(|body| body.contains("member-verified")
@@ -2755,6 +3016,16 @@ async fn ingest() {
     r.stop_worker().await;
     r.broker.is(OPEN);
     assert!(r.keeps("waiting when the right went"));
+    let directory = r.alice.context.state_dir.join("webhooks");
+    assert!(std::fs::read_dir(&directory).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .path()
+            .extension()
+            .is_some_and(|ext| ext == "inbound")
+    }));
+    let bad = rtk_testkit::unportable_names(&directory).unwrap();
+    assert!(bad.is_empty(), "{bad:?}");
     let ingest = rtk_policy::Right::new("webhook:register:ingest").unwrap();
     awaited("the broker to be back", || async {
         r.base.a.refresh_authority().await.is_ok()
@@ -3524,12 +3795,15 @@ async fn provider_call() {
 
     // The provider did the work, and its answer never comes.
     api.hold_completion();
-    let (lost, maximum) = tokio::join!(call(3, true), async {
+    // openai.toml permits 262,144 input bytes at one unit each. The caller asks
+    // for 64 output tokens at ten units each, with no additional tool charge.
+    let maximum = 262_144 + 64 * 10;
+    let (lost, in_flight) = tokio::join!(call(3, true), async {
         api.completion_accepted().await;
-        amounts().await.0
+        amounts().await
     });
+    assert_eq!(in_flight, (maximum, usage, 0));
     assert!(matches!(outcome(lost), Outcome::OutcomeUnknown { .. }));
-    assert!(maximum > usage);
     let held = (0, usage + maximum, maximum);
     assert_eq!(amounts().await, held);
     api.release_completion();

@@ -72,30 +72,60 @@ impl Endpoint {
         after: Seq,
         include_outbox: bool,
     ) -> Result<Vec<Vec<Vec<u8>>>> {
-        let data_len = rtk_proto::MAX_QR_PART_LEN.saturating_sub(128);
+        let files = self.qr_files(space, after, include_outbox).await?;
+        let mut sequences = Vec::new();
+        for bytes in files {
+            sequences.push(self.encode_sequence(&bytes).await?);
+        }
+        Ok(sequences)
+    }
+
+    /// Return the number of sequences and only the requested sequence's parts.
+    /// A caller spanning spaces can skip a space without encoding its symbols.
+    pub async fn export_qr_sequence(
+        &self,
+        space: SpaceId,
+        after: Seq,
+        include_outbox: bool,
+        index: usize,
+    ) -> Result<(usize, Option<Vec<Vec<u8>>>)> {
+        let files = self.qr_files(space, after, include_outbox).await?;
+        let parts = match files.get(index) {
+            Some(bytes) => Some(self.encode_sequence(bytes).await?),
+            None => None,
+        };
+        Ok((files.len(), parts))
+    }
+
+    async fn qr_files(
+        &self,
+        space: SpaceId,
+        after: Seq,
+        include_outbox: bool,
+    ) -> Result<Vec<Vec<u8>>> {
         let settings = self.operational_defaults().await?;
         let max_parts = usize::try_from(settings.bundle_max_qr_parts)
             .unwrap_or(usize::MAX)
             .min(rtk_proto::MAX_QR_PARTS);
-        let files = self
-            .export_bundle_with_options(
-                space,
-                after,
-                data_len * max_parts,
-                rtk_proto::MAX_BUNDLE_ITEMS,
-                include_outbox,
-            )
-            .await?;
-        let mut sequences = Vec::new();
-        for bytes in files {
-            let id = self.run(|ctx| Ok(ctx.random::<16>())).await?;
-            sequences.push(
-                rtk_proto::qr_parts(id, &bytes, data_len)?
-                    .iter()
-                    .map(QrPart::encode)
-                    .collect::<std::result::Result<_, _>>()?,
-            );
-        }
-        Ok(sequences)
+        self.export_bundle_with_options(
+            space,
+            after,
+            DATA_LEN * max_parts,
+            rtk_proto::MAX_BUNDLE_ITEMS,
+            include_outbox,
+        )
+        .await
+    }
+
+    async fn encode_sequence(&self, bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
+        let id = self.run(|ctx| Ok(ctx.random::<16>())).await?;
+        Ok(rtk_proto::qr_parts(id, bytes, DATA_LEN)?
+            .iter()
+            .map(QrPart::encode)
+            .collect::<std::result::Result<_, _>>()?)
     }
 }
+
+// A printable byte-mode symbol at error correction M fits 2,331 bytes.
+// Leave room for the RCE envelope, base64url and the scanner prefix.
+const DATA_LEN: usize = 1024;

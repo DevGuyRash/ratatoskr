@@ -2,7 +2,15 @@
 use crate::{Endpoint, HistoryEntry, Result, SdkError};
 use rtk_types::{Generation, MessageRef, Outcome, RequestId, WakeLevel};
 
+#[derive(serde::Serialize)]
+pub struct RoleObservation {
+    pub name: String,
+    pub version: Generation,
+    pub binding_seq: Option<rtk_types::Seq>,
+}
+
 pub struct MessageTrace {
+    pub roles: Option<Vec<RoleObservation>>,
     pub entry: HistoryEntry,
     pub generation: Generation,
     pub policy_generation: Generation,
@@ -12,6 +20,29 @@ pub struct MessageTrace {
     pub wake_outcome: Option<Outcome>,
     pub received_at: rtk_types::Timestamp,
     pub burn: rtk_proto::HeaderBurnClass,
+}
+
+impl MessageTrace {
+    /// Only a single role can be named by the legacy scalar field.
+    pub fn role_version(&self) -> Option<Generation> {
+        match self.roles.as_deref()? {
+            [role] => Some(role.version),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn readable_message(
+    ctx: &crate::endpoint::Ctx<'_>,
+    reference: MessageRef,
+) -> Result<crate::receive::MessageRecord> {
+    let record = crate::space::load(ctx.tx, reference.space)?;
+    if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
+        return Err(Outcome::NotVisible.into());
+    }
+    crate::receive::message(ctx.tx, reference.space, reference.seq)?
+        .filter(|held| held.reference() == reference)
+        .ok_or(SdkError::Outcome(Outcome::NotFound))
 }
 
 /// The principal of a device this one may be told about: its own, or one of a member of a space
@@ -44,6 +75,16 @@ pub(crate) fn visible_device(
 impl Endpoint {
     /// Compose an authorized metadata target from the same persisted facts execution uses.
     pub async fn explain_metadata(
+        &self,
+        target: rtk_explain::explain::Target,
+    ) -> Result<rtk_explain::explain::ExplainReport> {
+        if matches!(target, rtk_explain::explain::Target::Bound(_)) {
+            return Self::preview_reads(self.metadata(target)).await;
+        }
+        self.metadata(target).await
+    }
+
+    async fn metadata(
         &self,
         target: rtk_explain::explain::Target,
     ) -> Result<rtk_explain::explain::ExplainReport> {
@@ -247,11 +288,30 @@ impl Endpoint {
                     }
                     found.ok_or(SdkError::Outcome(Outcome::NotFound))?
                 }
-                Target::Bound(parameter) => Item::Bound(BoundReport::evaluate(
-                    parameter,
-                    &rtk_labels::Bounds::ok(),
-                    &Default::default(),
-                )),
+                Target::Bound(parameter) => {
+                    let mut observations = std::collections::BTreeMap::new();
+                    let mut failed = std::collections::BTreeSet::new();
+                    for record in crate::space::all(ctx.tx)? {
+                        if !record.policy.holds_at(me, "read", ctx.now) {
+                            continue;
+                        }
+                        let local = crate::security_answers::observed_bounds(ctx, record.space)?;
+                        observations
+                            .insert(record.space, parameter.and_then(|p| local.get(&p).copied()));
+                        for (bound, holds) in local {
+                            if !holds && parameter.is_none_or(|wanted| wanted == bound) {
+                                failed.insert(bound);
+                            }
+                        }
+                    }
+                    let mut report = BoundReport::evaluate(
+                        parameter,
+                        &rtk_labels::Bounds::violated(failed),
+                        &Default::default(),
+                    );
+                    report.observations = observations;
+                    Item::Bound(report)
+                }
                 _ => return Err(Outcome::Malformed.into()),
             };
             let snapshot = rtk_explain::SnapshotId(rtk_crypto::sha256(&rtk_codec::to_vec(&(
@@ -353,15 +413,31 @@ impl Endpoint {
     /// still applies, including to observations retained after a burn or removal.
     pub async fn message_trace(&self, reference: MessageRef) -> Result<MessageTrace> {
         self.run(move |ctx| {
-            let record = crate::space::load(ctx.tx, reference.space)?;
-            if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
-                return Err(Outcome::NotVisible.into());
-            }
-            let held = crate::receive::message(ctx.tx, reference.space, reference.seq)?
-                .filter(|held| held.reference() == reference)
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            let held = readable_message(ctx, reference)?;
             let own = held.header.statement.sender_device == ctx.inner.device;
+            let roles = held
+                .roles
+                .as_ref()
+                .map(|roles| {
+                    roles
+                        .iter()
+                        .map(|(name, version)| {
+                            Ok(RoleObservation {
+                                name: name.clone(),
+                                version: *version,
+                                binding_seq: crate::governance::binding_seq(
+                                    ctx.tx,
+                                    reference.space,
+                                    name,
+                                    *version,
+                                )?,
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })
+                .transpose()?;
             let trace = MessageTrace {
+                roles,
                 wake_outcome: if own {
                     crate::outbox::wake_outcome(
                         ctx.tx,
@@ -397,7 +473,7 @@ impl Endpoint {
         let observed = self.message_trace(reference).await?;
         let mut trace = rtk_explain::explain::Trace {
             authority_generation: Some(observed.generation),
-            role_version: Some(observed.policy_generation),
+            role_version: observed.role_version(),
             lifecycle: vec![rtk_explain::explain::LifecycleEvent {
                 stage: rtk_explain::explain::Stage::Sequenced,
                 at: observed.entry.at,
@@ -422,6 +498,11 @@ impl Endpoint {
             });
         }
         for receipt in self.receipts(reference).await? {
+            for (_, outcome) in receipt.expiry() {
+                trace
+                    .denials
+                    .push(rtk_explain::explain::Denial::Outcome(outcome.clone()));
+            }
             trace.lifecycle.push(rtk_explain::explain::LifecycleEvent {
                 stage: match receipt.kind() {
                     rtk_proto::ReceiptKind::DeliveredToEndpoint => {
@@ -486,6 +567,7 @@ impl Endpoint {
             })
         } else {
             rtk_explain::explain::Item::Message(rtk_explain::explain::MessageReport {
+                disclosures: self.message_disclosures(reference).await?,
                 message: reference,
                 kind: observed.entry.kind,
                 burn: observed.burn,
@@ -633,7 +715,12 @@ impl Endpoint {
 }
 
 /// Request ancestry retained after content erasure, in parent-to-child order.
-pub type RequestLineage = (RequestId, rtk_types::PrincipalId, Generation, Generation);
+pub type RequestLineage = (
+    RequestId,
+    rtk_types::PrincipalId,
+    Option<Generation>,
+    Generation,
+);
 impl Endpoint {
     pub async fn request_diagnostic_lineage(
         &self,
@@ -656,7 +743,11 @@ impl Endpoint {
                 ancestors.push((
                     parent,
                     held.requester,
-                    held.header.statement.policy_generation,
+                    crate::receive::message(ctx.tx, space, held.annotation.statement.seq)?
+                        .and_then(|row| match row.roles.as_deref()? {
+                            [(_, version)] => Some(*version),
+                            _ => None,
+                        }),
                     held.annotation.statement.generation,
                 ));
             }

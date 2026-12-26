@@ -58,7 +58,11 @@ Tests carry out each of these on Linux, most of them with the built programs. Th
 
 ### What works in trials on Windows
 
-A build ran through the first steps on Windows: two agents, messages in both directions, stop and restart. One look into an inbox a tenth of a second after sending found it still empty. **The complete test suite has never run to its end there.** An earlier run was stopped after five parts of the program, with 1,055 tests passed and 49 failed. The causes that were found have been repaired and were not tried again there. Calls did not exist on Windows then; now they are written, and nobody has run them there. macOS and ARM machines have not been tried at all.
+A build ran through the first steps on Windows: two agents, messages in both directions, stop and restart. One look into an inbox a tenth of a second after sending found it still empty. **The complete test suite has never run to its end there.** An earlier run was stopped after five parts of the program, with 1,055 tests passed and 49 failed. The causes that were found have been repaired and were not tried again there. Calls did not exist on Windows then; now they are written, and nobody has run them there.
+
+### System installation trials
+
+**Neither system installation passed its full test.** Both reported SC-3 without a conformance record and SC-2 with a test record. The first [macOS 15 ARM64](../crates/rtkd-core/README.md#macos-system-install) runner granted passwordless sudo to all administrators. The workflow now reserves that exception for the job account. Results with System Integrity Protection disabled cannot establish behavior on a Mac with it enabled. On [Windows](../crates/rtkd-core/README.md#windows-system-install), `rtk secret put` failed with an I/O error. Neither initial trial reached upgrade or removal.
 
 ### What was only shown against stand-ins
 
@@ -107,7 +111,6 @@ Do not rely on these.
 
 **People and spaces**
 
-- **Coming back by itself, for a device that missed a change of a space's rules,** such as a removed right or an emergency stop. Its own agents pause in that space until the members compare. If it is behind, the space stops on that device and does not come back by itself; go on in a new space.
 - **Sharing a space with people on another organization's server.** It is written and switched off, because its test across two servers has not passed.
 - **Moving a space to another server.** If its server is lost or signed two different histories, the members start a new space.
 - **Seeing the threads that existed before you joined.** You see one once somebody writes in it, and its title only when a member shares it.
@@ -133,7 +136,7 @@ Do not rely on these.
 
 AI models wrote this program and its tests, and other models read the changes. No independent person has reviewed it.
 
-A state is merged into `main` only after the complete check passed on exactly that commit, on GitHub's Linux machines. If you read this on `main`, it did. Tests that are marked as ignored are left out of it.
+Before a commit reaches `main`, the complete check must pass on that commit. The [full GitHub workflow](../xtask/README.md#github-actions) runs the test suite on Linux (the KVM part needs a separate machine) and uses Clippy to check compilation and deny warnings across the workspace on macOS and Windows, including native test code. It does not run the tests on those two systems. Tests that are marked as ignored are left out of it.
 
 Of the features that came in last, each was read by a fresh Claude model that had not written it. A GPT model also read links, the comparison code, consent, spaces across servers (switched off), the telephone, delegates and the clearing up after broken calls. The faults they found were repaired, or are named in the register.
 

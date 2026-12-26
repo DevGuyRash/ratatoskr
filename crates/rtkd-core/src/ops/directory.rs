@@ -204,12 +204,32 @@ async fn of_space(
 
 fn card_edit(card: rtk_api::dto::CardEdit) -> Result<rtk_sdk::CardEdit> {
     Ok(rtk_sdk::CardEdit {
+        declared_disclosure: card.declared_disclosure.map(|change| {
+            change.map(|d| rtk_sdk::PrincipalDisclosure {
+                label: d.label,
+                history: d.history,
+                egress: rtk_proto::EgressSummary {
+                    bridges: d
+                        .bridges
+                        .into_iter()
+                        .map(|b| rtk_proto::CardBridge {
+                            platform: b.platform,
+                            mode: b.mode,
+                        })
+                        .collect(),
+                    webhooks: d.webhooks,
+                    notify_registrations: d.notify_registrations,
+                },
+            })
+        }),
         name: card.name,
         description: card.description,
         capabilities: card.capabilities,
         accepted_operations: card.accepted_operations,
         accepts_introductions: card.accepts_introductions,
         wake_tier: card.wake_tier,
+        declared_enforcement: card.declared_enforcement,
+        declared_reach: card.declared_reach,
         gateway: card.gateway,
         handle: card
             .handle

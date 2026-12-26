@@ -171,7 +171,7 @@ packages = ["age-core@0.11.0", "age@0.11.5"]
 [[text]]
 file = "russh-LICENSE.txt"
 source = "https://raw.githubusercontent.com/warp-tech/russh/c0fe3b1d32c8f6b6f4218dd4761cf03b55a4dced/LICENSE.txt"
-packages = ["pageant@0.2.4", "russh-util@0.66.0", "russh@0.66.1"]
+packages = ["pageant@0.2.5", "russh-util@0.66.0", "russh@0.66.1"]
 
 [[text]]
 file = "russh-cryptovec-header.txt"

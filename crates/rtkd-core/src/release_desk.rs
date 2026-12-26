@@ -395,10 +395,83 @@ fn check_trust(trust: &ReleaseTrust) -> Result<()> {
     trust.validate().map_err(domain)
 }
 
+/// Check the exact list the installer will use, against the same line's keys and history.
+fn check_genesis(config: &ReleaseConfiguration, now: Timestamp) -> Result<()> {
+    let trust = &config.trust;
+    check_trust(trust)?;
+    let genesis = config
+        .genesis
+        .as_ref()
+        .ok_or_else(|| domain(rtk_kt::KtError::WitnessListInvalid))?;
+    let policy = &trust.witnesses;
+    policy.validate_genesis_pins().map_err(domain)?;
+    if genesis.list.k != policy.k
+        || genesis.list.witnesses != policy.witnesses
+        || genesis.members.len() != policy.witnesses.len()
+    {
+        return Err(domain(rtk_kt::KtError::WitnessListInvalid));
+    }
+    let pool = rtk_kt::WitnessPool::new(
+        genesis.members.clone(),
+        trust.signers.clone(),
+        &trust.origin,
+        trust.log_key.clone(),
+    )
+    .map_err(domain)?;
+    genesis.list.validate_genesis(now, &pool).map_err(domain)
+}
+
+/// Write only verified bytes to a new file. The verifier and channel come from outside the
+/// download. No broker, network request, persistent installation or signing key is involved.
+pub fn verify_first(
+    channel: &Path,
+    record: &Path,
+    artifact: &Path,
+    output: &Path,
+) -> Result<ReleaseArtifact> {
+    use std::io::{Read, Write};
+    let config: ReleaseConfiguration = read(channel)?;
+    let now = rtk_env::SystemClock.now();
+    check_genesis(&config, now)?;
+    let mut verifier = ReleaseChannel::open(":memory:", config.trust.clone()).map_err(domain)?;
+    if let Some(pin) = &config.installer_artifact {
+        verifier.pin_installer_artifact(pin).map_err(domain)?;
+    }
+    let record: ReleaseRecord = read(record)?;
+    let mut bytes = Vec::new();
+    std::fs::File::open(artifact)?
+        .take(MAX_PACKAGE as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_PACKAGE {
+        return Err(Error::malformed("first package size"));
+    }
+    crate::release::accept(&mut verifier, &config.trust, &record, &bytes, now)?;
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut pending = tempfile::NamedTempFile::new_in(parent)?;
+    pending.write_all(&bytes)?;
+    pending.as_file().sync_all()?;
+    pending
+        .persist_noclobber(output)
+        .map_err(|error| error.error)?;
+    rtk_crypto::private_fs::sync_directory(parent)?;
+    Ok(record.update.artifact)
+}
+
 /// Encode a channel an installation can pin, after checking it as the installation will.
 pub fn channel(configuration: &ReleaseConfiguration) -> Result<Vec<u8>> {
-    check_trust(&configuration.trust)?;
-    rtk_codec::to_vec(configuration).map_err(domain)
+    if configuration.genesis.is_some() {
+        check_genesis(configuration, rtk_env::SystemClock.now())?;
+    } else {
+        check_trust(&configuration.trust)?;
+    }
+    let bytes = rtk_codec::to_vec(configuration).map_err(domain)?;
+    if bytes.len() > 256 * 1024 {
+        return Err(Error::malformed("release configuration size"));
+    }
+    Ok(bytes)
 }
 
 /// The trust in a channel file, or alone as `rtk install --system` pins it, in words: for a person
@@ -454,6 +527,14 @@ pub fn show_channel(channel: &Path) -> Result<String> {
     let channel: ReleaseConfiguration = read(channel)?;
     let hex = |bytes: &[u8]| data_encoding::HEXLOWER.encode(bytes);
     let mut text = describe_trust(&channel.trust);
+    if let Some(genesis) = &channel.genesis {
+        check_genesis(&channel, rtk_env::SystemClock.now())?;
+        let _ = writeln!(
+            text,
+            "Verified genesis: {}",
+            hex(&genesis.list.digest().map_err(domain)?)
+        );
+    }
     let _ = writeln!(text, "Served at: {:?}", channel.endpoint);
     for address in &channel.addresses {
         let _ = writeln!(text, "  at address {address}");
@@ -680,9 +761,11 @@ async fn cosign(
 /// `release-lines`: what is taken from it is public, and is checked again.
 ///
 /// Run again it adds signatures to a change that is kept, which a change of signers can require.
+/// With `active_channel`, repair only that line's copy of a previously logged change.
 pub async fn change_trust(
     state: &Path,
     previous_state: Option<&Path>,
+    active_channel: Option<&Path>,
     network: WitnessNetwork,
     parts: Vec<SignedTrustChange>,
 ) -> Result<()> {
@@ -700,9 +783,21 @@ pub async fn change_trust(
     }
     check_trust(&next)?;
     let mut signatures: Vec<_> = parts.into_iter().map(|part| part.signature).collect();
-    let directory = line(state, &next.origin)?;
+    let active = active_channel
+        .map(read::<ReleaseConfiguration>)
+        .transpose()?;
+    let directory = match &active {
+        Some(channel) => line_path(state, &channel.trust.origin),
+        None => line(state, &next.origin)?,
+    };
     let mut history = History::read(&directory)?;
-    if history.trust_changes.is_empty() && history.rotations.is_empty() {
+    if let Some(channel) = &active {
+        if history.trust_changes.last().map(|change| &change.next) != Some(&channel.trust) {
+            return Err(Error::denied(
+                "the selected channel does not match the saved history",
+            ));
+        }
+    } else if history.trust_changes.is_empty() && history.rotations.is_empty() {
         // The line goes on from the log that is given up. Without it, changes that installations
         // still have to follow would be lost.
         let before = line_path(previous_state.unwrap_or(state), &previous.origin);
@@ -726,6 +821,11 @@ pub async fn change_trust(
         TrustChange::verify_signatures(&previous, &next, &change.signatures, &signers)
             .map_err(domain)?;
     } else {
+        if active.is_some() {
+            return Err(Error::denied(
+                "the selected channel has no such change of trust",
+            ));
+        }
         if history
             .trust_changes
             .last()
@@ -980,8 +1080,13 @@ fn stored<T: Serialize + DeserializeOwned>(directory: &Path, name: &str) -> Resu
     }
 }
 fn read<T: Serialize + DeserializeOwned>(path: &Path) -> Result<T> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_PACKAGE as u64 + 1)
+        .read_to_end(&mut bytes)?;
     rtk_codec::from_slice_with_limits(
-        &std::fs::read(path)?,
+        &bytes,
         rtk_codec::Limits {
             max_size: MAX_PACKAGE,
             max_depth: 32,

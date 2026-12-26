@@ -42,6 +42,11 @@ const MAX_CONNECTIONS: usize = 64;
 /// Connections one confined delegate holds open at a time.
 const MAX_DOOR_CONNECTIONS: usize = 16;
 const REQUEST_DEADLINE: Duration = Duration::from_secs(60);
+/// A round trip to the organization's authority and time for the two clocks to agree.
+pub const ENROLL_DEADLINE: Duration = Duration::from_secs(180);
+/// A timeout leaves enrollment resumable even if the authority acted.
+pub const ENROLL_TIMEOUT: &str =
+    "Enrollment timed out. Repeat the same command on this machine to resume.";
 const STREAM_HEARTBEAT: Duration = Duration::from_secs(10);
 
 /// Authorized local account and per-client token. Local peers are kernel-checked; loopback
@@ -576,9 +581,9 @@ impl AgentDirectory {
             }
         }
     }
-    pub async fn stop_monitoring(&self) {
+    pub async fn shutdown(&self) {
         for agent in self.endpoints().await {
-            agent.stop_monitoring().await;
+            agent.shutdown().await;
         }
     }
     pub(crate) async fn endpoints(&self) -> Vec<Arc<crate::endpoint::EndpointRuntime>> {
@@ -1268,38 +1273,18 @@ impl crate::ops::DispatchContext {
                     ),
                 }
             }
-            Step::Widen { space, value, code } => {
-                let operation = rtk_api::OperationId::ConsentLoosen;
-                match crate::consent::widen(&runtime, space, value, code.as_deref()).await? {
-                    Some((decision, text)) => {
-                        let outcome = Outcome::CeremonyRequired;
-                        reported(operation, outcome, Some(decision), Some(&text))
-                    }
-                    None => reported(
-                        operation,
-                        Outcome::DurablyQueued,
-                        None,
-                        Some(crate::consent::WIDENED),
-                    ),
-                }
-            }
+            Step::Widen { space, value, code } => shell_consent(
+                crate::consent::widen(&runtime, space, value, code.as_deref()).await?,
+                crate::consent::WIDENED,
+            ),
             Step::AllowPull {
                 space,
                 sender,
                 code,
-            } => {
-                let operation = rtk_api::OperationId::ConsentLoosen;
-                match crate::consent::allow_pull(&runtime, space, sender, code.as_deref()).await? {
-                    Some((decision, text)) => {
-                        let outcome = Outcome::CeremonyRequired;
-                        reported(operation, outcome, Some(decision), Some(&text))
-                    }
-                    None => {
-                        let said = Some(crate::consent::PULLED);
-                        reported(operation, Outcome::DurablyQueued, None, said)
-                    }
-                }
-            }
+            } => shell_consent(
+                crate::consent::allow_pull(&runtime, space, sender, code.as_deref()).await?,
+                crate::consent::PULLED,
+            ),
             Step::Block { principal } => {
                 let holds = crate::consent::block(&runtime, principal).await?;
                 let operation = rtk_api::OperationId::ConsentNarrow;
@@ -1892,6 +1877,23 @@ async fn from_shell<E: ApiExecutor, T: serde::de::DeserializeOwned>(
         .map(|input| (caller, input))
         .map_err(|_| StatusCode::BAD_REQUEST)
 }
+/// Only these local consent steps sign with keys accessible to the whole account.
+fn shell_consent(shown: Option<(rtk_types::ProposalId, String)>, effect: &str) -> Result<Value> {
+    let operation = rtk_api::OperationId::ConsentLoosen;
+    match shown {
+        Some((decision, text)) => reported(
+            operation,
+            Outcome::CeremonyRequired,
+            Some(decision),
+            Some(&text),
+        ),
+        None => {
+            let said = format!("{effect} ({})", crate::ceremony::SHARED_LABEL);
+            reported(operation, Outcome::DurablyQueued, None, Some(&said))
+        }
+    }
+}
+
 /// A shell route answers with the envelope of the operation it stands for, refusals included.
 fn shell_response(
     operation: rtk_api::OperationId,
@@ -2212,12 +2214,16 @@ async fn execute<E: ApiExecutor>(
     // Founding an installation goes on as long as it gets on.
     let deadline = match id {
         rtk_api::OperationId::Up => crate::supervisor::START_PATIENCE,
+        OperationId::Enroll => ENROLL_DEADLINE,
         _ => REQUEST_DEADLINE,
     };
     let result = tokio::time::timeout(deadline, answer).await;
     let value = match result {
         Ok(Ok(value)) => value,
         Ok(Err(error)) => reported(id, error.outcome(), error.proposal(), error.reason())?,
+        Err(_) if id == OperationId::Enroll => {
+            reported(id, Outcome::TimedOut, None, Some(ENROLL_TIMEOUT))?
+        }
         Err(_) => reported(id, Outcome::TimedOut, None, None)?,
     };
     validate(id, &value)?;

@@ -17,11 +17,9 @@ pub(crate) fn compose(
             .iter()
             .filter_map(|attachment| attachment.source),
     );
-    if let Some(source) = compose.reply_to
-        && crate::receive::message(ctx.tx, source.space, source.seq)?
-            .is_some_and(|m| m.reference() == source && m.has_content())
-    {
-        sources.insert(source);
+    // A bare reply references its target without copying content (§6.7).
+    if compose.quote.is_some() {
+        sources.extend(compose.reply_to);
     }
     if let Some(parent) = compose.request.as_ref().and_then(|r| r.parent) {
         sources.insert(crate::request::require(ctx.tx, record.space, parent.0)?.message());

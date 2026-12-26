@@ -2,7 +2,7 @@
 //! The adapter runs through EffectRunner: approval consumption and a disclosure intent are
 //! durably journaled before an idempotent destination outbox write can expose any content.
 use crate::endpoint::Ctx;
-use crate::store::{kind, seq_key};
+use crate::store::seq_key;
 use crate::{
     BrokerClient, CallResult, Compose, Disclosure, EffectPermit, Endpoint, ExternalDeclaration,
     ExternalResponse, ExternalSystem, LookupAnswer, OutboxId, Result, SdkError,
@@ -33,9 +33,10 @@ const CONSENT_QUEUED: &str = "derivative-consent-queued";
 const EXPORTED: &str = "derived-effect";
 const SOURCE: &str = "derived-source";
 const COPIES: &str = "derived-copies";
-/// Copies this principal posted in another space whose source burned for everyone, until their
-/// own burn is sequenced there.
+/// Destination copies awaiting a signed burn by this device, if it has the right.
 const BURNS: &str = "derived-copy-burns";
+/// A copy or its provenance arriving after a verified source burn, until the end of this item.
+const LATE: &str = "late-copy-burn";
 const MANIFEST: &str = "projection-manifest";
 /// The control that tells the members of a transparent space where a copy in it came from: the
 /// signed statement the copy itself only gives without its source. Controls stay sealed there.
@@ -1014,7 +1015,7 @@ pub(crate) fn tell_members(ctx: &mut Ctx<'_>, copy: MessageRef, body: &SealedBod
         return Ok(());
     };
     ctx.tx.delete(PROVENANCE, &key)?;
-    attribute(ctx, copy, &statement)?;
+    attribute(ctx, copy, copy, &statement)?;
     let held = crate::receive::held(ctx.tx, copy)?;
     let record = crate::space::load(ctx.tx, copy.space)?;
     let (burn, retention) = crate::ops::limits_of(ctx, &record, &held)?;
@@ -1066,7 +1067,7 @@ pub(crate) fn receive_provenance(
     if shown.is_none_or(|shown| shown.manifest.statement != full.without_source()) {
         return Err(Outcome::TargetMismatch.into());
     }
-    attribute(ctx, copy, &statement)?;
+    attribute(ctx, copy, note, &statement)?;
     record_copy(ctx, copy, note)
 }
 
@@ -1074,17 +1075,16 @@ pub(crate) fn receive_provenance(
 fn attribute(
     ctx: &Ctx<'_>,
     reference: MessageRef,
+    arrival: MessageRef,
     manifest: &Signed<ProjectionManifest>,
 ) -> Result<()> {
     let sources = &manifest.statement.selection.sources;
     for source in sources {
         record_copy(ctx, *source, reference)?;
-        // The source burned while this device's copy was on its way.
-        if manifest.statement.projector == ctx.inner.device
-            && ctx
-                .tx
-                .exists(kind::BURN, &seq_key(source.space, source.seq))?
-        {
+        // The source's space may have caught up first.
+        if crate::facts::proven(ctx.tx, *source)? {
+            ctx.tx
+                .put(LATE, &seq_key(arrival.space, arrival.seq), &reference)?;
             ask_burn(ctx, reference)?;
         }
     }
@@ -1253,7 +1253,7 @@ fn prepare(
             return Err(Outcome::PolicyDenied.into());
         }
         // Blob adapters re-key attachments before composition; never copy their space keys.
-        if !with_attachments && !body.attachments.is_empty() {
+        if body.has_timed_attachments() || (!with_attachments && !body.attachments.is_empty()) {
             return Err(Outcome::CapabilityAbsent.into());
         }
         attachment_count += body.attachments.len();
@@ -1489,7 +1489,7 @@ pub(crate) fn record(
     {
         return Err(Outcome::TargetMismatch.into());
     }
-    attribute(ctx, reference, &content.manifest)
+    attribute(ctx, reference, reference, &content.manifest)
 }
 
 /// What `author` last published in `space` about derivatives of its messages.
@@ -1525,6 +1525,46 @@ pub(crate) fn copied_from(
         .derived_from
         .iter()
         .any(|source| spaces.contains(&source.space)))
+}
+
+/// Find a verified re-share supplying the current title for this exact announcement (§6.12).
+/// Other derivatives of the same message do not make its thread visible.
+pub(crate) fn shared_thread(
+    ctx: &Ctx<'_>,
+    origin: MessageRef,
+) -> Result<Option<rtk_types::ThreadId>> {
+    use crate::store::kind;
+    let mut prefix = seq_key(origin.space, origin.seq);
+    prefix.extend_from_slice(origin.space.as_bytes());
+    let mut after = None;
+    loop {
+        let rows =
+            ctx.tx
+                .scan_after::<(MessageRef, MessageRef)>(COPIES, &prefix, after.as_deref(), 64)?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        for (key, (from, copy)) in rows {
+            after = Some(key);
+            let Some(thread) = ctx
+                .tx
+                .get(kind::THREAD_TITLE_INDEX, &seq_key(copy.space, copy.seq))?
+            else {
+                continue;
+            };
+            let title = crate::space::thread_key(origin.space, thread);
+            if ctx.tx.get(kind::THREAD_ORIGIN, &title)? == Some(from)
+                && ctx.tx.get(kind::THREAD_TITLE_SOURCE, &title)? == Some(copy)
+                && crate::receive::held(ctx.tx, copy)?.has_content()
+            {
+                crate::dispatch::retention_gate(ctx, copy)?.map_err(SdkError::Outcome)?;
+                if from != origin {
+                    return Err(Outcome::TargetMismatch.into());
+                }
+                return Ok(Some(thread));
+            }
+        }
+    }
 }
 
 pub(crate) fn record_copy(ctx: &Ctx<'_>, source: MessageRef, copy: MessageRef) -> Result<()> {
@@ -1594,13 +1634,8 @@ impl Endpoint {
                         )?
                         .unwrap_or((0, ctx.now, ctx.now, reason.clone()));
                     let attempts = attempts.saturating_add(1);
-                    let retry = rtk_delivery::retry_after(
-                        crate::handling::policy(ctx)?,
-                        attempts,
-                        ctx.now,
-                        started,
-                        ctx.rng,
-                    )?;
+                    let retry =
+                        ctx.retry_after(crate::handling::policy(ctx)?, attempts, started)?;
                     match retry {
                         rtk_delivery::RetryDecision::RetryAt(due) => ctx.tx.put(
                             "fork-copy-retry",
@@ -1786,16 +1821,28 @@ impl Endpoint {
     }
 }
 
+/// The text, search terms, inbox entry and any provenance note are now all installed.
+/// Erase them before the transaction makes any of them visible.
+pub(crate) fn finish_item(ctx: &Ctx<'_>, arrival: MessageRef) -> Result<()> {
+    let key = seq_key(arrival.space, arrival.seq);
+    if let Some(copy) = ctx.tx.get::<MessageRef>(LATE, &key)? {
+        ctx.tx.delete(LATE, &key)?;
+        crate::receive::burn_copy(ctx, copy.space, copy.seq)?;
+    }
+    Ok(())
+}
+
 fn ask_burn(ctx: &Ctx<'_>, copy: MessageRef) -> Result<()> {
     ctx.tx.put(BURNS, &seq_key(copy.space, copy.seq), &copy)
 }
 
-/// `source` burned for everyone (§8.5). What this principal copied from it into other spaces burns
-/// there too: the members of such a space who are not in the source's never hear of this burn, and
-/// the host of a transparent one goes on showing the copy. [`BrokerClient::burn_copies`] asks for
-/// it. A burn of one recipient's own copy is never forwarded.
+/// A member of both spaces can carry a verified global burn to the copy (§8.5).
+/// The ordinary destination burn path checks authorship or the current burn right.
+/// A local burn or a notice without a proof cannot authorize that request.
 pub(crate) fn burn_elsewhere(ctx: &Ctx<'_>, source: MessageRef) -> Result<()> {
-    let me = ctx.principal()?;
+    if !crate::facts::proven(ctx.tx, source)? {
+        return Ok(());
+    }
     let prefix = seq_key(source.space, source.seq);
     let mut after = None;
     loop {
@@ -1806,11 +1853,7 @@ pub(crate) fn burn_elsewhere(ctx: &Ctx<'_>, source: MessageRef) -> Result<()> {
             return Ok(());
         }
         for (key, (from, copy)) in rows {
-            if from == source
-                && copy.space != source.space
-                && crate::receive::message(ctx.tx, copy.space, copy.seq)?
-                    .is_some_and(|held| held.reference() == copy && held.sender == me)
-            {
+            if from == source && copy.space != source.space {
                 ask_burn(ctx, copy)?;
             }
             after = Some(key);
@@ -1829,9 +1872,17 @@ impl BrokerClient {
             .await?;
         let mut burned = 0;
         for (key, copy) in waiting {
-            let asked = match self.endpoint.request_burn(copy).await {
-                Ok(request) => self.burn(request).await.map(drop),
-                Err(error) => Err(error),
+            let already_burned = self
+                .endpoint
+                .run(move |ctx| crate::facts::proven(ctx.tx, copy))
+                .await?;
+            let asked = if already_burned {
+                Err(Outcome::TargetBurned.into())
+            } else {
+                match self.endpoint.request_burn(copy).await {
+                    Ok(request) => self.burn(request).await.map(drop),
+                    Err(error) => Err(error),
+                }
             };
             match asked.map_err(|error| (crate::receive::item_error(&error), error)) {
                 Ok(()) => burned += 1,

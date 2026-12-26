@@ -332,7 +332,8 @@ fn member_key(space: SpaceId, principal: PrincipalId) -> Vec<u8> {
 }
 
 impl Endpoint {
-    /// Propose to go on from a contradicted space. `survivors` are the members to go on with. When
+    /// Propose to go on from a contradicted space, or from one of which this device lacks a change that
+    /// may have been a stop. `survivors` are the members to go on with. When
     /// they are not given it is everybody but the member the evidence names, so where it names
     /// nobody they have to be. A list with the named member in it is refused. Nothing is created:
     /// the caller's own decision waits for its ceremony, and each other member gets an invitation to
@@ -349,7 +350,11 @@ impl Endpoint {
             crate::recovery_evidence::require_ready(ctx)?;
             let me = ctx.principal()?;
             let record = space::load(ctx.tx, source)?;
-            if record.state != crate::SpaceState::Contradicted {
+            // One that lacks a change nobody can give it any more is no way on either: its agents would
+            // be held for good, and it could admit nobody ([`crate::missed`]).
+            let held = record.state == crate::SpaceState::Active
+                && crate::missed::hole(ctx.tx, source)?.is_some();
+            if record.state != crate::SpaceState::Contradicted && !held {
                 return Err(Outcome::PolicyDenied.into());
             }
             let found = found(ctx, source)?;

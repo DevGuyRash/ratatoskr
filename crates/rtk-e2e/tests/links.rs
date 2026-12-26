@@ -13,7 +13,8 @@ mod support;
 use rtk_api::{dto::*, ops};
 use rtk_links::{linkbox, urls::OpenUrl};
 use rtk_net::{Destination, InternalDestination, Network, NetworkPolicy, Protocol};
-use rtk_types::Outcome;
+use rtk_testkit::agents::{AgentResponse, NaiveAgent, Reach};
+use rtk_types::{HasOutcome, Outcome};
 use std::sync::Arc;
 use support::{Daemon, completed};
 
@@ -69,51 +70,155 @@ fn holder_trusting(ca: Vec<u8>, origin: &str) -> Network {
     Network::new(policy, Arc::new(rtk_net::SystemDns::new().unwrap()), tls)
 }
 
-/// What a holder gets from `url`: the decrypted bytes whose provenance names a device the
-/// creating principal really has, or the outcome of the refusal.
-async fn open(
-    daemon: &Daemon,
-    url: &str,
-    redeem: bool,
-    passphrase: Option<&str>,
-) -> Result<Vec<u8>, Outcome> {
-    use rtk_types::HasOutcome;
-    let mut open = OpenUrl::parse(url).unwrap();
-    let network = holder(daemon.state.path(), open.fragment.origin().as_str());
-    let boxed = rtk_links::client::fetch_box(&network, &mut open, redeem)
-        .await
-        .map_err(|error| error.outcome())?;
-    let passphrase = passphrase.map(|text| rtk_crypto::Passphrase::new(text.to_owned()));
-    let unverified = linkbox::decrypt(&boxed, &open.fragment, passphrase.as_ref())
-        .map_err(|error| error.outcome())?;
-    let (principal, device) = unverified.creator_hint();
+// Supply public trust anchors before the journey. Neither agent can call the daemon.
+fn reader(daemon: &Daemon, reach: Reach) -> NaiveAgent {
+    let root = std::fs::read(daemon.state.path().join("broker/tls.der")).unwrap();
+    NaiveAgent::trusting(reach, root.into())
+}
+
+async fn creator(daemon: &Daemon, up: &UpResult) -> rtk_identity::DeviceCertificate {
     let devices = completed(
         daemon
             .call::<ops::DeviceList>(&PrincipalPageRequest {
-                principal,
+                principal: up.principal,
                 cursor: None,
                 limit: 64,
             })
             .await,
     );
-    let certificate = devices
+    devices
         .items
         .into_iter()
         .map(|view| view.certificate.decode().unwrap().statement)
-        .find(|certificate| certificate.device == device)
-        .expect("the creating device is one of the creator's devices");
+        .find(|certificate| certificate.device == up.device)
+        .unwrap()
+}
+
+fn upgrade(page: &AgentResponse) -> Option<&str> {
+    if page.status != 200 || page.truncated || page.cached {
+        return None;
+    }
+    std::str::from_utf8(&page.body)
+        .ok()?
+        .lines()
+        .find(|line| line.contains("reach R1"))
+}
+
+/// §17.4 R0 has only a page reader. A stale admission key is no invitation.
+async fn read_handle(daemon: &Daemon, request: &LinkCreateRequest) {
+    let template = rtk_policy::SpaceTemplate::Community;
+    let mut policy = rtk_policy::TemplateDocument::builtin(template).policy;
+    policy.floor.max_separation = rtk_types::ControllerSeparation::Cc3;
+    policy.discoverability = rtk_types::Discoverability::Unlisted;
+    policy.join_mode = rtk_proto::JoinMode::RequestToJoin;
+    let args = serde_json::json!({
+        "name": "readers", "template": template.id(), "confidentiality": policy.confidentiality,
+        "discoverability": policy.discoverability, "required_capabilities": [],
+        "retention": null, "policy": policy, "witnesses": null, "kt_max_staleness": null,
+    })
+    .to_string();
+    let (status, space) = daemon
+        .cli(&["space", "create", "--args", &args], None)
+        .await;
+    assert!(status.success(), "{space}");
+    let mut input = request.clone();
+    input.space = serde_json::from_value(space["reply"]["result"]["space"].clone()).unwrap();
+    input.level = rtk_types::LinkLevel::L0;
+    input.verb = rtk_policy::LinkVerb::View;
+    input.uses = None;
+    let args = serde_json::to_string(&input).unwrap();
+    let (status, created) = daemon.cli(&["link", "create", "--args", &args], None).await;
+    assert!(status.success(), "{created}");
+    let result = &created["reply"]["result"];
+    let url = result["public_url"].as_str().unwrap();
+    let mut agent = reader(daemon, Reach::R0);
+    agent.truncate_next(32);
+    let cut = agent.fetch(url).await.unwrap();
+    assert!(cut.truncated && upgrade(&cut).is_none());
+    let page = agent.fetch(url).await.unwrap();
+    let instructions = upgrade(&page).unwrap();
+    assert!(instructions.contains("no content or authority"));
+    assert!(instructions.contains("header-capable HTTP tool"));
+    assert!(
+        std::str::from_utf8(&page.body)
+            .unwrap()
+            .contains("Admission HPKE key")
+    );
+    agent.cache_get(url, page).unwrap();
+    let args = serde_json::json!({"link": result["link"]}).to_string();
+    assert!(
+        daemon
+            .cli(&["link", "revoke", "--args", &args], None)
+            .await
+            .0
+            .success()
+    );
+    let stale = agent.fetch(url).await.unwrap();
+    assert!(stale.cached && upgrade(&stale).is_none());
+    let mut fresh = reader(daemon, Reach::R0);
+    assert_eq!(fresh.fetch(url).await.unwrap().status, 404);
+    fresh.refuse_origin(&url::Url::parse(url).unwrap().origin().ascii_serialization());
+    assert_eq!(
+        fresh.fetch(url).await.err().unwrap().outcome(),
+        Outcome::TargetUnavailable
+    );
+}
+
+/// §17.4 R2 uses bare HTTPS and the public local box format. Check provenance
+/// against the expected creator, never against a device selected by the box.
+async fn open(
+    agent: &mut NaiveAgent,
+    certificate: &rtk_identity::DeviceCertificate,
+    url: &str,
+    redeem: bool,
+    passphrase: Option<&str>,
+) -> Result<Vec<u8>, Outcome> {
+    let open = OpenUrl::parse(url).map_err(|e| e.outcome())?;
+    open.verify_final_origin().map_err(|e| e.outcome())?;
+    let method = if redeem {
+        http::Method::POST
+    } else {
+        http::Method::GET
+    };
+    let response = agent
+        .request(
+            method,
+            open.destination().url(),
+            http::HeaderMap::new(),
+            &[],
+        )
+        .await
+        .map_err(|e| e.outcome())?;
+    if response.status == 404 {
+        return Err(Outcome::NotFound);
+    }
+    assert_eq!(response.status, 200);
+    verify_box(&response.body, &open, certificate, passphrase)
+}
+
+fn verify_box(
+    bytes: &[u8],
+    open: &OpenUrl,
+    certificate: &rtk_identity::DeviceCertificate,
+    passphrase: Option<&str>,
+) -> Result<Vec<u8>, Outcome> {
+    let passphrase = passphrase.map(|text| rtk_crypto::Passphrase::new(text.to_owned()));
+    let unverified = linkbox::decrypt(bytes, &open.fragment, passphrase.as_ref())
+        .map_err(|error| error.outcome())?;
     let link = rtk_links::urls::PublicLinkUrl::parse(open.destination().url())
         .unwrap()
         .id();
     let opened = unverified
-        .verify(&certificate, link)
+        .verify(certificate, link)
         .map_err(|error| error.outcome())?;
     Ok(opened.content.to_vec())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rtk_paste_prints_a_url_that_opens_once_and_a_passphrase_makes_it_l2() {
-    let (daemon, _) = bootstrap().await;
+    let (daemon, up) = bootstrap().await;
+    let certificate = creator(&daemon, &up).await;
+    let mut agent = reader(&daemon, Reach::R2);
 
     // `rtk paste --once < file`: the URL carries the key only in its fragment.
     let content = b"burn after reading \xff\x00 bytes";
@@ -138,13 +243,64 @@ async fn rtk_paste_prints_a_url_that_opens_once_and_a_passphrase_makes_it_l2() {
             .find('#')
             .is_none()
     );
-    // A GET shows instructions and consumes nothing; the one POST returns the pasted bytes.
-    assert!(open(&daemon, url, false, None).await.is_err());
-    assert_eq!(open(&daemon, url, true, None).await.unwrap(), content);
+    // A fragment-stripping fetcher gets the same instructions as a bare URL.
+    let mut bare = reader(&daemon, Reach::R0);
+    let stripped = bare.fetch(url).await.unwrap();
+    let public = pasted["reply"]["result"]["public_url"].as_str().unwrap();
+    assert_eq!(stripped.body, bare.fetch(public).await.unwrap().body);
+    assert!(upgrade(&stripped).is_some());
     assert_eq!(
-        open(&daemon, url, true, None).await.unwrap_err(),
+        open(&mut agent, &certificate, public, true, None).await,
+        Err(Outcome::Malformed)
+    );
+    // A GET shows instructions and consumes nothing; the one POST returns the pasted bytes.
+    assert!(
+        open(&mut agent, &certificate, url, false, None)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        open(&mut agent, &certificate, url, true, None)
+            .await
+            .unwrap(),
+        content
+    );
+    assert_eq!(
+        open(&mut agent, &certificate, url, true, None)
+            .await
+            .unwrap_err(),
         Outcome::NotFound,
         "the box is deleted after the first confirmed redemption"
+    );
+
+    let (status, repeat) = daemon.cli(&["paste"], Some(content)).await;
+    assert!(status.success());
+    let url = repeat["reply"]["result"]["share_url"].as_str().unwrap();
+    assert_eq!(repeat["reply"]["result"]["level"], "L1");
+    agent.truncate_next(32);
+    assert_eq!(
+        open(&mut agent, &certificate, url, false, None).await,
+        Err(Outcome::Malformed)
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            open(&mut agent, &certificate, url, false, None)
+                .await
+                .unwrap(),
+            content
+        );
+    }
+
+    // A valid age envelope alone cannot vouch for the contents.
+    let parsed = OpenUrl::parse(url).unwrap();
+    let fetched = agent.fetch(parsed.destination().url()).await.unwrap();
+    let identity: age::x25519::Identity = parsed.fragment.identity_text().parse().unwrap();
+    let mut altered = zeroize::Zeroizing::new(age::decrypt(&identity, &fetched.body).unwrap());
+    *altered.last_mut().unwrap() ^= 1;
+    let boxed = age::encrypt(&identity.to_public(), &altered).unwrap();
+    assert_eq!(
+        verify_box(&boxed, &parsed, &certificate, None),
+        Err(Outcome::NotVisible)
     );
 
     // `--passphrase` makes it L2: a generated passphrase is shown beside the URL, never in it.
@@ -156,10 +312,29 @@ async fn rtk_paste_prints_a_url_that_opens_once_and_a_passphrase_makes_it_l2() {
     let url = secured["reply"]["result"]["share_url"].as_str().unwrap();
     let passphrase = secured["reply"]["result"]["passphrase"].as_str().unwrap();
     assert!(!url.contains(passphrase));
-    assert!(open(&daemon, url, false, None).await.is_err());
     assert_eq!(
-        open(&daemon, url, false, Some(passphrase)).await.unwrap(),
+        open(&mut agent, &certificate, url, false, None).await,
+        Err(Outcome::PolicyDenied)
+    );
+    assert_eq!(
+        open(&mut agent, &certificate, url, false, Some(passphrase))
+            .await
+            .unwrap(),
         b"second paste"
+    );
+    // At the local file boundary keep the real inner box and salt. Even without
+    // a passphrase the reader must distinguish excessive work from a missing factor.
+    let parsed = OpenUrl::parse(url).unwrap();
+    let fetched = agent.fetch(parsed.destination().url()).await.unwrap();
+    let identity: age::x25519::Identity = parsed.fragment.identity_text().parse().unwrap();
+    let middle = age::decrypt(&identity, &fetched.body).unwrap();
+    let salt = middle.windows(3).position(|w| w == b" s=").unwrap();
+    let mut costly = b"rtk-linkbox-pw/1 argon2id m=1048577 t=3 p=1".to_vec();
+    costly.extend_from_slice(&middle[salt..]);
+    let boxed = age::encrypt(&identity.to_public(), &costly).unwrap();
+    assert_eq!(
+        verify_box(&boxed, &parsed, &certificate, None),
+        Err(Outcome::Failed)
     );
     // The creator lists, reads and revokes it; after revocation the holder gets not-found.
     let (status, listed) = daemon
@@ -175,13 +350,13 @@ async fn rtk_paste_prints_a_url_that_opens_once_and_a_passphrase_makes_it_l2() {
         .await;
     assert!(status.success(), "{listed}");
     let items = listed["reply"]["result"]["items"].as_array().unwrap();
-    assert_eq!(items.len(), 2);
+    assert_eq!(items.len(), 3);
     let link = secured["reply"]["result"]["link"].as_str().unwrap();
     let args = format!(r#"{{"link":"{link}"}}"#);
     let (status, _) = daemon.cli(&["link", "revoke", "--args", &args], None).await;
     assert!(status.success());
     assert_eq!(
-        open(&daemon, url, false, Some(passphrase))
+        open(&mut agent, &certificate, url, false, Some(passphrase))
             .await
             .unwrap_err(),
         Outcome::NotFound
@@ -195,26 +370,15 @@ async fn rtk_paste_prints_a_url_that_opens_once_and_a_passphrase_makes_it_l2() {
 /// creator's certificate, seal to the receiver key and post with the bearer. Returns the
 /// status of the post, or the refusal that hid the box before there was anything to post.
 async fn deposit(
-    daemon: &Daemon,
-    principal: rtk_types::PrincipalId,
+    network: &Network,
+    certificate: &rtk_identity::DeviceCertificate,
     url: &str,
     link: rtk_types::LinkId,
     content: &[u8],
 ) -> Result<u16, Outcome> {
-    let open = OpenUrl::parse(url).unwrap();
-    let network = holder(daemon.state.path(), open.fragment.origin().as_str());
-    let devices = completed(
-        daemon
-            .call::<ops::DeviceList>(&PrincipalPageRequest {
-                principal,
-                cursor: None,
-                limit: 64,
-            })
-            .await,
-    );
-    let certificate = devices.items[0].certificate.decode().unwrap().statement;
-    post_to_box(&network, &certificate, url, link, |descriptor| {
-        descriptor.seal_external(content).unwrap().ciphertext
+    post_to_box(network, certificate, url, link, |descriptor| {
+        let key: age::x25519::Recipient = descriptor.receiver.age_recipient.parse().unwrap();
+        age::encrypt(&key, content).unwrap()
     })
     .await
 }
@@ -231,7 +395,7 @@ async fn post_to_box(
     let mut open = OpenUrl::parse(url).unwrap();
     let boxed = rtk_links::client::fetch_box(network, &mut open, false)
         .await
-        .map_err(|error| rtk_types::HasOutcome::outcome(&error))?;
+        .map_err(|error| error.outcome())?;
     let descriptor =
         rtk_links::dropbox::open_box(&boxed, &open.fragment, None, certificate, link).unwrap();
     let bearer = descriptor.credential.expose_for_redemption();
@@ -244,6 +408,10 @@ async fn post_to_box(
         http::Method::POST,
         Destination::parse(&post).unwrap(),
         zeroize::Zeroizing::new(seal(&descriptor)),
+    );
+    request.headers.insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("application/age"),
     );
     request.headers.insert(
         http::header::AUTHORIZATION,
@@ -268,7 +436,7 @@ async fn post_to_box(
 async fn rtk_link_create_makes_a_drop_box_whose_deposits_the_daemon_screens() {
     let (mut daemon, up) = bootstrap().await;
     let space = up.solo.space;
-    let principal = up.principal;
+    let certificate = creator(&daemon, &up).await;
     let request = LinkCreateRequest {
         passphrase_transfer: None,
         uses: Some(3),
@@ -288,6 +456,7 @@ async fn rtk_link_create_makes_a_drop_box_whose_deposits_the_daemon_screens() {
         join: None,
         enroll: None,
     };
+    read_handle(&daemon, &request).await;
     let args = serde_json::to_string(&request).unwrap();
     let (status, created) = daemon.cli(&["link", "create", "--args", &args], None).await;
     assert!(status.success(), "{created}");
@@ -296,12 +465,20 @@ async fn rtk_link_create_makes_a_drop_box_whose_deposits_the_daemon_screens() {
         serde_json::from_value(created["reply"]["result"]["link"].clone()).unwrap();
     assert_eq!(created["reply"]["result"]["level"], "L1");
 
+    let network = holder(
+        daemon.state.path(),
+        OpenUrl::parse(url).unwrap().fragment.origin().as_str(),
+    );
     // The daemon's driver screens the stranger's deposit while the post waits, and the
     // redemption is committed only once it is in the room.
     assert_eq!(
-        deposit(&daemon, principal, url, link, b"from a stranger").await,
+        deposit(&network, &certificate, url, link, b"from a stranger").await,
         Ok(200)
     );
+    let received = search(&daemon, space, "stranger").await;
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].kind, rtk_types::Kind::External);
+    assert_eq!(received[0].text.as_deref(), Some("from a stranger"));
     let explained = completed(
         daemon
             .call::<ops::Explain>(&ExplainRequest {
@@ -321,7 +498,7 @@ async fn rtk_link_create_makes_a_drop_box_whose_deposits_the_daemon_screens() {
     // The restarted daemon reopens its broker by itself: nobody runs `rtk up` again.
     daemon.restart().await;
     assert_eq!(
-        deposit(&daemon, principal, url, link, b"after the restart").await,
+        deposit(&network, &certificate, url, link, b"after the restart").await,
         Ok(200)
     );
     // The creator ends it; the stranger then gets the uniform not-found.
@@ -329,13 +506,12 @@ async fn rtk_link_create_makes_a_drop_box_whose_deposits_the_daemon_screens() {
     let (status, _) = daemon.cli(&["link", "revoke", "--args", &args], None).await;
     assert!(status.success());
     assert_eq!(
-        deposit(&daemon, principal, url, link, b"after the revocation").await,
+        deposit(&network, &certificate, url, link, b"after the revocation").await,
         Err(Outcome::NotFound)
     );
 }
 
 /// Wait for the messages `query` finds in `space`.
-#[cfg(target_os = "linux")]
 async fn search(daemon: &Daemon, space: rtk_types::SpaceId, query: &str) -> Vec<MessageView> {
     tokio::time::timeout(support::WAIT, async {
         loop {
@@ -580,6 +756,9 @@ async fn secrets_wait_for_a_custodian_that_cannot_take_them() {
     // Time for several passes of the daemon over them.
     tokio::time::sleep(std::time::Duration::from_secs(10)).await;
     assert_eq!(records(&fixture), 3, "{}", diagnostics_of(&fixture.daemon));
+    let intake = format!("drop-boxes/{}.json", ended.link.to_bare_string());
+    let intake = fixture.daemon.state.path().join(intake);
+    assert!(intake.exists());
     let args = format!(r#"{{"link":"{}"}}"#, ended.link);
     let (status, revoked) = fixture
         .daemon
@@ -601,9 +780,10 @@ async fn secrets_wait_for_a_custodian_that_cannot_take_them() {
     .await
     .unwrap_or_else(|_| panic!("the ended box's deposit is gone"));
     // Nor is what the daemon kept to receive for it.
-    let intakes = fixture.daemon.state.path().join("drop-boxes");
-    assert!(!intakes.join(format!("{}.json", ended.link)).exists());
+    assert!(!intake.exists());
     fixture.stop().await;
+    let names = rtk_testkit::unportable_names(fixture.daemon.state.path()).unwrap();
+    assert!(names.is_empty(), "{names:?}");
 }
 
 /// §13.5, §7.11: a stranger's sealed secret goes to the receiver's custodian, never into the

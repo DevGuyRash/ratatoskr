@@ -258,7 +258,7 @@ pub(crate) fn record_header(
     }
     Ok(())
 }
-fn header_record(
+pub(crate) fn header_record(
     ctx: &Ctx<'_>,
     space: SpaceId,
     request: RequestId,
@@ -327,7 +327,8 @@ pub(crate) fn may_be_constrained(ctx: &Ctx<'_>, message: MessageRef) -> Result<b
         let Some(held) = current else {
             break;
         };
-        if crate::missed::may_have_taken_back(ctx.tx, message.space, held.sender)? {
+        let given = held.annotation.statement.seq;
+        if crate::missed::may_have_taken_back(ctx.tx, message.space, held.sender, given)? {
             return Ok(true);
         }
         current = match held.header.statement.parent_request {
@@ -548,7 +549,10 @@ pub(crate) fn apply(
         Command::AcknowledgeInterrupt { interrupt }
         | Command::SafePoint { interrupt }
         | Command::CouldNotInterrupt { interrupt } => {
-            if interrupt.space != space {
+            if interrupt.space != space
+                || crate::receive::message(ctx.tx, space, interrupt.seq)?
+                    .is_none_or(|original| original.reference() != interrupt)
+            {
                 return Err(Outcome::TargetMismatch.into());
             }
             let key = interrupt_key(interrupt, sender);
@@ -591,57 +595,61 @@ pub(crate) fn notify(
     let me = ctx.principal()?;
     let original = crate::receive::message(ctx.tx, message.space, message.seq)?
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-    let entitled = record.policy.holds_at(
-        sender,
-        "interrupt",
-        original.annotation.statement.delivered_at,
-    );
-    let mut targets = std::collections::BTreeSet::new();
-    for certificate in crate::space::roster(ctx, message.space)? {
-        if crate::ops::addressed(
-            ctx.tx,
-            &record,
-            &original.header.statement,
-            certificate.principal,
-        )? {
-            targets.insert(certificate.principal);
-        }
+    let header = &original.header.statement;
+    if header.wake_requested != rtk_types::WakeLevel::Interrupt {
+        return Ok(());
+    }
+    if !crate::dispatch::wake_rights(ctx, &record, sender).interrupt {
+        return Ok(());
     }
     // A remote slot tracks issuance, not delivery or preemption. Only that recipient's signed control advances it past Notified.
-    for recipient in targets.iter().copied().filter(|recipient| *recipient != me) {
+    for recipient in header
+        .wake_targets
+        .iter()
+        .copied()
+        .filter(|recipient| *recipient != me)
+    {
+        if !crate::ops::addressed(ctx.tx, &record, header, recipient)? {
+            continue;
+        }
         let key = interrupt_key(message, recipient);
         if !ctx.tx.exists(INTERRUPT, &key)? {
             let pending = CooperativeInterrupt::notify(
                 payload.request,
                 payload.deadline,
                 original.annotation.statement.delivered_at,
-                entitled,
+                true,
                 Ok(()),
                 rtk_types::WakeTier::A,
             )?;
             ctx.tx.put(INTERRUPT, &key, &pending)?;
         }
     }
-    if !targets.contains(&me) {
+    Ok(())
+}
+
+/// Only the final dispatch minimum can authorize this device's safe-point transition.
+pub(crate) fn start_interrupt(
+    ctx: &Ctx<'_>,
+    message: MessageRef,
+    payload: &rtk_proto::InterruptPayload,
+) -> Result<()> {
+    let me = ctx.principal()?;
+    let key = interrupt_key(message, me);
+    if ctx.tx.exists(INTERRUPT, &key)? {
         return Ok(());
     }
     let tier = crate::posture::current(ctx.tx, &ctx.inner.trust, ctx.inner.device, ctx.now)?
         .map_or(rtk_types::WakeTier::A, |p| p.declaration.wake_tier);
-    let consent =
-        crate::consent::decide(ctx, rtk_proto::ConsentAction::Wake, &record, sender, None)?
-            .is_allow()
-            .then_some(())
-            .ok_or(Outcome::DeclinedByRecipientPolicy);
     let interrupt = CooperativeInterrupt::notify(
         payload.request,
         payload.deadline,
         ctx.now,
-        entitled,
-        consent,
+        true,
+        Ok(()),
         tier,
     )?;
-    ctx.tx
-        .put(INTERRUPT, &interrupt_key(message, me), &interrupt)
+    ctx.tx.put(INTERRUPT, &key, &interrupt)
 }
 impl Endpoint {
     /// Sequence a cancellation or safe-point report using the owning delivery machine (§14.4–14.6).
@@ -716,6 +724,11 @@ impl Endpoint {
     /// Evaluate the interrupt deadline from its durable notification and recipient reports (§14.6).
     pub async fn cooperative_interrupt(&self, message: MessageRef) -> Result<SafetyView> {
         self.run(move |ctx| {
+            if crate::receive::message(ctx.tx, message.space, message.seq)?
+                .is_none_or(|original| original.reference() != message)
+            {
+                return Err(Outcome::TargetMismatch.into());
+            }
             let key = interrupt_key(message, ctx.principal()?);
             let mut interrupt: CooperativeInterrupt = ctx
                 .tx

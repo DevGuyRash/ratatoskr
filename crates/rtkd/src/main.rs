@@ -1462,7 +1462,8 @@ fn execute(cli: Cli) -> Result<()> {
                             "--announce-lan needs server.client_ca",
                         ));
                     }
-                    let policy = rtkd_core::extension::load_broker_policy(&config.state.dir)?;
+                    let live = rtkd_core::extension::LivePolicy::load(&config.state.dir)?;
+                    let policy = live.as_ref().map(|policy| policy.extension());
                     let broker = rtk_broker::launch_with_metadata(&config, restored, policy)
                         .await
                         .map_err(|error| {
@@ -1484,12 +1485,18 @@ fn execute(cli: Cli) -> Result<()> {
                     } else {
                         None
                     };
-                    #[cfg(target_os = "linux")]
-                    let stopped = shutdown_signal().await;
-                    #[cfg(not(target_os = "linux"))]
-                    let stopped = tokio::select! {
-                        signal = shutdown_signal() => signal,
-                        closed = rtk_broker::parent_closed(), if parent_stdin => closed,
+                    let stop = async {
+                        #[cfg(target_os = "linux")]
+                        { shutdown_signal().await }
+                        #[cfg(not(target_os = "linux"))]
+                        tokio::select! {
+                            signal = shutdown_signal() => signal,
+                            closed = rtk_broker::parent_closed(), if parent_stdin => closed,
+                        }
+                    };
+                    let stopped = match live {
+                        Some(policy) => policy.serve_until(stop).await,
+                        None => stop.await,
                     };
                     #[cfg(feature = "lan")]
                     if let Some(announced) = announced
@@ -2109,6 +2116,10 @@ async fn run(
         };
         rtkd_core::second_device::require_not_second_device(&state_dir)?;
         let endpoint = rtkd_core::endpoint::EndpointRuntime::open_as(&state_dir, &enroll).await?;
+        if rtk_env::JsonLinesSink::requested() {
+            let sink = rtk_env::JsonLinesSink::create_run(&state_dir.join("endpoint-decisions.jsonl"), |path| rtk_crypto::private_fs::create(path))?;
+            endpoint.endpoint().trace_decisions(Arc::new(sink));
+        }
         #[cfg(any(target_os = "linux", target_os = "macos", windows, feature = "remote-custodian"))]
         let endpoint = match &custodian_peer {
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -2477,8 +2488,8 @@ async fn run(
             let _ = task.await;
         }
         context.gateway.shutdown().await;
-        operator_runtime.stop_monitoring().await;
-        context.agents.stop_monitoring().await;
+        operator_runtime.shutdown().await;
+        context.agents.shutdown().await;
         api_result?;
         signal_result.map_err(Error::from)
     }

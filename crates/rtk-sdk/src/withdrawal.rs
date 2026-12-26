@@ -40,6 +40,14 @@ pub(crate) fn require_usable<'a>(
     Ok(())
 }
 
+/// Check a locally selected mechanism, including template IDs that need no session offer.
+pub(crate) fn require_named(tx: &Tx<'_>, name: &str) -> Result<()> {
+    let id = name
+        .parse()
+        .map_err(|_| SdkError::Invalid("capability id"))?;
+    require_usable(tx, [&id])
+}
+
 /// Refuse while a mandatory-security mechanism is withdrawn here: nothing that rests on it goes on
 /// without it, and nothing is negotiated in its place (§23.4).
 pub(crate) fn require_mandatory(tx: &Tx<'_>) -> Result<()> {
@@ -114,7 +122,13 @@ impl Endpoint {
     /// The capabilities this endpoint offers a broker now: the ones it supports, less the
     /// withdrawn. With a mandatory one withdrawn it offers nothing: no session is established.
     pub(crate) async fn offered_capabilities(&self) -> Result<BTreeSet<CapabilityId>> {
-        let supported = self.inner.supported.clone();
+        let mut supported = self.inner.supported.clone();
+        // Session capability only. MLS membership does not require a particular store.
+        if let Some(def) = rtk_types::capabilities::lookup(rtk_types::capabilities::STORE_E1)
+            && !def.is_withdrawn()
+        {
+            supported.insert(def.capability_id());
+        }
         self.run(move |ctx| {
             require_mandatory(ctx.tx)?;
             let withdrawals = withdrawals(ctx.tx)?;

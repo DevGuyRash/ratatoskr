@@ -1633,8 +1633,439 @@
     }
   },
   {
+    "name": "approval_status",
+    "description": "Preview who receives the held request's arguments and poll for questions and signed answers. Only the executor checks authorization.",
+    "inputSchema": {
+      "$defs": {
+        "RequestId": {
+          "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "RequestRef": {
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "request"
+          ],
+          "type": "object"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.approval.status/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "request": {
+          "$ref": "#/$defs/RequestId"
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        }
+      },
+      "required": [
+        "space",
+        "request"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "approval_ask",
+    "description": "Queue a question with the exact ask from approval.status. Poll approval.status with target for its message and answers.",
+    "inputSchema": {
+      "$defs": {
+        "ApprovalAskRequest": {
+          "additionalProperties": false,
+          "description": "Echo the ask from approval.status. A changed target, policy or audience requires another look.",
+          "properties": {
+            "audience": {
+              "$ref": "#/$defs/ApprovalAudience"
+            },
+            "generation": {
+              "$ref": "#/$defs/Generation"
+            },
+            "original": {
+              "$ref": "#/$defs/MessageRef"
+            },
+            "target": {
+              "$ref": "#/$defs/RequestRef"
+            }
+          },
+          "required": [
+            "target",
+            "original",
+            "generation",
+            "audience"
+          ],
+          "type": "object"
+        },
+        "ApprovalAudience": {
+          "description": "The argument audience of an approval question (§6.9). Subscribers are a live group.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "All current members may receive the arguments. Membership may change before delivery.",
+              "properties": {
+                "thread-subscribers": {
+                  "items": {
+                    "$ref": "#/$defs/PrincipalId"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "thread-subscribers"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "principals": {
+                  "items": {
+                    "$ref": "#/$defs/PrincipalId"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "principals"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "Generation": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "RequestId": {
+          "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "RequestRef": {
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "request"
+          ],
+          "type": "object"
+        },
+        "Seq": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.approval.ask/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Echo the ask from approval.status. A changed target, policy or audience requires another look.",
+      "properties": {
+        "audience": {
+          "$ref": "#/$defs/ApprovalAudience"
+        },
+        "generation": {
+          "$ref": "#/$defs/Generation"
+        },
+        "original": {
+          "$ref": "#/$defs/MessageRef"
+        },
+        "target": {
+          "$ref": "#/$defs/RequestRef"
+        }
+      },
+      "required": [
+        "target",
+        "original",
+        "generation",
+        "audience"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "approval_reject",
+    "description": "Prepare a refusal of a human approval request. Confirm the proposal in a separate ceremony.",
+    "inputSchema": {
+      "$defs": {
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "MessageRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "message": {
+              "$ref": "#/$defs/MessageRef"
+            }
+          },
+          "required": [
+            "message"
+          ],
+          "type": "object"
+        },
+        "Seq": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.approval.reject/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "message": {
+          "$ref": "#/$defs/MessageRef"
+        }
+      },
+      "required": [
+        "message"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "approval_decide",
+    "description": "Sign and queue an approval or rejection for a question that needs no human ceremony.",
+    "inputSchema": {
+      "$defs": {
+        "ApprovalDecisionRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "decision": {
+              "$ref": "#/$defs/ApprovalDecisionView"
+            },
+            "message": {
+              "$ref": "#/$defs/MessageRef"
+            }
+          },
+          "required": [
+            "message",
+            "decision"
+          ],
+          "type": "object"
+        },
+        "ApprovalDecisionView": {
+          "enum": [
+            "approve",
+            "reject"
+          ],
+          "type": "string"
+        },
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "Seq": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.approval.decide/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "decision": {
+          "$ref": "#/$defs/ApprovalDecisionView"
+        },
+        "message": {
+          "$ref": "#/$defs/MessageRef"
+        }
+      },
+      "required": [
+        "message",
+        "decision"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "space_policy_set_threshold",
+    "description": "Set the number of distinct approvers required in this space at the given policy generation.",
+    "inputSchema": {
+      "$defs": {
+        "ApprovalThresholdRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "if_generation": {
+              "$ref": "#/$defs/Generation"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            },
+            "threshold": {
+              "description": "Number of distinct approvers required, at least one.",
+              "format": "uint32",
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "space",
+            "if_generation",
+            "threshold"
+          ],
+          "type": "object"
+        },
+        "Generation": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.space.policy.set_threshold/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "if_generation": {
+          "$ref": "#/$defs/Generation"
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        },
+        "threshold": {
+          "description": "Number of distinct approvers required, at least one.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "space",
+        "if_generation",
+        "threshold"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
     "name": "approval_list",
-    "description": "List decisions other members asked for that wait for the caller as an approver.",
+    "description": "List pending human approval ceremonies. For other questions read the approval-request message and use approval.decide.",
     "inputSchema": {
       "$defs": {
         "PageRequest": {
@@ -1713,7 +2144,7 @@
   },
   {
     "name": "approval_propose",
-    "description": "Prepare this principal's decision on an approval another member asked the space for; confirm it in a ceremony.",
+    "description": "Prepare agreement to a human approval request. Confirm the proposal in a separate ceremony.",
     "inputSchema": {
       "$defs": {
         "HeaderDigest": {
@@ -2552,7 +2983,7 @@
   },
   {
     "name": "reputation_inspect",
-    "description": "Read the signals this endpoint derived and those shown to the caller about itself, each with its evidence, age and answer.",
+    "description": "Read the observations that reached this device. Each names the observer, evidence, age and whether the subject answered. Coverage depends on existing direct spaces.",
     "inputSchema": {
       "$defs": {
         "PageRequest": {
@@ -2592,7 +3023,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.reputation.inspect/3:request",
+      "$id": "urn:ratatoskr:cli.json.reputation.inspect/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -3116,14 +3547,14 @@
   },
   {
     "name": "daemon_status",
-    "description": "Read daemon roles, earned platform classes and any delivery the broker client holds.",
+    "description": "Inspect roles, platform classes and delivery holds after restart. A controller should inspect reply_review and decide whether to direct an answer.",
     "inputSchema": {
       "$defs": {
         "Empty": {
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.daemon.status/4:request",
+      "$id": "urn:ratatoskr:cli.json.daemon.status/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object"
     },
@@ -3428,6 +3859,13 @@
               },
               "type": "array"
             },
+            "required_proven": {
+              "description": "Require proof for these capabilities from every member, in addition to support.",
+              "items": {
+                "$ref": "#/$defs/CapabilityId"
+              },
+              "type": "array"
+            },
             "retention": {
               "anyOf": [
                 {
@@ -3635,7 +4073,7 @@
               ]
             },
             "webhooks_allowed": {
-              "default": false,
+              "default": true,
               "type": "boolean"
             }
           },
@@ -3742,6 +4180,13 @@
           "default": "standard"
         },
         "required_capabilities": {
+          "items": {
+            "$ref": "#/$defs/CapabilityId"
+          },
+          "type": "array"
+        },
+        "required_proven": {
+          "description": "Require proof for these capabilities from every member, in addition to support.",
           "items": {
             "$ref": "#/$defs/CapabilityId"
           },
@@ -3876,7 +4321,7 @@
   },
   {
     "name": "space_get",
-    "description": "Read a visible space and its earned label.",
+    "description": "Read space policy and label. For your effective rights use authority_get with space and your principal, then preflight the action.",
     "inputSchema": {
       "$defs": {
         "SpaceId": {
@@ -4160,6 +4605,13 @@
                 "null"
               ]
             },
+            "required_proven": {
+              "description": "Require proof for these capabilities from every member, in addition to support.",
+              "items": {
+                "$ref": "#/$defs/CapabilityId"
+              },
+              "type": "array"
+            },
             "retention": {
               "anyOf": [
                 {
@@ -4364,7 +4816,7 @@
               ]
             },
             "webhooks_allowed": {
-              "default": false,
+              "default": true,
               "type": "boolean"
             }
           },
@@ -4521,6 +4973,13 @@
             "array",
             "null"
           ]
+        },
+        "required_proven": {
+          "description": "Require proof for these capabilities from every member, in addition to support.",
+          "items": {
+            "$ref": "#/$defs/CapabilityId"
+          },
+          "type": "array"
         },
         "retention": {
           "anyOf": [
@@ -5113,6 +5572,13 @@
               },
               "type": "array"
             },
+            "required_proven": {
+              "description": "Require proof for these capabilities from every member, in addition to support.",
+              "items": {
+                "$ref": "#/$defs/CapabilityId"
+              },
+              "type": "array"
+            },
             "retention": {
               "anyOf": [
                 {
@@ -5324,7 +5790,7 @@
               ]
             },
             "webhooks_allowed": {
-              "default": false,
+              "default": true,
               "type": "boolean"
             }
           },
@@ -5512,6 +5978,110 @@
     "description": "Create a thread with a sealed title.",
     "inputSchema": {
       "$defs": {
+        "BurnChoice": {
+          "additionalProperties": false,
+          "description": "When a message burns (PRD §8.3, §8.4), on top of what the space's default already requires.",
+          "properties": {
+            "hide_until_floor": {
+              "default": false,
+              "description": "Accept a trigger that may fire before the space's retention floor: the message is then\nhidden from every view at once and deleted at the floor. Without this such a send is\nrefused.",
+              "type": "boolean"
+            },
+            "triggers": {
+              "items": {
+                "$ref": "#/$defs/BurnTrigger"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "triggers"
+          ],
+          "type": "object"
+        },
+        "BurnTrigger": {
+          "oneOf": [
+            {
+              "enum": [
+                "view-once",
+                "after-ack",
+                "on-operational-close",
+                "on-dispute-close",
+                "on-space-close"
+              ],
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "after-n-reads": {
+                  "properties": {
+                    "n": {
+                      "format": "uint32",
+                      "maximum": 4294967295,
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "n"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "after-n-reads"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "at-time": {
+                  "properties": {
+                    "at": {
+                      "$ref": "#/$defs/Timestamp"
+                    }
+                  },
+                  "required": [
+                    "at"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "at-time"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "after-duration": {
+                  "properties": {
+                    "after": {
+                      "$ref": "#/$defs/DurationMs"
+                    }
+                  },
+                  "required": [
+                    "after"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "after-duration"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "DurationMs": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
         "RetentionClass": {
           "description": "Durations in milliseconds; floor must not exceed ceiling.",
           "properties": {
@@ -5545,6 +6115,17 @@
           "additionalProperties": false,
           "description": "Create an opaque thread with sealed title and optional retention.",
           "properties": {
+            "default_burn": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BurnChoice"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Replace the space default for this thread. An empty trigger list turns it off."
+            },
             "retention": {
               "anyOf": [
                 {
@@ -5567,13 +6148,30 @@
             "title"
           ],
           "type": "object"
+        },
+        "Timestamp": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.thread.create/2:request",
+      "$id": "urn:ratatoskr:cli.json.thread.create/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Create an opaque thread with sealed title and optional retention.",
       "properties": {
+        "default_burn": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BurnChoice"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Replace the space default for this thread. An empty trigger list turns it off."
+        },
         "retention": {
           "anyOf": [
             {
@@ -6078,6 +6676,13 @@
               },
               "type": "array"
             },
+            "required_proven": {
+              "description": "Require proof for these capabilities from every member, in addition to support.",
+              "items": {
+                "$ref": "#/$defs/CapabilityId"
+              },
+              "type": "array"
+            },
             "retention": {
               "anyOf": [
                 {
@@ -6298,7 +6903,7 @@
               ]
             },
             "webhooks_allowed": {
-              "default": false,
+              "default": true,
               "type": "boolean"
             }
           },
@@ -7134,7 +7739,7 @@
   },
   {
     "name": "join",
-    "description": "Request admission, or redeem a join link; the endpoint creates the KeyPackage and signs consent after approval.",
+    "description": "Ask for admission or redeem a link. Save space and request for request_get. Keep the daemon running until status.accepted or a terminal outcome.",
     "inputSchema": {
       "$defs": {
         "HeaderDigest": {
@@ -7252,7 +7857,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.join/4:request",
+      "$id": "urn:ratatoskr:cli.json.join/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Request admission. The endpoint supplies identity, client class and a fresh KeyPackage,\nthen signs join consent only after approval and the admission checks.",
@@ -7401,13 +8006,24 @@
   },
   {
     "name": "message_send",
-    "description": "Send prose with replies, quotes, mentions, locators and attachments.",
+    "description": "Send prose. Save idempotency_key before sending and reuse it with identical arguments on retry. For reply_to supply the full message reference. Broker acceptance alone says nothing about receipt.",
     "inputSchema": {
       "$defs": {
         "AttachmentInput": {
           "additionalProperties": false,
           "description": "Plaintext attachment for endpoint encryption. The caller reads files and uploads bytes.",
           "properties": {
+            "expires_at": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Timestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Additional absolute deadline for a message attachment (§8.2)."
+            },
             "media_type": {
               "type": "string"
             },
@@ -8006,7 +8622,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.message.send/7:request",
+      "$id": "urn:ratatoskr:cli.json.message.send/8:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Send prose with sealed references. The endpoint creates franking/effect keys, never the surface.",
@@ -8222,7 +8838,7 @@
   },
   {
     "name": "join_get",
-    "description": "Read one pending join request, as its approver or as its requester.",
+    "description": "Inspect a pending join and its comparison code. Follow it through completion with request_get using space and request.",
     "inputSchema": {
       "$defs": {
         "JoinGetRequest": {
@@ -9173,7 +9789,7 @@
   },
   {
     "name": "inbox",
-    "description": "Read or long-poll validated inbox entries with their typed content. A message with limited views is listed without it, as awaiting-view.",
+    "description": "Read validated messages. wait is milliseconds and a nonempty page returns immediately. Deduplicate message references and match reply_to and thread. Limited views omit content until message_read.",
     "inputSchema": {
       "$defs": {
         "DurationMs": {
@@ -9276,7 +9892,7 @@
   },
   {
     "name": "inbox_watch",
-    "description": "Stream validated inbox pages over SSE.",
+    "description": "Watch inbox pages for prose replies. Match reply_to and thread and deduplicate references. Follow typed work with request_get.",
     "inputSchema": {
       "$defs": {
         "DurationMs": {
@@ -9545,6 +10161,13 @@
             },
             "message": {
               "$ref": "#/$defs/MessageRef"
+            },
+            "preserve_for_report": {
+              "description": "Keep a moderator-only report before an acknowledgment that may burn this message (§9.4).",
+              "type": [
+                "boolean",
+                "null"
+              ]
             }
           },
           "required": [
@@ -9586,7 +10209,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.ack/3:request",
+      "$id": "urn:ratatoskr:cli.json.ack/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Record an explicit member acknowledgment, or the claim that the member acted.",
@@ -9598,6 +10221,13 @@
         },
         "message": {
           "$ref": "#/$defs/MessageRef"
+        },
+        "preserve_for_report": {
+          "description": "Keep a moderator-only report before an acknowledgment that may burn this message (§9.4).",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "required": [
@@ -10694,7 +11324,7 @@
   },
   {
     "name": "wait_for",
-    "description": "Hold message dispatch until its dependencies arrive or its deadline.",
+    "description": "Hold dependent dispatch until prerequisites arrive or expire. To wait for answers use request_get for work or inbox for prose.",
     "inputSchema": {
       "$defs": {
         "HeaderDigest": {
@@ -11149,7 +11779,7 @@
   },
   {
     "name": "request_submit",
-    "description": "Submit a typed domain request with a required deadline.",
+    "description": "Ask a member to perform a registered operation such as send with JSON args. Save a fresh request ID and idempotency_key before sending. Use an absolute Unix deadline in milliseconds. Empty targets selects thread subscribers. Follow with request_get.",
     "inputSchema": {
       "$defs": {
         "PrincipalId": {
@@ -11342,7 +11972,7 @@
   },
   {
     "name": "request_get",
-    "description": "Read a request with its operation and arguments, its lifecycle, and its result.",
+    "description": "Follow work or admission by space and request. Inspect status.waiting, outcome and accepted. Check claim.device, generation and expires before resuming. Read result.message.content.output and accept separately with evidence.",
     "inputSchema": {
       "$defs": {
         "RequestId": {
@@ -11370,7 +12000,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.request.get/3:request",
+      "$id": "urn:ratatoskr:cli.json.request.get/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -11928,7 +12558,7 @@
   },
   {
     "name": "claim",
-    "description": "Claim work with a fenced generation and lease.",
+    "description": "Claim by space and request with lease in milliseconds. Omit generation to take the next fence. Save the returned generation for result, claim_renew or claim_release.",
     "inputSchema": {
       "$defs": {
         "ClaimRequest": {
@@ -12114,7 +12744,7 @@
   },
   {
     "name": "claim_release",
-    "description": "Release a claim under its current generation.",
+    "description": "Decline under the held generation. Other eligible devices can claim. The last decline reports no-willing-executor to the requester.",
     "inputSchema": {
       "$defs": {
         "ClaimRequest": {
@@ -12207,7 +12837,7 @@
   },
   {
     "name": "result",
-    "description": "Return a typed result under the current claim.",
+    "description": "Return result.request, status and output under the generation from claim. Optional reply_to is a full same-space message reference. Requester acceptance is separate.",
     "inputSchema": {
       "$defs": {
         "Generation": {
@@ -12215,6 +12845,29 @@
           "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
+        },
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
         },
         "Outcome": {
           "anyOf": [
@@ -12419,6 +13072,17 @@
             "generation": {
               "$ref": "#/$defs/Generation"
             },
+            "reply_to": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/MessageRef"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional conversational target, independent of the request being completed."
+            },
             "result": {
               "$ref": "#/$defs/ResultInput"
             },
@@ -12455,18 +13119,35 @@
             }
           ]
         },
+        "Seq": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
         "SpaceId": {
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.result/2:request",
+      "$id": "urn:ratatoskr:cli.json.result/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Return the canonical result payload under the claim generation.",
       "properties": {
         "generation": {
           "$ref": "#/$defs/Generation"
+        },
+        "reply_to": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MessageRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional conversational target, independent of the request being completed."
         },
         "result": {
           "$ref": "#/$defs/ResultInput"
@@ -12665,12 +13346,12 @@
   },
   {
     "name": "approve",
-    "description": "Propose or submit an approval; absent ceremony returns a proposal ID.",
+    "description": "Check an existing proposal and report ceremony-required. Use approval.propose or approval.reject and confirm separately.",
     "inputSchema": {
       "$defs": {
         "ApproveRequest": {
           "additionalProperties": false,
-          "description": "Prepare or submit an approval; only canonical signed decisions authorize consumption.",
+          "description": "Check an existing proposal. The daemon requires a separate ceremony and never submits this artifact.",
           "properties": {
             "approval": {
               "anyOf": [
@@ -12707,7 +13388,7 @@
       "$id": "urn:ratatoskr:cli.json.approve/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Prepare or submit an approval; only canonical signed decisions authorize consumption.",
+      "description": "Check an existing proposal. The daemon requires a separate ceremony and never submits this artifact.",
       "properties": {
         "approval": {
           "anyOf": [
@@ -14123,7 +14804,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.security.answer/1:request",
+      "$id": "urn:ratatoskr:cli.json.security.answer/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "description": "One question of the §20 table. The answer is `rtk_labels::SecurityAnswer`.",
       "oneOf": [
@@ -14467,6 +15148,17 @@
           "additionalProperties": false,
           "description": "Plaintext attachment for endpoint encryption. The caller reads files and uploads bytes.",
           "properties": {
+            "expires_at": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Timestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Additional absolute deadline for a message attachment (§8.2)."
+            },
             "media_type": {
               "type": "string"
             },
@@ -16836,6 +17528,13 @@
               },
               "type": "array"
             },
+            "required_proven": {
+              "description": "Require proof for these capabilities from every member, in addition to support.",
+              "items": {
+                "$ref": "#/$defs/CapabilityId"
+              },
+              "type": "array"
+            },
             "retention": {
               "anyOf": [
                 {
@@ -17060,7 +17759,7 @@
               ]
             },
             "webhooks_allowed": {
-              "default": false,
+              "default": true,
               "type": "boolean"
             }
           },
@@ -17487,87 +18186,6 @@
     },
     "annotations": {
       "readOnlyHint": true
-    }
-  },
-  {
-    "name": "rehearse",
-    "description": "Run deterministic harness scenarios and return replayable evidence.",
-    "inputSchema": {
-      "$defs": {
-        "RehearsalBackend": {
-          "enum": [
-            "sqlite",
-            "postgres",
-            "both"
-          ],
-          "type": "string"
-        },
-        "RehearseRequest": {
-          "additionalProperties": false,
-          "description": "Ask the harness for deterministic scenarios; execution belongs to rtk-harness.",
-          "properties": {
-            "backend": {
-              "$ref": "#/$defs/RehearsalBackend"
-            },
-            "runs": {
-              "format": "uint32",
-              "maximum": 4294967295,
-              "minimum": 0,
-              "type": "integer"
-            },
-            "scenario": {
-              "type": "string"
-            },
-            "seed": {
-              "format": "uint64",
-              "maximum": 18446744073709551615,
-              "minimum": 0,
-              "type": "integer"
-            }
-          },
-          "required": [
-            "scenario",
-            "seed",
-            "runs",
-            "backend"
-          ],
-          "type": "object"
-        }
-      },
-      "$id": "urn:ratatoskr:cli.json.rehearse/4:request",
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "additionalProperties": false,
-      "description": "Ask the harness for deterministic scenarios; execution belongs to rtk-harness.",
-      "properties": {
-        "backend": {
-          "$ref": "#/$defs/RehearsalBackend"
-        },
-        "runs": {
-          "format": "uint32",
-          "maximum": 4294967295,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "scenario": {
-          "type": "string"
-        },
-        "seed": {
-          "format": "uint64",
-          "maximum": 18446744073709551615,
-          "minimum": 0,
-          "type": "integer"
-        }
-      },
-      "required": [
-        "scenario",
-        "seed",
-        "runs",
-        "backend"
-      ],
-      "type": "object"
-    },
-    "annotations": {
-      "readOnlyHint": false
     }
   },
   {
@@ -22791,6 +23409,17 @@
           "additionalProperties": false,
           "description": "Plaintext attachment for endpoint encryption. The caller reads files and uploads bytes.",
           "properties": {
+            "expires_at": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Timestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Additional absolute deadline for a message attachment (§8.2)."
+            },
             "media_type": {
               "type": "string"
             },
@@ -28030,7 +28659,7 @@
   },
   {
     "name": "delegate_create",
-    "description": "Hand threads and rights of your own to a delegate until an expiry; a given program runs isolated from this agent where the platform can do that, and the answer states the class earned.",
+    "description": "Grant a delegate some of your own rights and threads until expiry. To ask an existing member for work use request_submit instead.",
     "inputSchema": {
       "$defs": {
         "DelegateClass": {
@@ -29447,6 +30076,14 @@
               "description": "Stage encoded QR parts instead of bundle files. Each part retains its sequence metadata.",
               "type": "boolean"
             },
+            "qr_sequence": {
+              "default": 0,
+              "description": "Zero-based QR sequence. Release its parts before requesting the next. An empty page ends the export.",
+              "format": "uint32",
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "integer"
+            },
             "spaces": {
               "items": {
                 "$ref": "#/$defs/SpaceId"
@@ -29471,7 +30108,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.bundle.export/4:request",
+      "$id": "urn:ratatoskr:cli.json.bundle.export/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Export bundles as caller-owned staged bytes; callers write files or render QR parts.",
@@ -29493,6 +30130,14 @@
           "default": false,
           "description": "Stage encoded QR parts instead of bundle files. Each part retains its sequence metadata.",
           "type": "boolean"
+        },
+        "qr_sequence": {
+          "default": 0,
+          "description": "Zero-based QR sequence. Release its parts before requesting the next. An empty page ends the export.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
         },
         "spaces": {
           "items": {
@@ -29541,7 +30186,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.bundle.import/4:request",
+      "$id": "urn:ratatoskr:cli.json.bundle.import/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Import ordered bundle files or the encoded parts of one QR sequence, never caller-reassembled bytes.\nThe executor uses staging receipt times for the ten-minute reassembly timeout and\nvalidates part metadata, byte/item limits and completeness before applying anything.",
@@ -30147,13 +30792,21 @@
             },
             "space": {
               "$ref": "#/$defs/SpaceId"
+            },
+            "target": {
+              "$ref": "#/$defs/PrincipalId"
             }
           },
           "required": [
+            "target",
             "space",
             "interrupt"
           ],
           "type": "object"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
         },
         "RequestId": {
           "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
@@ -30170,7 +30823,7 @@
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.interrupt/2:request",
+      "$id": "urn:ratatoskr:cli.json.interrupt/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Cooperative two-phase interrupt, with a required deadline.",
@@ -30180,9 +30833,13 @@
         },
         "space": {
           "$ref": "#/$defs/SpaceId"
+        },
+        "target": {
+          "$ref": "#/$defs/PrincipalId"
         }
       },
       "required": [
+        "target",
         "space",
         "interrupt"
       ],
@@ -30197,6 +30854,26 @@
     "description": "Delete this endpoint's own copy of a message. Other members keep theirs.",
     "inputSchema": {
       "$defs": {
+        "BurnRequest": {
+          "additionalProperties": false,
+          "description": "Request burn with the canonical authorization; no deletion is claimed by this DTO.",
+          "properties": {
+            "message": {
+              "$ref": "#/$defs/MessageRef"
+            },
+            "preserve_for_report": {
+              "description": "Whether to keep, before the burn, a copy only the space's declared moderator can open, so\nthat the message can still be reported (§9.4). Where that is possible and this is absent,\nnothing burns and the answer asks for it.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "message"
+          ],
+          "type": "object"
+        },
         "HeaderDigest": {
           "pattern": "^header:[a-z2-7]{51}[aq]$",
           "type": "string"
@@ -30220,18 +30897,6 @@
           ],
           "type": "object"
         },
-        "MessageRequest": {
-          "additionalProperties": false,
-          "properties": {
-            "message": {
-              "$ref": "#/$defs/MessageRef"
-            }
-          },
-          "required": [
-            "message"
-          ],
-          "type": "object"
-        },
         "Seq": {
           "format": "uint64",
           "maximum": 18446744073709551615,
@@ -30243,12 +30908,20 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.burn.own_copy/1:request",
+      "$id": "urn:ratatoskr:cli.json.burn.own_copy/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
+      "description": "Request burn with the canonical authorization; no deletion is claimed by this DTO.",
       "properties": {
         "message": {
           "$ref": "#/$defs/MessageRef"
+        },
+        "preserve_for_report": {
+          "description": "Whether to keep, before the burn, a copy only the space's declared moderator can open, so\nthat the message can still be reported (§9.4). Where that is possible and this is absent,\nnothing burns and the answer asks for it.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "required": [
@@ -30319,7 +30992,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.burn/4:request",
+      "$id": "urn:ratatoskr:cli.json.burn/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Request burn with the canonical authorization; no deletion is claimed by this DTO.",
@@ -32900,7 +33573,7 @@
   },
   {
     "name": "directory_search",
-    "description": "Search published space cards; no people search is exposed.",
+    "description": "Search listed spaces and principals. A verified signature authenticates the publisher, not the declared classes or disclosure.",
     "inputSchema": {
       "$defs": {
         "DirectorySearchRequest": {
@@ -32962,7 +33635,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.directory.search/3:request",
+      "$id": "urn:ratatoskr:cli.json.directory.search/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Search only published space cards, never people or contact discovery.",
@@ -32991,7 +33664,7 @@
   },
   {
     "name": "directory_card",
-    "description": "Read who could find this principal or space, and its card as the public sees it.",
+    "description": "Read this principal or space's listing and card. The operator can suppress a listing.",
     "inputSchema": {
       "$defs": {
         "ListingRequest": {
@@ -33067,15 +33740,60 @@
     "description": "List a principal, as its controller, or a space, as a holder of `list`, in the public directory under a signed card; nothing else ever lists one.",
     "inputSchema": {
       "$defs": {
+        "BridgeMode": {
+          "enum": [
+            "notify",
+            "mirror",
+            "relay-sealed"
+          ]
+        },
         "CapabilityId": {
           "maxLength": 128,
           "minLength": 1,
           "pattern": "^[a-z](?:[a-z0-9_/-]|\\.[a-z0-9_/-])*\\.?[a-z0-9]$|^[a-z]$",
           "type": "string"
         },
+        "CardDisclosure": {
+          "additionalProperties": false,
+          "description": "Self-declared confidentiality and outbound paths. No private space inventory is published.",
+          "properties": {
+            "bridges": {
+              "items": {
+                "$ref": "#/$defs/DeclaredBridge"
+              },
+              "type": "array"
+            },
+            "history": {
+              "type": "string"
+            },
+            "label": {
+              "$ref": "#/$defs/ConfidentialityLabel"
+            },
+            "notify_registrations": {
+              "format": "uint32",
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "webhooks": {
+              "format": "uint32",
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "label",
+            "history",
+            "bridges",
+            "webhooks",
+            "notify_registrations"
+          ],
+          "type": "object"
+        },
         "CardEdit": {
           "additionalProperties": false,
-          "description": "The card fields that are edited. An absent field keeps what the card says; an empty string\nremoves the gateway or hides the handle. A space's name, join mode, admission key, label and\negress summary follow from the space, and it declares no availability or handle.",
+          "description": "Set wake_tier, declared_enforcement, declared_reach or declared_disclosure to null to withdraw it.\nThe card fields that are edited. An absent field keeps what the card says; an empty string\nremoves the gateway or hides the handle. A space's name, join mode, admission key, label and\negress summary follow from the space, and it declares no availability or handle.",
           "properties": {
             "accepted_operations": {
               "items": {
@@ -33101,6 +33819,38 @@
                 "array",
                 "null"
               ]
+            },
+            "declared_disclosure": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CardDisclosure"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "declared_enforcement": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/EnforcementClass"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Controller claim only. Does not grant authority or prove confinement."
+            },
+            "declared_reach": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ReachClass"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Controller claim about where the endpoint lives."
             },
             "description": {
               "type": [
@@ -33141,6 +33891,39 @@
           },
           "type": "object"
         },
+        "ConfidentialityLabel": {
+          "enum": [
+            "host-confidential",
+            "sealed",
+            "open-sealed",
+            "transparent"
+          ],
+          "type": "string"
+        },
+        "DeclaredBridge": {
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "$ref": "#/$defs/BridgeMode"
+            },
+            "platform": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "platform",
+            "mode"
+          ],
+          "type": "object"
+        },
+        "EnforcementClass": {
+          "enum": [
+            "X0",
+            "X1",
+            "X2"
+          ],
+          "type": "string"
+        },
         "ListingEditRequest": {
           "additionalProperties": false,
           "description": "List or edit a card.",
@@ -33180,6 +33963,15 @@
           "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
+        "ReachClass": {
+          "enum": [
+            "R0",
+            "R1",
+            "R2",
+            "R3"
+          ],
+          "type": "string"
+        },
         "SpaceId": {
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
@@ -33197,7 +33989,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.directory.list/1:request",
+      "$id": "urn:ratatoskr:cli.json.directory.list/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "List or edit a card.",
@@ -33242,15 +34034,60 @@
     "description": "Edit a card without listing it; a principal's declared availability changes at most once an hour.",
     "inputSchema": {
       "$defs": {
+        "BridgeMode": {
+          "enum": [
+            "notify",
+            "mirror",
+            "relay-sealed"
+          ]
+        },
         "CapabilityId": {
           "maxLength": 128,
           "minLength": 1,
           "pattern": "^[a-z](?:[a-z0-9_/-]|\\.[a-z0-9_/-])*\\.?[a-z0-9]$|^[a-z]$",
           "type": "string"
         },
+        "CardDisclosure": {
+          "additionalProperties": false,
+          "description": "Self-declared confidentiality and outbound paths. No private space inventory is published.",
+          "properties": {
+            "bridges": {
+              "items": {
+                "$ref": "#/$defs/DeclaredBridge"
+              },
+              "type": "array"
+            },
+            "history": {
+              "type": "string"
+            },
+            "label": {
+              "$ref": "#/$defs/ConfidentialityLabel"
+            },
+            "notify_registrations": {
+              "format": "uint32",
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "webhooks": {
+              "format": "uint32",
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "label",
+            "history",
+            "bridges",
+            "webhooks",
+            "notify_registrations"
+          ],
+          "type": "object"
+        },
         "CardEdit": {
           "additionalProperties": false,
-          "description": "The card fields that are edited. An absent field keeps what the card says; an empty string\nremoves the gateway or hides the handle. A space's name, join mode, admission key, label and\negress summary follow from the space, and it declares no availability or handle.",
+          "description": "Set wake_tier, declared_enforcement, declared_reach or declared_disclosure to null to withdraw it.\nThe card fields that are edited. An absent field keeps what the card says; an empty string\nremoves the gateway or hides the handle. A space's name, join mode, admission key, label and\negress summary follow from the space, and it declares no availability or handle.",
           "properties": {
             "accepted_operations": {
               "items": {
@@ -33276,6 +34113,38 @@
                 "array",
                 "null"
               ]
+            },
+            "declared_disclosure": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CardDisclosure"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "declared_enforcement": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/EnforcementClass"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Controller claim only. Does not grant authority or prove confinement."
+            },
+            "declared_reach": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ReachClass"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Controller claim about where the endpoint lives."
             },
             "description": {
               "type": [
@@ -33316,6 +34185,39 @@
           },
           "type": "object"
         },
+        "ConfidentialityLabel": {
+          "enum": [
+            "host-confidential",
+            "sealed",
+            "open-sealed",
+            "transparent"
+          ],
+          "type": "string"
+        },
+        "DeclaredBridge": {
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "$ref": "#/$defs/BridgeMode"
+            },
+            "platform": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "platform",
+            "mode"
+          ],
+          "type": "object"
+        },
+        "EnforcementClass": {
+          "enum": [
+            "X0",
+            "X1",
+            "X2"
+          ],
+          "type": "string"
+        },
         "ListingEditRequest": {
           "additionalProperties": false,
           "description": "List or edit a card.",
@@ -33355,6 +34257,15 @@
           "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
+        "ReachClass": {
+          "enum": [
+            "R0",
+            "R1",
+            "R2",
+            "R3"
+          ],
+          "type": "string"
+        },
         "SpaceId": {
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
@@ -33372,7 +34283,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.directory.edit/1:request",
+      "$id": "urn:ratatoskr:cli.json.directory.edit/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "List or edit a card.",

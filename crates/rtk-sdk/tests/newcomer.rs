@@ -3227,7 +3227,10 @@ async fn a_device_comes_back_while_another_of_its_principal_still_leaves() {
     c.close().await;
     let c = BrokerClient::start(carol.endpoint.clone(), t.broker.connector());
     c.connected(WAIT).await.unwrap();
-    t.admit(&carol).await;
+    // Alice must see Carol's removal first. Her outbox can still be trying to remove the
+    // tablet when she admits Carol again.
+    t.caught_up(&[&t.alice]).await;
+    common::join_beside_a_change(&t.alice, &t.a, &carol, t.space).await;
     t.confirmed(&carol).await;
 
     let tried = t.broker.refused_removals();
@@ -3397,6 +3400,96 @@ async fn what_an_admitter_missed_is_no_lie_of_its() {
     }
 }
 
+/// Alice and the agent Carol both go without Bob's stop. Then the members change, and each finds that
+/// the other holds the same as itself. That shows nothing: neither has read the stop. Carol's work
+/// waits until Bob, who knows it, let both in again, and then for the end of the stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_that_missed_the_same_stop_do_not_confirm_each_other() {
+    for (seed, alter) in [(10_601, damage as fn(&mut Vec<u8>)), (10_611, withhold)] {
+        // MLS judges a KeyPackage's lifetime by the machine's clock, so this one may not run ahead.
+        let clock = clock_at(-3 * 60 * 60 * 1000);
+        let mut t = team_on(Pki::new(clock.clone()), seed).await;
+        let space = t.space;
+        let carol = Member::enroll(&t.pki, seed + 2, PrincipalKind::Agent).await;
+        for member in [&t.alice, &t.bob] {
+            introduce(member, &carol).await;
+        }
+        let c = t.connect(&carol).await;
+        t.admit(&carol).await;
+        t.confirmed(&carol).await;
+        let (trudy, r) = person(&t, seed + 3, &[&t.alice, &t.bob, &carol]).await;
+        t.admit(&trudy).await;
+        t.confirmed(&trudy).await;
+        r.close().await;
+        t.caught_up(&[&t.alice, &t.bob, &carol]).await;
+        for member in [&t.bob, &carol] {
+            common::confirm_growth(member, space).await;
+        }
+        let duty = write("duty", 0, &["andon", "invite", "space:admin"], &[t.bob.principal]);
+        t.role(RoleMutation::Create, duty, &[&t.alice, &t.bob, &carol])
+            .await;
+        let thread = t.bob.endpoint.space_info(space).await.unwrap().main_thread;
+        let b = t.b.as_ref().unwrap();
+        let work = t.bob.endpoint.send_text(space, thread, "work".into());
+        let work = work.await.unwrap();
+        b.wait_accepted(work, WAIT).await.unwrap();
+        let work = t.bob.endpoint.sent_ref(work).await.unwrap();
+        t.caught_up(&[&t.alice, &t.bob, &carol]).await;
+
+        c.close().await;
+        let spare = t.alice_away(seed + 5).await;
+        let epoch = t.alice.endpoint.space_info(space).await.unwrap().epoch;
+        let b = t.b.as_ref().unwrap();
+        let missing = stop(&t, &t.bob, b).await;
+        let removal = t.bob.endpoint.remove_device(space, trudy.device).await;
+        b.wait_accepted(removal.unwrap(), WAIT).await.unwrap();
+        t.away().await;
+        for member in [&t.alice, &carol] {
+            deliver_altered(&t, member, &[missing], alter).await;
+        }
+        t.alice_back(spare).await;
+        let c = t.connect(&carol).await;
+        t.caught_up(&[&t.alice, &carol]).await;
+        assert!(carol.endpoint.space_info(space).await.unwrap().epoch > epoch);
+        for _ in 0..3 {
+            clock.advance(DurationMs::from_mins(6));
+            t.ask(&[(&t.alice, &t.a), (&carol, &c)]).await;
+            t.caught_up(&[&t.alice, &carol]).await;
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        for member in [&t.alice, &carol] {
+            assert!(!t.is_confirmed(member).await);
+            assert!(member.endpoint.space_info(space).await.unwrap().agents_held);
+            assert!(member.endpoint.andons(space).await.unwrap().is_empty());
+        }
+        let refused = carol.endpoint.dispatch(work).await.unwrap_err();
+        assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+
+        t.back().await;
+        t.caught_up(&[&t.bob]).await;
+        for member in [&t.alice, &carol] {
+            t.finds_out(&clock, member, SpaceState::Contradicted).await;
+            let by = (&t.bob, t.b.as_ref().unwrap());
+            let welcome = returning(&t, member, by).await;
+            member.endpoint.accept_welcome(welcome).await.unwrap();
+            let stops = member.endpoint.andons(space).await.unwrap();
+            assert!(stops[0].1.stop_execution);
+        }
+        assert!(carol.endpoint.dispatch(work).await.is_err());
+        let scope = AndonScope::Space;
+        let lift = t.bob.endpoint.andon(space, scope, AndonControl::StopExecution, false);
+        let lift = lift.await.unwrap();
+        t.b.as_ref().unwrap().wait_accepted(lift, WAIT).await.unwrap();
+        t.caught_up(&[&t.alice, &carol]).await;
+        for member in [&t.alice, &carol] {
+            assert!(!member.endpoint.space_info(space).await.unwrap().agents_held);
+        }
+        common::confirm_growth(&carol, space).await;
+        carol.endpoint.dispatch(work).await.unwrap();
+        t.close(vec![c]).await;
+    }
+}
+
 /// The two inviters get the same damaged stop. Each has the same state as the other.
 /// The one who sent it cannot invite either of them back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3428,13 +3521,8 @@ async fn missed_stop(seed: u64, alter: fn(&mut Vec<u8>), pause: bool, burn: bool
         introduce(member, &other).await;
     }
     introduce(&agent, &other).await;
-    let connect = async |member: &Member| {
-        let client = BrokerClient::start(member.endpoint.clone(), t.broker.connector());
-        client.connected(WAIT).await.unwrap();
-        client
-    };
-    let c = connect(&agent).await;
-    let d = connect(&other).await;
+    let c = t.connect(&agent).await;
+    let d = t.connect(&other).await;
     t.admit(&agent).await;
     t.confirmed(&agent).await;
     t.admit(&other).await;
@@ -3576,8 +3664,7 @@ async fn garbage_and_a_false_word_lift_no_stop() {
         let hire = write("hire", 0, &["invite", "andon"], &[mallory.principal]);
         t.role(RoleMutation::Create, hire, &[&t.alice, &t.bob, &mallory])
             .await;
-        let (scope, stop) = (AndonScope::Space, AndonControl::StopExecution);
-        let raised = t.alice.endpoint.andon(t.space, scope, stop, true).await;
+        let raised = t.alice.endpoint.andon(t.space, AndonScope::Space, AndonControl::StopExecution, true).await;
         t.a.wait_accepted(raised.unwrap(), WAIT).await.unwrap();
         t.caught_up(&[&t.alice, &t.bob, &mallory]).await;
 
@@ -3636,7 +3723,8 @@ async fn garbage_and_a_false_word_lift_no_stop() {
     }
 }
 
-/// A departure, even the last, does not resolve a missing stop.
+/// A departure, even the last, does not resolve a missing stop. Nobody is left who could give Alice a
+/// copy or let her in again. So she may go on in a new space, as she may from a stopped one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_sole_remaining_member_still_lacks_the_stop() {
     let clock = clock_at(0);
@@ -3659,6 +3747,25 @@ async fn the_sole_remaining_member_still_lacks_the_stop() {
     assert!(asked.unwrap().is_empty());
     assert!(t.alice.endpoint.space_info(t.space).await.unwrap().agents_held);
     assert_eq!(t.state(&t.alice).await, SpaceState::Active);
+
+    let alice = &t.alice.endpoint;
+    let solo = t.pki.template(rtk_policy::SpaceTemplate::Solo);
+    let alone = Some(BTreeSet::from([t.alice.principal]));
+    let proposed = alice.propose_reinitialization(t.space, alone, vec![], solo);
+    let proposed = proposed.await.unwrap();
+    let shown = alice.proposal(proposed.proposal).await.unwrap();
+    assert!(shown.text.contains("emergency stop"), "{}", shown.text);
+    let confirmation = common::confirmed(&t.alice, proposed.proposal).await;
+    alice
+        .confirm_recovery(proposed.proposal, confirmation)
+        .await
+        .unwrap();
+    let fresh = proposed.plan.destination;
+    let fresh = alice.reinitialize(fresh, vec![]).await.unwrap();
+    alice.publish_space(&t.a, fresh).await.unwrap();
+    let info = alice.space_info(fresh).await.unwrap();
+    assert!(!info.agents_held);
+    assert_eq!(info.state, SpaceState::Active);
     t.close(vec![]).await;
 }
 
@@ -4154,6 +4261,11 @@ async fn what_is_dated_ahead_waits_for_its_time() {
 }
 
 impl Team {
+    async fn connect(&self, member: &Member) -> BrokerClient {
+        let client = BrokerClient::start(member.endpoint.clone(), self.broker.connector());
+        client.connected(WAIT).await.unwrap();
+        client
+    }
     /// Alice's connection is cut. The client of a person in no space stands in for hers.
     async fn alice_away(&mut self, seed: u64) -> Member {
         let (other, spare) = person(self, seed, &[]).await;

@@ -15,7 +15,8 @@ use std::collections::BTreeSet;
 
 use rtk_delivery::{ApprovalBook, ApprovalCandidate, ApprovalContext};
 use rtk_proto::{
-    Approval, ApprovalDigest, CeremonyChannel, CeremonyConfirmation, Proposal, Signed,
+    Approval, ApprovalDigest, ApprovalRequestPayload, Audience, CeremonyChannel,
+    CeremonyConfirmation, Proposal, Signed,
 };
 use rtk_types::{
     ControllerSeparation, DeviceId, EffectClass, MessageRef, Outcome, PrincipalId, RequestId,
@@ -27,12 +28,15 @@ use crate::ceremony::{self, Separation};
 use crate::endpoint::Ctx;
 use crate::error::{Result, SdkError};
 use crate::facts;
+use crate::ops::ApprovalRequest;
 use crate::request::RequestRecord;
 use crate::space::SpaceRecord;
 use crate::store::{Tx, kind};
 
 pub(crate) const CEREMONY_CONTROL: &str = "rtk-sdk.ceremony";
 pub(crate) const REVOKE_CONTROL: &str = "rtk-sdk.approval-revoke";
+/// Who hears a proposed approval once its person confirms it, by the proposal's ID.
+pub(crate) const PROPOSED_AUDIENCE: &str = "approval-audience";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Revocation {
@@ -156,17 +160,17 @@ impl crate::Endpoint {
                     ctx.inner.keys().signing(),
                 )?;
                 let body = rtk_codec::to_vec(&revocation)?;
-                let id = crate::outbox::queue(
-                    ctx,
-                    crate::Compose::new(
-                        message.space,
-                        held.header.statement.thread,
-                        rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
-                            name: REVOKE_CONTROL.into(),
-                            body,
-                        }),
-                    ),
-                )?;
+                let mut compose = crate::Compose::new(
+                    message.space,
+                    held.header.statement.thread,
+                    rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                        name: REVOKE_CONTROL.into(),
+                        body,
+                    }),
+                );
+                // It repeats the approval, so it goes to whoever got that.
+                compose.audience = held.header.statement.audience;
+                let id = crate::outbox::queue(ctx, compose)?;
                 ctx.tx.put(kind::APPROVAL_REVOKED, &digest.0, &revocation)?;
                 ctx.tx.put("approval-revoke-outbox", &digest.0, &id)?;
                 Ok(Some(id))
@@ -350,7 +354,7 @@ pub(crate) fn named_approvers(
 /// Those of [`named_approvers`] whose decision counts where a person has to decide (§6.9, §17.6): an
 /// agent that holds `approval:sign` is none of them. Somebody this device has not learned to know may
 /// be a person.
-fn named_people(
+pub(crate) fn named_people(
     ctx: &Ctx<'_>,
     record: &SpaceRecord,
     excluded: &[PrincipalId],
@@ -379,24 +383,99 @@ pub(crate) fn may_decide(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<()> {
     })
 }
 
+/// Whether `asked` asks for the operation of the request `held`, whose arguments are `args` (§6.9).
+pub(crate) fn asks_for(
+    held: &RequestRecord,
+    args: &[u8],
+    asked: &ApprovalRequestPayload,
+) -> Result<bool> {
+    let scope = ceremony::operation_scope(&held.op, args, held.message());
+    Ok(held.op == asked.op
+        && args == asked.args
+        && asked.request_generation == ceremony::REQUEST_GENERATION
+        && crate::receive::verdict(scope)?.is_ok_and(|scope| scope == asked.scope))
+}
+
+/// Who is asked whether the request `asked` names may go ahead (§6.3, §6.9): whoever it was made to,
+/// whoever made it, and the approvers. Only the request this device validated says so, and only where
+/// it is the very thing asked about. What covers future messages is asked of the whole space.
+pub(crate) fn asked_of(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    asked: &ApprovalRequestPayload,
+) -> Result<Audience> {
+    if crate::bridge_approval::is_standing(asked) {
+        return Ok(Audience::ThreadSubscribers);
+    }
+    let held = crate::request::require(ctx.tx, space, asked.request_id)?;
+    let args = crate::request::args(ctx.tx, space, asked.request_id)?;
+    if !asks_for(&held, &args, asked)? {
+        return Err(Outcome::TargetMismatch.into());
+    }
+    let mut audience = held.audience();
+    if let Audience::Principals(told) = &mut audience {
+        let record = crate::space::load(ctx.tx, space)?;
+        told.extend(if ctx.inner.registry.resolve(&asked.op).ceremony_required {
+            named_people(ctx, &record, &[])?
+        } else {
+            named_approvers(&record, &[], ctx.now)
+        });
+    }
+    Ok(audience)
+}
+
+/// Who hears this member's decision on `request`: whoever the question it answers was put to. That
+/// question is one message, and nothing else sent under the same ID or with the same contents counts.
+/// Who was not asked can decide on a request it holds itself, and tells those it would ask.
+pub(crate) fn answered_to(ctx: &Ctx<'_>, request: &ApprovalRequest) -> Result<Audience> {
+    let Some(message) = request.question else {
+        return asked_of(ctx, request.space, &request.payload());
+    };
+    let (question, asked) = crate::bridge_approval::read_question(ctx, message)?;
+    if asked != *request {
+        return Err(Outcome::TargetMismatch.into());
+    }
+    Ok(question.header.statement.audience)
+}
+
 fn consumed(tx: &Tx<'_>, digest: &ApprovalDigest) -> Result<bool> {
     tx.exists(kind::APPROVAL_CONSUMED, &digest.0)
 }
 
-/// Whether `approver` has decided on `request` and the decision still stands.
+/// Whether `approver` has answered the question `request`, put to `asked`, and the decision still
+/// stands. A decision about anything else under the same request ID answers it as little as one that
+/// did not reach everybody it was put to: either can be the answer to somebody else's question.
 pub(crate) fn decided(
     ctx: &Ctx<'_>,
     record: &SpaceRecord,
-    request: RequestId,
+    request: &ApprovalRequest,
+    asked: &Audience,
     approver: PrincipalId,
 ) -> Result<bool> {
-    let held = held_for(ctx, record.space, request, None, |_| true)?;
-    Ok(held.iter().any(|(held, _)| {
+    let operation = rtk_proto::operation_digest(&request.op, &request.args)?;
+    let scope = request.scope.digest()?;
+    for (held, _) in held_for(ctx, record.space, request.request, None, |_| true)? {
         let approval = &held.approval.statement;
-        held.principal == approver
+        if held.principal == approver
+            && approval.op_digest == operation
+            && approval.scope_digest == scope
             && approval.policy_generation == record.policy.generation
             && ctx.now < approval.expiry
-    }))
+            && crate::receive::message(ctx.tx, record.space, held.message.seq)?
+                .is_some_and(|answer| reaches(&answer.header.statement.audience, asked))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn reaches(told: &Audience, asked: &Audience) -> bool {
+    match (told, asked) {
+        (Audience::ThreadSubscribers, _) => true,
+        (Audience::Principals(told), Audience::Principals(asked)) => told.is_superset(asked),
+        (Audience::Principals(_), Audience::ThreadSubscribers) => false,
+    }
 }
 
 /// Evaluate the approvals held for `held`'s request and the operation `op` with `args` now,
@@ -532,7 +611,8 @@ pub(crate) fn held_for(
             continue;
         };
         // Its approver may have revoked it, and this device never read that.
-        if crate::missed::may_have_taken_back(ctx.tx, space, approval.principal)? {
+        let given = approval.message.seq;
+        if crate::missed::may_have_taken_back(ctx.tx, space, approval.principal, given)? {
             continue;
         }
         if ctx.tx.exists(kind::APPROVAL_REVOKED, &digest.0)? {

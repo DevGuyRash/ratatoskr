@@ -123,6 +123,21 @@ fn a_frame_names_the_space_of_its_header() {
     }
 }
 
+#[test]
+fn a_clear_frame_cannot_carry_a_timed_attachment_even_with_an_ordinary_header() {
+    let keys = keys();
+    let mut body = full_body();
+    body.attachments[0].expires_at = Some(at(10_000));
+    let (header, plaintext) = signed(&keys.device, &body, |_| {});
+    let message = ClearMessage::sign(&header, 1, plaintext, &keys.device).unwrap();
+    assert!(matches!(
+        message.open(&header, &keys.device.verifying_key()),
+        Err(ProtoError::HeaderMismatch(
+            "timed attachment in clear frame"
+        ))
+    ));
+}
+
 /// Keys, the space's state and secrets stay in MLS, whoever would send them otherwise.
 #[test]
 fn what_must_stay_sealed_never_opens_as_a_clear_message() {

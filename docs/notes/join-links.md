@@ -60,10 +60,10 @@ What each side holds after each step, and what can still end the enrollment:
 | 4. The claim is judged whole and the use asked for | the signed request for the use, and when it was judged | the same | the same | only the broker's no, because the link ended first |
 | 5. The broker takes the use | that it was taken | the use, and when | the same | only the replacement of the org's identity authority, which voids its open tickets |
 | 6. The principal is made and published | the approval, by ticket | the same | the same | nothing |
-| 7. The answer is left | nothing | the answer, for seven days from step 5 | the same | nothing |
+| 7. The answer is left | nothing | the answer for that redemption | the same | nothing |
 | 8. The device fetches it | nothing | the same | its identity | |
 
-A stop between two steps repeats the later one: the same request for the use gets the same yes, the same claim makes the same principal, and the first answer stays. The claim is judged as of step 4, so an expiry afterwards does not matter, and the creator finishes even after it left the space. A creator or a device that stays away for seven days after step 5 loses the enrollment.
+A stop between two steps repeats the later one: the same request for the use gets the same yes, the same claim makes the same principal, and the first answer stays. The claim is judged as of step 4, so an expiry afterwards does not matter, and the creator finishes even after it left the space. The device can retry the same signed redemption with its credential after a long absence. An unanswered request for the use stays on the creator until the broker settles it.
 
 For an **agent the org manages** the ticket is the org's own: its enrollment service issued it to an operator, and only that service redeems it (§4.2). The link hands it over. The box says which ticket it is, and not what opens it. The redeeming device signs the key the bearer secret is to be sealed to, because the host carries that key. After the code was compared, the creator seals the secret to it and leaves it at the link. The device takes both to the service, which signs its certificate and publishes it. A lost answer is asked for again: the service answers the same device with what it made.
 
@@ -118,7 +118,7 @@ A link always names what it opens, and the creator chooses: `--guest` (every thr
 
 - A redeemer needs a principal this deployment's trust anchors accept. A stranger from an unknown org enrolls first.
 - The creator's daemon must be reachable to admit. A link is no standing auto-admission.
-- A guest has to be introduced to every member before it can join. The Welcome carries the cards in at most 896 KiB, beside the state and the group's tree. A space that needs more admits nobody by link (`overloaded`, before the ticket is used up).
+- A guest checks each member before joining. Cards beyond the inline allowance travel in a sealed blob of up to 64 MiB. For an answered introduction, the admitting device seals a separate copy for bundle export with the cards inside, so the invitee can finish offline. Welcomes already sent without a local snapshot still require their original exchange.
 - What a stranger sees before it joins, in the ticket box and in the invitation, names nobody but the link's creator and whoever signed the space's terms (§13.9). The label's grounds, the rights and everybody else come with the Welcome.
 - The label a space has actually earned is each endpoint's own reckoning. So members refuse an unapproved link by the policy's label, and its creator by the earned one too. A creator that ignores this makes the space open-sealed, which every member then shows.
 - Nothing expires a guest. It stays until it leaves or is removed.

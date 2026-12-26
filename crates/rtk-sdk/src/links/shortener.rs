@@ -101,11 +101,9 @@ pub struct UnshortenArgs {
     pub short_url: String,
 }
 
-/// The operations of this module, for the assembler's registry: both are E3 `at-most-once`
-/// (a deterministic alias is no retention horizon, so a write is never silently repeated) and
-/// need the creator's declassification right, which only the link's creator exercises.
+/// Creation remains at-most-once. Deletion is idempotent and checked by alias (§10.6).
 pub(crate) fn register_operations(registry: &mut OperationRegistry) -> Result<()> {
-    for op in [SHORTEN, UNSHORTEN] {
+    for (op, class) in [(SHORTEN, EffectClass::E3), (UNSHORTEN, EffectClass::E2)] {
         if registry.contains(op) {
             continue;
         }
@@ -114,7 +112,7 @@ pub(crate) fn register_operations(registry: &mut OperationRegistry) -> Result<()
             format!("{op}/1"),
             [Right::new("declassify")?],
             OpClass::Act,
-            EffectClass::E3,
+            class,
             E3Stance::AtMostOnce,
             false,
             false,
@@ -187,6 +185,9 @@ struct Bound<'a, S> {
 
 impl<S: ExternalSystem> ExternalSystem for Bound<'_, S> {
     fn declaration(&self) -> ExternalDeclaration {
+        if !self.create {
+            return self.inner.declaration();
+        }
         // A deterministic alias is no retention horizon (§10.6): the write is E3.
         ExternalDeclaration {
             durable_external_keys: false,
@@ -199,11 +200,21 @@ impl<S: ExternalSystem> ExternalSystem for Bound<'_, S> {
         self.inner.target()
     }
     async fn call(&self, permit: &EffectPermit, op: &str, args: &[u8]) -> CallResult {
-        let result = self.inner.call(permit, op, args).await;
         if !self.create {
-            return result;
+            // Check on the first attempt as well as after recovery. The alias
+            // may already have expired or been assigned a different destination.
+            match self.lookup(permit).await {
+                LookupAnswer::Found(response) => return CallResult::Done(response),
+                LookupAnswer::NotFound => return self.inner.call(permit, op, args).await,
+                _ => {
+                    return CallResult::Ambiguous(ExternalResponse {
+                        status: None,
+                        body: Vec::new(),
+                    });
+                }
+            }
         }
-        match result {
+        match self.inner.call(permit, op, args).await {
             CallResult::Done(response) => match released(&response, self.origin, permit) {
                 Some(_) => CallResult::Done(response),
                 None => CallResult::Ambiguous(response),
@@ -211,8 +222,8 @@ impl<S: ExternalSystem> ExternalSystem for Bound<'_, S> {
             other => other,
         }
     }
-    async fn lookup(&self, _: &EffectPermit) -> LookupAnswer {
-        LookupAnswer::Unknown
+    async fn lookup(&self, permit: &EffectPermit) -> LookupAnswer {
+        self.inner.lookup(permit).await
     }
 }
 
@@ -481,7 +492,14 @@ impl BrokerClient {
 
     /// Delete the short URL after the link's serving ended (§10.6): best-effort cleanup whose
     /// failure never undoes the revocation, which is authoritative at the broker. Idempotent.
+    /// The system must look up the deletion's postcondition by request: Found
+    /// when the name no longer leads to this link, NotFound only for a match,
+    /// and Unknown if it cannot establish the destination.
     pub async fn unshorten_link<S: ExternalSystem>(&self, link: LinkId, system: &S) -> Result<()> {
+        let class = EffectRunner::new(self.endpoint.clone())
+            .classification(UNSHORTEN, system.declaration())
+            .await?
+            .class();
         let pending = self
             .endpoint
             .run_changed(move |ctx| {
@@ -497,6 +515,9 @@ impl BrokerClient {
                 // Removing the short name is for a link that no longer serves.
                 if held.ended.is_none() && held.draft.expiry > ctx.now {
                     return Err(Outcome::PolicyDenied.into());
+                }
+                if class != EffectClass::E2 {
+                    return Err(Outcome::CapabilityAbsent.into());
                 }
                 let (request, outbox) = match state.delete {
                     Some(pending) => pending,

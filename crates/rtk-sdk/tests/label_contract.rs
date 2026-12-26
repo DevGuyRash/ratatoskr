@@ -162,24 +162,7 @@ async fn an_operator_cannot_raise_a_label_by_omitting_a_previously_declared_host
         alice.endpoint.space_info(space).await.unwrap().label,
         ConfidentialityLabel::HostConfidential
     );
-    let mut statement = rtk_kt::OperatorStatement {
-        operator: "broker operator".into(),
-        jurisdiction: "test jurisdiction".into(),
-        independence: Default::default(),
-        client_ip_retention: "none".into(),
-        session_log_retention: "none".into(),
-        audit_log_retention: "30 days".into(),
-        delivery_record_retention: "30 days".into(),
-        link_webhook_log_retention: "30 days".into(),
-        join_request_retention: "30 days".into(),
-        call_metadata_retention: "none".into(),
-        roles: BTreeSet::from([rtk_kt::OperatorRole::Proxy]),
-        at_rest_encryption: "encrypted disk".into(),
-        backup_retention_ms: None,
-        legal_demand_policy: "published".into(),
-        transparency_report_cadence: "annual".into(),
-        gateway_configs: vec![],
-    };
+    let mut statement = proxy_statement();
     for omit in [false, true] {
         if omit {
             statement.roles.clear();
@@ -596,6 +579,8 @@ async fn authenticated_broker_observations_apply_to_existing_and_future_spaces_a
     for clear in [false, true] {
         if clear {
             statement.roles.clear();
+            statement.at_rest_encryption = "none".into();
+            statement.backup_retention_ms = Some(0);
         }
         alice
             .endpoint
@@ -621,6 +606,10 @@ async fn authenticated_broker_observations_apply_to_existing_and_future_spaces_a
             assert_eq!(info.label, ConfidentialityLabel::Sealed);
             assert!(info.label_text.contains("host operates credential proxy"));
             let inventory = alice.endpoint.space_inventories(space).await.unwrap();
+            let facts = inventory.operator_statements.join(" ");
+            assert!(facts.contains("encryption at rest: none"), "{facts}");
+            assert!(facts.contains("up to 0 days after deletion"), "{facts}");
+            assert!(!facts.contains("encrypted disk"), "{facts}");
             assert!(
                 inventory
                     .operator_statements
@@ -910,4 +899,114 @@ async fn legacy_declarations_with_a_mismatched_or_unknown_member_do_not_stall_th
         );
     }
     a.close().await;
+}
+
+fn proxy_statement() -> rtk_kt::OperatorStatement {
+    rtk_kt::OperatorStatement {
+        operator: "broker operator".into(),
+        jurisdiction: "test jurisdiction".into(),
+        independence: Default::default(),
+        client_ip_retention: "none".into(),
+        session_log_retention: "none".into(),
+        audit_log_retention: "30 days".into(),
+        delivery_record_retention: "30 days".into(),
+        link_webhook_log_retention: "30 days".into(),
+        join_request_retention: "30 days".into(),
+        call_metadata_retention: "none".into(),
+        roles: BTreeSet::from([rtk_kt::OperatorRole::Proxy]),
+        at_rest_encryption: "encrypted disk".into(),
+        backup_retention_ms: None,
+        legal_demand_policy: "published".into(),
+        transparency_report_cadence: "annual".into(),
+        gateway_configs: vec![],
+    }
+}
+
+/// §18.7. A prior partner is neither a route dependency nor an admission requirement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retired_operator_cannot_veto_a_local_join() {
+    let pki = common::system_pki();
+    let other = pki.separate_org(9);
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 11211, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 11212, PrincipalKind::Human).await;
+    common::introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let home = &alice.endpoint;
+    let space = home
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let partner = other.connection("127.0.0.1:9443".parse().unwrap(), vec![1; 32]);
+    home.trust_partners(Some(pki.partners(vec![partner])))
+        .await
+        .unwrap();
+    let old = rtk_kt::sign_operator_statement(proxy_statement(), &other.broker).unwrap();
+    home.record_operator_statement(space, old.clone(), None, None)
+        .await
+        .unwrap();
+    home.trust_partners(None).await.unwrap();
+    let local = rtk_kt::sign_operator_statement(
+        rtk_kt::OperatorStatement {
+            operator: "current operator".into(),
+            roles: BTreeSet::new(),
+            ..proxy_statement()
+        },
+        &pki.broker,
+    )
+    .unwrap();
+    home.record_broker_operator_statement(local.clone(), None, None)
+        .await
+        .unwrap();
+    let invitation = home.invite(space, bob.principal).await.unwrap();
+    assert_eq!(
+        invitation.statement.label_snapshot.operator_statements,
+        vec![local]
+    );
+    let offer = match bob.endpoint.consider_invitation(invitation).await.unwrap() {
+        rtk_sdk::JoinDecision::Offer(offer) => *offer,
+        rtk_sdk::JoinDecision::Held { .. } => common::accept_from_airlock(&bob, space).await,
+        other => panic!("unexpected invitation decision: {other:?}"),
+    };
+    home.prepare_introductions(&a, None, space, bob.principal)
+        .await
+        .unwrap();
+    let pending = home.admit(offer).await.unwrap();
+    a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    bob.endpoint
+        .accept_welcome(home.welcome(pending).await.unwrap())
+        .await
+        .unwrap();
+    for endpoint in [home, &bob.endpoint] {
+        let inventory = endpoint
+            .space_inventories(space)
+            .await
+            .unwrap()
+            .operator_statements
+            .join(" ");
+        assert!(inventory.contains("current operator"), "{inventory}");
+        assert!(
+            !inventory.contains("broker operator statement"),
+            "{inventory}"
+        );
+        assert!(
+            !endpoint
+                .space_info(space)
+                .await
+                .unwrap()
+                .label_text
+                .contains("host operates credential proxy")
+        );
+    }
+    let refused = bob
+        .endpoint
+        .record_operator_statement(space, old, None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::SignatureInvalid);
+    a.close().await;
+    b.close().await;
 }

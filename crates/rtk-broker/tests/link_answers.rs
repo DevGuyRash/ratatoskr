@@ -362,6 +362,23 @@ async fn stranger_wakes_nothing(env: Env) {
     let refused = post(&https, link, &made.opened.credential, b"no age file").await;
     assert_eq!(refused.status, 404);
     assert!(generation(&env, made.space).await > before);
+
+    // A stale index points at a space that this deployment no longer has.
+    // Unlike a failed load, a successful negative lookup is a verdict.
+    let absent = SpaceId::from_bytes(random16());
+    let encoded = |space| SqlParam::Bytes(rtk_codec::to_vec(&space).unwrap());
+    let changed = env
+        .execute(
+            Db::Primary,
+            "UPDATE journal_state SET value = $1 WHERE value = $2",
+            &[encoded(absent), encoded(made.space)],
+        )
+        .await;
+    assert!(changed >= 2);
+    let [holder, wrong, missing] = made.posts(&https, &made.sealed(b"no receiver")).await;
+    assert_eq!(holder.status, 404);
+    assert_eq!(seen(&holder), seen(&wrong));
+    assert_eq!(seen(&holder), seen(&missing));
     broker.stop().await;
 }
 
@@ -429,6 +446,23 @@ async fn faults(env: Env) {
     failpoints::remove("broker.deposit_credential");
     assert_same_busy(&unproven);
     assert!(made.waiting(&mut client).await.is_empty());
+
+    // Keep the real credential index inaccessible past the lookup window.
+    // All three replies must arrive before unlocking, with nothing left to commit.
+    if let Some(pg) = &env.pg {
+        let pool = pg.pool(&pg.primary, 1);
+        let mut db = pool.get().await.unwrap();
+        let lock = db.transaction().await.unwrap();
+        lock.batch_execute("LOCK TABLE journal_state IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        let blocked = tokio::time::timeout(Duration::from_secs(4), made.posts(&https, &body))
+            .await
+            .expect("the index lock cannot hold a reply");
+        assert_same_busy(&blocked);
+        lock.rollback().await.unwrap();
+        assert!(made.waiting(&mut client).await.is_empty());
+    }
 
     // Nobody knows whether the commit happened. The same post again is the same deposit.
     failpoints::set("links.after_deposit_commit", Action::Error);

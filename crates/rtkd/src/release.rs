@@ -75,12 +75,15 @@ pub enum Step {
     /// Log a change of trust that the signers signed, and have the witnesses it replaces confirm
     /// it. Every later `publish` carries it to the installations.
     ChangeTrust {
-        /// The state directory of the next log.
+        /// The state directory of the next log, or the active log for a repair.
         #[arg(long)]
         state_dir: PathBuf,
         /// Where the `release-lines` of the log given up are, if not there as well.
         #[arg(long)]
         previous_state_dir: Option<PathBuf>,
+        /// Add signatures only to an existing change in this channel's history.
+        #[arg(long, conflicts_with = "previous_state_dir")]
+        active_channel: Option<PathBuf>,
         /// What `sign-trust` printed; once per signer.
         #[arg(long = "signature", required = true)]
         signatures: Vec<PathBuf>,
@@ -138,8 +141,24 @@ pub enum Step {
         #[arg(long)]
         copy: PathBuf,
     },
+    /// Check an initial public package and write a new file only on success.
+    VerifyFirst {
+        /// Independently trusted channel with signed genesis and operator evidence.
+        #[arg(long)]
+        channel: PathBuf,
+        /// The release.rce beside the downloaded package.
+        #[arg(long)]
+        record: PathBuf,
+        #[arg(long)]
+        artifact: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Write the channel file an installation pins.
     Channel {
+        /// Public genesis list and curated members as JSON (§25 A2).
+        #[arg(long)]
+        genesis: Option<PathBuf>,
         /// The set `signers` printed.
         #[arg(long)]
         signers: PathBuf,
@@ -268,12 +287,14 @@ pub fn run(step: Step) -> Result<()> {
         Step::ChangeTrust {
             state_dir,
             previous_state_dir,
+            active_channel,
             signatures,
             witness_ca,
             witness_addresses,
         } => crate::runtime()?.block_on(desk::change_trust(
             &state_dir,
             previous_state_dir.as_deref(),
+            active_channel.as_deref(),
             witness_network(&witness_ca, &witness_addresses)?,
             read_all(&signatures)?,
         )),
@@ -324,7 +345,14 @@ pub fn run(step: Step) -> Result<()> {
             let passphrase = rtk_crypto::Passphrase::new(line.trim().to_owned());
             desk::restore_log_key(&state_dir, &copy, &passphrase)
         }
+        Step::VerifyFirst {
+            channel,
+            record,
+            artifact,
+            output,
+        } => print(&desk::verify_first(&channel, &record, &artifact, &output)?),
         Step::Channel {
+            genesis,
             signers,
             origin,
             log_key,
@@ -357,17 +385,20 @@ pub fn run(step: Step) -> Result<()> {
                 version: version.saturating_sub(1),
                 digest: [0; 32],
             });
-            if let Some(path) = trust_output {
-                let trust = rtk_codec::to_vec(&trust).map_err(|_| malformed("release trust"))?;
-                std::fs::write(path, trust)?;
-            }
-            let channel = desk::channel(&ReleaseConfiguration {
+            let configuration = ReleaseConfiguration {
                 trust,
+                genesis: genesis.as_deref().map(read).transpose()?,
                 installer_artifact,
                 endpoint,
                 ca: files(&ca)?,
                 addresses,
-            })?;
+            };
+            let channel = desk::channel(&configuration)?;
+            if let Some(path) = trust_output {
+                let trust = rtk_codec::to_vec(&configuration.trust)
+                    .map_err(|_| malformed("release trust"))?;
+                std::fs::write(path, trust)?;
+            }
             std::fs::write(output, channel)?;
             Ok(())
         }

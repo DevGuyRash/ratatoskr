@@ -641,6 +641,7 @@ fn admitted_reconciler_uses_the_real_store_verification_key_format() {
                 effect_id: EffectId::from_bytes([63; 32]),
                 request_id: request,
                 resolution: Resolution::ConfirmedDone,
+                ceremony: None,
                 next_attempt_epoch: None,
                 reconciler: d(1),
                 time: now,

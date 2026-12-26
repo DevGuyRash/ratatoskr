@@ -34,7 +34,7 @@ credentials = ["journal-writer-role"]
 - **Choose before the first start.** Journals are not moved from one store to another.
 - **Cost:** a journaled event takes about twelve requests, each over its own TLS connection. A start reads both journals from the beginning, one entry at a time.
 
-For the embedded broker, put the same `[journal…]` tables in `broker/journal.toml` under the daemon's state directory before the first `rtk up`. It declares `retention_days` − 7 as its backup retention.
+For the embedded broker, put the same `[journal…]` tables in `broker/journal.toml` under the daemon's state directory before the first `rtk up`. Set `backup_retention_days` in `broker/storage.toml` to the actual upper bound after deletion. An object store requires it. You can also set `at_rest_encryption` there to the storage method or "none". Both are top-level TOML settings. Omitted facts are unknown. The journal lock alone says nothing about how long copies survive.
 
 ## Restoring from a backup
 
@@ -49,6 +49,8 @@ Each start also takes the next generation of the log's own scope in the authorit
 The key transparency log is completed from the authority journal, to the same heads that members and witnesses saw. It needs the broker's own seed for that. `state.dir/broker.seed` never changes, so keep a copy of it apart from the disk: with the seed, the journals and the witnessed heads, a broker comes back even when `state.dir` is lost completely. The journals hold no messages and no attachments, so of those a restore has what the last backup had. Each record of the log in the journal also carries a code made with a key derived from that seed, whatever store the journal is in, so somebody who can write to the journal cannot put a device into the log. While the log cannot be completed, or the journal holds a record that this broker did not write, the broker serves no part of it, opens no sessions except for cursor reads in `FailClosed`, and says `key-transparency incomplete`. Journals on the broker's own disk come back from the same backup as the log and cannot show that it is current, so after such a restore the log is not served either; who may connect is then decided by the entries it holds. The audit log does not record messages sent after a restore until their sequence numbers pass those it had recorded before.
 
 ## Hot spaces
+
+While a journal request waits for storage, other spaces can still use the SQLite writer. Leave the empty `<database>.rtk-*` lock files beside each primary database in place while any process uses it. The operating system releases the locks when the process exits. No lock file carries recovery state. During catch-up, allow room beside the database for an anonymous temporary file up to the size of the missing journal suffix.
 
 On SQLite, one database has one writer. `[[store.spaces]]` gives a space its own database, a larger share of its database's writer, or both (PRD §15.2):
 

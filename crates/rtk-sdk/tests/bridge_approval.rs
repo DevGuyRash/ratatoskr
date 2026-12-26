@@ -3,10 +3,12 @@
 //! of them from the typed arguments, never from prose.
 mod common;
 use common::{Member, Pki, WAIT, eventually, introduce, join};
-use rtk_policy::SpaceTemplate;
-use rtk_proto::{ApprovalScope, BridgeMode, PrincipalKind};
+use rtk_policy::{Right, SpaceTemplate};
+use rtk_proto::{ApprovalDecision, ApprovalScope, Audience, BridgeMode, PrincipalKind};
 use rtk_sdk::{BridgeAttachment, BrokerClient, SpaceKind, space_management::PolicyChange};
-use rtk_types::{DurationMs, E3Stance, HasOutcome, Outcome, PrincipalId, RegistrationId};
+use rtk_types::{
+    DurationMs, E3Stance, HasOutcome, Outcome, PrincipalId, RegistrationId, Seq, WakeLevel,
+};
 
 fn attachment(bridge: PrincipalId, attacher: PrincipalId, pki: &Pki) -> BridgeAttachment {
     BridgeAttachment {
@@ -115,7 +117,12 @@ where
             .unwrap()
             .is_empty()
     );
-    assert_eq!(asks[0].request, request);
+    // What to answer is what was asked, and which message asked it.
+    let read = rtk_sdk::ApprovalRequest {
+        question: Some(asks[0].message),
+        ..request.clone()
+    };
+    assert_eq!(asks[0].request, read);
 
     // A request whose scope is not the one its arguments state asks nothing of anyone.
     let other = BridgeAttachment {
@@ -230,4 +237,111 @@ async fn bridge_approvals_on_postgresql() {
         return;
     };
     bridge_approvals(&pki, &broker).await;
+}
+
+/// No request stands behind an attachment. One that a member makes up under its registration's ID, and
+/// sends the approver alone, keeps the question from nobody and narrows no answer (§6.9, §17.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_made_up_request_under_a_registration_changes_nothing() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 7201, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 7202, PrincipalKind::Human).await;
+    let dave = Member::enroll(&pki, 7203, PrincipalKind::Human).await;
+    let bridge = Member::enroll(&pki, 7204, PrincipalKind::Service).await;
+    introduce(&alice, &bob).await;
+    introduce(&alice, &dave).await;
+    introduce(&bob, &dave).await;
+    let connect =
+        |member: &Member| BrokerClient::start(member.endpoint.clone(), broker.connector());
+    let (a, b, d) = (connect(&alice), connect(&bob), connect(&dave));
+    for client in [&a, &b, &d] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&pki, &alice, &a, &bob, space).await;
+    join(&pki, &alice, &a, &dave, space).await;
+    let through = async |seq: Seq| {
+        for member in [&alice, &bob, &dave] {
+            eventually(&member.endpoint, || async {
+                member.endpoint.space_info(space).await.unwrap().cursor >= seq
+            })
+            .await;
+        }
+    };
+    through(alice.endpoint.space_info(space).await.unwrap().cursor).await;
+    for member in [&alice, &bob, &dave] {
+        common::confirm_growth(member, space).await;
+    }
+    let hour = DurationMs::from_hours(1);
+    let made_up = async |attachment: &BridgeAttachment| {
+        let payout = [Right::new(common::PAYOUT_E2).unwrap()].into();
+        let key = dave.endpoint.device_key();
+        let capability = alice.endpoint.grant_capability(space, key, payout, hour);
+        let spec = rtk_sdk::RequestSpec {
+            space,
+            thread: dave.endpoint.space_info(space).await.unwrap().main_thread,
+            op: common::PAYOUT_E2.into(),
+            args: rtk_codec::to_vec(&9_u32).unwrap(),
+            capability: capability.await.unwrap(),
+            deadline: pki.now().saturating_add(hour),
+            parent: None,
+            audience: Audience::Principals([bob.principal].into()),
+            wake: WakeLevel::None,
+            wake_targets: Default::default(),
+        };
+        let id = attachment.request_id();
+        let (sent, _) = dave.endpoint.request_with_id(spec, id).await.unwrap();
+        through(d.wait_accepted(sent, WAIT).await.unwrap()).await;
+    };
+    for (registration, before) in [(7, true), (8, false)] {
+        let asked = BridgeAttachment {
+            registration: RegistrationId::from_bytes([registration; 16]),
+            ..attachment(bridge.principal, alice.principal, &pki)
+        };
+        if before {
+            made_up(&asked).await;
+        }
+        let request = alice.endpoint.bridge_attach_request(space, &asked).await;
+        let sent = alice.endpoint.request_approval(request.unwrap()).await;
+        let question = a.wait_accepted(sent.unwrap(), WAIT).await.unwrap();
+        through(question).await;
+        if !before {
+            made_up(&asked).await;
+        }
+        let asks = bob.endpoint.approval_asks(space).await.unwrap();
+        let ask = asks.iter().find(|ask| ask.message.seq == question);
+        let ask = bob.endpoint.approval_ask(ask.unwrap().message).await;
+        let until = pki.now().saturating_add(DurationMs::from_mins(10));
+        let proposed = bob
+            .endpoint
+            .approve(ask.unwrap(), ApprovalDecision::Approve, until);
+        let Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) = proposed.await else {
+            panic!("a bridge is attached by a ceremony");
+        };
+        let confirmed = common::confirmed(&bob, proposal).await;
+        let sent = bob.endpoint.approve_with_ceremony(proposal, confirmed);
+        let answer = b.wait_accepted(sent.await.unwrap(), WAIT).await.unwrap();
+        through(answer).await;
+        for item in broker.log(space).await {
+            let (seq, header) = (item.annotation.statement.seq, item.header.statement);
+            // The proof is what he sent right before the answer.
+            if seq == question || (seq > question && header.sender_device == bob.device) {
+                assert_eq!(header.audience, Audience::ThreadSubscribers, "{seq:?}");
+            }
+        }
+        let standing = alice.endpoint.bridge_approval(space, &asked).await.unwrap();
+        assert_eq!(standing.len(), 1);
+        let consumed = alice
+            .endpoint
+            .consume_bridge_approval(space, &asked, &standing);
+        consumed.await.unwrap();
+    }
+    for client in [a, b, d] {
+        client.close().await;
+    }
 }

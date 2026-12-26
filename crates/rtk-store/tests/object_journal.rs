@@ -1056,3 +1056,96 @@ async fn qualified_retries_check_the_head_lock_at_its_original_write_time() {
     task.abort();
     let _ = task.await;
 }
+
+/// §19. A conditional head PUT in flight must leave the writer available to
+/// another space. If a successor wins the journal fence, nothing is applied.
+#[tokio::test]
+async fn sqlite_sends_during_a_conditional_head_put_and_honors_a_lost_cas() {
+    use rtk_store::{
+        JournalApplier, JournalKind, PrimaryStore, SequencedTxn, SequencerLease,
+        SqlitePrimaryStore, SqliteShardRouter, commit_journal_first,
+    };
+    use rtk_types::Seq;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    };
+
+    let _serial = SERIAL.lock().await;
+    let (endpoint, _state, task, client) = fake_s3().await;
+    let armed = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let transport = {
+        let (armed, entered, release) = (armed.clone(), entered.clone(), release.clone());
+        move |request: http::Request<Vec<u8>>| {
+            let hold = request.method() == http::Method::PUT
+                && request.uri().path().ends_with("/head")
+                && armed.swap(false, SeqCst);
+            let (client, entered, release) = (client.clone(), entered.clone(), release.clone());
+            async move {
+                if hold {
+                    assert!(request.headers().contains_key("if-match"));
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                client(request).await
+            }
+        }
+    };
+    let journal = ObjectJournalStore::new(&endpoint, transport, server::key())
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let shard = SqlitePrimaryStore::open(dir.path().join("primary.db")).unwrap();
+    let primary = SqliteShardRouter::new(vec![shard]).unwrap();
+    let busy = SpaceId::from_bytes([1; 16]);
+    let quiet = SpaceId::from_bytes([2; 16]);
+    let scope = Scope::Space(busy);
+    let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([1; 32]));
+    for space in [busy, quiet] {
+        primary
+            .advance_generation(space, lease.generation, lease.holder)
+            .await
+            .unwrap();
+    }
+    journal
+        .advance_generation(scope, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    armed.store(true, SeqCst);
+    let kind = JournalKind::Authority;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        let append = commit_journal_first(
+            &primary,
+            &journal,
+            kind,
+            lease,
+            (scope, DedupKey([3; 32]), vec![3]),
+            |_| Box::pin(async { Ok(()) }),
+            &|_, _| Box::pin(async { panic!("a fenced event cannot apply") }),
+        );
+        let send = async {
+            entered.notified().await;
+            let mut tx = primary.sequenced(quiet, lease).await.unwrap();
+            tx.append_ciphertext(DedupKey([4; 32]), vec![4])
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            let log = primary.read_space_from(quiet, Seq(1), 2).await.unwrap();
+            assert_eq!(log.len(), 1);
+            assert_eq!(log[0].ciphertext, [4]);
+            journal
+                .advance_generation(scope, Generation(2), BrokerId::from_bytes([2; 32]))
+                .await
+                .unwrap();
+            release.notify_one();
+        };
+        tokio::join!(append, send).0
+    })
+    .await;
+    task.abort();
+    let _ = task.await;
+    assert!(matches!(result.unwrap(), Err(StoreError::Fenced)));
+    assert_eq!(primary.applied_head(kind, scope).await.unwrap().position, 0);
+}

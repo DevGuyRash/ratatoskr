@@ -3680,6 +3680,17 @@ async fn headless_cli_joins_the_provisioned_org_after_separate_approval() {
         run(&poll)["result"]["credential"],
         installed["result"]["credential"]
     );
+    // The next one-command daemon must reattach without another --broker.
+    let first = run(&["up", "--broker", &provision.endpoint]);
+    assert_eq!(first["result"]["embedded_broker"], false, "{first}");
+    assert_eq!(first["result"]["device"], start["device"]);
+    let next = run(&["daemon", "status"]);
+    assert!(
+        next["result"]["running"]
+            .as_array()
+            .is_some_and(|roles| roles.iter().any(|role| role == "broker")),
+        "{next}"
+    );
     // One daemon keeps the broker session: each start resynchronizes before it acts (PRD §4.6),
     // so a daemon started for a single command creates no space.
     let member = Daemon::start(state.path()).await;

@@ -203,6 +203,30 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
             })
             .unwrap()
     };
+    // In this deployment the sole org-scoped authority journal is the broker's KT log.
+    // A normal start takes the next generation without appending a journal entry.
+    let check_restart = |prior: &[u8]| {
+        let heads: rtk_broker::WitnessedHeads = rtk_codec::from_slice(prior).unwrap();
+        let mut org = heads
+            .authority
+            .into_iter()
+            .map(|h| h.journal_head)
+            .filter(|h| matches!(h.scope, rtk_proto::Scope::Org(_)));
+        let mut expected = org.next().unwrap();
+        assert!(org.next().is_none());
+        expected.generation = expected.generation.next().unwrap();
+        let leaf: Vec<u8> = rusqlite::Connection::open(&log_path)
+            .unwrap()
+            .query_row(
+                "SELECT leaf FROM kt_leaf WHERE origin=?1 ORDER BY position DESC LIMIT 1",
+                [&configuration.origin],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let (tag, actual): (String, rtk_proto::JournalHead) = rtk_codec::from_slice(&leaf).unwrap();
+        assert_eq!(tag, "ratatoskr.kt.journal-head");
+        assert_eq!(actual, expected);
+    };
     let before = leaves();
     let unchanged = std::fs::read(&configuration.retained_heads).unwrap();
     primary_reads.take_reads();
@@ -253,6 +277,7 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
         before + 1,
         "a restart adds one head, with the generation it took, and no unchanged one"
     );
+    check_restart(&unchanged);
     restarted.running.checkpoint_journals().await.unwrap();
     assert_eq!(leaves(), before + 1);
     let authority_reads = authority_reads.take_reads();
@@ -505,6 +530,7 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
     // Exercise the upgrade from the legacy primary-state log using the real restart path.
     let legacy = env.path("state/journal-log.db");
     std::fs::rename(&log_path, &legacy).unwrap();
+    let prior = std::fs::read(&configuration.retained_heads).unwrap();
     let migrated = env.start(start()).await;
     migrated.running.checkpoint_journals().await.unwrap();
     migrated.stop().await;
@@ -514,6 +540,7 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
         i64::try_from(rows.len()).unwrap() + 1,
         "a restart without a due deadline adds only the generation it took"
     );
+    check_restart(&prior);
     let migrated_log = rusqlite::Connection::open(&log_path).unwrap();
     for (origin, position, leaf) in &rows {
         let actual: Vec<u8> = migrated_log

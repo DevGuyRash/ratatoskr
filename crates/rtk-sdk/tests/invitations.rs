@@ -15,6 +15,8 @@ mod enrollment {
         Member::enroll_with_custody(pki, seed, kind, pki.feeds(1), custody).await
     }
 }
+#[path = "common/large_cards.rs"]
+mod large_cards;
 #[path = "common/mod.rs"]
 mod sdk;
 
@@ -770,6 +772,35 @@ async fn a_refused_welcome_takes_the_device_out_again() {
             ))
     })
     .await;
+    team.close().await;
+}
+
+/// The offer has expired locally, but the broker still has the signed answer about the Add.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_after_the_invitation_deadline_still_removes_the_device() {
+    let _serial = FAILPOINTS.lock().await;
+    let window = DurationMs::from_secs(10);
+    let start = SystemClock.now().as_millis() - window.as_millis();
+    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(start)));
+    let team = Team::new_on(clock.clone(), 7771, 2).await;
+    let alice = &team.members[ALICE].endpoint;
+    let mut settings = alice.operational_defaults().await.unwrap();
+    settings.airlock_window = window;
+    alice
+        .configure_operational_defaults(settings)
+        .await
+        .unwrap();
+    team.let_bob_in().await;
+    team.answer(BOB, ConsentAction::Admission, ConsentDecision::Deny)
+        .await;
+    clock.advance(window);
+    team.pass(BOB).await.unwrap();
+    assert_eq!(team.size(ALICE).await, 2);
+    team.until("the late refusal to take effect", async || {
+        team.size(ALICE).await == 1
+    })
+    .await;
+    assert!(!team.is_in(BOB).await);
     team.close().await;
 }
 
@@ -1890,15 +1921,24 @@ async fn changed_terms_are_asked_again() {
 
     let alice = &team.members[ALICE].endpoint;
     let policy = alice.managed_policy(team.space).await.unwrap();
-    // Who was asked to join under the template's floor is not moved to a lower one.
+    // A signed lowering changes the terms, but cannot waive the key count.
     let mut lower = policy.policy.clone();
     lower.floor.max_separation = rtk_types::ControllerSeparation::Cc3;
-    let lower = rtk_sdk::space_management::PolicyChange {
-        policy: Some(lower),
-        ..Default::default()
-    };
-    let refused = alice.change_space_policy(team.space, policy.generation, lower);
-    assert_eq!(refused.await.unwrap_err().outcome(), Outcome::PolicyDenied);
+    let mut invalid = lower.clone();
+    invalid.floor.min_controller_keys = 1;
+    assert!(
+        alice
+            .change_space_policy(
+                team.space,
+                policy.generation,
+                rtk_sdk::space_management::PolicyChange {
+                    policy: Some(invalid),
+                    ..Default::default()
+                }
+            )
+            .await
+            .is_err()
+    );
     let (id, _) = alice
         .change_space_policy(
             team.space,
@@ -1932,6 +1972,40 @@ async fn changed_terms_are_asked_again() {
         .await;
     let joined = bob.managed_policy(team.space).await.unwrap();
     assert_eq!(joined.kt_max_staleness, DurationMs::from_mins(30));
+    let (id, revision) = alice
+        .change_space_policy(
+            team.space,
+            joined.generation,
+            rtk_sdk::space_management::PolicyChange {
+                policy: Some(lower),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    team.clients[ALICE]
+        .wait_accepted(id, sdk::WAIT)
+        .await
+        .unwrap();
+    team.until("Bob reads the sequenced lowering", async || {
+        bob.managed_policy(team.space).await.unwrap().generation == revision
+    })
+    .await;
+    assert!(
+        bob.managed_policy(team.space)
+            .await
+            .unwrap()
+            .policy
+            .floor
+            .without_separation()
+    );
+    assert!(
+        bob.space_info(team.space)
+            .await
+            .unwrap()
+            .label_text
+            .contains("without controller separation")
+    );
     team.close().await;
 }
 
@@ -2392,4 +2466,74 @@ async fn whoever_shares_no_space_with_the_inviter_for_a_moment_is_not_removed() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn whoever_takes_nobody_of_a_role_is_not_removed_while_the_inviter_holds_it() {
     a_passing_state_is_waited_out(7711, Passing::Role).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answered_invitation_joins_by_bundle_without_a_side_channel() {
+    let _serial = FAILPOINTS.lock().await;
+    let mut team = Team::new(7831, 2).await;
+    team.let_bob_in().await;
+    close_broker_client(team.clients.remove(BOB)).await;
+    assert!(!team.is_in(BOB).await);
+    let alice = &team.members[ALICE].endpoint;
+    let bob = &team.members[BOB].endpoint;
+    let files = alice
+        .export_bundle_with_options(
+            team.space,
+            rtk_types::Seq(0),
+            rtk_proto::MAX_BUNDLE_LEN,
+            1,
+            false,
+        )
+        .await
+        .unwrap();
+    let welcome = &files[0];
+    let report = bob.import_bundle(welcome.clone()).await.unwrap();
+    assert_eq!(report.items[0].outcome, None);
+    assert!(team.is_in(BOB).await);
+    let joined = team.at(BOB).await;
+    assert_eq!(joined.0, team.at(ALICE).await.0);
+    assert_eq!(team.size(BOB).await, 2);
+    assert_eq!(
+        bob.import_bundle(welcome.clone()).await.unwrap().items,
+        report.items
+    );
+    assert_eq!(team.at(BOB).await, joined);
+    team.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bundle_introduces_members_whose_cards_did_not_fit_the_network_welcome() {
+    let _serial = FAILPOINTS.lock().await;
+    let mut team = Team::new(7841, 6).await;
+    let alice = &team.members[ALICE].endpoint;
+    for who in CAROL..team.members.len() {
+        team.invite(ALICE, who).await;
+        team.until("member admitted", async || team.is_in(who).await)
+            .await;
+    }
+    large_cards::grow(&team.world.pki, alice, &team.members[CAROL..]).await;
+    team.invite(ALICE, BOB).await;
+    team.pass(ALICE).await.unwrap();
+    team.pass(BOB).await.unwrap();
+    team.until_alone(ALICE, async || team.size(ALICE).await == 6)
+        .await;
+    team.pass(ALICE).await.unwrap();
+    close_broker_client(team.clients.remove(BOB)).await;
+    let files = alice
+        .export_bundle_with_options(
+            team.space,
+            rtk_types::Seq(0),
+            rtk_proto::MAX_BUNDLE_LEN,
+            1,
+            false,
+        )
+        .await
+        .unwrap();
+    let bob = &team.members[BOB].endpoint;
+    assert!(!team.is_in(BOB).await);
+    let report = bob.import_bundle(files[0].clone()).await.unwrap();
+    assert_eq!(report.items[0].outcome, None);
+    assert_eq!(team.size(BOB).await, 6);
+    team.close().await;
 }

@@ -1964,10 +1964,29 @@ async fn security_questions_about_a_shared_space_are_answered_from_its_state() {
         .await,
         Outcome::NotFound,
     );
+    // Guarantee answers must use the same artifact validation as the evidence API.
+    std::fs::write(f.dirs[0].path().join("evidence-manifest.json"), b"{}").unwrap();
+    reported(
+        a.call::<ops::SecurityAnswer>(&SecurityQuestion::Guarantee {
+            space,
+            guarantee: Some("authenticity".into()),
+        })
+        .await,
+        Outcome::Malformed,
+    );
     a.close().await;
 }
 
 async fn preflight_send(api: &api::Api, space: rtk_types::SpaceId) -> PreflightResult {
+    preflight_mention(api, space, None, true).await
+}
+
+async fn preflight_mention(
+    api: &api::Api,
+    space: rtk_types::SpaceId,
+    mentioned: Option<rtk_types::PrincipalId>,
+    cached_only: bool,
+) -> PreflightResult {
     let reply = api
         .call::<ops::Preflight>(&PreflightRequest {
             action: PreflightAction::Send(MessageSendRequest {
@@ -1978,7 +1997,14 @@ async fn preflight_send(api: &api::Api, space: rtk_types::SpaceId) -> PreflightR
                 reply_to: None,
                 automatic: None,
                 quote: None,
-                mentions: Vec::new(),
+                mentions: mentioned
+                    .into_iter()
+                    .map(|principal| rtk_proto::Mention {
+                        target: rtk_proto::MentionTarget::Principal(principal),
+                        start: 6,
+                        end: 9,
+                    })
+                    .collect(),
                 role_mentions: Vec::new(),
                 refs: Vec::new(),
                 attachments: Vec::new(),
@@ -1988,7 +2014,7 @@ async fn preflight_send(api: &api::Api, space: rtk_types::SpaceId) -> PreflightR
                 burn: None,
                 derivative_policy: None,
             }),
-            cached_only: true,
+            cached_only,
         })
         .await;
     match reply.reply {
@@ -2026,9 +2052,26 @@ async fn a_preflight_answers_from_the_consent_a_member_published() {
         b.call::<ops::ConsentPublish>(&SpaceRequest { space: f.space })
             .await,
     );
-    until(async || predicted().await.outcome != Some(Outcome::Unknown)).await;
-    let after = predicted().await;
-    assert_ne!(after.reached, Prediction::Unknown);
+    // No polling or explicit synchronization by the caller after the other member publishes.
+    let refreshed = preflight_mention(&a, f.space, None, false).await;
+    assert!(!refreshed.cached_only);
+    let after = refreshed
+        .recipients
+        .iter()
+        .find(|r| r.principal == bob)
+        .unwrap();
+    assert_eq!(after.reached, Prediction::Yes);
+    assert_eq!(after.flagged, Prediction::No);
+    let mention = preflight_mention(&a, f.space, Some(bob), true).await;
+    assert_eq!(
+        mention
+            .recipients
+            .iter()
+            .find(|r| r.principal == bob)
+            .unwrap()
+            .flagged,
+        Prediction::Yes
+    );
     // The publisher learns nothing about the other member from its own publication.
     let other = preflight_send(&b, f.space)
         .await
@@ -2192,38 +2235,40 @@ async fn a_signed_withdrawal_is_applied_spread_and_refused_through_the_api() {
         .unwrap()
         .1;
     let locator: rtk_types::CapabilityId = "locator".parse().unwrap();
-    let withdrawal = |key: &rtk_crypto::SigningKey| CapabilityWithdrawRequest {
-        statement: Rce::new(
-            &rtk_proto::Signed::sign(
-                rtk_policy::CapabilityWithdrawal {
-                    capability: locator.clone(),
-                    withdrawn_at: f.members[0].endpoint().now(),
-                    reason: "found broken".into(),
-                },
-                key,
+    let withdrawal = |key: &rtk_crypto::SigningKey, capability: &rtk_types::CapabilityId| {
+        CapabilityWithdrawRequest {
+            statement: Rce::new(
+                &rtk_proto::Signed::sign(
+                    rtk_policy::CapabilityWithdrawal {
+                        capability: capability.clone(),
+                        withdrawn_at: f.members[0].endpoint().now(),
+                        reason: "found broken".into(),
+                    },
+                    key,
+                )
+                .unwrap(),
             )
             .unwrap(),
-        )
-        .unwrap(),
+        }
     };
     let stranger = rtk_crypto::SigningKey::generate(
         &mut rtk_crypto::SeededRng::from_u64(8801),
         rtk_crypto::KeyClass::ReleaseSigner,
     );
     reported(
-        a.call::<ops::CapabilityWithdraw>(&withdrawal(&stranger))
+        a.call::<ops::CapabilityWithdraw>(&withdrawal(&stranger, &locator))
             .await,
         Outcome::PolicyDenied,
     );
     let applied = api::completed(
-        a.call::<ops::CapabilityWithdraw>(&withdrawal(release))
+        a.call::<ops::CapabilityWithdraw>(&withdrawal(release, &locator))
             .await,
     );
     assert_eq!(applied.capability, locator);
     assert!(applied.newly_withdrawn);
     assert!(
         !api::completed(
-            a.call::<ops::CapabilityWithdraw>(&withdrawal(release))
+            a.call::<ops::CapabilityWithdraw>(&withdrawal(release, &locator))
                 .await
         )
         .newly_withdrawn
@@ -2260,6 +2305,27 @@ async fn a_signed_withdrawal_is_applied_spread_and_refused_through_the_api() {
         )
     })
     .await;
+    let mut create = requiring;
+    create.required_capabilities.clear();
+    let team = create.template.clone();
+    api::completed(
+        a.call::<ops::CapabilityWithdraw>(&withdrawal(release, &team))
+            .await,
+    );
+    let before = f.members[0].endpoint().spaces().await.unwrap();
+    let refused = Outcome::CapabilityWithdrawn { id: team };
+    reported(a.call::<ops::SpaceCreate>(&create).await, refused.clone());
+    let apply = TemplateApplyRequest { create };
+    reported(a.call::<ops::TemplateApply>(&apply).await, refused.clone());
+    reported(
+        a.call::<ops::Preflight>(&PreflightRequest {
+            action: PreflightAction::Template(apply),
+            cached_only: true,
+        })
+        .await,
+        refused,
+    );
+    assert_eq!(f.members[0].endpoint().spaces().await.unwrap(), before);
     a.close().await;
     b.close().await;
     f.close().await;
@@ -2518,9 +2584,12 @@ async fn a_role_changes_the_wakes_the_sequencer_grants() {
                 .is_some()
         })
         .await;
-        f.members[0].endpoint().dispatch(sent).await.unwrap().level
+        (
+            f.members[0].endpoint().dispatch(sent).await.unwrap().level,
+            sent,
+        )
     };
-    assert_eq!(wakes_alice().await, WakeLevel::Normal);
+    assert_eq!(wakes_alice().await.0, WakeLevel::Normal);
     let on_call =
         |generation, constraints: Vec<rtk_policy::Constraint>, rights: &[&str]| RoleWriteRequest {
             role: "on-call".into(),
@@ -2553,7 +2622,8 @@ async fn a_role_changes_the_wakes_the_sequencer_grants() {
     );
     applied(1).await;
     // The daemon that wrote the role tells the sequencer before it answers.
-    assert_eq!(wakes_alice().await, WakeLevel::Urgent);
+    let (level, urgent) = wakes_alice().await;
+    assert_eq!(level, WakeLevel::Urgent);
     let capped = vec![rtk_policy::Constraint::WakeCeiling(WakeLevel::Normal)];
     reported(
         a.call::<ops::RoleEdit>(&on_call(1, capped.clone(), &["wake:urgent"]))
@@ -2563,20 +2633,34 @@ async fn a_role_changes_the_wakes_the_sequencer_grants() {
     applied(2).await;
     let shown = api::completed(b.call::<ops::RoleGet>(&read).await);
     assert_eq!(shown.constraints, capped);
-    assert_eq!(wakes_alice().await, WakeLevel::Normal);
+    assert_eq!(wakes_alice().await.0, WakeLevel::Normal);
     reported(
         a.call::<ops::RoleEdit>(&on_call(2, vec![], &["wake:urgent"]))
             .await,
         Outcome::DurablyQueued,
     );
     applied(3).await;
-    assert_eq!(wakes_alice().await, WakeLevel::Urgent);
+    assert_eq!(wakes_alice().await.0, WakeLevel::Urgent);
     reported(
         a.call::<ops::RoleEdit>(&on_call(3, vec![], &[])).await,
         Outcome::DurablyQueued,
     );
     applied(4).await;
-    assert_eq!(wakes_alice().await, WakeLevel::Normal);
+    assert_eq!(wakes_alice().await.0, WakeLevel::Normal);
+    // Both ends explain the original wake after three further edits.
+    for api in [&a, &b] {
+        let trace = api::completed(
+            api.call::<ops::Explain>(&ExplainRequest {
+                target: ExplainTarget::Wake(urgent),
+                diagram: false,
+            })
+            .await,
+        );
+        assert_eq!(trace.role_version, Some(Generation(1)));
+        let roles = &trace.detail.unwrap()["sender_roles"];
+        assert_eq!(roles[0]["name"], "on-call");
+        assert!(!roles[0]["binding_seq"].is_null());
+    }
     a.close().await;
     b.close().await;
     f.close().await;

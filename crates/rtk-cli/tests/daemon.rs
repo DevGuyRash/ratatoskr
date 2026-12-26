@@ -146,7 +146,7 @@ async fn directory_search_validates_before_the_first_direct_fetch() {
         let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(output.status.code(), Some(code), "{response}");
         assert_eq!(response["operation"], "directory.search");
-        assert_eq!(response["schema"], "cli.json.directory.search/3");
+        assert_eq!(response["schema"], "cli.json.directory.search/4");
         assert_eq!(
             String::from_utf8_lossy(&output.stderr)
                 .matches("The host sees the fetch IP.")
@@ -577,4 +577,191 @@ async fn owned_inbox_uses_a_bounded_first_page_and_stops_cleanly() {
         serde_json::from_slice::<serde_json::Value>(&bad.stdout).unwrap()["reply"]["outcome"],
         "malformed"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ask_and_follow_a_held_request_through_the_cli() {
+    use rtk_api::dto::*;
+    use rtk_types::{DurationMs, RequestId, WakeLevel};
+    use support::{Daemon, completed};
+    let mut daemon = Daemon::start().await;
+    let up = daemon.up().await;
+    let space = up.solo.space;
+    let threads = completed(
+        daemon
+            .call::<ops::ThreadList>(&support::page(Some(space), 10))
+            .await,
+    );
+    let target = RequestRef {
+        space,
+        request: RequestId::from_bytes([102; 16]),
+    };
+    completed(
+        daemon
+            .call::<ops::RequestSubmit>(&RequestSubmitRequest {
+                independently_reproducible_evidence: false,
+                space,
+                thread: threads.items[0].thread,
+                request: target.request,
+                operation: "send".into(),
+                args: serde_json::json!({"text":"ask first"}),
+                capability_ref: None,
+                parent_request: None,
+                deadline: rtk_env::Clock::now(&rtk_env::SystemClock)
+                    .saturating_add(DurationMs::from_mins(5)),
+                wake: WakeLevel::None,
+                targets: vec![],
+                idempotency_key: RequestId::from_bytes([103; 16]),
+            })
+            .await,
+    );
+    let cli = async |verb: &str, args: serde_json::Value| {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk"))
+            .env_clear()
+            .envs(rtkd_core::process::child_environment())
+            .env("RTK_API_TOKEN", daemon.authorization.as_str())
+            .args(["--json", "--state-dir"])
+            .arg(daemon.state.path())
+            .args(["approval", verb, "--args", &args.to_string()])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if matches!(
+                daemon.call::<ops::ApprovalStatus>(&target).await.reply,
+                Reply::Completed { .. }
+            ) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let before = cli("status", serde_json::json!(target)).await;
+        let ask = &before["reply"]["result"]["ask"];
+        assert_eq!(
+            ask["audience"]["thread-subscribers"],
+            serde_json::json!([up.principal]),
+            "{before}"
+        );
+        let queued = cli("ask", ask.clone()).await;
+        assert_eq!(queued["reply"]["outcome"], "durably-queued", "{queued}");
+        loop {
+            let status = daemon.call::<ops::ApprovalStatus>(&target).await;
+            if !completed(status).questions.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let after = cli("status", serde_json::json!(target)).await;
+        let result = &after["reply"]["result"];
+        assert_eq!(result["questions"].as_array().unwrap().len(), 1);
+        assert_eq!(result["answers"], serde_json::json!([]));
+    })
+    .await
+    .unwrap();
+    daemon.stop();
+}
+
+/// PRD §15.4. Observe the real local API, endpoint transaction and child broker.
+/// The number of register resolutions comes from calls made here, including misses.
+#[cfg(feature = "rehearse")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_and_child_broker_decisions_replay_without_sealed_register_data() {
+    use rtk_api::dto::{RegisterInput, StateReadRequest, StateWriteRequest, ValueView};
+    use rtk_harness::{secrets::Canary, trace::check_runtime_trace};
+    let mut daemon = support::Daemon::start_traced().await;
+    let space = daemon.up().await.solo.space;
+    let name = "sealed register identifier";
+    let marker = "sealed register payload";
+    support::outcome(
+        daemon
+            .call::<ops::StateWrite>(&StateWriteRequest {
+                space,
+                write: RegisterInput {
+                    register: name.into(),
+                    value: marker.into(),
+                    if_seq: None,
+                },
+            })
+            .await,
+        rtk_types::Outcome::DurablyQueued,
+    );
+    let read = StateReadRequest {
+        space,
+        register: name.into(),
+        after: None,
+        limit: 1,
+    };
+    let mut reads = 0;
+    let result = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            reads += 1;
+            match daemon.call::<ops::StateRead>(&read).await.reply {
+                Reply::Completed { result } => break result,
+                Reply::Reported {
+                    outcome: rtk_types::Outcome::NotFound,
+                    ..
+                } => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                other => panic!("unexpected state read: {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result.value, ValueView::Unvalidated { value } if value == marker));
+    daemon.stop();
+    for (path, machine, count) in [
+        ("endpoint-decisions.jsonl", "runtime.register", reads),
+        ("broker/broker-decisions.jsonl", "runtime.sequence", 1),
+    ] {
+        let records = rtk_env::read_json_lines(daemon.state.path().join(path)).unwrap();
+        for private in [name, marker] {
+            let canary = Canary::from_bytes(private.as_bytes().to_vec()).unwrap();
+            for record in &records {
+                canary.scan(&record.input).unwrap();
+                canary.scan(&record.decision).unwrap();
+            }
+        }
+        let mut observed: Vec<_> = records
+            .into_iter()
+            .filter(|r| r.machine == machine)
+            .collect();
+        let expected = vec![machine; count];
+        check_runtime_trace(&observed, &expected).unwrap();
+        observed.last_mut().unwrap().decision.clear();
+        assert!(matches!(
+            check_runtime_trace(&observed, &expected),
+            Err(rtk_harness::Error::Trace {
+                kind: rtk_harness::TraceFailure::Decision,
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
+fn local_commands_have_no_api_argument_schema() {
+    for args in [
+        &["completion", "bash"][..],
+        &["connect", "connection.json"],
+        &["operator", "show", "monitoring"],
+        &["ext", "provision", "--template", "error-watcher"],
+        &["daemon", "run"],
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_rtk"))
+            .env_clear()
+            .envs(rtkd_core::process::child_environment())
+            .args(args)
+            .arg("--schema")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("no API argument schema"));
+    }
 }

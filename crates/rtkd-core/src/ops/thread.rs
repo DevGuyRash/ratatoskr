@@ -10,7 +10,15 @@ pub(super) async fn dispatch(
         (OperationId::ThreadCreate, Request::ThreadCreate(input)) => {
             let thread = endpoint
                 .endpoint()
-                .create_retained_thread(input.space, input.title.clone(), input.retention)
+                .create_thread_with_policy(
+                    input.space,
+                    input.title.clone(),
+                    input.retention,
+                    input.default_burn.map(|burn| rtk_proto::HeaderBurnClass {
+                        triggers: rtk_types::BurnClass::new(burn.triggers),
+                        hide_until_floor: burn.hide_until_floor,
+                    }),
+                )
                 .await
                 .map_err(domain)?;
             context

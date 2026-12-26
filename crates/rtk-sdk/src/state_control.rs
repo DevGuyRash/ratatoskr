@@ -38,6 +38,8 @@ pub(crate) fn require_room(ctx: &Ctx<'_>, space: rtk_types::SpaceId) -> Result<(
 }
 
 /// Whether `name` is a control whose effect is part of the state members agree on.
+/// Additions or changed effects require a new space.controls identifier (§23.4,
+/// docs/ARCHITECTURE.md §4.1). Declare new names as constants ending in CONTROL.
 fn is_named(name: &str) -> bool {
     [
         crate::newcomer::ANCHOR_CONTROL,
@@ -300,7 +302,13 @@ pub(crate) fn apply(
             Effect::Bounded
         }
         crate::space_management::CONTROL => {
-            crate::space_management::apply(ctx, space, &author, bytes)?;
+            crate::space_management::apply(
+                ctx,
+                space,
+                &author,
+                bytes,
+                header.statement.claimed_state_change,
+            )?;
             Effect::Bounded
         }
         crate::join_link::CREATED_CONTROL => {

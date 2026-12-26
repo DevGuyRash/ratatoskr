@@ -68,6 +68,15 @@ async fn pair_and(more: usize) -> (Pair, Vec<(Daemon, PrincipalId)>) {
 /// `introduced` they know each other by the broker's own log alone, which `rtk connect` gives a
 /// person as well and whoever posts into a link's box needs.
 async fn paired(calls: &str, more: usize, introduced: bool) -> (Pair, Vec<(Daemon, PrincipalId)>) {
+    transport_pair(calls, more, introduced, None).await
+}
+
+async fn transport_pair(
+    calls: &str,
+    more: usize,
+    introduced: bool,
+    faults: Option<&str>,
+) -> (Pair, Vec<(Daemon, PrincipalId)>) {
     let media = support::binary("rtk-calls", "rtk-calls-media").await;
     support::binary("rtk-calls", "rtk-forwarder").await;
     let env = Env::new(Backend::Sqlite).await.unwrap();
@@ -76,7 +85,9 @@ async fn paired(calls: &str, more: usize, introduced: bool) -> (Pair, Vec<(Daemo
         media.parent().unwrap()
     );
     let configs = vec![config.as_str(); 2 + more];
-    let (mut daemons, broker, remote) = if introduced {
+    let (mut daemons, broker, remote) = if let Some(faults) = faults {
+        provisioned::restricted_team(&env, &configs, faults).await
+    } else if introduced {
         provisioned::team(&env, &configs).await
     } else {
         provisioned::strangers(&env, &configs).await
@@ -99,6 +110,7 @@ async fn paired(calls: &str, more: usize, introduced: bool) -> (Pair, Vec<(Daemo
         confidentiality: Confidentiality::Sealed,
         discoverability: Discoverability::Unlisted,
         required_capabilities: vec!["call.sframe".parse().unwrap()],
+        required_proven: Vec::new(),
         retention: None,
         policy: Some(policy),
         profile: CryptoProfile::Standard,
@@ -570,6 +582,7 @@ async fn content_waits_for_a_recent_verification_and_leaves_with_it() {
         discoverability: None,
         retention: None,
         required_capabilities: None,
+        required_proven: Vec::new(),
         policy: None,
         profile: None,
         history_policy: None,
@@ -580,6 +593,28 @@ async fn content_waits_for_a_recent_verification_and_leaves_with_it() {
         goes_public: false,
         register_writers: None,
     };
+    let other = pair.view(&pair.bob).await;
+    assert!(
+        other
+            .label_text
+            .contains("its own claim of capability support")
+    );
+    assert!(
+        other
+            .required_capabilities
+            .iter()
+            .any(|id| id.as_str() == "call.sframe")
+    );
+    let mut strict = update.clone();
+    strict.required_proven.push("call.sframe".parse().unwrap());
+    let response = pair.alice.call::<ops::SpaceUpdate>(&strict).await;
+    assert!(matches!(response.reply, Reply::Reported {
+        outcome: Outcome::UnsupportedRequirement { id }, ..
+    } if id.as_str() == "call.sframe"));
+    assert_eq!(
+        pair.view(&pair.alice).await.policy_generation,
+        update.if_generation
+    );
     completed(pair.alice.call::<ops::SpaceUpdate>(&update).await);
     // The daemons compare by themselves, and what waited for that leaves.
     pair.alice_says("while bob answers", 1).await;
@@ -604,6 +639,103 @@ async fn content_waits_for_a_recent_verification_and_leaves_with_it() {
     pair.bob.restart().await;
     up(&pair.bob, &pair.remote).await;
     pair.bob_reads("while bob is away").await;
+}
+
+/// A member admitted without history can still find and close a standing disclosure (§13.8).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_administrator_ends_a_link_from_the_room_indicator() {
+    let pair = pair().await;
+    let space = pair.space;
+    let expiry =
+        rtk_env::Clock::now(&rtk_env::SystemClock).saturating_add(DurationMs::from_hours(2));
+    let created = completed(
+        pair.alice
+            .call::<ops::LinkCreate>(&LinkCreateRequest {
+                passphrase_transfer: None,
+                uses: Some(3),
+                shortener: None,
+                space,
+                level: rtk_types::LinkLevel::L1,
+                verb: rtk_policy::LinkVerb::Post,
+                mode: rtk_policy::RetrievalMode::Repeatable,
+                messages: vec![],
+                expiry,
+                rights: vec![],
+                gateway: None,
+                approval: None,
+                gateway_endpoint: None,
+                secret_intake: None,
+                join: None,
+                enroll: None,
+            })
+            .await,
+    );
+    let link = created.link;
+    pair.bob_joins().await;
+    let indicator = completed(
+        pair.bob
+            .call::<ops::SpaceInventory>(&SpaceRequest { space })
+            .await,
+    )
+    .exported_objects;
+    assert!(indicator.contains("1 live sealed link"));
+    assert!(indicator.contains(&link.to_string()));
+    assert!(indicator.contains(&expiry.rfc3339()));
+    let view = completed(pair.bob.call::<ops::LinkGet>(&LinkRequest { link }).await);
+    assert!(view.credential_transfer.is_none());
+    assert!(!view.public_url.contains('#'));
+
+    let principal = pair.people[1].0;
+    let role = RoleWriteRequest {
+        space,
+        role: "administrators".into(),
+        if_generation: rtk_types::Generation(0),
+        rights: vec![rtk_policy::Right::new("space:admin").unwrap()],
+        constraints: vec![],
+        holders: vec![principal],
+        parents: vec![],
+        expires: None,
+        reason: "manage outstanding links".into(),
+        stop: vec![],
+    };
+    let response = pair.alice.call::<ops::RoleCreate>(&role).await;
+    assert!(matches!(
+        response.reply,
+        Reply::Reported {
+            outcome: Outcome::DurablyQueued,
+            ..
+        }
+    ));
+    until("the new member administers the space", || async {
+        let request = AuthorityRequest {
+            space,
+            principal,
+            operation: None,
+            thread: None,
+        };
+        completed(pair.bob.call::<ops::AuthorityGet>(&request).await)
+            .rights
+            .iter()
+            .any(|r| r.as_str() == "space:admin")
+    })
+    .await;
+    completed(
+        pair.bob
+            .call::<ops::LinkRevoke>(&LinkRevokeRequest {
+                link,
+                remove_guests: false,
+            })
+            .await,
+    );
+    assert!(completed(pair.alice.call::<ops::LinkGet>(&LinkRequest { link }).await).revoked);
+    let after = completed(
+        pair.bob
+            .call::<ops::SpaceInventory>(&SpaceRequest { space })
+            .await,
+    )
+    .exported_objects;
+    assert!(!after.contains(&link.to_string()));
+    assert!(!after.contains("unverified"));
 }
 
 /// A secret drop box in the pair's space for `creator`, by its URL.
@@ -667,7 +799,7 @@ fn deposited(daemon: &Daemon) -> Vec<rtk_types::SecretHandleId> {
     records
         .filter_map(|record| {
             let path = record.unwrap().path();
-            path.file_stem()?.to_str()?.parse().ok()
+            rtk_types::SecretHandleId::from_bare_str(path.file_stem()?.to_str()?).ok()
         })
         .collect()
 }
@@ -920,4 +1052,333 @@ async fn a_daemon_off_overnight_goes_on_and_an_older_copy_of_it_is_readmitted() 
     // His fresh leaf opens nothing from before it: had he passed for a device that was merely off,
     // he would have read this.
     assert!(!pair.has(&pair.bob, "written in night 2").await);
+}
+
+/// PRD §5. Same provision, join and two-way conversation with each live binding
+/// as the only one the broker will serve.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn daemons_deliver_over_wss_long_poll_and_events() {
+    for faults in [
+        "broker.block_hello=error",
+        "broker.block_upgrade=error",
+        "broker.block_upgrade=error,broker.block_poll=error",
+    ] {
+        let (pair, _) = transport_pair("", 0, true, Some(faults)).await;
+        pair.bob_joins().await;
+        assert_eq!(
+            pair.alice_says("a question", 71).await,
+            Outcome::DurablyQueued
+        );
+        pair.bob_reads("a question").await;
+        assert_eq!(
+            pair.says(&pair.bob, "an answer", 72).await,
+            Outcome::DurablyQueued
+        );
+        pair.reads(&pair.alice, "an answer").await;
+    }
+}
+
+fn scan_symbol(image: &std::path::Path) -> Vec<u8> {
+    let scan = std::process::Command::new("zbarimg")
+        .args(["--quiet", "--raw"])
+        .arg(image)
+        .output()
+        .expect("QR integration test requires zbarimg (zbar-tools)");
+    assert!(scan.status.success(), "{scan:?}");
+    scan.stdout
+}
+
+/// Rasterize every terminal symbol for the same independent reader as the SVGs.
+fn scan_terminal(output: &str, directory: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut lines = output.lines().peekable();
+    let mut paths = Vec::new();
+    while let Some(name) = lines.next() {
+        let mut rows = Vec::new();
+        while let Some(line) = lines.next_if(|line| line.starts_with("\x1b[30;107m")) {
+            rows.push(
+                line.strip_prefix("\x1b[30;107m")
+                    .unwrap()
+                    .strip_suffix("\x1b[0m")
+                    .unwrap(),
+            );
+        }
+        assert!(!rows.is_empty(), "{output}");
+        let width = rows[0].chars().count() * 6;
+        let mut pixels = format!("P5\n{width} {}\n255\n", rows.len() * 12).into_bytes();
+        for row in rows {
+            for half in ['▀', '▄'] {
+                let line: Vec<u8> = row
+                    .chars()
+                    .flat_map(|c| [if c == '█' || c == half { 0 } else { 255 }; 6])
+                    .collect();
+                assert_eq!(line.len(), width);
+                pixels.extend(line.repeat(6));
+            }
+        }
+        let image = directory.join("terminal.pgm");
+        std::fs::write(&image, pixels).unwrap();
+        let scan = scan_symbol(&image);
+        let payload = scan.trim_ascii_end().strip_prefix(b"RTK1:").unwrap();
+        let part = data_encoding::BASE64URL_NOPAD.decode(payload).unwrap();
+        let decoded = rtk_proto::QrPart::decode(&part).unwrap();
+        let sequence = name
+            .strip_prefix("sequence-")
+            .unwrap()
+            .split_once("-part-")
+            .unwrap()
+            .0
+            .parse::<usize>()
+            .unwrap();
+        assert_eq!(
+            name,
+            format!(
+                "sequence-{sequence:06}-part-{:03}-of-{:03}",
+                decoded.index() + 1,
+                decoded.total()
+            )
+        );
+        let path = directory.join(format!("{name}.txt"));
+        std::fs::write(&path, scan).unwrap();
+        paths.push(path);
+    }
+    paths
+}
+
+async fn receive_export(
+    bob: &Daemon,
+    requests: &[RequestSubmitRequest],
+    paths: &[std::path::PathBuf],
+    sequences: usize,
+) {
+    let state = tempfile::tempdir().unwrap();
+    copy_state(bob.state.path(), state.path());
+    let receiver = Daemon::resume(state).await;
+    let reference = |input: &RequestSubmitRequest| RequestRef {
+        space: input.space,
+        request: input.request,
+    };
+    for input in requests {
+        assert!(matches!(
+            receiver
+                .call::<ops::RequestGet>(&reference(input))
+                .await
+                .reply,
+            Reply::Reported {
+                outcome: Outcome::NotFound,
+                ..
+            }
+        ));
+    }
+    let mut consumed = 0;
+    // Expand one documented filename pattern per invocation.
+    for number in 1..=sequences.max(1) {
+        let prefix = format!("sequence-{number:06}-part-");
+        let mut import = vec!["bundle", "import", "--file"];
+        import.extend(
+            paths
+                .iter()
+                .filter(|p| {
+                    sequences == 0
+                        || p.file_name()
+                            .unwrap()
+                            .to_str()
+                            .unwrap()
+                            .starts_with(&prefix)
+                })
+                .map(|p| p.to_str().unwrap()),
+        );
+        consumed += import.len() - 3;
+        assert!((1..=256).contains(&(import.len() - 3)));
+        let (code, reply) = receiver.cli(&import, None).await;
+        assert!(code.success(), "{reply}");
+        let result: BundleResult = completed(serde_json::from_value(reply).unwrap());
+        assert_eq!(result.rejected, 0, "{result:?}");
+        assert!(
+            result.accepted + result.history > 0,
+            "the submitted request must travel"
+        );
+        let (code, reply) = receiver.cli(&import, None).await;
+        assert!(code.success(), "{reply}");
+        let replay: BundleResult = completed(serde_json::from_value(reply).unwrap());
+        assert_eq!(result, replay);
+    }
+
+    assert_eq!(consumed, paths.len());
+    for input in requests {
+        let detail = completed(receiver.call::<ops::RequestGet>(&reference(input)).await);
+        assert_eq!(detail.status.request, input.request);
+        let Some(ReadableMessage::Readable { message }) = detail.request else {
+            panic!("missing request body")
+        };
+        let Some(MessageContent::Request {
+            request,
+            operation,
+            arguments,
+            ..
+        }) = message.content
+        else {
+            panic!("wrong message kind")
+        };
+        assert_eq!(request, Some(input.request));
+        assert_eq!(operation, input.operation);
+        match arguments {
+            ValueView::Typed { value, .. } | ValueView::Unvalidated { value } => {
+                assert_eq!(value, input.args)
+            }
+            ValueView::Opaque { .. } => panic!("unreadable arguments"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cli_bundle_export_and_import_preserve_files_and_replay_progress() {
+    use std::os::unix::fs::PermissionsExt;
+    support::binary("rtk-cli", "rtk").await;
+    let (mut pair, _) = paired("\n[operational]\nbundle-max-items=1\n", 0, true).await;
+    pair.bob_joins().await;
+    pair.alice_says("before export", 190).await;
+    pair.bob_reads("before export").await;
+    let after = pair
+        .message(&pair.bob, "before export")
+        .await
+        .unwrap()
+        .seq
+        .0
+        .to_string();
+    drop(pair.bob.process.take());
+    let daemon = &pair.alice;
+    let threads = completed(
+        daemon
+            .call::<ops::ThreadList>(&PageRequest {
+                space: Some(pair.space),
+                ..Default::default()
+            })
+            .await,
+    );
+    let mut requests = Vec::new();
+    for tag in [193u8, 195] {
+        let input = RequestSubmitRequest {
+            independently_reproducible_evidence: false,
+            space: pair.space,
+            thread: threads.items[0].thread,
+            request: RequestId::from_bytes([tag; 16]),
+            operation: "send".into(),
+            args: serde_json::json!({"text":format!("work {tag}")}),
+            capability_ref: None,
+            parent_request: None,
+            deadline: rtk_env::Clock::now(&rtk_env::SystemClock)
+                .saturating_add(DurationMs::from_mins(10)),
+            wake: rtk_types::WakeLevel::None,
+            targets: vec![],
+            idempotency_key: RequestId::from_bytes([tag + 1; 16]),
+        };
+        completed(daemon.call::<ops::RequestSubmit>(&input).await);
+        requests.push(input);
+    }
+    // Neither scanned export nor the binary files can be helped by live delivery.
+    drop(pair._broker);
+    let root = tempfile::tempdir().unwrap();
+    let space = pair.space.to_string();
+    for qr in [false, true] {
+        let dir = root.path().join(if qr { "qr" } else { "files" });
+        let mut args = vec![
+            "bundle",
+            "export",
+            "--space",
+            &space,
+            "--after",
+            &after,
+            "--output-dir",
+            dir.to_str().unwrap(),
+        ];
+        if qr {
+            args.push("--qr");
+        }
+        let (code, result) = daemon.cli(&args, None).await;
+        assert!(code.success(), "{result}");
+        let transfers: Vec<CompletedTransfer> = completed(serde_json::from_value(result).unwrap());
+        assert!(!transfers.is_empty());
+        let mut paths: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "rtk"))
+            .collect();
+        paths.sort();
+        assert_eq!(paths.len(), transfers.len());
+        let mut sequences = Vec::new();
+        for (index, (path, t)) in paths.iter().zip(&transfers).enumerate() {
+            let metadata = std::fs::metadata(path).unwrap();
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+            assert_eq!(metadata.len(), t.size);
+            if qr {
+                let part = rtk_proto::QrPart::decode(&std::fs::read(path).unwrap()).unwrap();
+                if sequences.last() != Some(&part.sequence()) {
+                    sequences.push(part.sequence());
+                    assert_eq!(part.index(), 0);
+                }
+                assert_eq!(
+                    path,
+                    &dir.join(format!(
+                        "sequence-{:06}-part-{:03}-of-{:03}.rtk",
+                        sequences.len(),
+                        part.index() + 1,
+                        part.total()
+                    ))
+                );
+            } else {
+                assert_eq!(path, &dir.join(format!("{:06}.rtk", index + 1)));
+            }
+        }
+        let original = std::fs::read(&paths[0]).unwrap();
+        assert!(!original.windows(4).any(|w| w == b"work"));
+        assert!(!daemon.cli(&args, None).await.0.success());
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), original);
+        if qr {
+            let (code, printed) = daemon
+                .cli_human(&[
+                    "bundle", "export", "--space", &space, "--after", &after, "--qr",
+                ])
+                .await;
+            assert!(code.success(), "{printed}");
+            assert_eq!(sequences.len(), 2, "the export must split");
+            assert!(printed.starts_with("sequence-000001-part-001-of-"));
+            assert!(
+                printed
+                    .lines()
+                    .any(|line| line.starts_with("sequence-000002-part-001-of-"))
+            );
+            let terminal = scan_terminal(&printed, root.path());
+            receive_export(&pair.bob, &requests, &terminal, 2).await;
+        }
+        let paths = if qr {
+            paths
+                .into_iter()
+                .map(|path| {
+                    let svg = path.with_extension("svg");
+                    assert_eq!(
+                        std::fs::metadata(&svg).unwrap().permissions().mode() & 0o777,
+                        0o600
+                    );
+                    let png = path.with_extension("png");
+                    let converted = std::process::Command::new("rsvg-convert")
+                        .arg("--output")
+                        .arg(&png)
+                        .arg(&svg)
+                        .output()
+                        .expect("QR integration test requires rsvg-convert (librsvg2-bin)");
+                    assert!(converted.status.success(), "{converted:?}");
+                    let scan = scan_symbol(&png);
+                    let raw = std::fs::read(&path).unwrap();
+                    let expected = format!("RTK1:{}", data_encoding::BASE64URL_NOPAD.encode(&raw));
+                    assert_eq!(scan.trim_ascii_end(), expected.as_bytes());
+                    let text = path.with_extension("txt");
+                    std::fs::write(&text, scan).unwrap();
+                    text
+                })
+                .collect::<Vec<_>>()
+        } else {
+            paths
+        };
+        receive_export(&pair.bob, &requests, &paths, sequences.len()).await;
+    }
 }

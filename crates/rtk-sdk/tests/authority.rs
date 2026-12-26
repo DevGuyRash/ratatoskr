@@ -72,8 +72,8 @@ async fn token(alice: &Member, space: SpaceId, op: &str) -> CapabilityRef {
         .unwrap()
 }
 
-/// Alice sends a typed `op` request under `capability`; returns it once Bob holds it.
-async fn request(
+/// Alice's end of a typed request, also when Bob is offline.
+async fn send_request(
     s: &Setup,
     op: &str,
     capability: CapabilityRef,
@@ -109,6 +109,16 @@ async fn request(
         .unwrap();
     s.a.wait_accepted(id, WAIT).await.unwrap();
     let message = s.alice.endpoint.sent_ref(id).await.unwrap();
+    (request, message)
+}
+
+async fn request(
+    s: &Setup,
+    op: &str,
+    capability: CapabilityRef,
+    args: Vec<u8>,
+) -> (RequestId, MessageRef) {
+    let (request, message) = send_request(s, op, capability, args).await;
     eventually(&s.bob.endpoint, || async {
         s.bob.endpoint.inbox_entry(message).await.unwrap().is_some()
     })
@@ -1153,4 +1163,64 @@ async fn a_grant_revocation_storage_failure_rolls_back_and_the_same_item_can_ret
         matches!(visible.payload, rtk_proto::Payload::Text(ref text) if text.text == "after retried revocation")
     );
     a.close().await;
+}
+
+/// A device's home feed may be late, including after the combined query
+/// was refused because it is no longer a member of another space.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_revocations_hold_a_request_until_the_feed_or_its_deadline() {
+    for expire in [false, true] {
+        let away = DurationMs::from_mins(10);
+        let clock = ManualClock::new(SystemClock.now().checked_sub(away).unwrap());
+        let mut s = setup(Arc::new(clock.clone()), 3971 + u64::from(expire) * 2).await;
+        let capability = token(&s.alice, s.space, CHARGE_E2).await;
+        s.b.close().await;
+        clock.advance(away);
+        s.alice.endpoint.apply_feeds(s.pki.feeds(2)).await.unwrap();
+        let ep = &s.bob.endpoint;
+        s.b = BrokerClient::start_bootstrap(ep.clone(), s.broker.connector());
+        s.b.connected(WAIT).await.unwrap();
+        let args = rtk_codec::to_vec(&5u32).unwrap();
+        let (_, message) = send_request(&s, CHARGE_E2, capability, args.clone()).await;
+        let after = ep.space_position(s.space).await.unwrap().cursor;
+        // A completed page is a barrier after the request was delivered.
+        let end: rtk_proto::CursorEnd =
+            s.b.request(
+                &rtk_proto::CursorRead {
+                    space: s.space,
+                    after,
+                    max: 256,
+                },
+                WAIT,
+            )
+            .await
+            .unwrap();
+        assert!(end.through >= message.seq);
+        assert!(ep.space_position(s.space).await.unwrap().cursor < message.seq);
+        assert!(ep.refusal(message).await.unwrap().is_none());
+        assert!(ep.inbox_entry(message).await.unwrap().is_none());
+        if expire {
+            clock.advance(DurationMs::from_hours(1));
+            eventually(ep, || async {
+                ep.refusal(message).await.unwrap().is_some()
+            })
+            .await;
+            assert_eq!(
+                ep.refusal(message).await.unwrap().unwrap().outcome,
+                Outcome::TimedOut
+            );
+        } else {
+            ep.apply_feeds(s.pki.feeds(2)).await.unwrap();
+            assert!(ep.inbox_entry(message).await.unwrap().is_some());
+            ep.authorize_tool(message, CHARGE_E2.into(), args)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            ep.space_position(s.space).await.unwrap().cursor,
+            message.seq
+        );
+        s.a.close().await;
+        s.b.close().await;
+    }
 }

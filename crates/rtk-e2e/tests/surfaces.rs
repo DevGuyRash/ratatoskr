@@ -285,10 +285,8 @@ async fn anchor_falsely(state: PathBuf, broker: &str, space: SpaceId) {
     let endpoint = runtime.endpoint();
     let roles = endpoint.managed_policy(space).await.unwrap().roles;
     let forged = roles.values().next().expect("a role").clone();
-    let lie = rtk_sdk::FalseState {
-        roles: [("forged".to_owned(), forged)].into(),
-        ..Default::default()
-    };
+    let mut lie = rtk_sdk::FalseState::default();
+    lie.roles.insert("forged".to_owned(), forged);
     endpoint.falsify_state(space, lie).await.unwrap();
     let body = endpoint.false_anchor(space).await.unwrap();
     let thread = endpoint.space_info(space).await.unwrap().main_thread;
@@ -494,6 +492,61 @@ async fn people_confirm_growth_report_abuse_and_leave_a_contradicted_space() {
         assert_eq!(item["content"]["text"], text);
     }
 
+    // An acknowledgment can be the last one. No receipt leaves before the choice.
+    let sent = mallory.daemon.reply(&["send"], json!({
+        "space":space, "text":"vanishing insult",
+        "idempotency_key":rtk_types::RequestId::from_bytes([218;16]),
+        "retention":rtk_types::RetentionClass::new(rtk_types::DurationMs::ZERO, Some(rtk_types::DurationMs::from_days(1))),
+        "burn":{"triggers":["after-ack"]}
+    })).await;
+    assert!(
+        sent["status"] == "completed" || sent["outcome"] == "durably-queued",
+        "{sent}"
+    );
+    let fleeting = alice.hears(space, "vanishing insult").await;
+    bob.hears(space, "vanishing insult").await;
+    bob.queued(
+        &["ack"],
+        json!({"message":fleeting, "preserve_for_report":false}),
+    )
+    .await;
+    let (outcome, _, reason) = alice.told(&["ack"], json!({"message":fleeting})).await;
+    assert_eq!(outcome, Outcome::Malformed);
+    assert!(reason.contains("preserve_for_report"), "{reason}");
+    alice
+        .done(&["message", "read"], json!({"message":fleeting}))
+        .await;
+    alice
+        .queued(
+            &["ack"],
+            json!({"message":fleeting, "preserve_for_report":true}),
+        )
+        .await;
+    team::until(async || {
+        alice
+            .daemon
+            .reply(&["message", "read"], json!({"message":fleeting}))
+            .await["outcome"]
+            == "target-burned"
+    })
+    .await;
+    mallory.say(space, "local insult").await;
+    let local = alice.hears(space, "local insult").await;
+    let (outcome, _, reason) = alice
+        .told(&["burn-own-copy"], json!({"message":local}))
+        .await;
+    assert_eq!(outcome, Outcome::Malformed);
+    assert!(reason.contains("preserve_for_report"), "{reason}");
+    alice
+        .done(
+            &["burn-own-copy"],
+            json!({"message":local,"preserve_for_report":true}),
+        )
+        .await;
+    mallory
+        .done(&["message", "read"], json!({"message":local}))
+        .await;
+
     // Alice keeps a report of what Mallory is about to take back.
     let taken_back = json!({ "message": alice.hears(space, "a threat").await });
     let kept = alice
@@ -543,7 +596,7 @@ async fn people_confirm_growth_report_abuse_and_leave_a_contradicted_space() {
         .done(
             &["report"],
             json!({
-                "messages": [worse, taken_back["message"]], "moderator": bob.principal,
+                "messages": [worse, taken_back["message"], fleeting, local], "moderator": bob.principal,
                 "reason": "and then this",
             }),
         )
@@ -561,6 +614,9 @@ async fn people_confirm_growth_report_abuse_and_leave_a_contradicted_space() {
     .await;
     assert_eq!(read["messages"][0]["content"]["text"], "something worse");
     assert_eq!(read["messages"][1]["content"]["text"], "a threat");
+
+    assert_eq!(read["messages"][2]["content"]["text"], "vanishing insult");
+    assert_eq!(read["messages"][3]["content"]["text"], "local insult");
 
     // Mallory may burn what others wrote, but not the report about them.
     let theirs = mallory.hears(space, "welcome, whoever you are").await;

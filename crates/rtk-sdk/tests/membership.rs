@@ -1560,3 +1560,145 @@ async fn a_new_ask_requires_a_ceremony_before_parsing_the_welcome() {
     assert!(!bob.endpoint.spaces().await.unwrap().contains(&space));
     a.close().await;
 }
+
+/// Both parties propose before either receives the other's invitation. They take
+/// their Welcomes after both commits, in the opposite order to the commits (§6.11).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crossed_direct_opens_converge_despite_late_welcomes() {
+    use rtk_env::{Clock, ManualClock, SystemClock};
+    use rtk_types::DurationMs;
+    for tie in [false, true] {
+        let clock = ManualClock::new(SystemClock.now());
+        let pki = Pki::new(std::sync::Arc::new(clock.clone()));
+        let broker = pki.sqlite_broker();
+        let alice = Member::enroll(&pki, 9841, PrincipalKind::Human).await;
+        let bob = Member::enroll(&pki, 9842, PrincipalKind::Human).await;
+        introduce(&alice, &bob).await;
+        let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+        let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+        a.connected(WAIT).await.unwrap();
+        b.connected(WAIT).await.unwrap();
+        let open = async |from: &Member, to: &Member| {
+            from.endpoint
+                .open_direct(
+                    pki.template(SpaceTemplate::Direct),
+                    to.principal,
+                    false,
+                    None,
+                )
+                .await
+                .unwrap()
+        };
+        let DirectSpace::Proposed {
+            space: first,
+            invitation: one,
+        } = open(&alice, &bob).await
+        else {
+            panic!("first proposal")
+        };
+        let DirectSpace::Proposed {
+            space: second,
+            invitation: two,
+        } = open(&bob, &alice).await
+        else {
+            panic!("second proposal")
+        };
+        assert_ne!(first, second);
+        assert!(matches!(
+            bob.endpoint.consider_invitation(*one).await.unwrap(),
+            JoinDecision::Held { .. }
+        ));
+        assert!(matches!(
+            alice.endpoint.consider_invitation(*two).await.unwrap(),
+            JoinDecision::Held { .. }
+        ));
+        let yes_one = common::accept_from_airlock(&bob, first).await;
+        let yes_two = common::accept_from_airlock(&alice, second).await;
+        let pending = alice.endpoint.admit(yes_one).await.unwrap();
+        a.wait_accepted(pending.commit, WAIT).await.unwrap();
+        let delayed = alice.endpoint.welcome(pending).await.unwrap();
+        if !tie {
+            clock.advance(DurationMs::from_secs(1));
+        }
+        complete_direct(&pki, &bob, &b, &alice, second, yes_two).await;
+        clock.advance(DurationMs::from_secs(2));
+        bob.endpoint.accept_welcome(delayed).await.unwrap();
+        let expected = if tie { first.max(second) } else { second };
+        for (from, to) in [(&alice, &bob), (&bob, &alice)] {
+            assert_eq!(open(from, to).await, DirectSpace::Existing(expected));
+            for id in [first, second] {
+                assert_eq!(from.endpoint.space_info(id).await.unwrap().members.len(), 2);
+            }
+        }
+        // Bob received the older Welcome last. His observation must still travel
+        // over the same pair that opening a direct conversation would reuse.
+        let owner = Member::enroll(&pki, 9843, PrincipalKind::Human).await;
+        introduce(&owner, &alice).await;
+        introduce(&owner, &bob).await;
+        let c = BrokerClient::start(owner.endpoint.clone(), broker.connector());
+        c.connected(WAIT).await.unwrap();
+        let space = owner
+            .endpoint
+            .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+            .await
+            .unwrap();
+        join(&pki, &owner, &c, &alice, space).await;
+        join(&pki, &owner, &c, &bob, space).await;
+        let epoch = owner.endpoint.space_info(space).await.unwrap().epoch;
+        eventually(&alice.endpoint, || async {
+            alice.endpoint.space_info(space).await.unwrap().epoch == epoch
+        })
+        .await;
+        common::confirm_growth(&alice, space).await;
+        common::confirm_growth(&bob, space).await;
+        let id = bob
+            .endpoint
+            .report_defect(
+                space,
+                None,
+                rtk_proto::DefectReport {
+                    target: "engine".into(),
+                    steps: vec!["start".into()],
+                    observed: "stopped".into(),
+                    expected: "running".into(),
+                    severity: rtk_proto::Severity::High,
+                    fingerprint: "engine-17".into(),
+                },
+                false,
+                rtk_types::RequestId::from_bytes([17; 16]),
+                [17; 32],
+            )
+            .await
+            .unwrap();
+        b.wait_accepted(id, WAIT).await.unwrap();
+        let evidence = bob.endpoint.sent_ref(id).await.unwrap();
+        eventually(&alice.endpoint, || async {
+            alice
+                .endpoint
+                .reputation_observations(Some(space))
+                .await
+                .unwrap()
+                .iter()
+                .any(|v| v.signal.evidence == evidence)
+        })
+        .await;
+        for pair in [first, second] {
+            let mut copies = 0;
+            for row in alice.endpoint.history(pair).await.unwrap() {
+                if let Ok(body) = alice.endpoint.body(row.message).await
+                    && let rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                        name,
+                        ..
+                    }) = &body.payload
+                    && name == "rtk-sdk.observation/1"
+                {
+                    copies += 1;
+                }
+            }
+            assert_eq!(copies, usize::from(pair == expected));
+        }
+        c.close().await;
+        a.close().await;
+        b.close().await;
+    }
+}

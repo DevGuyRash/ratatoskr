@@ -18,10 +18,27 @@ struct ApplyStall {
     released: tokio::sync::oneshot::Receiver<()>,
 }
 
-struct StandingStall {
+struct ScopeStall {
     scope: Scope,
     observed: tokio::sync::oneshot::Sender<()>,
     released: tokio::sync::oneshot::Receiver<()>,
+}
+
+fn hold_scope(
+    stall: &Mutex<Option<ScopeStall>>,
+    scope: Scope,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (observed, entered) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel();
+    *stall.lock().unwrap() = Some(ScopeStall {
+        scope,
+        observed,
+        released,
+    });
+    (entered, release)
 }
 
 struct PageStall {
@@ -46,7 +63,8 @@ pub struct Counting<S> {
     scopes_before_failure: Arc<Mutex<Option<usize>>>,
     unavailable: Arc<Mutex<Option<Scope>>>,
     standing_reads: Arc<Mutex<std::collections::BTreeMap<Scope, usize>>>,
-    standing_stall: Arc<Mutex<Option<StandingStall>>>,
+    standing_stall: Arc<Mutex<Option<ScopeStall>>>,
+    head_stall: Arc<Mutex<Option<ScopeStall>>>,
     page_stall: Arc<Mutex<Option<PageStall>>>,
     register_stall: Arc<Mutex<Option<RegisterStall>>>,
     apply_stall: Arc<Mutex<Option<ApplyStall>>>,
@@ -64,6 +82,7 @@ impl<S> Counting<S> {
             unavailable: Arc::default(),
             standing_reads: Arc::default(),
             standing_stall: Arc::default(),
+            head_stall: Arc::default(),
             page_stall: Arc::default(),
             register_stall: Arc::default(),
             apply_stall: Arc::default(),
@@ -91,14 +110,17 @@ impl<S> Counting<S> {
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<()>,
     ) {
-        let (observed, entered) = tokio::sync::oneshot::channel();
-        let (release, released) = tokio::sync::oneshot::channel();
-        *self.standing_stall.lock().unwrap() = Some(StandingStall {
-            scope,
-            observed,
-            released,
-        });
-        (entered, release)
+        hold_scope(&self.standing_stall, scope)
+    }
+
+    pub fn hold_head(
+        &self,
+        scope: Scope,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        hold_scope(&self.head_stall, scope)
     }
 
     pub fn take_reads(&self) -> Vec<(Scope, u64)> {
@@ -239,6 +261,10 @@ pub async fn start_with(
 
 impl<S: PrimaryStore> PrimaryStore for Counting<S> {
     type Txn = S::Txn;
+
+    async fn primary_durability(&self) -> StoreResult<rtk_store::Durability> {
+        self.inner.primary_durability().await
+    }
 
     fn claims_since(
         &self,
@@ -422,8 +448,17 @@ impl<S: JournalStore> JournalStore for Counting<S> {
         self.inner.scopes().await
     }
 
-    fn head(&self, scope: Scope) -> impl Future<Output = StoreResult<JournalHead>> + Send {
-        self.inner.head(scope)
+    async fn head(&self, scope: Scope) -> StoreResult<JournalHead> {
+        let stall = self
+            .head_stall
+            .lock()
+            .unwrap()
+            .take_if(|pending| pending.scope == scope);
+        if let Some(stall) = stall {
+            let _ = stall.observed.send(());
+            let _ = stall.released.await;
+        }
+        self.inner.head(scope).await
     }
 
     fn read_from(

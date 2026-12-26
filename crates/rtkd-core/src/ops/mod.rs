@@ -215,21 +215,23 @@ pub fn domain(error: impl HasOutcome) -> Error {
     }
 }
 
+const CLOCK_HINT: &str = "The last broker reply showed the clocks more than a minute apart. Check both clocks and run `rtk daemon status`. If the clocks are right, wait for the device to catch up.";
+
 /// What a person can do about `outcome` where whoever refused said nothing more. It holds for every
 /// operation, so one that knows better says so itself.
 fn plainly(outcome: &Outcome) -> &'static str {
     match outcome {
         Outcome::PolicyDenied => {
-            "your rights, or the rules that apply here, do not allow this. In a space its administrators decide both, and `rtk authority get` shows what you may do there"
+            "Check your rights with `rtk authority get` using space and your principal, then preflight the action. Private recipient rules cannot be disclosed."
         }
         Outcome::SeparationRequired => {
-            "this takes a device of yours that your agents cannot reach: decide it there with `rtkd device confirm`. To link one, run `rtk enroll --add-device` here and `rtkd device join` on another machine of yours"
+            "Check who may decide first. Where a human must approve, an agent cannot qualify by adding a device. The eligible person confirms on a separate device with `rtkd device confirm`."
         }
         Outcome::NotFound => {
             "nothing was found under what you named. Check the ID, and whether you act as the agent it belongs to (`--agent NAME`)"
         }
         Outcome::TargetUnavailable => {
-            "what this needs cannot be reached now. `rtk daemon status` shows whether the server is connected. Repeat this once it is"
+            "Check `rtk daemon status`. The target is unreachable. This alone proves neither persistence nor delivery. Check history or request get before retrying with the same key."
         }
         Outcome::PolicyInputStale => {
             "this device has not heard the latest from its server, and decides nothing on what may be out of date. It catches up by itself while it is connected, which `rtk daemon status` shows. Repeat this in a minute"
@@ -238,7 +240,29 @@ fn plainly(outcome: &Outcome) -> &'static str {
             "this was changed since you read it: read it again, and repeat this with what it says now"
         }
         Outcome::TimedOut | Outcome::OutcomeUnknown { .. } => {
-            "no answer came in time, and this may have been carried out all the same: look before you repeat it"
+            "The effect may have happened. Check `rtk request get` with space and request and inspect `rtk reconcile` including not_established. Never repeat an unresolved external effect."
+        }
+        Outcome::Fenced => request::FENCED,
+        Outcome::DurablyQueued => {
+            "Saved locally. Broker acknowledgment is unconfirmed. Keep the daemon running and check history or request get with the original IDs."
+        }
+        Outcome::NoWillingExecutor => {
+            "Everyone eligible declined. If the audience changes, submit a new request with a new key."
+        }
+        Outcome::DeclinedByExecutor => {
+            "This executor declined. Check request get for a replacement or no-willing-executor."
+        }
+        Outcome::CapabilityWithdrawn { .. } => {
+            "Support was withdrawn. Check the named capability with the operator before trying again."
+        }
+        Outcome::UnsupportedRequirement { .. } | Outcome::UnsupportedRequirementUnqualified => {
+            "Check the space requirements with rtk space get and compare the named requirement with session support and evidence. Do not drop required evidence."
+        }
+        Outcome::CapabilityAbsent => {
+            "Check this build and the selected session with the operator. Verify that the needed driver is installed and its evidence available."
+        }
+        Outcome::CeremonyRequired => {
+            "Give the proposal ID to the named human approver for confirmation on their own device. Resume the original operation with that proposal where requested."
         }
         _ => "nothing more is known than this outcome",
     }
@@ -248,6 +272,7 @@ fn plainly(outcome: &Outcome) -> &'static str {
 pub(crate) const NEEDS_DEVICE: &str = "You decide this on a device of yours that your agents cannot reach, and none is known here. If you linked one just now, wait a minute and repeat this. Otherwise run `rtk enroll --add-device` here and `rtkd device join` on another machine of yours, then repeat this.";
 
 /// What whoever asks for an approval is told that too few people could give.
+#[cfg(feature = "notify")]
 pub(crate) const NO_PERSON_APPROVES: &str = "a person other than you has to approve this, an agent's approval does not count, and too few people here hold `approval:sign`: grant it to one first";
 
 /// The refusal of a decision this principal has no device to make on (PRD §20.1): it says what they
@@ -298,6 +323,21 @@ where
 /// The legacy three-argument wrapper above is kept for in-process callers that already perform
 /// their own authentication; the real local API executor uses this function.
 pub async fn dispatch_with_caller(
+    caller: Option<ApiCaller>,
+    operation: OperationId,
+    request: Request,
+    context: Arc<DispatchContext>,
+) -> Result<Value> {
+    let scoped = apart(move || dispatch_scoped(caller, operation, request, context));
+    if operation == OperationId::Preflight {
+        // Include frontend space-label checks in the same read-only scope.
+        rtk_sdk::Endpoint::preview_reads(scoped).await
+    } else {
+        scoped.await
+    }
+}
+
+async fn dispatch_scoped(
     caller: Option<ApiCaller>,
     operation: OperationId,
     request: Request,
@@ -397,29 +437,31 @@ pub async fn dispatch_with_caller(
                     );
                 }
             }
-            if matches!(
-                operation,
-                OperationId::SpaceList
-                    | OperationId::ThreadList
-                    | OperationId::MessageSearch
-                    | OperationId::Inbox
-                    | OperationId::InboxWatch
-                    | OperationId::InboxHook
-                    | OperationId::RoleList
-                    | OperationId::GrantList
-                    | OperationId::LinkList
-                    | OperationId::SecretList
-                    | OperationId::WebhookList
-                    | OperationId::BridgeList
-                    | OperationId::BridgeProposals
-                    | OperationId::ApprovalList
-                    | OperationId::NotifyList
-                    | OperationId::NoticeList
-                    | OperationId::SubscriptionList
-                    | OperationId::QuorumList
-                    | OperationId::CallList
-                    | OperationId::ReportList
-            ) && spaces.is_empty()
+            if (matches!(&request, Request::Explain(input) if matches!(input.target, rtk_api::dto::ExplainTarget::Bound(_)))
+                || matches!(
+                    operation,
+                    OperationId::SpaceList
+                        | OperationId::ThreadList
+                        | OperationId::MessageSearch
+                        | OperationId::Inbox
+                        | OperationId::InboxWatch
+                        | OperationId::InboxHook
+                        | OperationId::RoleList
+                        | OperationId::GrantList
+                        | OperationId::LinkList
+                        | OperationId::SecretList
+                        | OperationId::WebhookList
+                        | OperationId::BridgeList
+                        | OperationId::BridgeProposals
+                        | OperationId::ApprovalList
+                        | OperationId::NotifyList
+                        | OperationId::NoticeList
+                        | OperationId::SubscriptionList
+                        | OperationId::QuorumList
+                        | OperationId::CallList
+                        | OperationId::ReportList
+                ))
+                && spaces.is_empty()
             {
                 spaces.extend(
                     scoped
@@ -510,7 +552,9 @@ pub async fn dispatch_with_caller(
             );
         }
     }
-    context.resume_joins().await;
+    if operation != Preflight {
+        context.resume_joins().await;
+    }
     if let Request::RequestGet(input) = &request
         && let Some(value) = governance::join_read(&context, input).await?
     {
@@ -564,6 +608,7 @@ pub async fn dispatch_with_caller(
         | SpaceFork
         | SpaceSearch
         | SpacePolicySetEnvelope
+        | SpacePolicySetThreshold
         | SpacePolicySetPadding
         | SpaceLegalHoldApply
         | Dm
@@ -576,7 +621,8 @@ pub async fn dispatch_with_caller(
         MessageSend | MessageRead | MessageEdit | MessageCrossPost | MessageReshare
         | MessageSearch | MessageModerate | AttachmentRead | Inbox | InboxWatch | Ack
         | ReactionSend | ProgressSend | IntroductionSend | Burn | BurnOwnCopy | Checkpoint
-        | ApprovalList | ApprovalPropose | ApprovalRevoke => {
+        | ApprovalAsk | ApprovalStatus | ApprovalDecide | ApprovalReject | ApprovalList
+        | ApprovalPropose | ApprovalRevoke => {
             apart(move || message::dispatch(operation, request, context))
         }
         AirlockList | AirlockDecline => {
@@ -708,13 +754,28 @@ pub async fn dispatch_with_caller(
             apart(move || diagnostics::dispatch(operation, request, context))
         }
     };
-    let result = result.await;
-    joins.resume_joins().await;
+    let result = result.await.map_err(|error| {
+        // A stale input can have other causes. Keep specific refusals and give the
+        // measured difference as additional context only for the generic diagnosis.
+        if error.outcome() == Outcome::PolicyInputStale
+            && error.reason() == Some(plainly(&Outcome::PolicyInputStale))
+            && joins
+                .endpoint
+                .as_ref()
+                .is_some_and(|host| host.endpoint().clock_difference().is_some())
+        {
+            return Error::refused(Outcome::PolicyInputStale, CLOCK_HINT);
+        }
+        error
+    });
+    if operation != Preflight {
+        joins.resume_joins().await;
+    }
     // §6.7 rule 6: an agent whose automatic replies stop asks its controller.
     if let Some(principal) = activated
         && matches!(
             operation,
-            OperationId::MessageSend | OperationId::MessageEdit
+            OperationId::MessageSend | OperationId::MessageEdit | OperationId::Result
         )
         && let Ok(answer) = &result
         && answer["reply"]["reason"] == message::REPLIES_STOPPED
@@ -812,6 +873,7 @@ pub(crate) fn removal_view(removal: &rtk_sdk::Removal) -> rtk_api::dto::SpaceRem
 
 pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
     rtk_api::dto::SpaceView {
+        template_policy: Some(info.template_policy.clone()),
         label_text: info.label_text.clone(),
         space: info.space,
         name: info.name.clone(),
@@ -827,7 +889,7 @@ pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
             }
         },
         agents_held: info.agents_held.then(|| {
-            "This device never read something that was sent in this space. It may have been an emergency stop or a changed right, so its agents start nothing here. You can read and write as before. It asks the other members by itself. If somebody who read it holds the same, this ends. If they hold something else, or nobody who read it answers within a week, this device stops in the space and asks to be let in again. Until then it also adds and removes nobody and changes no policy here, unless what it missed reached it damaged.".into()
+            "This device never read something that was sent in this space, or keeps to an emergency stop that only one member says is over. So its agents start nothing here. You can read and write as before, but it adds nobody, and may be unable to remove anybody or change the policy. By itself it asks the other members for what it missed, and goes on once it has read that. If that can't be had any more, it stops here and asks a member who may invite to let it in again. If everybody who may invite missed it too, or nobody else is left, neither can happen: agree over another channel who goes on, then one of you runs `rtk space recover` with the step `propose` and names them in `members`. That starts a new space, where a stop has to be raised again.".into()
         }),
         verification: verification_view(info),
         introductions_held: Vec::new(),

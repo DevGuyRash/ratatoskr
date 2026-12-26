@@ -67,6 +67,7 @@ impl Channel {
         });
         let configuration = ReleaseConfiguration {
             trust: trust(),
+            genesis: None,
             installer_artifact: None,
             endpoint: format!("https://{address}/channel"),
             ca: vec![ca.cert_der().as_ref().to_vec()],
@@ -931,6 +932,7 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
 
     // The log key is stolen, and the operator of w2 gives up at the same time. The new log has a
     // key in another directory, a name of its own, and w5 in the place of w2.
+    assert_eq!(update("channel.rce", "offline").unwrap(), "package bytes 4");
     let before_theft = std::fs::read(path("out/package.rce")).unwrap();
     let new_origin = "release.example/ratatoskr/test/2";
     let new_key = save(
@@ -947,50 +949,54 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
         ],
     );
     let (_w5, w5_address) = witness("w5", &[(new_origin, &new_key)]);
-    run(&[
-        "release",
-        "channel",
-        "--signers",
-        &signers,
-        "--origin",
-        new_origin,
-        "--log-key",
-        &new_key,
-        "--witness",
-        &path("w1.record"),
-        "--witness",
-        &path("w5.record"),
-        "--operator",
-        &path("operator.json"),
-        "--endpoint",
-        &endpoint,
-        "--ca",
-        &path("ca.der"),
-        "--address",
-        "127.0.0.1",
-        "--package-version",
-        "5",
-        "--output",
-        &path("new.rce"),
-    ])
-    .unwrap();
-    let agree = |party: &str, signers: &str| {
+    let make_channel = |origin: &str, key: &str, output: &str| {
+        run(&[
+            "release",
+            "channel",
+            "--signers",
+            &signers,
+            "--origin",
+            origin,
+            "--log-key",
+            key,
+            "--witness",
+            &path("w1.record"),
+            "--witness",
+            &path("w5.record"),
+            "--operator",
+            &path("operator.json"),
+            "--endpoint",
+            &endpoint,
+            "--ca",
+            &path("ca.der"),
+            "--address",
+            "127.0.0.1",
+            "--package-version",
+            "5",
+            "--output",
+            &path(output),
+        ])
+        .unwrap();
+    };
+    make_channel(new_origin, &new_key, "new.rce");
+    let sign_change = |party: &str, signers: &str, current: &str, next_channel: &str| {
         save(
-            &format!("{party}.trust"),
+            &format!("{party}-{next_channel}.trust"),
             &[
                 "release",
                 "sign-trust",
                 "--state-dir",
                 &path(party),
                 "--current",
-                &path("channel.rce"),
+                &path(current),
                 "--next",
-                &path("new.rce"),
+                &path(next_channel),
                 "--signers",
                 signers,
             ],
         )
     };
+    let agree = |party: &str, signers: &str| sign_change(party, signers, "channel.rce", "new.rce");
     let change_trust = |signatures: &[&str], previous: Option<&str>| {
         let (state, ca) = (path("log2"), path("ca.der"));
         let mut arguments = vec!["release", "change-trust", "--state-dir", &state];
@@ -1029,9 +1035,8 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
     // From here on nobody needs the one that gave up.
     witnesses.pop();
 
-    let publish_new = |extra: &[&str]| {
-        let (state, channel, ca, out) =
-            (path("log2"), path("new.rce"), path("ca.der"), path("out"));
+    let publish_new = |file: &str, extra: &[&str]| {
+        let (state, channel, ca, out) = (path("log2"), path(file), path("ca.der"), path("out"));
         let mut arguments = vec!["release", "publish", "--state-dir", &state];
         arguments.extend(["--channel", &channel, "--witness-ca", &ca, "--output", &out]);
         for address in [&addresses[0], &w5_address] {
@@ -1040,18 +1045,19 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
         arguments.extend(extra);
         run(&arguments)
     };
-    let release_new = |version: &str, parties: [&str; 2], signers: &str, extra: &[&str]| {
-        let signatures = parties.map(|party| sign_in(party, version, "new.rce", signers).unwrap());
-        let artifact = path(&format!("package{version}"));
-        let mut arguments = vec!["--artifact", artifact.as_str()];
-        for signature in &signatures {
-            arguments.extend(["--signature", signature]);
-        }
-        arguments.extend(extra);
-        publish_new(&arguments)
-    };
+    let release_new =
+        |file: &str, version: &str, parties: [&str; 2], signers: &str, extra: &[&str]| {
+            let signatures = parties.map(|party| sign_in(party, version, file, signers).unwrap());
+            let artifact = path(&format!("package{version}"));
+            let mut arguments = vec!["--artifact", artifact.as_str()];
+            for signature in &signatures {
+                arguments.extend(["--signature", signature]);
+            }
+            arguments.extend(extra);
+            publish_new(file, &arguments)
+        };
     assert_eq!(
-        log_size(release_new("5", ["s2", "s4"], &next, &[]).unwrap()),
+        log_size(release_new("new.rce", "5", ["s2", "s4"], &next, &[]).unwrap()),
         2,
         "the change of trust and the release"
     );
@@ -1103,6 +1109,40 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
     std::fs::write(path("out/package.rce"), genuine).unwrap();
     assert_eq!(update("channel.rce", "home").unwrap(), "package bytes 5");
 
+    // Move once more, keeping both histories in the operator's state directory.
+    // Only s1 and s2 sign this step, so the next rotation needs a repair on the first step alone.
+    let third = "release.example/ratatoskr/test/3";
+    let key = save(
+        "third.key",
+        &[
+            "release",
+            "log-key",
+            "--state-dir",
+            &path("log2"),
+            "--origin",
+            third,
+        ],
+    );
+    make_channel(third, &key, "third.rce");
+    let [a, b] = ["s1", "s2"].map(|party| sign_change(party, &next, "new.rce", "third.rce"));
+    run(&[
+        "release",
+        "change-trust",
+        "--state-dir",
+        &path("log2"),
+        "--signature",
+        &a,
+        "--signature",
+        &b,
+        "--witness-ca",
+        &path("ca.der"),
+        "--witness-address",
+        &addresses[0],
+        "--witness-address",
+        &w5_address,
+    ])
+    .unwrap();
+
     // s4 is replaced later. It signed the change of trust, so s2 has to stand in for it there
     // before the rotation is served: installations count only the signers in force.
     let last = save(
@@ -1139,15 +1179,38 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
     });
     let rotate = ["--rotation", &rotations[0], "--rotation", &rotations[1]];
     assert!(
-        release_new("6", ["s1", "s2"], &last, &rotate)
+        release_new("third.rce", "6", ["s1", "s2"], &last, &rotate)
             .unwrap_err()
             .contains("change-trust")
     );
     let two_agrees = agree("s2", &next);
+    let repair = |channel: &str, signature: &str| {
+        run(&[
+            "release",
+            "change-trust",
+            "--state-dir",
+            &path("log2"),
+            "--active-channel",
+            &path(channel),
+            "--signature",
+            signature,
+        ])
+    };
+    assert!(
+        repair("new.rce", &a).is_err(),
+        "a repair cannot create a transition"
+    );
     change_trust(&[&two_agrees], None).unwrap();
-    release_new("6", ["s1", "s2"], &last, &rotate).unwrap();
+    assert!(
+        release_new("third.rce", "6", ["s1", "s2"], &last, &rotate)
+            .unwrap_err()
+            .contains("change-trust")
+    );
+    repair("third.rce", &two_agrees).unwrap();
+    release_new("third.rce", "6", ["s1", "s2"], &last, &rotate).unwrap();
     for (channel, state) in [
         ("channel.rce", "home"),
+        ("channel.rce", "offline"),
         ("channel.rce", "first-after-rotation"),
         ("new.rce", "new-after-rotation"),
     ] {

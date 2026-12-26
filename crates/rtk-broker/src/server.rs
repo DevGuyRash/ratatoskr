@@ -529,11 +529,26 @@ where
     let browser = origin.is_some();
     let mut response = match (method, path.as_str()) {
         (Method::OPTIONS, _) if browser => preflight(),
+        // Real-runtime transport faults (§15.4), before any session state changes.
+        (Method::GET, "/v1/ws") if rtk_env::failpoint!("broker.block_upgrade").is_err() => {
+            not_found()
+        }
+        (Method::GET, "/v1/poll") if rtk_env::failpoint!("broker.block_poll").is_err() => {
+            not_found()
+        }
+        (Method::POST, "/v1/session/hello")
+            if rtk_env::failpoint!("broker.block_hello").is_err() =>
+        {
+            not_found()
+        }
         (Method::GET, "/v1/ws") => websocket(server, request, &conn),
         (Method::POST, "/v1/session/hello") => session_hello(server, request).await,
         (Method::POST, "/v1/session/prove") => {
             let binding = server.binding(browser, exporter);
             session_prove(server, request, ip, binding).await
+        }
+        (Method::POST, "/v1/frames") if rtk_env::failpoint!("broker.block_frames").is_err() => {
+            not_found()
         }
         (Method::POST, "/v1/frames") => frames(server, request).await,
         (Method::GET, "/v1/poll") => poll(server, request).await,
@@ -580,10 +595,12 @@ where
         Ok(body) => body,
         Err(refused) => return refused.response(),
     };
-    let result = decode_frame(&body, limit)
-        .and_then(|frame| Ok(frame.open::<ClientHello>()?))
-        .and_then(|hello| server.sessions.hello(&server.shared, hello))
-        .and_then(|challenge| Ok(Frame::wrap(0, &challenge)?));
+    let result: BrokerResult<Frame> = async {
+        let hello = decode_frame(&body, limit)?.open::<ClientHello>()?;
+        let challenge = server.sessions.hello(&server.shared, hello).await?;
+        Ok(Frame::wrap(0, &challenge)?)
+    }
+    .await;
     match result {
         Ok(frame) => frame_response(&frame),
         Err(error) => frame_response(&refusal(&error)),
@@ -724,6 +741,15 @@ where
     let budget = server.shared.limits.max_body_bytes;
     let retry_after = rtk_types::DurationMs::from_millis(server.shared.limits.retry_after_ms);
     let mut size = 0usize;
+    // A signed opt-in preserves synchronous answers for request-only clients.
+    // Recovery suppresses the live channel, so keep its cursor answers in the POST.
+    let lanes = (server.shared.journals.mode() != crate::journal::ServingMode::FailClosed
+        && query_value(&parts.uri, "live") == Some("1"))
+    .then(|| {
+        session
+            .http_lanes
+            .get_or_init(|| crate::lanes::HttpLanes::start(&server, &session))
+    });
     let mut responses = Vec::new();
     for frame in requests {
         // A request in the batch after the session ended (a `session.close` earlier in the
@@ -738,6 +764,18 @@ where
             responses.push(answer);
             continue;
         }
+        let frame = if let Some(lanes) = lanes {
+            match lanes.place(&server.shared.limits, frame).await {
+                Placed::Here(frame) => frame,
+                Placed::Waits => continue,
+                Placed::Full(reply) => {
+                    responses.push(reply);
+                    continue;
+                }
+            }
+        } else {
+            frame
+        };
         for response in dispatch(
             &server.shared,
             &server.sessions,
@@ -970,7 +1008,7 @@ where
     }
 }
 
-fn directory<P, J>(
+async fn directory<P, J>(
     server: Arc<Server<P, J>>,
     request: Request<Incoming>,
     ip: IpAddr,
@@ -1008,7 +1046,10 @@ where
         return not_found();
     }
     let query = percent_decode(query);
-    let cards = shared.directory.search(&query);
+    let mut cards = shared.directory.search(&query);
+    if let Some(policy) = &shared.metadata {
+        policy.rank(&mut cards).await;
+    }
     match rtk_codec::to_vec(&cards) {
         Ok(bytes) => respond(
             StatusCode::OK,
@@ -1042,6 +1083,19 @@ where
         ));
     }
     match (method, path.as_str()) {
+        (Method::GET, "/v1/status") => {
+            let (status, label, e1) =
+                match server.shared.journals.primary.primary_durability().await {
+                    Ok(d) => (StatusCode::OK, d.label(), d.supports_e1()),
+                    Err(_) => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "primary durability unknown",
+                        false,
+                    ),
+                };
+            let body = serde_json::json!({"primary_durability": label, "e1": e1});
+            respond(status, "application/json", Bytes::from(body.to_string()))
+        }
         (Method::GET, "/v1/operator-statement") => respond(
             StatusCode::OK,
             "application/vnd.ratatoskr.operator-statement",
@@ -1055,7 +1109,7 @@ where
             ),
             None => not_found(),
         },
-        (Method::GET, "/v1/directory") => directory(server, request, ip, relayed),
+        (Method::GET, "/v1/directory") => directory(server, request, ip, relayed).await,
         (Method::POST, "/v1/kt/lookup") => kt_lookup(server, request, ip, relayed).await,
         (Method::GET, "/v1/kt/checkpoint") => kt_checkpoint(server).await,
         (Method::GET, "/v1/kt/consistency") => kt_consistency(server, request).await,
@@ -1618,6 +1672,9 @@ fn is_private_address(ip: IpAddr) -> bool {
     }
 }
 
+/// One budget for queueing, actor startup and fenced storage (§13.4).
+pub(crate) const LINK_LOOKUP: Duration = Duration::from_millis(250);
+
 /// A link fetch, `GET` or `POST` on `/l/<id>` (§13.4), answered by the link service in the
 /// links worker pool. The broker owns the URL rules (a short URL-safe ID; no query, since a
 /// link URL never carries a credential), the per-address rate limit, the response headers
@@ -1714,16 +1771,29 @@ where
     let place = format!("{ip}/{id}");
     // A stalled link service, or an answer that is long in coming, never holds the request past
     // shutdown. What a `POST` brought may have been taken by then.
+    let deadline = tokio::time::Instant::now() + LINK_LOOKUP;
+    let job = shared.pools.get(crate::pool::PoolClass::Links).run_before(
+        place.as_bytes(),
+        Some(deadline),
+        service.serve(fetch),
+    );
     let mut answer = tokio::select! {
-        answer = shared
-            .pools
-            .get(crate::pool::PoolClass::Links)
-            .run(place.as_bytes(), service.serve(fetch)) => answer,
+        answer = async {
+            if post {
+                // Only the service knows when it handed off an irreversible POST.
+                job.await
+            } else {
+                tokio::time::timeout_at(deadline, job).await.unwrap_or(Ok(LinkAnswer::NotFound))
+            }
+        } => answer,
         () = shared.cancel.cancelled() => Ok(match posted {
             true => service.interrupted(),
             false => LinkAnswer::NotFound,
         }),
     };
+    if matches!(answer, Ok(LinkAnswer::NotFound | LinkAnswer::Busy)) {
+        crate::session::hold_refusal(deadline).await;
+    }
     while let Ok(LinkAnswer::Later {
         answer: later,
         meanwhile,
@@ -1941,11 +2011,12 @@ where
             }
             match frame.op.as_str() {
                 core_ops::SESSION_HELLO => {
-                    let reply = frame
-                        .open::<ClientHello>()
-                        .map_err(BrokerError::from)
-                        .and_then(|hello| server.sessions.hello(&shared, hello))
-                        .and_then(|challenge| Ok(Frame::wrap(frame.corr, &challenge)?));
+                    let reply: BrokerResult<Frame> = async {
+                        let hello = frame.open::<ClientHello>()?;
+                        let challenge = server.sessions.hello(&shared, hello).await?;
+                        Ok(Frame::wrap(frame.corr, &challenge)?)
+                    }
+                    .await;
                     let reply = reply.unwrap_or_else(|error| refusal(&error));
                     ws_send(&mut ws, &reply, write_timeout).await?;
                 }
@@ -2016,21 +2087,15 @@ where
     let idle = Duration::from_millis(limits.idle_timeout_ms);
     let mut last_heard = tokio::time::Instant::now();
     let mut probes: Probes = Vec::new();
-    let mut delivery_changed = session.delivery_changed.subscribe();
     let mut lanes = Lanes::default();
+    // Keep a partially consumed page across socket and request wins, even
+    // when delivery is waiting for a space actor.
+    let delivery = next_page(&shared, session);
+    tokio::pin!(delivery);
     loop {
         if session.ended(shared.now()).is_some() {
             return Ok(());
         }
-        delivery_changed.borrow_and_update();
-        let frames = session.ready_frames(&shared, limits.catch_up_page).await?;
-        let empty = frames.is_empty();
-        for frame in frames {
-            ws_send(ws, &frame, write_timeout).await?;
-        }
-        // Drain buffered pages before accepting more live items. When
-        // standing is unavailable the retry must still respect idle expiry.
-        let pending = session.delivery_pending().await;
         let expires_in =
             Duration::from_millis(session.expires.saturating_since(shared.now()).as_millis());
         tokio::select! {
@@ -2044,17 +2109,12 @@ where
                     ws_send(ws, &answer, write_timeout).await?;
                 }
             }
-            _ = delivery_changed.changed() => {}
-            () = async {
-                if empty {
-                    tokio::time::sleep(crate::session::DELIVERY_RETRY).await;
+            page = &mut delivery => {
+                let Some(frames) = page? else { return Ok(()) };
+                for frame in frames {
+                    ws_send(ws, &frame, write_timeout).await?;
                 }
-            }, if pending => {}
-            live = session.next_live(), if !pending => {
-                match live {
-                    Some(live) => session.absorb(live).await,
-                    None => return Ok(()),
-                }
+                delivery.set(next_page(&shared, session));
             }
             Some(probe) = probe_rx.recv() => {
                 ping(ws, &mut probes, probe, write_timeout).await?;
@@ -2068,6 +2128,36 @@ where
                 return Ok(());
             }
             () = shared.cancel.cancelled() => return Ok(()),
+        }
+    }
+}
+
+/// Only the connection ending cancels a delivery in progress.
+async fn next_page<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    session: &Session,
+) -> BrokerResult<Option<Vec<Frame>>>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let mut delivery_changed = session.delivery_changed.subscribe();
+    loop {
+        delivery_changed.borrow_and_update();
+        let frames = session
+            .ready_frames(shared, shared.limits.catch_up_page)
+            .await?;
+        if !frames.is_empty() {
+            return Ok(Some(frames));
+        }
+        let pending = session.delivery_pending().await;
+        tokio::select! {
+            _ = delivery_changed.changed() => {}
+            () = tokio::time::sleep(crate::session::DELIVERY_RETRY), if pending => {}
+            live = session.next_live(), if !pending => {
+                let Some(live) = live else { return Ok(None) };
+                session.absorb(live).await;
+            }
         }
     }
 }
@@ -2131,7 +2221,7 @@ where
                 if session.ended(shared.now()).is_some() {
                     return Ok(());
                 }
-                let responses = match lanes.place(server, session, frame).await {
+                let responses = match lanes.place(server, session, frame) {
                     Placed::Here(frame) => {
                         dispatch(shared, &server.sessions, &server.router, session, frame).await
                     }

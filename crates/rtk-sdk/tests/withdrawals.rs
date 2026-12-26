@@ -90,6 +90,7 @@ async fn a_withdrawn_mechanism_is_refused_by_every_member_it_reaches() {
         .await
         .expect("nothing is withdrawn by an untrusted statement");
 
+    let old_locator = alice.endpoint.create_space_locator(space).await.unwrap();
     let signed = Signed::sign(statement(&locator), &pki.release).unwrap();
     assert!(
         alice
@@ -121,10 +122,42 @@ async fn a_withdrawn_mechanism_is_refused_by_every_member_it_reaches() {
             .outcome(),
         withdrawn
     );
+    let mut strict = options(&[]);
+    strict.group.required_proven.insert(locator.clone());
+    assert_eq!(
+        alice
+            .endpoint
+            .create_named_space(pki.template(SpaceTemplate::Team), SpaceKind::Group, strict)
+            .await
+            .unwrap_err()
+            .outcome(),
+        withdrawn
+    );
     assert_eq!(
         alice
             .endpoint
             .require_mechanisms(vec![locator.clone()])
+            .await
+            .unwrap_err()
+            .outcome(),
+        withdrawn
+    );
+    assert_eq!(
+        alice
+            .endpoint
+            .create_space_locator(space)
+            .await
+            .unwrap_err()
+            .outcome(),
+        withdrawn
+    );
+    assert!(
+        matches!(alice.endpoint.resolve_locator(old_locator).await, Err(error) if error.outcome() == withdrawn)
+    );
+    assert_eq!(
+        alice
+            .endpoint
+            .rotate_locator_key(space)
             .await
             .unwrap_err()
             .outcome(),
@@ -477,4 +510,150 @@ async fn withdrawing_a_mandatory_mechanism_stops_what_rests_on_it() {
     );
     a.close().await;
     again.close().await;
+}
+
+#[tokio::test]
+async fn withdrawal_stops_local_template_and_register_use_without_retiring_existing_spaces() {
+    let pki = common::system_pki();
+    let member = Member::enroll(&pki, 9891, PrincipalKind::Human).await;
+    let endpoint = &member.endpoint;
+    let template = pki.template(SpaceTemplate::Team);
+    let space = endpoint
+        .create_space(template.clone(), SpaceKind::Group)
+        .await
+        .unwrap();
+    let thread = endpoint.space_info(space).await.unwrap().main_thread;
+    let team: CapabilityId = "template.team".parse().unwrap();
+    let register: CapabilityId = "register".parse().unwrap();
+    for id in [&team, &register] {
+        endpoint
+            .withdraw_capability(
+                Signed::sign(
+                    CapabilityWithdrawal {
+                        capability: id.clone(),
+                        withdrawn_at: pki.now(),
+                        reason: "found broken".into(),
+                    },
+                    &pki.release,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        endpoint
+            .create_space(template, SpaceKind::Group)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::CapabilityWithdrawn { id: team }
+    );
+    let withdrawn = Outcome::CapabilityWithdrawn { id: register };
+    assert_eq!(
+        endpoint
+            .write_register(space, thread, "topic".into(), vec![1], None)
+            .await
+            .unwrap_err()
+            .outcome(),
+        withdrawn
+    );
+    assert!(
+        matches!(endpoint.register(space, "topic".into()).await, Err(error) if error.outcome() == withdrawn)
+    );
+    assert_eq!(
+        endpoint.space_info(space).await.unwrap().main_thread,
+        thread
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn optional_locator_withdrawal_allows_admission_without_passing_on_the_old_key() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let owner = Member::enroll(&pki, 9895, PrincipalKind::Human).await;
+    let newcomer = Member::enroll(&pki, 9896, PrincipalKind::Human).await;
+    introduce(&owner, &newcomer).await;
+    let a = BrokerClient::start(owner.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(newcomer.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let template = pki.template(SpaceTemplate::Team);
+    let space = owner
+        .endpoint
+        .create_space(template.clone(), SpaceKind::Group)
+        .await
+        .unwrap();
+    let locator = owner.endpoint.create_space_locator(space).await.unwrap();
+    let mechanism: CapabilityId = "locator".parse().unwrap();
+    owner
+        .endpoint
+        .withdraw_capability(
+            Signed::sign(
+                CapabilityWithdrawal {
+                    capability: mechanism.clone(),
+                    withdrawn_at: pki.now(),
+                    reason: "withdrawn before admission".into(),
+                },
+                &pki.release,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let later = owner
+        .endpoint
+        .create_space(template, SpaceKind::Group)
+        .await
+        .unwrap();
+    // The ordinary join helper waits for a working locator, precisely what must not arrive.
+    let invitation = owner
+        .endpoint
+        .invite(space, newcomer.principal)
+        .await
+        .unwrap();
+    let offer = match newcomer
+        .endpoint
+        .consider_invitation(invitation)
+        .await
+        .unwrap()
+    {
+        rtk_sdk::JoinDecision::Offer(offer) => *offer,
+        rtk_sdk::JoinDecision::Held { .. } => common::accept_from_airlock(&newcomer, space).await,
+        other => panic!("{other:?}"),
+    };
+    owner
+        .endpoint
+        .prepare_introductions(&a, None, space, newcomer.principal)
+        .await
+        .unwrap();
+    let pending = owner.endpoint.admit(offer).await.unwrap();
+    a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let welcome = owner.endpoint.welcome(pending).await.unwrap();
+    newcomer.endpoint.accept_welcome(welcome).await.unwrap();
+    eventually(&newcomer.endpoint, || async {
+        newcomer
+            .endpoint
+            .withdrawals()
+            .await
+            .unwrap()
+            .iter()
+            .any(|s| s.statement.capability == mechanism)
+    })
+    .await;
+    assert!(matches!(newcomer.endpoint.resolve_locator(locator).await,
+        Err(error) if error.outcome() == Outcome::CapabilityWithdrawn { id: mechanism.clone() }));
+    // A refusal alone would not establish that no key was generated or redistributed.
+    let has_key =
+        |member: &Member, space: rtk_types::SpaceId| -> bool {
+            rusqlite::Connection::open(&member.db).unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM sdk_records WHERE kind='locator-current' AND key=?1)",
+            [space.as_bytes().as_slice()], |row| row.get(0)
+        ).unwrap()
+        };
+    assert!(has_key(&owner, space));
+    assert!(!has_key(&owner, later));
+    assert!(!has_key(&newcomer, space));
+    a.close().await;
+    b.close().await;
 }

@@ -19,8 +19,12 @@ use crate::endpoint::{Ctx, Endpoint};
 use crate::receive::{MessageRecord, MessageStatus};
 use crate::store::Tx;
 
+pub(crate) mod handoff;
+use handoff::Proof;
+
 const TIMELINE: &str = "request-timeline";
 const STATEMENT: &str = "request-close-statement";
+const REMAINING: &str = "request-remaining-workers";
 const PARTIES: &str = "request-parties";
 /// The messages that burn with a request, by request and position.
 const DEPENDENT: &str = "request-dependent";
@@ -41,13 +45,25 @@ pub(crate) fn record(
     annotation: &SignedAnnotation,
     header: &SignedHeader,
     sender: PrincipalId,
+    retired_progress: bool,
+) -> Result<()> {
+    apply(ctx, annotation, header, sender, retired_progress, None)
+}
+
+fn apply(
+    ctx: &mut Ctx<'_>,
+    annotation: &SignedAnnotation,
+    header: &SignedHeader,
+    sender: PrincipalId,
+    retired_progress: bool,
+    initial: Option<&std::collections::BTreeSet<DeviceId>>,
 ) -> Result<()> {
     let statement = &header.statement;
     let (space, request) = (statement.space, statement.subject_request());
     let annotated = &annotation.statement;
     let at = annotated.delivered_at;
     let key = crate::request::key(space, request);
-    if burns_with_request(statement) {
+    if initial.is_none() && burns_with_request(statement) {
         ctx.tx.put(
             DEPENDENT,
             &dependent_key(space, request, annotated.seq),
@@ -55,16 +71,28 @@ pub(crate) fn record(
         )?;
         ctx.tx.put(CHANGED, &key, &())?;
     }
+    let policy = crate::space::load(ctx.tx, space)?.policy;
     let author = Author {
         device: statement.sender_device,
         principal: sender,
-        may_claim: crate::space::load(ctx.tx, space)?
-            .policy
-            .holds_at(sender, "claim", at),
+        may_claim: policy.holds_at(sender, "claim", at),
     };
     let parties = ctx.tx.get::<RequestParties>(PARTIES, &key)?;
     if statement.kind == Kind::Request && parties.is_none() {
         ctx.tx.put(PARTIES, &key, &RequestParties::new(author))?;
+        let pool = if let Some(pool) = initial {
+            pool.clone()
+        } else {
+            let members = crate::space::shown_roster(ctx, space)?;
+            rtk_delivery::ClaimCoordinator::pool(
+                &statement.audience,
+                members.into_iter().map(|m| (m.device, m.principal)),
+                |principal| policy.holds_at(principal, "claim", at),
+            )
+        };
+        ctx.tx.put(handoff::ORIGIN, &key, &(request, &pool))?;
+        handoff::remember(ctx.tx, annotation, header, sender)?;
+        ctx.tx.put(REMAINING, &key, &pool)?;
     }
     let (Some(change), Some(mut parties)) = (statement.claimed_state_change, parties) else {
         return Ok(());
@@ -79,13 +107,58 @@ pub(crate) fn record(
         tracing::warn!(target: "rtk_sdk", %space, position = annotated.seq.0, "a change of a request by somebody who may not make it counts for nothing");
         return Ok(());
     }
+    handoff::remember(ctx.tx, annotation, header, sender)?;
+    // On catch-up the claim and renewals can already be tombstones (§6.9).
+    // Only project a transition that passed the same signer, authority, lease
+    // and generation checks as the closure evidence. Never recreate the note.
+    if retired_progress
+        && policy.posts(sender, &statement.kind, statement.thread, at)
+        && crate::space::roster(ctx, space)?
+            .iter()
+            .any(|member| member.device == author.device && member.principal == sender)
+    {
+        crate::request::apply_claim(ctx.tx, statement, sender, at)?;
+    }
     ctx.tx.put(PARTIES, &key, &parties)?;
     let before = ctx
         .tx
         .get::<RequestTimeline>(TIMELINE, &key)?
         .unwrap_or_default();
     let mut timeline = before;
-    timeline.record(change, annotated.header_digest, at);
+    if change == rtk_proto::StateChange::Decline {
+        // Header evidence survives erasure of the progress body and offline catch-up.
+        // An unsigned refusal before claiming is not a holder releasing a fence.
+        let Some(mut remaining) = ctx
+            .tx
+            .get::<std::collections::BTreeSet<DeviceId>>(REMAINING, &key)?
+        else {
+            return Ok(());
+        };
+        if !remaining.remove(&author.device) {
+            return Ok(());
+        }
+        ctx.tx.put(REMAINING, &key, &remaining)?;
+        if !remaining.is_empty() {
+            let roster = crate::space::shown_roster(ctx, space)?;
+            if roster.is_empty() {
+                return Ok(());
+            }
+            for member in roster {
+                if remaining.contains(&member.device)
+                    && policy.holds_at(member.principal, "claim", at)
+                    && still_eligible(ctx, &member, at)?
+                {
+                    return Ok(());
+                }
+            }
+        }
+        timeline.exhausted(annotated.header_digest, at);
+        if initial.is_none() {
+            crate::request::exhausted(ctx, statement, at)?;
+        }
+    } else {
+        timeline.record(change, annotated.header_digest, at);
+    }
     if timeline == before {
         return Ok(());
     }
@@ -96,6 +169,30 @@ pub(crate) fn record(
         &statement_key(space, request, annotated.header_digest),
         &annotated.seq,
     )
+}
+
+/// Judge the pool at the signed decline, even on later catch-up. Missing facts
+/// cannot establish that another worker lost eligibility.
+fn still_eligible(
+    ctx: &Ctx<'_>,
+    member: &rtk_proto::DeviceCertificate,
+    at: Timestamp,
+) -> Result<bool> {
+    let Some(facts) = crate::facts::load(ctx.tx, member.principal)? else {
+        return Ok(true);
+    };
+    let set = crate::receive::verdict(facts.device_set_naming(
+        ctx.tx,
+        at,
+        &ctx.inner.trust,
+        member,
+        None,
+    ))?;
+    Ok(set
+        .as_ref()
+        .ok()
+        .and_then(|set| set.device(member.device))
+        .is_none_or(|device| device.is_active()))
 }
 
 /// Whether the holder of a claim is still an active member device.
@@ -117,6 +214,10 @@ fn stands(ctx: &mut Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<bool> {
         device,
     ))?
     .is_ok())
+}
+
+pub(crate) fn known(tx: &Tx<'_>, space: SpaceId, request: RequestId) -> Result<bool> {
+    tx.exists(PARTIES, &crate::request::key(space, request))
 }
 
 pub(crate) fn burns_with_request(header: &PublicHeader) -> bool {
@@ -253,7 +354,7 @@ pub(crate) fn closure(
     tx: &Tx<'_>,
     held: &MessageRecord,
     tombstone: &Tombstone,
-) -> Result<Option<(RequestClosure, Vec<MessageRecord>)>> {
+) -> Result<Option<(RequestClosure, Vec<Proof>)>> {
     let header = &held.header.statement;
     let request = header.subject_request();
     let Some(timeline) =
@@ -282,8 +383,19 @@ pub(crate) fn closure(
                 return Ok(None);
             };
             match crate::receive::message(tx, header.space, seq)? {
-                Some(statement) => statements.push(statement),
-                None => return Ok(None),
+                Some(statement) => statements.push(Proof {
+                    annotation: statement.annotation,
+                    header: statement.header,
+                    sender: statement.sender,
+                }),
+                None => match tx
+                    .get::<Proof>(handoff::PROOF, &dependent_key(header.space, request, seq))?
+                {
+                    Some(proof) if proof.annotation.statement.header_digest == *digest => {
+                        statements.push(proof)
+                    }
+                    _ => return Ok(None),
+                },
             }
         }
         return Ok(Some((closure, statements)));

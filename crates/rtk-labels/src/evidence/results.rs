@@ -80,6 +80,9 @@ pub enum ResultTarget {
         second_class: String,
     },
     Group(String),
+    /// The selected engine, scoped by the run's build and configuration.
+    /// Suite observations confer no negotiated wire capabilities.
+    ExtensionRuntime(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,6 +223,16 @@ impl EvidenceManifest {
                     }
                     *coverage.entry(record.run.target.clone()).or_insert(true) &= passed;
                 }
+                ResultTarget::ExtensionRuntime(engine) => {
+                    if !matches!(engine.as_str(), "wasmi" | "wasmtime")
+                        || !matches!(
+                            record.run.kind,
+                            EvidenceKind::Implementation | EvidenceKind::Interoperability { .. }
+                        )
+                    {
+                        return Err(Error::invalid("unknown extension engine or evidence kind"));
+                    }
+                }
                 ResultTarget::Group(id) => {
                     if !manifest.groups.iter().any(|g| &g.id == id) {
                         return Err(Error::invalid("result names an undeclared high-risk group"));
@@ -283,5 +296,55 @@ impl EvidenceManifest {
             ));
         }
         Ok(())
+    }
+}
+
+/// §16.7 has a distinct question from independent sandbox review and
+/// runtime fault injection. Only a verified release can attest that the
+/// full suites and both comparisons ran for this exact build and engine.
+pub fn extension_runtime_label(
+    manifest: Option<&super::VerifiedManifest>,
+    engine: &str,
+) -> &'static str {
+    const UNPROVEN: &str = "unproven in this build";
+    let Some(verified) = manifest else {
+        return UNPROVEN;
+    };
+    let both = BTreeSet::from(["wasmi".to_owned(), "wasmtime".to_owned()]);
+    let mut required = BTreeSet::from([
+        "rtk-wasm",
+        "rtk-e2e/extensions",
+        "differential_numeric_results_and_traps",
+        "differential_structural_and_resource_corpus",
+    ]);
+    for record in &verified.manifest().results {
+        let run = record.run();
+        if !matches!(&run.target, ResultTarget::ExtensionRuntime(name) if name == engine) {
+            continue;
+        }
+        if run.outcome != RunOutcome::Passed {
+            return UNPROVEN;
+        }
+        let valid = match &run.kind {
+            EvidenceKind::Implementation => !run.case.starts_with("differential_"),
+            EvidenceKind::Interoperability {
+                implementations,
+                required_implementations,
+            } => {
+                run.case.starts_with("differential_")
+                    && implementations == &both
+                    && required_implementations == &both
+            }
+            _ => false,
+        };
+        if !valid {
+            return UNPROVEN;
+        }
+        required.remove(run.case.as_str());
+    }
+    if required.is_empty() {
+        "extension suite passed"
+    } else {
+        UNPROVEN
     }
 }

@@ -62,6 +62,10 @@ impl MembershipLock {
 pub struct GroupPolicy {
     pub profile: Profile,
     pub required: BTreeSet<CapabilityId>,
+    /// §23.2: every member must prove these capabilities for its running build.
+    /// A signed leaf only declares support. Omit the empty set to preserve old groups.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub required_proven: BTreeSet<CapabilityId>,
     pub membership: MembershipLock,
     pub history: HistoryPolicy,
     /// Release/org-pinned witness keys are carried unchanged; KT verifies their operators,
@@ -73,6 +77,7 @@ impl Default for GroupPolicy {
         Self {
             profile: Profile::Standard,
             required: BTreeSet::new(),
+            required_proven: BTreeSet::new(),
             membership: MembershipLock::Unlocked,
             history: HistoryPolicy::None,
             witness_keys: Vec::new(),
@@ -100,8 +105,17 @@ impl GroupPolicy {
             return Err(Error::Malformed);
         }
         rtk_proto::check_requirements(supported, &self.required)?;
+        rtk_proto::check_unattested(&self.required_proven)?;
         self.history.validate()?;
         match &self.membership {
+            MembershipLock::BridgedPair { .. }
+                if !self
+                    .required
+                    .iter()
+                    .any(|id| id.as_str() == rtk_types::capabilities::SPACE_BRIDGED_PAIR) =>
+            {
+                return Err(Error::MembershipLock);
+            }
             MembershipLock::Pair(p, q) if p == q => return Err(Error::MembershipLock),
             // A locked space is a sealed space (§6.11).
             lock if self.is_transparent() && *lock != MembershipLock::Unlocked => {
@@ -168,6 +182,7 @@ impl GroupPolicy {
             || self.membership != next.membership
             || self.is_transparent() != next.is_transparent()
             || !self.required.is_subset(&next.required)
+            || !self.required_proven.is_subset(&next.required_proven)
         {
             Err(Error::PolicyChanged)
         } else {

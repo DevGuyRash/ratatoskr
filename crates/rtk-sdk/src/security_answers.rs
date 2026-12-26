@@ -196,44 +196,70 @@ impl Endpoint {
     /// Every ledger entry of `message`'s space that took the message out of the group: the
     /// message itself, a range of its thread that includes it, or the whole space (§7.10).
     pub async fn message_disclosures(&self, message: MessageRef) -> Result<DisclosureAnswer> {
-        self.message_trace(message).await?;
         self.run(move |ctx| {
-            let held = crate::receive::held(ctx.tx, message)?;
+            let held = crate::diagnostics::readable_message(ctx, message)?;
             let thread = held.header.statement.thread;
             let (ledger, _) = crate::label_state::ledger(ctx.tx, message.space)?;
-            let ids: Vec<_> = ledger
-                .entries()
-                .map(|entry| entry.intent())
-                .filter(|intent| match &intent.object {
+            let mut paths = Vec::new();
+            let mut entries = Vec::new();
+            let mut unknown_link_scope = false;
+            for entry in ledger.entries() {
+                let intent = entry.intent();
+                let applies = match &intent.object {
                     rtk_proto::DisclosedObject::Message(target) => *target == message,
                     rtk_proto::DisclosedObject::ThreadRange {
                         thread: range,
                         from,
                         to,
                     } => *range == thread && (*from..=*to).contains(&message.seq),
-                    rtk_proto::DisclosedObject::Space => true,
-                })
-                .map(|intent| intent.ledger_id)
-                .collect();
-            let entries = ids
-                .into_iter()
-                .map(|id| {
-                    ledger
-                        .visible_entry(
-                            id,
-                            rtk_labels::ledger::DisclosureAccess {
-                                member: true,
-                                object_visible: true,
-                                inspect_disclosure: false,
-                            },
-                        )
-                        .map_err(|error| SdkError::Outcome(error.outcome()))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            Ok(DisclosureAnswer::new(
-                &entries,
-                ledger.broker_observation_views(),
-            ))
+                    rtk_proto::DisclosedObject::Space => match &intent.path {
+                        rtk_proto::DisclosurePath::Link(level) => {
+                            let included = crate::links::includes_message(
+                                ctx.tx, intent, *level, entry.exported_object(), message,
+                            )?;
+                            unknown_link_scope |= included.is_none() && entry.counts_as_exposure();
+                            included == Some(true)
+                        }
+                        _ => true,
+                    },
+                };
+                if !applies {
+                    continue;
+                }
+                let access = rtk_labels::ledger::DisclosureAccess {
+                    member: true,
+                    object_visible: true,
+                    inspect_disclosure: false,
+                };
+                let mut view = ledger
+                    .visible_entry(intent.ledger_id, access)
+                    .map_err(|error| SdkError::Outcome(error.outcome()))?;
+                // Narrow the display copy only. The signed intent stays unchanged.
+                if matches!(intent.path, rtk_proto::DisclosurePath::Link(_)) {
+                    view.intent.object = rtk_proto::DisclosedObject::Message(message);
+                }
+                entries.push(view);
+                if entry.counts_as_exposure() {
+                    paths.push(&intent.path);
+                }
+            }
+            let mut answer = DisclosureAnswer::new(&entries, ledger.broker_observation_views());
+            if unknown_link_scope {
+                answer.limits.push("It is unknown whether this message was included in a link whose source selection is unavailable here.".into());
+            }
+            answer
+                .limits
+                .extend(crate::operator_labels::storage_facts(ctx, message.space)?);
+            answer.limits.push(
+                "A burn cannot recall these copies if made. Other exposures may be unknown.".into(),
+            );
+            let limits = rtk_retention::limits::applicable(
+                &held.header.statement.kind,
+                crate::burn::quoted(ctx.tx, message)?,
+                paths,
+            );
+            answer.limits.extend(limits.into_iter().map(str::to_owned));
+            Ok(answer)
         })
         .await
     }
@@ -302,10 +328,11 @@ impl Endpoint {
 
     /// What burning `message` now would do, and which requests it is evidence for (§8.3, §8.4).
     pub async fn burn_consequences(&self, message: MessageRef) -> Result<BurnAnswer> {
-        self.message_trace(message).await?;
+        let disclosures = self.message_disclosures(message).await?;
         self.run(move |ctx| {
             let outcome = crate::receive::verdict(crate::ops::check_burn(ctx, message))?.err();
             Ok(BurnAnswer {
+                disclosures: Some(disclosures),
                 permitted: outcome.is_none(),
                 outcome,
                 evidence_lost: crate::acceptance::evidence_in(ctx, message)?,
@@ -317,45 +344,8 @@ impl Endpoint {
     /// The bounds and conditions of the assurance catalog this endpoint can check in `space`
     /// (§3.9, §7.6, §8.5). A condition not named in the result is not checked.
     pub async fn checked_conditions(&self, space: SpaceId) -> Result<CheckedConditions> {
-        self.run(move |ctx| {
-            use rtk_types::Param;
-            let policy = space::load(ctx.tx, space)?.policy;
-            let marks = crate::facts::marks_in(ctx, space)?;
-            let fresh = |at: Option<rtk_types::Timestamp>, bound| {
-                at.is_some_and(|at| at.is_fresh(ctx.now, bound))
-            };
-            let kt = fresh(marks.kt_at, policy.kt_max_staleness);
-            let witnessed = marks.kt_witnesses >= policy.witness_k;
-            let burns = fresh(
-                marks.burn.map(|(_, at)| at),
-                rtk_types::defaults::BURN_SYNC_MAX_STALENESS,
-            );
-            let mut conditions = std::collections::BTreeMap::from([
-                ("fresh KT head".to_owned(), kt),
-                ("k independent witnesses".to_owned(), witnessed),
-            ]);
-            // This device being late refutes the condition; its being in time says nothing about
-            // the other endpoints the condition is about.
-            if !burns {
-                conditions.insert(
-                    "endpoints sync within the configured freshness bound".to_owned(),
-                    false,
-                );
-            }
-            Ok(CheckedConditions {
-                conditions,
-                bounds: [
-                    (kt, Param::KtMaxStaleness),
-                    (witnessed, Param::KtWitnessK),
-                    (burns, Param::BurnSyncMaxStaleness),
-                ]
-                .into_iter()
-                .filter(|(holds, _)| !holds)
-                .map(|(_, bound)| bound)
-                .collect(),
-            })
-        })
-        .await
+        self.inspect(move |ctx| checked_conditions(ctx, space))
+            .await
     }
 
     /// What losing every device and the recovery code destroys for this principal (§4.6), as
@@ -443,4 +433,51 @@ fn unseen_growth(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<crate::EgressGrowt
         seq = Seq(seq.0 - 1);
     }
     Ok(growth)
+}
+
+pub(crate) fn observed_bounds(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+) -> Result<std::collections::BTreeMap<rtk_types::Param, bool>> {
+    use rtk_types::Param;
+    let policy = space::load(ctx.tx, space)?.policy;
+    let marks = crate::facts::marks_in(ctx, space)?;
+    let fresh =
+        |at: Option<rtk_types::Timestamp>, bound| at.is_some_and(|at| at.is_fresh(ctx.now, bound));
+    let kt = fresh(marks.kt_at, policy.kt_max_staleness);
+    let witnessed = marks.kt_witnesses >= policy.witness_k;
+    let burns = fresh(
+        marks.burn.map(|(_, at)| at),
+        rtk_types::defaults::BURN_SYNC_MAX_STALENESS,
+    );
+    Ok(std::collections::BTreeMap::from([
+        (Param::KtMaxStaleness, kt),
+        (Param::KtWitnessK, witnessed),
+        (Param::BurnSyncMaxStaleness, burns),
+    ]))
+}
+
+pub(crate) fn checked_conditions(ctx: &Ctx<'_>, space: SpaceId) -> Result<CheckedConditions> {
+    use rtk_types::Param;
+    let observations = observed_bounds(ctx, space)?;
+    let mut conditions = std::collections::BTreeMap::new();
+    for (&parameter, &holds) in &observations {
+        let name = match parameter {
+            Param::KtMaxStaleness => "fresh KT head",
+            Param::KtWitnessK => "k independent witnesses",
+            // One device being on time cannot establish timely burns by every peer.
+            Param::BurnSyncMaxStaleness if !holds => {
+                "endpoints sync within the configured freshness bound"
+            }
+            _ => continue,
+        };
+        conditions.insert(name.to_owned(), holds);
+    }
+    Ok(CheckedConditions {
+        conditions,
+        bounds: observations
+            .into_iter()
+            .filter_map(|(bound, holds)| (!holds).then_some(bound))
+            .collect(),
+    })
 }

@@ -118,17 +118,13 @@ fn a_forged_or_misplaced_annotation_is_rejected() {
     assert_eq!(gates.level(), WakeLevel::Normal);
 }
 
-/// PRD §11.5: a wake within the window of a granted one is given no grant of its own, and the one
-/// it joined caps its level. Nothing else stands in for a missing grant.
+/// PRD §11.5: only a signed join for this message and recipient replaces a missing grant.
 #[test]
-fn only_a_grant_within_the_window_stands_in_for_a_missing_one() {
+fn only_a_signed_join_stands_in_for_a_missing_grant() {
     let keys = keys();
-    let sent = send(
-        &keys,
-        header(Kind::Text, OpClass::Inform),
-        &text_body("x"),
-        &[],
-    );
+    let mut request = header(Kind::Text, OpClass::Inform);
+    request.wake_requested = WakeLevel::Urgent;
+    let sent = send(&keys, request, &text_body("x"), &[]);
     let mut deliver = sent.deliver.clone();
     deliver.annotation.statement.wake_granted = WakeLevel::None;
     deliver.annotation = Signed::sign(deliver.annotation.statement, &keys.broker).unwrap();
@@ -142,31 +138,43 @@ fn only_a_grant_within_the_window_stands_in_for_a_missing_one() {
         )
         .unwrap();
     let validated = validate(opened);
-    let level = |covering: &rtk_proto::DeliveryAnnotation| {
-        GatesPassed::attest_joined(&validated, WakeLevel::Interrupt, covering).level()
+    let level = |join: &Signed<WakeJoin>| {
+        GatesPassed::attest_joined(
+            &validated,
+            WakeLevel::Interrupt,
+            other_principal(),
+            join,
+            &keys.broker.verifying_key(),
+        )
+        .level()
     };
-    let earlier = |by: u64| rtk_proto::DeliveryAnnotation {
-        seq: rtk_types::Seq(own.seq.0 - 1),
-        delivered_at: rtk_types::Timestamp::from_millis(own.delivered_at.as_millis() - by),
-        wake_granted: WakeLevel::Urgent,
-        ..own.clone()
+    let mut decision = WakeJoin {
+        message: own.message_ref(),
+        recipient: other_principal(),
+        level: WakeLevel::Interrupt,
     };
+    let proof = Signed::sign(decision.clone(), &keys.broker).unwrap();
+    assert_eq!(level(&proof), WakeLevel::Urgent, "capped at the request");
+    decision.level = WakeLevel::Normal;
+    let mut proof = Signed::sign(decision.clone(), &keys.broker).unwrap();
     assert_eq!(
-        level(&earlier(0)),
+        level(&proof),
         WakeLevel::Normal,
-        "capped at the request"
+        "capped at the signed join"
     );
-    assert_eq!(level(&earlier(1_999)), WakeLevel::Normal);
-    assert_eq!(level(&earlier(2_000)), WakeLevel::None, "after the window");
-    let mut covering = earlier(0);
-    covering.wake_granted = WakeLevel::None;
-    assert_eq!(level(&covering), WakeLevel::None, "nothing was granted");
-    let mut covering = earlier(0);
-    covering.seq = own.seq;
-    assert_eq!(level(&covering), WakeLevel::None, "not an earlier message");
-    let mut covering = earlier(0);
-    covering.space = rtk_types::SpaceId::from_bytes([0xEE; 16]);
-    assert_eq!(level(&covering), WakeLevel::None, "another space");
+    proof.statement.level = WakeLevel::Urgent;
+    assert_eq!(level(&proof), WakeLevel::None, "altered decision");
+    decision.recipient = principal();
+    assert_eq!(
+        level(&Signed::sign(decision.clone(), &keys.broker).unwrap()),
+        WakeLevel::None
+    );
+    decision.recipient = other_principal();
+    decision.message.seq.0 += 1;
+    assert_eq!(
+        level(&Signed::sign(decision, &keys.broker).unwrap()),
+        WakeLevel::None
+    );
 }
 
 #[test]
@@ -607,4 +615,42 @@ fn a_copy_without_its_burned_excerpt_opens_only_as_a_redacted_one() {
     assert!(validate(opened).body().quote.is_none());
     sent.aad.push(0);
     assert!(open_redacted(&sent).is_err(), "everything else is checked");
+}
+
+#[test]
+fn attachment_deadline_is_committed_and_key_erasure_is_local_only() {
+    let keys = keys();
+    let mut body = full_body();
+    body.attachments[0].expires_at = Some(at(5000));
+    let mut sent = send(&keys, header(Kind::Text, OpClass::Inform), &body, &[4096]);
+    let local = |sent: &Sent| {
+        UnvalidatedMessage::from(sent.deliver.clone()).open_after_attachment_erasure(
+            &keys.broker.verifying_key(),
+            &keys.device.verifying_key(),
+            &sent.aad,
+            &sent.plaintext,
+        )
+    };
+    assert_eq!(
+        open(&keys, &sent).unwrap().body().attachments[0].expires_at,
+        Some(at(5000))
+    );
+    assert!(local(&sent).is_err());
+    body.attachments[0].expires_at = Some(at(6000));
+    sent.plaintext = body.to_plaintext(&[4096]).unwrap().1;
+    assert_eq!(
+        open(&keys, &sent).unwrap_err(),
+        ProtoError::HeaderMismatch("content_commitment")
+    );
+    body.attachments[0].expires_at = Some(at(5000));
+    body.attachments[0].sealed.key = rtk_crypto::AttachmentKey::from_bytes([0; 32]);
+    sent.plaintext = body.to_plaintext(&[4096]).unwrap().1;
+    assert_eq!(
+        open(&keys, &sent).unwrap_err(),
+        ProtoError::HeaderMismatch("content_commitment")
+    );
+    let opened = local(&sent).unwrap();
+    assert!(opened.body().attachments[0].erased());
+    assert!(opened.body().quote.is_some());
+    assert_eq!(opened.body().payload, body.payload);
 }

@@ -26,15 +26,7 @@ pub(super) async fn dispatch(
             );
             compose.reply_to = input.reply_to;
             compose.automatic = input.automatic;
-            compose.quote = input
-                .quote
-                .map(|quote| {
-                    Ok::<_, Error>(rtk_proto::Quote {
-                        excerpt_digest: rtk_sdk::excerpt_digest(&quote.excerpt).map_err(domain)?,
-                        excerpt: quote.excerpt,
-                    })
-                })
-                .transpose()?;
+            compose.quote = input.quote.map(quote).transpose()?;
             compose.retention = input.retention;
             if input.attachments.len() > MAX_ATTACHMENTS {
                 return Err(Error::malformed("attachments"));
@@ -75,23 +67,17 @@ pub(super) async fn dispatch(
                                 .await
                         }
                     };
-                    compose.attachments.push(prepared.map_err(domain)?);
+                    let prepared = prepared.map_err(domain)?;
+                    compose.attachments.push(match attachment.expires_at {
+                        Some(at) => prepared
+                            .expire_at(at, blobs.as_ref())
+                            .await
+                            .map_err(domain)?,
+                        None => prepared,
+                    });
                 }
             }
-            compose.mentions = input.mentions;
-            compose
-                .mentions
-                .extend(input.role_mentions.into_iter().map(|mention| {
-                    rtk_proto::Mention {
-                        target: rtk_proto::MentionTarget::Role {
-                            role: mention.role,
-                            // Zero asks the endpoint for the epoch in force when it queues this.
-                            membership_epoch: 0,
-                        },
-                        start: mention.start,
-                        end: mention.end,
-                    }
-                }));
+            compose.mentions = mentions(input.mentions, input.role_mentions);
             compose.refs = input
                 .refs
                 .into_iter()
@@ -164,6 +150,7 @@ pub(super) async fn dispatch(
                         return crate::api::completed(
                             operation,
                             rtk_api::dto::SendResult {
+                                idempotency_key: Some(input.idempotency_key),
                                 message,
                                 requested: input.wake,
                                 granted,
@@ -249,6 +236,16 @@ pub(super) async fn dispatch(
         }
         (OperationId::BurnOwnCopy, Request::BurnOwnCopy(input)) => {
             entry(&endpoint, input.message).await?;
+            if let Some(answer) = super::reports::before_burn(
+                operation,
+                &endpoint,
+                input.message,
+                input.preserve_for_report,
+            )
+            .await?
+            {
+                return Ok(answer);
+            }
             endpoint
                 .endpoint()
                 .burn_own_copy(input.message)
@@ -257,7 +254,12 @@ pub(super) async fn dispatch(
             context
                 .changes
                 .send_modify(|value| *value = value.wrapping_add(1));
-            crate::api::completed(operation, input)
+            crate::api::completed(
+                operation,
+                rtk_api::dto::MessageRequest {
+                    message: input.message,
+                },
+            )
         }
         (OperationId::AttachmentRead, Request::AttachmentRead(input)) => {
             let blobs = endpoint.sequencer().await?;
@@ -297,7 +299,28 @@ pub(super) async fn dispatch(
             }
         }
         (OperationId::Ack, Request::Ack(input)) => {
-            entry(&endpoint, input.message).await?;
+            let trace = endpoint
+                .endpoint()
+                .message_trace(input.message)
+                .await
+                .map_err(domain)?;
+            if !input.acted_upon
+                && (trace.burn.is_per_principal()
+                    || trace
+                        .burn
+                        .triggers
+                        .triggers()
+                        .contains(&rtk_types::BurnTrigger::AfterAck))
+                && let Some(answer) = super::reports::before_burn(
+                    operation,
+                    &endpoint,
+                    input.message,
+                    input.preserve_for_report,
+                )
+                .await?
+            {
+                return Ok(answer);
+            }
             if input.acted_upon {
                 endpoint.endpoint().acted_upon(input.message).await
             } else {
@@ -357,7 +380,37 @@ pub(super) async fn dispatch(
             }
             crate::api::completed(operation, super::thread::page(items, &page)?)
         }
-        (OperationId::ApprovalPropose, Request::ApprovalPropose(input)) => {
+        (OperationId::ApprovalStatus, Request::ApprovalStatus(input)) => crate::api::completed(
+            operation,
+            endpoint
+                .endpoint()
+                .approval_status(input)
+                .await
+                .map_err(domain)?,
+        ),
+        (OperationId::ApprovalAsk, Request::ApprovalAsk(input)) => {
+            queued(
+                operation,
+                endpoint.endpoint().ask_approval(input).await,
+                &context,
+            )
+            .await
+        }
+        (OperationId::ApprovalDecide, Request::ApprovalDecide(input)) => {
+            queued(
+                operation,
+                endpoint.endpoint().decide_approval(input).await,
+                &context,
+            )
+            .await
+        }
+        (OperationId::ApprovalPropose, Request::ApprovalPropose(input))
+        | (OperationId::ApprovalReject, Request::ApprovalReject(input)) => {
+            let decision = if operation == OperationId::ApprovalReject {
+                rtk_proto::ApprovalDecision::Reject
+            } else {
+                rtk_proto::ApprovalDecision::Approve
+            };
             // The request's typed arguments decide what the human is shown; the ask itself may
             // have been written by anyone in the space.
             let ask = endpoint
@@ -379,11 +432,7 @@ pub(super) async fn dispatch(
             }
             let expiry = rtk_env::Clock::now(&rtk_env::SystemClock)
                 .saturating_add(rtk_types::DurationMs::from_mins(10));
-            match endpoint
-                .endpoint()
-                .approve(ask, rtk_proto::ApprovalDecision::Approve, expiry)
-                .await
-            {
+            match endpoint.endpoint().approve(ask, decision, expiry).await {
                 Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => {
                     let held = endpoint
                         .endpoint()
@@ -399,7 +448,6 @@ pub(super) async fn dispatch(
                     )
                 }
                 Err(error) => Err(domain(error)),
-                // An operation no human must decide is approved by asking for it.
                 Ok(_) => Err(Error::refused(
                     Outcome::PolicyDenied,
                     "this request needs no human decision",
@@ -456,20 +504,37 @@ pub(super) async fn dispatch(
                 crate::secret_ends::burning(&context, &endpoint, input.message).await?;
             let client = endpoint.sequencer().await?;
             let accepted = client.burn(signed).await.map_err(domain)?;
+            // The burn has committed. A failed read cannot turn it into a refusal or grant
+            // access to ledger entries the caller could not read before the burn.
+            let missing = super::security::synchronize(&endpoint, &[input.message.space]).await;
+            let disclosures = endpoint
+                .endpoint()
+                .message_disclosures(input.message)
+                .await
+                .ok()
+                .map(|mut answer| {
+                    answer.limits.extend(missing);
+                    answer
+                });
             if let Some(gift) = unconfirmed {
                 return crate::api::reported(
                     operation,
                     Outcome::DurablyQueued,
                     None,
                     Some(&format!(
-                        "The message is burned, and the secret it gave is over on this device. {}",
-                        crate::secret_ends::unconfirmed(&gift)
+                        "The message is burned, and the secret it gave is over on this device. {}\n{}",
+                        crate::secret_ends::unconfirmed(&gift),
+                        disclosures
+                            .as_ref()
+                            .map(|d| d.summary())
+                            .unwrap_or_else(|| "Disclosure history unavailable.".into())
                     )),
                 );
             }
             crate::api::completed(
                 operation,
                 rtk_api::dto::BurnResult {
+                    disclosures,
                     generation: accepted.statement.generation,
                     seq: accepted.statement.seq,
                     #[cfg(feature = "notify")]
@@ -598,6 +663,7 @@ async fn reshare(
             Err(error) => return Err(domain(error)),
         }
         results.push(rtk_api::dto::SendResult {
+            idempotency_key: None,
             message: endpoint.endpoint().sent_ref(id).await.map_err(domain)?,
             requested: rtk_types::WakeLevel::None,
             granted: rtk_types::WakeLevel::None,
@@ -729,6 +795,7 @@ async fn cross_post_endpoint(
             crate::api::completed(
                 operation,
                 vec![rtk_api::dto::SendResult {
+                    idempotency_key: None,
                     message,
                     requested: rtk_types::WakeLevel::None,
                     granted: rtk_types::WakeLevel::None,
@@ -875,7 +942,7 @@ pub(super) async fn queued_changes(
             None,
             Some(SPACE_IS_PUBLIC),
         ),
-        Err(rtk_sdk::SdkError::Wake(error @ rtk_wake::WakeError::ReplyDepthLimit)) => {
+        Err(error @ rtk_sdk::SdkError::ReplyStopped(_)) => {
             crate::api::reported(operation, error.outcome(), None, Some(REPLIES_STOPPED))
         }
         Err(error) => Err(domain(error)),
@@ -887,7 +954,7 @@ const SPACE_IS_PUBLIC: &str = "PRD §6.2: this space is public now. Anyone can s
 
 /// What an agent is told when its automatic replies stop (§6.7 rule 6).
 pub(super) const REPLIES_STOPPED: &str = "PRD §6.7: automatic replies in this conversation have reached \
-    their limit, and so have edits of answered messages. Ask your controller; send what a person \
+    their limit, and so have edits of answered messages. Ask your controller to inspect reply_review in `rtk daemon status`. For a result, omit reply_to. Otherwise send what a person \
     asked for with `rtk send --directed`, or edit with `\"automatic\": false` in the `--args` of \
     `rtk message edit`";
 
@@ -1051,4 +1118,29 @@ async fn search(
             next_cursor: None,
         },
     )
+}
+
+pub(super) fn mentions(
+    mut mentions: Vec<rtk_proto::Mention>,
+    roles: Vec<rtk_api::dto::RoleMention>,
+) -> Vec<rtk_proto::Mention> {
+    mentions.extend(roles.into_iter().map(|mention| {
+        rtk_proto::Mention {
+            target: rtk_proto::MentionTarget::Role {
+                role: mention.role,
+                // Zero asks the endpoint for the epoch in force when it queues this.
+                membership_epoch: 0,
+            },
+            start: mention.start,
+            end: mention.end,
+        }
+    }));
+    mentions
+}
+
+pub(super) fn quote(input: rtk_api::dto::QuoteInput) -> Result<rtk_proto::Quote> {
+    Ok(rtk_proto::Quote {
+        excerpt_digest: rtk_sdk::excerpt_digest(&input.excerpt).map_err(domain)?,
+        excerpt: input.excerpt,
+    })
 }

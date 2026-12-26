@@ -51,6 +51,32 @@ async fn an_opted_in_authors_message_is_posted_once_with_its_disclosure_journale
         }
     );
     assert_eq!(s.texts(), ["release notes are ready"]);
+    let disclosures = s
+        .member
+        .endpoint
+        .disclosures(s.carrier, None, 128)
+        .await
+        .unwrap();
+    let post = disclosures
+        .iter()
+        .find(|entry| {
+            matches!(
+                entry.intent.statement.path,
+                rtk_proto::DisclosurePath::Bridge(_)
+            )
+        })
+        .unwrap();
+    let claims = s
+        .member
+        .endpoint
+        .effect_receipts(s.carrier, post.intent.statement.attempt_id)
+        .await
+        .unwrap();
+    assert_eq!(claims.len(), 1);
+    assert_eq!(
+        claims[0].statement.kind(),
+        rtk_proto::ReceiptKind::BridgePosted
+    );
     // The pass is resumable and exactly-once: nothing is posted twice.
     let again = s.bridge.mirror_pass(&registration).await.unwrap();
     assert_eq!(again, MirrorReport::default());
@@ -809,6 +835,10 @@ async fn a_crash_after_the_ledger_entry_resumes_the_same_post_without_a_duplicat
     rtk_env::failpoints::remove("executor.pb2");
     assert_eq!(interrupted.posted, 0, "{interrupted:?}");
     assert!(interrupted.deferred.is_some());
+    let waits = s.store.mirror_waits().await.unwrap();
+    assert_eq!(waits.len(), 1);
+    assert_eq!(waits[0].0, registration.config().id);
+    assert_eq!(Some(&waits[0].2), interrupted.deferred.as_ref());
     assert_eq!(
         s.fake.count(),
         0,
@@ -824,6 +854,7 @@ async fn a_crash_after_the_ledger_entry_resumes_the_same_post_without_a_duplicat
     // The next pass resumes that very request from its attempt log.
     let resumed = s.bridge.mirror_pass(&registration).await.unwrap();
     assert_eq!(resumed.posted, 1, "{resumed:?}");
+    assert!(s.store.mirror_waits().await.unwrap().is_empty());
     assert_eq!(s.texts(), ["survive a crash"]);
     let requests = s
         .member

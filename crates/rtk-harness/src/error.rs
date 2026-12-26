@@ -15,6 +15,8 @@ pub enum Error {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum TraceFailure {
+    #[error("missing decision")]
+    Missing,
     #[error("input digest mismatch")]
     Digest,
     #[error("unknown machine or schema")]

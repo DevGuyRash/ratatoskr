@@ -201,6 +201,7 @@ impl Endpoint {
             if value.device != ctx.inner.device || value.nonce != nonce {
                 return Err(SdkError::Outcome(Outcome::PolicyInputStale));
             }
+            ctx.inner.observe_clock(&ctx.inner.trust.broker, value.at);
             require_current(ctx, value.at)?;
             let mut peer_generation = None;
             for peer in peers {

@@ -31,6 +31,7 @@ fn frames_carry_typed_bodies_under_their_capability_and_operation() {
     let ack = Frame::wrap(
         8,
         &AttemptAck {
+            reconciliation: None,
             attempt_id: attempt(),
             position: 1,
             deduplicated: false,
@@ -62,6 +63,7 @@ fn the_memory_transport_carries_encoded_frames_both_ways() {
         assert_eq!(got.open::<CursorRead>().unwrap(), read);
 
         let end = CursorEnd {
+            e1_available: None,
             space: space(),
             through: Seq(12),
         };

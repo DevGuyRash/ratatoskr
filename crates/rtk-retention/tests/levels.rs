@@ -43,3 +43,42 @@ fn a_later_hold_raises_the_old_ceiling() {
     assert_eq!(effective.floor(), D::from_secs(10));
     assert_eq!(effective.ceiling(), Some(D::from_secs(10)));
 }
+
+#[test]
+fn cited_attachment_must_last_through_dispute_close_even_under_a_longer_live_policy() {
+    let sent = Timestamp::UNIX_EPOCH;
+    // Acceptance on day two and a thirty-day dispute window. The message lasts sixty days.
+    let contract = AcceptanceContract {
+        independently_reproducible: true,
+        request_deadline: sent.saturating_add(D::from_days(2)),
+        acceptance_deadline: D::ZERO,
+        dispute_window: D::from_days(30),
+    };
+    let end = sent.saturating_add(D::from_days(32));
+    let mut envelope = Envelope::new(
+        D::ZERO,
+        Ceiling::Finite(D::from_days(90)),
+        false,
+        Generation(2),
+    )
+    .unwrap();
+    let current = envelope.retention;
+    for (at, allowed) in [
+        (end.checked_sub(D::from_millis(1)).unwrap(), false),
+        (end, true),
+    ] {
+        let signed = RetentionClass::new(D::ZERO, Some(D::from_days(60)))
+            .unwrap()
+            .with_attachment_deadline(Some(at));
+        envelope.retention = rtk_retention::policy::live_retention(current, signed).unwrap();
+        let verdict = contract.check(&envelope, &Default::default(), sent);
+        if allowed {
+            verdict.unwrap();
+        } else {
+            assert_eq!(
+                verdict.unwrap_err().outcome(),
+                Outcome::BurnConflictsAcceptanceContract
+            );
+        }
+    }
+}

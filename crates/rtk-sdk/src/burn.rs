@@ -109,6 +109,7 @@ pub(crate) fn derived(
             }
             for (key, proposal) in page {
                 tx.delete(kind::PROPOSAL, proposal.as_bytes())?;
+                tx.delete(crate::approval::PROPOSED_AUDIENCE, proposal.as_bytes())?;
                 tx.delete("proposal-request", &key)?;
             }
         }
@@ -136,14 +137,62 @@ pub(crate) fn derived(
         crate::outbox::forget_body(tx, header.idempotency_key)?;
     }
     // A burning quoting reply takes its own quote entry with it.
-    if let Some(body) = body
-        && let Some(target) = body.reply_to
+    let evidence = tx.get::<Option<MessageRef>>(crate::reporting::EVIDENCE, &key)?;
+    if evidence.is_some() {
+        tx.delete(crate::reporting::EVIDENCE, &key)?;
+    }
+    if let Some(target) = body.and_then(|b| b.reply_to).or(evidence.flatten())
         && target.space == message.space
     {
         tx.delete(kind::QUOTE, &quote_key(target, message))?;
     }
     tx.delete(kind::REDACTION, &key)?;
+    tx.delete(crate::attachment::ERASED, &key)?;
     Ok(())
+}
+
+/// Before timed bodies were excluded from reporting, a denied message could leave
+/// its whole opening outside the attachment expiry index. Remove those copies once
+/// on upgrade, preserving the openings that moderators can actually verify (§9.4).
+pub(crate) fn discard_timed_evidence(tx: &Tx<'_>) -> Result<()> {
+    const DONE: &[u8] = b"timed-evidence-removed";
+    if tx.exists(kind::SINGLETON, DONE)? {
+        return Ok(());
+    }
+    let mut after = None;
+    loop {
+        let page = tx.scan_after::<Option<MessageRef>>(
+            crate::reporting::EVIDENCE,
+            &[],
+            after.as_deref(),
+            64,
+        )?;
+        if page.is_empty() {
+            break;
+        }
+        for (key, target) in page {
+            if let Some(bytes) = tx.get_secret(crate::reporting::EVIDENCE, &key)?
+                && crate::store::stored_body(&bytes)?.has_timed_attachments()
+            {
+                tx.delete(crate::reporting::EVIDENCE, &key)?;
+                if let Some(mut held) = tx.get::<MessageRecord>(kind::MESSAGE, &key)? {
+                    if let Some(target) =
+                        target.filter(|target| target.space == held.reference().space)
+                    {
+                        tx.delete(kind::QUOTE, &quote_key(target, held.reference()))?;
+                    }
+                    if matches!(held.status, MessageStatus::Denied(_))
+                        && rtk_proto::ClearMessage::decode(&held.mls).is_ok()
+                    {
+                        held.mls.clear();
+                        tx.put(kind::MESSAGE, &key, &held)?;
+                    }
+                }
+            }
+            after = Some(key);
+        }
+    }
+    tx.put(kind::SINGLETON, DONE, &())
 }
 
 /// Index a quoting reply by its target. A target already burned here never leaves its excerpt
@@ -165,6 +214,14 @@ pub(crate) fn track_quote(tx: &Tx<'_>, reply: MessageRef, body: &SealedBody) -> 
         redact(tx, reply, target, quote.excerpt_digest)?;
     }
     Ok(())
+}
+
+/// A reply once carried an excerpt of this message, even if already redacted here.
+pub(crate) fn quoted(tx: &Tx<'_>, target: MessageRef) -> Result<bool> {
+    Ok(tx
+        .scan_after::<QuoteEntry>(kind::QUOTE, &seq_key(target.space, target.seq), None, 1)?
+        .iter()
+        .any(|(_, (_, quoted, _))| *quoted == target))
 }
 
 /// The target burned: every quoting reply held here loses its excerpt.
@@ -209,6 +266,8 @@ pub(crate) fn redact_quotes_of(tx: &Tx<'_>, target: MessageRef) -> Result<()> {
 /// record the redaction marker.
 fn redact(tx: &Tx<'_>, reply: MessageRef, target: MessageRef, digest: [u8; 32]) -> Result<()> {
     let key = seq_key(reply.space, reply.seq);
+    // A redacted opening cannot be reported. Discard the entire quarantined copy.
+    tx.delete(crate::reporting::EVIDENCE, &key)?;
     if let Some(record) = tx.get::<MessageRecord>(kind::MESSAGE, &key)?
         && let Some(plaintext) = tx.get_secret(kind::MESSAGE, &key)?
     {
@@ -257,6 +316,7 @@ pub(crate) fn remaining(tx: &Tx<'_>, record: &MessageRecord) -> Result<bool> {
         && crate::outbox::holds_body(tx, header.idempotency_key)?;
     Ok(crate::archive::remaining(tx, message)?
         || tx.get_secret(kind::MESSAGE, &key)?.is_some()
+        || tx.exists(crate::reporting::EVIDENCE, &key)?
         || !record.mls.is_empty()
         || request_left
         || outbox_left

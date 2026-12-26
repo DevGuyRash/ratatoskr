@@ -92,9 +92,26 @@ pub struct DaemonRequest {
     pub role: DaemonRole,
 }
 
+/// The last mirror pass for an attached bridge stopped (§8.5, §17.6).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MirrorWait {
+    #[schemars(with = "Via<RegistrationId>")]
+    pub registration: RegistrationId,
+    #[schemars(with = "Via<Timestamp>")]
+    pub since: Timestamp,
+    #[schemars(with = "Via<Outcome>")]
+    pub outcome: Outcome,
+}
+
 /// Observed role state, without process credentials.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DaemonStatus {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mirror_waits: Vec<MirrorWait>,
+    /// Controller, should this agent answer this message? Inspect it before directing a reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<MessageRef>>")]
+    pub reply_review: Option<MessageRef>,
     /// A detail-key retirement pass failed and awaits retry (PRD §7.10/C1).
     pub retirement_overdue: bool,
     pub running: Vec<DaemonRole>,
@@ -385,6 +402,9 @@ pub struct JoinLinkInput {
 /// Where a request to join or a redeemed join link stands.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct JoinView {
+    /// How to follow a pending admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
     #[schemars(with = "Via<RequestId>")]
@@ -403,6 +423,12 @@ pub struct JoinView {
     /// For a redeemed link: where it leads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest_of: Option<GuestOfView>,
+}
+
+impl JoinView {
+    pub fn next_step(state: &RequestStateView) -> Option<String> {
+        (*state == RequestStateView::Submitted).then(|| "Keep the daemon running. Save space and request for request_get (rtk request get --args). Check status.waiting, status.outcome and status.accepted. Use join_get for pending comparison details.".into())
+    }
 }
 
 /// The space a join link leads to. Whoever joins by it is a guest there: it reads every thread
@@ -916,7 +942,7 @@ pub struct ConfirmRequest {
 }
 
 /// A decision another member asked the space's approvers for, that the caller, one of them, has not
-/// made. `approval.propose` on `message` prepares it.
+/// made. Use `approval.propose` for agreement or `approval.reject` for refusal.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ApprovalAskView {
     #[schemars(with = "Via<MessageRef>")]
@@ -929,7 +955,7 @@ pub struct ApprovalAskView {
     pub rendered: String,
 }
 
-/// Prepare or submit an approval; only canonical signed decisions authorize consumption.
+/// Check an existing proposal. The daemon requires a separate ceremony and never submits this artifact.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ApproveRequest {
@@ -1550,6 +1576,17 @@ pub struct DirectorySearchRequest {
 /// Published card, using the canonical wire record.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CardResult {
+    pub name: String,
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub principal: Option<PrincipalId>,
+    pub declared_disclosure: Option<CardDisclosure>,
+    /// Only the publisher's signature and identity are checked for these claims.
+    #[schemars(with = "Option<Via<WakeTier>>")]
+    pub declared_wake_tier: Option<WakeTier>,
+    #[schemars(with = "Option<Via<EnforcementClass>>")]
+    pub declared_enforcement: Option<EnforcementClass>,
+    #[schemars(with = "Option<Via<ReachClass>>")]
+    pub declared_reach: Option<ReachClass>,
     #[schemars(
         description = "Canonical RCE artifact: Card. Signatures and authority are verified by the executor."
     )]
@@ -1691,4 +1728,71 @@ pub struct ConfigDocument {
 pub struct ConfigResult {
     pub toml: String,
     pub restart_required: bool,
+}
+
+/// The argument audience of an approval question (§6.9). Subscribers are a live group.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub enum ApprovalAudience {
+    /// All current members may receive the arguments. Membership may change before delivery.
+    ThreadSubscribers(#[schemars(with = "Vec<Via<PrincipalId>>")] Vec<PrincipalId>),
+    Principals(#[schemars(with = "Vec<Via<PrincipalId>>")] Vec<PrincipalId>),
+}
+
+/// Echo the ask from approval.status. A changed target, policy or audience requires another look.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalAskRequest {
+    pub target: RequestRef,
+    #[schemars(with = "Via<MessageRef>")]
+    pub original: MessageRef,
+    #[schemars(with = "Via<Generation>")]
+    pub generation: Generation,
+    pub audience: ApprovalAudience,
+}
+
+/// A signed answer observed here. Only the executor checks whether it counts at commit.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ApprovalAnswer {
+    #[schemars(with = "Via<MessageRef>")]
+    pub message: MessageRef,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub approver: PrincipalId,
+    pub decision: ApprovalDecisionView,
+    #[schemars(with = "Via<Timestamp>")]
+    pub expiry: Timestamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ApprovalStatusView {
+    pub ask: ApprovalAskRequest,
+    pub operation: String,
+    pub ceremony_required: bool,
+    pub threshold: u32,
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub approvers: Vec<PrincipalId>,
+    /// Matching questions already sequenced here.
+    #[schemars(with = "Vec<Via<MessageRef>>")]
+    pub questions: Vec<MessageRef>,
+    /// Matching signatures under this policy, excluding revoked answers. This is not authorization.
+    pub answers: Vec<ApprovalAnswer>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalDecisionRequest {
+    #[schemars(with = "Via<MessageRef>")]
+    pub message: MessageRef,
+    pub decision: ApprovalDecisionView,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalThresholdRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<Generation>")]
+    pub if_generation: Generation,
+    /// Number of distinct approvers required, at least one.
+    pub threshold: u32,
 }

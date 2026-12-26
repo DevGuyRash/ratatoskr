@@ -148,7 +148,7 @@ async fn a_space_is_listed_joined_by_request_and_unlisted_from_the_cli() {
     assert_eq!(card.accepted_operations, ["advise"]);
     assert_eq!(card.join_mode, Some(rtk_proto::JoinMode::RequestToJoin));
     assert!(card.admission_key.is_some());
-    assert_eq!(card.label, ConfidentialityLabel::Sealed);
+    assert_eq!(card.label, Some(ConfidentialityLabel::Sealed));
 
     // The owner declares what only members see, before there is another member to see it. The
     // quiet hours shown are the ones that hold wakes back.
@@ -314,7 +314,7 @@ async fn an_admission_agent_lets_a_requester_in_under_the_label_that_was_shown()
     assert_eq!(chosen["label"], "open-sealed");
     eventually(async || {
         search(outsider, "orchard").await.pop().filter(|card| {
-            card.label == ConfidentialityLabel::OpenSealed
+            card.label == Some(ConfidentialityLabel::OpenSealed)
                 && card.join_mode == Some(rtk_proto::JoinMode::AutoAdmit)
         })
     })

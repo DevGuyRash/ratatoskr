@@ -7,13 +7,31 @@ use rtk_sdk::BrokerClient;
 use rtk_types::{DurationMs, Timestamp};
 use std::sync::Arc;
 
+/// Wire fields of a private observation, for the dishonest sibling below.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Observation {
+    signal: rtk_sdk::ReputationSignal,
+    header: rtk_proto::SignedHeader,
+    annotation: rtk_proto::SignedAnnotation,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    answered: bool,
+    answer: Option<(
+        rtk_proto::Signed<rtk_sdk::ReputationResponse>,
+        rtk_proto::SignedHeader,
+        rtk_proto::SignedAnnotation,
+    )>,
+}
+
 async fn history<P, J>(pki: &Pki, clock: &ManualClock, broker: &common::TestBroker<P, J>)
 where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
     J: rtk_store::JournalStore + Send + Sync + 'static,
 {
     let alice = Member::enroll(pki, 4601, PrincipalKind::Human).await;
-    let bob = Member::enroll(pki, 4602, PrincipalKind::Human).await;
+    let mut bob = Member::enroll(pki, 4602, PrincipalKind::Human).await;
+    let phone = bob.link_device(pki, 4603).await;
+    introduce(&bob, &phone).await;
+    introduce(&alice, &phone).await;
     introduce(&alice, &bob).await;
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
@@ -98,27 +116,30 @@ where
     }
     // Bob reports a defect in what Alice owns: his endpoint derives a signal about her from the
     // report itself, and shows it to her (§13.3).
-    let id = bob
-        .endpoint
-        .report_defect(
-            space,
-            Some(thread),
-            rtk_proto::DefectReport {
-                target: "engine".into(),
-                steps: vec!["start it".into()],
-                observed: "it stalls".into(),
-                expected: "it runs".into(),
-                severity: rtk_proto::Severity::High,
-                fingerprint: "stall-1".into(),
-            },
-            false,
-            rtk_types::RequestId::from_bytes([77; 16]),
-            [77; 32],
-        )
-        .await
-        .unwrap();
-    b.wait_accepted(id, WAIT).await.unwrap();
-    let report = bob.endpoint.sent_ref(id).await.unwrap();
+    let file = async |key: u8| {
+        let id = bob
+            .endpoint
+            .report_defect(
+                space,
+                Some(thread),
+                rtk_proto::DefectReport {
+                    target: "engine".into(),
+                    steps: vec!["start it".into()],
+                    observed: "it stalls".into(),
+                    expected: "it runs".into(),
+                    severity: rtk_proto::Severity::High,
+                    fingerprint: format!("stall-{key}"),
+                },
+                false,
+                rtk_types::RequestId::from_bytes([key; 16]),
+                [key; 32],
+            )
+            .await
+            .unwrap();
+        b.wait_accepted(id, WAIT).await.unwrap();
+        bob.endpoint.sent_ref(id).await.unwrap()
+    };
+    let report = file(77).await;
     let signals = async |endpoint: &rtk_sdk::Endpoint| {
         endpoint.reputation_observations(Some(space)).await.unwrap()
     };
@@ -135,6 +156,31 @@ where
     })
     .await;
     assert_eq!(signals(&alice.endpoint).await[0].signal, observed[0].signal);
+    // The phone never joined the original space. It learns earlier observations only
+    // when it joins the owner's note, without getting a copy of the report.
+    let online = || BrokerClient::start(phone.endpoint.clone(), broker.connector());
+    let p = online();
+    p.connected(WAIT).await.unwrap();
+    assert!(signals(&phone.endpoint).await.is_empty());
+    let notes = bob
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            rtk_sdk::SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    common::join(pki, &bob, &b, &phone, notes).await;
+    eventually(&phone.endpoint, || async {
+        !signals(&phone.endpoint).await.is_empty()
+    })
+    .await;
+    let shared = signals(&phone.endpoint).await;
+    assert_eq!(shared.len(), 1);
+    assert_eq!(shared[0].signal, observed[0].signal);
+    assert!(shared[0].evidence_unavailable);
+    assert!(shared[0].response.is_none());
+    p.close().await;
     // Only the subject can answer, and the answer reaches the observer.
     assert_eq!(
         rtk_types::HasOutcome::outcome(
@@ -163,10 +209,147 @@ where
         signals(&alice.endpoint).await[0].response.is_some()
     })
     .await;
+    let p = online();
+    p.connected(WAIT).await.unwrap();
+    eventually(&phone.endpoint, || async {
+        signals(&phone.endpoint)
+            .await
+            .iter()
+            .any(|view| view.response.is_some())
+    })
+    .await;
+    let caught_up = signals(&phone.endpoint).await;
+    assert_eq!(caught_up.len(), 1, "the answer did not add a second vote");
+    assert_eq!(
+        caught_up[0].response,
+        signals(&alice.endpoint).await[0].response
+    );
+    assert_eq!(
+        phone
+            .endpoint
+            .reputation_response_ref(report)
+            .await
+            .unwrap(),
+        alice
+            .endpoint
+            .reputation_response_ref(report)
+            .await
+            .unwrap()
+    );
+
+    // A sibling cannot claim the desk's report as its own or speak for the desk.
+    let mut copies = Vec::new();
+    for row in phone.endpoint.history(notes).await.unwrap() {
+        if let Ok(body) = phone.endpoint.body(row.message).await
+            && let rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) =
+                body.payload
+            && name == "rtk-sdk.observation/1"
+        {
+            copies.push(body);
+        }
+    }
+    let original = copies.first().unwrap();
+    let copy = || {
+        rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+            name: "rtk-sdk.observation/1".into(),
+            body: original.clone(),
+        })
+    };
+    let outside = bob
+        .endpoint
+        .send(rtk_sdk::Compose::new(space, thread, copy()))
+        .await;
+    assert_eq!(
+        rtk_types::HasOutcome::outcome(&outside.unwrap_err()),
+        rtk_types::Outcome::PolicyDenied
+    );
+    let mut forged: Observation = rtk_codec::from_slice(original).unwrap();
+    forged.signal.observer = phone.device;
+    let thread = phone.endpoint.space_info(notes).await.unwrap().main_thread;
+    for (body, expected) in [
+        (original.clone(), rtk_types::Outcome::PolicyDenied),
+        (
+            rtk_codec::to_vec(&forged).unwrap(),
+            rtk_types::Outcome::TargetMismatch,
+        ),
+    ] {
+        let payload = rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+            name: "rtk-sdk.observation/1".into(),
+            body,
+        });
+        let id = phone
+            .endpoint
+            .send(rtk_sdk::Compose::new(notes, thread, payload))
+            .await
+            .unwrap();
+        let seq = p.wait_accepted(id, WAIT).await.unwrap();
+        eventually(&bob.endpoint, || async {
+            bob.endpoint.space_info(notes).await.unwrap().cursor >= seq
+        })
+        .await;
+        let row = bob
+            .endpoint
+            .history(notes)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|row| row.message.seq == seq)
+            .unwrap();
+        assert_eq!(row.status, rtk_sdk::HistoryStatus::Denied(expected));
+    }
+    assert_eq!(signals(&bob.endpoint).await.len(), 1);
+    // A fresh observation travels immediately, without another join or an answer.
+    let second = file(78).await;
+    eventually(&phone.endpoint, || async {
+        let views = signals(&phone.endpoint).await;
+        views.len() == 2
+            && views.iter().any(|view| {
+                view.signal.evidence == second
+                    && view.signal.observer == bob.device
+                    && view.response.is_none()
+            })
+    })
+    .await;
+    p.close().await;
+    // A device removed from the owner's active set no longer contributes to its view.
+    let key = rtk_crypto::KeyStore::signing_key(&*bob.keystore, rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let removal = rtk_proto::Signed::sign(
+        rtk_identity::DeviceSetRemoval {
+            principal: bob.principal,
+            device: bob.device,
+            removed_at: pki.now(),
+        },
+        &key,
+    )
+    .unwrap();
+    phone
+        .endpoint
+        .record_device_removal(removal, key.verifying_key())
+        .await
+        .unwrap();
+    assert!(signals(&phone.endpoint).await.is_empty());
+    let stale = phone
+        .endpoint
+        .send(rtk_sdk::Compose::new(notes, thread, copy()))
+        .await;
+    assert_eq!(
+        rtk_types::HasOutcome::outcome(&stale.unwrap_err()),
+        rtk_types::Outcome::PolicyDenied
+    );
     bob.endpoint.burn_local(report).await.unwrap();
-    assert!(signals(&bob.endpoint).await[0].evidence_unavailable);
     assert!(
-        !signals(&alice.endpoint).await[0].evidence_unavailable,
+        signals(&bob.endpoint)
+            .await
+            .iter()
+            .any(|view| view.signal.evidence == report && view.evidence_unavailable)
+    );
+    assert!(
+        signals(&alice.endpoint)
+            .await
+            .iter()
+            .any(|view| view.signal.evidence == report && !view.evidence_unavailable),
         "Alice still holds the report she was sent"
     );
     bob.endpoint.burn_local(message).await.unwrap();
@@ -267,4 +450,266 @@ async fn quiet_hours_are_shown_by_choice_and_follow_the_setting() {
         (shown.version + 1, due),
         "the refresh declared it, once"
     );
+}
+
+/// §13.3. A shared space alone, a DM alone and even a partner in both are insufficient.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn observations_use_only_existing_direct_spaces_with_current_colleagues() {
+    use rtk_proto::{ControlPayload, Payload};
+    use rtk_sdk::{Compose, SpaceKind};
+    use rtk_types::{HasOutcome, Outcome};
+    let mut pki = common::system_pki();
+    let mut partner = pki.peer_org(9);
+    partner.broker = pki.broker.clone();
+    let broker = pki.sqlite_broker();
+    let owner = Member::enroll(&pki, 4651, PrincipalKind::Human).await;
+    let observer = Member::enroll(&pki, 4652, PrincipalKind::Human).await;
+    let peer = Member::enroll(&pki, 4653, PrincipalKind::Human).await;
+    let foreign = Member::enroll(&partner, 4654, PrincipalKind::Human).await;
+    let outside = Member::enroll(&pki, 4655, PrincipalKind::Human).await;
+    let members = [&owner, &observer, &peer, &foreign, &outside];
+    for (index, member) in members.iter().enumerate() {
+        for other in &members[..index] {
+            introduce(member, other).await;
+        }
+    }
+    let [a, b, c, d, e] =
+        members.map(|m| BrokerClient::start(m.endpoint.clone(), broker.connector()));
+    for client in [&a, &b, &c, &d, &e] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let space = owner
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    for member in [&foreign, &peer, &observer] {
+        common::join(&pki, &owner, &a, member, space).await;
+    }
+    let epoch = owner.endpoint.space_info(space).await.unwrap().epoch;
+    for member in [&foreign, &peer, &observer] {
+        eventually(&member.endpoint, || async {
+            member.endpoint.space_info(space).await.unwrap().epoch == epoch
+        })
+        .await;
+        common::confirm_growth(member, space).await;
+    }
+    let other_org = direct_space(&pki, &observer, &b, &foreign).await;
+    let other_space = direct_space(&pki, &observer, &b, &outside).await;
+    let report = async |key: u8| {
+        let id = observer
+            .endpoint
+            .report_defect(
+                space,
+                None,
+                rtk_proto::DefectReport {
+                    target: "engine".into(),
+                    steps: vec!["start".into()],
+                    observed: "stopped".into(),
+                    expected: "running".into(),
+                    severity: rtk_proto::Severity::High,
+                    fingerprint: format!("engine-{key}"),
+                },
+                false,
+                rtk_types::RequestId::from_bytes([key; 16]),
+                [key; 32],
+            )
+            .await
+            .unwrap();
+        b.wait_accepted(id, WAIT).await.unwrap();
+        observer.endpoint.sent_ref(id).await.unwrap()
+    };
+    let first = report(1).await;
+    let views = async |m: &Member| {
+        m.endpoint
+            .reputation_observations(Some(space))
+            .await
+            .unwrap()
+    };
+    eventually(&owner.endpoint, || async {
+        views(&owner)
+            .await
+            .iter()
+            .any(|v| v.signal.evidence == first)
+    })
+    .await;
+    assert_eq!(
+        observer
+            .endpoint
+            .direct_space(peer.principal)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(views(&peer).await.is_empty());
+
+    // The colleague opened this pair, so the creator's policy names the observer as peer.
+    let pair = direct_space(&pki, &peer, &c, &observer).await;
+    let second = report(2).await;
+    eventually(&peer.endpoint, || async { !views(&peer).await.is_empty() }).await;
+    let learned = views(&peer).await;
+    assert_eq!(learned.len(), 1);
+    assert_eq!(learned[0].signal.evidence, second);
+    assert_eq!(learned[0].signal.subject, owner.principal);
+    assert_eq!(learned[0].observer_principal, observer.principal);
+    assert_eq!(learned[0].signal.observer, observer.device);
+    assert!(
+        learned[0].evidence_unavailable,
+        "only the owner got the report body"
+    );
+    eventually(&owner.endpoint, || async {
+        views(&owner)
+            .await
+            .iter()
+            .any(|v| v.signal.evidence == second)
+    })
+    .await;
+    let reply = owner
+        .endpoint
+        .respond_reputation_evidence(second, "Repaired".into())
+        .await
+        .unwrap();
+    a.wait_accepted(reply, WAIT).await.unwrap();
+    eventually(&peer.endpoint, || async {
+        views(&peer).await.iter().any(|v| v.answered)
+    })
+    .await;
+    let updated = views(&peer).await;
+    assert_eq!(updated.len(), 1);
+    assert!(updated[0].response.is_none());
+    assert_eq!(
+        peer.endpoint.reputation_response_ref(second).await.unwrap(),
+        None
+    );
+    assert!(views(&observer).await.iter().any(|v| {
+        v.signal.evidence == second
+            && v.response
+                .as_ref()
+                .is_some_and(|r| r.statement.text == "Repaired")
+    }));
+    let mut copies = vec![];
+    for row in peer.endpoint.history(pair).await.unwrap() {
+        if let Ok(body) = peer.endpoint.body(row.message).await
+            && let Payload::Control(ControlPayload::Domain { name, body: bytes }) = &body.payload
+            && name == "rtk-sdk.observation/1"
+        {
+            let copy: Observation = rtk_codec::from_slice(bytes).unwrap();
+            assert!(
+                copy.answer.is_none(),
+                "no answer text or header in the pair"
+            );
+            assert!(!row.host_readable);
+            assert!(
+                peer.endpoint
+                    .inbox_entry(row.message)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            copies.push(body.payload);
+        }
+    }
+    assert_eq!(copies.len(), 2);
+    let replay = async |channel| {
+        let thread = observer
+            .endpoint
+            .space_info(channel)
+            .await
+            .unwrap()
+            .main_thread;
+        observer
+            .endpoint
+            .send(Compose::new(channel, thread, copies[0].clone()))
+            .await
+    };
+    for (member, channel) in [(&foreign, other_org), (&outside, other_space)] {
+        assert_eq!(
+            replay(channel).await.unwrap_err().outcome(),
+            Outcome::PolicyDenied
+        );
+        assert!(views(member).await.is_empty());
+    }
+
+    // Hold a valid encrypted copy. Removal in the source space does not remove the DM.
+    b.close().await;
+    let id = replay(pair).await.unwrap();
+    let (_, send) = observer
+        .endpoint
+        .outbox_batch(128)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|(queued, _)| *queued == id)
+        .unwrap();
+    assert_eq!(
+        send.header.statement.wake_requested,
+        rtk_types::WakeLevel::None
+    );
+    let remove = owner
+        .endpoint
+        .remove_device(space, observer.device)
+        .await
+        .unwrap();
+    let seq = a.wait_accepted(remove, WAIT).await.unwrap();
+    eventually(&peer.endpoint, || async {
+        peer.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    assert!(
+        views(&peer).await.is_empty(),
+        "removed observers stop counting"
+    );
+    let accepted: rtk_proto::SendAccepted = broker
+        .sequence_raw(observer.device, send)
+        .await
+        .open()
+        .unwrap();
+    let late = accepted.annotation.statement.message_ref();
+    eventually(&peer.endpoint, || async {
+        peer.endpoint.space_info(pair).await.unwrap().cursor >= late.seq
+    })
+    .await;
+    let row = peer
+        .endpoint
+        .history(pair)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.message == late)
+        .unwrap();
+    assert_eq!(
+        row.status,
+        rtk_sdk::HistoryStatus::Denied(Outcome::PolicyDenied)
+    );
+
+    // The disconnected observer learns of a device removal after preparation.
+    let key = rtk_crypto::KeyStore::signing_key(&*peer.keystore, rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let removal = rtk_proto::Signed::sign(
+        rtk_identity::DeviceSetRemoval {
+            principal: peer.principal,
+            device: peer.device,
+            removed_at: pki.now(),
+        },
+        &key,
+    )
+    .unwrap();
+    observer
+        .endpoint
+        .record_device_removal(removal, key.verifying_key())
+        .await
+        .unwrap();
+    let released = observer.endpoint.outbox_batch(128).await.unwrap();
+    assert!(!released.iter().any(|(queued, _)| *queued == id));
+    assert_eq!(
+        observer.endpoint.outbox_status(id).await.unwrap(),
+        rtk_sdk::OutboxStatus::Failed(Outcome::PolicyDenied)
+    );
+    for client in [a, c, d, e] {
+        client.close().await;
+    }
 }

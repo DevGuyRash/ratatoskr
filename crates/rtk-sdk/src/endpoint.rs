@@ -112,6 +112,7 @@ pub(crate) fn shared_lock<K: Ord>(locks: &SharedLocks<K>, key: K) -> Arc<tokio::
 }
 
 pub(crate) struct Inner {
+    pub trace: std::sync::OnceLock<Arc<dyn rtk_env::TraceSink>>,
     pub db: Db,
     pub keystore: Arc<dyn KeyStore>,
     /// The device keys in use: replaced once a device-key rotation completes (§4.5).
@@ -128,9 +129,8 @@ pub(crate) struct Inner {
     pub startup: Mutex<StartupState>,
     /// Set when a broker's record was found behind this endpoint's state.
     pub regressed: std::sync::atomic::AtomicBool,
-    /// How far this machine's clock was ahead of the broker's when the last session began, in
-    /// milliseconds.
-    pub clock_ahead: std::sync::atomic::AtomicI64,
+    /// Last measured offset from the home broker in milliseconds, for diagnostics only.
+    clock_ahead: std::sync::atomic::AtomicI64,
     /// The spaces that the session under way has read to where they stood when it resumed them.
     pub read_to_end: std::sync::Mutex<BTreeSet<SpaceId>>,
     duplicate: std::sync::atomic::AtomicBool,
@@ -140,6 +140,10 @@ pub(crate) struct Inner {
     pub effect_locks: crate::effect::EffectLocks,
     /// One complete evidence replay per space, shared by every endpoint client.
     pub evidence_locks: crate::evidence::ReplayLocks,
+    /// One speculative MLS application opening at a time per group.
+    pub openings: SharedLocks<SpaceId>,
+    #[cfg(feature = "test-support")]
+    pub opened: std::sync::OnceLock<Box<dyn Fn(SpaceId) + Send + Sync>>,
     /// One sender at a time for each commit that `commit_native_change` sends.
     pub commit_locks: SharedLocks<crate::OutboxId>,
     /// Wake state that lasts across dispatches.
@@ -165,6 +169,19 @@ pub(crate) struct Inner {
 }
 
 impl Inner {
+    /// Only after verifying a dated answer to this device's nonce. A partner's time
+    /// must not replace the home broker's. Keep the observation even on refusal.
+    pub(crate) fn observe_clock(&self, signer: &VerifyingKey, at: Timestamp) {
+        if signer == &self.trust.broker {
+            let own = self.clock.now().as_millis();
+            let by = i64::try_from(own.abs_diff(at.as_millis())).unwrap_or(i64::MAX);
+            self.clock_ahead.store(
+                if own >= at.as_millis() { by } else { -by },
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
+
     /// The adopted WebAuthn verifier, when the deployment supplied one: passkey assertions are
     /// verified with it, and without it a passkey's statements and bindings are refused (§4.11).
     pub(crate) fn webauthn(&self) -> Option<&dyn rtk_identity::WebAuthnVerifier> {
@@ -201,6 +218,7 @@ pub struct Endpoint {
 /// One live endpoint transaction with everything a decision needs.
 pub(crate) struct Ctx<'a> {
     pub inner: &'a Inner,
+    pub preview: Option<Preview>,
     pub tx: &'a Tx<'a>,
     /// The time to judge by: this device's own, or an item's while that is judged at the time the
     /// sequencer gave it.
@@ -217,9 +235,40 @@ pub(crate) struct Ctx<'a> {
     pub unjudged: std::cell::Cell<bool>,
     /// Whether waiting items may be tried now ([`crate::receive::retry_waiting`]).
     pub waiting: std::cell::Cell<crate::receive::Waiting>,
+    pub opening: Option<crate::opening::Opening>,
 }
 
 impl Ctx<'_> {
+    pub(crate) fn retry_after(
+        &mut self,
+        policy: rtk_delivery::RetryPolicy,
+        failures: u32,
+        started: Timestamp,
+    ) -> rtk_delivery::Result<rtk_delivery::RetryDecision> {
+        let Some(sink) = self.inner.trace.get() else {
+            return rtk_delivery::retry_after(policy, failures, self.now, started, self.rng);
+        };
+        let mut samples = Vec::new();
+        let result = rtk_delivery::retry_with_samples(policy, failures, self.now, started, || {
+            let sample = self.rng.next_u64();
+            samples.push(sample);
+            Some(sample)
+        });
+        let input = rtk_delivery::trace::Input::Retry {
+            policy,
+            failures,
+            started,
+            samples,
+        };
+        sink.record(rtk_env::TraceRecord::new(
+            input.machine(),
+            rtk_codec::to_vec(&input).unwrap_or_default(),
+            rtk_delivery::trace::encode(&result).unwrap_or_default(),
+            self.now,
+        ));
+        result
+    }
+
     /// Isolate each independent recovery item. Snapshot keys before modifying rows
     /// so a failed decode or write cannot undo other work or skip the next key.
     pub(crate) fn recover_records(
@@ -318,7 +367,10 @@ pub(crate) fn supported() -> BTreeSet<CapabilityId> {
         .map(|def| def.capability_id())
         .collect();
     for extra in [
+        rtk_types::capabilities::SPACE_CONTROLS,
         "space.direct",
+        rtk_types::capabilities::SPACE_BRIDGED_PAIR,
+        rtk_types::capabilities::WAKE_JOIN,
         rtk_types::capabilities::SPACE_TRANSPARENT,
         "locator",
         "register",
@@ -394,7 +446,43 @@ pub(crate) fn install(
     ctx.tx.put(kind::SINGLETON, IDENTITY, identity)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Preview {
+    Cached,
+    Current(rtk_proto::CursorEnd),
+}
+
+tokio::task_local! {
+    static PREVIEW: Preview;
+}
+
 impl Endpoint {
+    /// Scope the endpoint reads of a §21.5 diagnostic, including nested driver lookups.
+    /// Only covers SDK transactions awaited here, never spawned tasks or external I/O.
+    pub async fn preview_reads<F: std::future::Future>(reads: F) -> F::Output {
+        if PREVIEW.try_with(|_| ()).is_ok() {
+            reads.await
+        } else {
+            PREVIEW.scope(Preview::Cached, reads).await
+        }
+    }
+
+    /// Require the transaction that evaluates the action to cover the observed log head.
+    pub(crate) async fn preview_at<F: std::future::Future>(
+        head: rtk_proto::CursorEnd,
+        reads: F,
+    ) -> F::Output {
+        PREVIEW.scope(Preview::Current(head), reads).await
+    }
+
+    pub(crate) async fn inspect<T, F>(&self, apply: F) -> Result<T>
+    where
+        F: FnOnce(&mut Ctx<'_>) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        Self::preview_reads(self.run(apply)).await
+    }
+
     /// Create a new device in an empty endpoint database: generate its device key on this
     /// device (§4.1), keep it in the key store, and seal the MLS signer's seed to the key store's
     /// wrap key. Refused when the database or keystore already holds a device.
@@ -581,7 +669,6 @@ impl Endpoint {
                         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
                     let keys = DeviceKeys::load(keystore.as_ref(), &local.seed)?;
                     let startup = rejoin::startup(tx, keystore.as_ref(), &trust, now)?;
-                    crate::missed::upgrade(tx, now)?;
                     Ok((keys, local.device, startup))
                 })?;
                 Ok((db, keys, device, startup))
@@ -609,6 +696,7 @@ impl Endpoint {
             pool: config.pool,
             delegate: None,
             inner: Arc::new(Inner {
+                trace: Default::default(),
                 db,
                 keystore: config.keystore,
                 keys: std::sync::RwLock::new(Arc::new(keys)),
@@ -630,6 +718,9 @@ impl Endpoint {
                 duplicate: std::sync::atomic::AtomicBool::new(false),
                 effect_locks: Default::default(),
                 evidence_locks: Default::default(),
+                openings: Default::default(),
+                #[cfg(feature = "test-support")]
+                opened: Default::default(),
                 commit_locks: Default::default(),
                 wake: Mutex::new(crate::dispatch::WakeRuntime::new(config.wake)),
                 told_public: Default::default(),
@@ -697,12 +788,26 @@ impl Endpoint {
     {
         let inner = self.inner.clone();
         let delegate = self.delegate.clone();
+        let preview = PREVIEW.try_with(|head| *head).ok();
         self.pool
             .submit(move || {
-                inner.transact(|ctx| {
+                let result = inner.transaction(preview, |ctx| {
                     ctx.delegate = delegate;
                     apply(ctx)
-                })
+                });
+                // Save only the question after the refused send has rolled back (§6.7).
+                if preview.is_none()
+                    && let Err(crate::SdkError::ReplyStopped(target)) = &result
+                {
+                    inner.transaction(None, |ctx| {
+                        ctx.tx.put(
+                            crate::store::kind::SINGLETON,
+                            crate::ops::REPLY_REVIEW,
+                            target,
+                        )
+                    })?;
+                }
+                result
             })?
             .await?
     }
@@ -713,6 +818,9 @@ impl Endpoint {
         F: FnOnce(&mut Ctx<'_>) -> Result<T> + Send + 'static,
         T: Send + 'static,
     {
+        if PREVIEW.try_with(|_| ()).is_ok() {
+            return Err(Outcome::PolicyDenied.into());
+        }
         let result = self.run(apply).await;
         self.notify();
         result
@@ -763,6 +871,13 @@ impl Endpoint {
             let left = date.saturating_since(now).as_millis().min(500);
             tokio::time::sleep(std::time::Duration::from_millis(left)).await;
         }
+    }
+
+    /// Opt into local §15.4 decision observations for this instance and its clones.
+    /// Returns false if already attached. Supply a fast, non-reentrant sink: records
+    /// describe decisions inside transactions, including those later rolled back.
+    pub fn trace_decisions(&self, sink: Arc<dyn rtk_env::TraceSink>) -> bool {
+        self.inner.trace.set(sink).is_ok()
     }
 
     /// Share the endpoint's injected clock with public service drivers, without retaining
@@ -1061,19 +1176,24 @@ impl Inner {
         let mut rng = self.rng.lock().unwrap_or_else(PoisonError::into_inner);
         crate::ledger_retention::maintain(self, self.clock.now(), &mut **rng)
     }
-    pub(crate) fn transact<T>(&self, apply: impl FnOnce(&mut Ctx<'_>) -> Result<T>) -> Result<T> {
+    fn transaction<T>(
+        &self,
+        preview: Option<Preview>,
+        apply: impl FnOnce(&mut Ctx<'_>) -> Result<T>,
+    ) -> Result<T> {
         let mut rng = self.rng.lock().unwrap_or_else(PoisonError::into_inner);
         // Read only once it is this transaction's turn: what the one before it stored would
         // otherwise be dated after `now`, and fresh authority would count as stale.
         let now = self.clock.now();
         let durable_generation = std::cell::Cell::new(None);
         let startup_change = std::cell::Cell::new(None);
-        let result = self.db.txn(|tx| {
+        let result = self.db.transaction(preview.is_some(), |tx| {
             if self.is_duplicate(tx)? {
                 return Err(Outcome::DeviceDuplicate.into());
             }
             let mut ctx = Ctx {
                 inner: self,
+                preview,
                 tx,
                 now,
                 clock: now,
@@ -1082,7 +1202,12 @@ impl Inner {
                 delegate: None,
                 unjudged: std::cell::Cell::new(false),
                 waiting: std::cell::Cell::default(),
+                opening: None,
             };
+            if ctx.preview.is_some() {
+                return apply(&mut ctx);
+            }
+            crate::attachment::expire(tx, now)?;
             // Bounded cleanup participates in ordinary endpoint activity, including reads
             // after an offline interval. No expired backup remains an idempotency response.
             crate::backup::purge_expired(&mut ctx)?;

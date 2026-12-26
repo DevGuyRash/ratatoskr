@@ -123,7 +123,7 @@ async fn a_bundle_round_trip_applies_every_item_once_through_the_pipeline() {
     assert_eq!(first.freshness, None, "a current bundle is accepted as is");
     for message in &sent {
         let entry = bob.endpoint.inbox_entry(*message).await.unwrap().unwrap();
-        assert_eq!(entry.state, InboxState::Pending);
+        assert_eq!(entry.state, InboxState::InboxOnly);
     }
     assert_eq!(text_of(&bob, sent[2]).await, "offline 2");
 
@@ -339,6 +339,10 @@ async fn an_importer_missing_a_mark_holds_content_offline_stale_until_it_syncs()
 
     let imported = bob.endpoint.import_bundle(bundle).await.unwrap();
     assert_eq!(imported.freshness, Some(Outcome::OfflineStale));
+    assert_eq!(
+        imported.items.iter().filter(|item| item.history).count(),
+        sent.len()
+    );
     for message in &sent {
         let entry = bob.endpoint.inbox_entry(*message).await.unwrap().unwrap();
         assert_eq!(entry.state, InboxState::Held(Outcome::OfflineStale));
@@ -389,7 +393,7 @@ async fn a_crash_mid_import_resumes_without_re_applying_any_item() {
             "each item is applied exactly once"
         );
         let entry = bob.endpoint.inbox_entry(*message).await.unwrap().unwrap();
-        assert_eq!(entry.state, InboxState::Pending);
+        assert_eq!(entry.state, InboxState::InboxOnly);
     }
     assert_eq!(text_of(&bob, sent[1]).await, "offline 1");
 }
@@ -422,4 +426,206 @@ async fn a_large_export_splits_into_numbered_bundles_within_the_limits() {
     for message in &sent {
         assert!(bob.endpoint.inbox_entry(*message).await.unwrap().is_some());
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn expired_content_leaves_no_gap_before_the_next_live_message() {
+    use rtk_env::{Clock, ManualClock, SystemClock};
+    use rtk_policy::SpaceTemplate;
+    let _serial = FAILPOINTS.lock().await;
+    let clock = ManualClock::new(SystemClock.now());
+    let pki = Pki::new(std::sync::Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 6801, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 6802, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let ceiling = DurationMs::from_secs(30);
+    let space = alice
+        .endpoint
+        .create_named_space(
+            pki.template(SpaceTemplate::Team),
+            rtk_sdk::SpaceKind::Group,
+            rtk_sdk::space_management::CreationOptions {
+                name: "Short retention".into(),
+                policy: None,
+                confidentiality: rtk_types::Confidentiality::Sealed,
+                discoverability: rtk_types::Discoverability::Private,
+                retention: rtk_types::RetentionClass::new(DurationMs::ZERO, Some(ceiling)),
+                group: Default::default(),
+                witness_k: None,
+                kt_max_staleness: None,
+                verified_within: None,
+            },
+        )
+        .await
+        .unwrap();
+    common::join(&pki, &alice, &a, &bob, space).await;
+    common::confirm_growth(&alice, space).await;
+    assert_eq!(
+        bob.endpoint
+            .managed_policy(space)
+            .await
+            .unwrap()
+            .retention_ceiling,
+        Some(ceiling)
+    );
+    b.close().await;
+    let info = bob.endpoint.space_info(space).await.unwrap();
+    let send = async |text: &str| {
+        let id = alice
+            .endpoint
+            .send_text(space, info.main_thread, text.into())
+            .await
+            .unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        alice.endpoint.sent_ref(id).await.unwrap()
+    };
+    let space_limited = send("expires at the space ceiling").await;
+    clock.advance(DurationMs::from_secs(15));
+    let short = async |text: &str| {
+        let mut compose = rtk_sdk::Compose::new(
+            space,
+            info.main_thread,
+            Payload::Text(rtk_proto::TextPayload {
+                text: text.into(),
+                supersedes: None,
+            }),
+        );
+        compose.retention =
+            rtk_types::RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_secs(10)));
+        let id = alice.endpoint.send(compose).await.unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        alice.endpoint.sent_ref(id).await.unwrap()
+    };
+    let old = short("expires before the space").await;
+    // A second short-lived message reaches the receiver while still live,
+    // but the missing prefix is not supplied until both have expired.
+    let delayed = short("waiting behind the gap").await;
+    let tail = alice
+        .endpoint
+        .export_bundle_with_options(space, old.seq, rtk_proto::MAX_BUNDLE_LEN, 1, false)
+        .await
+        .unwrap()
+        .remove(0);
+    let waiting = bob.endpoint.import_bundle(tail).await.unwrap();
+    assert_eq!(
+        waiting.items[0].waiting_for,
+        Some((space, space_limited.seq))
+    );
+    let live = send("current").await;
+    a.close().await;
+    let file = alice
+        .endpoint
+        .export_bundle(space, info.cursor, rtk_proto::MAX_BUNDLE_LEN, 100)
+        .await
+        .unwrap()
+        .remove(0);
+    let verified = UnverifiedBundle::decode(&file)
+        .unwrap()
+        .verify(&alice.endpoint.device_key())
+        .unwrap();
+    let space_index = verified
+        .items()
+        .iter()
+        .position(|item| {
+            matches!(item, BundleItem::Sequenced(d)
+            if d.annotation.statement.message_ref() == space_limited && !d.mls.is_empty())
+        })
+        .unwrap();
+    let index = verified
+        .items()
+        .iter()
+        .position(|item| {
+            matches!(item, BundleItem::Sequenced(d)
+            if d.annotation.statement.message_ref() == old && !d.mls.is_empty()
+            && d.header.statement.retention_class.ceiling() == Some(DurationMs::from_secs(10)))
+        })
+        .unwrap();
+    clock.advance(DurationMs::from_secs(15));
+    let report = bob.endpoint.import_bundle(file.clone()).await.unwrap();
+    assert_eq!(
+        report.items[space_index].outcome,
+        Some(Outcome::ExpiredUndelivered)
+    );
+    assert_eq!(
+        report.items[index].outcome,
+        Some(Outcome::ExpiredUndelivered)
+    );
+    assert!(bob.endpoint.inbox_entry(delayed).await.unwrap().is_none());
+    assert_eq!(
+        bob.endpoint
+            .history_entry(delayed)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        HistoryStatus::Withheld
+    );
+    assert!(bob.endpoint.body(old).await.is_err());
+    assert!(bob.endpoint.inbox_entry(old).await.unwrap().is_none());
+    assert_eq!(text_of(&bob, live).await, "current");
+    assert_eq!(
+        bob.endpoint.import_bundle(file).await.unwrap().items,
+        report.items
+    );
+}
+
+/// The first pass has no room for the last file. No session can supply a
+/// missing message here: only replay of the same file can finish the history.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_beyond_the_receive_window_can_be_retried_after_its_prefix() {
+    let _serial = FAILPOINTS.lock().await;
+    let pki = common::system_pki();
+    let alice = Member::enroll(&pki, 6811, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 6812, PrincipalKind::Human).await;
+    let (space, sent) = offline_history(&pki, &alice, &bob, 1025).await;
+    let files = alice
+        .endpoint
+        .export_bundle_with_options(
+            space,
+            Seq(sent[0].seq.0 - 1),
+            rtk_proto::MAX_BUNDLE_LEN,
+            1024,
+            false,
+        )
+        .await
+        .unwrap();
+    let [prefix, tail] = files.as_slice() else {
+        panic!("one full file and one final message")
+    };
+    let last = sent[1024];
+    let first = bob.endpoint.import_bundle(tail.clone()).await.unwrap();
+    assert_eq!(first.items[0].waiting_for, None);
+    assert_eq!(first.items[0].outcome, Some(Outcome::DependencyMissing));
+    bob.endpoint.import_bundle(prefix.clone()).await.unwrap();
+    assert_eq!(
+        bob.endpoint.space_info(space).await.unwrap().cursor,
+        sent[1023].seq
+    );
+    assert!(bob.endpoint.inbox_entry(last).await.unwrap().is_none());
+    let retried = bob.endpoint.import_bundle(tail.clone()).await.unwrap();
+    assert_eq!(retried.items[0].outcome, None);
+    assert_eq!(
+        bob.endpoint
+            .import_bundle(tail.clone())
+            .await
+            .unwrap()
+            .items,
+        retried.items
+    );
+    assert_eq!(text_of(&bob, last).await, "offline 1024");
+    assert_eq!(
+        bob.endpoint
+            .history(space)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|entry| entry.message == last)
+            .count(),
+        1
+    );
 }

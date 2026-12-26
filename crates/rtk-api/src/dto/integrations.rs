@@ -683,6 +683,9 @@ pub enum PingField {
 /// Public registration state. A signing secret appears once, in the answer that made it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct WebhookView {
+    /// The ping registrant's latest broker-signed sink acceptance (§9.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ping_delivery: Option<Rce<rtk_proto::Signed<rtk_proto::Receipt>>>,
     #[schemars(with = "Via<RegistrationId>")]
     pub registration: RegistrationId,
     #[schemars(with = "Via<SpaceId>")]

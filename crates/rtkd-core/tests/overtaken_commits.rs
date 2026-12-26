@@ -828,9 +828,13 @@ async fn hidden_late(f: &Fixture, a: &api::Api, needed: &[&str]) {
     let before = alice.space_info(f.space).await.unwrap().policy_generation;
     let mut hide = listed_as(f, before, "private");
     hide.required_capabilities = Some(needed.iter().map(|cap| cap.parse().unwrap()).collect());
+    interrupted_update(a, &hide).await;
+}
+
+async fn interrupted_update(a: &api::Api, hide: &SpaceUpdateRequest) {
     let failing = Held::failing();
     let unknown = Outcome::OutcomeUnknown { reason: None };
-    reported(a.call::<ops::SpaceUpdate>(&hide).await, unknown);
+    reported(a.call::<ops::SpaceUpdate>(hide).await, unknown);
     drop(failing);
 }
 /// Whether `who` reads that the broker shows the space as its members decided.
@@ -855,12 +859,27 @@ async fn a_change_that_is_finished_later_reaches_what_the_broker_shows() {
             .await,
     );
     assert!(shown_as_decided(&f, 0, Unlisted).await);
-    hidden_late(&f, &a, &["link.l2"]).await;
+    let held = alice.managed_policy(f.space).await.unwrap();
+    let mut hide = listed_as(&f, held.generation, "private");
+    hide.required_capabilities = Some(vec!["link.l2".parse().unwrap()]);
+    let mut policy = held.policy;
+    policy.webhooks_allowed = false;
+    hide.policy = Some(policy);
+    let floor = rtk_types::DurationMs::from_millis(42);
+    hide.retention = rtk_types::RetentionClass::new(floor, None);
+    interrupted_update(&a, &hide).await;
     until(async || {
         let _ = rtkd_core::identity::maintain(&f.members[0]).await;
         shown_as_decided(&f, 0, Private).await && shown_as_decided(&f, 1, Private).await
     })
     .await;
+    let client = f.members[0].sequencer().await.unwrap();
+    let current: rtk_broker::retention_policy::Current = client
+        .request(&rtk_broker::retention_policy::Read { space: f.space }, WAIT)
+        .await
+        .unwrap();
+    assert_eq!(current.retention.unwrap().floor(), floor);
+    assert!(!current.policy.webhooks);
     a.close().await;
     f.close().await;
 }
@@ -895,6 +914,58 @@ async fn a_change_that_only_the_broker_does_not_have_is_said_to_be_made() {
         shown_as_decided(&f, 0, Unlisted).await
     })
     .await;
+    a.close().await;
+    f.close().await;
+}
+
+/// Alice loses the publication after the members have decided. Bob's maintenance
+/// publishes it. Resuming Alice's original foreground call must confirm that same
+/// generation, even though she has no publication receipt of her own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_writer_recognizes_a_publication_finished_by_another_administrator() {
+    use rtk_broker::retention_policy::{Current, Read};
+    use rtk_types::Discoverability::Unlisted;
+    let _serial = FAILPOINTS.lock().await;
+    let f = Fixture::with_members(2).await;
+    let_bob_administer(&f).await;
+    let (alice, bob) = (f.members[0].endpoint(), f.members[1].endpoint());
+    let hers = f.members[0].sequencer().await.unwrap();
+    let his = f.members[1].sequencer().await.unwrap();
+    let read = Read { space: f.space };
+    let before: Current = hers.request(&read, WAIT).await.unwrap();
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let base = alice.managed_policy(f.space).await.unwrap().generation;
+    let update = listed_as(&f, base, "unlisted");
+    let failing = Held::failing_at("journal.before_append");
+    let answer = a.call::<ops::SpaceUpdate>(&update).await.reply;
+    drop(failing);
+    assert!(matches!(
+        answer,
+        Reply::Reported {
+            outcome: Outcome::OutcomeUnknown { .. },
+            ..
+        }
+    ));
+    until(async || bob.published_visibility_differs(f.space).await.unwrap()).await;
+    let interrupted: Current = hers.request(&read, WAIT).await.unwrap();
+    assert_eq!(interrupted.policy.generation, before.policy.generation);
+
+    until(async || {
+        bob.publish_finished_changes(&his).await.unwrap();
+        shown_as_decided(&f, 1, Unlisted).await
+    })
+    .await;
+    let finished: Current = his.request(&read, WAIT).await.unwrap();
+    assert_eq!(
+        finished.policy.generation,
+        before.policy.generation.next().unwrap()
+    );
+    assert_eq!(finished.policy.visibility, Unlisted);
+
+    alice.publish_managed_policy(&hers, f.space).await.unwrap();
+    assert!(shown_as_decided(&f, 0, Unlisted).await);
+    let resumed: Current = hers.request(&read, WAIT).await.unwrap();
+    assert_eq!(resumed.policy.generation, finished.policy.generation);
     a.close().await;
     f.close().await;
 }
@@ -1004,6 +1075,7 @@ async fn a_change_that_is_finished_later_yields_to_a_newer_one_and_to_a_refusal(
 /// second in, and the recovery succeeds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lost_device_that_is_out_already_does_not_stop_the_recovery() {
+    let _serial = FAILPOINTS.lock().await;
     let lost = Lost::new().await;
     let (f, alice) = (&lost.f, lost.alice());
     let gone = DeviceRequest {

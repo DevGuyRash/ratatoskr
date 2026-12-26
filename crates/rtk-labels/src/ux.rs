@@ -217,11 +217,11 @@ pub struct PublicCard {
     pub gateway: Option<String>,
     pub handle: Option<String>,
     /// The platforms it is bridged to, each with its mode.
-    pub bridges: Vec<String>,
-    pub webhooks: u32,
-    pub notify_registrations: u32,
-    #[schemars(with = "String")]
-    pub label: ConfidentialityLabel,
+    pub bridges: Option<Vec<String>>,
+    pub webhooks: Option<u32>,
+    pub notify_registrations: Option<u32>,
+    #[schemars(with = "Option<String>")]
+    pub label: Option<ConfidentialityLabel>,
     pub label_history: String,
     pub join_mode: Option<String>,
     #[schemars(with = "String")]
@@ -246,7 +246,7 @@ impl Visibility {
             ),
             Self::Listed { card } => {
                 format!(
-                    "Listed: anyone can find the card {:?} in the directory.",
+                    "Listed: the card {:?} is public unless the operator suppresses it.",
                     card.name
                 )
             }
@@ -280,6 +280,28 @@ pub struct DisclosureAnswer {
     pub limits: Vec<String>,
 }
 impl DisclosureAnswer {
+    /// Human-readable exposures and limits without opening any message body.
+    pub fn summary(&self) -> String {
+        let mut lines = Vec::new();
+        for line in self.declared.iter().filter(|line| line.left()) {
+            lines.push(format!(
+                "{} via {} to {} at {} ({}).",
+                line.object,
+                line.path,
+                line.recipient_class,
+                when(line.at),
+                line.state
+            ));
+        }
+        if lines.is_empty() {
+            lines.push(
+                "The ledger here records nothing that took this message out of the group.".into(),
+            );
+        }
+        lines.extend(self.limits.iter().cloned());
+        lines.join("\n")
+    }
+
     /// Supply only entries authorized by the per-object visibility gate. Observations are
     /// filtered to those entries, so a message-scoped answer cannot reveal unrelated receipts.
     pub fn new(entries: &[DisclosureEntryView], observations: Vec<BrokerObservationView>) -> Self {
@@ -362,7 +384,10 @@ impl DisclosureLine {
         }
     }
     fn left(&self) -> bool {
-        !matches!(self.state.as_str(), "rejected" | "not-occurred")
+        matches!(
+            self.state.as_str(),
+            "possible" | "acknowledged" | "endpoint-claimed"
+        )
     }
 }
 /// A time as a person reads it, to the minute, in UTC.
@@ -590,6 +615,9 @@ pub struct VerificationAnswer {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BurnAnswer {
+    /// The message's disclosure ledger and the limits of deletion (§7.10, §8.10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disclosures: Option<DisclosureAnswer>,
     /// Whether the burn would be carried out now.
     pub permitted: bool,
     /// The typed refusal, when it would not be.
@@ -889,24 +917,7 @@ impl SecurityAnswer {
         Self::new(QuestionId::Ux5, TypedAnswer::Visibility(answer), text)
     }
     pub fn disclosure(answer: DisclosureAnswer) -> Self {
-        let left: Vec<_> = answer
-            .declared
-            .iter()
-            .filter(|line| line.left())
-            .map(|line| {
-                format!(
-                    "{} left by {} to {} ({}).",
-                    line.object, line.path, line.recipient_class, line.state
-                )
-            })
-            .collect();
-        let mut text = if left.is_empty() {
-            "The ledger here records nothing that took this message out of the group.".to_owned()
-        } else {
-            left.join("\n")
-        };
-        text.push('\n');
-        text.push_str(crate::ledger::LEDGER_LIMITS);
+        let text = answer.summary();
         Self::new(QuestionId::Ux6, TypedAnswer::Disclosure(answer), text)
     }
     pub fn link(answer: LinkAnswer) -> Self {
@@ -1111,6 +1122,10 @@ impl SecurityAnswer {
             text.push_str(" It would destroy: ");
             text.push_str(&answer.evidence_lost.join("; "));
             text.push('.');
+        }
+        if let Some(disclosures) = &answer.disclosures {
+            text.push('\n');
+            text.push_str(&disclosures.summary());
         }
         Self::new(QuestionId::Ux14, TypedAnswer::Burn(answer), text)
     }

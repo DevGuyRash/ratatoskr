@@ -444,9 +444,12 @@ async fn delivery_write_failure(case: DeliveryWriteFailure) {
                     deadline: team.pki.now().saturating_add(DurationMs::from_secs(30)),
                 }),
             );
-            compose.audience = Audience::Principals([team.bob.principal].into());
+            // Bob records Carol's reporting slot on delivery. His own safe-point
+            // request starts only when he actually takes the granted interrupt.
+            team.bob.endpoint.set_wake_ceiling(WakeLevel::Interrupt);
+            compose.wake_targets = [team.bob.principal, team.carol.principal].into();
+            compose.audience = Audience::Principals(compose.wake_targets.clone());
             compose.wake = WakeLevel::Interrupt;
-            compose.wake_targets.insert(team.bob.principal);
             (
                 team.alice.endpoint.send(compose).await.unwrap(),
                 "cooperative-interrupt",
@@ -580,6 +583,10 @@ async fn delivery_write_failure(case: DeliveryWriteFailure) {
             RequestState::Accepted
         ),
         DeliveryWriteFailure::Interrupt => {
+            assert_eq!(
+                team.bob.endpoint.dispatch(reference).await.unwrap().level,
+                WakeLevel::Interrupt
+            );
             let rtk_delivery::SafetyView::Interrupt(interrupt) = team
                 .bob
                 .endpoint
@@ -737,6 +744,63 @@ async fn acceptance_controls_share_evidence_and_dispute_state() {
             }
         }
     }
+    team.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn burned_locator_keeps_the_signed_acceptance_and_attests_the_loss() {
+    let team = Team::new(7956).await;
+    let request = team.submit().await;
+    team.complete(request).await;
+    let alice = &team.alice.endpoint;
+    let id = alice
+        .send_text(team.space, team.main_thread().await, "test report".into())
+        .await
+        .unwrap();
+    team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
+        .await;
+    let source = alice.sent_ref(id).await.unwrap();
+    let locator = alice
+        .create_locator_artifact(rtk_proto::LocatorTarget {
+            kind: rtk_proto::LocatorKind::Message,
+            space: team.space,
+            seq: source.seq,
+            header_digest: source.header_digest,
+        })
+        .await
+        .unwrap();
+    let id = alice
+        .accept_result(
+            team.space,
+            request,
+            vec![AcceptanceEvidence::Locator(locator)],
+        )
+        .await
+        .unwrap();
+    team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
+        .await;
+    let before = alice
+        .acceptance_evidence(team.space, request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(before.evidence[0].available);
+    assert!(before.evidence[0].attestation.is_none());
+    alice.burn_local(source).await.unwrap();
+    let after = alice
+        .acceptance_evidence(team.space, request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(before.statement.statement, after.statement.statement);
+    assert!(!after.evidence[0].available);
+    assert!(
+        after.evidence[0]
+            .attestation
+            .as_deref()
+            .unwrap()
+            .contains("content no longer available")
+    );
     team.close().await;
 }
 
@@ -1080,6 +1144,244 @@ async fn offline_catch_up_uses_the_same_operational_close_and_acceptance_clock()
             (RequestState::Accepted, true)
         );
     }
+    team.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provider_slots_cover_the_subtree_until_proven_finished() {
+    let team = Team::new(7832).await;
+    let endpoint = &team.alice.endpoint;
+    let [root, left, leaf, right] = [1, 2, 3, 4].map(|n| BudgetId([n; 16]));
+    endpoint
+        .monetary_budget(Budget::Create {
+            ledger: root,
+            mode: BudgetMode::Strict,
+            control: CredentialControl::Controlled,
+            ceiling: 100,
+            concurrency: 1,
+        })
+        .await
+        .unwrap();
+    for (parent, child, amount) in [(root, left, 40), (left, leaf, 25), (root, right, 30)] {
+        endpoint
+            .monetary_budget(Budget::Delegate {
+                parent,
+                child,
+                amount,
+                concurrency: 2,
+            })
+            .await
+            .unwrap();
+    }
+    for ledger in [root, leaf, right] {
+        endpoint
+            .monetary_budget(Budget::Prices {
+                ledger,
+                prices: rtk_delivery::PriceTable {
+                    version: Generation(1),
+                    input_price: 1,
+                    output_price: 2,
+                },
+            })
+            .await
+            .unwrap();
+    }
+    let first = team.submit().await;
+    let second = team.submit().await;
+    let third = team.submit().await;
+    let reserve = |ledger, request| Budget::Reserve {
+        ledger,
+        space: team.space,
+        request,
+        input: rtk_delivery::CostInput {
+            max_input: Some(4),
+            max_output: Some(3),
+            provider_output_cap: true,
+            tool_cost: Some(0),
+        },
+    };
+    for _ in 0..2 {
+        endpoint
+            .monetary_budget(reserve(leaf, first))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        endpoint
+            .monetary_budget(Budget::ConfirmGenerationEnded {
+                ledger: leaf,
+                request: first
+            })
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    endpoint.begin_provider_usage(leaf, first).await.unwrap();
+    assert_eq!(
+        endpoint
+            .begin_provider_usage(leaf, first)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    for command in [reserve(right, second), reserve(root, third)] {
+        assert_eq!(
+            endpoint
+                .monetary_budget(command)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::BudgetDenied
+        );
+    }
+    // Simulate the pre-counter schema with an outstanding reservation.
+    rusqlite::Connection::open(&team.alice.db)
+        .unwrap()
+        .execute(
+            "DELETE FROM sdk_records WHERE kind='monetary-subtree-in-flight' AND key=?1",
+            [root.0.as_slice()],
+        )
+        .unwrap();
+    let view = endpoint
+        .monetary_budget(Budget::Cancel {
+            ledger: leaf,
+            request: first,
+        })
+        .await
+        .unwrap();
+    assert_eq!((view.reserved, view.settled, view.disputed), (0, 10, 10));
+    assert_eq!(
+        endpoint
+            .monetary_budget(reserve(right, second))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::BudgetDenied
+    );
+    let confirm = Budget::ConfirmGenerationEnded {
+        ledger: leaf,
+        request: first,
+    };
+    let ended = endpoint.monetary_budget(confirm.clone()).await.unwrap();
+    assert_eq!(
+        (ended.settled, ended.disputed, ended.headroom),
+        (10, 10, 15)
+    );
+    let receipt = ended.generation_ended.unwrap();
+    let statement = receipt.verify(&endpoint.device_key()).unwrap();
+    assert_eq!(
+        (statement.ledger, statement.request, statement.space),
+        (leaf, first, team.space)
+    );
+    assert_eq!(
+        (
+            statement.operator,
+            statement.device,
+            statement.disputed_maximum
+        ),
+        (team.alice.principal, team.alice.device, 10)
+    );
+    // Rebuilding the missing root counter must exclude a confirmed stop.
+    rusqlite::Connection::open(&team.alice.db)
+        .unwrap()
+        .execute(
+            "DELETE FROM sdk_records WHERE kind='monetary-subtree-in-flight' AND key=?1",
+            [root.0.as_slice()],
+        )
+        .unwrap();
+    endpoint
+        .monetary_budget(reserve(right, second))
+        .await
+        .unwrap();
+    assert_eq!(
+        endpoint
+            .monetary_budget(confirm.clone())
+            .await
+            .unwrap()
+            .generation_ended
+            .as_ref(),
+        Some(&receipt)
+    );
+    assert_eq!(
+        endpoint
+            .monetary_budget(reserve(root, third))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::BudgetDenied
+    );
+    // Late usage may adjust money but must not free the sibling's slot.
+    endpoint
+        .settle_provider_usage(leaf, first, 3, 1)
+        .await
+        .unwrap();
+    let view = endpoint
+        .monetary_budget(Budget::Cancel {
+            ledger: leaf,
+            request: first,
+        })
+        .await
+        .unwrap();
+    assert_eq!((view.settled, view.disputed, view.headroom), (5, 0, 20));
+    assert_eq!(
+        endpoint
+            .monetary_budget(confirm)
+            .await
+            .unwrap()
+            .generation_ended,
+        Some(receipt)
+    );
+    assert_eq!(
+        endpoint
+            .monetary_budget(reserve(root, third))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::BudgetDenied
+    );
+    let id = endpoint
+        .safety_control(
+            team.space,
+            SafetyCommand::Cancel {
+                request: second,
+                cleanup: Vec::new(),
+                reason: "before dispatch".into(),
+            },
+        )
+        .await
+        .unwrap();
+    team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
+        .await;
+    assert_eq!(
+        endpoint
+            .begin_provider_usage(right, second)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let view = endpoint
+        .monetary_budget(Budget::Cancel {
+            ledger: right,
+            request: second,
+        })
+        .await
+        .unwrap();
+    assert_eq!((view.settled, view.disputed, view.headroom), (0, 0, 30));
+    endpoint
+        .monetary_budget(reserve(root, third))
+        .await
+        .unwrap();
+    assert_eq!(
+        endpoint
+            .monetary_budget(reserve(leaf, team.submit().await))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::BudgetDenied
+    );
     team.close().await;
 }
 
@@ -3231,8 +3533,35 @@ async fn what_comes_of_a_request_goes_to_nobody_it_was_not_made_to() {
     let said = bob
         .endpoint
         .progress_for_request(team.space, request, "half of it".into());
-    let said = team.b.wait_accepted(said.await.unwrap(), WAIT).await;
-    said.unwrap();
+    let said = said.await.unwrap();
+    team.through(team.b.wait_accepted(said, WAIT).await.unwrap())
+        .await;
+    let latest = bob.endpoint.sent_ref(said).await.unwrap();
+    let reports: Vec<_> = team
+        .broker
+        .log(team.space)
+        .await
+        .into_iter()
+        .filter(|delivery| delivery.header.statement.kind == rtk_types::Kind::Progress)
+        .map(|delivery| {
+            assert_eq!(
+                delivery.header.statement.audience,
+                Audience::Principals([alice.principal, bob.principal].into())
+            );
+            delivery.annotation.statement.message_ref()
+        })
+        .collect();
+    assert_eq!(reports.len(), 2);
+    assert!(
+        alice
+            .endpoint
+            .inbox_entry(reports[0])
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(alice.endpoint.inbox_entry(latest).await.unwrap().is_some());
+    assert!(alice.endpoint.body(latest).await.is_ok());
     let ran = runner.run(&team.b, team.space, request, &Answers).await;
     ran.unwrap();
     let last = bob.endpoint.space_info(team.space).await.unwrap().cursor;
@@ -3275,8 +3604,22 @@ async fn what_comes_of_a_request_goes_to_nobody_it_was_not_made_to() {
         assert_eq!(row.status, rtk_sdk::HistoryStatus::NotAddressed);
         assert!(carol.body(message).await.is_err());
     }
-    // The claim is a progress report too.
-    assert_eq!((progress, details, results, disputes), (2, 1, 1, 1));
+    for report in reports {
+        assert_eq!(
+            alice.endpoint.body(report).await.unwrap_err().outcome(),
+            Outcome::TargetBurned
+        );
+        assert_eq!(
+            theirs
+                .iter()
+                .find(|row| row.message == report)
+                .unwrap()
+                .status,
+            rtk_sdk::HistoryStatus::NotAddressed
+        );
+        assert!(carol.body(report).await.is_err());
+    }
+    assert_eq!((progress, details, results, disputes), (0, 1, 1, 1));
     team.close().await;
 }
 
@@ -3432,5 +3775,216 @@ async fn a_long_wait_loses_nothing_that_came_behind_it() {
     assert!(held.cursor < commit.annotation.statement.seq);
     team.carol.endpoint.process_delivery(commit).await.unwrap();
     through(&team.carol, team.space, last).await;
+    team.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_defect_reaches_both_owners_but_wakes_only_one() {
+    let team = Team::new(8150).await;
+    let owners = [team.bob.principal, team.carol.principal];
+    let role = team
+        .alice
+        .endpoint
+        .write_role(
+            team.space,
+            rtk_sdk::RoleWrite {
+                role: "owner".into(),
+                expected: Generation(0),
+                holders: owners.into(),
+                rights: Default::default(),
+                constraints: Default::default(),
+                parents: vec![],
+                expires: None,
+                reason: "receive reports".into(),
+                stop: Default::default(),
+            },
+            rtk_sdk::RoleMutation::Create,
+        )
+        .await
+        .unwrap();
+    team.through(team.a.wait_accepted(role, WAIT).await.unwrap())
+        .await;
+    let id = team
+        .alice
+        .endpoint
+        .report_defect(
+            team.space,
+            None,
+            rtk_proto::DefectReport {
+                target: "build".into(),
+                steps: vec!["run".into()],
+                observed: "failed".into(),
+                expected: "passed".into(),
+                severity: rtk_proto::Severity::High,
+                fingerprint: "build-failure".into(),
+            },
+            false,
+            RequestId::from_bytes([41; 16]),
+            [41; 32],
+        )
+        .await
+        .unwrap();
+    team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
+        .await;
+    let message = team.alice.endpoint.sent_ref(id).await.unwrap();
+    let mut woken = Vec::new();
+    for member in [&team.bob, &team.carol] {
+        assert!(
+            member
+                .endpoint
+                .inbox_entry(message)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        if let Some(event) = member.endpoint.next_dispatch().await.unwrap() {
+            assert_eq!(event.message, message);
+            woken.push(member.principal);
+        }
+    }
+    assert_eq!(woken, [owners[0].min(owners[1])]);
+    team.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn withdrawn_locator_stays_signed_but_cannot_be_opened_or_cited_again() {
+    let mut team = Team::new(7976).await;
+    let accepted = team.submit().await;
+    team.complete(accepted).await;
+    let pending = team.submit().await;
+    team.complete(pending).await;
+    let alice = &team.alice.endpoint;
+    let other = alice
+        .create_space(
+            team.pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    let thread = alice.space_info(other).await.unwrap().main_thread;
+    let id = alice
+        .send_text(other, thread, "evidence".into())
+        .await
+        .unwrap();
+    team.a.wait_accepted(id, WAIT).await.unwrap();
+    let source = alice.sent_ref(id).await.unwrap();
+    assert_ne!(source.space, team.space);
+    let text = alice.create_locator(source).await.unwrap();
+    let citation = AcceptanceEvidence::Locator(rtk_sdk::parse_locator(&text).unwrap());
+    let id = alice
+        .accept_result(team.space, accepted, vec![citation.clone()])
+        .await
+        .unwrap();
+    team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
+        .await;
+    let before = alice
+        .acceptance_evidence(team.space, accepted)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(before.evidence[0].available);
+    let lost = alice.burn_consequences(source).await.unwrap().evidence_lost;
+    assert_eq!(
+        lost,
+        [format!(
+            "evidence that {} accepted the result of request {}",
+            team.alice.principal, accepted
+        )]
+    );
+
+    // No transport can release either control until after withdrawal.
+    team.a.close().await;
+    let queued = alice
+        .accept_request(team.space, pending, vec![citation.clone()])
+        .await
+        .unwrap();
+    let rotation = alice.rotate_locator_key(team.space).await.unwrap();
+    let withdrawal = rtk_policy::CapabilityWithdrawal {
+        capability: "locator".parse().unwrap(),
+        withdrawn_at: team.pki.now(),
+        reason: "retired mechanism".into(),
+    };
+    let withdrawn = Outcome::CapabilityWithdrawn {
+        id: withdrawal.capability.clone(),
+    };
+    alice
+        .withdraw_capability(rtk_proto::Signed::sign(withdrawal, &team.pki.release).unwrap())
+        .await
+        .unwrap();
+    assert!(matches!(alice.resolve_locator(text).await, Err(e) if e.outcome() == withdrawn));
+    let after = alice
+        .acceptance_evidence(team.space, accepted)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.statement, before.statement);
+    assert!(!after.evidence[0].available);
+    assert!(after.evidence[0].attestation.is_none());
+    assert!(
+        alice
+            .burn_consequences(source)
+            .await
+            .unwrap()
+            .evidence_lost
+            .is_empty()
+    );
+    assert_eq!(
+        alice
+            .accept_result(team.space, pending, vec![citation.clone()])
+            .await
+            .unwrap_err()
+            .outcome(),
+        withdrawn
+    );
+    assert_eq!(
+        alice
+            .dispute_request_with_evidence(
+                team.space,
+                accepted,
+                "review".into(),
+                vec![citation],
+                false
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        withdrawn
+    );
+
+    team.a = BrokerClient::start(alice.clone(), team.broker.connector());
+    team.a.connected(WAIT).await.unwrap();
+    for id in [queued, rotation] {
+        assert_eq!(
+            team.a.wait_accepted(id, WAIT).await.unwrap_err().outcome(),
+            withdrawn
+        );
+    }
+    // A direct citation is independent of the withdrawn mechanism.
+    let direct = alice
+        .accept_result(
+            team.space,
+            pending,
+            vec![AcceptanceEvidence::Message(source)],
+        )
+        .await
+        .unwrap();
+    team.a.wait_accepted(direct, WAIT).await.unwrap();
+    assert!(
+        alice
+            .acceptance_evidence(team.space, pending)
+            .await
+            .unwrap()
+            .unwrap()
+            .evidence[0]
+            .available
+    );
+    let lost = alice.burn_consequences(source).await.unwrap().evidence_lost;
+    assert_eq!(
+        lost,
+        [format!(
+            "evidence that {} accepted the result of request {}",
+            team.alice.principal, pending
+        )]
+    );
     team.close().await;
 }

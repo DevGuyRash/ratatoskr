@@ -523,12 +523,16 @@ impl WireSchema for rtk_proto::JoinMode {
     }
 }
 
+fn default_webhooks_allowed() -> bool {
+    rtk_policy::TemplatePolicy::default().webhooks_allowed
+}
+
 #[derive(JsonSchema)]
 #[allow(dead_code)]
 #[schemars(rename = "TemplatePolicy")]
 struct TemplatePolicySchema {
     pub notify_allowed: bool,
-    #[schemars(default)]
+    #[schemars(default = "default_webhooks_allowed")]
     pub webhooks_allowed: bool,
     pub discoverability: Via<Discoverability>,
     pub confidentiality: Via<Confidentiality>,
@@ -771,6 +775,7 @@ enum ResultTargetSchema {
         second_class: String,
     },
     Group(String),
+    ExtensionRuntime(String),
 }
 impl WireSchema for rtk_labels::evidence::ResultTarget {
     const NAME: &'static str = "ResultTarget";

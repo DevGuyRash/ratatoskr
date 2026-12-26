@@ -160,6 +160,7 @@ impl Program {
 #[serde(rename_all = "kebab-case")]
 pub enum Outcome {
     Passed,
+    Skipped,
     Failed,
     /// It started, and the machine stopped before it ended.
     Unfinished,
@@ -544,17 +545,31 @@ fn documentation_of(output: &str, library: &str) -> Option<(Outcome, String)> {
         .map(|(_, line)| line)
         .collect();
     section.first()?;
-    let results: Vec<&str> = section
-        .iter()
+    let section = section.join("\n");
+    Some((test_outcome(&section).unwrap_or(Outcome::Failed), section))
+}
+
+/// Rustdoc may run several suites. Custom harnesses need not print libtest summaries.
+fn test_outcome(output: &str) -> Option<Outcome> {
+    let mut outcome = None;
+    for result in output
+        .lines()
         .filter_map(|line| line.strip_prefix("test result: "))
-        .collect();
-    let passed = !results.is_empty() && results.iter().all(|result| result.starts_with("ok"));
-    let outcome = if passed {
-        Outcome::Passed
-    } else {
-        Outcome::Failed
-    };
-    Some((outcome, section.join("\n")))
+    {
+        let Some(count) = result
+            .strip_prefix("ok. ")
+            .and_then(|s| s.split_once(" passed;"))
+            .and_then(|(n, _)| n.parse::<usize>().ok())
+        else {
+            return Some(Outcome::Failed);
+        };
+        if count > 0 {
+            outcome = Some(Outcome::Passed);
+        } else {
+            outcome.get_or_insert(Outcome::Skipped);
+        }
+    }
+    outcome
 }
 
 fn save(directory: &Path, program: &Program, outcome: Outcome, seconds: u64) -> Result<(), String> {
@@ -634,15 +649,25 @@ pub fn run_program(
     (&file)
         .write_all(ending.as_bytes())
         .map_err(|e| e.to_string())?;
+    let output = std::fs::read(&log).map_err(|e| e.to_string())?;
     write(
         match (timed_out, status.success()) {
             (true, _) => Outcome::TimedOut,
-            (false, true) => Outcome::Passed,
+            (false, true)
+                if program.id() == INSTALLED
+                    && String::from_utf8_lossy(&output)
+                        .lines()
+                        .any(|line| line.starts_with("test system_install ... skipped,")) =>
+            {
+                Outcome::Skipped
+            }
+            (false, true) => {
+                test_outcome(&String::from_utf8_lossy(&output)).unwrap_or(Outcome::Passed)
+            }
             (false, false) => Outcome::Failed,
         },
         started,
     )?;
-    let output = std::fs::read(&log).map_err(|e| e.to_string())?;
     let mut stdout = std::io::stdout().lock();
     stdout
         .write_all(&output)
@@ -788,10 +813,11 @@ pub fn judge(
         let _ = writeln!(part_rows, "| {name} | {state} | {minutes} |");
     }
 
-    let mut groups: [(&str, usize, String); 3] = [
+    let mut groups: [(&str, usize, String); 4] = [
         ("Failed", 0, String::new()),
         ("Did not run", 0, String::new()),
         ("Passed", 0, String::new()),
+        ("Skipped", 0, String::new()),
     ];
     for program in expected {
         let id = program.id();
@@ -800,6 +826,7 @@ pub fn judge(
             Some(record) => {
                 let (group, state) = match record.outcome {
                     Outcome::Passed => (2, "passed"),
+                    Outcome::Skipped => (3, "skipped, no tests ran"),
                     Outcome::Failed => (0, "failed"),
                     Outcome::TimedOut => (0, "stopped at the time limit"),
                     Outcome::DidNotCompile => (0, "did not compile"),
@@ -824,7 +851,7 @@ pub fn judge(
             groups[group].2,
             "| {id} | {state} | {tests} | {seconds} | {output} |"
         );
-        if group != 2 {
+        if group < 2 {
             problems.push(format!("{id}: {state}"));
         }
     }
@@ -834,10 +861,15 @@ pub fn judge(
     } else {
         "FAILED"
     };
-    let [(_, failed, _), (_, missing, _), (_, passed, _)] = &groups;
+    let [
+        (_, failed, _),
+        (_, missing, _),
+        (_, passed, _),
+        (_, skipped, _),
+    ] = &groups;
     let mut table = format!(
         "# `cargo xtask ci` {verdict} at {commit}\n\n\
-         Of {} test programs {passed} passed, {failed} failed and {missing} did not run. \
+         Of {} test programs {passed} passed, {failed} failed and {missing} did not run. Skipped {skipped}. \
          A program counts once for each set of features it is built with; `all-features` marks \
          the second.\n\n\
          | Part | Result | Minutes |\n|---|---|---|\n{part_rows}",
@@ -885,6 +917,10 @@ fn failed_tests(output: &str) -> String {
 
 /// Run the test programs of `part`.
 pub fn run_tests(part: Part, results: &Path, runner: &Path) -> Result<(), String> {
+    // The harness-free system_install binary has an empty main on other hosts.
+    if part == Part::Installed && !cfg!(target_os = "linux") {
+        return Err("the installed part requires Linux to prove the system install".into());
+    }
     let weights = weights(&workspace::root())?;
     let failures: Vec<String> = part_batches(part, &programs()?, &weights)
         .into_iter()

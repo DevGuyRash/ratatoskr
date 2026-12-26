@@ -18,6 +18,16 @@ fn program(package: &str, kind: &str, name: &str, features: Features) -> Program
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn an_empty_system_install_cannot_pass_the_installed_part() {
+    let results = tempfile::tempdir().unwrap();
+    let runner = std::env::current_exe().unwrap();
+    let error = ci::run_tests(Part::Installed, results.path(), &runner).unwrap_err();
+    assert!(error.contains("requires Linux"), "{error}");
+    assert!(results.path().read_dir().unwrap().next().is_none());
+}
+
 /// Every program of this very workspace is in one share, whatever the number of machines.
 #[test]
 fn the_shares_run_every_test_program_of_the_workspace_exactly_once() {
@@ -231,6 +241,24 @@ fn the_verdict_passes_only_when_every_part_and_every_program_did() {
         );
     }
 
+    let (verdict, table) = judged(&|from| {
+        write(
+            &from.join("results-gates/programs/a.test.one.json"),
+            &Record {
+                program: programs[0].clone(),
+                outcome: Outcome::Skipped,
+                seconds: 0,
+            },
+        );
+    });
+    assert_eq!(verdict, Ok(()));
+    assert!(
+        table.contains("1 passed, 0 failed and 0 did not run")
+            && table.contains("## Skipped: 1")
+            && table.contains("| a.test.one | skipped"),
+        "{table}"
+    );
+
     // A part that ran at another commit says nothing about this one.
     let (verdict, _) = judged(&|from| {
         let record = PartRecord {
@@ -278,6 +306,27 @@ fn a_batch_leaves_the_result_and_output_of_each_program_it_ran() {
     assert!(log.contains("test result: ok."), "{log}");
 }
 
+#[test]
+fn a_successful_libtest_with_no_exercised_cases_is_skipped() {
+    let directory = tempfile::tempdir().unwrap();
+    let names = tempfile::tempdir().unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let target = program("p", "test", "empty", Features::Workspace);
+    write(&names.path().join(exe.file_name().unwrap()), &target);
+    let status = ci::run_program(
+        names.path(),
+        directory.path(),
+        exe.to_str().unwrap(),
+        &["--exact".into(), "absent".into()],
+    )
+    .unwrap();
+    assert_eq!(status, 0);
+    let record: Record =
+        serde_json::from_slice(&std::fs::read(directory.path().join("p.test.empty.json")).unwrap())
+            .unwrap();
+    assert_eq!(record.outcome, Outcome::Skipped);
+}
+
 #[cfg(unix)]
 #[test]
 fn the_runner_ends_as_the_program_ended_and_says_how() {
@@ -307,6 +356,15 @@ fn the_runner_ends_as_the_program_ended_and_says_how() {
     let (code, outcome, output) = run("echo said; echo complained >&2", None);
     assert_eq!((code, outcome.as_str()), (Some(0), "passed"));
     assert_eq!(output, "said\ncomplained\n");
+    for (passed, expected) in [(0, "skipped"), (1, "passed")] {
+        let (code, outcome, _) = run(
+            &format!(
+                "echo 'test result: ok. {passed} passed; 0 failed; 3 ignored; 0 measured; 0 filtered out'"
+            ),
+            None,
+        );
+        assert_eq!((code, outcome.as_str()), (Some(0), expected));
+    }
     let (code, outcome, output) = run("echo said; exit 7", None);
     assert_eq!((code, outcome.as_str()), (Some(7), "failed"));
     assert!(output.starts_with("said\n") && output.contains("exit status: 7"));

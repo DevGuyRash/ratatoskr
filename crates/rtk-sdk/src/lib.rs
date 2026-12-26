@@ -23,7 +23,9 @@
 //! read/decide/write sequence runs as one `BEGIN IMMEDIATE` transaction on the bounded
 //! [`rtk_crypto::ComputePool`], never on the I/O executor; OpenMLS state lives in the same
 //! transaction ([`rtk_mls::MlsKv`] over it), so MLS state commits atomically with the outbox and
-//! history rows it belongs to and rolls back with them. Decisions come from the tier-1 crates:
+//! history rows it belongs to and rolls back with them. Application openings across spaces
+//! can be prepared on the pool before this transaction, which rechecks their inputs (§15.1).
+//! Decisions come from the tier-1 crates:
 //! admission from `rtk-identity`, authority and consent from `rtk-policy`, burn from
 //! `rtk-retention`, wake from `rtk-wake`, sequencing and effects from `rtk-delivery`.
 //!
@@ -31,7 +33,7 @@
 //! authenticates with a device-certified session key, resumes every space from its cursor,
 //! flushes the offline outbox with stable idempotency keys, feeds deliveries through the
 //! validation pipeline, and reconnects with bounded backoff. [`WssConnector`] dials the broker
-//! over WSS through `rtk-net`. The [`EffectRunner`] runs every E2/E3 effect journal-first
+//! over WSS with automatic HTTPS fallback through `rtk-net`. The [`EffectRunner`] runs every E2/E3 effect journal-first
 //! through the client, with failpoints `executor.pb1`–`executor.pb5` at its persistence
 //! boundaries; deliveries carry `endpoint.apply_delivery`, bundle import `import.after_item`.
 //!
@@ -135,9 +137,9 @@ mod derivation;
 mod device_rotation;
 pub use device_rotation::{DEVICE_ROTATION_CONTROL, DeviceRotationNotice};
 mod diagnostics;
-pub use diagnostics::MessageTrace;
+pub use diagnostics::{MessageTrace, RoleObservation};
 mod directory;
-pub use directory::{CardEdit, Listing, SpaceCard};
+pub use directory::{CardEdit, Listing, PrincipalDisclosure, SpaceCard};
 mod dispatch;
 mod effect;
 mod egress;
@@ -230,7 +232,8 @@ mod permission;
 mod posts;
 mod posture;
 mod preflight;
-pub use preflight::{SendPreview, SendPreviewInput};
+pub use preflight::{EndpointPreview, SendPreview, SendPreviewInput};
+mod opening;
 mod qr;
 mod read_claim;
 mod receive;
@@ -276,6 +279,7 @@ mod verification;
 mod who;
 mod withdrawal;
 pub use broker_consent::BrokerConsentDisclosure;
+mod https;
 mod wss;
 
 pub use admission_key::{
@@ -360,7 +364,7 @@ pub use outbound::OutboundEvent;
 pub use outbox::{Compose, OutboxId, OutboxStatus, RequestHeader};
 pub use posts::{FoundPosts, Post};
 pub use posture::{ControllerLocation, MemberPosture};
-pub use push::{PushPlatform, PushStatus};
+pub use push::{PingDecision, PushPlatform, PushStatus};
 pub use qr::QrReceiver;
 pub use quiet_hours::{BrokerQuietHours, QuietHoursReach, QuietHoursView};
 pub use quorum::{QuorumProgress, QuorumRecord, QuorumWakeSpec};

@@ -94,8 +94,11 @@ pub(crate) struct Egress {
     /// Messages of the approval's reach already used.
     pub spent: u64,
     pub jobs: Vec<Job>,
-    /// Every request authored for a delivery and when, until its words are known to be gone. One
-    /// that was queued while the broker was away is sequenced after its delivery let go of it.
+    /// When a delivery was confirmed, including by reconciliation (§21.1).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delivered: Vec<Timestamp>,
+    /// Requests that may still be sequenced after their delivery lets go of them.
+    /// Once accepted, the job itself tracks the copy until it is erased.
     pub authored: Vec<(RequestId, Timestamp)>,
     /// The devices that were members when the space was last told of the registration.
     pub told: BTreeSet<rtk_types::DeviceId>,
@@ -135,6 +138,10 @@ pub(crate) struct Job {
     /// When the state was reached, or for a waiting one, when it is next due.
     pub at: Timestamp,
     pub failures: u32,
+    /// All requests for this event stay in the same journal, even if a different solo
+    /// becomes the default. Absent on records written before the space was saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    carrier: Option<SpaceId>,
     /// The request that carries the current attempt, and when a new one is needed.
     pub request: Option<(RequestId, Timestamp)>,
     /// Whether that request discloses to a sink the host runs.
@@ -148,6 +155,64 @@ pub(crate) struct Job {
     /// nothing says later that the event was delivered, these are what is unknown about it.
     pub arrived: Vec<RequestId>,
 }
+impl Job {
+    async fn carrier(&self, runtime: &EndpointRuntime) -> Result<SpaceId> {
+        if let Some(space) = self.carrier {
+            return Ok(space);
+        }
+        // Recover an older record from the request itself. A missing attempt log in
+        // today's default space would otherwise look like permission to send again.
+        let mut found = None;
+        for request in self
+            .arrived
+            .iter()
+            .copied()
+            .chain(self.request.map(|r| r.0))
+        {
+            if let Some(space) = request_home(runtime.endpoint(), request).await?
+                && found
+                    .replace(space)
+                    .is_some_and(|previous| previous != space)
+            {
+                return Err(Error::refused(
+                    Outcome::CasConflict,
+                    "webhook journals disagree",
+                ));
+            }
+        }
+        match found {
+            Some(space) => Ok(space),
+            None if self.state == JobState::Unknown || !self.arrived.is_empty() => Err(
+                Error::refused(Outcome::PolicyInputStale, "missing webhook journal"),
+            ),
+            None => Ok(runtime.ensure_solo().await?.0),
+        }
+    }
+}
+
+/// A request written before its space was recorded, or sequenced after its job ended.
+async fn request_home(endpoint: &Endpoint, request: RequestId) -> Result<Option<SpaceId>> {
+    let mut found = None;
+    for space in endpoint.spaces().await.map_err(domain)? {
+        match endpoint.request_message(space, request).await {
+            Ok(_) => {
+                if endpoint.space_info(space).await.map_err(domain)?.kind
+                    == rtk_sdk::SpaceKind::Solo
+                    && found.replace(space).is_some()
+                {
+                    return Err(Error::refused(
+                        Outcome::CasConflict,
+                        "ambiguous webhook request",
+                    ));
+                }
+            }
+            Err(SdkError::Outcome(Outcome::NotFound)) => {}
+            Err(error) => return Err(domain(error)),
+        }
+    }
+    Ok(found)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum JobState {
     Waiting,
@@ -238,7 +303,11 @@ pub(crate) fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 pub(crate) fn load(state: &Path, id: RegistrationId) -> Result<Option<Hook>> {
-    match std::fs::read(state.join("webhooks").join(format!("{id}.rce"))) {
+    match std::fs::read(
+        state
+            .join("webhooks")
+            .join(format!("{}.rce", id.to_bare_string())),
+    ) {
         Ok(bytes) => rtk_codec::from_slice_with_limits(
             &bytes,
             rtk_codec::Limits {
@@ -256,7 +325,7 @@ pub(crate) fn load(state: &Path, id: RegistrationId) -> Result<Option<Hook>> {
 }
 pub(crate) fn save(state: &Path, id: RegistrationId, hook: &Hook) -> Result<()> {
     write(
-        &directory(state)?.join(format!("{id}.rce")),
+        &directory(state)?.join(format!("{}.rce", id.to_bare_string())),
         &rtk_codec::to_vec(hook).map_err(domain)?,
     )
 }
@@ -276,7 +345,7 @@ pub(crate) fn registrations(state: &Path) -> Result<Vec<RegistrationId>> {
             .file_name()
             .to_str()
             .and_then(|name| name.strip_suffix(".rce"))
-            .and_then(|name| name.parse().ok())
+            .and_then(|name| RegistrationId::from_bare_str(name).ok())
         {
             ids.push(id);
         }
@@ -460,6 +529,12 @@ fn path(sink: &rtk_net::Destination) -> &str {
 }
 
 impl Egress {
+    fn delivered(&mut self, at: Timestamp) {
+        self.delivered.push(at);
+        self.delivered
+            .drain(..self.delivered.len().saturating_sub(REPORTED));
+    }
+
     /// The key deliveries are signed with. A sink that verifies several signatures gets one of
     /// each generation. A custodian signs with one secret at a time, so a rotated `compat-hmac`
     /// secret takes over once the origin has proven itself again, which its owner does after the
@@ -481,7 +556,7 @@ impl Egress {
     }
     fn event_path(&self, state: &Path, event: &EventId) -> Result<PathBuf> {
         let name = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(event.as_str().as_bytes()));
-        Ok(directory(state)?.join(format!("{}-{name}.event", self.id())))
+        Ok(directory(state)?.join(format!("{}-{name}.event", self.id().to_bare_string())))
     }
     /// Keep what is waiting, unknown or can be redriven, and the newest of the rest.
     fn trim(&mut self) {
@@ -610,7 +685,6 @@ struct Round<'a> {
     network: rtk_net::Network,
     workers: &'a Workers,
     compute: Arc<rtk_crypto::ComputePool>,
-    carrier: SpaceId,
 }
 fn compute() -> Result<Arc<rtk_crypto::ComputePool>> {
     Ok(Arc::new(
@@ -724,7 +798,6 @@ async fn round(
             return Ok(());
         }
     }
-    let (carrier, _) = runtime.ensure_solo().await?;
     let round = Round {
         context,
         custody: Some(custody),
@@ -733,7 +806,6 @@ async fn round(
         client,
         workers,
         compute: compute.clone(),
-        carrier,
     };
     round.reconsider(id).await?;
     round.select(id).await?;
@@ -872,7 +944,7 @@ pub(crate) async fn retire(
     let mut unknown = Vec::new();
     for mut job in std::mem::take(&mut hook.jobs) {
         if job.state != JobState::Unknown || job.kept {
-            let ended = let_go(context, runtime, &hook, job, Outcome::NotFound).await?;
+            let ended = let_go(context, runtime, &mut hook, job, Outcome::NotFound).await?;
             let Some(left) = ended.filter(|job| job.state == JobState::Unknown) else {
                 continue;
             };
@@ -939,12 +1011,12 @@ async fn drop_request(endpoint: &Endpoint, carrier: SpaceId, request: RequestId)
 async fn let_go(
     context: &DispatchContext,
     runtime: &EndpointRuntime,
-    hook: &Egress,
+    hook: &mut Egress,
     mut job: Job,
     reason: Outcome,
 ) -> Result<Option<Job>> {
     let endpoint = runtime.endpoint();
-    let (carrier, _) = runtime.ensure_solo().await?;
+    let carrier = job.carrier(runtime).await?;
     let runner = EffectRunner::new(endpoint.clone());
     if let Some((request, _)) = job.request {
         runner.hand_over(carrier, request).await.map_err(domain)?;
@@ -953,7 +1025,10 @@ async fn let_go(
     job.kept = false;
     job.at = endpoint.now();
     match settle(&runner, carrier, &mut job).await? {
-        EffectStanding::Done => return Ok(None),
+        EffectStanding::Done => {
+            hook.delivered(endpoint.now());
+            return Ok(None);
+        }
         EffectStanding::Started | EffectStanding::AwaitsReconciler => {
             job.state = JobState::Unknown;
             job.reason = Some(Outcome::OutcomeUnknown { reason: None });
@@ -979,7 +1054,7 @@ async fn tidy(
     for mut job in hook.jobs.clone() {
         if !job.kept {
             if job.state == JobState::Unknown {
-                let (carrier, _) = runtime.ensure_solo().await?;
+                let carrier = job.carrier(runtime).await?;
                 let held = job.request;
                 let runner = EffectRunner::new(endpoint.clone());
                 match settle(&runner, carrier, &mut job).await? {
@@ -987,6 +1062,7 @@ async fn tidy(
                         changed |= job.request != held;
                     }
                     EffectStanding::Done => {
+                        hook.delivered(endpoint.now());
                         changed = true;
                         continue;
                     }
@@ -1021,7 +1097,7 @@ async fn tidy(
             kept.extend(let_go(context, runtime, hook, job, reason).await?);
         } else if expired {
             changed = true;
-            let (carrier, _) = runtime.ensure_solo().await?;
+            let carrier = job.carrier(runtime).await?;
             forget(context, endpoint, carrier, hook, &job).await?;
             job.kept = false;
             kept.push(job);
@@ -1035,11 +1111,12 @@ async fn tidy(
     for (request, at) in std::mem::take(&mut hook.authored) {
         let carries = |job: &Job| job.kept && job.request.is_some_and(|(held, _)| held == request);
         if !hook.jobs.iter().any(carries) {
-            let (carrier, _) = runtime.ensure_solo().await?;
+            let dropped = match request_home(endpoint, request).await? {
+                Some(carrier) => drop_request(endpoint, carrier, request).await?,
+                None => false,
+            };
             // A request nobody sequenced by now expired long ago.
-            if drop_request(endpoint, carrier, request).await?
-                || endpoint.now() >= at.saturating_add(DurationMs::from_days(1))
-            {
+            if dropped || endpoint.now() >= at.saturating_add(DurationMs::from_days(1)) {
                 changed = true;
                 continue;
             }
@@ -1101,7 +1178,14 @@ impl Round<'_> {
             }
             let answer = match asked.entry(job.author) {
                 Entry::Occupied(held) => held.into_mut(),
-                Entry::Vacant(none) => none.insert(self.consent(space, job.message).await),
+                Entry::Vacant(none) => {
+                    // A burn awaiting the log concerns only this message. Do not reuse that
+                    // answer for other messages by the same author.
+                    if self.endpoint().message_facts(job.message).await.is_err() {
+                        continue;
+                    }
+                    none.insert(self.consent(space, job.message).await)
+                }
             };
             match answer {
                 Err(outcome @ (Outcome::PolicyStaleSyncRequired | Outcome::PolicyInputStale)) => {
@@ -1126,6 +1210,7 @@ impl Round<'_> {
         };
         let config = hook.registration.config().clone();
         let selector: Selector = config.selector.parse().map_err(domain)?;
+        let mut carrier = None;
         let rows = self
             .endpoint()
             .deliverable_after(config.space, hook.cursor, SCAN)
@@ -1142,6 +1227,9 @@ impl Round<'_> {
             }
             let now = self.endpoint().now();
             if !row.commit && selector.matches(row.thread, row.author, &row.kind) {
+                if carrier.is_none() {
+                    carrier = Some(self.runtime.ensure_solo().await?.0);
+                }
                 let mut job = Job {
                     message: row.message,
                     event: EventId::egress(config.id, row.message, config.sink_generation)
@@ -1151,6 +1239,7 @@ impl Round<'_> {
                     reason: None,
                     at: now,
                     failures: 0,
+                    carrier,
                     request: None,
                     hosted: false,
                     kept: false,
@@ -1166,10 +1255,11 @@ impl Round<'_> {
                         job.reason = Some(outcome);
                         job.at = now.saturating_add(DEFERRAL);
                         // It waits for its author's decision by itself; others' messages go on.
-                        job.undecided = matches!(
-                            self.consent(config.space, row.message).await,
-                            Err(Outcome::PolicyStaleSyncRequired | Outcome::PolicyInputStale)
-                        );
+                        job.undecided = self.endpoint().message_facts(row.message).await.is_ok()
+                            && matches!(
+                                self.consent(config.space, row.message).await,
+                                Err(Outcome::PolicyStaleSyncRequired | Outcome::PolicyInputStale)
+                            );
                         let undecided = |of: &dyn Fn(&Job) -> bool| {
                             hook.jobs
                                 .iter()
@@ -1289,11 +1379,10 @@ impl Round<'_> {
         let stance = hook.registration.config().stance.clone();
         let once = !matches!(stance, Stance::DuplicateTolerant | Stance::E2 { .. });
         let mut job = hook.jobs[index].clone();
+        let carrier = job.carrier(&self.runtime).await?;
+        job.carrier = Some(carrier);
         let standing = match job.request {
-            Some((request, _)) => runner
-                .standing(self.carrier, request)
-                .await
-                .map_err(domain)?,
+            Some((request, _)) => runner.standing(carrier, request).await.map_err(domain)?,
             None => EffectStanding::NotDone,
         };
         match standing {
@@ -1358,6 +1447,8 @@ impl Round<'_> {
                         }
                         return Err(error);
                     }
+                    // Accepted and claimed. It cannot appear late, and the job owns its erasure.
+                    hook.authored.pop();
                 }
                 let config = hook.registration.config();
                 job.hosted = self
@@ -1378,22 +1469,20 @@ impl Round<'_> {
             job: &job,
             refusal: Mutex::new(None),
         };
-        let result = runner.run(&self.client, self.carrier, request, &sink).await;
+        let result = runner.run(&self.client, carrier, request, &sink).await;
         let refusal = sink
             .refusal
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
         // The log says how a call ended even where the run could not get it on record: an answer is
         // lost with the broker as easily as with the sink.
-        let standing = runner
-            .standing(self.carrier, request)
-            .await
-            .map_err(domain)?;
+        let standing = runner.standing(carrier, request).await.map_err(domain)?;
         match (result, standing) {
             (Ok(EffectOutcome::Done { .. } | EffectOutcome::Recovered { .. }), _)
             | (_, EffectStanding::Done) => {
                 tracing::debug!(registration = %id, "webhook-delivered");
-                forget(self.context, self.endpoint(), self.carrier, hook, &job).await?;
+                forget(self.context, self.endpoint(), carrier, hook, &job).await?;
+                hook.delivered(self.endpoint().now());
                 hook.jobs.remove(index);
                 store(state, hook)
             }
@@ -1438,9 +1527,10 @@ impl Round<'_> {
 
     /// Leave a delivery that may have happened to whoever reconciles it.
     async fn unknown(&self, hook: &mut Egress, index: usize, mut job: Job) -> Result<()> {
+        let carrier = job.carrier(&self.runtime).await?;
         if let Some((request, _)) = job.request {
             EffectRunner::new(self.endpoint().clone())
-                .hand_over(self.carrier, request)
+                .hand_over(carrier, request)
                 .await
                 .map_err(domain)?;
         }
@@ -1487,11 +1577,13 @@ impl Round<'_> {
     }
     /// Let go of the request that carried a delivery so far, and remember if it may have arrived.
     async fn replace(&self, job: &mut Job) -> Result<()> {
+        let carrier = job.carrier(&self.runtime).await?;
+        job.carrier = Some(carrier);
         let Some((request, _)) = job.request.take() else {
             return Ok(());
         };
         let standing = EffectRunner::new(self.endpoint().clone())
-            .standing(self.carrier, request)
+            .standing(carrier, request)
             .await
             .map_err(domain)?;
         if matches!(
@@ -1500,7 +1592,7 @@ impl Round<'_> {
         ) {
             job.arrived.push(request);
         }
-        drop_request(self.endpoint(), self.carrier, request)
+        drop_request(self.endpoint(), carrier, request)
             .await
             .map(drop)
     }
@@ -1548,6 +1640,7 @@ impl Round<'_> {
     ) -> Result<()> {
         let endpoint = self.endpoint();
         let config = hook.registration.config();
+        let carrier = job.carrier(&self.runtime).await?;
         let view = endpoint.bridge_message(job.message).await.map_err(domain)?;
         let mut attachments = Vec::new();
         for (index, _) in &view.attachments {
@@ -1585,7 +1678,7 @@ impl Round<'_> {
         // The request lives in the note-to-self space, which its identity must name; the message
         // itself is inside the sealed arguments.
         let identity = MessageRef {
-            space: self.carrier,
+            space: carrier,
             seq: Seq(0),
             header_digest: rtk_types::HeaderDigest::from_bytes(rtk_crypto::sha256(
                 &rtk_codec::to_vec(&("rtk-webhooks.carried", job.message)).map_err(domain)?,
@@ -1601,7 +1694,7 @@ impl Round<'_> {
         endpoint
             .submit_outbound(
                 &self.client,
-                self.carrier,
+                carrier,
                 self.runtime.principal(),
                 operation(&config.stance).into(),
                 args,
@@ -2031,7 +2124,6 @@ pub(crate) async fn redrive(
     }
     client.synchronize_burns().await.map_err(domain)?;
     let workers = single_worker()?;
-    let (carrier, _) = runtime.ensure_solo().await?;
     let round = Round {
         context,
         custody: None,
@@ -2040,7 +2132,6 @@ pub(crate) async fn redrive(
         client,
         workers: &workers,
         compute: compute()?,
-        carrier,
     };
     match round.allowed(&hook, message).await? {
         AuthorizationDecision::Authorized => {}

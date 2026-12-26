@@ -77,61 +77,64 @@ impl Gateway {
         headers: &HeaderMap,
         body: Incoming,
     ) -> Result<Response<crate::server::Body>> {
-        let release = tokio::time::Instant::now() + std::time::Duration::from_millis(25);
-        let result: Result<Response<crate::server::Body>> = async {
-            if self.custodian.conformance().await.is_err() {
-                return Ok(told(503, "busy", None));
-            }
-            let url = links::urls::PublicLinkUrl::parse(&format!("{}{path}", self.origin))
-                .map_err(|_| Error::from(Outcome::NotFound))?;
-            let binding = self
-                .links
-                .read()
-                .await
-                .get(&url.id())
-                .cloned()
-                .ok_or(Outcome::NotFound)?;
-            if headers.get_all(http::header::AUTHORIZATION).iter().count() > 1 {
-                return Err(Outcome::NotFound.into());
-            }
-            let request = ServeRequest {
-                link: url.id(),
-                method: if method == Method::POST {
-                    LinkMethod::Post
-                } else {
-                    LinkMethod::Get
-                },
-                authorization: headers
-                    .get(http::header::AUTHORIZATION)
-                    .and_then(|h| h.to_str().ok()),
-                gateway: None,
-                ip: IpClass::Public,
-            };
-            // Without the link's credential nobody has a body read, or learns more than how to use
-            // a link that is there.
-            let instructs = binding.store.instructs(request.method);
-            if !instructs {
-                binding
-                    .store
-                    .authenticate(&request)
-                    .map_err(|e| Error::from(e.outcome()))?;
-            }
-            if let Some(assistant) = &binding.assistant {
-                let permitted = match self.auth.classification(assistant.clone()).await {
-                    Ok(record) => record.permits_delegate(self.clock.now()),
-                    Err(_) if instructs => false,
-                    Err(error) => return Err(error),
-                };
-                if !permitted {
+        if self.custodian.conformance().await.is_err() {
+            return Ok(told(503, "busy", None));
+        }
+        let release = tokio::time::Instant::now() + std::time::Duration::from_millis(250);
+        let result: Result<Response<crate::server::Body>> =
+            links::serving::lookup_until(release, async {
+                let url = links::urls::PublicLinkUrl::parse(&format!("{}{path}", self.origin))
+                    .map_err(|_| Error::from(Outcome::NotFound))?;
+                let binding = self
+                    .links
+                    .read()
+                    .await
+                    .get(&url.id())
+                    .cloned()
+                    .ok_or(Outcome::NotFound)?;
+                if headers.get_all(http::header::AUTHORIZATION).iter().count() > 1 {
                     return Err(Outcome::NotFound.into());
                 }
-            }
-            if method == Method::POST && binding.declaration.verb == LinkVerb::Post {
-                return self.deposit(&binding, request, headers, body).await;
-            }
-            let d = binding.declaration.clone();
-            let answer =
-                binding
+                let request = ServeRequest {
+                    link: url.id(),
+                    method: if method == Method::POST {
+                        LinkMethod::Post
+                    } else {
+                        LinkMethod::Get
+                    },
+                    authorization: headers
+                        .get(http::header::AUTHORIZATION)
+                        .and_then(|h| h.to_str().ok()),
+                    gateway: None,
+                    ip: IpClass::Public,
+                };
+                // Without the link's credential nobody has a body read, or learns more than how to use
+                // a link that is there.
+                let instructs = binding.store.instructs(request.method);
+                if !instructs {
+                    binding
+                        .store
+                        .authenticate(&request)
+                        .map_err(|e| Error::from(e.outcome()))?;
+                }
+                if let Some(assistant) = &binding.assistant {
+                    let permitted = match self.auth.classification(assistant.clone()).await {
+                        Ok(record) => record.permits_delegate(self.clock.now()),
+                        Err(_) if instructs => false,
+                        Err(error) => return Err(error),
+                    };
+                    if !permitted {
+                        return Err(Outcome::NotFound.into());
+                    }
+                }
+                if method == Method::POST && binding.declaration.verb == LinkVerb::Post {
+                    // The reader proved the credential. Body streaming and the
+                    // broker's decision have their own retry and timeout semantics.
+                    links::serving::begin_effect();
+                    return self.deposit(&binding, request, headers, body).await;
+                }
+                let d = binding.declaration.clone();
+                let answer = binding
                     .store
                     .serve(
                         request,
@@ -162,13 +165,14 @@ impl Gateway {
                     )
                     .await
                     .map_err(|e| Error::from(e.outcome()))?;
-            Ok(crate::server::response(
-                answer.status().as_u16(),
-                "text/plain; charset=utf-8",
-                answer.body().to_vec(),
-            ))
-        }
-        .await;
+                Ok(crate::server::response(
+                    answer.status().as_u16(),
+                    "text/plain; charset=utf-8",
+                    answer.body().to_vec(),
+                ))
+            })
+            .await
+            .unwrap_or_else(|| Err(Outcome::NotFound.into()));
         tokio::time::sleep_until(release).await;
         match result {
             Err(error)

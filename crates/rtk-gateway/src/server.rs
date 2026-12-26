@@ -1,4 +1,5 @@
 //! Bounded TLS REST, long-poll/SSE, MCP and A2A surfaces over the public SDK.
+use crate::cursor::PAGE_SIZE;
 use crate::{AuthStore, Authenticated, Declaration, Error, Result};
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
@@ -21,6 +22,7 @@ pub(crate) type Body = UnsyncBoxBody<Bytes, Infallible>;
 const MAX_CONNECTIONS: usize = 128;
 const RESPONSE_WAIT: Duration = Duration::from_secs(30);
 const MAX_BODY: usize = 2 * 1024 * 1024;
+
 /// What this gateway carries out for a delegate that calls tools (§17.4). Everything else answers
 /// `unsupported-for-reach-class`, so an agent is not offered it.
 const OPERATIONS: [OperationId; 6] = [
@@ -224,7 +226,7 @@ impl Gateway {
             }
             .render();
             let mut text = String::from_utf8_lossy(page.body()).into_owned();
-            text.push_str("\nGateway API: POST /v1/operations/message.read with {\"message\": <MessageRef>}; POST /v1/operations/message.send with space, thread, text and idempotency_key. Claim and return work with /v1/operations/claim and /v1/operations/result. Poll /v1/operations/inbox, stream /v1/operations/inbox.watch, or use MCP at /mcp. Obtain a scoped credential from the operator; put it only in Authorization: Bearer. See /openapi.json for exact JSON schemas. R0 receives no content. No gateway delegate is woken. External tools remain X0.\n");
+            text.push_str("\nGateway API: POST /v1/operations/message.read with {\"message\": <MessageRef>}; POST /v1/operations/message.send with space, thread, text and idempotency_key. Claim and return work with /v1/operations/claim and /v1/operations/result. Poll /v1/operations/inbox, stream /v1/operations/inbox.watch, or use MCP at /mcp. Pass next_cursor back unchanged with the same filters, even on empty pages. A `withheld.` prefix means some mail awaits permission. Renewed mail can arrive after newer mail. Obtain a scoped credential from the operator; put it only in Authorization: Bearer. See /openapi.json for exact JSON schemas. R0 receives no content. No gateway delegate is woken. External tools remain X0.\n");
             text.push_str(&format!("\nOperator: {}. Infrastructure: {}. The gateway operator, your fetch/model services and their logs can read responses. These services are outside Ratatoskr's control.\n",self.declaration.operator,self.declaration.infrastructure));
             return Ok(response(
                 200,
@@ -390,6 +392,7 @@ impl Gateway {
                 self.broker.wait_accepted(id, RESPONSE_WAIT).await?;
                 self.broker.register_endpoint_state().await?;
                 value(dto::SendResult {
+                    idempotency_key: Some(args.idempotency_key),
                     message: self.endpoint.sent_ref(id).await?,
                     requested: WakeLevel::None,
                     granted: WakeLevel::None,
@@ -412,9 +415,6 @@ impl Gateway {
                 if args.space != registration.space {
                     return Err(Outcome::NotFound.into());
                 }
-                let generation = args
-                    .generation
-                    .unwrap_or(rtk_sdk::services::types::Generation(1));
                 let endpoint = self.endpoint.delegate(auth.context(args.request)?);
                 // What it may not see answers like what does not exist (§13.9).
                 let info = endpoint
@@ -424,6 +424,10 @@ impl Gateway {
                 if !registration.threads.contains(&info.thread) {
                     return Err(Outcome::NotFound.into());
                 }
+                let generation = args
+                    .generation
+                    .or_else(|| info.last_generation.next())
+                    .ok_or(Outcome::Fenced)?;
                 let id = endpoint
                     .claim_for(
                         args.space,
@@ -508,9 +512,8 @@ impl Gateway {
                     .open_request_info(args.space, args.result.request)
                     .await
                     .map_err(private_error)?;
-                if !registration.threads.contains(&info.thread) {
-                    return Err(Outcome::NotFound.into());
-                }
+                self.post_thread(registration, Some(info.thread), args.reply_to)
+                    .await?;
                 if info
                     .claim
                     .is_none_or(|(generation, _)| generation != args.generation)
@@ -519,12 +522,17 @@ impl Gateway {
                 }
                 let output = rtk_sdk::encode_json(&args.result.output)?;
                 let id = endpoint
-                    .result(
+                    .result_at(
                         args.space,
                         info.thread,
-                        args.result.request,
-                        args.result.status,
-                        output,
+                        rtk_sdk::services::proto::ResultPayload {
+                            request: args.result.request,
+                            status: args.result.status,
+                            output,
+                            possible_duplicates: 0,
+                        },
+                        args.generation,
+                        args.reply_to,
                     )
                     .await?;
                 self.broker.wait_accepted(id, RESPONSE_WAIT).await?;
@@ -591,46 +599,71 @@ impl Gateway {
         if args.page.space.is_some_and(|s| s != registration.space) {
             return Err(Outcome::NotFound.into());
         }
-        let after = args
-            .page
-            .cursor
-            .as_deref()
-            .map(|c| c.parse::<u64>().map(Seq))
-            .transpose()
-            .map_err(|_| Error::from(Outcome::Malformed))?
-            .unwrap_or(Seq(0));
+        let mut cursor = self.auth.resume_inbox(auth, &args).await?;
+        let limit = (args.page.limit as usize).min(PAGE_SIZE);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(args.wait.as_millis());
         let mut changes = self.endpoint.changes();
+        let mut restarted = false;
         loop {
             let endpoint = self.endpoint.delegate(auth.context(random_request())?);
-            let (references, mut next) = endpoint
-                .read_page(
-                    registration.space,
-                    registration.threads.clone(),
-                    after,
-                    args.page.limit.min(128) as usize,
-                    args.mentioned,
-                    args.replied_to,
-                )
-                .await?;
+            // Only a decision we actually passed can invalidate the retry order.
+            if cursor.changed(&self.endpoint, registration.space).await? {
+                cursor.restart();
+            }
+            let before = cursor.clone();
+            let after = cursor.after;
+            let page = async |position, count| {
+                endpoint
+                    .read_page(
+                        registration.space,
+                        registration.threads.clone(),
+                        position,
+                        count,
+                        args.mentioned,
+                        args.replied_to,
+                    )
+                    .await
+            };
+            let (references, next) = page(after, limit).await?;
             let mut messages = Vec::new();
-            let mut consumed = after;
-            let mut awaited = None;
-            // Leave room for the response envelope and cursor. A bounded reference page
-            // must also stay within the public API's byte bound after JSON expansion.
             let mut bytes_left = dto::MAX_JSON_BYTES - 4096;
             let recipients = self.disclosure(&registration.services).await?;
-            for reference in references {
+            // Rotate a bounded batch. Even a backlog of absent authors leaves a
+            // full scan page for new mail. Read-only probes don't wake other polls.
+            let (batch, more_batches) = cursor.retries();
+            let mut retries = batch.into_iter();
+            let mut fresh = references.into_iter();
+            while messages.len() < limit {
+                let prior_retry = cursor.tried;
+                let reference = if let Some(seq) = retries.next() {
+                    cursor.tried = seq;
+                    let (held, _) = page(Seq(seq.0 - 1), 1).await?;
+                    let Some(reference) = held.into_iter().find(|r| r.seq == seq) else {
+                        cursor.remove(seq);
+                        continue;
+                    };
+                    reference
+                } else if let Some(reference) = fresh.next() {
+                    reference
+                } else {
+                    cursor.after = next;
+                    break;
+                };
+                // Probing waits without a write lets long polls sleep.
+                if reference.seq <= after
+                    && let Some(wait) = self.endpoint.waiting_consent(reference).await?
+                {
+                    cursor.skip(wait);
+                    continue;
+                }
                 let mut read = endpoint.prepare_read(reference, recipients.clone()).await;
-                // Its author's `allow` ran out and is renewed when their daemon is back. A cursor past
-                // the message would lose it for good, so the page ends before it.
-                let lapsed =
-                    matches!(&read, Err(e) if e.outcome() == Outcome::PolicyStaleSyncRequired);
-                if lapsed {
-                    if endpoint.awaits_author(reference).await? {
-                        next = consumed;
-                        awaited = Some(reference);
-                        break;
+                if matches!(&read, Err(e) if e.outcome() == Outcome::PolicyStaleSyncRequired) {
+                    if let Some(wait) = self.endpoint.waiting_consent(reference).await? {
+                        cursor.skip(wait);
+                        if reference.seq > after {
+                            cursor.hold(reference.seq);
+                        }
+                        continue;
                     }
                     // Nobody is waited for, or the renewal came just now.
                     read = endpoint.prepare_read(reference, recipients.clone()).await;
@@ -643,10 +676,10 @@ impl Gateway {
                             .len()
                             + 1;
                         if size > bytes_left {
+                            cursor.tried = prior_retry;
                             if messages.is_empty() {
                                 return Err(Outcome::Overloaded.into());
                             }
-                            next = consumed;
                             break;
                         }
                         bytes_left -= size;
@@ -662,35 +695,38 @@ impl Gateway {
                         ) => {}
                     Err(e) => return Err(e.into()),
                 }
-                consumed = reference.seq;
+                cursor.remove(reference.seq);
+                cursor.after = cursor.after.max(reference.seq);
+            }
+            // A renewal between two probes can otherwise release the tail of
+            // a batch before its head. No part of this page has gone on the wire.
+            if cursor.changed(&self.endpoint, registration.space).await? {
+                if restarted {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+                restarted = true;
+                cursor = before;
+                cursor.restart();
+                continue;
             }
             if !messages.is_empty()
-                || next > after
+                || cursor.after > after
                 || args.wait == DurationMs::ZERO
                 || tokio::time::Instant::now() >= deadline
             {
                 return Ok(dto::InboxPage {
                     messages,
-                    next_cursor: Some(next.0.to_string()),
+                    next_cursor: Some(self.auth.save_inbox(auth, &args, cursor).await?),
                 });
             }
-            let Some(reference) = awaited else {
-                let _ = tokio::time::timeout_at(deadline, changes.changed()).await;
-                continue;
+            // A new message and a renewal both wake the poll. With more than
+            // one batch, revisit the next batch even without a fresh notification.
+            let wake = if more_batches {
+                deadline.min(tokio::time::Instant::now() + Duration::from_millis(250))
+            } else {
+                deadline
             };
-            // The read above counts as a change itself, and so does another delegate's. Reading again
-            // for each of them would never rest, so this asks without reading.
-            loop {
-                changes.mark_unchanged();
-                if !endpoint.awaits_author(reference).await?
-                    || !matches!(
-                        tokio::time::timeout_at(deadline, changes.changed()).await,
-                        Ok(Ok(()))
-                    )
-                {
-                    break;
-                }
-            }
+            let _ = tokio::time::timeout_at(wake, changes.changed()).await;
         }
     }
     async fn stream(

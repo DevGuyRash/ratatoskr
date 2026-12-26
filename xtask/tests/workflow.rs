@@ -142,7 +142,10 @@ fn the_check_runs_in_parts_on_github_machines_without_rights_or_skips() {
     assert_eq!(kept["with"]["path"], "target/xtask-results/**");
 
     let verdict = &workflow["jobs"]["verdict"];
-    assert_eq!(verdict["needs"], "part");
+    assert_eq!(
+        verdict["needs"],
+        serde_json::json!(["part", "macos", "windows"])
+    );
     assert!(
         verdict["if"].as_str().unwrap().contains("!cancelled()"),
         "also after a failed part"
@@ -154,6 +157,35 @@ fn the_check_runs_in_parts_on_github_machines_without_rights_or_skips() {
             .iter()
             .any(|step| step["run"] == "cargo xtask ci verdict target/parts")
     );
+}
+
+#[test]
+fn every_full_check_lints_the_native_workspace_including_tests() {
+    let workflow = workflow("ci.yml");
+    let jobs = &workflow["jobs"];
+    let full = &jobs["part"]["if"];
+    assert!(full.is_string());
+    for (system, runner) in [("macos", "macos-15"), ("windows", "windows-2025")] {
+        let job = &jobs[system];
+        assert_eq!(job["runs-on"], runner);
+        assert_eq!(job["if"], *full);
+        assert!(job.get("needs").is_none());
+        assert!(job.get("continue-on-error").is_none());
+        let steps = job["steps"].as_array().unwrap();
+        let lint = steps.last().unwrap();
+        assert!(lint.get("if").is_none());
+        assert!(lint.get("continue-on-error").is_none());
+        assert_eq!(
+            lint["run"],
+            "cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings"
+        );
+    }
+    let gate = jobs["verdict"]["steps"].as_array().unwrap().last().unwrap();
+    assert_eq!(
+        gate["if"],
+        "${{ !cancelled() && (needs.macos.result != 'success' || needs.windows.result != 'success') }}"
+    );
+    assert_eq!(gate["run"], "exit 1");
 }
 
 /// The proof of the system install on macOS or Windows makes accounts and services on the machine it

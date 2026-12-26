@@ -100,9 +100,9 @@ async fn up_and_space_metadata_survive_an_endpoint_process_kill() {
     .decode()
     .unwrap();
     assert!(before.current().is_some());
-    let parent = daemon.process.as_ref().unwrap().child.id();
     #[cfg(target_os = "linux")]
     {
+        let parent = daemon.process.as_ref().unwrap().child.id();
         let mut children = std::collections::BTreeSet::new();
         for task in std::fs::read_dir(format!("/proc/{parent}/task")).unwrap() {
             let path = task.unwrap().path().join("children");
@@ -334,6 +334,7 @@ async fn canonical(backend: super::common::Backend) {
             confidentiality: rtk_types::Confidentiality::Sealed,
             discoverability: rtk_types::Discoverability::Private,
             required_capabilities: Vec::new(),
+            required_proven: Vec::new(),
             retention: None,
             policy: None,
             profile: CryptoProfile::Standard,
@@ -541,6 +542,7 @@ async fn request_lifecycle(
     let result = completed(
         daemon
             .call::<ops::Result>(&ResultRequest {
+                reply_to: None,
                 space,
                 generation: claim.generation,
                 result: ResultInput {

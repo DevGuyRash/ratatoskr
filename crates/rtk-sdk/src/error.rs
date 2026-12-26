@@ -53,6 +53,9 @@ pub enum SdkError {
     /// A wake decision refused.
     #[error("wake: {0}")]
     Wake(rtk_wake::WakeError),
+    /// The reply did not leave. Ask the local controller about this target.
+    #[error("automatic reply requires controller attention")]
+    ReplyStopped(rtk_types::MessageRef),
     /// An encoding failed or stored bytes did not decode.
     #[error("encoding: {0}")]
     Codec(#[from] rtk_codec::Error),
@@ -74,9 +77,17 @@ pub enum SdkError {
     /// without hearing of it (§4.3, §7.7): `policy-input-stale`.
     #[error("policy-input-stale: {}", MAY_BE_BEHIND)]
     MayBeBehind,
+    /// No publisher-to-controller binding is available for §6.15.
+    #[error("This build cannot check an organization's template yet.")]
+    OrganizationTemplateUnavailable,
     /// The high-risk rights of this device are withheld (§4.6): `policy-denied`, and why.
     #[error("policy-denied: {0}")]
     Withheld(Withheld),
+    /// A second local begin cannot acquire the same handling slot (§10.1).
+    #[error(
+        "Work on this request has already begun. Use `rtk handling get` with the same space and request to see its state."
+    )]
+    HandlingBegun,
     /// A server dated its own answer further from this device's clock than two clocks may differ:
     /// `policy-input-stale`, and why.
     #[error("policy-input-stale: {}", CLOCKS_APART)]
@@ -194,11 +205,15 @@ impl HasOutcome for SdkError {
             SdkError::Pool(error) => error.outcome(),
             SdkError::Net(error) => error.outcome(),
             SdkError::Wake(error) => error.outcome(),
+            SdkError::ReplyStopped(_) => Outcome::PolicyDenied,
             SdkError::Codec(error) => error.outcome(),
             SdkError::Failpoint(_) => Outcome::Failed,
             SdkError::Invalid(_) => Outcome::Malformed,
             SdkError::CeremonyRequired(_) => Outcome::CeremonyRequired,
-            SdkError::SpaceIsPublic => Outcome::PolicyDenied,
+            SdkError::SpaceIsPublic | SdkError::OrganizationTemplateUnavailable => {
+                Outcome::PolicyDenied
+            }
+            SdkError::HandlingBegun => Outcome::CasConflict,
             SdkError::Withheld(_) => Outcome::PolicyDenied,
             SdkError::MayBeBehind => Outcome::PolicyInputStale,
             SdkError::ClocksApart | SdkError::DatedAhead => Outcome::PolicyInputStale,
@@ -215,6 +230,8 @@ impl HasOutcome for SdkError {
 
     fn explanation(&self) -> Option<String> {
         match self {
+            SdkError::HandlingBegun | SdkError::OrganizationTemplateUnavailable => Some(self.to_string()),
+            SdkError::ReplyStopped(_) => Some("Check reply_review in rtk daemon status with your controller. Return a result without reply_to if only the work needs closing.".into()),
             SdkError::Withheld(why) => Some(why.to_string()),
             SdkError::MayBeBehind => Some(MAY_BE_BEHIND.to_owned()),
             SdkError::Store(error) => error.explanation(),

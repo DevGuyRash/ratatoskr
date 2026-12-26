@@ -154,8 +154,25 @@ pub(super) async fn dispatch(
                 rtk_proto::Payload::Interrupt(input.interrupt),
             );
             compose.wake = rtk_types::WakeLevel::Interrupt;
-            endpoint.endpoint().send(compose).await.map_err(domain)?;
-            crate::api::reported(operation, Outcome::DurablyQueued, None, None)
+            compose.audience = rtk_proto::Audience::Principals([input.target].into());
+            compose.wake_targets.insert(input.target);
+            let client = endpoint.sequencer().await?;
+            let sdk = endpoint.endpoint();
+            let id = sdk.send(compose).await.map_err(domain)?;
+            client
+                .wait_accepted(id, std::time::Duration::from_secs(20))
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::SendResult {
+                    idempotency_key: None,
+                    message: sdk.sent_ref(id).await.map_err(domain)?,
+                    requested: rtk_types::WakeLevel::Interrupt,
+                    granted: sdk.wake_granted(id).await.map_err(domain)?,
+                    wake_outcome: sdk.wake_outcome(id).await.map_err(domain)?,
+                },
+            )
         }
         (OperationId::Approve, Request::Approve(input)) => {
             // The machine path can only carry a proposal forward. A signed approval is
@@ -1138,6 +1155,7 @@ fn join_view(
         .unzip();
     let request = exchange_view(progress);
     rtk_api::dto::JoinView {
+        next_step: rtk_api::dto::JoinView::next_step(&request.state),
         space: request.space,
         request: request.request,
         state: request.state,
@@ -1243,6 +1261,7 @@ pub async fn join_read(
     Ok(Some(crate::api::completed(
         OperationId::RequestGet,
         rtk_api::dto::RequestDetail {
+            claim: None,
             status: exchange_view(progress),
             request: None,
             result: None,
@@ -1286,6 +1305,10 @@ async fn accept_invitation(
         .find(|item| item.proposal == proposal)
         .ok_or_else(|| Error::refused(Outcome::NotFound, "airlock"))?
         .space;
+    let channel = match confirmation.statement.channel {
+        rtk_proto::CeremonyChannel::SharedShell => format!(" {}", crate::ceremony::SHARED_LABEL),
+        _ => String::new(),
+    };
     if confirmation.statement.decision == rtk_proto::CeremonyDecision::Decline {
         sdk.decline_invitation(space, proposal)
             .await
@@ -1301,9 +1324,9 @@ async fn accept_invitation(
             operation,
             Outcome::DurablyQueued,
             None,
-            Some(
-                "accepted. The space opens here in a moment, once their device admitted yours: `rtk inbox` then shows what they write",
-            ),
+            Some(&format!(
+                "accepted{channel}. The space opens here in a moment, once their device admitted yours: `rtk inbox` then shows what they write",
+            )),
         ),
         _ => Err(Error::refused(
             Outcome::DeclinedByRecipientPolicy,
@@ -1367,10 +1390,13 @@ pub(super) async fn andons(
     space: rtk_types::SpaceId,
 ) -> Result<Vec<rtk_api::dto::AndonView>> {
     endpoint.space_info(space).await.map_err(domain)?;
-    Ok(endpoint
-        .andons(space)
-        .await
-        .map_err(domain)?
+    Ok(andon_views(endpoint.andons(space).await.map_err(domain)?))
+}
+
+pub(super) fn andon_views(
+    andons: Vec<(rtk_sdk::AndonScope, rtk_sdk::Andon)>,
+) -> Vec<rtk_api::dto::AndonView> {
+    andons
         .into_iter()
         .map(|(scope, andon)| rtk_api::dto::AndonView {
             scope: match scope {
@@ -1382,7 +1408,7 @@ pub(super) async fn andons(
             pause_dispatch: andon.pause_dispatch,
             stop_execution: andon.stop_execution,
         })
-        .collect())
+        .collect()
 }
 
 /// Publish the caller's broker-enforced consent subset (§12.9): the chosen manifest rules, each

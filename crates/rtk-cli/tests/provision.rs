@@ -56,5 +56,14 @@ fn the_error_watcher_template_is_provisioned() {
     let (provisioned, reply) = provision(state.path(), &["--template", "error-watcher"]);
     assert!(provisioned, "{reply}");
     assert_eq!(reply["namespace"], "ratatoskr.error-watcher");
-    assert!(state.path().join("extensions.rce").exists());
+    // The earlier signed catalog had no outcome_lookup field on non-E2 operations.
+    let bytes = std::fs::read(state.path().join("extensions.rce")).unwrap();
+    assert!(
+        !bytes
+            .windows(b"outcome_lookup".len())
+            .any(|w| w == b"outcome_lookup")
+    );
+    let (loaded, reply) = provision(state.path(), &["--template", "error-watcher"]);
+    assert!(loaded, "{reply}");
+    assert_eq!(reply["namespace"], "ratatoskr.error-watcher");
 }

@@ -70,6 +70,7 @@ fn messaging_references_attachments_and_domain_requests_round_trip() {
     ] {
         let mut request = base.clone();
         request.attachments.push(AttachmentInput {
+            expires_at: Some(Timestamp::from_millis(12000)),
             name: "report.txt".into(),
             media_type: "text/plain".into(),
             source,
@@ -200,6 +201,7 @@ fn all_seventeen_explain_targets_are_available_through_the_same_dto() {
 #[test]
 fn preflight_reports_unknown_consent_and_full_template_policy() {
     let result = PreflightResult {
+        unknown: vec![],
         snapshot: PolicySnapshotId([1; 32]),
         cached_only: true,
         advisory: true,
@@ -223,8 +225,13 @@ fn preflight_reports_unknown_consent_and_full_template_policy() {
         ceremony_required: true,
         unavailable: vec![],
         andons: vec![],
+        space_creation: None,
         template_policy: Some(rtk_policy::SpaceTemplate::Team.policy()),
     };
+    assert_eq!(
+        serde_json::to_value(&result).unwrap()["template_policy"]["webhooks_allowed"],
+        true
+    );
     let response = ops::Preflight::response(Reply::Completed { result }).unwrap();
     let bytes = serde_json::to_vec(&response).unwrap();
     ops::Preflight::spec().validate_response(&bytes).unwrap();
@@ -384,4 +391,25 @@ fn preflight_preserves_each_supported_operation_and_its_arguments() {
     let unsupported = json!({"operation": "daemon.status", "arguments": requests["daemon.status"]});
     assert!(serde_json::from_value::<Request>(unsupported.clone()).is_ok());
     assert!(serde_json::from_value::<PreflightAction>(unsupported).is_err());
+}
+
+#[test]
+fn listing_edits_preserve_explicit_withdrawals_through_typed_forwarding() {
+    for operation in [ops::DirectoryList::spec(), ops::DirectoryEdit::spec()] {
+        for field in [
+            "wake_tier",
+            "declared_reach",
+            "declared_enforcement",
+            "declared_disclosure",
+        ] {
+            let input = json!({"card": {(field): null, "name": "Worker"}});
+            let request = operation
+                .decode_request(&serde_json::to_vec(&input).unwrap())
+                .unwrap();
+            let forwarded: serde_json::Value =
+                serde_json::from_slice(&request.arguments_json().unwrap()).unwrap();
+            assert_eq!(forwarded, input);
+            assert_request(request);
+        }
+    }
 }

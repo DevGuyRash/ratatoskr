@@ -31,7 +31,7 @@ use rtk_types::{
 
 use crate::endpoint::{Ctx, Endpoint};
 use crate::outbox::{self, Compose, OutboxId};
-use crate::receive::{self, MessageRecord};
+use crate::receive;
 use crate::space;
 use crate::store::Tx;
 use crate::{PreparedAttachment, Result, SdkError};
@@ -92,17 +92,8 @@ fn shareable(
         .check_reshare(header)
         .map_err(|error| SdkError::Outcome(rtk_types::HasOutcome::outcome(&error)))?;
     let copy = matches!(&body.payload, Payload::External(value) if value.source == RESHARE_SOURCE);
-    // The copy belongs to no request, and its readers are not told of the original's
-    // acknowledgments, so it could not follow an original that burns or hides by either.
-    let unfollowed = crate::request_close::burns_with_request(header)
-        || (header.burn_class.hide_until_floor
-            && header
-                .burn_class
-                .triggers
-                .triggers()
-                .contains(&rtk_types::BurnTrigger::AfterAck));
-    if header.burn_class.is_per_principal()
-        || unfollowed
+    if body.has_timed_attachments()
+        || !can_follow(header)
         || copy
         || !(matches!(
             header.kind,
@@ -119,19 +110,37 @@ fn shareable(
     Ok(())
 }
 
+fn can_follow(header: &rtk_proto::PublicHeader) -> bool {
+    // The copy belongs to no request, and its readers are not told of the original's
+    // acknowledgments, so it could not follow an original that burns or hides by either.
+    let unfollowed = crate::request_close::burns_with_request(header)
+        || (header.burn_class.hide_until_floor
+            && header
+                .burn_class
+                .triggers
+                .triggers()
+                .contains(&rtk_types::BurnTrigger::AfterAck));
+    !header.burn_class.is_per_principal() && !unfollowed
+}
+
 /// The author's decision about a copy for somebody who may read the space (§12.9).
-fn author_allows(ctx: &Ctx<'_>, held: &MessageRecord, body: &SealedBody) -> Result<()> {
-    let header = &held.header.statement;
-    if held.sender == ctx.principal()? {
+fn author_allows(
+    ctx: &Ctx<'_>,
+    sender: PrincipalId,
+    header: &SignedHeader,
+    body: &SealedBody,
+) -> Result<()> {
+    let header = &header.statement;
+    if sender == ctx.principal()? {
         return Ok(());
     }
     if header.audience != Audience::ThreadSubscribers {
         return Err(Outcome::DeclinedByRecipientPolicy.into());
     }
     let record = space::load(ctx.tx, header.space)?;
-    crate::governance::derivative_narrowing_gate(ctx, &record, held.sender, header.thread)?;
+    crate::governance::derivative_narrowing_gate(ctx, &record, sender, header.thread)?;
     // A tightening stands however old it is. Without one the author's default applies.
-    let published = crate::derivation::projection(ctx.tx, header.space, held.sender)?
+    let published = crate::derivation::projection(ctx.tx, header.space, sender)?
         .map_or(DerivativeValue::WithinSpace, |projection| projection.value);
     if rtk_policy::evaluate_within_space_derivative(body.derivative_policy.cross_post, published)
         != rtk_policy::DerivativeExportDecision::Allowed
@@ -149,25 +158,43 @@ fn compose(ctx: &mut Ctx<'_>, source: MessageRef, to: &BTreeSet<PrincipalId>) ->
     }
     let body = receive::held_body(ctx.tx, &held)?;
     let record = space::load(ctx.tx, source.space)?;
-    shareable(&record.group.history, &held.header, &body)?;
-    author_allows(ctx, &held, &body)?;
-    // The stored body lost its quote when the quoted message burned: what is left is not what the
-    // author signed, and what is missing must not travel.
-    let original = Reshared {
-        author: held.sender,
-        header: held.header.clone(),
-        annotation: held.annotation.clone(),
-        body: body.encode()?.to_vec(),
+    let original = if let Some(original) = original(&body)? {
+        // Forward only a title. The addressed wrapper stays here as the local
+        // retention and lineage source. The next reader checks the same signed
+        // announcement, and its author still decides who may share it.
+        let inner = original.committed()?;
+        if !can_follow(&held.header.statement)
+            || announced(&inner)?.is_none()
+            || !inner.attachments.is_empty()
+            || inner.quote.is_some()
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        shareable(&record.group.history, &original.header, &inner)?;
+        author(ctx.tx, &original)?;
+        author_allows(ctx, original.author, &original.header, &inner)?;
+        original
+    } else {
+        shareable(&record.group.history, &held.header, &body)?;
+        author_allows(ctx, held.sender, &held.header, &body)?;
+        // A quote removed after burn no longer opens the author's commitment.
+        let original = Reshared {
+            author: held.sender,
+            header: held.header.clone(),
+            annotation: held.annotation.clone(),
+            body: body.encode()?.to_vec(),
+        };
+        if original.committed().is_err() {
+            return Err(Outcome::TargetBurned.into());
+        }
+        original
     };
-    if original.committed().is_err() {
-        return Err(Outcome::TargetBurned.into());
-    }
     let mut compose = Compose::new(
         source.space,
         held.header.statement.thread,
         Payload::External(ExternalPayload {
             source: RESHARE_SOURCE.into(),
-            event_id: source.seq.0.to_string(),
+            event_id: original.annotation.statement.seq.0.to_string(),
             content: rtk_codec::to_vec(&original)?,
             received_at: ctx.now,
         }),
@@ -260,7 +287,8 @@ fn follows(
         let blobs = body.attachments.iter();
         blobs.map(|a| a.sealed.ciphertext_hash).collect()
     };
-    if copied.thread != source.thread
+    if body.has_timed_attachments()
+        || copied.thread != source.thread
         || matches!(copied.audience, Audience::ThreadSubscribers)
         || body.derivative_policy != inner.derivative_policy
         || copied.burn_class.hide_until_floor != source.burn_class.hide_until_floor

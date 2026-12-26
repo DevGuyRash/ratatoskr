@@ -40,6 +40,11 @@ pub struct UnvalidatedMessage {
     mls: Vec<u8>,
 }
 
+enum Redaction {
+    Quote,
+    Attachment,
+}
+
 impl UnvalidatedMessage {
     /// Wrap a delivered message.
     pub fn new(annotation: SignedAnnotation, header: SignedHeader, mls: Vec<u8>) -> Self {
@@ -79,7 +84,7 @@ impl UnvalidatedMessage {
         aad: &[u8],
         plaintext: &[u8],
     ) -> Result<Opened, ProtoError> {
-        self.opened(sequencer_key, sender_key, aad, plaintext, false)
+        self.opened(sequencer_key, sender_key, aad, plaintext, None)
     }
 
     /// [`Self::open`] for a copy whose holder took the quoted excerpt out because the quoted
@@ -93,7 +98,31 @@ impl UnvalidatedMessage {
         aad: &[u8],
         plaintext: &[u8],
     ) -> Result<Opened, ProtoError> {
-        self.opened(sequencer_key, sender_key, aad, plaintext, true)
+        self.opened(
+            sequencer_key,
+            sender_key,
+            aad,
+            plaintext,
+            Some(Redaction::Quote),
+        )
+    }
+
+    /// Reopen an already verified local copy after deleting an attachment key (§7.9).
+    /// Requires a durable local erasure record. Never use on an incoming message.
+    pub fn open_after_attachment_erasure(
+        self,
+        sequencer_key: &VerifyingKey,
+        sender_key: &VerifyingKey,
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Opened, ProtoError> {
+        self.opened(
+            sequencer_key,
+            sender_key,
+            aad,
+            plaintext,
+            Some(Redaction::Attachment),
+        )
     }
 
     fn opened(
@@ -102,7 +131,7 @@ impl UnvalidatedMessage {
         sender_key: &VerifyingKey,
         aad: &[u8],
         plaintext: &[u8],
-        redacted: bool,
+        redacted: Option<Redaction>,
     ) -> Result<Opened, ProtoError> {
         let annotation = self.annotation.verify(sequencer_key)?;
         let header = self.header.verify(sender_key)?;
@@ -115,18 +144,23 @@ impl UnvalidatedMessage {
             return Err(ProtoError::Invalid("header is not bound to the ciphertext"));
         }
         let body = SealedBody::from_plaintext(plaintext)?;
-        if redacted {
-            if body.quote.is_some() {
+        match redacted {
+            Some(Redaction::Quote) if body.quote.is_some() => {
                 return Err(ProtoError::Invalid("a redacted copy that still quotes"));
             }
-        } else {
-            rtk_crypto::verify_opening(
-                &header.content_commitment,
-                &body.franking_key,
-                &header.commitment_input()?,
-                rtk_codec::read_bytes(&mut &plaintext[..])?,
-            )
-            .map_err(|_| ProtoError::HeaderMismatch("content_commitment"))?;
+            Some(Redaction::Attachment) if !body.attachments.iter().any(|a| a.erased()) => {
+                return Err(ProtoError::Invalid("missing attachment erasure"));
+            }
+            Some(_) => {}
+            None => {
+                rtk_crypto::verify_opening(
+                    &header.content_commitment,
+                    &body.franking_key,
+                    &header.commitment_input()?,
+                    rtk_codec::read_bytes(&mut &plaintext[..])?,
+                )
+                .map_err(|_| ProtoError::HeaderMismatch("content_commitment"))?;
+            }
         }
         Ok(Opened {
             message: self,
@@ -371,23 +405,27 @@ impl GatesPassed {
         }
     }
 
-    /// Like [`attest`](Self::attest), for a message whose wake joined the one granted by
-    /// `covering` (§11.5): that grant caps the level. Where `covering` does not
-    /// [cover](crate::DeliveryAnnotation::covers) the message, its own grant does.
+    /// A joined wake uses the signed ceiling for this recipient and message (§11.5).
     pub fn attest_joined(
         message: &ValidatedMessage,
         level: WakeLevel,
-        covering: &crate::DeliveryAnnotation,
+        recipient: PrincipalId,
+        join: &crate::Signed<crate::WakeJoin>,
+        broker: &VerifyingKey,
     ) -> Self {
-        let own = &message.annotation.statement;
-        if !covering.covers(own) {
+        if !join.covers(
+            broker,
+            recipient,
+            &message.header.statement,
+            &message.annotation.statement,
+        ) {
             return Self::attest(message, level);
         }
         GatesPassed {
             digest: message.digest,
             level: level
                 .min(message.header.statement.wake_requested)
-                .min(covering.wake_granted),
+                .min(join.statement.level),
         }
     }
 

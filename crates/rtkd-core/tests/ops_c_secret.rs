@@ -163,6 +163,7 @@ impl Daemon {
         Self::spawn(state, command, local_custodian).await
     }
     /// The daemon of a person, who founds an installation in `state`.
+    #[cfg(target_os = "linux")]
     async fn start_person(state: &Path) -> Self {
         let mut command = Command::new(daemon_binary().await);
         command.args(["run", "--person", "--state-dir"]).arg(state);
@@ -1171,6 +1172,7 @@ async fn delegate_with(
     secret: SecretHandleId,
 ) -> rtkd_core::delegates::DelegateCredential {
     let thread = ThreadCreateRequest {
+        default_burn: None,
         space,
         title: "handed out".into(),
         retention: None,

@@ -112,3 +112,78 @@ async fn cli_signals_reap_its_real_daemon_during_a_live_watch() {
         );
     }
 }
+
+#[tokio::test]
+async fn signal_ends_a_watch_that_waited_for_another_daemon() {
+    let state = rtk_testkit::private_tempdir().unwrap();
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rtk"));
+        cmd.env_clear()
+            .env("RTKD_BIN", rtk_testkit::bin_path("rtkd", "rtkd"))
+            .args(["--json", "--state-dir"])
+            .arg(state.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        cmd
+    };
+    let mut owner = command().args(["daemon", "run"]).spawn().unwrap();
+    let wait_for = async |stderr: tokio::process::ChildStderr, text: &str| {
+        let mut lines = BufReader::new(stderr).lines();
+        tokio::time::timeout(WAIT, async {
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line.contains(text) {
+                    return;
+                }
+            }
+            panic!("CLI exited before reporting {text}");
+        })
+        .await
+        .unwrap();
+        lines
+    };
+    let _owner_log = wait_for(owner.stderr.take().unwrap(), "is running;").await;
+    // Make the lock visible before the socket, as during startup.
+    let socket = state.path().join("api/rtkd.sock");
+    let parked = socket.with_extension("waiting");
+    std::fs::rename(&socket, &parked).unwrap();
+    let mut watch = command()
+        .args(["--start-daemon", "inbox", "watch"])
+        .spawn()
+        .unwrap();
+    let _watch_log = wait_for(watch.stderr.take().unwrap(), "Another daemon").await;
+    std::fs::rename(&parked, &socket).unwrap();
+    let mut pages = BufReader::new(watch.stdout.take().unwrap()).lines();
+    let page = tokio::time::timeout(WAIT, pages.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let reply: serde_json::Value = serde_json::from_str(&page).unwrap();
+    assert_eq!(reply["operation"], "inbox.watch");
+    assert_eq!(reply["reply"]["status"], "completed");
+    assert!(children(watch.id().unwrap()).is_empty());
+    signal(watch.id().unwrap(), "-TERM");
+    let ended = tokio::time::timeout(Duration::from_secs(5), watch.wait()).await;
+    if ended.is_err() {
+        watch.kill().await.unwrap();
+    }
+    let status = tokio::time::timeout(WAIT, command().args(["daemon", "status"]).output()).await;
+    let alive = owner.try_wait().unwrap().is_none();
+    if alive {
+        signal(owner.id().unwrap(), "-TERM");
+        tokio::time::timeout(WAIT, owner.wait())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert!(alive);
+    assert!(status.unwrap().unwrap().status.success());
+    assert_eq!(
+        ended
+            .expect("SIGTERM must end a joined watch")
+            .unwrap()
+            .code(),
+        Some(130)
+    );
+}

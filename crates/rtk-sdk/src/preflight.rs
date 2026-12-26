@@ -14,13 +14,22 @@ pub struct SendPreview {
     pub ceremony_required: bool,
 }
 
+/// Additional local controls observed in the evaluator transaction.
+pub struct EndpointPreview {
+    pub report: rtk_explain::preflight::PreflightReport,
+    pub andons: Vec<(crate::AndonScope, crate::Andon)>,
+}
+
 pub struct SendPreviewInput {
+    /// Independent at-time triggers for attachments on this send (§8.2).
+    pub attachment_deadlines: Vec<rtk_types::Timestamp>,
     pub space: SpaceId,
     pub thread: Option<ThreadId>,
     pub wake: WakeLevel,
     pub wake_targets: BTreeSet<rtk_types::PrincipalId>,
     pub burn: Option<HeaderBurnClass>,
-    pub quote: Option<MessageRef>,
+    pub reply_to: Option<MessageRef>,
+    pub quote: Option<rtk_proto::Quote>,
 }
 
 impl Endpoint {
@@ -31,7 +40,7 @@ impl Endpoint {
         references: Vec<MessageRef>,
         mut input: rtk_policy::LinkRequest,
     ) -> Result<rtk_policy::LinkRequest> {
-        self.run(move |ctx| {
+        self.inspect(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
             if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
                 return Err(Outcome::NotVisible.into());
@@ -79,6 +88,9 @@ impl Endpoint {
                     continue;
                 }
                 let body = crate::receive::held_body(ctx.tx, &held)?;
+                if body.has_timed_attachments() {
+                    return Err(Outcome::PolicyDenied.into());
+                }
                 // The author's consent is a verdict; a fault of this endpoint's own storage in
                 // reading it is not the author's refusal.
                 input.author_allows &= crate::receive::verdict(crate::derivation::author_consent(
@@ -107,7 +119,7 @@ impl Endpoint {
             Option<rtk_policy::MemberDeclaration>,
         )>,
     > {
-        self.run(move |ctx| {
+        self.inspect(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
             if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
                 return Err(Outcome::NotVisible.into());
@@ -143,106 +155,184 @@ impl Endpoint {
         .await
     }
     /// Evaluate send's space, posting-right, wake-shape and retention gates without queuing,
-    /// allocating identifiers, making a claim, opening content or recording a disclosure.
+    /// allocating identifiers, consuming a view or recording a disclosure. Quoted excerpts
+    /// are checked against the held body without returning its contents.
     /// Recipient-local consent is deliberately absent: the surface must report it unknown.
     pub async fn preflight_send(&self, input: SendPreviewInput) -> Result<SendPreview> {
-        let SendPreviewInput {
-            space,
-            thread,
-            wake,
-            wake_targets,
-            burn,
-            quote,
-        } = input;
-        self.run(move |ctx| {
-            let record = crate::space::load(ctx.tx, space)?;
-            crate::space::require_sendable(&record)?;
-            let kind = rtk_types::Kind::Text;
-            let to = thread.unwrap_or(record.main_thread);
-            if !record.policy.posts(ctx.principal()?, &kind, to, ctx.now) {
-                return Err(Outcome::PolicyDenied.into());
-            }
-            let info = crate::space::info(ctx, space)?;
-            let roster = crate::space::roster(ctx, space)?;
-            let open_paths =
-                crate::space::earned_label(ctx, space, &record.policy, &roster, info.epoch)?
-                    .open_paths
-                    .into_iter()
-                    .map(|path| path.description)
-                    .collect();
-            let membership_grew = record.membership_generation > record.acknowledged_generation;
-            let human =
-                ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Human;
-            if membership_grew && !human && !crate::space::agent_policy_validates(ctx, &record)? {
-                return Err(Outcome::PolicyDenied.into());
-            }
-            let ceremony_required = membership_grew && human && record.policy.policy.expansion_hold;
-            if let Some(thread) = thread
-                && !crate::space::knows_thread(ctx.tx, &record, thread)?
-            {
-                return Err(Outcome::NotFound.into());
-            }
-            crate::outbox::check_wake_targets(ctx, space, &wake_targets)?;
-            rtk_wake::WakeRequest::new(wake, wake_targets)?;
-            let class = burn.unwrap_or_else(|| record.policy.default_burn.clone());
-            let mut conflicts = Vec::new();
-            if let Err(error) =
-                rtk_retention::policy::check_send(&record.policy.envelope()?, &class, ctx.now)
-            {
-                conflicts.push(rtk_types::HasOutcome::outcome(&error));
-            }
-            if let Some(quote) = quote {
-                let held = crate::receive::message(ctx.tx, quote.space, quote.seq)?
-                    .filter(|held| held.reference() == quote)
-                    .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-                let reply = rtk_retention::derivatives::SourceClass {
-                    source: quote,
-                    sequenced_at: ctx.now,
-                    burn: class,
-                    retention: record.policy.envelope()?.retention,
-                };
-                let source = rtk_retention::derivatives::SourceClass {
-                    source: quote,
-                    sequenced_at: held.annotation.statement.delivered_at,
-                    burn: held.header.statement.burn_class.clone(),
-                    retention: held.header.statement.retention_class,
-                };
-                if let Err(error) = rtk_retention::derivatives::check_quote_class(
-                    &reply,
-                    &source,
-                    &record.policy.envelope()?,
-                ) {
-                    conflicts.push(rtk_types::HasOutcome::outcome(&error));
-                }
-            }
-            let destinations = crate::gateway_inventory::records(ctx, space)?
-                .into_iter()
-                .flat_map(|record| {
-                    record
-                        .statement
-                        .declaration
-                        .statement
-                        .destinations
-                        .into_iter()
-                        .map(|destination| destination.name)
-                })
-                .collect();
-            let snapshot = rtk_crypto::sha256(&rtk_codec::to_vec(&(
-                &record.policy,
-                info.epoch,
-                info.cursor,
-            ))?);
-            Ok(SendPreview {
-                snapshot,
-                info,
-                destinations,
-                open_paths,
-                burn_conflicts: conflicts,
-                ceremony_required,
-            })
+        self.inspect(move |ctx| {
+            send_in(ctx, input, TextFacts::default()).map(|(preview, _)| preview)
         })
         .await
     }
+
+    /// Both the posting gates and the recipient evaluator see one transaction and clock.
+    pub async fn preview_message(
+        &self,
+        input: SendPreviewInput,
+        text: String,
+        mentions: Vec<rtk_proto::Mention>,
+        automatic: Option<bool>,
+        retention: Option<rtk_types::RetentionClass>,
+    ) -> Result<(SendPreview, EndpointPreview)> {
+        self.inspect(move |ctx| {
+            let space = input.space;
+            let thread = input.thread;
+            let wake = rtk_wake::WakeRequest::new(input.wake, input.wake_targets.iter().copied())?;
+            let mut operation =
+                rtk_policy::OperationRequest::new("send", rtk_codec::to_vec(&text)?);
+            let (mut preview, delivery) = send_in(
+                ctx,
+                input,
+                TextFacts {
+                    text,
+                    mentions,
+                    automatic,
+                    retention,
+                },
+            )?;
+            operation.thread = Some(thread.unwrap_or(preview.info.main_thread));
+            operation.wake_requested = wake.wake_requested();
+            let evaluated = evaluate_in(
+                ctx,
+                space,
+                operation,
+                rtk_explain::preflight::ActionKind::Text(wake),
+                None,
+                delivery,
+            )?;
+            preview.snapshot = evaluated.report.snapshot_id.0;
+            Ok((preview, evaluated))
+        })
+        .await
+    }
+}
+
+#[derive(Default)]
+struct TextFacts {
+    text: String,
+    mentions: Vec<rtk_proto::Mention>,
+    automatic: Option<bool>,
+    retention: Option<rtk_types::RetentionClass>,
+}
+
+fn send_in(
+    ctx: &mut crate::endpoint::Ctx<'_>,
+    input: SendPreviewInput,
+    facts: TextFacts,
+) -> Result<(SendPreview, Delivery)> {
+    let SendPreviewInput {
+        attachment_deadlines,
+        space,
+        thread,
+        wake,
+        wake_targets,
+        burn,
+        reply_to,
+        quote,
+    } = input;
+
+    let record = crate::space::load(ctx.tx, space)?;
+    crate::space::require_sendable(&record)?;
+    crate::withdrawal::require_usable(ctx.tx, &record.group.required)?;
+    let kind = rtk_types::Kind::Text;
+    let to = thread.unwrap_or(record.main_thread);
+    if !record.policy.posts(ctx.principal()?, &kind, to, ctx.now) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let info = crate::space::info(ctx, space)?;
+    let roster = crate::space::roster(ctx, space)?;
+    let open_paths = crate::space::earned_label(ctx, space, &record.policy, &roster, info.epoch)?
+        .open_paths
+        .into_iter()
+        .map(|path| path.description)
+        .collect();
+    let membership_grew = record.membership_generation > record.acknowledged_generation;
+    let human = ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Human;
+    if membership_grew && !human && !crate::space::agent_policy_validates(ctx, &record)? {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let ceremony_required = (membership_grew && human && record.policy.policy.expansion_hold)
+        || crate::egress::held(ctx, space)?;
+    if let Some(thread) = thread
+        && !crate::space::knows_thread(ctx.tx, &record, thread)?
+    {
+        return Err(Outcome::NotFound.into());
+    }
+    crate::outbox::check_wake_targets(ctx, space, &wake_targets)?;
+    rtk_wake::WakeRequest::new(wake, wake_targets.iter().copied())?;
+    let mut compose = crate::Compose::new(
+        space,
+        to,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: facts.text,
+            supersedes: None,
+        }),
+    );
+    compose.mentions = facts.mentions;
+    compose.wake_targets = wake_targets;
+    compose.reply_to = reply_to;
+    compose.quote = quote;
+    compose.retention = facts.retention;
+    compose.automatic = facts.automatic;
+    compose.burn = burn;
+    crate::ops::prepare_quote(ctx, &mut compose)?;
+    crate::ops::prepare_reply(ctx, &compose)?;
+    crate::mention::prepare(ctx, &mut compose)?;
+    let (class, _) = crate::outbox::inherited_burn(ctx, &record, &compose)?;
+    let envelope = crate::outbox::send_envelope(ctx, &record, to, compose.retention)?;
+    let delivery = Delivery {
+        mentions: compose.mentions,
+        reply_to,
+        burn: Some(class.clone()),
+        retention: compose.retention,
+        ..Default::default()
+    };
+    let mut conflicts = Vec::new();
+    for at in attachment_deadlines {
+        if crate::transparent::travels(&record, &kind)? {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        if let Err(error) =
+            crate::attachment::check_deadline(&record, envelope.retention, at, ctx.now)
+        {
+            let outcome = rtk_types::HasOutcome::outcome(&error);
+            if !conflicts.contains(&outcome) {
+                conflicts.push(outcome);
+            }
+        }
+    }
+    if let Err(error) = rtk_retention::policy::check_send(&envelope, &class, ctx.now) {
+        conflicts.push(rtk_types::HasOutcome::outcome(&error));
+    }
+    let destinations = crate::gateway_inventory::records(ctx, space)?
+        .into_iter()
+        .flat_map(|record| {
+            record
+                .statement
+                .declaration
+                .statement
+                .destinations
+                .into_iter()
+                .map(|destination| destination.name)
+        })
+        .collect();
+    let snapshot = rtk_crypto::sha256(&rtk_codec::to_vec(&(
+        &record.policy,
+        ctx.now,
+        info.epoch,
+        info.cursor,
+    ))?);
+    Ok((
+        SendPreview {
+            snapshot,
+            info,
+            destinations,
+            open_paths,
+            burn_conflicts: conflicts,
+            ceremony_required,
+        },
+        delivery,
+    ))
 }
 
 impl Endpoint {
@@ -250,216 +340,379 @@ impl Endpoint {
     pub async fn evaluate_preflight(
         &self,
         space: SpaceId,
-        mut operation: rtk_policy::OperationRequest,
+        operation: rtk_policy::OperationRequest,
         kind: rtk_explain::preflight::ActionKind,
-        cached_only: bool,
+        _cached_only: bool,
         capability: Option<rtk_proto::CapabilityRef>,
     ) -> Result<rtk_explain::preflight::PreflightReport> {
-        self.run(move |ctx| {
-            use rtk_explain::preflight::*;
-            let record = crate::space::load(ctx.tx, space)?;
-            let me = ctx.principal()?;
-            let info = crate::space::info(ctx, space)?;
-            if let Some(thread) = operation.thread
-                && !crate::space::knows_thread(ctx.tx, &record, thread)?
-            {
-                return Err(Outcome::NotFound.into());
-            }
-            let roster = crate::space::roster(ctx, space)?;
-            let (labels, declarations) =
-                crate::space::label_inputs(ctx, record.space, &record.policy, &roster, info.epoch)?;
-            let rules = record.policy.rules(me).unwrap_or_default().into_owned();
-            let wake = ctx
-                .inner
-                .wake
-                .lock()
-                .map_err(|_| SdkError::Outcome(Outcome::TargetUnavailable))?;
-            let rights = record.policy.rights_at(me, ctx.now);
-            let member =
-                crate::posture::current(ctx.tx, &ctx.inner.trust, ctx.inner.device, ctx.now)?
-                    .map(|posture| posture.declaration);
-            if rules
-                .member
-                .as_ref()
-                .is_some_and(|expected| Some(expected) != member.as_ref())
-            {
-                return Err(Outcome::PolicyDenied.into());
-            }
-            operation.space = Some(space);
-            let marks = crate::facts::marks_in(ctx, space)?;
-            let token = if let Some(capability) = capability {
-                let token = rtk_policy::CapabilityToken::from_bytes(capability.0)?;
-                Some(rtk_policy::verify_capability(
-                    &ctx.inner.registry,
-                    &token,
-                    crate::capability::issuer(ctx, &record, &token)?.root,
+        Ok(self
+            .preview_operation(space, operation, kind, capability, None)
+            .await?
+            .report)
+    }
+
+    /// A new request has an intended audience and acceptance contract, but no signed
+    /// approvals tied to its future sequenced message reference.
+    pub async fn preview_operation(
+        &self,
+        space: SpaceId,
+        operation: rtk_policy::OperationRequest,
+        kind: rtk_explain::preflight::ActionKind,
+        capability: Option<rtk_proto::CapabilityRef>,
+        request: Option<(rtk_proto::Audience, rtk_types::Timestamp, bool)>,
+    ) -> Result<EndpointPreview> {
+        self.inspect(move |ctx| {
+            let mut delivery = Delivery::default();
+            if let Some((audience, deadline, reproducible)) = request {
+                if deadline <= ctx.now {
+                    return Err(Outcome::TimedOut.into());
+                }
+                let record = crate::space::load(ctx.tx, space)?;
+                crate::space::require_sendable(&record)?;
+                crate::withdrawal::require_usable(ctx.tx, &record.group.required)?;
+                let thread = operation
+                    .thread
+                    .ok_or(SdkError::Outcome(Outcome::Malformed))?;
+                if !record.policy.posts(
+                    ctx.principal()?,
+                    &rtk_types::Kind::Request,
+                    thread,
                     ctx.now,
-                    &operation,
-                    &format!("space:{}", space.to_bare_string()),
-                    ctx.inner.keys().signing().verifying_key().to_bytes(),
-                    &marks.revoked.iter().cloned().collect::<Vec<_>>(),
-                    marks
-                        .revocation
-                        .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?
-                        .1,
-                )?)
-            } else {
-                None
-            };
-            let boundary = rtk_policy::Boundary::Dispatch;
-            let grants = crate::authority::grants_for(
-                ctx,
-                &record,
-                me,
-                &operation,
-                boundary,
-                member.as_ref(),
-            )?;
-            let restrictions = crate::authority::restrictions_on(ctx, &record, me, boundary)?;
-            let (ledger, history) = crate::label_state::ledger(ctx.tx, space)?;
-            let actual_inventory = crate::label_state::inventories(ctx, space)?;
-            let labels_for_combinations = labels.clone();
-            let snapshot = PolicySnapshot {
-                id: rtk_explain::SnapshotId(rtk_crypto::sha256(&rtk_codec::to_vec(&(
-                    &record.policy,
-                    info.epoch,
-                    info.cursor,
-                ))?)),
-                now: ctx.now,
-                source: if cached_only {
-                    SnapshotSource::CacheOnly
-                } else {
-                    SnapshotSource::ReadOnlyRefresh
-                },
-                registry: ctx.inner.registry.clone(),
-                authority: AuthoritySnapshot {
-                    principal: me,
-                    role_rights: rights.clone(),
-                    grants,
-                    token,
-                    inherited: rtk_policy::InheritedConstraints::new(
-                        crate::authority::constraints_on(&record, me, ctx.now),
-                    ),
-                    restrictions,
-                    member,
-                    minimums: Some(rules.minimums),
-                    revoked: rules.revoked,
-                    approval_profile: rtk_policy::ApprovalProfile {
-                        controller_keys: 0,
-                        separation: rtk_types::ControllerSeparation::Cc3,
-                        ceremony_completed: false,
-                        service_key: false,
-                    },
-                },
-                recipients: info
-                    .members
-                    .iter()
-                    .map(|principal| {
-                        let kind = crate::facts::load(ctx.tx, *principal)?
-                            .ok_or(SdkError::Outcome(Outcome::NotVisible))?
-                            .credential
-                            .statement
-                            .kind;
-                        Ok((
-                            *principal,
-                            RecipientPolicy {
-                                kind,
-                                published: crate::consent::published_rules(ctx, space, *principal)?,
-                                quiet_hours_ceiling: WakeLevel::Interrupt,
-                                local_policy_ceiling: WakeLevel::Interrupt,
-                            },
-                        ))
-                    })
-                    .collect::<Result<_>>()?,
-                wake: WakeSnapshot {
-                    budgets: wake.budgets.clone(),
-                    coalescer: rtk_wake::WakeCoalescer::new(rtk_types::DurationMs::from_secs(5)),
-                    cycles: wake.cycles.get(&space).cloned().unwrap_or_else(|| {
-                        rtk_wake::WakeCycleDetector::new(
-                            rtk_types::DurationMs::from_secs(60),
-                            100,
-                            3,
-                        )
-                    }),
-                    rights: crate::dispatch::wake_rights(ctx, &record, me),
-                    group: Some(space),
-                    role: None,
-                    message_seq: None,
-                },
-                labels: LabelSnapshot {
-                    inventory: actual_inventory.plaintext.clone(),
-                    inputs: labels,
-                    history,
-                    exported_objects: ledger.exported_objects(ctx.now),
-                },
-                combinations: crate::runtime_facts::facts(
-                    ctx,
-                    &declarations,
-                    &record.policy,
-                    &labels_for_combinations,
-                    &actual_inventory.plaintext,
-                )?,
-                bounds: rtk_labels::Bounds::ok(),
-                unmet_conditions: Default::default(),
-                approvals: rtk_delivery::ApprovalBook::default(),
-                projections: Default::default(),
-                claims: Default::default(),
-                budgets: Default::default(),
-                admission_policy: None,
-            };
-            let recipients = if matches!(kind, ActionKind::Send(_)) {
-                info.members
-                    .into_iter()
-                    .map(|principal| {
-                        Ok((
-                            principal,
-                            RecipientAction {
-                                action: rtk_proto::ConsentAction::Dispatch,
-                                world: crate::consent::world(
-                                    ctx,
-                                    &record,
-                                    me,
-                                    Some(record.main_thread),
-                                )?,
-                                flags: rtk_wake::NotificationFlags::default(),
-                            },
-                        ))
-                    })
-                    .collect::<Result<_>>()?
-            } else {
-                Default::default()
-            };
-            let action = Action {
-                operation,
-                boundary: rtk_policy::Boundary::Dispatch,
-                recipients,
-                kind,
-                burn: Some(BurnInput {
-                    envelope: record.policy.envelope()?,
-                    class: record.policy.default_burn.clone(),
-                    acceptance: None,
-                    quote: None,
-                    secret_expiry: None,
-                }),
-                effect: rtk_delivery::EffectDeclaration {
-                    class: None,
-                    stance: Default::default(),
-                    duplicate_tolerant: false,
-                    internal_transaction_dedup_fence: true,
-                    synchronous_durability: true,
-                    durable_external_keys: false,
-                    external_lookup: false,
-                    external_retention: rtk_types::DurationMs::ZERO,
-                    retry_horizon: rtk_types::DurationMs::ZERO,
-                    redrive_horizon: rtk_types::DurationMs::ZERO,
-                    clock_skew: rtk_types::DurationMs::ZERO,
-                },
-                approval: None,
-                registration: None,
-                authors: vec![],
-            };
-            Ok(rtk_explain::preflight::evaluate(&snapshot, &action))
+                ) {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                delivery.audience = audience;
+                delivery.acceptance = Some(crate::acceptance::contract(deadline, reproducible));
+            }
+            evaluate_in(ctx, space, operation, kind, capability, delivery)
         })
         .await
     }
+}
+
+#[derive(Default)]
+struct Delivery {
+    acceptance: Option<rtk_retention::policy::AcceptanceContract>,
+    audience: rtk_proto::Audience,
+    mentions: Vec<rtk_proto::Mention>,
+    reply_to: Option<MessageRef>,
+    burn: Option<HeaderBurnClass>,
+    retention: Option<rtk_types::RetentionClass>,
+}
+
+fn evaluate_in(
+    ctx: &mut crate::endpoint::Ctx<'_>,
+    space: SpaceId,
+    mut operation: rtk_policy::OperationRequest,
+    kind: rtk_explain::preflight::ActionKind,
+    capability: Option<rtk_proto::CapabilityRef>,
+    delivery: Delivery,
+) -> Result<EndpointPreview> {
+    use rtk_explain::preflight::*;
+    let record = crate::space::load(ctx.tx, space)?;
+    let me = ctx.principal()?;
+    let info = crate::space::info(ctx, space)?;
+    if let Some(thread) = operation.thread
+        && !crate::space::knows_thread(ctx.tx, &record, thread)?
+    {
+        return Err(Outcome::NotFound.into());
+    }
+    let roster = crate::space::roster(ctx, space)?;
+    let (labels, declarations) =
+        crate::space::label_inputs(ctx, record.space, &record.policy, &roster, info.epoch)?;
+    let rules = record.policy.rules(me).unwrap_or_default().into_owned();
+    let rights = record.policy.rights_at(me, ctx.now);
+    let member = crate::posture::current(ctx.tx, &ctx.inner.trust, ctx.inner.device, ctx.now)?
+        .map(|posture| posture.declaration);
+    if rules
+        .member
+        .as_ref()
+        .is_some_and(|expected| Some(expected) != member.as_ref())
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    operation.space = Some(space);
+    let marks = crate::facts::marks_in(ctx, space)?;
+    let capability_id = capability
+        .as_ref()
+        .map(|value| rtk_crypto::sha256(&value.0));
+    let token = if let Some(capability) = capability {
+        let token = rtk_policy::CapabilityToken::from_bytes(capability.0)?;
+        Some(rtk_policy::verify_capability(
+            &ctx.inner.registry,
+            &token,
+            crate::capability::issuer(ctx, &record, &token)?.root,
+            ctx.now,
+            &operation,
+            &format!("space:{}", space.to_bare_string()),
+            ctx.inner.keys().signing().verifying_key().to_bytes(),
+            &marks.revoked.iter().cloned().collect::<Vec<_>>(),
+            marks
+                .revocation
+                .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?
+                .1,
+        )?)
+    } else {
+        None
+    };
+    let boundary = rtk_policy::Boundary::Dispatch;
+    let grants =
+        crate::authority::grants_for(ctx, &record, me, &operation, boundary, member.as_ref())?;
+    let restrictions = crate::authority::restrictions_on(ctx, &record, me, boundary)?;
+    let (ledger, history) = crate::label_state::ledger(ctx.tx, space)?;
+    let actual_inventory = crate::label_state::inventories(ctx, space)?;
+    let thread = operation.thread.unwrap_or(record.main_thread);
+    let mut recipients = std::collections::BTreeMap::new();
+    if matches!(kind, ActionKind::Send(_) | ActionKind::Text(_)) {
+        let mut mentioned = BTreeSet::new();
+        for mention in &delivery.mentions {
+            mentioned.extend(crate::mention::members(ctx, &record, &mention.target)?);
+        }
+        let reply = if let Some(reference) = delivery.reply_to {
+            Some(
+                crate::receive::message(ctx.tx, space, reference.seq)?
+                    .filter(|held| held.reference() == reference)
+                    .ok_or(SdkError::Outcome(Outcome::NotVisible))?
+                    .sender,
+            )
+        } else {
+            None
+        };
+        let world = if matches!(kind, ActionKind::Text(_)) {
+            crate::consent::world(ctx, &record, me, Some(thread))?
+        } else {
+            crate::receive::dispatch_world(ctx, &record, me, thread, &operation.op)?
+        };
+        for &principal in &info.members {
+            let targeted = match &delivery.audience {
+                rtk_proto::Audience::Principals(targets) => targets.contains(&principal),
+                _ => crate::ops::subscribed(ctx.tx, space, thread, principal)?,
+            };
+            if targeted {
+                recipients.insert(
+                    principal,
+                    RecipientAction {
+                        action: rtk_proto::ConsentAction::Dispatch,
+                        world: world.clone(),
+                        flags: rtk_wake::NotificationFlags {
+                            mentioned: mentioned.contains(&principal),
+                            replied_to: reply == Some(principal),
+                        },
+                    },
+                );
+            }
+        }
+    }
+    let identity = ctx.identity()?;
+    let controllers = crate::identity_journal::state_of(ctx, me)?.controller_set;
+    let controllers =
+        controllers
+            .as_ref()
+            .or(identity.credential.statement.controller_set.as_ref());
+    let separation = member
+        .as_ref()
+        .map_or(rtk_types::ControllerSeparation::Cc3, |m| {
+            m.controller_separation
+        });
+    let wake = ctx
+        .inner
+        .wake
+        .lock()
+        .map_err(|_| SdkError::Outcome(Outcome::TargetUnavailable))?;
+    let combinations = crate::runtime_facts::facts(
+        ctx,
+        &declarations,
+        &record.policy,
+        &labels,
+        &actual_inventory.plaintext,
+    )?;
+    let (source, e1_available) = match ctx.preview {
+        Some(crate::endpoint::Preview::Current(head)) => {
+            if head.space != space || info.cursor < head.through {
+                return Err(Outcome::PolicyInputStale.into());
+            }
+            (SnapshotSource::ReadOnlyRefresh, head.e1_available)
+        }
+        _ => (SnapshotSource::CacheOnly, None),
+    };
+    let mut snapshot = PolicySnapshot {
+        id: rtk_explain::SnapshotId(rtk_crypto::sha256(&rtk_codec::to_vec(&(
+            space,
+            thread,
+            &record.policy,
+            record.membership_generation,
+            record.acknowledged_generation,
+            info.epoch,
+            info.cursor,
+        ))?)),
+        now: ctx.now,
+        source,
+        registry: ctx.inner.registry.clone(),
+        authority: AuthoritySnapshot {
+            principal: me,
+            role_rights: rights,
+            grants,
+            token,
+            inherited: rtk_policy::InheritedConstraints::new(crate::authority::constraints_on(
+                &record, me, ctx.now,
+            )),
+            restrictions,
+            member,
+            minimums: Some(rules.minimums),
+            revoked: rules.revoked,
+            approval_profile: rtk_policy::ApprovalProfile {
+                controller_keys: controllers
+                    .map_or(0, |set| u8::try_from(set.keys().len()).unwrap_or(u8::MAX)),
+                separation,
+                ceremony_completed: false,
+                service_key: identity.credential.statement.kind
+                    == rtk_proto::PrincipalKind::Service,
+            },
+        },
+        recipients: info
+            .members
+            .iter()
+            .map(|principal| {
+                let kind = crate::facts::load(ctx.tx, *principal)?
+                    .ok_or(SdkError::Outcome(Outcome::NotVisible))?
+                    .credential
+                    .statement
+                    .kind;
+                Ok((
+                    *principal,
+                    RecipientPolicy {
+                        kind,
+                        published: crate::consent::published_rules(ctx, space, *principal)?,
+                        quiet_hours_ceiling: WakeLevel::Interrupt,
+                        local_policy_ceiling: if *principal == me {
+                            wake.ceiling
+                        } else {
+                            WakeLevel::Interrupt
+                        },
+                    },
+                ))
+            })
+            .collect::<Result<_>>()?,
+        wake: WakeSnapshot {
+            budgets: wake.budgets.clone(),
+            coalescer: rtk_wake::WakeCoalescer::new(rtk_types::DurationMs::from_secs(5)),
+            cycles: wake.cycles.get(&space).cloned().unwrap_or_default(),
+            rights: crate::dispatch::wake_rights(ctx, &record, me),
+            group: Some(space),
+            role: None,
+            message_seq: None,
+        },
+        labels: LabelSnapshot {
+            inventory: actual_inventory.plaintext.clone(),
+            inputs: labels,
+            history,
+            exported_objects: ledger.exported_objects(ctx.now),
+        },
+        combinations,
+        bounds: rtk_labels::Bounds::violated(
+            crate::security_answers::checked_conditions(ctx, space)?.bounds,
+        ),
+        unmet_conditions: Default::default(),
+        approvals: rtk_delivery::ApprovalBook::default(),
+        projections: Default::default(),
+        claims: Default::default(),
+        budgets: Default::default(),
+        admission_policy: None,
+    };
+    drop(wake);
+    let descriptor = crate::links::request_descriptor(ctx, &record, &operation.op, &operation.args);
+    let threshold = if crate::approval::required(&record, &descriptor) {
+        record.policy.approval_threshold.max(1)
+    } else {
+        0
+    };
+    let mut effect = crate::handling::delivery_effect(&descriptor);
+    let settings = ctx.operational()?;
+    effect.retry_horizon = settings.retry_horizon;
+    effect.redrive_horizon = settings.redrive_window;
+    effect.clock_skew = settings.signature_freshness;
+    let action = Action {
+        operation,
+        boundary: rtk_policy::Boundary::Dispatch,
+        recipients,
+        kind,
+        burn: Some(BurnInput {
+            envelope: crate::outbox::send_envelope(ctx, &record, thread, delivery.retention)?,
+            class: delivery
+                .burn
+                .unwrap_or(crate::space_management::default_burn(
+                    ctx.tx, &record, thread,
+                )?),
+            acceptance: delivery.acceptance,
+            quote: None,
+            secret_expiry: None,
+        }),
+        effect,
+        approval: None,
+        registration: None,
+        authors: vec![],
+    };
+
+    let published = snapshot
+        .recipients
+        .iter()
+        .map(|(id, policy)| {
+            (
+                *id,
+                policy.kind,
+                &policy.published,
+                policy.local_policy_ceiling,
+            )
+        })
+        .collect::<Vec<_>>();
+    let andons = crate::andon::held(ctx.tx, space)?
+        .into_iter()
+        .collect::<Vec<_>>();
+    // Identify observed inputs, not the verdict or the refresh transport. Never include
+    // a raw token, message body, or private recipient policy.
+    let worlds = action
+        .recipients
+        .iter()
+        .map(|(id, recipient)| (*id, &recipient.world))
+        .collect::<Vec<_>>();
+    snapshot.id = rtk_explain::SnapshotId(rtk_crypto::sha256(&rtk_codec::to_vec(&(
+        (
+            snapshot.id,
+            snapshot.now,
+            me,
+            &marks,
+            &descriptor,
+            (
+                effect.retry_horizon,
+                effect.redrive_horizon,
+                effect.clock_skew,
+            ),
+            capability_id,
+            e1_available,
+        ),
+        (
+            &snapshot.wake.budgets,
+            &snapshot.wake.cycles,
+            &snapshot.wake.rights,
+        ),
+        (
+            &snapshot.labels.inputs,
+            &snapshot.labels.history,
+            &snapshot.labels.inventory,
+            &snapshot.combinations,
+        ),
+        (
+            &snapshot.authority.restrictions,
+            &snapshot.authority.role_rights,
+            &snapshot.authority.grants,
+            &snapshot.authority.inherited,
+            &snapshot.authority.member,
+            &snapshot.authority.approval_profile,
+        ),
+        (published, worlds, &snapshot.bounds.violated, &andons),
+    ))?));
+    Ok(EndpointPreview {
+        report: evaluate_operation(&snapshot, &action, &descriptor, threshold, e1_available),
+        andons,
+    })
 }

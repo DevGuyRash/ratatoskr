@@ -596,8 +596,16 @@ fn a_tampered_card_is_rejected() {
     let keys = keys();
     let signed = Signed::sign(card(), &keys.device).unwrap();
     assert!(signed.verify(&keys.device.verifying_key()).is_ok());
+    let mut changed = signed.clone();
+    changed
+        .statement
+        .availability
+        .as_mut()
+        .unwrap()
+        .declared_enforcement = Some(rtk_types::EnforcementClass::X2);
+    assert!(changed.verify(&keys.device.verifying_key()).is_err());
     let mut tampered = signed.clone();
-    tampered.statement.label = rtk_types::ConfidentialityLabel::HostConfidential;
+    tampered.statement.label = Some(rtk_types::ConfidentialityLabel::HostConfidential);
     assert!(tampered.verify(&keys.device.verifying_key()).is_err());
 }
 
