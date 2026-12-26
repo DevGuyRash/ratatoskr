@@ -2220,6 +2220,15 @@ struct Journal {
 impl Journal {
     /// `told` are new keys and removals that Bob is told of with her.
     async fn new(seed: u64, told: impl FnOnce(&Self) -> Vec<DeviceSetChange>) -> Self {
+        let mut journal = Self::before_introduction(seed, told).await;
+        journal.space = journal.met.told(seed + 1, &journal.code).await;
+        journal
+    }
+
+    async fn before_introduction(
+        seed: u64,
+        told: impl FnOnce(&Self) -> Vec<DeviceSetChange>,
+    ) -> Self {
         let met = Met::new([seed]).await;
         let (key, since) = met.first_device();
         // What is dated in the next moments below has happened by then.
@@ -2258,7 +2267,6 @@ impl Journal {
                 other => panic!("neither a new key nor a removal: {other:?}"),
             }
         }
-        journal.space = journal.met.told(seed + 1, &journal.code).await;
         journal
     }
 
@@ -3717,5 +3725,197 @@ async fn a_pending_grant_yields_only_to_a_recorded_spend() {
     assert_eq!(
         endpoint.unannounced_devices(principal).await.unwrap(),
         [Device::new(61).id]
+    );
+}
+
+/// Same three signed changes before and after advancing the journal cursor (§4.3, §4.5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review_notices_retry_the_link_before_the_next_key() {
+    let j = Journal::new(20_200, |_| vec![]).await;
+    let desk = Device::new(93);
+    let laptop = Device::new(94);
+    let entries = j.entries(vec![
+        admitted(j.linked(&laptop, (desk.id, &desk.key), 2)),
+        admitted(j.linked(&desk, (j.met.alice.device, &j.key), 1)),
+        j.rekeyed(desk.id, &desk.key, 95, 3),
+    ]);
+    j.met.broker.keep_journal(entries[..2].to_vec());
+    let initial = j.met.read_by(0).await;
+    assert_eq!(
+        devices(&initial),
+        [j.met.alice.device, j.phone.id, j.tablet.id]
+    );
+    for notice in &entries[2..] {
+        j.met.say_to(0, j.space, notice).await;
+    }
+    let bob = &j.met.others[0].0.endpoint;
+    let heard = bob.identity_devices(j.met.alice.principal).await.unwrap();
+    j.met.broker.keep_journal(entries);
+    let read = j.met.read_by(0).await;
+    let expected = [
+        j.met.alice.device,
+        j.phone.id,
+        j.tablet.id,
+        desk.id,
+        laptop.id,
+    ];
+    assert_eq!(devices(&read), expected);
+    assert_eq!(read.rotations.len(), 1);
+    assert_eq!(
+        heard.iter().map(|c| c.statement.device).collect::<Vec<_>>(),
+        expected
+    );
+}
+
+/// An ordinary code change can wait on a sequence of earlier changes (§4.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review_code_waits_until_its_predecessor_arrives() {
+    for predecessors in [16_u64, 17] {
+        let j = Journal::new(20_210 + 2 * predecessors, |_| vec![]).await;
+        let mut previous = None;
+        let mut changes = Vec::new();
+        for n in 1..=predecessors + 1 {
+            let seed = 50_000 + n;
+            let from = previous.as_ref().unwrap_or(&j.code);
+            changes.push(j.recoded(from, seed, &j.key, i64::try_from(n).unwrap()));
+            previous = Some(other_code(seed));
+        }
+        changes.rotate_right(1);
+        let held = j.read(changes).await;
+        assert_eq!(held.recovery_changes.len() as u64, predecessors + 1);
+        assert_eq!(
+            held.recovery_changes
+                .last()
+                .unwrap()
+                .rotation
+                .statement
+                .new_key,
+            previous.unwrap().verifying_key()
+        );
+    }
+}
+
+/// Both parts of a settlement count once its target is known (§4.6, §4.7).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review_settlement_waits_for_its_device() {
+    let j = Journal::new(20_220, |_| vec![]).await;
+    let desk = Device::new(96);
+    let link = admitted(j.linked(&desk, (j.met.alice.device, &j.key), 1));
+    let entries = j.listed(vec![
+        j.settled(&desk, &j.key, (&j.code, 50_100), 2),
+        IdentityRecord::DeviceSet(link),
+    ]);
+    j.met.broker.keep_journal(entries);
+    let read = j.met.read_by(0).await;
+    assert!(devices(&read).contains(&desk.id));
+    assert_eq!(read.recovery_changes.len(), 1);
+    assert_eq!(gone(&read), [desk.id]);
+}
+
+/// The writer should learn that the recovery list is full before recording the new device (§4.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review_recovery_limit_is_checked_before_recording() {
+    let j = Journal::new(20_230, |_| vec![]).await;
+    let principal = j.met.alice.principal;
+    let mut previous = None;
+    let mut records = Vec::new();
+    for n in 0..RECOVERIES {
+        let device = Device::new(110 + n);
+        let from = previous.as_ref().unwrap_or(&j.code);
+        let to = other_code(51_000 + u64::from(n));
+        let certificate = device.recovered(principal, from, j.at(1 + i64::from(n)));
+        records.push(device.announcement_with(&certificate, from, &to));
+        previous = Some(to);
+    }
+    j.met.broker.keep_journal(j.listed(records));
+    let before = j.met.read_by(0).await;
+    assert_eq!(before.recovery_changes.len(), usize::from(RECOVERIES));
+    let new = Device::new(150);
+    let from = previous.unwrap();
+    let certificate = new.recovered(principal, &from, j.met.pki.now());
+    let IdentityRecord::Recovery {
+        announcement,
+        code: Some(code),
+        ..
+    } = new.announcement(&certificate, &from)
+    else {
+        unreachable!()
+    };
+    let admission = rtk_identity::RecoveryAdmission {
+        certificate,
+        rotation: code.rotation,
+        device_signature: code.device_signature,
+        announcement,
+        controllers: None,
+    };
+    let authority = &j.met.others[0].0.endpoint;
+    let result = authority
+        .admit_recovered_device(admission, j.met.pki.authority_cert.key)
+        .await;
+    let after = authority.identity_facts(principal).await.unwrap();
+    assert_eq!(after.chain.len(), before.chain.len());
+    assert_eq!(after.recovery_changes, before.recovery_changes);
+    assert_eq!(
+        result.err().map(|error| error.outcome()),
+        Some(Outcome::NotAdmitted)
+    );
+}
+
+/// A full ordinary code list must be detected before a settlement is submitted (§4.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review_full_code_list_is_checked_before_settlement() {
+    let j = Journal::before_introduction(20_240, |_| vec![]).await;
+    let principal = j.met.alice.principal;
+    let (_, since) = j.met.first_device();
+    let bound = DeviceSetChange::RecoveryBound {
+        binding: binding(principal, &j.code, &j.key, since),
+    };
+    let mut changes = vec![bound, admitted(j.met.alice.facts.chain[1].clone())];
+    let mut previous = None;
+    for n in 1..=4_064_u64 {
+        let seed = 52_000 + n;
+        let from = previous.as_ref().unwrap_or(&j.code);
+        changes.push(j.recoded(from, seed, &j.key, i64::try_from(n).unwrap()));
+        previous = Some(other_code(seed));
+    }
+    let pki = &j.met.pki;
+    let entries = (1..).zip(changes).map(|(position, change)| {
+        journaled(pki, position, pki.now(), IdentityRecord::DeviceSet(change))
+    });
+    j.met.broker.keep_journal(entries.collect());
+    let alice = &j.met.alice.endpoint;
+    alice.sync_identity(&j.met.a).await.unwrap();
+    let before = alice.identity_facts(principal).await.unwrap();
+    assert_eq!(before.recovery_changes.len(), 4_064);
+    let cursor = alice.identity_journal_through().await.unwrap();
+    let request = alice.settlement_request(j.phone.id).await.unwrap();
+    let from = previous.unwrap();
+    let proof = rtk_identity::SettlementProof {
+        consent: signed(
+            rtk_identity::DeviceSetRecoveryRemoval {
+                principal,
+                device: j.phone.id,
+                removed_at: request.not_before,
+            },
+            &from,
+        ),
+        rotation: signed(
+            RecoveryKeyRotation {
+                principal,
+                new_key: other_code(57_000).verifying_key(),
+                rotated_at: request.not_before,
+            },
+            &from,
+        ),
+    };
+    let result = alice.settle_recovery(&j.met.a, proof).await;
+    alice.sync_identity(&j.met.a).await.unwrap();
+    let after = alice.identity_facts(principal).await.unwrap();
+    assert_eq!(gone(&after), gone(&before));
+    assert_eq!(after.recovery_changes, before.recovery_changes);
+    assert_eq!(alice.identity_journal_through().await.unwrap(), cursor);
+    assert_eq!(
+        result.err().map(|error| error.outcome()),
+        Some(Outcome::NotAdmitted)
     );
 }
