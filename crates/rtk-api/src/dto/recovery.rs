@@ -182,7 +182,7 @@ pub struct RecoveryHandover {
     pub text: String,
 }
 
-/// Naming, inspecting and approving a replacement for an intact direct space (PRD §18.4).
+/// Naming, inspecting, approving and following a replacement for an intact direct space or group (PRD §18.4).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SuccessionRequest {
