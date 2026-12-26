@@ -51,7 +51,7 @@ pub struct DeliveryReport {
 pub(crate) enum MessageStatus {
     /// Passed steps 1–5.
     Validated,
-    /// Refused at a step; kept as a metadata row only.
+    /// Refused at a step. Only a separate report may use retained evidence.
     Denied(Outcome),
     /// This device's own message.
     Own,
@@ -177,7 +177,15 @@ pub(crate) fn held_opened(
     tx: &Tx<'_>,
     held: &MessageRecord,
 ) -> Result<(Zeroizing<Vec<u8>>, SealedBody)> {
-    let bytes = held_plaintext(tx, held)?;
+    check_opening(tx, held, held_plaintext(tx, held)?)
+}
+
+/// Only the reporting path may supply quarantined evidence instead of a held body.
+pub(crate) fn check_opening(
+    tx: &Tx<'_>,
+    held: &MessageRecord,
+    bytes: Zeroizing<Vec<u8>>,
+) -> Result<(Zeroizing<Vec<u8>>, SealedBody)> {
     if crate::burn::redacted(tx, held.reference())? {
         return Err(Outcome::TargetBurned.into());
     }
@@ -266,8 +274,18 @@ pub(crate) fn queue_denial(tx: &Tx<'_>, message: MessageRef, outcome: Outcome) -
     if tx.exists(kind::DENIAL_SENT, &key)? {
         return Ok(());
     }
-    tx.put(kind::DENIAL_SENT, &key, &())?;
-    tx.put(kind::DENIAL_OUT, &key, &Denial { message, outcome })
+    queue_feedback(tx, &key, message, outcome)
+}
+
+/// Record the deduplication marker and the feedback awaiting broker acknowledgement together.
+pub(crate) fn queue_feedback(
+    tx: &Tx<'_>,
+    key: &[u8],
+    message: MessageRef,
+    outcome: Outcome,
+) -> Result<()> {
+    tx.put(kind::DENIAL_SENT, key, &())?;
+    tx.put(kind::DENIAL_OUT, key, &Denial { message, outcome })
 }
 
 /// Steps 2–5 for an opened message (§6.4), as checked again at every action boundary.
@@ -588,6 +606,21 @@ fn check_quote(ctx: &Ctx<'_>, record: &SpaceRecord, opened: &Opened) -> Result<(
     Ok(())
 }
 
+/// Public operation facts shared by dispatch and its published-consent preview.
+pub(crate) fn dispatch_world(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    sender: PrincipalId,
+    thread: rtk_types::ThreadId,
+    op: &str,
+) -> Result<rtk_policy::ConsentWorld> {
+    Ok(rtk_policy::ConsentWorld {
+        operation: Some(op.to_owned()),
+        operation_effect_class: Some(ctx.inner.registry.resolve(op).effect_class),
+        ..crate::consent::world(ctx, record, sender, Some(thread))?
+    })
+}
+
 /// This principal's consent to execute `op` for `sender`.
 pub(crate) fn dispatch_consent(
     ctx: &Ctx<'_>,
@@ -597,12 +630,7 @@ pub(crate) fn dispatch_consent(
     op: &str,
 ) -> Result<ConsentResult> {
     let identity = ctx.identity()?;
-    let descriptor = ctx.inner.registry.resolve(op);
-    let mut world = rtk_policy::ConsentWorld {
-        operation: Some(op.to_owned()),
-        operation_effect_class: Some(descriptor.effect_class),
-        ..crate::consent::world(ctx, record, sender, Some(header.thread))?
-    };
+    let mut world = dispatch_world(ctx, record, sender, header.thread, op)?;
     let (manifest, mut policy) = crate::ops::consent_config(ctx.tx)?;
     // Consent is what a principal accepts from others (§12.9), and the operator's allow-list says
     // what its endpoint executes for them. A request of its own, such as the use of a secret, a
@@ -1057,6 +1085,9 @@ pub(crate) enum Sequenced {
     Delivery {
         deliver: Box<Deliver>,
         freshness: Option<Outcome>,
+        // A current bundle and the network both have no freshness refusal.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        bundled: bool,
     },
     /// The acceptance of an outbox entry.
     Accepted {
@@ -1098,6 +1129,9 @@ enum Step {
 /// What processing one delivery produced.
 enum Processed {
     Done(DeliveryReport),
+    /// An addressed progress header with evidence of erasure. Its fence can
+    /// still be checked in log order, before the result that triggered the burn.
+    RetiredProgress(DeliveryReport),
     Wait,
 }
 
@@ -1402,6 +1436,7 @@ fn burned_ahead(
             mls: Vec::new(),
         }),
         freshness: None,
+        bundled: false,
     })))
 }
 
@@ -1633,7 +1668,11 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
     let message = statement.message_ref();
     match item {
         Sequenced::BrokerNotice(notice) => crate::native_broker::apply_notice(ctx, *notice)?,
-        Sequenced::Delivery { deliver, freshness } => {
+        Sequenced::Delivery {
+            deliver,
+            freshness,
+            bundled,
+        } => {
             let annotation = deliver.annotation.clone();
             let header = deliver.header.clone();
             let mls = deliver.mls.clone();
@@ -1649,17 +1688,22 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                 })
                 .transpose()?
                 .flatten();
-            let history_only = freshness == Some(Outcome::BundleStale);
+            // Keep the signed grant as evidence. It never schedules work from a file,
+            // even when this delivery waited behind a gap across a restart (§5.1).
+            let bundle_state = crate::InboxState::bundle_hold(freshness.as_ref())
+                .or_else(|| bundled.then_some(crate::InboxState::InboxOnly));
+            let live = bundle_state.is_none();
             ctx.tx.raw().execute_batch("SAVEPOINT rtk_item")?;
             ctx.unjudged.set(false);
-            let report = match process_delivery(ctx, *deliver, history_only) {
-                Ok(Processed::Done(report)) => {
+            let processed = process_delivery(ctx, *deliver, bundle_state);
+            // Erasure evidence comes from the sequencer even when the matching
+            // header arrived by file. Its transport still cannot grant a wake.
+            let retired_progress = matches!(&processed, Ok(Processed::RetiredProgress(_)));
+            let report = match processed {
+                Ok(Processed::Done(report) | Processed::RetiredProgress(report)) => {
                     ctx.tx.raw().execute_batch("RELEASE rtk_item")?;
                     // The delivery's MLS state, history and cursor commit together or not at all.
                     rtk_env::failpoint!("endpoint.apply_delivery")?;
-                    if report.denial.is_none() {
-                        hold_as(ctx, message, freshness.as_ref())?;
-                    }
                     report
                 }
                 Ok(Processed::Wait) => {
@@ -1700,7 +1744,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             }
             queue_report(ctx, &report)?;
             reports.push(report);
-            if !history_only {
+            if live {
                 crate::activation::granted(ctx.tx, &statement)?;
             }
             follow_chain(ctx, &annotation, &header, before)?;
@@ -1713,7 +1757,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                 && sender_signed(ctx, &header, sender, device, before)?
             {
                 crate::space_close::apply(ctx, &annotation, &header, sender)?;
-                crate::request_close::record(ctx, &annotation, &header, sender)?;
+                crate::request_close::record(ctx, &annotation, &header, sender, retired_progress)?;
             }
         }
         Sequenced::Accepted { id, annotation } => {
@@ -1818,21 +1862,14 @@ impl crate::dispatch::InboxState {
     }
 }
 
-fn hold_as(ctx: &Ctx<'_>, message: MessageRef, freshness: Option<&Outcome>) -> Result<()> {
-    let Some(state) = crate::dispatch::InboxState::bundle_hold(freshness) else {
-        return Ok(());
-    };
-    if let Some(mut entry) = crate::dispatch::inbox_entry(ctx.tx, message)? {
-        entry.state = state;
-        crate::dispatch::store_entry(ctx.tx, &entry)?;
-    }
-    Ok(())
-}
-
 /// Process the next delivery: check that the annotation names this header, fence an older
 /// sequencer generation, and route it as this device's own message, a header-only item, a
 /// commit, or an application message through steps 1–5.
-fn process_delivery(ctx: &mut Ctx<'_>, deliver: Deliver, history_only: bool) -> Result<Processed> {
+fn process_delivery(
+    ctx: &mut Ctx<'_>,
+    deliver: Deliver,
+    bundle_state: Option<crate::InboxState>,
+) -> Result<Processed> {
     if crate::recovery_evidence::require_ready(ctx).is_err() {
         return Ok(Processed::Wait);
     }
@@ -1869,9 +1906,9 @@ fn process_delivery(ctx: &mut Ctx<'_>, deliver: Deliver, history_only: bool) -> 
         return Ok(Processed::Done(quiet));
     }
     if deliver.mls.is_empty() {
-        return header_only(ctx, &record, &annotation, &header);
+        return header_only(ctx, &record, &annotation, &header, bundle_state.is_some());
     }
-    foreign_delivery(ctx, &record, deliver, history_only)
+    foreign_delivery(ctx, &record, deliver, bundle_state)
 }
 
 /// An item delivered as its header alone (§6.3, §8.5): a message not addressed to this
@@ -1884,6 +1921,7 @@ fn header_only(
     record: &SpaceRecord,
     annotation: &SignedAnnotation,
     header: &SignedHeader,
+    bundled: bool,
 ) -> Result<Processed> {
     let message = annotation.statement.message_ref();
     if header.statement.op_class == OpClass::Membership {
@@ -1896,7 +1934,7 @@ fn header_only(
     // broker can say that something burned.
     let proven = matches!(
         burned_ahead(ctx, message.space, message.seq)?,
-        Some(Ok(item)) if item.annotation().statement.message_ref() == message
+        Some(Ok(item)) if item.annotation().statement.same_item(&annotation.statement)
     );
     let device = header.statement.sender_device;
     // Nor does a header say anything before its sender's signature holds.
@@ -1917,9 +1955,21 @@ fn header_only(
         return Err(Outcome::SignatureInvalid.into());
     }
     let me = ctx.principal()?;
+    let addressed = crate::ops::addressed(ctx.tx, record, &header.statement, me)?;
+    let progress = addressed
+        && header.statement.kind == rtk_types::Kind::Progress
+        && header.statement.parent_request.is_none();
+    // A courier can omit the body. Do not pass an unverified claim transition:
+    // the next result needs its fence, and reconnect resumes after the cursor.
+    // The ordered receiver retries this position when the broker supplies the
+    // missing delivery or a matching signed burn proof.
+    if bundled && progress && header.statement.claimed_state_change.is_some() && !(burned || proven)
+    {
+        return Ok(Processed::Wait);
+    }
     let status = if burned {
         MessageStatus::Burned
-    } else if !crate::ops::addressed(ctx.tx, record, &header.statement, me)? {
+    } else if !addressed {
         MessageStatus::NotAddressed
     } else {
         if !proven {
@@ -1951,11 +2001,16 @@ fn header_only(
         }
         crate::safety::record_header(ctx, header, annotation, sender)?;
     }
-    Ok(Processed::Done(DeliveryReport {
+    let report = DeliveryReport {
         message,
         receipts: Vec::new(),
         denial: None,
-    }))
+    };
+    Ok(if (burned || proven) && progress {
+        Processed::RetiredProgress(report)
+    } else {
+        Processed::Done(report)
+    })
 }
 
 /// This device's own message came back (a redelivery after a lost acceptance, or catch-up):
@@ -2236,6 +2291,7 @@ pub(crate) fn accept_entry(
         &annotation,
         &header,
         identity.certificate.statement.principal,
+        false,
     )?;
     let mut record = space::load(ctx.tx, entry.space)?;
     record.cursor = record.cursor.max(statement.seq);
@@ -2343,8 +2399,9 @@ fn foreign_delivery(
     ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
     deliver: Deliver,
-    history_only: bool,
+    bundle_state: Option<crate::InboxState>,
 ) -> Result<Processed> {
+    let history_only = bundle_state == Some(crate::InboxState::HistoryOnly);
     let annotation = deliver.annotation.clone();
     let header = deliver.header.clone();
     let message = annotation.statement.message_ref();
@@ -2593,6 +2650,27 @@ fn foreign_delivery(
             return Ok(Processed::Wait);
         }
         Err(Rejection::Step(step, outcome)) => {
+            // Step 1 already verified the opening. Keep evidence away from all normal
+            // body readers, including those that read the raw message column.
+            if step == 3
+                && matches!(
+                    outcome,
+                    Outcome::HeaderMismatch
+                        | Outcome::QuoteWeakensClass
+                        | Outcome::QuoteNotInTarget
+                        | Outcome::TargetMismatch
+                )
+                && !matches!(record.policy.reporting(), crate::Reporting::Off)
+            {
+                let body = crate::store::stored_body(&plaintext)?;
+                ctx.tx.put_with_secret(
+                    crate::reporting::EVIDENCE,
+                    &seq_key(message.space, message.seq),
+                    &body.reply_to,
+                    Some(&plaintext),
+                )?;
+                crate::burn::track_quote(ctx.tx, message, &body)?;
+            }
             return Ok(Processed::Done(deny(
                 ctx,
                 &annotation,
@@ -2657,7 +2735,7 @@ fn foreign_delivery(
     ctx.tx.raw().execute_batch("RELEASE received_apply")?;
     ctx.unjudged.set(false);
     receipts.push(device_receipt(ctx, ReceiptKind::Validated, message)?);
-    crate::dispatch::enqueue(ctx, record, &validated, sender.principal, history_only)?;
+    crate::dispatch::enqueue(ctx, record, &validated, sender.principal, bundle_state)?;
     Ok(Processed::Done(DeliveryReport {
         message,
         receipts,
@@ -2684,6 +2762,10 @@ pub(crate) fn burn_copy_only(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<
         ctx.tx.clear_secret(kind::MESSAGE, &key)?;
         crate::burn::derived(ctx.tx, &original, body.as_ref())?;
         crate::burn::redact_quotes_of(ctx.tx, record.reference())?;
+        if original.has_content() && original.header.statement.sender_device != ctx.inner.device {
+            let claim = device_receipt(ctx, ReceiptKind::Burned, record.reference())?;
+            crate::dispatch::queue_receipt(ctx, claim)?;
+        }
         // A burn is rollback-sensitive: a snapshot from before it is detected at startup.
         ctx.next_generation()?;
         // One update ends the epoch for every member (§8.1, §8.5). For a global burn,
@@ -3014,6 +3096,7 @@ impl Endpoint {
                     Sequenced::Delivery {
                         deliver: Box::new(deliver),
                         freshness: None,
+                        bundled: false,
                     },
                 )? {
                     Taken::Applied(reports) => reports,

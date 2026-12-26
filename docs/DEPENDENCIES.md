@@ -1015,3 +1015,11 @@ The C ABI reuses the workspace's `serde`/`serde_json` for a closed, size-bounded
 - **Alternatives considered:** MSVC stores private symbols outside the PE executable, so Unix nm cannot verify this boundary. Matching mangled names by hand would depend on the compiler's encoding.
 - **Attack surface:** privileged position — none, test only. Unsafe/native — no native dependency. Reachable code — demangling the local build's link map. Publisher count — existing Rust project dependency. Maintenance health and ownership — maintained in the rust-lang project.
 - **Features:** default features disabled, test builds on MSVC only.
+
+### `qrcodegen`
+
+- **Version · license:** 1.8.0 · MIT.
+- **Why:** Encode the CLI’s bounded scanner text into a QR matrix for offline bundles (§5.1). The same matrix supplies Unicode terminal output and printable SVG.
+- **Alternatives considered:** No encoder was locked. An external encoder requires users to install a platform-specific executable. A raster image library adds unnecessary dependencies for a two-color grid.
+- **Attack surface:** privileged position — local CLI export, sees only encoded transport parts. Unsafe/native — forbids unsafe Rust, no build script or native code. Reachable code — byte-mode encoding with at least medium error correction, no decoding. Publishers — zero crates beneath it. Maintenance and ownership — Project Nayuki, latest published Rust release April 2022, infrequent releases, small standalone implementation. The 1.8.0 archive matches the registry checksum.
+- **Features:** defaults disabled, no optional features. The Linux integration test uses rsvg-convert and zbarimg as independent programs. Neither ships with the CLI.

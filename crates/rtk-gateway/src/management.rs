@@ -224,6 +224,7 @@ async fn join(gateway: &Gateway, input: dto::JoinRequest) -> Result<serde_json::
     let progress = gateway.endpoint.queue_join_submission(sealed).await?;
     let view = join_view(progress);
     serde_json::to_value(dto::JoinView {
+        next_step: dto::JoinView::next_step(&view.state),
         space: view.space,
         request: view.request,
         state: view.state,
@@ -244,6 +245,7 @@ async fn joining(gateway: &Gateway, input: dto::RequestRef) -> Result<serde_json
         .filter(|progress| progress.space == input.space)
         .ok_or(Outcome::NotFound)?;
     serde_json::to_value(dto::RequestDetail {
+        claim: None,
         status: join_view(progress),
         request: None,
         result: None,
@@ -326,14 +328,25 @@ async fn closed_authors(
             .fresh(*author, space, now, defaults::CONSENT_FRESHNESS)
             .is_none_or(|decision| decision.value != DerivativeValue::Allow)
     });
-    Ok((!authors.is_empty()).then(|| dto::GatewayClosedAuthors {
+    if authors.is_empty() {
+        gateway.cursor_stops.lock().await.remove(&space);
+        return Ok(None);
+    }
+    let mut explanation = String::from(
+        "These members have no current permission for disclosure. Delegates get `not-found`. \
+         A returning daemon renews an expired allow. Members can opt in with `rtk consent \
+         publish-derivatives`, or `rtk consent widen` if they once allowed less.",
+    );
+    if gateway.cursor_stops.lock().await.contains(&space) {
+        explanation.push_str(
+            " A delegate's inbox reached its cursor limit and stopped before the next withheld \
+             message. Later messages can wait until permissions renew or the backlog clears.",
+        );
+    }
+    Ok(Some(dto::GatewayClosedAuthors {
         space,
         authors: authors.into_iter().collect(),
-        explanation: "These members have not allowed what they write to leave the space, so a \
-                      delegate gets `not-found` for it. Each of them can allow it with `rtk \
-                      consent publish-derivatives`, or `rtk consent widen` if they once allowed less; \
-                      it holds for what they send afterwards."
-            .into(),
+        explanation,
     }))
 }
 

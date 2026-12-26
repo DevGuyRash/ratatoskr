@@ -1527,6 +1527,46 @@ pub(crate) fn copied_from(
         .any(|source| spaces.contains(&source.space)))
 }
 
+/// Find a verified re-share supplying the current title for this exact announcement (§6.12).
+/// Other derivatives of the same message do not make its thread visible.
+pub(crate) fn shared_thread(
+    ctx: &Ctx<'_>,
+    origin: MessageRef,
+) -> Result<Option<rtk_types::ThreadId>> {
+    use crate::store::kind;
+    let mut prefix = seq_key(origin.space, origin.seq);
+    prefix.extend_from_slice(origin.space.as_bytes());
+    let mut after = None;
+    loop {
+        let rows =
+            ctx.tx
+                .scan_after::<(MessageRef, MessageRef)>(COPIES, &prefix, after.as_deref(), 64)?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        for (key, (from, copy)) in rows {
+            after = Some(key);
+            let Some(thread) = ctx
+                .tx
+                .get(kind::THREAD_TITLE_INDEX, &seq_key(copy.space, copy.seq))?
+            else {
+                continue;
+            };
+            let title = crate::space::thread_key(origin.space, thread);
+            if ctx.tx.get(kind::THREAD_ORIGIN, &title)? == Some(from)
+                && ctx.tx.get(kind::THREAD_TITLE_SOURCE, &title)? == Some(copy)
+                && crate::receive::held(ctx.tx, copy)?.has_content()
+            {
+                crate::dispatch::retention_gate(ctx, copy)?.map_err(SdkError::Outcome)?;
+                if from != origin {
+                    return Err(Outcome::TargetMismatch.into());
+                }
+                return Ok(Some(thread));
+            }
+        }
+    }
+}
+
 pub(crate) fn record_copy(ctx: &Ctx<'_>, source: MessageRef, copy: MessageRef) -> Result<()> {
     if source == copy {
         return Err(Outcome::TargetMismatch.into());

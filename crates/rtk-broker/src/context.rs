@@ -114,6 +114,21 @@ where
         self.clock.now()
     }
 
+    /// One §13.3 allowance across principal and space card creation.
+    pub(crate) fn charge_card(&self, caller: &Caller, now: Timestamp) -> BrokerResult<()> {
+        let rate = self.rates.card_creation;
+        if self
+            .limiter
+            .allow_identity("card-creation", caller, rate, &self.rates, now)
+        {
+            Ok(())
+        } else {
+            Err(crate::BrokerError::Overloaded {
+                retry_after: DurationMs::from_millis(rate.per_ms),
+            })
+        }
+    }
+
     pub(crate) fn broker_id(&self) -> BrokerId {
         self.keys.broker_id()
     }

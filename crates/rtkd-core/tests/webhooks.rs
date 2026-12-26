@@ -520,6 +520,11 @@ impl Running {
     }
     async fn close(self) {
         self.stop_worker().await;
+        let state = &self.alice.context.state_dir;
+        assert_eq!(
+            rtk_testkit::unportable_names(state).unwrap(),
+            Vec::<std::path::PathBuf>::new()
+        );
         self.alice.close().await;
         self.bob.close().await;
         self.custody.close().await;
@@ -861,6 +866,28 @@ async fn ping() {
         header(&seen[1], "webhook-id")
     );
     assert_eq!(seen[0].body, seen[1].body);
+    awaited("signed ping acceptance", || async {
+        r.view(view.registration).await.last_ping_delivery.is_some()
+    })
+    .await;
+    let claim = r
+        .view(view.registration)
+        .await
+        .last_ping_delivery
+        .unwrap()
+        .decode()
+        .unwrap();
+    let receipt = claim
+        .verify(&r.base.world.pki.broker.verifying_key())
+        .unwrap();
+    assert_eq!(receipt.kind(), rtk_proto::ReceiptKind::WebhookDelivered);
+    assert_eq!(
+        receipt.subject(),
+        &rtk_proto::ReceiptSubject::Ping {
+            registration: view.registration,
+            event: header(&seen[1], "webhook-id").to_owned()
+        }
+    );
     r.says("the launch code is swordfish", |_| {}).await;
     let seen = r.sink.wait_for(3, PATIENCE).await;
     for delivery in &seen {
@@ -2755,6 +2782,16 @@ async fn ingest() {
     r.stop_worker().await;
     r.broker.is(OPEN);
     assert!(r.keeps("waiting when the right went"));
+    let directory = r.alice.context.state_dir.join("webhooks");
+    assert!(std::fs::read_dir(&directory).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .path()
+            .extension()
+            .is_some_and(|ext| ext == "inbound")
+    }));
+    let bad = rtk_testkit::unportable_names(&directory).unwrap();
+    assert!(bad.is_empty(), "{bad:?}");
     let ingest = rtk_policy::Right::new("webhook:register:ingest").unwrap();
     awaited("the broker to be back", || async {
         r.base.a.refresh_authority().await.is_ok()
@@ -3524,12 +3561,15 @@ async fn provider_call() {
 
     // The provider did the work, and its answer never comes.
     api.hold_completion();
-    let (lost, maximum) = tokio::join!(call(3, true), async {
+    // openai.toml permits 262,144 input bytes at one unit each. The caller asks
+    // for 64 output tokens at ten units each, with no additional tool charge.
+    let maximum = 262_144 + 64 * 10;
+    let (lost, in_flight) = tokio::join!(call(3, true), async {
         api.completion_accepted().await;
-        amounts().await.0
+        amounts().await
     });
+    assert_eq!(in_flight, (maximum, usage, 0));
     assert!(matches!(outcome(lost), Outcome::OutcomeUnknown { .. }));
-    assert!(maximum > usage);
     let held = (0, usage + maximum, maximum);
     assert_eq!(amounts().await, held);
     api.release_completion();

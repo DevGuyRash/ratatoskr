@@ -31,15 +31,35 @@ async fn startup_observes_durability_and_refuses_cleartext_or_same_cluster_indep
     let primary = PostgresPrimaryStore::from_pool(tls.pool(cluster.config(&db), 2))
         .await
         .unwrap();
-    assert_eq!(primary.durability(), Durability::AsyncOnly);
+    assert_eq!(primary.durability(), Durability::Standalone);
+    primary.ensure_e1_available().await.unwrap();
+    // An offline physical standby still counts. Removing the slot afterwards
+    // must not make a restart silently advertise a standalone deployment.
+    let admin = cluster.connect(&db).await;
+    admin
+        .batch_execute("SELECT pg_create_physical_replication_slot('standby')")
+        .await
+        .unwrap();
+    let space = SpaceId::from_bytes([12; 16]);
+    let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([12; 32]));
+    primary
+        .advance_generation(space, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    let mut tx = primary.sequenced(space, lease).await.unwrap();
     assert_eq!(
-        primary.durability().label(),
-        "acknowledged writes may be lost on failover"
-    );
-    assert_eq!(
-        primary.ensure_e1_available().await.unwrap_err().outcome(),
+        tx.require_e1().await.unwrap_err().outcome(),
         Outcome::CapabilityAbsent
     );
+    assert!(tx.commit().await.is_err());
+    admin
+        .batch_execute("SELECT pg_drop_replication_slot('standby')")
+        .await
+        .unwrap();
+    let reopened = PostgresPrimaryStore::from_pool(tls.pool(cluster.config(&db), 2))
+        .await
+        .unwrap();
+    assert_mode(&reopened, true).await;
     let another_db = cluster.create_database().await;
     let journal =
         PostgresJournalStore::from_pool(tls.pool(cluster.config(&another_db), 2), &primary)
@@ -106,6 +126,7 @@ async fn synchronous_ack_waits_for_a_standby_and_independent_journal_is_observed
         .await
         .unwrap();
     let mut txn = primary.sequenced(space, lease).await.unwrap();
+    txn.require_e1().await.unwrap();
     txn.append_ciphertext(DedupKey([31; 32]), vec![31])
         .await
         .unwrap();
@@ -150,6 +171,41 @@ async fn synchronous_ack_waits_for_a_standby_and_independent_journal_is_observed
         .await
         .unwrap();
     txn.commit().await.unwrap();
+
+    // Topology can change after an E1 transaction has already passed admission.
+    let mut pending = primary.sequenced(space, lease).await.unwrap();
+    pending.require_e1().await.unwrap();
+    pending
+        .append_ciphertext(DedupKey([34; 32]), vec![34])
+        .await
+        .unwrap();
+    let admin = cluster.connect(&db).await;
+    admin
+        .batch_execute("ALTER SYSTEM SET synchronous_standby_names = ''")
+        .await
+        .unwrap();
+    admin
+        .batch_execute("SELECT pg_reload_conf()")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while primary.primary_durability().await.unwrap() != Durability::AsyncOnly {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        pending.commit().await.unwrap_err().outcome(),
+        Outcome::CapabilityAbsent
+    );
+    assert!(
+        primary
+            .read_space_from(space, rtk_types::Seq(3), 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 // PRD §19, H-REST-6. Only s1 can acknowledge this workload. Leave one more
@@ -174,6 +230,23 @@ async fn failover(asynchronous: bool) {
     cluster.stop("s2").await;
     let db = cluster.create_database().await;
     let tls = support::TlsPools::configure_primary(&mut cluster, asynchronous).await;
+    // The TLS fixture restarted the primary. Wait until its slotless
+    // asynchronous standby is observable before inspecting this new database.
+    if asynchronous {
+        let admin = cluster.connect(&db).await;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !admin
+                .query_one("SELECT EXISTS (SELECT FROM pg_stat_replication)", &[])
+                .await
+                .unwrap()
+                .get::<_, bool>(0)
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
     let primary = PostgresPrimaryStore::from_pool(tls.pool(cluster.config(&db), 2))
         .await
         .unwrap();

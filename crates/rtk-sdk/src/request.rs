@@ -61,6 +61,15 @@ pub(crate) struct RequestRecord {
 }
 
 impl RequestRecord {
+    pub(crate) fn last_generation(&self, tx: &Tx<'_>) -> Result<Generation> {
+        match self.claim {
+            Some(claim) => Ok(claim.generation),
+            None => Ok(tx
+                .get("released-generation", &key(self.space, self.request_id()))?
+                .unwrap_or(Generation(0))),
+        }
+    }
+
     pub fn message(&self) -> MessageRef {
         self.annotation.statement.message_ref()
     }
@@ -242,10 +251,7 @@ pub(crate) fn apply_claim(
     };
     match change {
         StateChange::Claim | StateChange::ClaimFor(_) => {
-            if held
-                .claim
-                .is_none_or(|claim| header.claim_generation > claim.generation)
-            {
+            if header.claim_generation > held.last_generation(tx)? {
                 held.claim = Some(ClaimRecord {
                     device: header.sender_device,
                     principal,
@@ -269,6 +275,11 @@ pub(crate) fn apply_claim(
             if held.claim.is_some_and(|claim| {
                 claim.device == header.sender_device && claim.generation == header.claim_generation
             }) {
+                tx.put(
+                    "released-generation",
+                    &key(header.space, header.request_id),
+                    &header.claim_generation,
+                )?;
                 held.claim = None;
             }
         }
@@ -282,6 +293,38 @@ pub(crate) fn apply_claim(
         tx.delete("claim-deadline", &key)?;
     }
     store(tx, &held)
+}
+
+/// The last eligible holder declined (§6.6). This header can arrive after the broker
+/// erased the progress body, so release the fence here even on header-only catch-up.
+pub(crate) fn exhausted(
+    ctx: &crate::endpoint::Ctx<'_>,
+    header: &PublicHeader,
+    at: Timestamp,
+) -> Result<()> {
+    let (space, request) = (header.space, header.subject_request());
+    let Some(mut held) = load(ctx.tx, space, request)? else {
+        return Ok(());
+    };
+    let mut lifecycle = crate::request_lifecycle::load(ctx, &held)?;
+    if lifecycle.state() != RequestState::Submitted {
+        return Ok(());
+    }
+    lifecycle.apply(
+        LifecycleEvent::OperationalClose {
+            reason: CloseReason::Cancelled,
+            at: at.max(lifecycle.observed_at()),
+        },
+        Ok(()),
+    )?;
+    lifecycle.record_outcome(Outcome::NoWillingExecutor)?;
+    crate::request_lifecycle::store(ctx, space, &lifecycle)?;
+    let key = key(space, request);
+    ctx.tx
+        .put("released-generation", &key, &header.claim_generation)?;
+    ctx.tx.delete("claim-deadline", &key)?;
+    held.claim = None;
+    store(ctx.tx, &held)
 }
 
 /// Step 4 for a result (§6.7, §10.4): it names its request through `parent_request`, closes it

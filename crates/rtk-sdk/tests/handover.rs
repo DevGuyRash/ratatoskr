@@ -1,0 +1,436 @@
+//! PRD §6.5–6.6, §6.9, §8.4, §10.4 and §12.9. Real WSS sessions and the broker's log.
+mod common;
+#[path = "common/world.rs"]
+mod world;
+
+use common::{WAIT, eventually};
+use rtk_broker::wire::LogRecord;
+use rtk_delivery::RequestState;
+use rtk_proto::{
+    Audience, BurnAuthorization, ConsentAction, ConsentDecision, ConsentRule, ConsentScope,
+    ConsentSubject,
+};
+use rtk_sdk::{BrokerClient, RequestSpec};
+use rtk_store::PrimaryStore;
+use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, RequestId, SpaceId, WakeLevel};
+
+async fn submit(
+    sender: &common::Member,
+    client: &BrokerClient,
+    space: SpaceId,
+    targets: &[rtk_types::PrincipalId],
+) -> RequestId {
+    let endpoint = &sender.endpoint;
+    let lifetime = DurationMs::from_mins(10);
+    let capability = endpoint
+        .request_capability(space, "send".into(), lifetime)
+        .await
+        .unwrap();
+    let (id, request) = endpoint
+        .request(RequestSpec {
+            space,
+            thread: endpoint.space_info(space).await.unwrap().main_thread,
+            op: "send".into(),
+            args: Vec::new(),
+            capability,
+            deadline: endpoint.now().saturating_add(lifetime),
+            parent: None,
+            audience: Audience::Principals(targets.iter().copied().collect()),
+            wake: WakeLevel::None,
+            wake_targets: Default::default(),
+        })
+        .await
+        .unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
+    request
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn last_decline_burns_progress_before_the_requester_reconnects() {
+    let w = world::world().await;
+    let space = world::bare_space(&w).await;
+    let (first, first_client) = world::second_member(&w, space, 4200).await;
+    let bob = common::Member::enroll(&w.pki, 4201, rtk_proto::PrincipalKind::Human).await;
+    let client = world::session(&w, &bob).await;
+    common::introduce(&w.alice, &bob).await;
+    common::introduce(&first, &bob).await;
+    common::join(&w.pki, &w.alice, &w.client, &bob, space).await;
+    let epoch = w.alice.endpoint.space_info(space).await.unwrap().epoch;
+    eventually(&first.endpoint, || async {
+        first.endpoint.space_info(space).await.unwrap().epoch == epoch
+    })
+    .await;
+    common::confirm_growth(&first, space).await;
+    common::confirm_growth(&w.alice, space).await;
+    let worker = &w.alice.endpoint;
+    let thread = worker.space_info(space).await.unwrap().main_thread;
+    let request = submit(&bob, &client, space, &[first.principal, w.alice.principal]).await;
+    eventually(&first.endpoint, || async {
+        first
+            .endpoint
+            .request_snapshot(space, request)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    let take = first
+        .endpoint
+        .claim(space, thread, request, Generation(1))
+        .await
+        .unwrap();
+    first_client.wait_accepted(take, WAIT).await.unwrap();
+    let release = first
+        .endpoint
+        .release_claim(space, thread, request, Generation(1))
+        .await
+        .unwrap();
+    let seq = first_client.wait_accepted(release, WAIT).await.unwrap();
+    eventually(worker, || async {
+        worker.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    let open = worker
+        .request_snapshot(space, request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(open.state, RequestState::Submitted);
+    assert_eq!(open.outcome, Some(Outcome::DeclinedByExecutor));
+    let take = worker
+        .claim(space, thread, request, Generation(2))
+        .await
+        .unwrap();
+    w.client.wait_accepted(take, WAIT).await.unwrap();
+    let note = worker
+        .progress_for_request(space, request, "half done".into())
+        .await
+        .unwrap();
+    w.client.wait_accepted(note, WAIT).await.unwrap();
+    let progress = worker.sent_ref(note).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.body(progress).await.is_ok()
+    })
+    .await;
+    assert!(worker.body(progress).await.is_ok());
+    assert_eq!(
+        w.primary
+            .read_space_from(space, progress.seq, 1)
+            .await
+            .unwrap()[0]
+            .seq,
+        progress.seq
+    );
+    client.close().await;
+
+    let release = worker
+        .release_claim(space, thread, request, Generation(2))
+        .await
+        .unwrap();
+    w.client.wait_accepted(release, WAIT).await.unwrap();
+    let decline = worker.sent_ref(release).await.unwrap();
+    let check = async |endpoint: &rtk_sdk::Endpoint| {
+        let state = endpoint
+            .request_snapshot(space, request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.state, RequestState::OperationallyClosed);
+        assert_eq!(state.last_generation, Generation(2));
+        assert_eq!(state.outcome, Some(Outcome::NoWillingExecutor));
+        assert!(!state.accepted && state.result.is_none() && state.claim.is_none());
+        assert_eq!(
+            endpoint.body(progress).await.unwrap_err().outcome(),
+            Outcome::TargetBurned
+        );
+        assert!(endpoint.inbox_entry(progress).await.unwrap().is_none());
+    };
+    check(worker).await;
+    // The broker's retained log must lose the ciphertext and gain a proof bound to
+    // the final signed decline, while the requester still has no session.
+    eventually(worker, || async {
+        let log = w
+            .primary
+            .read_space_from(space, progress.seq, 128)
+            .await
+            .unwrap();
+        if log
+            .iter()
+            .any(|row| row.seq == progress.seq || row.seq == decline.seq)
+        {
+            return false;
+        }
+        log.iter().any(|row| {
+            let LogRecord::Notice(record) = LogRecord::decode(&row.ciphertext).unwrap() else {
+                return false;
+            };
+            let Some((proof, _)) = record.burn_proof.as_deref() else {
+                return false;
+            };
+            proof.statement.seq == progress.seq
+                && matches!(
+                    &proof.statement.burn_authorization,
+                    BurnAuthorization::RequestClose { transitions, .. }
+                        if transitions.as_slice() == [decline.header_digest]
+                )
+        })
+    })
+    .await;
+    let log = w
+        .primary
+        .read_space_from(space, progress.seq, 128)
+        .await
+        .unwrap();
+    let through = log.last().unwrap().seq;
+    assert!(through > decline.seq);
+    let client = world::connect(&w, &bob);
+    client.connected(WAIT).await.unwrap();
+    for endpoint in [worker, &first.endpoint, &bob.endpoint] {
+        eventually(endpoint, || async {
+            endpoint.space_info(space).await.unwrap().cursor >= through
+        })
+        .await;
+        assert_eq!(
+            endpoint.space_info(space).await.unwrap().state,
+            rtk_sdk::SpaceState::Active
+        );
+        check(endpoint).await;
+    }
+    first_client.close().await;
+    client.close().await;
+    world::shutdown(w).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dispatch_consent_refusal_is_not_a_fenced_decline() {
+    let w = world::world().await;
+    let space = world::bare_space(&w).await;
+    let (bob, client) = world::second_member(&w, space, 4202).await;
+    common::confirm_growth(&w.alice, space).await;
+    let deny = ConsentRule::new(
+        ConsentSubject::Principal(bob.principal),
+        ConsentAction::Dispatch,
+        ConsentDecision::Deny,
+        None,
+        ConsentScope::Global,
+        None,
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    w.alice
+        .narrow_consent(
+            &w.pki,
+            vec![deny],
+            &[
+                ConsentAction::Contact,
+                ConsentAction::Admission,
+                ConsentAction::Wake,
+            ],
+        )
+        .await;
+    let request = submit(&bob, &client, space, &[w.alice.principal]).await;
+    eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .request_snapshot(space, request)
+            .await
+            .unwrap()
+            .unwrap()
+            .outcome
+            == Some(Outcome::DeclinedByExecutor)
+    })
+    .await;
+    let state = bob
+        .endpoint
+        .request_snapshot(space, request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.state, RequestState::Submitted);
+    assert_eq!(state.last_generation, Generation(0));
+    assert!(state.claim.is_none() && state.result.is_none());
+    assert!(
+        w.alice
+            .endpoint
+            .inbox_entry(state.message)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    client.close().await;
+    world::shutdown(w).await;
+}
+
+/// §5.1, §6.9, §10.4. The requester's first copy of the claim and its
+/// renewal is a pair of headers. Only the broker can account for the bodies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bundled_result_waits_for_erased_claim_proofs_and_survives_replay_once() {
+    use rtk_proto::{BundleItem, Payload, ResultStatus, UnverifiedBundle};
+    use rtk_sdk::{HistoryStatus, InboxState};
+
+    let w = world::world().await;
+    let space = world::bare_space(&w).await;
+    let (bob, client) = world::second_member(&w, space, 4203).await;
+    common::confirm_growth(&w.alice, space).await;
+    let worker = &w.alice.endpoint;
+    let reader = &bob.endpoint;
+    let thread = worker.space_info(space).await.unwrap().main_thread;
+    let request = submit(&bob, &client, space, &[w.alice.principal]).await;
+    eventually(worker, || async {
+        worker
+            .request_snapshot(space, request)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    client.close().await;
+    let before = reader.space_info(space).await.unwrap().cursor;
+    let take = worker
+        .claim(space, thread, request, Generation(1))
+        .await
+        .unwrap();
+    w.client.wait_accepted(take, WAIT).await.unwrap();
+    let claim = worker.sent_ref(take).await.unwrap();
+    let note = worker
+        .progress_for_request(space, request, "private work in progress".into())
+        .await
+        .unwrap();
+    w.client.wait_accepted(note, WAIT).await.unwrap();
+    let progress = worker.sent_ref(note).await.unwrap();
+    let done = worker
+        .send_result(
+            space,
+            thread,
+            request,
+            ResultStatus::Completed,
+            b"finished".to_vec(),
+        )
+        .await
+        .unwrap();
+    w.client.wait_accepted(done, WAIT).await.unwrap();
+    let result = worker.sent_ref(done).await.unwrap();
+
+    // Check the real log has replaced both bodies before handing the file over.
+    eventually(worker, || async {
+        let rows = w
+            .primary
+            .read_space_from(space, claim.seq, 128)
+            .await
+            .unwrap();
+        [claim, progress].iter().all(|target| {
+            !rows.iter().any(|row| row.seq == target.seq)
+                && rows.iter().any(|row| {
+                    let LogRecord::Notice(notice) = LogRecord::decode(&row.ciphertext).unwrap()
+                    else {
+                        return false;
+                    };
+                    notice
+                        .burn_proof
+                        .as_deref()
+                        .is_some_and(|(proof, _)| proof.statement.message_ref().unwrap() == *target)
+                })
+        })
+    })
+    .await;
+    let files = worker
+        .export_bundle_with_options(
+            space,
+            before,
+            rtk_proto::MAX_BUNDLE_LEN,
+            rtk_proto::MAX_BUNDLE_ITEMS,
+            false,
+        )
+        .await
+        .unwrap();
+    let [file] = files.as_slice() else {
+        panic!("one small bundle")
+    };
+    let verified = UnverifiedBundle::decode(file)
+        .unwrap()
+        .verify(&worker.device_key())
+        .unwrap();
+    for target in [claim, progress, result] {
+        let delivery = verified
+            .items()
+            .iter()
+            .find_map(|item| match item {
+                BundleItem::Sequenced(d) if d.annotation.statement.message_ref() == target => {
+                    Some(d)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(delivery.mls.is_empty(), target != result);
+    }
+
+    let imported = reader.import_bundle(file.clone()).await.unwrap();
+    assert!(
+        imported
+            .items
+            .iter()
+            .any(|i| i.outcome == Some(Outcome::DependencyMissing))
+    );
+    let pending = reader
+        .request_snapshot(space, request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(pending.claim.is_none() && pending.result.is_none());
+    assert!(reader.space_info(space).await.unwrap().cursor < claim.seq);
+    assert!(reader.refusal(result).await.unwrap().is_none());
+    assert!(reader.body(progress).await.is_err());
+    assert!(reader.prepare_activation(16).await.unwrap().is_none());
+
+    let client = world::connect(&w, &bob);
+    client.connected(WAIT).await.unwrap();
+    eventually(reader, || async {
+        reader.request_result(space, request).await.unwrap() == Some(ResultStatus::Completed)
+            && reader
+                .body(progress)
+                .await
+                .is_err_and(|e| e.outcome() == Outcome::TargetBurned)
+    })
+    .await;
+    let check = async || {
+        let state = reader
+            .request_snapshot(space, request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.result, Some((ResultStatus::Completed, result)));
+        assert_eq!(state.last_generation, Generation(1));
+        let history = reader.history(space).await.unwrap();
+        let results: Vec<_> = history
+            .iter()
+            .filter(|row| row.kind == rtk_types::Kind::Result)
+            .collect();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].message, result);
+        assert_eq!(results[0].status, HistoryStatus::Validated);
+        let Payload::Result(body) = reader.body(result).await.unwrap().payload else {
+            panic!("result")
+        };
+        assert_eq!(body.output, b"finished");
+        assert_eq!(
+            reader.inbox_entry(result).await.unwrap().unwrap().state,
+            InboxState::InboxOnly
+        );
+        for erased in [claim, progress] {
+            assert_eq!(
+                reader.body(erased).await.unwrap_err().outcome(),
+                Outcome::TargetBurned
+            );
+            assert!(reader.inbox_entry(erased).await.unwrap().is_none());
+        }
+        assert!(reader.prepare_activation(16).await.unwrap().is_none());
+        assert!(reader.take_wakes(16).await.unwrap().is_empty());
+    };
+    check().await;
+    let replay = reader.import_bundle(file.clone()).await.unwrap();
+    assert_eq!(replay.items, imported.items);
+    check().await;
+    client.close().await;
+    world::shutdown(w).await;
+}

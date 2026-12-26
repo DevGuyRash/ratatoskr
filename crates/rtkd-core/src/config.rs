@@ -351,7 +351,7 @@ pub struct CallConfig {
     /// The file with the access to a forwarder that somebody else runs, as its operator's
     /// `rtk-forwarder grant` printed it. Calls started here are forwarded there, and not by a
     /// process of this daemon at `bind_ip`.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forwarder_access: Option<PathBuf>,
 }
 impl CallConfig {
@@ -1060,6 +1060,26 @@ impl ConfigStore {
                 .collect::<String>()
         )
     }
+    fn running_hash() -> Result<[u8; 32]> {
+        use std::io::Read;
+        #[cfg(target_os = "linux")]
+        let executable = PathBuf::from("/proc/self/exe");
+        #[cfg(not(target_os = "linux"))]
+        let executable = std::env::current_exe()?;
+        let file = std::fs::File::open(executable)?;
+        if file.metadata()?.len() > 512 * 1024 * 1024 {
+            return Err(Error::malformed("running executable size"));
+        }
+        let mut bytes = Vec::new();
+        file.take(512 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > 512 * 1024 * 1024 {
+            return Err(Error::malformed("running executable size"));
+        }
+        Ok(rtk_crypto::sha256(&bytes))
+    }
+
+    /// Without a published artifact return only the running identity and obligations.
+    /// Empty status sets and no signature mean no evidence, including for implementation.
     pub async fn evidence(&self, state_dir: &Path) -> Result<rtk_labels::EvidenceManifest> {
         Ok(self.evidence_for(state_dir, Vec::new()).await?.manifest)
     }
@@ -1069,56 +1089,66 @@ impl ConfigStore {
         state_dir: &Path,
         engines: Vec<(&'static str, rtk_wasm::Runtime)>,
     ) -> Result<rtk_api::dto::EvidenceResult> {
+        let verified = self.verified_evidence(state_dir).await?;
+        let manifest = match &verified {
+            Some(verified) => verified.manifest().clone(),
+            None => self.missing_evidence().await?,
+        };
+        let extension_runtimes = engines
+            .into_iter()
+            .map(|(capability, engine)| {
+                let runtime = engine.name();
+                let label = rtk_labels::evidence::results::extension_runtime_label(
+                    verified.as_ref(),
+                    runtime,
+                );
+                rtk_api::dto::ExtensionRuntimeEvidence {
+                    capability: capability.into(),
+                    runtime: runtime.into(),
+                    evidence: label.into(),
+                }
+            })
+            .collect();
+        Ok(rtk_api::dto::EvidenceResult {
+            manifest,
+            extension_runtimes,
+        })
+    }
+
+    async fn missing_evidence(&self) -> Result<rtk_labels::EvidenceManifest> {
+        let build = self
+            .pool
+            .submit(Self::running_hash)
+            .map_err(|e| Error::refused(rtk_types::HasOutcome::outcome(&e), "evidence queue"))?
+            .await
+            .map_err(|e| Error::refused(rtk_types::HasOutcome::outcome(&e), "evidence worker"))??;
+        let mut missing = rtk_labels::EvidenceManifest::new(build, self.evidence_configuration());
+        for evidence in missing.capabilities.values_mut() {
+            evidence.statuses.clear();
+        }
+        Ok(missing)
+    }
+
+    /// Only an installer-pinned signature over this executable and active configuration
+    /// can supply evidence for local guarantees. Never trust a key from the artifact.
+    pub(crate) async fn verified_evidence(
+        &self,
+        state_dir: &Path,
+    ) -> Result<Option<rtk_labels::VerifiedManifest>> {
         let active = self.active.clone();
         let configuration = self.evidence_configuration();
         let pool = self.pool.clone();
         let artifact = state_dir.join("evidence-manifest.json");
         pool.submit(move || {
             use std::io::Read;
-            let project = |manifest, verified: Option<&rtk_labels::evidence::VerifiedManifest>| {
-                let extension_runtimes = engines
-                    .iter()
-                    .map(|(capability, engine)| {
-                        let runtime = engine.name();
-                        let label = rtk_labels::evidence::results::extension_runtime_label(
-                            verified, runtime,
-                        );
-                        rtk_api::dto::ExtensionRuntimeEvidence {
-                            capability: (*capability).into(),
-                            runtime: runtime.into(),
-                            evidence: label.into(),
-                        }
-                    })
-                    .collect();
-                rtk_api::dto::EvidenceResult {
-                    manifest,
-                    extension_runtimes,
-                }
-            };
-            #[cfg(target_os = "linux")]
-            let executable = PathBuf::from("/proc/self/exe");
-            #[cfg(not(target_os = "linux"))]
-            let executable = std::env::current_exe()?;
-            let file = std::fs::File::open(executable)?;
-            if file.metadata()?.len() > 512 * 1024 * 1024 {
-                return Err(Error::malformed("running executable size"));
-            }
-            let mut bytes = Vec::new();
-            file.take(512 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
-            if bytes.len() > 512 * 1024 * 1024 {
-                return Err(Error::malformed("running executable size"));
-            }
-            let build = rtk_crypto::sha256(&bytes);
             let file = match std::fs::File::open(artifact) {
                 Ok(file) => file,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(project(
-                        rtk_labels::EvidenceManifest::new(build, configuration),
-                        None,
-                    ));
+                    return Ok(None);
                 }
                 Err(e) => return Err(e.into()),
             };
+            let build = Self::running_hash()?;
             let mut bytes = Vec::new();
             file.take(rtk_api::dto::MAX_JSON_BYTES as u64 + 1)
                 .read_to_end(&mut bytes)?;
@@ -1150,7 +1180,7 @@ impl ConfigStore {
                         "evidence release signer",
                     )
                 })?;
-            Ok(project(published.manifest, Some(&verified)))
+            Ok(Some(verified))
         })
         .map_err(|e| Error::refused(rtk_types::HasOutcome::outcome(&e), "evidence queue"))?
         .await

@@ -145,7 +145,7 @@ fn export(
     include_outbox: bool,
 ) -> Result<Vec<Vec<u8>>> {
     let stamp = stamp(ctx, space)?;
-    let mut items = Vec::new();
+    let mut items = crate::contact::bundled_welcomes(ctx, space, after)?;
     let held: Vec<(Vec<u8>, receive::MessageRecord)> =
         ctx.tx.scan(kind::MESSAGE, space.as_bytes())?;
     for (_, message) in held {
@@ -154,7 +154,8 @@ fn export(
         }
         // Refused items travel too (the importer validates every item itself). A burned
         // message, or one this endpoint held only as a header, travels as its authenticated
-        // header alone: no content, but the importer's cursor and sender chains move past it.
+        // header alone. The receiver waits for server evidence before advancing past
+        // an addressed claim transition that has no body (§5.1, §6.9).
         // A trigger that elapsed burns the copy here first: an export is a content boundary.
         let has_content = message.has_content();
         let burned_now = has_content
@@ -281,8 +282,31 @@ fn apply_item(
     bundle_space: SpaceId,
     welcomes: &[crate::Welcome],
 ) -> Result<Option<Outcome>> {
-    let deliver = match item {
+    let mut deliver = match item {
         BundleItem::Sequenced(deliver) => deliver.clone(),
+        BundleItem::SealedWelcome {
+            introduction,
+            invitee,
+            sealed,
+        } => {
+            if *invitee != ctx.inner.device {
+                return Ok(Some(Outcome::NotVisible));
+            }
+            if freshness == Some(&Outcome::BundleStale) {
+                return Ok(Some(Outcome::BundleStale));
+            }
+            // The surrounding transaction also records refusals. Never commit
+            // partial card or group changes alongside such a refusal.
+            ctx.tx.raw().execute_batch("SAVEPOINT bundle_welcome")?;
+            let result =
+                crate::contact::take_bundled_welcome(ctx, bundle_space, *introduction, sealed);
+            if result.is_err() {
+                ctx.tx.raw().execute_batch("ROLLBACK TO bundle_welcome")?;
+            }
+            ctx.tx.raw().execute_batch("RELEASE bundle_welcome")?;
+            result?;
+            return Ok(None);
+        }
         BundleItem::Welcome {
             space,
             invitee,
@@ -318,15 +342,22 @@ fn apply_item(
         BundleItem::SignedOutbound(_) => return Ok(Some(Outcome::CapabilityAbsent)),
     };
     let annotation = crate::sequencer::verify_item(ctx, &deliver.annotation)?.clone();
+    if annotation.space != bundle_space {
+        return Err(Outcome::TargetMismatch.into());
+    }
     let message = annotation.message_ref();
     let Some(record) = space::find(ctx.tx, annotation.space)? else {
         return Ok(Some(Outcome::NotAdmitted));
     };
-    // The ceiling C from the sequencer's timestamp, before anything is shown (§5.1).
-    if let Some(ceiling) = record.policy.retention_ceiling
-        && annotation.delivered_at.saturating_add(ceiling) <= ctx.now
-    {
-        return Ok(Some(Outcome::ExpiredUndelivered));
+    // Discard expired content unread, but take its authenticated header in order.
+    // An MLS commit is a control, required to reach the next epoch.
+    let expired = deliver.header.statement.op_class != rtk_types::OpClass::Membership
+        && record
+            .policy
+            .retention_ceiling
+            .is_some_and(|ceiling| annotation.delivered_at.saturating_add(ceiling) <= ctx.now);
+    if expired {
+        deliver.mls.clear();
     }
     // Applied in sequence order like any delivery; an item past a gap waits for it.
     match receive::take(
@@ -334,13 +365,18 @@ fn apply_item(
         receive::Sequenced::Delivery {
             deliver: Box::new(deliver),
             freshness: freshness.cloned(),
+            bundled: true,
         },
     )? {
         receive::Taken::Applied(reports) => Ok(reports
             .into_iter()
             .find(|report| report.message == message)
             .and_then(|report| report.denial)
-            .map(|denial| denial.outcome)),
+            .map(|denial| denial.outcome)
+            .or_else(|| expired.then_some(Outcome::ExpiredUndelivered))),
+        receive::Taken::Held | receive::Taken::Already if expired => {
+            Ok(Some(Outcome::ExpiredUndelivered))
+        }
         receive::Taken::Held => Ok(Some(Outcome::DependencyMissing)),
         // Already held, or before this device joined.
         receive::Taken::Already => Ok(None),
@@ -448,6 +484,27 @@ impl Endpoint {
                 .run_changed(move |ctx| {
                     let key = progress_key(&id, index);
                     if let Some(progress) = ctx.tx.get::<Progress>(kind::IMPORT_PROGRESS, &key)? {
+                        // Older imports marked expired items complete without taking
+                        // their header. Repair a missing position on replay, even if
+                        // the clock or policy has since changed.
+                        if progress.outcome == Some(Outcome::ExpiredUndelivered)
+                            && let BundleItem::Sequenced(mut deliver) = item
+                            && deliver.annotation.statement.space == bundle_space
+                            && let Some(record) = space::find(ctx.tx, bundle_space)?
+                            && deliver.annotation.statement.seq > record.cursor
+                        {
+                            if deliver.header.statement.op_class != rtk_types::OpClass::Membership {
+                                deliver.mls.clear();
+                            }
+                            receive::take(
+                                ctx,
+                                receive::Sequenced::Delivery {
+                                    deliver: Box::new(deliver),
+                                    freshness,
+                                    bundled: true,
+                                },
+                            )?;
+                        }
                         return Ok(progress.outcome);
                     }
                     let outcome = match apply_item(
@@ -463,12 +520,15 @@ impl Endpoint {
                         Err(error) if receive::item_error(&error) => Some(error.outcome()),
                         Err(error) => return Err(error),
                     };
-                    if matches!(item, BundleItem::Welcome { .. } | BundleItem::Secret(_))
-                        && matches!(
-                            outcome,
-                            Some(Outcome::PolicyInputStale | Outcome::OfflineStale)
-                        )
-                    {
+                    if matches!(
+                        item,
+                        BundleItem::Welcome { .. }
+                            | BundleItem::SealedWelcome { .. }
+                            | BundleItem::Secret(_)
+                    ) && matches!(
+                        outcome,
+                        Some(Outcome::PolicyInputStale | Outcome::OfflineStale)
+                    ) {
                         return Ok(outcome);
                     }
                     ctx.tx.put(
@@ -502,7 +562,7 @@ impl Endpoint {
             let mut released = 0;
             for (_, mut entry) in entries {
                 if entry.state == InboxState::Held(Outcome::OfflineStale) {
-                    entry.state = InboxState::Pending;
+                    entry.state = InboxState::InboxOnly;
                     dispatch::store_entry(ctx.tx, &entry)?;
                     released += 1;
                 }

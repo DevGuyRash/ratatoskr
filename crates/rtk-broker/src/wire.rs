@@ -1378,6 +1378,9 @@ pub enum PingHookAction {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PingHookStatus {
+    /// Last sink acceptance, retained with the ping cursor (§9.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_delivery: Option<Signed<Receipt>>,
     pub registration: rtk_types::RegistrationId,
     pub sink_url: String,
     pub generation: rtk_types::Generation,
@@ -2299,6 +2302,10 @@ impl<'de> Deserialize<'de> for NoticeRecord {
 }
 
 impl LogRecord {
+    pub(crate) fn wake_denied(&self) -> bool {
+        matches!(self, Self::Message(message) if matches!(message.wake, Some(rtk_types::Outcome::WakeDenied { .. })))
+    }
+
     /// The record's encoding as stored in the space log.
     pub fn encode(&self) -> BrokerResult<Vec<u8>> {
         Ok(rtk_codec::to_vec(self)?)

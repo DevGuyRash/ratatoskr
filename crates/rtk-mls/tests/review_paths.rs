@@ -280,7 +280,8 @@ fn creating_a_group_requires_the_selected_suite_in_the_signed_registry() {
 }
 #[test]
 fn bridged_pair_lock_accepts_only_the_recorded_parties_in_real_groups() {
-    let w = World::new();
+    let mut w = World::new();
+    let required: CapabilityId = "space.bridged-pair".parse().unwrap();
     let mut bridge = w.device_for(
         1,
         PrincipalId::from_bytes([1; 16]),
@@ -293,6 +294,7 @@ fn bridged_pair_lock_accepts_only_the_recorded_parties_in_real_groups() {
         &w,
         space(),
         GroupPolicy {
+            required: [required.clone()].into(),
             membership: MembershipLock::BridgedPair {
                 bridge: bridge.certificate.principal,
                 platform: "matrix".into(),
@@ -303,6 +305,31 @@ fn bridged_pair_lock_accepts_only_the_recorded_parties_in_real_groups() {
             ..Default::default()
         },
     );
+    // An otherwise eligible party whose signed leaf lacks the mechanism cannot join.
+    assert!(w.supported.remove(&required));
+    let kp = linked.key_package(&w);
+    w.supported.insert(required.clone());
+    let consent = linked.consent(&w, &kp, space(), bridge.certificate.principal);
+    let header = bridge.header(space());
+    {
+        let tx = bridge.store.transaction();
+        let p = Provider::new(&w.crypto, &mut bridge.rng, &tx);
+        let error = group
+            .add_member(
+                &p,
+                &bridge.signer,
+                &header,
+                &consent,
+                &w.validation(),
+                |_| Ok(()),
+            )
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.outcome(),
+            Outcome::UnsupportedRequirement { id: required }
+        );
+    }
     invite(&w, group, &mut bridge, &mut linked);
     let (commit, header, consent) = invite(&w, group, &mut bridge, &mut counterpart);
     linked.process_commit(&w, group, &commit, &header, &[consent]);

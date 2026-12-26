@@ -4,6 +4,22 @@ use rtk_types::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+// The signed encoding omits webhooks_allowed when true for compatibility.
+// Show its value on the editable JSON surface without changing signed bytes.
+pub(super) fn visible_policy<S: serde::Serializer>(
+    policy: &Option<rtk_policy::TemplatePolicy>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if serializer.is_human_readable()
+        && let Some(policy) = policy
+    {
+        let mut value = serde_json::to_value(policy).map_err(serde::ser::Error::custom)?;
+        value["webhooks_allowed"] = policy.webhooks_allowed.into();
+        return value.serialize(serializer);
+    }
+    policy.serialize(serializer)
+}
+
 /// Create a space from a capability-identified template; policy is evaluated by the daemon.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -20,6 +36,7 @@ pub struct SpaceCreateRequest {
     #[schemars(with = "Option<Via<RetentionClass>>")]
     pub retention: Option<RetentionClass>,
     /// Full edited template policy; evaluated together with the explicit constraints above.
+    #[serde(serialize_with = "super::messaging::visible_policy")]
     #[schemars(with = "Option<Via<rtk_policy::TemplatePolicy>>")]
     pub policy: Option<rtk_policy::TemplatePolicy>,
     #[serde(default)]
@@ -52,6 +69,11 @@ pub enum VerifiedWithinPolicy {
 /// Current visible space and its earned label.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SpaceView {
+    /// Full applied template policy (§6.15). Older daemons omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(serialize_with = "super::messaging::visible_policy")]
+    #[schemars(with = "Option<Via<rtk_policy::TemplatePolicy>>")]
+    pub template_policy: Option<rtk_policy::TemplatePolicy>,
     /// Current claim followed by declared destinations, immutable history and exported objects.
     #[serde(default)]
     pub label_text: String,
@@ -258,6 +280,8 @@ pub struct RegisterWriters {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadCreateRequest {
+    /// Replace the space default for this thread. An empty trigger list turns it off.
+    pub default_burn: Option<BurnChoice>,
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
     pub title: String,
@@ -560,6 +584,10 @@ pub enum BrokerQuietHours {
 /// Sequenced message and the separately reported wake result.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SendResult {
+    /// Keep this key with the original arguments for message.send retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<RequestId>>")]
+    pub idempotency_key: Option<RequestId>,
     #[schemars(with = "Via<MessageRef>")]
     pub message: MessageRef,
     #[schemars(with = "Via<WakeLevel>")]
@@ -753,6 +781,17 @@ pub struct ClaimRequest {
     pub lease: DurationMs,
 }
 
+/// The last observed device fence for work that is still open.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ClaimView {
+    #[schemars(with = "Via<DeviceId>")]
+    pub device: DeviceId,
+    #[schemars(with = "Via<Generation>")]
+    pub generation: Generation,
+    #[schemars(with = "Via<Timestamp>")]
+    pub expires: Timestamp,
+}
+
 /// One valid claim generation, with an explicit lease expiry.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ClaimResult {
@@ -770,6 +809,10 @@ pub struct ClaimResult {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ResultRequest {
+    /// Optional conversational target, independent of the request being completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<MessageRef>>")]
+    pub reply_to: Option<MessageRef>,
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
     #[schemars(with = "Via<Generation>")]
@@ -937,6 +980,8 @@ pub struct AndonsInForce {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct InterruptRequest {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub target: PrincipalId,
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
     #[schemars(with = "Via<rtk_proto::InterruptPayload>")]

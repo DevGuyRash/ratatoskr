@@ -114,7 +114,9 @@ impl SpaceKind {
                         linked_principal,
                         counterpart,
                     },
-                    BTreeSet::new(),
+                    BTreeSet::from([rtk_types::capabilities::SPACE_BRIDGED_PAIR
+                        .parse()
+                        .map_err(|_| SdkError::Invalid("capability id"))?]),
                     principals,
                 )
             }
@@ -1474,6 +1476,8 @@ pub struct SpaceInfo {
     pub kind: SpaceKind,
     /// Its template.
     pub template: SpaceTemplate,
+    /// Effective template policy after edits and group history selection (§6.15).
+    pub template_policy: TemplatePolicy,
     /// Its label.
     pub label: ConfidentialityLabel,
     /// Discoverability (Private by default).
@@ -1524,6 +1528,8 @@ pub struct SpaceInfo {
 /// A thread's sealed title, announced to members inside the group.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ThreadAnnouncement {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_burn: Option<HeaderBurnClass>,
     pub thread: ThreadId,
     pub title: String,
 }
@@ -1956,6 +1962,7 @@ impl Endpoint {
             let record = load(ctx.tx, space)?;
             let thread = ThreadId::from_bytes(ctx.random());
             let announcement = ThreadAnnouncement {
+                default_burn: None,
                 thread,
                 title: title.clone(),
             };
@@ -2598,9 +2605,24 @@ pub(crate) fn plan_space(
     kind: SpaceKind,
     auditor: Option<PrincipalId>,
 ) -> Result<ProposedSpace> {
+    plan_edited_space(ctx, template, kind, auditor, None)
+}
+
+/// Verify the unedited document. All creator constraints and derived policy
+/// (including auditor, member rights and retention) then use the chosen values.
+pub(crate) fn plan_edited_space(
+    ctx: &mut Ctx<'_>,
+    mut template: TemplateDocument,
+    kind: SpaceKind,
+    auditor: Option<PrincipalId>,
+    edited: Option<TemplatePolicy>,
+) -> Result<ProposedSpace> {
     let identity = ctx.identity()?;
     let me = identity.certificate.statement.principal;
     verify_template(ctx, &template)?;
+    if let Some(policy) = edited {
+        template.policy = policy;
+    }
     if template.policy.agents_only
         && identity.credential.statement.kind != rtk_proto::PrincipalKind::Agent
     {
@@ -2665,6 +2687,8 @@ pub(crate) fn materialize(ctx: &mut Ctx<'_>, planned: ProposedSpace) -> Result<S
     // A space never requires a mechanism withdrawn here, whether its creator named the
     // requirement or the space's kind implies it (§23.4).
     crate::withdrawal::require_mandatory(ctx.tx)?;
+    // The proposal may have been stored before the withdrawal.
+    crate::withdrawal::require_named(ctx.tx, planned.policy.template.id())?;
     crate::withdrawal::require_usable(ctx.tx, &planned.group.required)?;
     let identity = ctx.identity()?;
     let keys = ctx.inner.keys();
@@ -2708,6 +2732,7 @@ pub(crate) fn materialize(ctx: &mut Ctx<'_>, planned: ProposedSpace) -> Result<S
 }
 
 pub(crate) fn verify_template(ctx: &Ctx<'_>, template: &TemplateDocument) -> Result<()> {
+    crate::withdrawal::require_named(ctx.tx, template.template.id())?;
     match template.publisher {
         TemplatePublisher::Release => {
             let verified = ctx
@@ -2722,8 +2747,7 @@ pub(crate) fn verify_template(ctx: &Ctx<'_>, template: &TemplateDocument) -> Res
                 Err(SdkError::Outcome(Outcome::SignatureInvalid))
             }
         }
-        // An org's own templates need its controller key pinned and `template:apply`.
-        TemplatePublisher::Org(_) => Err(SdkError::Outcome(Outcome::PolicyDenied)),
+        TemplatePublisher::Org(_) => Err(SdkError::OrganizationTemplateUnavailable),
     }
 }
 
@@ -2799,6 +2823,7 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
         space,
         kind: record.policy.kind,
         template: record.policy.template,
+        template_policy: record.policy.policy.clone(),
         label: shown_label,
         discoverability: record.policy.policy.discoverability,
         confidentiality: record.policy.policy.confidentiality,

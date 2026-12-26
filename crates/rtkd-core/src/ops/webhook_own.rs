@@ -145,6 +145,12 @@ pub(super) async fn fill(
         {
             let client = runtime.sequencer().await?;
             let status = ping(&client, entry.view.space, PingHookAction::Inspect(id)).await?;
+            entry.view.last_ping_delivery = status
+                .last_delivery
+                .as_ref()
+                .map(rtk_api::dto::Rce::new)
+                .transpose()
+                .map_err(domain)?;
             described(&mut entry.view, status);
         }
         None => {}
@@ -578,7 +584,10 @@ async fn register_egress(
             operation,
             Outcome::CeremonyRequired,
             Some(proposal),
-            Some(rtk_webhooks::registration::RETENTION_NOTICE),
+            Some(&format!(
+                "{} A different human with approval:sign must inspect rtk approval list and confirm on their own device. Repeat rtk webhook register with approval set to this proposal ID.",
+                rtk_webhooks::registration::RETENTION_NOTICE
+            )),
         );
     };
     let id = proposed(context, proposal)?;

@@ -78,20 +78,7 @@ pub(super) async fn dispatch(
                     compose.attachments.push(prepared.map_err(domain)?);
                 }
             }
-            compose.mentions = input.mentions;
-            compose
-                .mentions
-                .extend(input.role_mentions.into_iter().map(|mention| {
-                    rtk_proto::Mention {
-                        target: rtk_proto::MentionTarget::Role {
-                            role: mention.role,
-                            // Zero asks the endpoint for the epoch in force when it queues this.
-                            membership_epoch: 0,
-                        },
-                        start: mention.start,
-                        end: mention.end,
-                    }
-                }));
+            compose.mentions = mentions(input.mentions, input.role_mentions);
             compose.refs = input
                 .refs
                 .into_iter()
@@ -164,6 +151,7 @@ pub(super) async fn dispatch(
                         return crate::api::completed(
                             operation,
                             rtk_api::dto::SendResult {
+                                idempotency_key: Some(input.idempotency_key),
                                 message,
                                 requested: input.wake,
                                 granted,
@@ -357,7 +345,37 @@ pub(super) async fn dispatch(
             }
             crate::api::completed(operation, super::thread::page(items, &page)?)
         }
-        (OperationId::ApprovalPropose, Request::ApprovalPropose(input)) => {
+        (OperationId::ApprovalStatus, Request::ApprovalStatus(input)) => crate::api::completed(
+            operation,
+            endpoint
+                .endpoint()
+                .approval_status(input)
+                .await
+                .map_err(domain)?,
+        ),
+        (OperationId::ApprovalAsk, Request::ApprovalAsk(input)) => {
+            queued(
+                operation,
+                endpoint.endpoint().ask_approval(input).await,
+                &context,
+            )
+            .await
+        }
+        (OperationId::ApprovalDecide, Request::ApprovalDecide(input)) => {
+            queued(
+                operation,
+                endpoint.endpoint().decide_approval(input).await,
+                &context,
+            )
+            .await
+        }
+        (OperationId::ApprovalPropose, Request::ApprovalPropose(input))
+        | (OperationId::ApprovalReject, Request::ApprovalReject(input)) => {
+            let decision = if operation == OperationId::ApprovalReject {
+                rtk_proto::ApprovalDecision::Reject
+            } else {
+                rtk_proto::ApprovalDecision::Approve
+            };
             // The request's typed arguments decide what the human is shown; the ask itself may
             // have been written by anyone in the space.
             let ask = endpoint
@@ -379,11 +397,7 @@ pub(super) async fn dispatch(
             }
             let expiry = rtk_env::Clock::now(&rtk_env::SystemClock)
                 .saturating_add(rtk_types::DurationMs::from_mins(10));
-            match endpoint
-                .endpoint()
-                .approve(ask, rtk_proto::ApprovalDecision::Approve, expiry)
-                .await
-            {
+            match endpoint.endpoint().approve(ask, decision, expiry).await {
                 Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => {
                     let held = endpoint
                         .endpoint()
@@ -399,7 +413,6 @@ pub(super) async fn dispatch(
                     )
                 }
                 Err(error) => Err(domain(error)),
-                // An operation no human must decide is approved by asking for it.
                 Ok(_) => Err(Error::refused(
                     Outcome::PolicyDenied,
                     "this request needs no human decision",
@@ -598,6 +611,7 @@ async fn reshare(
             Err(error) => return Err(domain(error)),
         }
         results.push(rtk_api::dto::SendResult {
+            idempotency_key: None,
             message: endpoint.endpoint().sent_ref(id).await.map_err(domain)?,
             requested: rtk_types::WakeLevel::None,
             granted: rtk_types::WakeLevel::None,
@@ -729,6 +743,7 @@ async fn cross_post_endpoint(
             crate::api::completed(
                 operation,
                 vec![rtk_api::dto::SendResult {
+                    idempotency_key: None,
                     message,
                     requested: rtk_types::WakeLevel::None,
                     granted: rtk_types::WakeLevel::None,
@@ -875,7 +890,7 @@ pub(super) async fn queued_changes(
             None,
             Some(SPACE_IS_PUBLIC),
         ),
-        Err(rtk_sdk::SdkError::Wake(error @ rtk_wake::WakeError::ReplyDepthLimit)) => {
+        Err(error @ rtk_sdk::SdkError::ReplyStopped(_)) => {
             crate::api::reported(operation, error.outcome(), None, Some(REPLIES_STOPPED))
         }
         Err(error) => Err(domain(error)),
@@ -887,7 +902,7 @@ const SPACE_IS_PUBLIC: &str = "PRD §6.2: this space is public now. Anyone can s
 
 /// What an agent is told when its automatic replies stop (§6.7 rule 6).
 pub(super) const REPLIES_STOPPED: &str = "PRD §6.7: automatic replies in this conversation have reached \
-    their limit, and so have edits of answered messages. Ask your controller; send what a person \
+    their limit, and so have edits of answered messages. Ask your controller to inspect reply_review in `rtk daemon status`. For a result, omit reply_to. Otherwise send what a person \
     asked for with `rtk send --directed`, or edit with `\"automatic\": false` in the `--args` of \
     `rtk message edit`";
 
@@ -1051,4 +1066,22 @@ async fn search(
             next_cursor: None,
         },
     )
+}
+
+pub(super) fn mentions(
+    mut mentions: Vec<rtk_proto::Mention>,
+    roles: Vec<rtk_api::dto::RoleMention>,
+) -> Vec<rtk_proto::Mention> {
+    mentions.extend(roles.into_iter().map(|mention| {
+        rtk_proto::Mention {
+            target: rtk_proto::MentionTarget::Role {
+                role: mention.role,
+                // Zero asks the endpoint for the epoch in force when it queues this.
+                membership_epoch: 0,
+            },
+            start: mention.start,
+            end: mention.end,
+        }
+    }));
+    mentions
 }

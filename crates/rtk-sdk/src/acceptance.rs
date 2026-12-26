@@ -13,6 +13,15 @@ use std::collections::BTreeSet;
 pub(crate) const CONTROL: &str = "rtk-sdk.acceptance";
 const ACCEPTED: &str = "request-acceptance";
 
+pub(crate) fn contract(
+    request_deadline: Timestamp,
+    independently_reproducible: bool,
+) -> rtk_retention::policy::AcceptanceContract {
+    let mut contract = rtk_retention::policy::AcceptanceContract::c1(request_deadline);
+    contract.independently_reproducible = independently_reproducible;
+    contract
+}
+
 pub(crate) fn check_creation(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -22,10 +31,42 @@ pub(crate) fn check_creation(
 ) -> Result<()> {
     let record = crate::space::load(ctx.tx, space)?;
     let envelope = crate::space_management::thread_envelope(ctx.tx, &record, thread)?;
-    let mut contract = rtk_retention::policy::AcceptanceContract::c1(request_deadline);
-    contract.independently_reproducible = independently_reproducible;
-    contract.check(&envelope, &record.policy.default_burn, ctx.now)?;
+    let contract = contract(request_deadline, independently_reproducible);
+    contract.check(
+        &envelope,
+        &crate::space_management::default_burn(ctx.tx, &record, thread)?,
+        ctx.now,
+    )?;
     Ok(())
+}
+
+// Preserve the exact cited version even when the ordinary locator UI would open an edit.
+fn cited_message(ctx: &Ctx<'_>, item: &AcceptanceEvidence) -> Result<Option<MessageRef>> {
+    match item {
+        AcceptanceEvidence::Message(target) | AcceptanceEvidence::TestOutput(target) => {
+            Ok(Some(*target))
+        }
+        AcceptanceEvidence::ArtifactHash(_) => Ok(None),
+        AcceptanceEvidence::Locator(locator) => {
+            let target = match crate::ops::open_locator(ctx, locator) {
+                Ok(target) => target,
+                Err(SdkError::Outcome(Outcome::NotVisible)) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            if target.seq.0 == 0
+                || target.kind == rtk_proto::LocatorKind::Space
+                || crate::space::find(ctx.tx, target.space)?
+                    .is_none_or(|record| record.state == crate::space::SpaceState::Removed)
+            {
+                return Ok(None);
+            }
+            Ok(Some(MessageRef {
+                space: target.space,
+                seq: target.seq,
+                header_digest: target.header_digest,
+            }))
+        }
+    }
 }
 
 pub(crate) fn check_evidence(
@@ -54,10 +95,11 @@ pub(crate) fn check_evidence(
         dispute_window: rtk_types::defaults::DISPUTE_WINDOW,
     };
     for item in evidence {
-        let target = match item {
-            AcceptanceEvidence::Message(target) | AcceptanceEvidence::TestOutput(target) => *target,
-            // These attest externally held artifacts, rather than a managed message copy.
-            AcceptanceEvidence::ArtifactHash(_) | AcceptanceEvidence::Locator(_) => continue,
+        let Some(target) = cited_message(ctx, item)? else {
+            if creating && matches!(item, AcceptanceEvidence::Locator(_)) {
+                return Err(Outcome::BurnConflictsAcceptanceContract.into());
+            }
+            continue;
         };
         let held = crate::receive::message(ctx.tx, target.space, target.seq)?
             .filter(|held| held.reference() == target)
@@ -241,13 +283,15 @@ pub(crate) fn evidence_in(ctx: &Ctx<'_>, message: MessageRef) -> Result<Vec<Stri
         .scan::<Accepted>(ACCEPTED, message.space.as_bytes())?
     {
         let statement = &accepted.signed.statement;
-        if statement.evidence.iter().any(|item| {
-            matches!(item, AcceptanceEvidence::Message(cited) | AcceptanceEvidence::TestOutput(cited) if *cited == message)
-        }) {
+        for item in &statement.evidence {
+            if cited_message(ctx, item)? != Some(message) {
+                continue;
+            }
             lines.push(format!(
                 "evidence that {} accepted the result of request {}",
                 statement.authority, statement.request
             ));
+            break;
         }
     }
     let held = crate::receive::held(ctx.tx, message)?;
@@ -313,33 +357,21 @@ impl Endpoint {
                 == RequestState::DisputeClosed;
             let mut evidence = Vec::new();
             for item in &signed.statement.evidence {
-                let target = match item {
-                    AcceptanceEvidence::Message(reference)
-                    | AcceptanceEvidence::TestOutput(reference) => Some(*reference),
-                    _ => None,
-                };
-                let burned = match target {
-                    Some(target) => {
-                        crate::facts::burn_notice(ctx.tx, target.space, target.seq)?
-                            .is_some_and(|n| n.header_digest == target.header_digest)
-                            || crate::receive::message(ctx.tx, target.space, target.seq)?
-                                .is_some_and(|m| {
-                                    m.reference() == target
-                                        && m.status == crate::receive::MessageStatus::Burned
-                                })
-                    }
-                    None => false,
+                let (available, burned) = match cited_message(ctx, item)? {
+                    Some(target) => match crate::dispatch::retention_gate(ctx, target)? {
+                        Ok(()) => (
+                            crate::receive::message(ctx.tx, target.space, target.seq)?
+                                .is_some_and(|m| m.has_content()),
+                            false,
+                        ),
+                        Err(Outcome::TargetBurned | Outcome::BurnedBeforeDelivery) => (false, true),
+                        Err(_) => (false, false),
+                    },
+                    None => (false, false),
                 };
                 evidence.push(EvidenceCitation {
                     evidence: item.clone(),
-                    available: match target {
-                        Some(target) => {
-                            !burned
-                                && crate::receive::message(ctx.tx, target.space, target.seq)?
-                                    .is_some_and(|m| m.reference() == target && m.has_content())
-                        }
-                        None => false,
-                    },
+                    available,
                     attestation: burned.then(|| {
                         rtk_retention::derivatives::burned_citation(
                             signed.statement.authority.to_string(),

@@ -1224,3 +1224,67 @@ fn configured_url_limits_can_be_tightened_or_raised_without_bypassing_canonical_
         .is_err()
     );
 }
+
+/// PRD §5. A single TLS connection carries keep-alive comments. A silent
+/// server hits the idle deadline, and a chatty one still hits the lifetime.
+#[tokio::test]
+async fn events_renew_only_the_idle_deadline() {
+    use std::time::Duration;
+    use tokio::time::{advance, pause, resume, timeout};
+
+    for active in [false, true] {
+        let ca = Ca::new();
+        let listener = listener().await;
+        let target = destination(&listener, "https", "/v1/events");
+        let net = network(&ca, &[target.origin().clone()], FakeDns::loopback());
+        let acceptor = TlsAcceptor::from(ca.server());
+        let limits = Limits::default().event_stream();
+        let (chunks, mut received) = tokio::sync::mpsc::channel(1);
+        let reader = tokio::spawn(async move {
+            let request = HttpRequest::new(http::Method::GET, target, Zeroizing::new(Vec::new()));
+            net.connect_https(request.destination.clone(), limits, SendProgress::default())
+                .await
+                .unwrap()
+                .receive_events(request, limits, chunks)
+                .await
+        });
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        read_http(&mut tls).await;
+        tls.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        // Keep real I/O outside paused time. A received chunk is the barrier
+        // proving that the previous heartbeat reached the HTTP reader.
+        let beats = if active { 15 } else { 1 };
+        for beat in 0..beats {
+            if beat != 0 {
+                pause();
+                advance(Duration::from_secs(20)).await;
+                resume();
+            }
+            let comment = b": keep-alive\n\n";
+            tls.write_all(comment).await.unwrap();
+            tls.flush().await.unwrap();
+            let mut bytes = Vec::new();
+            while bytes.len() < comment.len() {
+                bytes.extend(received.recv().await.unwrap());
+            }
+            assert_eq!(bytes.as_slice(), comment);
+        }
+        // 280 + 21 exceeds the lifetime despite the last heartbeat being
+        // recent. With no further data, 36 seconds exceeds just the idle cap.
+        pause();
+        advance(Duration::from_secs(if active { 21 } else { 36 })).await;
+        resume();
+        let error = timeout(Duration::from_secs(3), reader)
+            .await
+            .expect("event stream deadline")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Deadline);
+        assert_eq!(error.response_status, Some(200));
+    }
+}

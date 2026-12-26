@@ -746,6 +746,9 @@ impl DisclosureReport {
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct BoundReport {
+    /// Per readable space, whether the requested bound holds. None means unobserved.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub observations: BTreeMap<SpaceId, Option<bool>>,
     pub parameter: Option<Param>,
     pub guarantees: Vec<Result<rtk_labels::GuaranteeView, Outcome>>,
 }
@@ -757,6 +760,7 @@ impl BoundReport {
     ) -> Self {
         Self {
             parameter,
+            observations: BTreeMap::new(),
             guarantees: crate::preflight::evaluate_bounds(bounds, unmet),
         }
     }

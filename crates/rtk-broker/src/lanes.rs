@@ -244,3 +244,72 @@ impl Lanes {
         None
     }
 }
+
+/// A client receiving live answers on poll/events can leave a request with the
+/// same scheduler WSS uses. Only placement waits here, never a partner's reply.
+pub(crate) struct HttpLanes(
+    tokio::sync::mpsc::Sender<(Frame, tokio::sync::oneshot::Sender<Placed>)>,
+);
+
+impl HttpLanes {
+    pub(crate) fn start<P, J>(server: &Arc<Server<P, J>>, session: &Arc<Session>) -> Self
+    where
+        P: PrimaryStore + JournalApplier + Clone + 'static,
+        J: JournalStore + Clone + 'static,
+    {
+        let (tx, mut rx) =
+            tokio::sync::mpsc::channel::<(Frame, tokio::sync::oneshot::Sender<Placed>)>(1);
+        let (owner, session) = (server.clone(), session.clone());
+        server.shared.tracker.spawn(async move {
+            let live = session.outbox.lock().await.tx.clone();
+            let mut lanes = Lanes::default();
+            let lifetime = std::time::Duration::from_millis(
+                session
+                    .expires
+                    .saturating_since(owner.shared.now())
+                    .as_millis(),
+            );
+            let serve = async {
+                loop {
+                    tokio::select! {
+                        Some((frame, reply)) = rx.recv() => {
+                            if session.ended(owner.shared.now()).is_some() {return;}
+                            let _ = reply.send(lanes.place(&owner, &session, frame).await);
+                        }
+                        Some(answers) = lanes.answers(&owner, &session) => {
+                            let Ok(answers) = answers else {
+                                session.closer.close(rtk_types::Outcome::Failed);
+                                return;
+                            };
+                            for frame in answers {
+                                if live.try_send(crate::hub::Live::Frame(frame)).is_err() {
+                                    // An answer cannot be skipped. Resume from the durable cursor.
+                                    session.closer.close(rtk_types::Outcome::TargetUnavailable);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            tokio::select! {
+                () = serve => {}
+                () = tokio::time::sleep(lifetime) => {}
+                () = session.closer.closed() => {}
+                () = owner.shared.cancel.cancelled() => {}
+            }
+        });
+        Self(tx)
+    }
+
+    pub(crate) async fn place(&self, limits: &Limits, frame: Frame) -> Placed {
+        let corr = frame.corr;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self.0.try_send((frame, tx)).is_ok()
+            && let Ok(placed) = rx.await
+        {
+            return placed;
+        }
+        Placed::Full(later(limits, corr))
+    }
+}

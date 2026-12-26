@@ -406,7 +406,7 @@ fn waiting(
     state: &std::path::Path,
     registration: RegistrationId,
 ) -> Result<Vec<std::path::PathBuf>> {
-    let prefix = format!("{registration}-");
+    let prefix = format!("{}-", registration.to_bare_string());
     let mut found = Vec::new();
     for entry in std::fs::read_dir(directory(state)?)? {
         let entry = entry?;
@@ -429,9 +429,10 @@ impl DurableAccept for Inbox<'_> {
         let key = event.dedup_key();
         let event_id = data_encoding::HEXLOWER.encode(&key.0);
         let _guard = exclusive(self.state, self.ingest.id).await;
-        let path = directory(self.state)
-            .map_err(failed)?
-            .join(format!("{}-{event_id}.inbound", self.ingest.id));
+        let path = directory(self.state).map_err(failed)?.join(format!(
+            "{}-{event_id}.inbound",
+            self.ingest.id.to_bare_string()
+        ));
         let sealed = self
             .runtime
             .endpoint()

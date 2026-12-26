@@ -529,6 +529,18 @@ where
     let browser = origin.is_some();
     let mut response = match (method, path.as_str()) {
         (Method::OPTIONS, _) if browser => preflight(),
+        // Real-runtime transport faults (§15.4), before any session state changes.
+        (Method::GET, "/v1/ws") if rtk_env::failpoint!("broker.block_upgrade").is_err() => {
+            not_found()
+        }
+        (Method::GET, "/v1/poll") if rtk_env::failpoint!("broker.block_poll").is_err() => {
+            not_found()
+        }
+        (Method::POST, "/v1/session/hello")
+            if rtk_env::failpoint!("broker.block_hello").is_err() =>
+        {
+            not_found()
+        }
         (Method::GET, "/v1/ws") => websocket(server, request, &conn),
         (Method::POST, "/v1/session/hello") => session_hello(server, request).await,
         (Method::POST, "/v1/session/prove") => {
@@ -580,10 +592,12 @@ where
         Ok(body) => body,
         Err(refused) => return refused.response(),
     };
-    let result = decode_frame(&body, limit)
-        .and_then(|frame| Ok(frame.open::<ClientHello>()?))
-        .and_then(|hello| server.sessions.hello(&server.shared, hello))
-        .and_then(|challenge| Ok(Frame::wrap(0, &challenge)?));
+    let result: BrokerResult<Frame> = async {
+        let hello = decode_frame(&body, limit)?.open::<ClientHello>()?;
+        let challenge = server.sessions.hello(&server.shared, hello).await?;
+        Ok(Frame::wrap(0, &challenge)?)
+    }
+    .await;
     match result {
         Ok(frame) => frame_response(&frame),
         Err(error) => frame_response(&refusal(&error)),
@@ -724,6 +738,14 @@ where
     let budget = server.shared.limits.max_body_bytes;
     let retry_after = rtk_types::DurationMs::from_millis(server.shared.limits.retry_after_ms);
     let mut size = 0usize;
+    // A signed opt-in preserves synchronous answers for request-only clients.
+    let lanes = (server.shared.federation.is_some()
+        && query_value(&parts.uri, "live") == Some("1"))
+    .then(|| {
+        session
+            .http_lanes
+            .get_or_init(|| crate::lanes::HttpLanes::start(&server, &session))
+    });
     let mut responses = Vec::new();
     for frame in requests {
         // A request in the batch after the session ended (a `session.close` earlier in the
@@ -738,6 +760,18 @@ where
             responses.push(answer);
             continue;
         }
+        let frame = if let Some(lanes) = lanes {
+            match lanes.place(&server.shared.limits, frame).await {
+                Placed::Here(frame) => frame,
+                Placed::Waits => continue,
+                Placed::Full(reply) => {
+                    responses.push(reply);
+                    continue;
+                }
+            }
+        } else {
+            frame
+        };
         for response in dispatch(
             &server.shared,
             &server.sessions,
@@ -1045,6 +1079,19 @@ where
         ));
     }
     match (method, path.as_str()) {
+        (Method::GET, "/v1/status") => {
+            let (status, label, e1) =
+                match server.shared.journals.primary.primary_durability().await {
+                    Ok(d) => (StatusCode::OK, d.label(), d.supports_e1()),
+                    Err(_) => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "primary durability unknown",
+                        false,
+                    ),
+                };
+            let body = serde_json::json!({"primary_durability": label, "e1": e1});
+            respond(status, "application/json", Bytes::from(body.to_string()))
+        }
         (Method::GET, "/v1/operator-statement") => respond(
             StatusCode::OK,
             "application/vnd.ratatoskr.operator-statement",
@@ -1944,11 +1991,12 @@ where
             }
             match frame.op.as_str() {
                 core_ops::SESSION_HELLO => {
-                    let reply = frame
-                        .open::<ClientHello>()
-                        .map_err(BrokerError::from)
-                        .and_then(|hello| server.sessions.hello(&shared, hello))
-                        .and_then(|challenge| Ok(Frame::wrap(frame.corr, &challenge)?));
+                    let reply: BrokerResult<Frame> = async {
+                        let hello = frame.open::<ClientHello>()?;
+                        let challenge = server.sessions.hello(&shared, hello).await?;
+                        Ok(Frame::wrap(frame.corr, &challenge)?)
+                    }
+                    .await;
                     let reply = reply.unwrap_or_else(|error| refusal(&error));
                     ws_send(&mut ws, &reply, write_timeout).await?;
                 }

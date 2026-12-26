@@ -4,54 +4,62 @@
 use crate::{Error, audio::ReceivedAudio};
 use rtk_types::DeviceId;
 use std::{
-    collections::BTreeMap,
+    collections::VecDeque,
     fs::File,
     io::Write,
     path::{Path, PathBuf},
 };
 use zeroize::Zeroizing;
 
-pub(crate) struct Recording {
+pub struct Recording {
     directory: PathBuf,
-    files: BTreeMap<DeviceId, File>,
+    files: VecDeque<(DeviceId, File)>,
     written: u64,
     held: bool,
 }
 impl Recording {
-    pub(crate) fn start(directory: PathBuf) -> Result<Self, Error> {
+    pub fn start(directory: PathBuf) -> Result<Self, Error> {
         if !directory.is_absolute() {
             return Err(Error::Malformed);
         }
         create_private(&directory)?;
         Ok(Self {
             directory,
-            files: BTreeMap::new(),
+            files: VecDeque::new(),
             written: 0,
             held: false,
         })
     }
-    pub(crate) fn write(&mut self, audio: &ReceivedAudio) {
+    pub fn write(&mut self, audio: &ReceivedAudio) {
         if self.held {
             return;
         }
         let result = (|| -> Result<(), Error> {
-            if !self.files.contains_key(&audio.sender) {
-                if self.files.len() >= crate::machine::MAX_PARTICIPANTS {
-                    return Err(Error::ParticipantCap);
-                }
-                let file =
-                    rtk_crypto::private_fs::create(self.directory.join(file_name(audio.sender)))?;
-                self.files.insert(audio.sender, file);
-            }
+            // The cap limits simultaneous streams. Keep the most recently used handles
+            // open and resume an older stream in the recording's private directory.
+            let mut file =
+                if let Some(index) = self.files.iter().position(|(id, _)| *id == audio.sender) {
+                    self.files.remove(index).ok_or(Error::Transport)?.1
+                } else {
+                    if self.files.len() == crate::machine::MAX_PARTICIPANTS {
+                        self.files.pop_front();
+                    }
+                    let path = self.directory.join(file_name(audio.sender));
+                    match rtk_crypto::private_fs::create(&path) {
+                        Ok(file) => file,
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                            rtk_crypto::private_fs::append(&path)?
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                };
             let mut bytes = Zeroizing::new(Vec::with_capacity(8 + audio.pcm.samples().len() * 2));
             bytes.extend_from_slice(&audio.timestamp.to_le_bytes());
             for sample in audio.pcm.samples() {
                 bytes.extend_from_slice(&sample.to_le_bytes());
             }
-            self.files
-                .get_mut(&audio.sender)
-                .ok_or(Error::Transport)?
-                .write_all(&bytes)?;
+            file.write_all(&bytes)?;
+            self.files.push_back((audio.sender, file));
             self.written = self.written.saturating_add(1);
             Ok(())
         })();
@@ -59,7 +67,7 @@ impl Recording {
             self.held = true;
         }
     }
-    pub(crate) fn status(&self) -> Result<u64, Error> {
+    pub fn status(&self) -> Result<u64, Error> {
         if self.held {
             Err(Error::Transport)
         } else {

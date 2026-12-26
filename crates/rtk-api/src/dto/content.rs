@@ -509,6 +509,9 @@ pub enum MentionStateView {
 /// reads the answer (§6.5).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RequestDetail {
+    /// Last observed lease. Check its expiry and renew before resuming work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<ClaimView>,
     pub status: RequestView,
     /// Absent for a request to join, which is not a message (§13.9).
     pub request: Option<ReadableMessage>,

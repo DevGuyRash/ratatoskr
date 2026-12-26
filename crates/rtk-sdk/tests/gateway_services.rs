@@ -45,5 +45,5 @@ fn public_gateway_contracts_supply_instructions_and_surface_schemas() {
     assert!(text.contains("untrusted documentation"));
     assert_eq!(response.headers()["cache-control"], "no-store");
     assert_eq!(api::openapi()["openapi"], "3.1.0");
-    assert_eq!(api::mcp_tools().len(), api::operations().len());
+    assert_eq!(api::mcp_tools().len() + 1, api::operations().len());
 }

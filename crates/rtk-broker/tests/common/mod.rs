@@ -517,6 +517,7 @@ pub struct Start {
     pub inclusion: Option<rtk_broker::OperatorInclusion>,
     /// Who moderates transparent spaces for the operator.
     pub moderators: Vec<PrincipalId>,
+    pub suppressed_cards: Vec<rtk_proto::CardSubject>,
 }
 
 impl Default for Start {
@@ -542,6 +543,7 @@ impl Default for Start {
             witnessing: None,
             inclusion: None,
             moderators: Vec::new(),
+            suppressed_cards: Vec::new(),
         }
     }
 }
@@ -728,6 +730,22 @@ pub struct TestBroker {
 }
 
 impl TestBroker {
+    /// Verify each record from genesis before checking its metadata (§9.3).
+    pub async fn audited(
+        &self,
+        space: rtk_types::SpaceId,
+    ) -> Vec<rtk_retention::audit::AuditEvent> {
+        let scope = rtk_proto::Scope::Space(space);
+        let mut chain = rtk_retention::audit::AuditLog::new(scope);
+        self.running
+            .audit_records(scope)
+            .await
+            .unwrap()
+            .iter()
+            .map(|record| chain.apply(record, &self.key).unwrap())
+            .collect()
+    }
+
     /// Shut down and check every broker task ended.
     pub async fn stop(self) {
         self.running.stop().await;
@@ -923,6 +941,7 @@ impl Env {
         )
         .limits(options.limits)
         .rates(options.rates)
+        .suppressed_cards(options.suppressed_cards)
         .moderators(options.moderators)
         .trust(
             options
@@ -1498,6 +1517,7 @@ pub struct Client {
     incoming: tokio::sync::mpsc::Receiver<Frame>,
     reader: tokio::task::JoinHandle<()>,
     pub id: Identity,
+    pub offered: rtk_proto::CapabilityOffer,
     pub session: SessionId,
     /// When the session has to be established again.
     pub expires: Timestamp,
@@ -1654,6 +1674,7 @@ impl Client {
             incoming,
             reader,
             id: id.clone(),
+            offered: challenge.statement.offer,
             session: ready.session,
             expires: ready.expires,
             session_key,
@@ -2478,10 +2499,10 @@ pub fn space_card(
             accepted_operations: vec!["ask".into()],
             join_mode: Some(rtk_proto::JoinMode::RequestToJoin),
             admission_key: Some(rtk_crypto::X25519Public::from_bytes([5; 32])),
-            label: rtk_types::ConfidentialityLabel::OpenSealed,
+            label: Some(rtk_types::ConfidentialityLabel::OpenSealed),
             label_history: "open-sealed since listing".into(),
             owner: id.principal,
-            egress: rtk_proto::EgressSummary::default(),
+            egress: Some(rtk_proto::EgressSummary::default()),
             availability: None,
             gateway: None,
             handle: None,
@@ -3127,13 +3148,15 @@ pub fn principal_card(
             accepted_operations: vec!["review".into()],
             join_mode: None,
             admission_key: None,
-            label: rtk_types::ConfidentialityLabel::Sealed,
+            label: Some(rtk_types::ConfidentialityLabel::Sealed),
             label_history: String::new(),
             owner: id.principal,
-            egress: rtk_proto::EgressSummary::default(),
+            egress: Some(rtk_proto::EgressSummary::default()),
             availability: Some(rtk_proto::CardAvailability {
                 accepts_introductions: true,
-                wake_tier: tier,
+                wake_tier: Some(tier),
+                declared_enforcement: None,
+                declared_reach: None,
             }),
             gateway: None,
             handle: None,

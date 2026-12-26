@@ -189,7 +189,10 @@ pub(super) fn run(
     checks: &rtk_delivery::EffectChecks,
 ) -> std::result::Result<(), Error> {
     use crate::store::{CommitFault, SqliteHarnessStore};
-    use rtk_delivery::{EffectMachine, JournalResult, RecoveryAction, SignerBinding};
+    use rtk_delivery::{
+        AttemptState, EffectMachine, JournalResult, LookupResult, RecoveredOutcome, RecoveryAction,
+        SignerBinding,
+    };
     use rtk_proto::{ArgsCommitment, AttemptEvent, AttemptRecord, Signed};
     use rtk_types::{AttemptId, EffectId};
     let lease = SequencerLease::new(Generation(1), BrokerId([1; 32]));
@@ -278,9 +281,9 @@ pub(super) fn run(
         if let Ok(next) = &retry {
             sink.call(next.ext_key, class == EffectClass::E2);
         }
-        let checks = results.entry("H-FED-2").or_default();
+        let observations = results.entry("H-FED-2").or_default();
         if class == EffectClass::E3 {
-            checks.push(check(
+            observations.push(check(
                 crate::coverage::SWAP_EFFECT,
                 swapped
                     && action == RecoveryAction::Reconcile
@@ -288,14 +291,92 @@ pub(super) fn run(
                     && sink.effects == [permit.ext_key],
             ));
         } else {
-            checks.push(check(
+            observations.push(check(
+                "E2 swap forbids a second call while lookup is pending",
+                refused(retry, Outcome::OutcomeUnknown { reason: None })
+                    && sink.calls == [permit.ext_key],
+            ));
+            let RecoveryAction::Lookup(k) = action else {
+                return Err(Error::Malformed);
+            };
+            if !sink.lookup(k, true) {
+                return Err(Error::Malformed);
+            }
+            // As in the canonical model, sequence the sealed details before signing their reference.
+            let details = rtk_codec::to_vec(&("sealed outcome", id))?;
+            let send = rtk_delivery::SendRequest {
+                sender_device: d(1),
+                space: space(),
+                request: request(),
+                idempotency_key: rtk_proto::IdempotencyKey([1; 16]),
+                generation: lease.generation,
+                holder: d(1),
+                header_digest: rtk_types::HeaderDigest::from_bytes(rtk_crypto::sha256(&details)),
+            };
+            let rtk_delivery::SequencerDecision::Accepted(accepted) =
+                store.send(send, details.clone(), now)?
+            else {
+                return Err(Error::Malformed);
+            };
+            let outcome =
+                restored.record_lookup(LookupResult::Found, Some(accepted.seq), checks, now)?;
+            let event =
+                restored.record_outcome(Signed::sign(outcome, signer)?, &binding, checks, now)?;
+            let head = store.commit_evidence(lease, &event, claim, now, CommitFault::None)?;
+            let state =
+                restored.journal_result(event.dedup_key()?, JournalResult::DurableApplied)?;
+
+            // Recover again from just the signed rows, without consulting the sink.
+            store.crash();
+            let input = store.restore_input(
+                Some(store.journal(JournalKind::Authority).head),
+                Some(head),
+                now,
+            )?;
+            store.restart(&input)?;
+            let rows = store.applied(JournalKind::Evidence)?;
+            let [attempt, outcome] = rows.as_slice() else {
+                return Err(Error::Malformed);
+            };
+            let EvidenceEvent::Attempt(attempt) = EvidenceEvent::from_body(attempt.body())? else {
+                return Err(Error::Malformed);
+            };
+            let EvidenceEvent::Outcome(record) = EvidenceEvent::from_body(outcome.body())? else {
+                return Err(Error::Malformed);
+            };
+            let messages = store.messages()?;
+            let original_result = messages.iter().any(|item| {
+                Some(item.seq) == record.statement.details_seq && item.ciphertext == details
+            });
+            let mut reopened = EffectMachine::new(id, request(), contract)?;
+            let recovered = reopened.recover(
+                attempt.record().clone(),
+                Some(RecoveredOutcome {
+                    record,
+                    binding: binding.clone(),
+                }),
+                &binding,
+                op,
+                &false,
+                &space(),
+                true,
+                &key,
+            )?;
+            observations.push(check(
                 "E2 swap recovers the original sink result",
-                matches!(action, RecoveryAction::Lookup(k) if sink.lookup(k,true))
+                original_result
+                    && store.serving()
+                    && state == AttemptState::Done
+                    && recovered == RecoveryAction::Complete
+                    && reopened.state() == AttemptState::Done
                     && sink.effects == [permit.ext_key],
             ));
         }
-        checks.push(check(&format!("{class:?} mid-call swap interrupts the guest and fences the persisted buffer handle"),swapped));
-        checks.push(check(
+        observations.push(check(
+            &format!("{class:?} mid-call swap interrupts the guest and fences the persisted buffer handle"),
+            swapped,
+        ));
+        observations.push(check(
             &format!("{class:?} signed attempt survives swap for lookup or reconciliation"),
             persisted.len() == 1
                 && saved.record() == &record

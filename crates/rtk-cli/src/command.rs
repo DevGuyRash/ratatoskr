@@ -44,6 +44,9 @@ pub struct Cli {
     /// Emit the stable capability-identified response envelope.
     #[arg(long, global = true)]
     pub json: bool,
+    /// Print the operation's full JSON argument schema and exit without contacting a daemon.
+    #[arg(long, global = true)]
+    pub schema: bool,
     /// Local API socket or Windows named-pipe marker.
     #[arg(long, global = true, env = "RTK_API_SOCKET")]
     pub socket: Option<PathBuf>,
@@ -94,7 +97,7 @@ pub enum Command {
     Send(SendArgs),
     /// Tell the sender that a message was received.
     Ack(JsonArgs),
-    /// Acquire, renew or release a claim for a request.
+    /// Take a request with space, request and lease in milliseconds. Omit generation on acquisition. Save it for renew, release and result.
     #[command(args_conflicts_with_subcommands = true)]
     Claim {
         #[command(flatten)]
@@ -102,7 +105,7 @@ pub enum Command {
         #[command(subcommand)]
         command: Option<ClaimCommand>,
     },
-    /// Read what others sent you.
+    /// Read prose replies by thread and reply_to. A populated page returns immediately. For typed work use request get.
     #[command(args_conflicts_with_subcommands = true)]
     Inbox {
         #[command(flatten)]
@@ -116,7 +119,7 @@ pub enum Command {
         command: AdapterCommand,
     },
     #[command(args_conflicts_with_subcommands = true)]
-    /// Ask to join a listed space with `--args`, or redeem a join link: `rtk join <URL>`.
+    /// Join a listed space with --args or redeem a link. Keep the daemon running and follow space and request with request get.
     Join {
         #[command(flatten)]
         link: JoinLinkArgs,
@@ -133,7 +136,7 @@ pub enum Command {
         #[command(subcommand)]
         command: Option<InterruptCommand>,
     },
-    /// Ask a member to run an operation, and follow, cancel or dispute it.
+    /// Use submit to ask a member for work, then get with space and request to read the result. Delegate create grants rights.
     Request {
         #[command(subcommand)]
         command: RequestCommand,
@@ -153,7 +156,7 @@ pub enum Command {
         #[command(subcommand)]
         command: AttachmentCommand,
     },
-    /// Decisions that others asked for and that wait for you as an approver.
+    /// Preview, ask for, follow and answer approval questions.
     Approval {
         #[command(subcommand)]
         command: ApprovalCommand,
@@ -304,13 +307,13 @@ pub enum Command {
     Summarize(JsonArgs),
     /// Ask for, grant or give up the right to speak in a space that rotates it.
     Floor(JsonArgs),
-    /// Hold a message back until those it depends on have arrived.
+    /// Hold dependent dispatch. For answers use inbox or request get.
     WaitFor(JsonArgs),
-    /// Return the result of a request you claimed.
+    /// Return result.request, result.status and result.output with space and the generation from claim. Optional reply_to takes the whole message reference.
     Result(JsonArgs),
     /// Accept a result.
     Accept(JsonArgs),
-    /// Approve something as a named approver.
+    /// Check a proposal and report ceremony-required. Use approval propose or reject, then confirm.
     Approve(JsonArgs),
     /// Read a decision that waits for you, then confirm it with the code printed under it.
     Confirm(ConfirmArgs),
@@ -523,7 +526,7 @@ pub struct ConfirmArgs {
 
 #[derive(Args, Debug)]
 pub struct JsonArgs {
-    /// JSON object containing the operation's typed arguments; `@FILE` reads caller-owned data.
+    /// JSON object or @FILE. For example, request get takes {"space":"SPACE","request":"REQUEST"}. See --schema for the full shape.
     #[arg(long = "args")]
     pub args: Option<String>,
 }
@@ -805,8 +808,10 @@ pub struct SendArgs {
     pub thread: Option<String>,
     #[arg(long)]
     pub text: Option<String>,
+    /// Save a request ID before sending. Reuse it with the same arguments. Generated keys print on stderr.
     #[arg(long)]
     pub idempotency_key: Option<String>,
+    /// Complete message reference as JSON, including space, seq and header_digest.
     #[arg(long)]
     pub reply_to: Option<String>,
     /// The reply is the agent's own, with no person behind it. Such replies stop at the depth
@@ -1095,7 +1100,7 @@ macro_rules! simple_group {
     };
 }
 
-simple_group!(SpaceOperation { List => SpaceList, Update => SpaceUpdate, Close => SpaceClose, Invite => SpaceInvite, InviteWithdraw => SpaceInviteWithdraw, Fork => SpaceFork, Inventory => SpaceInventory, LabelsSet => SpaceLabelsSet, AutoAdmit => SpaceAutoAdmit, PolicySetEnvelope => SpacePolicySetEnvelope, LegalHoldApply => SpaceLegalHoldApply, PolicySetPadding => SpacePolicySetPadding, Recover => SpaceRecover, Search => SpaceSearch });
+simple_group!(SpaceOperation { List => SpaceList, Update => SpaceUpdate, Close => SpaceClose, Invite => SpaceInvite, InviteWithdraw => SpaceInviteWithdraw, Fork => SpaceFork, Inventory => SpaceInventory, LabelsSet => SpaceLabelsSet, AutoAdmit => SpaceAutoAdmit, PolicySetEnvelope => SpacePolicySetEnvelope, LegalHoldApply => SpaceLegalHoldApply, PolicySetThreshold => SpacePolicySetThreshold, PolicySetPadding => SpacePolicySetPadding, Recover => SpaceRecover, Search => SpaceSearch });
 simple_group!(TemplateCommand { List => TemplateList, Get => TemplateGet, Apply => TemplateApply });
 simple_group!(RoleCommand { List => RoleList, Get => RoleGet, Create => RoleCreate, Edit => RoleEdit, ReplaceAuthority => RoleReplaceAuthority });
 simple_group!(GrantCommand { Issue => GrantIssue, Revoke => GrantRevoke, List => GrantList });
@@ -1341,7 +1346,7 @@ simple_group!(AvailabilityCommand { Declare => AvailabilityDeclare, List => Avai
 simple_group!(ThreadCommand { Create => ThreadCreate, List => ThreadList, Follow => ThreadFollow, Unfollow => ThreadUnfollow });
 simple_group!(MessageCommand { Read => MessageRead, Edit => MessageEdit, CrossPost => MessageCrossPost, Reshare => MessageReshare, Search => MessageSearch, Moderate => MessageModerate, Lineage => MessageLineage, Derived => MessageDerived });
 simple_group!(AttachmentCommand { Read => AttachmentRead });
-simple_group!(ApprovalCommand { List => ApprovalList, Propose => ApprovalPropose, Revoke => ApprovalRevoke });
+simple_group!(ApprovalCommand { Status => ApprovalStatus, Ask => ApprovalAsk, Reject => ApprovalReject, Decide => ApprovalDecide, List => ApprovalList, Propose => ApprovalPropose, Revoke => ApprovalRevoke });
 simple_group!(ProposalCommand { Get => ProposalGet });
 simple_group!(SubscriptionCommand { Request => SubscriptionRequest, List => SubscriptionList });
 simple_group!(HandlingCommand { Begin => HandlingBegin, Report => HandlingReport, Get => HandlingGet });
@@ -1661,7 +1666,7 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
 
 #[derive(Subcommand, Debug)]
 pub enum BundleCommand {
-    /// Save signed bundles or encoded QR parts in their transport order.
+    /// Save signed bundles or printable QR codes and their parts in transport order.
     Export {
         #[arg(long, conflicts_with_all = ["space", "after", "include_outbox", "qr"])]
         args: Option<String>,
@@ -1671,13 +1676,14 @@ pub enum BundleCommand {
         after: Option<u64>,
         #[arg(long)]
         include_outbox: bool,
+        /// Print QR codes in the terminal, or save SVGs with --output-dir.
         #[arg(long)]
         qr: bool,
-        /// New private directory for the numbered files. Without this option the API returns staged transfers.
+        /// New private directory for the numbered files. Without this option --json returns staged transfers.
         #[arg(long)]
         output_dir: Option<PathBuf>,
     },
-    /// Import signed bundles or encoded QR parts in the order supplied.
+    /// Import signed bundles, encoded QR parts or scanner text files in the order supplied.
     Import {
         #[arg(long, conflicts_with = "file")]
         args: Option<String>,
@@ -1726,7 +1732,7 @@ fn bundle_invocation(command: BundleCommand) -> Result<Invocation, SurfaceError>
                 .into_iter()
                 .map(|path| crate::transfer::Upload {
                     id: crate::transfer::transfer_id(),
-                    source: crate::transfer::Source::File(path),
+                    source: crate::transfer::Source::Bundle(path),
                 })
                 .collect();
             let args = BundleImportRequest {
@@ -4156,39 +4162,33 @@ fn expected_arguments(operation: OperationId) -> String {
             text += &format!("; it may also have {}", list(optional));
         }
     }
+    text.push_str(match operation {
+        OperationId::RequestSubmit => ". deadline must be Unix milliseconds (integer), targets an array of principal IDs and args a JSON value for the registered operation",
+        OperationId::Result => ". result.request must be a request ID, result.status a result variant such as \"completed\", result.output JSON and generation the integer returned by claim",
+        OperationId::Claim | OperationId::ClaimRenew | OperationId::ClaimRelease => ". lease must be milliseconds (integer), generation an integer or null",
+        OperationId::Inbox | OperationId::InboxWatch => ". page.limit must be an integer from 1 to 256, wait milliseconds, mentioned and replied_to booleans",
+        _ => "",
+    });
+    text.push_str(". Run this command with --schema instead of --args to see types and variants.");
     text
 }
 
 async fn await_with_daemon_shutdown<T>(
+    stop: &mut Option<crate::Stop>,
     lease: &mut Option<DaemonLease>,
     future: impl std::future::Future<Output = T>,
 ) -> Result<T, ()> {
-    #[cfg(unix)]
-    if lease.is_some() {
-        let mut interrupt =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-                .map_err(|_| ())?;
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .map_err(|_| ())?;
-        tokio::select! {
-            result = future => Ok(result),
-            _ = interrupt.recv() => {
-                if let Some(lease) = lease.take() { lease.shutdown().await; }
-                Err(())
+    let Some(stop) = stop else {
+        return Ok(future.await);
+    };
+    tokio::select! {
+        result = future => Ok(result),
+        () = stop.asked() => {
+            if let Some(lease) = lease.take() {
+                lease.shutdown().await;
             }
-            _ = terminate.recv() => {
-                if let Some(lease) = lease.take() { lease.shutdown().await; }
-                Err(())
-            }
+            Err(())
         }
-    } else {
-        Ok(future.await)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = lease;
-        Ok(future.await)
     }
 }
 
@@ -4562,6 +4562,15 @@ where
             return code;
         }
     };
+    if cli.schema {
+        emit_line(
+            operation_hint(&cli.command)
+                .spec()
+                .request_schema()
+                .to_string(),
+        );
+        return 0;
+    }
     if let Command::Completion(args) = cli.command {
         let mut stdout = io::stdout().lock();
         let _ = write!(stdout, "{}", completion(args.shell));
@@ -4949,6 +4958,7 @@ where
     };
     let service_socket = socket.clone();
     let mut lease = None;
+    let mut stop = None;
     let client = if let Some(client) = configured {
         if cli.agent.is_some() {
             let error = SurfaceError::TwoAgents;
@@ -4974,6 +4984,17 @@ where
                 share: false,
                 person,
             });
+        // Startup installs process-wide handlers even when we end up joining another
+        // daemon. Listen across the handover so a signal there also ends the watch.
+        if start.is_some() {
+            let Ok(listener) = crate::Stop::listen() else {
+                let error = SurfaceError::Startup;
+                let value = reported(operation, error.outcome(), Some(&error.to_string()));
+                emit_line(render(&value, cli.json));
+                return response_exit_code(&value);
+            };
+            stop = Some(listener);
+        }
         let connected =
             match daemon_state_for_socket(&socket, cli.state_dir.as_deref(), explicit_socket) {
                 Ok(state) => crate::session::connect(&state, agent, start).await,
@@ -5029,6 +5050,7 @@ where
         let mut exit_code = 0;
         let mut stdout = tokio::io::stdout();
         let result = match await_with_daemon_shutdown(
+            &mut stop,
             &mut lease,
             client.call_stream_to(
                 operation.spec(),
@@ -5121,7 +5143,7 @@ where
                 _ => call.await,
             }
         };
-        let result = match await_with_daemon_shutdown(&mut lease, call).await {
+        let result = match await_with_daemon_shutdown(&mut stop, &mut lease, call).await {
             Ok(result) => result,
             Err(()) => return 130,
         };
@@ -5263,25 +5285,38 @@ where
                 }
             }
         }
-        if let Some(directory) = &invocation.bundle_output
-            && value["reply"]["status"] == "completed"
-            && let Err(outcome) = {
-                let result = &value["reply"]["result"];
-                // What the backup holds and what it does not is read before the file is there.
-                if let Some(contents) = crate::backup_contents(result) {
-                    eprintln!("{contents}");
-                }
-                let transfers = if operation == OperationId::BackupCreate {
-                    serde_json::json!([result["backup"]])
-                } else {
-                    result.clone()
-                };
-                crate::transfer::export(&client, directory, &transfers, call_timeout).await
-            }
-        {
-            value = reported(operation, outcome, Some("cannot write to a new directory"));
-        }
         let mut shown = false;
+        let directory = invocation.bundle_output.as_deref();
+        let qr = operation == OperationId::BundleExport
+            && serde_json::from_slice::<BundleExportRequest>(&invocation.arguments)
+                .is_ok_and(|request| request.qr);
+        let print_qr = qr && directory.is_none() && !cli.json;
+        if (directory.is_some() || print_qr) && value["reply"]["status"] == "completed" {
+            let result = &value["reply"]["result"];
+            // What the backup holds and what it does not is read before the file is there.
+            if let Some(contents) = crate::backup_contents(result) {
+                eprintln!("{contents}");
+            }
+            let transfers = if operation == OperationId::BackupCreate {
+                serde_json::json!([result["backup"]])
+            } else {
+                result.clone()
+            };
+            match crate::transfer::export(&client, directory, &transfers, call_timeout, qr).await {
+                Ok(()) => shown = print_qr,
+                Err(outcome) => {
+                    value = reported(
+                        operation,
+                        outcome,
+                        Some(if print_qr {
+                            "cannot print QR codes"
+                        } else {
+                            "cannot write to a new directory"
+                        }),
+                    )
+                }
+            }
+        }
         if matches!(operation, OperationId::Paste | OperationId::LinkCreate)
             && value["reply"]["status"] == "completed"
         {

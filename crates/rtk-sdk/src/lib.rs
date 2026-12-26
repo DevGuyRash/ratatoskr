@@ -31,7 +31,7 @@
 //! authenticates with a device-certified session key, resumes every space from its cursor,
 //! flushes the offline outbox with stable idempotency keys, feeds deliveries through the
 //! validation pipeline, and reconnects with bounded backoff. [`WssConnector`] dials the broker
-//! over WSS through `rtk-net`. The [`EffectRunner`] runs every E2/E3 effect journal-first
+//! over WSS with automatic HTTPS fallback through `rtk-net`. The [`EffectRunner`] runs every E2/E3 effect journal-first
 //! through the client, with failpoints `executor.pb1`–`executor.pb5` at its persistence
 //! boundaries; deliveries carry `endpoint.apply_delivery`, bundle import `import.after_item`.
 //!
@@ -137,7 +137,7 @@ pub use device_rotation::{DEVICE_ROTATION_CONTROL, DeviceRotationNotice};
 mod diagnostics;
 pub use diagnostics::MessageTrace;
 mod directory;
-pub use directory::{CardEdit, Listing, SpaceCard};
+pub use directory::{CardEdit, Listing, PrincipalDisclosure, SpaceCard};
 mod dispatch;
 mod effect;
 mod egress;
@@ -229,7 +229,7 @@ mod permission;
 mod posts;
 mod posture;
 mod preflight;
-pub use preflight::{SendPreview, SendPreviewInput};
+pub use preflight::{EndpointPreview, SendPreview, SendPreviewInput};
 mod qr;
 mod read_claim;
 mod receive;
@@ -275,6 +275,7 @@ mod verification;
 mod who;
 mod withdrawal;
 pub use broker_consent::BrokerConsentDisclosure;
+mod https;
 mod wss;
 
 pub use admission_key::{
@@ -359,7 +360,7 @@ pub use outbound::OutboundEvent;
 pub use outbox::{Compose, OutboxId, OutboxStatus, RequestHeader};
 pub use posts::{FoundPosts, Post};
 pub use posture::{ControllerLocation, MemberPosture};
-pub use push::{PushPlatform, PushStatus};
+pub use push::{PingDecision, PushPlatform, PushStatus};
 pub use qr::QrReceiver;
 pub use quiet_hours::{BrokerQuietHours, QuietHoursReach, QuietHoursView};
 pub use quorum::{QuorumProgress, QuorumRecord, QuorumWakeSpec};

@@ -31,8 +31,8 @@ use rtk_store::{
     SequencedTxn, SequencerLease, StoreError,
 };
 use rtk_types::{
-    DeviceId, DurationMs, EffectClass, Generation, HasOutcome, OpClass, Outcome, RequestId, Seq,
-    SpaceId, WakeLevel,
+    DeviceId, DurationMs, EffectClass, Generation, HasOutcome, MessageRef, OpClass, Outcome,
+    RequestId, Seq, SpaceId, WakeLevel,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -57,6 +57,7 @@ struct SpaceLog {
 }
 
 struct SessionHandle {
+    selected_e1: bool,
     device: DeviceId,
     principal: rtk_types::PrincipalId,
     outbound: mpsc::Sender<Frame>,
@@ -119,6 +120,7 @@ struct Inner<P, J> {
     state: tokio::sync::Mutex<State>,
     tasks: StdMutex<JoinSet<()>>,
     next_session: AtomicU64,
+    replication_lag: AtomicBool,
     drop_next_acceptance: AtomicBool,
     unknown_next_acceptance: AtomicBool,
     withhold_evidence: AtomicBool,
@@ -159,6 +161,7 @@ struct Inner<P, J> {
     busy: StdMutex<BTreeMap<SpaceId, u64>>,
     /// Reports to refuse, by the space they are about.
     unreported: StdMutex<BTreeMap<SpaceId, (u64, Outcome)>>,
+    denial_refusals: StdMutex<BTreeMap<MessageRef, u64>>,
     /// The messages whose receipts were taken.
     reported: StdMutex<BTreeSet<(SpaceId, Seq)>>,
     send_attempts: AtomicU64,
@@ -249,6 +252,7 @@ where
                 state: tokio::sync::Mutex::new(State::default()),
                 tasks: StdMutex::new(JoinSet::new()),
                 next_session: AtomicU64::new(1),
+                replication_lag: AtomicBool::new(false),
                 drop_next_acceptance: AtomicBool::new(false),
                 unknown_next_acceptance: AtomicBool::new(false),
                 withhold_evidence: AtomicBool::new(false),
@@ -275,6 +279,7 @@ where
                 unreadable: StdMutex::default(),
                 busy: StdMutex::default(),
                 unreported: StdMutex::default(),
+                denial_refusals: StdMutex::default(),
                 reported: StdMutex::default(),
                 send_attempts: AtomicU64::new(0),
                 hold_overloads: AtomicBool::new(false),
@@ -309,16 +314,33 @@ where
 
     /// Show endpoints a journal of its own signing that never had what `left_out` names.
     pub async fn show_a_journal_without(&self, space: SpaceId, left_out: rtk_types::RequestId) {
+        self.omit(space, |request, _| request == left_out).await;
+    }
+
+    pub async fn omit(
+        &self,
+        space: SpaceId,
+        missing: impl Fn(rtk_types::RequestId, Option<rtk_types::AttemptId>) -> bool,
+    ) {
         let mut head = rtk_proto::JournalHead::genesis(Scope::Space(space));
         let mut entries = Vec::new();
         for entry in self.evidence_entries(space).await {
-            let request = match EvidenceEvent::from_body(entry.body()).unwrap() {
-                EvidenceEvent::Attempt(event) => event.record().statement.request_id,
-                EvidenceEvent::Outcome(outcome) => outcome.statement.request_id,
-                EvidenceEvent::Reconciliation(record) => record.statement.request_id,
-                EvidenceEvent::ApprovalConsumption(consumption) => consumption.request_id,
+            let (request, attempt) = match EvidenceEvent::from_body(entry.body()).unwrap() {
+                EvidenceEvent::Attempt(event) => (
+                    event.record().statement.request_id,
+                    Some(event.record().statement.attempt_id),
+                ),
+                EvidenceEvent::Outcome(outcome) => (
+                    outcome.statement.request_id,
+                    Some(outcome.statement.attempt_id),
+                ),
+                EvidenceEvent::Reconciliation(record) => (
+                    record.statement.request_id,
+                    Some(record.statement.attempt_id),
+                ),
+                EvidenceEvent::ApprovalConsumption(consumption) => (consumption.request_id, None),
             };
-            if request != left_out {
+            if !missing(request, attempt) {
                 let entry = rtk_proto::JournalEntry::after(
                     &head,
                     entry.generation(),
@@ -652,6 +674,14 @@ where
         handle.unwrap().outbound.try_send(frame).unwrap();
     }
 
+    pub fn replication_lag(&self, lag: bool) {
+        self.inner.replication_lag.store(lag, Ordering::SeqCst);
+    }
+
+    pub fn session_counter(&self) -> u64 {
+        self.inner.next_session.load(Ordering::SeqCst)
+    }
+
     /// Receipts endpoints reported.
     pub fn receipts(&self) -> u64 {
         self.inner.receipts.load(Ordering::SeqCst)
@@ -741,6 +771,19 @@ where
     /// Refuse the next `count` resumes that name `space`, as a busy one does. Its reads are answered.
     pub fn refuse_resumes(&self, space: SpaceId, count: u64) {
         self.inner.busy.lock().unwrap().insert(space, count);
+    }
+
+    /// Refuse the first two denials of this message independently of receipt traffic.
+    pub fn refuse_two_denials(&self, message: MessageRef) {
+        self.inner
+            .denial_refusals
+            .lock()
+            .unwrap()
+            .insert(message, 0);
+    }
+
+    pub fn denials_refused(&self, message: MessageRef) -> u64 {
+        self.inner.denial_refusals.lock().unwrap()[&message]
     }
 
     /// Refuse the next `count` frames of receipts or denials that name `space` with `outcome`.
@@ -868,11 +911,33 @@ where
         notice: Notice,
         proof: Option<(Signed<rtk_proto::Tombstone>, rtk_proto::SignedAnnotation)>,
     ) -> Seq {
+        let digest = notice.digest().unwrap();
+        let at = |seq| self.notice_at(space, seq, notice, proof);
+        self.sequence_own(space, digest, at).await
+    }
+
+    /// Sequence `header` in `space` as if a member had sent it, with none of the checks an honest
+    /// broker makes: who signed it, and whether its request ID is taken.
+    pub async fn sequence_header(&self, space: SpaceId, header: rtk_proto::SignedHeader) -> Seq {
+        let digest = header.digest().unwrap();
+        let at = |seq| Deliver {
+            annotation: self.annotated(space, seq, digest),
+            header,
+            mls: Vec::new(),
+        };
+        self.sequence_own(space, digest, at).await
+    }
+
+    async fn sequence_own<T: rtk_proto::FrameBody>(
+        &self,
+        space: SpaceId,
+        digest: rtk_types::HeaderDigest,
+        at: impl FnOnce(Seq) -> T,
+    ) -> Seq {
         let mut state = self.inner.state.lock().await;
         self.ensure_space(&mut state, space).await.unwrap();
         let log = state.spaces.get_mut(&space).unwrap();
         let now = self.inner.clock.now();
-        let digest = notice.digest().unwrap();
         let request = SendRequest {
             sender_device: log.sequencer.holder(),
             space,
@@ -884,11 +949,11 @@ where
         };
         let decision = log.sequencer.accept(now, request.clone()).unwrap();
         let SequencerDecision::Accepted(acceptance) = &decision else {
-            panic!("a new notice");
+            panic!("a new item");
         };
         let seq = acceptance.seq;
         log.last_at = log.last_at.max(now);
-        let delivered = self.notice_at(space, seq, notice, proof);
+        let delivered = at(seq);
         let primary = &self.inner.primary;
         let mut txn = primary.sequenced(space, self.lease()).await.unwrap();
         let dedup = DedupKey(rtk_crypto::sha256(
@@ -953,6 +1018,23 @@ where
             }
         }
         (frames, through)
+    }
+
+    /// When `message` burns at the latest, by its header and the server's date.
+    pub async fn ends(&self, message: MessageRef) -> Option<rtk_types::Timestamp> {
+        let log = self.log(message.space).await;
+        let item = log
+            .iter()
+            .find(|item| item.annotation.statement.message_ref() == message);
+        let item = item.unwrap();
+        let sent = item.annotation.statement.delivered_at;
+        let triggers = &item.header.statement.burn_class.triggers;
+        let ends = triggers.triggers().iter().map(|trigger| match trigger {
+            rtk_types::BurnTrigger::AtTime { at } => *at,
+            rtk_types::BurnTrigger::AfterDuration { after } => sent.saturating_add(*after),
+            other => panic!("{other:?}"),
+        });
+        ends.min()
     }
 
     /// The messages and commits sequenced in a space, in order.
@@ -1154,7 +1236,7 @@ where
         ));
         let offer = CapabilityOffer::local(
             rtk_proto::mandatory().map(|d| d.capability_id()).chain(
-                ["space.direct", "locator", "register"]
+                ["space.direct", "locator", "register", "store.e1"]
                     .iter()
                     .filter_map(|id| id.parse().ok()),
             ),
@@ -1209,6 +1291,12 @@ where
         self.inner.state.lock().await.sessions.insert(
             number,
             SessionHandle {
+                selected_e1: challenge
+                    .statement
+                    .selection
+                    .ids
+                    .iter()
+                    .any(|id| id.as_str() == "store.e1"),
                 device,
                 principal,
                 outbound,
@@ -1348,9 +1436,12 @@ where
         }
         if frame.is::<rtk_proto::CursorRead>() {
             let read: rtk_proto::CursorRead = frame.open().ok()?;
-            let principal = {
+            let (principal, selected_e1) = {
                 let state = self.inner.state.lock().await;
-                state.sessions.get(&session).map(|handle| handle.principal)
+                state
+                    .sessions
+                    .get(&session)
+                    .map(|handle| (handle.principal, handle.selected_e1))
             }?;
             let max = usize::try_from(read.max).ok()?;
             let refused = {
@@ -1371,6 +1462,8 @@ where
                 .read(read.space, read.after, max, Some(principal))
                 .await;
             let end = CursorEnd {
+                e1_available: (max == 0)
+                    .then(|| selected_e1 && !self.inner.replication_lag.load(Ordering::SeqCst)),
                 space: read.space,
                 through,
             };
@@ -1413,6 +1506,7 @@ where
                     .await;
                 out.extend(frames);
                 let end = CursorEnd {
+                    e1_available: None,
                     space: cursor.space,
                     through,
                 };
@@ -1697,6 +1791,20 @@ where
         }
         if frame.is::<Denial>() {
             let denial: Denial = frame.open().ok()?;
+            if let Some(count) = self
+                .inner
+                .denial_refusals
+                .lock()
+                .unwrap()
+                .get_mut(&denial.message)
+                && *count < 2
+            {
+                *count += 1;
+                let refused = Refused {
+                    outcome: Outcome::Overloaded,
+                };
+                return Some(vec![Frame::wrap(frame.corr, &refused).ok()?]);
+            }
             if let Some(outcome) = self.report_refused([denial.message.space]) {
                 return Some(vec![Frame::wrap(frame.corr, &Refused { outcome }).ok()?]);
             }
@@ -2144,7 +2252,7 @@ where
                 wake_granted: if withheld {
                     WakeLevel::None
                 } else {
-                    header.wake_requested.min(WakeLevel::Urgent)
+                    header.wake_requested
                 },
                 header_digest: digest,
                 epoch,

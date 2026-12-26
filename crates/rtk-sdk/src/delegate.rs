@@ -95,6 +95,7 @@ pub struct DelegateRequestInfo {
     pub thread: ThreadId,
     pub deadline: rtk_types::Timestamp,
     pub claim: Option<(Generation, rtk_types::Timestamp)>,
+    pub last_generation: Generation,
     /// Current deadline after all observed renewals.
     pub claim_expires_at: Option<rtk_types::Timestamp>,
     pub result: Option<(rtk_proto::ResultStatus, MessageRef)>,
@@ -270,6 +271,49 @@ impl DelegatedEndpoint {
         status: rtk_proto::ResultStatus,
         output: Vec<u8>,
     ) -> Result<OutboxId> {
+        self.check_result_thread(space, thread, request).await?;
+        self.endpoint
+            .send_result(space, thread, request, status, output)
+            .await
+    }
+
+    /// Return a fenced result with an optional reply in the delegate's scope.
+    pub async fn result_at(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        result: rtk_proto::ResultPayload,
+        generation: Generation,
+        reply_to: Option<MessageRef>,
+    ) -> Result<OutboxId> {
+        self.check_result_thread(space, thread, result.request)
+            .await?;
+        if let Some(target) = reply_to {
+            let target_thread = self
+                .endpoint
+                .history_entry(target)
+                .await?
+                .filter(|_| target.space == space)
+                .ok_or(Outcome::NotFound)?
+                .thread;
+            self.authorize(OperationRequest {
+                space: Some(space),
+                thread: Some(target_thread),
+                ..OperationRequest::new("send", Vec::new())
+            })
+            .await?;
+        }
+        self.endpoint
+            .result_at(space, thread, result, generation, reply_to)
+            .await
+    }
+
+    async fn check_result_thread(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        request: RequestId,
+    ) -> Result<()> {
         self.authorize(OperationRequest {
             space: Some(space),
             thread: Some(thread),
@@ -285,9 +329,7 @@ impl DelegatedEndpoint {
                 Ok(())
             })
             .await?;
-        self.endpoint
-            .send_result(space, thread, request, status, output)
-            .await
+        Ok(())
     }
     /// Extend the delegate's own claim, with a note.
     pub async fn renew_for(
@@ -394,6 +436,7 @@ pub(crate) fn request_info(
     Ok(DelegateRequestInfo {
         thread: held.header.statement.thread,
         deadline: held.deadline,
+        last_generation: held.last_generation(ctx.tx)?,
         claim: held.claim.map(|c| (c.generation, c.at)),
         claim_expires_at: held.claim.map(|c| c.expires()),
         result: held.result.clone(),

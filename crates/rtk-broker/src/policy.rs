@@ -410,6 +410,8 @@ impl SpacePolicy {
             None => !listed,
             Some(card) => {
                 card.statement.subject == CardSubject::Space(space)
+                    && card.statement.label.is_some()
+                    && card.statement.egress.is_some()
                     && (listed
                         || (self.visibility == Discoverability::Unlisted
                             && card.statement.admission_key.is_some()

@@ -45,6 +45,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-std"] }
 zeroize.workspace = true
+qrcodegen.workspace = true
 
 [features]
 default = ["rehearse", "ohttp"]

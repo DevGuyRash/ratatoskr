@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const CONTROL: &str = "rtk-sdk.space-policy";
 const PENDING: &str = "space-policy-pending";
+const THREAD_BURN: &str = "thread-default-burn";
 const THREAD_RETENTION: &str = "thread-retention-policy";
 const NATIVE_COMMIT: &str = "native-space-commit";
 /// By space, the change of its policy by this device that the broker has not been given yet: it reads
@@ -258,45 +259,25 @@ fn plan_named(
     kind: SpaceKind,
     options: CreationOptions,
 ) -> Result<space::ProposedSpace> {
-    let auditor = template
-        .policy
+    let explicit = options.policy.is_some();
+    let mut policy = options.policy.unwrap_or_else(|| template.policy.clone());
+    policy.set_axes(options.confidentiality, options.discoverability);
+    if !explicit && options.discoverability == rtk_types::Discoverability::Listed {
+        policy.join_mode = listed_join_mode(policy.join_mode);
+    }
+    policy.history_none = matches!(options.group.history, rtk_mls::HistoryPolicy::None);
+    let auditor = policy
         .incident_auditor
         .then(|| ctx.principal())
         .transpose()?;
-    let mut planned = space::plan_space(ctx, template, kind, auditor)?;
+    let mut planned = space::plan_edited_space(ctx, template, kind, auditor, Some(policy))?;
     planned.policy.name = options.name;
-    let explicit = options.policy.is_some();
-    if let Some(policy) = options.policy {
-        planned.policy.policy = policy;
-    }
-    planned
-        .policy
-        .policy
-        .set_axes(options.confidentiality, options.discoverability);
-    crate::transparent::require(&planned.policy, &mut planned.group)?;
-    if !explicit && options.discoverability == rtk_types::Discoverability::Listed {
-        planned.policy.policy.join_mode = listed_join_mode(planned.policy.policy.join_mode);
-    }
-    planned.policy.label = match options.confidentiality {
-        rtk_types::Confidentiality::Transparent => rtk_types::ConfidentialityLabel::Transparent,
-        rtk_types::Confidentiality::Sealed
-            if matches!(
-                planned.policy.label,
-                rtk_types::ConfidentialityLabel::Transparent
-            ) =>
-        {
-            rtk_types::ConfidentialityLabel::Sealed
-        }
-        rtk_types::Confidentiality::Sealed => planned.policy.label,
-    };
     if let Some(retention) = options.retention {
         planned.policy.retention_floor = retention.floor();
         planned.policy.retention_ceiling = retention.ceiling();
     }
     planned.group.profile = options.group.profile;
     planned.group.history = options.group.history;
-    planned.policy.policy.history_none =
-        matches!(planned.group.history, rtk_mls::HistoryPolicy::None);
     planned.group.required.extend(options.group.required);
     planned.group.witness_keys = options.group.witness_keys;
     if let Some(k) = options.witness_k {
@@ -310,11 +291,6 @@ fn plan_named(
     }
     policy_shape(&planned.policy, &planned.group)?;
     space::require_creator_floor(ctx, &planned.policy)?;
-    let principals: Vec<_> = planned.policy.rights.keys().copied().collect();
-    for principal in principals {
-        let rights = space::expected_rights(&planned.policy, principal);
-        planned.policy.rights.insert(principal, rights);
-    }
     planned.statement = Signed::sign(
         space::PolicyStatement {
             generation: Generation(1),
@@ -344,6 +320,45 @@ pub(crate) fn create_named(
 }
 
 impl Endpoint {
+    /// Plan exactly what creation would apply without materializing a group (§6.15).
+    pub async fn preview_named_space(
+        &self,
+        template: TemplateDocument,
+        kind: SpaceKind,
+        options: CreationOptions,
+    ) -> Result<(CreationOptions, rtk_types::ConfidentialityLabel)> {
+        self.inspect(move |ctx| {
+            let planned = plan_named(ctx, template, kind, options)?;
+            let creator = ctx.identity()?.certificate.statement.clone();
+            crate::withdrawal::require_mandatory(ctx.tx)?;
+            crate::withdrawal::require_usable(ctx.tx, &planned.group.required)?;
+            crate::endpoint::with_mls_read(ctx, |_, validation| {
+                Group::check_creation(&creator, &planned.group, validation)?;
+                Ok(())
+            })?;
+            let earned_label =
+                space::earned_label(ctx, planned.space, &planned.policy, &[creator], 0)?.label;
+            let policy = planned.policy;
+            let retention = RetentionClass::new(policy.retention_floor, policy.retention_ceiling)
+                .ok_or(Outcome::PolicyDenied)?;
+            Ok((
+                CreationOptions {
+                    name: policy.name,
+                    confidentiality: policy.policy.confidentiality,
+                    discoverability: policy.policy.discoverability,
+                    policy: Some(policy.policy),
+                    retention: Some(retention),
+                    group: planned.group,
+                    witness_k: Some(policy.witness_k),
+                    kt_max_staleness: Some(policy.kt_max_staleness),
+                    verified_within: Some(policy.verified_within),
+                },
+                earned_label,
+            ))
+        })
+        .await
+    }
+
     pub async fn check_space_administration(&self, space: SpaceId) -> Result<()> {
         self.run(move |ctx| require_admin(ctx, &space::load(ctx.tx, space)?))
             .await
@@ -698,6 +713,7 @@ impl Endpoint {
                     .collect(),
             )?;
             require_author(&record, &next, &group, me, ctx.now)?;
+            crate::withdrawal::require_usable(ctx.tx, &group.required)?;
             // Members keep their own record of who may do what (`keep_governance`).
             next.clear_governance();
             let statement = Signed::sign(
@@ -770,6 +786,18 @@ impl Endpoint {
         title: String,
         retention: Option<RetentionClass>,
     ) -> Result<ThreadId> {
+        self.create_thread_with_policy(space, title, retention, None)
+            .await
+    }
+
+    /// Create a thread with its own envelope and optional replacement default (§8.2).
+    pub async fn create_thread_with_policy(
+        &self,
+        space: SpaceId,
+        title: String,
+        retention: Option<RetentionClass>,
+        default_burn: Option<HeaderBurnClass>,
+    ) -> Result<ThreadId> {
         self.run_changed(move |ctx| {
             let record = space::load(ctx.tx, space)?;
             space::require_sendable(&record)?;
@@ -785,7 +813,11 @@ impl Endpoint {
                 check_thread_retention(&record.policy, value)?;
             }
             let thread = ThreadId::from_bytes(ctx.random());
-            let announcement = space::ThreadAnnouncement { thread, title };
+            let announcement = space::ThreadAnnouncement {
+                thread,
+                title,
+                default_burn,
+            };
             ctx.tx.put(
                 crate::store::kind::THREAD,
                 &space::thread_key(space, thread),
@@ -798,6 +830,7 @@ impl Endpoint {
                     &retention,
                 )?;
             }
+            record_default(ctx, &record, &announcement, retention)?;
             let (name, body) = match retention {
                 Some(retention) => (
                     space::RETAINED_THREAD_CONTROL,
@@ -1021,6 +1054,41 @@ fn check_thread_retention(policy: &SpacePolicy, retention: RetentionClass) -> Re
     }
     Ok(())
 }
+pub(crate) fn default_burn(
+    tx: &crate::store::Tx<'_>,
+    record: &SpaceRecord,
+    thread: ThreadId,
+) -> Result<HeaderBurnClass> {
+    Ok(tx
+        .get(THREAD_BURN, &space::thread_key(record.space, thread))?
+        .unwrap_or_else(|| record.policy.default_burn.clone()))
+}
+
+// Keep the policy when the announcement's title burns, just like the thread envelope.
+fn record_default(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    announcement: &space::ThreadAnnouncement,
+    retention: Option<RetentionClass>,
+) -> Result<()> {
+    let Some(class) = &announcement.default_burn else {
+        return Ok(());
+    };
+    let key = space::thread_key(record.space, announcement.thread);
+    if announcement.thread == record.main_thread
+        || ctx.tx.exists(crate::store::kind::THREAD_ORIGIN, &key)?
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    check_send(record, class)?;
+    let mut envelope = thread_envelope(ctx.tx, record, announcement.thread)?;
+    if let Some(retention) = retention {
+        envelope.retention = retention;
+    }
+    envelope.validate_default(class, ctx.now)?;
+    ctx.tx.put(THREAD_BURN, &key, class)
+}
+
 pub(crate) fn thread_envelope(
     tx: &crate::store::Tx<'_>,
     record: &SpaceRecord,
@@ -1066,6 +1134,9 @@ pub(crate) fn apply_thread(
     history_only: bool,
 ) -> Result<()> {
     let (announcement, retention) = space::decode_retained_thread(name, body)?;
+    if announcement.title.len() > 4096 {
+        return Err(Outcome::Malformed.into());
+    }
     if !history_only {
         if !record.policy.holds_at(sender, "send", ctx.now)
             || !record.policy.holds_at(sender, "read", ctx.now)
@@ -1080,7 +1151,14 @@ pub(crate) fn apply_thread(
             {
                 return Err(Outcome::PolicyDenied.into());
             }
-            ctx.tx.put(THREAD_RETENTION, &key, &retention)?;
+        }
+        record_default(ctx, record, &announcement, retention)?;
+        if let Some(retention) = retention {
+            ctx.tx.put(
+                THREAD_RETENTION,
+                &space::thread_key(record.space, announcement.thread),
+                &retention,
+            )?;
         }
     }
     space::record_thread(
@@ -1103,6 +1181,12 @@ pub(crate) fn record_shared_thread(
     let key = space::thread_key(space, announcement.thread);
     if tx.exists(crate::store::kind::THREAD, &key)? {
         return Ok(());
+    }
+    if let Some(class) = &announcement.default_burn
+        && !tx.exists(THREAD_BURN, &key)?
+        && announcement.thread != space::load(tx, space)?.main_thread
+    {
+        tx.put(THREAD_BURN, &key, class)?;
     }
     // The members' locators name the original (§6.12).
     if !tx.exists(crate::store::kind::THREAD_ORIGIN, &key)? {

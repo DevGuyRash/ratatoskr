@@ -27,6 +27,47 @@
     "scope": "space",
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
+  "approval.ask": {
+    "target": {
+      "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "original": {
+      "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "seq": 0,
+      "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "generation": 1,
+    "audience": {
+      "thread-subscribers": [
+        "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ]
+    }
+  },
+  "approval.decide": {
+    "message": {
+      "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "seq": 0,
+      "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "decision": "reject"
+  },
+  "approval.reject": {
+    "message": {
+      "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "seq": 0,
+      "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  },
+  "approval.status": {
+    "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "space.policy.set_threshold": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "if_generation": 1,
+    "threshold": 2
+  },
   "approval.list": {
     "cursor": null,
     "limit": 1,
@@ -546,7 +587,8 @@
       "reason": "",
       "request": null
     },
-    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "target": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
   "introduction.send": {
     "recipient": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",

@@ -7,7 +7,7 @@ use bytes::Bytes;
 use http::{HeaderMap, Method, StatusCode, header};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
-use tokio::time::timeout_at;
+use tokio::time::{Duration, Instant, timeout_at};
 use zeroize::Zeroizing;
 
 pub const USER_AGENT: &str = "Ratatoskr/0.1";
@@ -126,6 +126,30 @@ impl Connection {
     /// Send one request over this connection. Origin changes are refused before any
     /// request bytes leave; dropping this future closes the connection.
     pub async fn send_http(self, request: HttpRequest, limits: Limits) -> Result<HttpResponse> {
+        self.receive_http(request, limits, None).await
+    }
+
+    /// Stream a successful event-stream response with a 35-second idle limit.
+    /// Dial with [`Limits::event_stream`] for the broker stream lifetime. The
+    /// caller drives this future alongside the receiver. Dropping it closes
+    /// the connection, including when the receiver is applying backpressure (§5).
+    pub async fn receive_events(
+        self,
+        request: HttpRequest,
+        limits: Limits,
+        chunks: tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> Result<()> {
+        self.receive_http(request, limits, Some(chunks))
+            .await
+            .map(|_| ())
+    }
+
+    async fn receive_http(
+        self,
+        request: HttpRequest,
+        limits: Limits,
+        events: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+    ) -> Result<HttpResponse> {
         request.check(limits)?;
         limits.deadlines()?;
         if request.destination.origin() != &self.origin {
@@ -167,10 +191,20 @@ impl Connection {
             header::CONNECTION,
             header::HeaderValue::from_static("close"),
         );
+        // Allow one missed 15-second broker heartbeat plus scheduling slack.
+        // Only nonempty body data (including SSE comments) renews this timer.
+        // The outer deadline also bounds a blocked consumer.
+        let next_deadline = || {
+            if events.is_some() {
+                deadline.min(Instant::now() + Duration::from_secs(35))
+            } else {
+                deadline
+            }
+        };
         let operation = async {
-            let response = sender
-                .send_request(outgoing)
+            let response = timeout_at(next_deadline(), sender.send_request(outgoing))
                 .await
+                .map_err(|_| Error::new(ErrorKind::Deadline))?
                 .map_err(|error| transport_error(&error))?;
             let (parts, mut incoming) = response.into_parts();
             progress.received(parts.status.as_u16());
@@ -185,14 +219,40 @@ impl Connection {
                 {
                     return Err(Error::new(ErrorKind::ResponseTooLarge));
                 }
+                if events.is_some()
+                    && (parts.status != StatusCode::OK
+                        || parts
+                            .headers
+                            .get(header::CONTENT_TYPE)
+                            .is_none_or(|v| v != "text/event-stream"))
+                {
+                    return Err(Error::new(ErrorKind::Transport));
+                }
+                let mut remaining = limits.response_bytes;
                 let mut body = Zeroizing::new(Vec::new());
-                while let Some(frame) = incoming.frame().await {
+                let mut read_by = next_deadline();
+                while let Some(frame) = timeout_at(read_by, incoming.frame())
+                    .await
+                    .map_err(|_| Error::new(ErrorKind::Deadline))?
+                {
                     let frame = frame.map_err(|error| transport_error(&error))?;
                     if let Ok(chunk) = frame.into_data() {
-                        if chunk.len() > limits.response_bytes.saturating_sub(body.len()) {
+                        if chunk.len() > remaining {
                             return Err(Error::new(ErrorKind::ResponseTooLarge));
                         }
-                        body.extend_from_slice(&chunk);
+                        remaining -= chunk.len();
+                        if let Some(events) = &events {
+                            if chunk.is_empty() {
+                                continue;
+                            }
+                            read_by = next_deadline();
+                            timeout_at(read_by, events.send(chunk.to_vec()))
+                                .await
+                                .map_err(|_| Error::new(ErrorKind::Deadline))?
+                                .map_err(|_| Error::new(ErrorKind::Transport))?;
+                        } else {
+                            body.extend_from_slice(&chunk);
+                        }
                     }
                 }
                 Ok(body)

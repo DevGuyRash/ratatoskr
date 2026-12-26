@@ -349,6 +349,85 @@ async fn a_digest_waits_for_its_cadence_and_reports_only_a_bucketed_count() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_digest_flushes_the_handled_prefix_and_resumes_at_the_first_unheld_row() {
+    use rtk_bridges::{
+        digest::Activity,
+        notice::{Event, Locator},
+    };
+
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new(
+        Mode::Notify {
+            opt_ins: OptIns::default(),
+            cadence: Cadence::Hourly,
+            choice: DigestChoice::Summary,
+        },
+        true,
+    )
+    .await;
+    let now = s.world.pki.now();
+    let manual = rtk_env::ManualClock::new(now);
+    let sender = s.sender(Arc::new(manual.clone()));
+    sender.pass(&s.registration, &s.aliases).await.unwrap();
+    let cursor = s.registration.cursor().await.unwrap();
+    s.peer_says("fits").await;
+    s.peer_says("next digest").await;
+    let rows = s
+        .bob
+        .endpoint
+        .deliverable_after(s.space, cursor, 2)
+        .await
+        .unwrap();
+    let first = rows[0].message;
+    let next = rows[1].message;
+
+    // Fill all but one slot with references no longer visible at delivery. The sender
+    // must reach the eligibility check even though the last real row cannot fit.
+    let locator = Locator::parse(s.bob.endpoint.create_locator(first).await.unwrap()).unwrap();
+    let authorization = rtk_delivery::NotifyAuthorization {
+        registration: Ok(()),
+        space_policy: Ok(()),
+        event_opted_in: true,
+        burn: Ok(()),
+    };
+    for i in 0..1023 {
+        let activity = Activity {
+            message: rtk_types::MessageRef {
+                seq: rtk_types::Seq(10000 + i),
+                ..first
+            },
+            event: Event::NewMessage,
+            locator: locator.clone(),
+            sender: None,
+            per_principal_burn: false,
+        };
+        s.registration
+            .accumulate(activity, &authorization, now)
+            .await
+            .unwrap();
+    }
+    manual.advance(DurationMs::from_hours(1));
+    let due = sender.pass(&s.registration, &s.aliases).await.unwrap();
+    assert_eq!((due.observed, due.delivered), (1, true));
+    assert_eq!(s.registration.cursor().await.unwrap(), first.seq);
+    assert!(s.registration.pending().await.unwrap().is_empty());
+    assert_eq!(s.notices()[0]["count"], "1");
+    let later = sender.pass(&s.registration, &s.aliases).await.unwrap();
+    assert_eq!((later.observed, later.delivered), (1, false));
+    assert_eq!(s.registration.pending().await.unwrap(), vec![next]);
+    manual.advance(DurationMs::from_hours(1));
+    assert!(
+        sender
+            .pass(&s.registration, &s.aliases)
+            .await
+            .unwrap()
+            .delivered
+    );
+    assert_eq!(s.fake.count(), 2);
+    assert!(s.registration.pending().await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_view_once_message_reports_only_new_message_even_when_mentions_are_opted_in() {
     let _serial = SERIAL.lock().await;
     let s = Scenario::new(

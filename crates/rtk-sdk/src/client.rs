@@ -61,7 +61,7 @@ use rtk_proto::{
     Overloaded, Receipts, Refused, SendAccepted, SessionClose, SessionId, SessionProof,
     SessionProve, SessionReady, SessionResume, Signed, caps,
 };
-use rtk_types::{DurationMs, HasOutcome, Outcome, Seq, SpaceId};
+use rtk_types::{CapabilityId, DurationMs, HasOutcome, Outcome, Seq, SpaceId};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
@@ -116,6 +116,22 @@ impl SessionBatch {
 pub trait Connector: Send + 'static {
     /// The transport type.
     type Transport: FrameTransport + 'static;
+    /// Deployment policy (§23.2). These capabilities must be both selected and proven
+    /// by the broker. Read once before dialing so reconnects cannot weaken the policy.
+    fn required_proven(&self) -> &[CapabilityId] {
+        &[]
+    }
+
+    /// The trusted connector must independently establish the build and configuration
+    /// currently serving this connection for the pinned broker key. A peer-supplied
+    /// manifest alone is insufficient. Return None whenever that binding is unknown.
+    fn broker_evidence(
+        &self,
+        _broker: &rtk_crypto::VerifyingKey,
+    ) -> Option<&rtk_labels::VerifiedManifest> {
+        None
+    }
+
     /// Connect.
     fn connect(
         &mut self,
@@ -587,6 +603,10 @@ impl BrokerClient {
                         outcome: Outcome::DeviceDuplicate,
                         ..
                     } => return Err(Outcome::DeviceDuplicate.into()),
+                    ClientStatus::SessionHeld {
+                        outcome: outcome @ Outcome::UnsupportedRequirement { .. },
+                        ..
+                    } => return Err(outcome.clone().into()),
                     _ => {}
                 }
                 status
@@ -631,6 +651,51 @@ impl BrokerClient {
             (Err(_), OutboxStatus::Held(outcome)) => Err(SdkError::Outcome(outcome)),
             (accepted, _) => accepted,
         }
+    }
+
+    /// Read the sequencer position without requesting any deliveries. Published consent
+    /// and space policy travel in sealed control messages. Only the independently running
+    /// receiver may apply them. A preview can wait for that receiver, never drive it.
+    pub async fn preview_current<F: std::future::Future>(
+        &self,
+        space: SpaceId,
+        timeout: Duration,
+        reads: F,
+    ) -> Result<F::Output> {
+        let head = self.preview_head(space, timeout).await?;
+        Ok(Endpoint::preview_at(head, reads).await)
+    }
+
+    async fn preview_head(&self, space: SpaceId, timeout: Duration) -> Result<CursorEnd> {
+        Endpoint::preview_reads(async {
+            tokio::time::timeout(timeout, async {
+                let mut changes = self.endpoint.changes();
+                let after = self.endpoint.space_position(space).await?.cursor;
+                let end: CursorEnd = self
+                    .request(
+                        &CursorRead {
+                            space,
+                            after,
+                            max: 0,
+                        },
+                        timeout,
+                    )
+                    .await?;
+                if end.space != space || end.through < after {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+                while self.endpoint.space_position(space).await?.cursor < end.through {
+                    changes
+                        .changed()
+                        .await
+                        .map_err(|_| SdkError::Outcome(Outcome::TargetUnavailable))?;
+                }
+                Ok(end)
+            })
+            .await
+            .unwrap_or(Err(SdkError::Outcome(Outcome::TimedOut)))
+        })
+        .await
     }
 
     /// Wait until this device has applied everything that the sequencer has of `space` when it answers.
@@ -839,7 +904,11 @@ impl BrokerClient {
         self.commands
             .send(Command::Close)
             .await
-            .map_err(|_| SdkError::Outcome(Outcome::TargetUnavailable))
+            .map_err(|_| SdkError::Outcome(Outcome::TargetUnavailable))?;
+        // Dropping the last handle aborts the driver. Let it finish session.close
+        // first, as an HTTPS session can outlive the socket that carried a request.
+        self.commands.closed().await;
+        Ok(())
     }
 
     /// Close the session and observe the driver ending.
@@ -1072,6 +1141,7 @@ async fn drive<C: Connector>(
     mut sending: bool,
     native: bool,
 ) {
+    let required_proven = connector.required_proven().to_vec();
     let mut backoff = Backoff::new();
     let mut attempts = ApplyAttempts::default();
     let mut sends = SendAttempts::default();
@@ -1100,6 +1170,10 @@ async fn drive<C: Connector>(
                     &mut commands,
                     &status,
                     SessionMode {
+                        proof: BrokerProof {
+                            required: &required_proven,
+                            evidence: connector.broker_evidence(&endpoint.inner.trust.broker),
+                        },
                         native,
                         sending: &mut sending,
                         flush_asked: &flush,
@@ -1343,7 +1417,8 @@ async fn handshake<T: FrameTransport>(
     mut transport: T,
     exporter: Option<[u8; 32]>,
     rotated: bool,
-) -> Result<Option<Session<T>>> {
+    proof: BrokerProof<'_>,
+) -> Result<std::result::Result<Session<T>, SessionEnd>> {
     let (identity, keys) = if rotated {
         endpoint.rotated_identity().await?
     } else {
@@ -1368,6 +1443,17 @@ async fn handshake<T: FrameTransport>(
     let challenge: Signed<BrokerChallenge> = frame.open()?;
     let statement = challenge.verify(&endpoint.inner.trust.broker)?.clone();
     statement.check(&hello)?;
+    // Check the authenticated selection before signing it or sending credentials.
+    for id in proof.required {
+        if !statement.selection.contains(id)
+            || rtk_labels::require_capability(id.as_str(), proof.evidence).is_err()
+        {
+            return Ok(Err(SessionEnd::StepHeld {
+                step: SessionStep::Start,
+                outcome: Outcome::UnsupportedRequirement { id: id.clone() },
+            }));
+        }
+    }
     let (own, broker) = (endpoint.now().as_millis(), statement.issued_at.as_millis());
     let ahead = i64::try_from(own).unwrap_or(i64::MAX) - i64::try_from(broker).unwrap_or(i64::MAX);
     endpoint
@@ -1383,8 +1469,12 @@ async fn handshake<T: FrameTransport>(
         expires: endpoint.now().saturating_add(SESSION_LIFETIME),
     };
     let proof = Signed::sign(proof, keys.signing())?;
-    transport
-        .send(Frame::wrap(
+    crate::https::prove(
+        endpoint,
+        &key,
+        statement.session,
+        &mut transport,
+        Frame::wrap(
             0,
             &SessionProve {
                 proof,
@@ -1392,18 +1482,19 @@ async fn handshake<T: FrameTransport>(
                 credential: identity.credential,
                 authority: Some(rtk_codec::to_vec(&identity.authority)?),
             },
-        )?)
-        .await?;
+        )?,
+    )
+    .await?;
     // Only the authenticated broker's response to our device proof may
     // quarantine a new connection. An earlier refusal cannot retire a key.
     let ready: SessionReady = match recv_within(&mut transport, HANDSHAKE_DEADLINE).await {
-        Err(SdkError::Outcome(Outcome::DeviceDuplicate)) => return Ok(None),
+        Err(SdkError::Outcome(Outcome::DeviceDuplicate)) => return Ok(Err(SessionEnd::Duplicate)),
         response => response?.open()?,
     };
     if ready.session != statement.session {
         return Err(SdkError::Outcome(Outcome::SignatureInvalid));
     }
-    Ok(Some(Session {
+    Ok(Ok(Session {
         transport,
         key,
         session: statement.session,
@@ -1543,9 +1634,15 @@ impl Inflight {
     }
 }
 
+struct BrokerProof<'a> {
+    required: &'a [CapabilityId],
+    evidence: Option<&'a rtk_labels::VerifiedManifest>,
+}
+
 /// How a session runs, and the counts of failed attempts to apply items, to prepare queued
 /// messages and to take the steps of a session that the driver keeps from one session to the next.
 struct SessionMode<'a> {
+    proof: BrokerProof<'a>,
     native: bool,
     /// Whether this session sends what the outbox holds.
     sending: &'a mut bool,
@@ -1568,6 +1665,7 @@ async fn run_session<T: FrameTransport>(
     mode: SessionMode<'_>,
 ) -> Result<SessionEnd> {
     let SessionMode {
+        proof,
         native,
         sending,
         flush_asked,
@@ -1581,12 +1679,13 @@ async fn run_session<T: FrameTransport>(
             let spaces: BTreeSet<SpaceId> = endpoint.spaces().await?.into_iter().collect();
             Ok((
                 spaces,
-                handshake(endpoint, transport, exporter, rotated).await?,
+                handshake(endpoint, transport, exporter, rotated, proof).await?,
             ))
         })
         .await?;
-    let Some(mut session) = session else {
-        return Ok(SessionEnd::Duplicate);
+    let mut session = match session {
+        Ok(session) => session,
+        Err(end) => return Ok(end),
     };
     if rotated {
         endpoint.switch_device_key().await?;
@@ -2177,6 +2276,11 @@ async fn handle_frame(
             notice.annotation.statement.space,
             notice.annotation.statement.seq,
         );
+        // The burn and sender's signed report commit together. Read it even if the
+        // sender stayed online through expiry, racing an earlier empty report page.
+        if matches!(notice.notice, rtk_broker::wire::Notice::Burn(_)) {
+            inflight.kept.entry(at.0).or_insert(0);
+        }
         match endpoint.apply_initial_broker_notice(notice).await {
             Ok(()) => {
                 attempts.applied(at);
@@ -2316,10 +2420,7 @@ async fn handle_frame(
         } else if let Some((space, taken)) = inflight.kept_reads.remove(&frame.corr) {
             // A space this device is no member of any more has nothing left for it, and an older
             // broker keeps nothing.
-            if matches!(
-                outcome,
-                Outcome::Overloaded | Outcome::TargetUnavailable | Outcome::Fenced
-            ) {
+            if report_waits(&outcome) {
                 let due = tokio::time::Instant::now() + KEPT_RETRY;
                 inflight.kept_later.insert(space, (due, taken));
             }
@@ -2431,6 +2532,8 @@ async fn handle_frame(
     Ok(None)
 }
 
+const ACTIVATION_OVERLOAD: &str = "activation-overload";
+
 /// Take in what recipients reported of this device's messages, as it comes or from what the broker
 /// kept. Taking the same again changes nothing.
 async fn take_reports(endpoint: &Endpoint, receipts: Receipts, denials: Vec<Denial>) -> Result<()> {
@@ -2441,6 +2544,22 @@ async fn take_reports(endpoint: &Endpoint, receipts: Receipts, denials: Vec<Deni
     endpoint
         .run_changed(move |ctx| {
             for denial in denials {
+                // Slot pressure is historical, never a refusal or the outcome of a request.
+                // Replaying it must not overwrite a refusal from this or another recipient.
+                if denial.outcome == Outcome::Overloaded {
+                    ctx.tx.put(
+                        ACTIVATION_OVERLOAD,
+                        &rtk_codec::to_vec(&denial.message)?,
+                        &(),
+                    )?;
+                    continue;
+                }
+                // A late individual refusal cannot undo the broker's final pool decision.
+                if crate::client::denial(ctx.tx, denial.message)?
+                    == Some(Outcome::NoWillingExecutor)
+                {
+                    continue;
+                }
                 ctx.tx.put(
                     kind::DENIAL,
                     &crate::store::seq_key(denial.message.space, denial.message.seq),
@@ -2604,6 +2723,24 @@ impl Endpoint {
         self.inner
             .regressed
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// A recipient reported activation pressure on this wake (§15.2). The accepted
+    /// message stays queued. Wait a second before checking progress or sending more.
+    /// This records an event, not the current availability of any particular agent.
+    pub async fn activation_overload(
+        &self,
+        message: rtk_types::MessageRef,
+    ) -> Result<Option<Overloaded>> {
+        self.run(move |ctx| {
+            Ok(ctx
+                .tx
+                .exists(ACTIVATION_OVERLOAD, &rtk_codec::to_vec(&message)?)?
+                .then_some(Overloaded {
+                    retry_after: rtk_types::DurationMs::from_secs(1),
+                }))
+        })
+        .await
     }
 
     /// The typed denial a recipient returned for one of this endpoint's messages.

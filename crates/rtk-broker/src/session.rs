@@ -269,6 +269,8 @@ pub(crate) struct Session {
     /// The session's bounded live channel. Whoever pumps deliveries holds this lock while it
     /// waits; subscribing needs only the outbox, so a waiting pump never blocks a resume.
     pub(crate) live: tokio::sync::Mutex<mpsc::Receiver<Live>>,
+    /// One scheduler shared by the HTTPS requests of this session (§5).
+    pub(crate) http_lanes: std::sync::OnceLock<crate::lanes::HttpLanes>,
     /// One coalesced notification slot: new catch-up work wakes every delivery consumer.
     pub(crate) delivery_changed: tokio::sync::watch::Sender<()>,
     /// The spaces subscribed, for unsubscribing when the session ends.
@@ -353,7 +355,7 @@ impl Sessions {
     }
 
     /// Step 2: answer a hello with a signed challenge.
-    pub(crate) fn hello<P, J>(
+    pub(crate) async fn hello<P, J>(
         &self,
         shared: &Shared<P, J>,
         hello: ClientHello,
@@ -362,8 +364,17 @@ impl Sessions {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
+        let durability = shared.journals.primary.primary_durability().await?;
+        let mut offer = shared.offer.clone();
+        offer
+            .ids
+            .retain(|id| id.as_str() != rtk_types::capabilities::STORE_E1);
+        if durability.supports_e1()
+            && let Some(def) = rtk_types::capabilities::lookup(rtk_types::capabilities::STORE_E1)
+        {
+            offer.ids.insert(def.capability_id());
+        }
         let now = shared.now();
-        let offer = shared.offer.clone();
         let selection = rtk_proto::negotiate(&offer, &hello.offer)?;
         let session = SessionId::from_bytes(random());
         let challenge = BrokerChallenge {
@@ -527,6 +538,7 @@ impl Sessions {
             outbox: tokio::sync::Mutex::new(Outbox::new(tx.clone())),
             questions: tokio::sync::Semaphore::new(crate::identity_admission::QUESTIONS),
             live: tokio::sync::Mutex::new(rx),
+            http_lanes: Default::default(),
             delivery_changed: tokio::sync::watch::channel(()).0,
             subscribed: Mutex::new(BTreeSet::new()),
             closer: closer.clone(),
@@ -673,6 +685,7 @@ impl Sessions {
             outbox: tokio::sync::Mutex::new(Outbox::new(tx.clone())),
             questions: tokio::sync::Semaphore::new(crate::identity_admission::QUESTIONS),
             live: tokio::sync::Mutex::new(rx),
+            http_lanes: Default::default(),
             delivery_changed: tokio::sync::watch::channel(()).0,
             subscribed: Mutex::new(BTreeSet::new()),
             closer: closer.clone(),
@@ -772,9 +785,12 @@ impl Sessions {
         // about it already changes nothing, and what a stop cut off goes on.
         let expulsions = async {
             let mut revoked = 0;
+            let mut retries = VecDeque::new();
             loop {
                 every(EXPULSIONS).await;
-                revoked = self.expel_revoked(&shared, service, revoked).await;
+                revoked = self
+                    .expel_revoked(&shared, service, revoked, &mut retries)
+                    .await;
             }
         };
         // A declaration lapses, and an objection window ends, though nobody writes anything.
@@ -828,19 +844,25 @@ impl Sessions {
         shared: &Arc<Shared<P, J>>,
         service: &Arc<dyn crate::DeviceCodeService>,
         from: u64,
+        retries: &mut VecDeque<PrincipalId>,
     ) -> u64
     where
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
-        let (mut next, principals) = match service.revoked(from).await {
+        let (next, principals) = match service.revoked(from).await {
             Ok(answer) => answer,
             Err(error) => {
                 tracing::debug!(outcome = %error.outcome(), "the organization's authority does not say now whom it revoked");
-                return from;
+                (from, vec![])
             }
         };
-        for principal in principals {
+        // Give new pages the first turn. Rotate at most eight old failures per round,
+        // even on a page read error. Snapshot the count before adding new failures.
+        let retry_count = retries.len().min(8);
+        let mut work = principals;
+        work.extend(retries.drain(..retry_count));
+        for principal in work {
             let put_out = async {
                 match crate::identity::follow(shared, principal).await? {
                     Some(expelled) => {
@@ -852,7 +874,7 @@ impl Sessions {
             // One that has to wait holds up nobody else.
             if let Err(error) = put_out.await {
                 tracing::warn!(%principal, outcome = %error.outcome(), "a member whom the organization's authority revoked is put out in a later round");
-                next = from;
+                retries.push_back(principal);
             }
         }
         next
@@ -1339,7 +1361,7 @@ struct Ready {
 
 /// A session's delivery state.
 pub(crate) struct Outbox {
-    tx: mpsc::Sender<Live>,
+    pub(crate) tx: mpsc::Sender<Live>,
     spaces: BTreeMap<SpaceId, Sub>,
     last_page: Option<SpaceId>,
     ready: VecDeque<Ready>,
@@ -2353,7 +2375,12 @@ where
         }
         (caps::SIGNATURE_BINDING, core_ops::CURSOR_READ) => {
             let read: CursorRead = frame.open()?;
-            cursor_read(shared, &caller, read).await
+            let selected = session
+                .selection
+                .ids
+                .iter()
+                .any(|id| id.as_str() == rtk_types::capabilities::STORE_E1);
+            cursor_read(shared, &caller, read, selected).await
         }
         (caps::SIGNATURE_BINDING, core_ops::SESSION_RESUME) => {
             let resume: SessionResume = frame.open()?;
@@ -3201,9 +3228,28 @@ where
             let service = router.route(&frame.cap, &op);
             match service {
                 Some(service) if selected => {
+                    let mut selection = session.selection.clone();
+                    if selection
+                        .ids
+                        .iter()
+                        .any(|id| id.as_str() == rtk_types::capabilities::STORE_E1)
+                        && !shared
+                            .journals
+                            .primary
+                            .primary_durability()
+                            .await?
+                            .supports_e1()
+                    {
+                        selection
+                            .ids
+                            .retain(|id| id.as_str() != rtk_types::capabilities::STORE_E1);
+                        if frame.cap.as_str() == rtk_types::capabilities::STORE_E1 {
+                            return Err(BrokerError::refused(Outcome::CapabilityAbsent));
+                        }
+                    }
                     let handled = service.handle(ServiceRequest {
                         caller,
-                        selection: session.selection.clone(),
+                        selection,
                         frame,
                         authority: crate::context::authority(shared),
                     });
@@ -3912,6 +3958,7 @@ async fn cursor_read<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &Caller,
     read: CursorRead,
+    e1_selected: bool,
 ) -> BrokerResult<Vec<Frame>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -3930,11 +3977,17 @@ where
         .unwrap_or(usize::MAX)
         .clamp(1, shared.limits.catch_up_page);
     let from = Seq(read.after.0.saturating_add(1)).max(recipient.joined_at);
-    let items = shared
-        .journals
-        .primary
-        .read_space_from(read.space, from, max)
-        .await?;
+    // A zero-item read asks only for the authorized high-water mark (§21.5).
+    // It must never send a delivery into the caller's ordinary receive loop.
+    let items = if read.max == 0 {
+        Vec::new()
+    } else {
+        shared
+            .journals
+            .primary
+            .read_space_from(read.space, from, max)
+            .await?
+    };
     // Fewer than it asked for: there is nothing more to read.
     let mut whole = items.len() < max;
     let recovery_burns = if shared.journals.mode() == crate::journal::ServingMode::FailClosed
@@ -4018,9 +4071,22 @@ where
         Ok(frames)
     })
     .await?;
+    // The signed selection is a ceiling. The primary can lose its quorum mid-session.
+    let e1_available = if read.max == 0 {
+        shared
+            .journals
+            .primary
+            .primary_durability()
+            .await
+            .ok()
+            .map(|d| e1_selected && d.supports_e1())
+    } else {
+        None
+    };
     frames.push(Frame::wrap(
         0,
         &CursorEnd {
+            e1_available,
             space: read.space,
             through,
         },
