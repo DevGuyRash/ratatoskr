@@ -4,10 +4,10 @@ use common::*;
 use rtk_broker::{
     MetadataExtension, SpacePolicy,
     metadata::Decision,
-    wire::{SpaceCreate, SpaceCreated},
+    wire::{Accepted, SpaceCreate, SpaceCreated},
 };
-use rtk_proto::{Card, JoinMode, PublicHeader, SendAccepted, Signed};
-use rtk_types::{Discoverability, Outcome, SpaceId, WakeLevel};
+use rtk_proto::{Card, Cursor, Frame, JoinMode, PublicHeader, SendAccepted, SessionResume, Signed};
+use rtk_types::{Discoverability, Outcome, Seq, SpaceId, WakeLevel};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -16,6 +16,7 @@ use tokio::sync::oneshot;
 
 on_both! {
     policy_isolation_delivery_and_retry => delivery;
+    live_https_progress_without_federation => https_delivery;
     only_listed_covered_slots_move => ranking;
     coalesced_wakes_respect_the_second_ceiling => joined;
 }
@@ -68,8 +69,15 @@ impl MetadataExtension for Policy {
     }
 }
 
-async fn delivery(env: Env) {
-    let space = SpaceId::from_bytes(random16());
+async fn gated_broker(
+    env: &Env,
+    space: SpaceId,
+) -> (
+    TestBroker,
+    Arc<Policy>,
+    oneshot::Receiver<()>,
+    oneshot::Sender<()>,
+) {
     let (entered, running) = oneshot::channel();
     let (release, resume_policy) = oneshot::channel();
     let policy = Arc::new(Policy {
@@ -83,6 +91,13 @@ async fn delivery(env: Env) {
     };
     start.limits.compute_threads = 1;
     let broker = env.start(start).await;
+    assert!(broker.federation_addr.is_none());
+    (broker, policy, running, release)
+}
+
+async fn delivery(env: Env) {
+    let space = SpaceId::from_bytes(random16());
+    let (broker, policy, running, release) = gated_broker(&env, space).await;
     let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
     let mut member = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
     let reply = owner
@@ -130,6 +145,111 @@ async fn delivery(env: Env) {
     let retry: SendAccepted = open_or_refusal(&owner.call(&send).await).unwrap();
     assert!(retry.deduplicated);
     assert_eq!(first.annotation, retry.annotation);
+    broker.stop().await;
+}
+
+async fn https_delivery(env: Env) {
+    let space = SpaceId::from_bytes(random16());
+    let elsewhere = SpaceId::from_bytes(random16());
+    let (broker, _, running, release) = gated_broker(&env, space).await;
+    let id = env.org.identity();
+    let mut client = Https::new(broker.addr, &env.ca);
+    client.establish(&id).await.unwrap();
+    let create = |space| SpaceCreate {
+        space,
+        epoch: 0,
+        policy: SpacePolicy::new_private(id.principal),
+    };
+    let subscribe = SessionResume {
+        cursors: vec![
+            Cursor {
+                space,
+                after: Seq(0),
+            },
+            Cursor {
+                space: elsewhere,
+                after: Seq(0),
+            },
+        ],
+    };
+    let setup = client
+        .frames(vec![
+            Frame::wrap(1, &create(space)).unwrap(),
+            Frame::wrap(2, &create(elsewhere)).unwrap(),
+            Frame::wrap(3, &subscribe).unwrap(),
+        ])
+        .await;
+    open_or_refusal::<SpaceCreated>(&setup[0]).unwrap();
+    open_or_refusal::<SpaceCreated>(&setup[1]).unwrap();
+    open_or_refusal::<Accepted>(&setup[2]).unwrap();
+
+    // Put the covered space first in the same signed POST. Its policy cannot
+    // finish until the other send has been acknowledged and delivered.
+    let slow = message(&id, space, 0, &Spec::text(), b"routed");
+    let fast = message(&id, elsewhere, 0, &Spec::text(), b"other");
+    let requests = vec![
+        Frame::wrap(11, &slow).unwrap(),
+        Frame::wrap(12, &fast).unwrap(),
+    ];
+    let independent = tokio::time::timeout(WAIT, async {
+        let reply = client
+            .authed(
+                "POST",
+                "/v1/frames?live=1",
+                rtk_codec::to_vec(&requests).unwrap(),
+            )
+            .await;
+        assert_eq!(reply.status, 200);
+        let answers: Vec<Frame> = rtk_codec::from_slice(&reply.body).unwrap();
+        running.await.unwrap();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].corr, 12);
+        let accepted: SendAccepted = open_or_refusal(&answers[0]).unwrap();
+        loop {
+            for frame in client.poll(500).await {
+                if let Some(item @ Item::Message(_)) = Item::from_frame(&frame) {
+                    item.annotation().verify(&broker.key).unwrap();
+                    assert_eq!(item.space(), elsewhere);
+                    assert_eq!(item.body().unwrap(), b"other");
+                    assert_eq!(
+                        item.annotation().statement.message_ref(),
+                        accepted.annotation.statement.message_ref()
+                    );
+                    return accepted;
+                }
+            }
+        }
+    })
+    .await
+    .expect("the unrelated space progressed while the guest was blocked");
+    release.send(()).unwrap();
+    let deferred: SendAccepted = tokio::time::timeout(WAIT, async {
+        loop {
+            for frame in client.poll(500).await {
+                if frame.corr == 11 {
+                    return open_or_refusal(&frame).unwrap();
+                }
+            }
+        }
+    })
+    .await
+    .expect("the live session received the deferred answer");
+    assert_eq!(deferred.annotation.statement.space, space);
+
+    // Omitting the opt-in restores ordered answers even on this same session.
+    let ordered = client
+        .frames(vec![
+            Frame::wrap(21, &slow).unwrap(),
+            Frame::wrap(22, &fast).unwrap(),
+        ])
+        .await;
+    assert_eq!(ordered.len(), 2);
+    for (frame, corr, original) in [(&ordered[0], 21, deferred), (&ordered[1], 22, independent)] {
+        assert_eq!(frame.corr, corr);
+        let retry: SendAccepted = open_or_refusal(frame).unwrap();
+        assert!(retry.deduplicated);
+        assert_eq!(retry.receipt, original.receipt);
+    }
     broker.stop().await;
 }
 

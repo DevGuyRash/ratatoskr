@@ -739,7 +739,7 @@ where
     let retry_after = rtk_types::DurationMs::from_millis(server.shared.limits.retry_after_ms);
     let mut size = 0usize;
     // A signed opt-in preserves synchronous answers for request-only clients.
-    let lanes = (server.shared.federation.is_some()
+    let lanes = ((server.shared.federation.is_some() || server.shared.metadata.is_some())
         && query_value(&parts.uri, "live") == Some("1"))
     .then(|| {
         session

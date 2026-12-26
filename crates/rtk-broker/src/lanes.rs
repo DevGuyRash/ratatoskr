@@ -37,7 +37,7 @@ enum Lane {
 
 /// Where a request went.
 pub(crate) enum Placed {
-    /// Nowhere: no other broker is needed, so the connection answers it itself.
+    /// The connection can answer directly without waiting on a peer or policy.
     Here(Frame),
     /// In a lane. Its answer comes from [`Lanes::answers`].
     Waits,
@@ -246,7 +246,7 @@ impl Lanes {
 }
 
 /// A client receiving live answers on poll/events can leave a request with the
-/// same scheduler WSS uses. Only placement waits here, never a partner's reply.
+/// same scheduler WSS uses. The POST waits only for placement in the lane.
 pub(crate) struct HttpLanes(
     tokio::sync::mpsc::Sender<(Frame, tokio::sync::oneshot::Sender<Placed>)>,
 );
