@@ -6,6 +6,8 @@ mod sdk;
 use common::*;
 #[path = "support/gateway_use.rs"]
 mod gateway_use;
+#[path = "support/group.rs"]
+mod group;
 #[path = "support/link_fixture.rs"]
 mod link_fixture;
 #[path = "support/remote.rs"]
@@ -21,8 +23,8 @@ use rtk_gateway::{
 use rtk_proto::{DerivativeValue, Payload, PrincipalKind, TextPayload};
 use rtk_sdk::provision::{Connection, RemoteBrokerProvision};
 use rtk_sdk::services::http_signatures;
-use rtk_sdk::{BrokerClient, Compose, SpaceKind};
-use rtk_types::{DurationMs, KeyCustody};
+use rtk_sdk::{BrokerClient, Compose};
+use rtk_types::DurationMs;
 use std::{path::Path, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use zeroize::Zeroizing;
@@ -311,98 +313,14 @@ async fn http(
     response
 }
 async fn scenario(mut env: Env) {
-    env.seed = [19; 32];
-    let mut pki = sdk::system_pki();
-    let mut seed = [0; 32];
-    rtk_crypto::hkdf_sha256(
-        b"ratatoskr.broker.keys/1",
-        &env.seed,
-        b"ratatoskr.broker.signing",
-        &mut seed,
-    )
-    .unwrap();
-    pki.broker = SigningKey::generate(&mut SeededRng::from_seed(seed), KeyClass::Broker);
-    let broker = env
-        .start(Start {
-            trust: Some(vec![rtk_broker::TrustAnchor {
-                org: pki.org,
-                root: pki.root.verifying_key(),
-                authorities: vec![pki.authority_cert.clone()],
-                namespace: None,
-                probationary: false,
-                generation: 0,
-                signers: Some(pki.signers()),
-            }]),
-            ..Default::default()
-        })
-        .await;
+    let group::Group {
+        broker,
+        pki,
+        member,
+        client,
+        space,
+    } = group::start(&mut env).await;
     let operator: rtk_types::OperatingParty = "gateway test operator".parse().unwrap();
-    let member = sdk::Member::enroll_with_custody(
-        &pki,
-        815,
-        PrincipalKind::Human,
-        pki.feeds(1),
-        KeyCustody::OperatedBy(operator.clone()),
-    )
-    .await;
-    let identity = member.endpoint.identity().await.unwrap();
-    broker
-        .running
-        .kt_append(
-            rtk_kt::LookupIdentifier::Principal(member.principal),
-            rtk_kt::KtEntry {
-                principal: member.principal,
-                devices: vec![identity.certificate.statement.clone()],
-                custodian_keys: Vec::new(),
-                credentials: vec![identity.credential.statement.clone()],
-                controller_set: identity.credential.statement.controller_set.clone(),
-                attributes: Vec::new(),
-            },
-        )
-        .await;
-    let mut template = pki.template(rtk_policy::SpaceTemplate::Team);
-    // Delegate-owned fetch services below have unknown placement. This ordinary private
-    // sealed group explicitly permits host exports; it does not claim host confidentiality.
-    template.policy.min_label = rtk_types::ConfidentialityLabel::Sealed;
-    let template = template.sign(&pki.release).unwrap();
-    let space = member
-        .endpoint
-        .create_space(template, SpaceKind::Group)
-        .await
-        .unwrap();
-    let connector = || {
-        rtk_sdk::WssConnector::new(
-            sdk::loopback_network(&env.ca, pki.clock.clone(), &[broker.addr.port()]),
-            rtk_net::Destination::parse(&format!("wss://{}/v1/ws", broker.addr)).unwrap(),
-            // The frames of a session, as the shipped programs take them.
-            rtk_net::Limits {
-                request_bytes: rtk_proto::MAX_FRAME_LEN,
-                response_bytes: rtk_proto::MAX_FRAME_LEN,
-                ..Default::default()
-            },
-        )
-    };
-    let client = BrokerClient::start_bootstrap(member.endpoint.clone(), connector());
-    assert_eq!(pki.broker.verifying_key(), broker.key);
-    client
-        .connected(WAIT)
-        .await
-        .unwrap_or_else(|e| panic!("broker session {e}; {:?}", *client.status().borrow()));
-    member.endpoint.publish_space(&client, space).await.unwrap();
-    client.flush();
-    let export = member
-        .endpoint
-        .publish_authority(
-            space,
-            member.principal,
-            rtk_sdk::AuthorityRules {
-                host_exports: true,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    client.wait_accepted(export, WAIT).await.unwrap();
     let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
     let sender = sdk::Member::enroll(&pki, 816, PrincipalKind::Human).await;
     let second = sdk::Member::enroll(&pki, 817, PrincipalKind::Human).await;
@@ -411,32 +329,7 @@ async fn scenario(mut env: Env) {
     sdk::introduce(&second, &third).await;
     sdk::introduce(&sender, &second).await;
     let enroll_author = async |author: &sdk::Member| {
-        let identity = author.endpoint.identity().await.unwrap();
-        broker
-            .running
-            .kt_append(
-                rtk_kt::LookupIdentifier::Principal(author.principal),
-                rtk_kt::KtEntry {
-                    principal: author.principal,
-                    devices: vec![identity.certificate.statement.clone()],
-                    custodian_keys: Vec::new(),
-                    credentials: vec![identity.credential.statement.clone()],
-                    controller_set: identity.credential.statement.controller_set.clone(),
-                    attributes: Vec::new(),
-                },
-            )
-            .await;
-        sdk::introduce(&member, author).await;
-        let connection = BrokerClient::start_gateway(author.endpoint.clone(), connector());
-        connection.connected(WAIT).await.unwrap();
-        sdk::join(&pki, &member, &client, author, space).await;
-        let consent = author
-            .endpoint
-            .publish_derivative_consent(space, DerivativeValue::Allow)
-            .await
-            .unwrap();
-        connection.wait_accepted(consent, WAIT).await.unwrap();
-        connection
+        group::enroll(&env, &broker, &pki, &member, &client, space, author).await
     };
     let third_client = enroll_author(&third).await;
     let second_client = enroll_author(&second).await;
@@ -753,36 +646,7 @@ async fn scenario(mut env: Env) {
             Some(&1)
         );
     }
-    for (principal, right) in [
-        (member.principal, "secret:use"),
-        (sender.principal, "secret:create"),
-    ] {
-        let view = member
-            .endpoint
-            .authority_view(space, principal)
-            .await
-            .unwrap();
-        let mut held = view.rights;
-        held.insert(rtk_policy::Right::new(right).unwrap());
-        let write = member
-            .endpoint
-            .publish_authority(
-                space,
-                principal,
-                rtk_sdk::AuthorityRules {
-                    rights: Some(held),
-                    ..view.rules
-                },
-            )
-            .await
-            .unwrap();
-        client.wait_accepted(write, WAIT).await.unwrap();
-    }
-    member
-        .endpoint
-        .publish_managed_policy(&client, space)
-        .await
-        .unwrap();
+    group::allow_gifts(&member, &client, space, &sender).await;
     client.close().await;
     let (destination, network_config) = gateway_use::Destination::start(&pki).await;
     let remote = Box::pin(remote::Remote::start(

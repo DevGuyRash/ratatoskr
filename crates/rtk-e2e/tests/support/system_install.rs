@@ -298,7 +298,7 @@ fn must(command: &mut Command) -> String {
 fn systemctl(arguments: &[&str]) -> String {
     must(Command::new("/usr/bin/systemctl").args(arguments))
 }
-fn as_user(uid: u32, program: impl AsRef<std::ffi::OsStr>) -> Command {
+pub(crate) fn as_user(uid: u32, program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut command = Command::new(program);
     command
         .uid(uid)
@@ -308,7 +308,7 @@ fn as_user(uid: u32, program: impl AsRef<std::ffi::OsStr>) -> Command {
         .current_dir("/");
     command
 }
-fn uid(user: &str) -> u32 {
+pub(crate) fn uid(user: &str) -> u32 {
     nix::unistd::User::from_name(user)
         .unwrap()
         .unwrap()
@@ -645,7 +645,11 @@ async fn part(name: &str, report: &mut Report) {
     }
     let world = World::restore().await;
     match name {
-        "custody" => Box::pin(custody(&world, report)).await,
+        "custody" => {
+            Box::pin(crate::installed_gateway::journey("operator", "other")).await;
+            report.step(crate::installed_gateway::PROOF);
+            Box::pin(custody(&world, report)).await;
+        }
         "upgrades" => Box::pin(upgrades(&world, report)).await,
         "organization" => {
             Box::pin(organized_bridge(world.release.options(&world.rtkd, true))).await;

@@ -159,7 +159,7 @@ pub async fn run_managed(path: &Path) -> Result<()> {
 /// Only the installed service account uses the supervisor's channel. No file
 /// or command argument selects a custodian class (§17.5).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub async fn installed() -> Result<()> {
+fn installed_state() -> Result<&'static Path> {
     use rtk_sdk::services::ipc;
     let uid = ipc::current_user_id();
     let account = nix::unistd::User::from_name("rtk-gateway")
@@ -169,6 +169,28 @@ pub async fn installed() -> Result<()> {
     if uid == 0 || uid != account.uid.as_raw() {
         return Err(Outcome::PolicyDenied.into());
     }
+    Ok(state)
+}
+
+/// Public recipient keys and conformance digest to be certified by the organization.
+/// This alone makes no class claim. The gateway checks publication at startup.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub async fn installed_evidence() -> Result<serde_json::Value> {
+    use rtk_sdk::services::custodian::protocol::GateCall;
+    let reply = rtk_sdk::secret_driver::installed::exchange(
+        installed_state()?,
+        None,
+        GateCall::Conformance,
+    )
+    .await?;
+    reply.verified.ok_or(Outcome::UnsupportedForRecipient)?;
+    let digest = crate::custodian::verified_digest(&reply.identity, reply.answer, reply.verified)?;
+    Ok(serde_json::json!([reply.identity, digest]))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub async fn installed() -> Result<()> {
+    let state = installed_state()?;
     let path = state.join("gateway.json");
     if !path.try_exists().map_err(|_| Outcome::Failed)? {
         println!("{}", serde_json::json!({"provisioning":true}));

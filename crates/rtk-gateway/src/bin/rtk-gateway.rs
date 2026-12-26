@@ -8,6 +8,7 @@ use rtk_sdk::services::{
 use std::path::Path;
 
 const HELP: &str = "\
+rtk-gateway installed-evidence                       public keys and verified service digest (Linux/macOS)
 rtk-gateway declare CONFIG OPERATOR INFRASTRUCTURE   record who operates this gateway, and where
 rtk-gateway enroll CONFIG TICKET|@FILE               present an enrollment ticket; prints the claim
 rtk-gateway install CONFIG APPROVAL|@FILE            install the identity the claim was answered with
@@ -62,6 +63,8 @@ async fn dispatch(args: &[std::ffi::OsString]) -> Result<()> {
     match args.as_slice() {
         ["--help" | "help"] => println!("{HELP}"),
         ["--version"] => println!("rtk-gateway {}", env!("CARGO_PKG_VERSION")),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        ["installed-evidence"] => println!("{}", launch::installed_evidence().await?),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         ["installed"] => launch::installed().await?,
         ["managed", config] => launch::run_managed(Path::new(config)).await?,

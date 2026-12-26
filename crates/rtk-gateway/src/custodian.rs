@@ -79,6 +79,26 @@ impl Separate {
     }
 }
 
+pub(crate) fn verified_digest(
+    identity: &custodian::protocol::CustodianIdentity,
+    answer: custodian::protocol::GateAnswer,
+    accepted: Option<[u8; 32]>,
+) -> Result<[u8; 32]> {
+    let custodian::protocol::GateAnswer::Conformance(statement) = answer else {
+        return Err(Outcome::Malformed.into());
+    };
+    let checked = statement
+        .verify(&identity.statement_key)
+        .map_err(|e| Error::from(e.outcome()))?;
+    let digest = checked.digest().map_err(|e| Error::from(e.outcome()))?;
+    if checked.custodian_key != identity.custodian_key
+        || accepted.is_some_and(|seen| seen != digest)
+    {
+        return Err(Outcome::SignatureInvalid.into());
+    }
+    Ok(digest)
+}
+
 impl CustodianClient {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) async fn installed(state: &Path) -> Result<Self> {
@@ -134,18 +154,7 @@ impl CustodianClient {
         let (answer, accepted) = remote
             .exchange(custodian::protocol::GateCall::Conformance, None)
             .await?;
-        let custodian::protocol::GateAnswer::Conformance(statement) = answer else {
-            return Err(Outcome::Malformed.into());
-        };
-        let checked = statement
-            .verify(&identity.statement_key)
-            .map_err(|e| Error::from(e.outcome()))?;
-        let digest = checked.digest().map_err(|e| Error::from(e.outcome()))?;
-        if checked.custodian_key != identity.custodian_key
-            || accepted.is_some_and(|seen| seen != digest)
-        {
-            return Err(Outcome::SignatureInvalid.into());
-        }
+        let digest = verified_digest(identity, answer, accepted)?;
         let class = if accepted.is_some() {
             remote.class()
         } else {

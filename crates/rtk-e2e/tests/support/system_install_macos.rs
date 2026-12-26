@@ -335,7 +335,7 @@ fn uid(user: &str) -> u32 {
         .as_raw()
 }
 /// `program` as `user`, with all of that account's groups and nothing of this environment.
-fn as_user(user: &str, program: &Path) -> Command {
+pub(crate) fn as_user(user: &str, program: &Path) -> Command {
     let mut command = Command::new("/usr/bin/sudo");
     command
         .args(["-n", "-u", user, "/usr/bin/env", "-i"])
@@ -1230,6 +1230,9 @@ fn steps(proof: &mut Proof, created: &mut Vec<Person>) {
     proof.earns_sc2();
     proof.uses(&secret);
     proof.step("an upgrade keeps the identity and the secret, one that does not come up is taken back, and one that was cut off is settled by the next run");
+
+    large_runtime(crate::installed_gateway::journey(OPERATOR, OTHER));
+    proof.step(crate::installed_gateway::PROOF);
 
     // ---- Removal ----
     refused(
