@@ -175,3 +175,57 @@ async fn native_policy_publishes_the_floor_and_the_end_of_a_burn_role() {
     client.close().await;
     world::shutdown(world).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_administrator_finishes_an_abandoned_raise() {
+    use common::WAIT;
+    use rtk_broker::retention_policy::{Current, Read};
+    let world = world::world().await;
+    let space = world::bare_space(&world).await;
+    let (bob, client) = world::second_member(&world, space, 318).await;
+    let alice = &world.alice.endpoint;
+    world::give_role(&world, space, &bob, &["space:admin"]).await;
+    common::eventually(alice, || async {
+        alice.role_record(space, "helpers".into()).await.is_ok()
+    })
+    .await;
+    alice
+        .publish_managed_policy(&world.client, space)
+        .await
+        .unwrap();
+    let base = alice.space_info(space).await.unwrap().policy_generation;
+    let retention = RetentionClass::new(DurationMs::from_hours(1), None);
+    let (id, _) = alice
+        .change_space_policy(
+            space,
+            base,
+            PolicyChange {
+                retention,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let seq = world.client.wait_accepted(id, WAIT).await.unwrap();
+    world.client.stop().await.unwrap();
+
+    common::eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    let pending: Current = client.request(&Read { space }, WAIT).await.unwrap();
+    assert_eq!(pending.retention, None);
+    common::eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .publish_finished_changes(&client)
+            .await
+            .unwrap()
+            == 0
+    })
+    .await;
+    let published: Current = client.request(&Read { space }, WAIT).await.unwrap();
+    assert_eq!(published.retention, retention);
+    assert!(published.policy.generation > pending.policy.generation);
+    client.close().await;
+    world::shutdown(world).await;
+}
