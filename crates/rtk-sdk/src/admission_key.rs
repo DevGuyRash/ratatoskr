@@ -346,7 +346,7 @@ pub(crate) fn current_key(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<Ad
 pub(crate) enum Step {
     /// Nothing to do, or waiting for another holder.
     Idle,
-    /// The broker's notice of what it holds of the space is still to come.
+    /// Nothing but the card, which waits for the broker's notice of what it holds of the space.
     Unheard,
     /// Wait until this endpoint applied the control it queued for the step before.
     Applied(OutboxId),
@@ -365,23 +365,25 @@ fn step(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Step> {
     }
     let me = ctx.principal()?;
     let visibility = record.policy.policy.discoverability;
-    let Some(broker) = ctx
+    // Only the card depends on it. Who joined after the last notice hears none until the broker's
+    // policy changes again, and the others wait for that device's receiving key meanwhile.
+    let broker = ctx
         .tx
-        .get::<rtk_broker::SpacePolicy>(crate::join::BROKER_POLICY, space.as_bytes())?
-    else {
-        return Ok(Step::Unheard);
+        .get::<rtk_broker::SpacePolicy>(crate::join::BROKER_POLICY, space.as_bytes())?;
+    let nothing = match broker {
+        Some(_) => Step::Idle,
+        None => Step::Unheard,
     };
-    let publisher = crate::join::may_publish(&broker, visibility, me);
+    let published = broker.filter(|broker| crate::join::may_publish(broker, visibility, me));
     if visibility == rtk_types::Discoverability::Private {
-        return Ok(if publisher && broker.card.is_some() {
-            Step::Card
-        } else {
-            Step::Idle
+        return Ok(match published {
+            Some(broker) if broker.card.is_some() => Step::Card,
+            _ => nothing,
         });
     }
     let holder = holds(ctx, &record, me);
-    if !holder && !publisher {
-        return Ok(Step::Idle);
+    if !holder && published.is_none() {
+        return Ok(nothing);
     }
     // One control at a time: the next step is decided on the state that control produces, once
     // this endpoint has applied it.
@@ -395,7 +397,7 @@ fn step(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Step> {
         return Ok(Step::Applied(id));
     }
     if let Some(key) = current_key(ctx, space)? {
-        if publisher
+        if let Some(broker) = &published
             && (broker.visibility != visibility
                 || match &broker.card {
                     Some(card) => !crate::join::card_current(ctx, card, &record, &key)?,
@@ -404,7 +406,9 @@ fn step(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Step> {
         {
             return Ok(Step::Card);
         }
-    } else if publisher && broker.card.is_some() && ctx.tx.exists(KEY, space.as_bytes())? {
+    } else if published.is_some_and(|broker| broker.card.is_some())
+        && ctx.tx.exists(KEY, space.as_bytes())?
+    {
         // Withdraw the old key even if this publisher lost the last admission right. One that
         // joined after the key was shared has not read it, and cannot tell that it is old.
         return Ok(Step::Card);
@@ -422,7 +426,7 @@ fn step(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Step> {
         }
         return Ok(Step::Rotate);
     }
-    Ok(Step::Idle)
+    Ok(nothing)
 }
 
 impl Endpoint {
