@@ -2352,6 +2352,16 @@ impl LogRecord {
     }
 }
 
+/// The single-device replacement committed by an inviter for a returning device (§4.6).
+pub fn readmitted_device(
+    adds: &[Signed<DeviceCertificate>],
+    removes: &[DeviceId],
+) -> Option<DeviceId> {
+    let [added] = adds else { return None };
+    let device = added.statement.device;
+    removes.contains(&device).then_some(device)
+}
+
 /// What the broker signs annotations and receipts with.
 pub(crate) struct Signer<'a> {
     pub(crate) broker: BrokerId,
@@ -2418,7 +2428,12 @@ impl Signer<'_> {
                 seq,
             },
         );
+        let readmitted = match record {
+            LogRecord::Commit(c) => readmitted_device(&c.adds, &c.removes),
+            _ => None,
+        };
         let annotation = DeliveryAnnotation {
+            readmitted,
             space,
             seq,
             generation,

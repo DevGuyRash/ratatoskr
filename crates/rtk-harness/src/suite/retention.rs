@@ -80,6 +80,7 @@ impl Message {
         let header = Signed::sign(h, &sender)?;
         let annotation = Signed::sign(
             DeliveryAnnotation {
+                readmitted: None,
                 space: space(),
                 seq: Seq(1),
                 generation: Generation(1),
@@ -325,6 +326,7 @@ pub(super) fn compare_winners(
             Ok((
                 Signed::sign(
                     Checkpoint {
+                        readmission: None,
                         space: space(),
                         position: Seq(1),
                         chain_heads: vec![chain.head()],
