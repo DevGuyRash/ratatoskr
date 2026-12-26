@@ -1754,18 +1754,34 @@ where
         true => BrokerError::refused(reason),
         false => unanswered(),
     };
-    let mut held = Held {
-        abroad: matches!(
-            (frame.cap.as_str(), frame.op.as_str()),
-            (
-                caps::SIGNATURE_BINDING,
-                core_ops::SESSION_RESUME | core_ops::RECEIPTS
-            ) | (AUTHORITY_CAP, wire::ops::IDENTITY_LOG)
-        ),
-        refused: false,
-    };
+    // Session validation is independent of the identifier.
+    let current = session.current(shared, read).await;
     let started = tokio::time::Instant::now();
-    let result = if let Err(error) = session.current(shared, read).await {
+    let partners =
+        session.origin.is_none() && shared.federation.as_ref().is_some_and(|f| f.has_partners());
+    let mut held = Held {
+        abroad: partners
+            && matches!(
+                (frame.cap.as_str(), frame.op.as_str()),
+                (
+                    caps::SIGNATURE_BINDING,
+                    core_ops::SESSION_RESUME | core_ops::RECEIPTS
+                ) | (AUTHORITY_CAP, wire::ops::IDENTITY_LOG)
+            ),
+        refused: false,
+        batches: 1,
+        local_deadline: started + NOT_FOUND_FLOOR,
+    };
+    // No timer may abandon a write or a subscription. Cursor reads bound the
+    // local membership lookup separately so a large authorized page can finish.
+    let lookup = only_asks(frame.cap.as_str(), &frame.op) && spaces_of(&frame).is_some();
+    let cursor = frame.is::<CursorRead>();
+    let budget = if partners {
+        PEER_FLOOR
+    } else {
+        NOT_FOUND_FLOOR
+    };
+    let result = if let Err(error) = current {
         Err(error)
     } else if shared.journals.mode() == crate::journal::ServingMode::FailClosed && !read {
         // Fail-closed (§19 step 3): cursor reads only. Nothing is dispatched, admitted,
@@ -1779,6 +1795,13 @@ where
             // Give a completed self-revocation its acknowledgment before reporting closure.
             biased;
             result = dispatch_inner(shared, sessions, router, session, frame, &mut held) => result,
+            () = tokio::time::sleep_until(started + budget), if lookup && (partners || !cursor) => {
+                Err(if partners {
+                    BrokerError::refused(Outcome::TargetUnavailable)
+                } else {
+                    BrokerError::not_found()
+                })
+            }
             () = session.closer.closed() => {
                 Err(interrupted(session.closer.reason().unwrap_or(Outcome::Failed)))
             }
@@ -1795,32 +1818,26 @@ where
         // It was not begun because the session had ended. That is no word about the message.
         return closed(outcome.clone());
     }
-    let abroad = held.abroad
-        && session.origin.is_none()
-        && shared.federation.as_ref().is_some_and(|f| f.has_partners());
-    // The uniform not-found also takes uniform time (§13.9): an identifier that does not
-    // exist, one that is private, and one the caller may not see are answered alike.
-    let elapsed = started.elapsed();
-    let floor = match elapsed < crate::federation::LOCATE_WAIT {
-        true => PEER_FLOOR,
-        // A peer that said nothing was waited for.
-        false => PEER_FLOOR + crate::federation::LOCATE_WAIT,
+    // The request shape fixes the release before any verdict. A mixed
+    // resume's acceptance must hide its refused cursors too.
+    let window = if partners && held.abroad {
+        PEER_FLOOR
+    } else {
+        NOT_FOUND_FLOOR
+    } * held.batches;
+    let hidden = match &result {
+        Err(error) => refusal_floor(error, window).is_some(),
+        Ok(frames) => {
+            held.refused
+                || frames.iter().any(|frame| {
+                    frame.open::<Refused>().is_ok_and(|answer| {
+                        refusal_floor(&BrokerError::refused(answer.outcome), window).is_some()
+                    })
+                })
+        }
     };
-    let deadline = match &result {
-        Err(error) if abroad => refusal_floor(error, elapsed.max(floor)),
-        Err(error) => refusal_floor(error, elapsed),
-        // What a peer refused is as good as refused here.
-        Ok(_) if abroad && held.refused => Some(elapsed.max(floor)),
-        Ok(frames) if abroad => frames
-            .iter()
-            .filter_map(|frame| frame.open::<Refused>().ok())
-            .find_map(|Refused { outcome }| {
-                refusal_floor(&BrokerError::refused(outcome), elapsed.max(floor))
-            }),
-        Ok(_) => None,
-    };
-    if let Some(deadline) = deadline {
-        hold_refusal(started + deadline).await;
+    if hidden {
+        hold_refusal(started + window).await;
     }
     let mut frames = match result {
         Ok(frames) => frames,
@@ -1837,17 +1854,19 @@ where
 /// peer is away that answer is `target-unavailable` ([`unless_elsewhere`]).
 pub(crate) const NOT_FOUND_FLOOR: std::time::Duration = std::time::Duration::from_millis(25);
 
-/// The same for a request about a space, or somebody's journal, where this broker has partners. Such a
-/// space may be at one of them, and then the answer takes up to three round trips: to find it, to ask,
-/// and to hear that every partner answers ([`all_peers_answer`]). This covers partners up to about
-/// 90 ms there and back, as across an ocean.
-const PEER_FLOOR: std::time::Duration = std::time::Duration::from_millis(300);
+/// One round each for location, a read and confirmation of a miss. Use
+/// the same budget for a cache hit, a local space and a peer that stays silent.
+const PEER_ROUND: std::time::Duration = std::time::Duration::from_millis(250);
+const PEER_FLOOR: std::time::Duration = std::time::Duration::from_millis(800);
 
 /// Spaces one resume asks for at once.
 const RESUMES: usize = 32;
 
 /// What the time of an answer must not tell (§13.9).
 struct Held {
+    local_deadline: tokio::time::Instant,
+    /// The number of bounded groups the client asked for, including local spaces.
+    batches: u32,
     /// Whether the request may take a question to a peer.
     abroad: bool,
     /// Whether some of what was asked was refused, although the answer does not say so.
@@ -1869,12 +1888,15 @@ pub fn refusal_floor(
 /// How long after its floor a refusal leaves: longer than a Tokio timer runs late (under 2 ms).
 const REFUSAL_ALIGNMENT: std::time::Duration = std::time::Duration::from_millis(3);
 
-/// The threads that refusals sleep on. They are apart from the workers that verify signatures, so
-/// that nobody holds those up by asking for what does not exist.
+// Reserve a queue slot through completion, even if the connection goes away.
+// Excess waiters stay on their bounded connection tasks, never on a second timer.
+const HOLD_CAPACITY: usize = 64;
+static HOLD_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(HOLD_CAPACITY);
+// Separate from the workers verifying signatures.
 static REFUSAL_HOLD: std::sync::LazyLock<Option<rtk_crypto::ComputePool>> =
     std::sync::LazyLock::new(|| {
         let threads = std::num::NonZeroUsize::new(8)?;
-        let waiting = std::num::NonZeroUsize::new(64)?;
+        let waiting = std::num::NonZeroUsize::new(HOLD_CAPACITY)?;
         rtk_crypto::ComputePool::new(threads, waiting).ok()
     });
 
@@ -1883,16 +1905,21 @@ static REFUSAL_HOLD: std::sync::LazyLock<Option<rtk_crypto::ComputePool>> =
 /// A Tokio timer alone does not hide the work before it. The runtime parks for whole
 /// milliseconds counted from when it went idle, so the timer fires at the sub-millisecond phase
 /// at which the lookup ended: loading an unknown space and asking the actor of a private one
-/// stay apart. The last stretch therefore sleeps on a thread, to the exact instant. With more
-/// refusals at once than those threads take, the rest leave by the timer.
+/// stay apart. The last stretch therefore sleeps on a thread, to the exact instant.
+/// Only a failure of the thread pool needs the runtime timer as a fallback.
 pub async fn hold_refusal(floor: tokio::time::Instant) {
     tokio::time::sleep_until(floor).await;
     let release = floor + REFUSAL_ALIGNMENT;
+    if release <= tokio::time::Instant::now() {
+        return;
+    }
+    let slot = HOLD_SLOTS.acquire().await;
     // Those threads know the system's clock, not the runtime's.
     let until =
         std::time::Instant::now() + release.saturating_duration_since(tokio::time::Instant::now());
     let held = REFUSAL_HOLD.as_ref().and_then(|pool| {
         pool.submit(move || {
+            let _slot = slot;
             std::thread::sleep(until.saturating_duration_since(std::time::Instant::now()));
         })
         .ok()
@@ -2326,6 +2353,7 @@ where
                     take_receipts(shared, session, &caller, frame.corr, space, receipts)
                 })
                 .collect();
+            held.batches = taken.len().div_ceil(RESUMES).max(1) as u32;
             let mut taken = futures::stream::iter(taken).buffered(RESUMES);
             while let Some(result) = taken.next().await {
                 if let Err(error) = result
@@ -2380,13 +2408,14 @@ where
                 .ids
                 .iter()
                 .any(|id| id.as_str() == rtk_types::capabilities::STORE_E1);
-            cursor_read(shared, &caller, read, selected).await
+            cursor_read(shared, &caller, read, selected, held.local_deadline).await
         }
         (caps::SIGNATURE_BINDING, core_ops::SESSION_RESUME) => {
             let resume: SessionResume = frame.open()?;
             if resume.cursors.len() > 1_024 {
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
+            held.batches = resume.cursors.len().div_ceil(RESUMES).max(1) as u32;
             let spaces: BTreeSet<_> = resume.cursors.iter().map(|cursor| cursor.space).collect();
             if spaces.len() != resume.cursors.len() {
                 return Err(BrokerError::refused(Outcome::Malformed));
@@ -3286,24 +3315,79 @@ where
         .federation
         .as_ref()
         .ok_or_else(|| BrokerError::refused(Outcome::TargetUnavailable))?;
-    let frames = federation
-        .forward(
-            peer,
-            space,
-            session,
-            frame,
-            probationary,
-            crate::org_root::trust(shared, session.caller.org)
-                .await?
-                .authorities()
-                .to_vec(),
-        )
-        .await?;
+    let authorities = crate::org_root::trust(shared, session.caller.org)
+        .await?
+        .authorities()
+        .to_vec();
+    let resume = frame.is::<SessionResume>();
+    let about_space = resume || frame.is::<Receipts>() || spaces_of(&frame).is_some();
+    let read_only = resume || only_asks(frame.cap.as_str(), &frame.op);
+    let query = federation.forward(
+        peer,
+        space,
+        session,
+        frame,
+        probationary,
+        authorities.clone(),
+    );
+    let frames = if resume {
+        // The peer owns any subscription it already accepted, for this session
+        // only. A retry on the same session is idempotent.
+        tokio::time::timeout(PEER_ROUND, query)
+            .await
+            .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))??
+    } else {
+        query.await?
+    };
     let missing = |answer: &Frame| {
         answer
             .open::<Refused>()
             .is_ok_and(|refused| refused.outcome == Outcome::NotFound)
     };
+    // A restored relay cannot see the roster. Before disclosing its restore
+    // refusal, use the permitted zero-item cursor read on the same session.
+    // Never retry the original operation or return any of the preview data.
+    if about_space
+        && frames.iter().any(|answer| {
+            answer.open::<Refused>().is_ok_and(|r| {
+                matches!(
+                    r.outcome,
+                    Outcome::JournalUnavailable
+                        | Outcome::OutcomeUnknown {
+                            reason: Some(rtk_types::UnknownReason::EvidenceGap)
+                        }
+                )
+            })
+        })
+    {
+        let check = Frame::wrap(
+            u64::from_be_bytes(random()),
+            &CursorRead {
+                space,
+                after: Seq(0),
+                max: 0,
+            },
+        )?;
+        // Both checks share the last round. A lost reply cannot be taken
+        // as evidence that a write failed.
+        let (visible, available) = tokio::join!(
+            tokio::time::timeout(
+                PEER_ROUND,
+                federation.forward(peer, space, session, check, probationary, authorities)
+            ),
+            all_peers_answer(shared)
+        );
+        let answers = visible.ok().and_then(Result::ok).unwrap_or_default();
+        let allowed = answers.iter().any(|answer| {
+            answer
+                .open::<CursorEnd>()
+                .is_ok_and(|end| end.space == space)
+        });
+        if !allowed && (read_only || answers.iter().any(missing)) {
+            available?;
+            return Err(BrokerError::not_found());
+        }
+    }
     if frames.iter().any(missing) {
         all_peers_answer(shared).await?;
     }
@@ -3380,9 +3464,19 @@ where
     J: JournalStore + Clone + 'static,
 {
     let space = cursor.space;
-    let reach = match remote_space(shared, session, space).await {
-        Ok(reach) => reach,
-        Err(error) => return Ok(Resumed::No(Err(error))),
+    let reach = match tokio::time::timeout(
+        PEER_ROUND + NOT_FOUND_FLOOR,
+        remote_space(shared, session, space),
+    )
+    .await
+    {
+        Ok(Ok(reach)) => reach,
+        Ok(Err(error)) => return Ok(Resumed::No(Err(error))),
+        Err(_) => {
+            return Ok(Resumed::No(Err(BrokerError::refused(
+                Outcome::TargetUnavailable,
+            ))));
+        }
     };
     if let Reach::Peer(peer) = reach {
         // A remote resume opens a live stream. During recovery use explicit cursor
@@ -3402,10 +3496,31 @@ where
             Err(error) => Resumed::No(Err(error)),
         });
     }
-    // Deliveries need the outbox, so it is not held while a peer is asked.
-    let mut result = {
-        let mut outbox = session.outbox.lock().await;
-        outbox.subscribe(shared, session, cursor).await
+    // Decide a miss before submitting the subscription, which may outlive
+    // its waiter. Subscribe itself checks again under actor serialization.
+    let mut result = if session.follows(space).await {
+        Ok(())
+    } else {
+        check_cursor(cursor.after)?;
+        match reader(
+            shared,
+            caller,
+            space,
+            cursor.after,
+            tokio::time::Instant::now() + NOT_FOUND_FLOOR,
+        )
+        .await
+        {
+            Ok(_) => {
+                session
+                    .outbox
+                    .lock()
+                    .await
+                    .subscribe(shared, session, cursor)
+                    .await
+            }
+            Err(error) => Err(error),
+        }
     };
     if matches!(reach, Reach::Here) {
         result = unless_elsewhere(shared, caller, space, result).await;
@@ -3450,7 +3565,7 @@ where
     if crate::space::exists(shared, space).await.unwrap_or(true) {
         return Ok(Reach::Here);
     }
-    Ok(match federation.locate(space).await? {
+    Ok(match locate(federation, space).await? {
         Some(peer) => Reach::Peer(peer),
         None => Reach::Nowhere,
     })
@@ -3469,7 +3584,11 @@ where
     J: JournalStore + Clone + 'static,
 {
     if let Err(BrokerError::Refused(Outcome::NotFound)) = &result
-        && member_of(shared, caller, space).await.is_err()
+        && shared.federation.as_ref().is_some_and(|f| f.has_partners())
+        && !matches!(
+            tokio::time::timeout(NOT_FOUND_FLOOR, member_of(shared, caller, space)).await,
+            Ok(Ok(_))
+        )
     {
         all_peers_answer(shared).await?;
     }
@@ -3485,9 +3604,20 @@ where
     J: JournalStore + Clone + 'static,
 {
     if let Some(federation) = &shared.federation {
-        federation.locate(SpaceId::from_bytes(random())).await?;
+        locate(federation, SpaceId::from_bytes(random())).await?;
     }
     Ok(())
+}
+
+/// A slow partner is unavailable for this lookup, including the independent
+/// check before a private miss. Dropping the question removes its reply slot.
+async fn locate(
+    federation: &crate::federation::Federation,
+    space: SpaceId,
+) -> BrokerResult<Option<rtk_proto::BrokerId>> {
+    tokio::time::timeout(PEER_ROUND, federation.locate(space))
+        .await
+        .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
 }
 
 /// The one peer that reaches the sequencer of all of `spaces`, with the first of them. A question
@@ -3953,26 +4083,45 @@ where
     .await
 }
 
+/// A saturated or stalled actor cannot tell a stranger that this space
+/// exists. Only an affirmative reader decision may proceed to the page.
+async fn reader<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    caller: &Caller,
+    space: SpaceId,
+    after: Seq,
+    deadline: tokio::time::Instant,
+) -> BrokerResult<Recipient>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
+    let check = ask(retry, handle(shared, space), |reply| Command::Member {
+        caller: caller.clone(),
+        after,
+        reply,
+    });
+    match tokio::time::timeout_at(deadline, check).await {
+        Err(_) | Ok(Err(BrokerError::Overloaded { .. })) => Err(BrokerError::not_found()),
+        Ok(result) => result,
+    }
+}
+
 /// Read a space by cursor (§5): allowed even when the broker is fail-closed (§19).
 async fn cursor_read<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &Caller,
     read: CursorRead,
     e1_selected: bool,
+    deadline: tokio::time::Instant,
 ) -> BrokerResult<Vec<Frame>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     check_cursor(read.after)?;
-    let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
-    let caller_owned = caller.clone();
-    let recipient = ask(retry, handle(shared, read.space), |reply| Command::Member {
-        caller: caller_owned,
-        after: read.after,
-        reply,
-    })
-    .await?;
+    let recipient = reader(shared, caller, read.space, read.after, deadline).await?;
     let max = usize::try_from(read.max)
         .unwrap_or(usize::MAX)
         .clamp(1, shared.limits.catch_up_page);
