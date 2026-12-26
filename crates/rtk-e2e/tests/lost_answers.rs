@@ -793,14 +793,42 @@ async fn https_recovers_the_unanswered_send_once() {
 /// only WSS can yield a different authenticated session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn https_returns_to_wss_when_upgrades_work_again() {
+    returns_to_wss(false).await;
+}
+
+/// PRD §5. The only receive path is SSE. Keep the same authenticated
+/// session through several ordinary deadlines and two idle intervals.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn events_survive_quiet_periods_deliver_and_return_to_wss() {
+    returns_to_wss(true).await;
+}
+
+async fn returns_to_wss(events: bool) {
     use rtk_sdk::ClientStatus;
     let _alone = ONE_AT_A_TIME.lock().await;
     let blocked = Held::block("broker.block_upgrade");
+    let _poll = events.then(|| Held::block("broker.block_poll"));
     let world = World::new(Env::new(Backend::Sqlite).await.unwrap()).await;
     let mut status = world.people[0].client.status();
     let before = status.borrow().clone();
     assert!(matches!(before, ClientStatus::Connected { .. }));
     let _no_new_http = Held::block("broker.block_hello");
+    let mut expected = vec!["0 is here", "1 is here", "2 is here"];
+    if events {
+        world.all_have(&[0, 1, 2], &expected).await;
+        // No replacement handshake is possible. A disconnect should fail
+        // immediately rather than leave the test waiting for the next send.
+        let changed = status.wait_for(|now| now != &before);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(75), changed)
+                .await
+                .is_err()
+        );
+        world.says(1, "during the stream").await;
+        expected.push("during the stream");
+        world.all_have(&[0, 1, 2], &expected).await;
+        assert_eq!(*status.borrow(), before);
+    }
     drop(blocked);
     let _ = tokio::time::timeout(
         PATIENCE,
@@ -810,12 +838,8 @@ async fn https_returns_to_wss_when_upgrades_work_again() {
     .unwrap()
     .unwrap();
     world.says(0, "after the upgrade").await;
-    world
-        .all_have(
-            &[0, 1, 2],
-            &["0 is here", "1 is here", "2 is here", "after the upgrade"],
-        )
-        .await;
+    expected.push("after the upgrade");
+    world.all_have(&[0, 1, 2], &expected).await;
     world.close().await;
 }
 
