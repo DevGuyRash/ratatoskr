@@ -601,25 +601,34 @@ async fn e1_requires_a_live_quorum_configuration() {
         },
     );
     open_or_refusal::<AuthorityAck>(&client.call(&PolicyChange { space, policy }).await).unwrap();
-    let spec = Spec {
-        policy_generation: Generation(2),
-        ..Spec::text()
-    };
-    let header = altered_header(&id, space, &spec, b"reserve", |h| {
-        h.budget_claim = Some(rtk_proto::BudgetClaim {
-            ledger: "compute".into(),
-            amount: 6,
+    let reserve = |mut spec: Spec, amount| {
+        spec.policy_generation = Generation(2);
+        let header = altered_header(&id, space, &spec, b"reserve", |h| {
+            h.budget_claim = Some(rtk_proto::BudgetClaim {
+                ledger: "compute".into(),
+                amount,
+            });
         });
-    });
-    let first = message_with(header, space, 0, b"reserve");
-    open_or_refusal::<SendAccepted>(&client.call(&first).await).unwrap();
-    let settle = BudgetSettle {
+        message_with(header, space, 0, b"reserve")
+    };
+    let usage = |send: &SendMessage, actual| BudgetSettle {
         space,
         ledger: "compute".into(),
-        request: first.header.statement.request_id,
-        settlement: Settlement::Usage { actual: 2 },
+        request: send.header.statement.request_id,
+        settlement: Settlement::Usage { actual },
         idempotency_key: rtk_proto::IdempotencyKey(random16()),
     };
+
+    // Lose both answers. The space lane processes these before the next
+    // reservation, whose acceptance gives us an independent sequence boundary.
+    let prior_send = reserve(Spec::request(EffectClass::E1), 3);
+    let prior_settlement = usage(&prior_send, 1);
+    let frames = vec![client.frame(&prior_send), client.frame(&prior_settlement)];
+    client.send_frames(frames).await;
+    let outstanding = reserve(Spec::text(), 6);
+    let barrier = open_or_refusal::<SendAccepted>(&client.call(&outstanding).await).unwrap();
+    let boundary = barrier.annotation.statement.seq.0;
+    let settle = usage(&outstanding, 2);
     let next = message(
         &id,
         space,
@@ -682,7 +691,27 @@ async fn e1_requires_a_live_quorum_configuration() {
     })
     .await
     .unwrap();
-    open_or_refusal::<SendAccepted>(&client.call(&next).await).unwrap();
+    let accepted = open_or_refusal::<SendAccepted>(&client.call(&prior_send).await).unwrap();
+    assert!(accepted.deduplicated);
+    assert_eq!(accepted.annotation.statement.seq.0 + 2, boundary);
+    let settled = open_or_refusal::<BudgetSettled>(&client.call(&prior_settlement).await).unwrap();
+    assert!(settled.deduplicated);
+    assert_eq!(settled.seq.0 + 1, boundary);
+    // Return the original totals, before the six-unit reservation.
+    assert_eq!(
+        (settled.reserved, settled.settled, settled.disputed),
+        (0, 1, 0)
+    );
+    let changed = BudgetSettle {
+        settlement: Settlement::Usage { actual: 2 },
+        ..prior_settlement
+    };
+    assert_eq!(
+        refused(&client.call(&changed).await),
+        Outcome::HeaderMismatch
+    );
+    let ordinary = open_or_refusal::<SendAccepted>(&client.call(&next).await).unwrap();
+    assert_eq!(ordinary.annotation.statement.seq.0, boundary + 1);
     assert_eq!(
         refused(&client.call(&required).await),
         Outcome::CapabilityAbsent
@@ -711,7 +740,10 @@ async fn e1_requires_a_live_quorum_configuration() {
     .unwrap();
     let result = open_or_refusal::<BudgetSettled>(&client.call(&settle).await).unwrap();
     assert!(!result.deduplicated);
-    assert_eq!((result.reserved, result.settled), (0, 2));
-    open_or_refusal::<SendAccepted>(&client.call(&required).await).unwrap();
+    assert_eq!(result.seq.0, boundary + 2);
+    assert_eq!((result.reserved, result.settled), (0, 3));
+    let fresh = open_or_refusal::<SendAccepted>(&client.call(&required).await).unwrap();
+    assert!(!fresh.deduplicated);
+    assert_eq!(fresh.annotation.statement.seq.0, boundary + 3);
     client.close().await;
 }

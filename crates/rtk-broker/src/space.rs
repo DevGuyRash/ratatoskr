@@ -1956,11 +1956,6 @@ where
         let mut txn = self.begin(lease).await?;
         let state = self.sync(&mut txn).await?;
         self.member(&caller)?;
-        // Ordinary messages can be acknowledged under the deployment's
-        // weaker label. An explicit E1 demand or ledger reservation cannot.
-        if header.effect_class == Some(EffectClass::E1) || header.budget_claim.is_some() {
-            txn.require_e1().await?;
-        }
         let key = SendKey {
             sender_device: caller.device,
             space: self.space,
@@ -1975,6 +1970,10 @@ where
                 return Err(BrokerError::refused(Outcome::HeaderMismatch));
             }
             return self.accepted(prior.seq, true).await;
+        }
+        // A downgrade cannot turn a lost acceptance into a definite refusal.
+        if header.effect_class == Some(EffectClass::E1) || header.budget_claim.is_some() {
+            txn.require_e1().await?;
         }
         self.closure = txn
             .get(StateTable::Registers, crate::closure::key())
@@ -2263,12 +2262,7 @@ where
         let shared = self.shared.clone();
         let now = self.now();
         let mut tx = self.begin(lease).await?;
-        tx.require_e1().await?;
         let mut state = self.sync(&mut tx).await?;
-        let before_state = encode(&state)?;
-        let before_ledger = tx
-            .get(StateTable::LedgerSlices, crate::budget::key(&settle.ledger))
-            .await?;
         self.member(&caller)?;
         let role_rights = self.rights_of(caller.principal);
         authorize(
@@ -2308,6 +2302,12 @@ where
             result.deduplicated = true;
             return Ok(result);
         }
+        // Only a new settlement needs today's E1 guarantee.
+        tx.require_e1().await?;
+        let before_state = encode(&state)?;
+        let before_ledger = tx
+            .get(StateTable::LedgerSlices, crate::budget::key(&settle.ledger))
+            .await?;
         if let Some(approvals) = &approvals {
             for approval in approvals {
                 if shared
