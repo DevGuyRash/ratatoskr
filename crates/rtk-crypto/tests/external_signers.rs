@@ -338,6 +338,35 @@ mod openpgp {
             .collect()
     }
 
+    // Generated once with pgp 0.21.0 and rsa 0.9.10. Each primary signed a direct-key
+    // self-signature and a detached binary signature over the existing statement.bin.
+    #[test]
+    fn pgp_021_signatures_keep_their_statement_and_expiry() {
+        for name in [
+            "legacy", "ed25519", "p256", "p384", "p521", "rsa3072", "expiry",
+        ] {
+            let cert =
+                OpenPgpCert::from_armored(&fixture(&format!("pgp-021/{name}-cert.asc"))).unwrap();
+            let signature = fixture(&format!("pgp-021/{name}-sig.asc"));
+            let signer = cert.fingerprint();
+            for (class, expected) in [
+                (CONTROLLER_TEST, Ok(())),
+                (OTHER_CLASS, Err(CryptoError::VerificationFailed)),
+            ] {
+                assert_eq!(
+                    verify_openpgp_detached(&cert, &signer, class, &statement(), &signature),
+                    expected,
+                    "{name}"
+                );
+            }
+            // The last certificate has two signed key lifetimes, one hour then two.
+            // The first lifetime caps the binding in the original release.
+            let expiry =
+                (name == "expiry").then_some(UNIX_EPOCH + Duration::from_secs(1_700_003_600));
+            assert_eq!(cert.signing_key_expiry(&signer), Ok(expiry), "{name}");
+        }
+    }
+
     #[test]
     fn signatures_by_the_primary_or_a_cross_certified_signing_subkey_verify() {
         let cert = OpenPgpCert::from_armored(&fixture("openpgp-cert.asc")).unwrap();
