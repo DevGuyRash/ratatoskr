@@ -9,6 +9,7 @@ use tokio::sync::oneshot;
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 on_both! {
+    a_notice_does_not_release_an_accepted_messages_slot => notice_backlog;
     a_signing_failure_wakes_an_idle_subscriber => signing_failure;
 }
 
@@ -48,5 +49,57 @@ async fn signing_failure(env: Env) {
     assert_seqs(&got, &broker.key, &[added + 1, added + 2]);
     sender.close().await;
     reader.close().await;
+    broker.stop().await;
+}
+
+fn burn(id: &Identity, sent: &rtk_proto::SendAccepted) -> rtk_broker::wire::BurnSubmit {
+    let request = rtk_proto::BurnRequest {
+        target: sent.annotation.statement.message_ref(),
+        requester: id.device,
+        requested_at: now(),
+    };
+    rtk_broker::wire::BurnSubmit {
+        request: rtk_proto::Signed::sign(request, &id.key).unwrap(),
+    }
+}
+
+async fn notice_backlog(env: Env) {
+    let _guard = SERIAL.lock().await;
+    let mut start = Start::default();
+    start.limits.space_queue_limit = 1;
+    let broker = env.start(start).await;
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    let (first, release) = hold("broker.before_fanout");
+    let target = send_text(&mut owner, space, 0, b"burn").await;
+    entered(first).await;
+    let (notice, publish) = hold("broker.before_fanout");
+    release.send(()).unwrap();
+    open_or_refusal::<rtk_broker::wire::AuthorityAck>(&owner.call(&burn(&id, &target)).await)
+        .unwrap();
+    entered(notice).await;
+    let pending = send_text(&mut owner, space, 0, b"pending").await;
+    let (message_waiting, drain) = hold("broker.before_fanout");
+    publish.send(()).unwrap();
+    entered(message_waiting).await;
+    let later = message(&id, space, 0, &Spec::text(), b"next");
+    assert!(retry_after(&owner.call(&later).await).is_some());
+    drain.send(()).unwrap();
+    let next = tokio::time::timeout(WAIT, async {
+        loop {
+            let answer = owner.call(&later).await;
+            if retry_after(&answer).is_none() {
+                break open_or_refusal::<rtk_proto::SendAccepted>(&answer).unwrap();
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        next.annotation.statement.seq.0,
+        pending.annotation.statement.seq.0 + 1
+    );
+    owner.close().await;
     broker.stop().await;
 }

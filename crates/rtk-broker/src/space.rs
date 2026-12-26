@@ -6933,25 +6933,30 @@ async fn fanout_task<P, J>(
                 // A slow fan-out (tests slow it here) backs accepted messages up against the
                 // space's queue limit, past which senders get `overloaded` (§15.2).
                 let _ = rtk_env::failpoint!("broker.before_fanout");
+                rtk_env::failpoints::rendezvous("broker.before_fanout").await;
+                // Only accepted sends and membership commits enter the backlog.
+                let scheduled = !matches!(committed.record, LogRecord::Notice(_));
                 let cursor_unwoken = committed.cursor_unwoken;
-                let item = match sign_item(&shared, space, *committed).await {
-                    Ok(item) => Arc::new(item),
-                    Err(error) => {
-                        tracing::warn!(%space, %error, "fan-out signing failed; subscribers catch up");
-                        rtk_env::failpoints::rendezvous("broker.sign_failed").await;
-                        subscribers.retain(|_, (_, subscriber)| subscriber.cursor());
-                        drained.fetch_add(1, Ordering::AcqRel);
-                        continue;
-                    }
-                };
-                subscribers.retain(|_, (recipient, subscriber)| {
+                match sign_item(&shared, space, *committed).await {
+                    Ok(item) => {
+                        let item = Arc::new(item);
+                        subscribers.retain(|_, (recipient, subscriber)| {
                     if cursor_unwoken && matches!(item.record.as_ref(), LogRecord::Message(m) if !m.grants.contains_key(&recipient.principal)) {
                         subscriber.cursor()
                     } else {
                         subscriber.offer(&item)
                     }
                 });
-                drained.fetch_add(1, Ordering::AcqRel);
+                    }
+                    Err(error) => {
+                        tracing::warn!(%space, %error, "fan-out signing failed; subscribers catch up");
+                        rtk_env::failpoints::rendezvous("broker.sign_failed").await;
+                        subscribers.retain(|_, (_, subscriber)| subscriber.cursor());
+                    }
+                }
+                if scheduled {
+                    drained.fetch_add(1, Ordering::AcqRel);
+                }
             }
         }
     }
