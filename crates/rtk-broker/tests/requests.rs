@@ -3102,7 +3102,7 @@ async fn reconcile_evidence(env: Env) {
     );
     open_or_refusal::<AttemptAck>(&owner.call(&append).await).unwrap();
 
-    let confirm = |previous: Option<Resolution>| {
+    let confirm = |previous: Option<Resolution>, on: &Identity| {
         let proposal = Proposal {
             id: rtk_types::ProposalId::from_bytes(random16()),
             class: CeremonyClass::AcknowledgeEvidenceGap,
@@ -3127,11 +3127,11 @@ async fn reconcile_evidence(env: Env) {
                 class: proposal.class,
                 decision: CeremonyDecision::Confirm,
                 channel: CeremonyChannel::SeparateDevice,
-                device: id.device,
+                device: on.device,
                 confirmed_at: time,
                 rendered: rtk_proto::rendered_digest(&proposal, &text).unwrap(),
             },
-            &id.key,
+            &on.key,
         )
         .unwrap();
         ReconciliationRecord {
@@ -3145,7 +3145,7 @@ async fn reconcile_evidence(env: Env) {
             ..token.clone()
         }
     };
-    let concurrent = confirm(None);
+    let concurrent = confirm(None, &id);
     let ack = submit(&mut owner, token.clone()).await.unwrap();
     assert!(ack.reconciliation.is_some());
     assert!(
@@ -3158,7 +3158,32 @@ async fn reconcile_evidence(env: Env) {
         submit(&mut owner, concurrent).await.unwrap_err(),
         Outcome::PolicyInputStale
     );
-    let confirmed = confirm(Some(Resolution::Abandoned));
+    // The person confirms on a separate device, which is not in the space. The broker takes its
+    // key from the log, so it must be named there as theirs.
+    let phone = env.org.device_of(id.principal);
+    let confirmed = confirm(Some(Resolution::Abandoned), &phone);
+    assert_eq!(
+        submit(&mut owner, confirmed.clone()).await.unwrap_err(),
+        Outcome::PolicyDenied
+    );
+    let publication = env.org.sign_kt(rtk_broker::wire::KtPublication {
+        org: env.org.id,
+        entry: kt_entry_of(
+            id.principal,
+            &id.credential,
+            &[&id.certificate, &phone.certificate],
+        ),
+        previous: None,
+        journal: 0,
+        issued_at: now(),
+    });
+    let publish = rtk_broker::wire::KtPublish { publication };
+    open_or_refusal::<rtk_broker::wire::KtPublished>(&owner.call(&publish).await).unwrap();
+    let foreign = confirm(Some(Resolution::Abandoned), &member.id);
+    assert_eq!(
+        submit(&mut owner, foreign).await.unwrap_err(),
+        Outcome::PolicyDenied
+    );
     let mut changed = confirmed.clone();
     changed.resolution = Resolution::Abandoned;
     assert_eq!(
