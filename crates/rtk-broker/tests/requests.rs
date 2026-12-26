@@ -1340,12 +1340,13 @@ async fn shared_wake_budget(env: Env) {
     let owner = env.org.identity();
     let agent = env.org.identity();
     let mut first = Client::connect(a.addr, &env.ca, &owner).await;
-    let mut second = Client::connect(b.addr, &env.ca, &owner).await;
+    // Both actors share principal budgets but a device can only hold one live session.
+    let sibling = env.org.device_of(owner.principal);
+    let mut second = Client::connect(b.addr, &env.ca, &sibling).await;
     let mut recipient = Client::connect(a.addr, &env.ca, &agent).await;
-    let (space, _) = space_with(&mut first, &mut [&mut recipient]).await;
+    let (space, _) = space_with(&mut first, &mut [&mut recipient, &mut second]).await;
     send_text(&mut second, space, 1, b"load second actor").await;
 
-    let wake = Spec::text().wake(WakeLevel::Normal, [agent.principal]);
     // Reverse the winner in the next budget window to exercise both caches.
     for (via_first, elapsed_ms, granted) in [
         (true, 0, true),
@@ -1355,6 +1356,7 @@ async fn shared_wake_budget(env: Env) {
         (true, 1001, false),
     ] {
         clock.advance(DurationMs::from_millis(elapsed_ms));
+        let wake = Spec::text().wake(WakeLevel::Normal, [agent.principal]);
         let client = if via_first { &mut first } else { &mut second };
         let accepted: SendAccepted =
             open_or_refusal(&send(client, space, &wake, b"wake").await).unwrap();

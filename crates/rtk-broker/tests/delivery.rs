@@ -129,8 +129,9 @@ async fn a_catch_up_page_does_not_block_the_socket() {
     let archive = create_space(&mut owner).await;
     let stored = send_text(&mut owner, archive, 0, b"another backlog").await;
     let first = send_text(&mut owner, slow, 0, b"catch up").await;
-    let (entered, release) = primary.hold_page(slow, Seq(1));
-    resume(&mut owner, slow, 0).await;
+    let after = first.annotation.statement.seq.0 - 1;
+    let (entered, release) = primary.hold_page(slow, first.annotation.statement.seq);
+    resume(&mut owner, slow, after).await;
     tokio::time::timeout(WAIT, entered).await.unwrap().unwrap();
     let sent = send_text(&mut owner, fast, 1, b"while reading").await;
     assert_eq!(sent.annotation.statement.seq, Seq(added + 1));
@@ -143,7 +144,7 @@ async fn a_catch_up_page_does_not_block_the_socket() {
     );
     assert_eq!(live[1].body().unwrap(), b"from another device");
     // Subscribing and reading another backlog must also progress.
-    resume(&mut owner, archive, 0).await;
+    resume(&mut owner, archive, stored.annotation.statement.seq.0 - 1).await;
     let page = items(&mut owner, 1, WAIT).await;
     assert_eq!(
         page[0].annotation().statement.message_ref(),
@@ -201,6 +202,20 @@ async fn a_live_item_racing_the_last_catch_up_read_arrives_once() {
     broker.stop().await;
 }
 
+// Pipelined POSTs have to sign the second header before the first acknowledgment.
+fn second_message(
+    id: &Identity,
+    first: &rtk_proto::SendMessage,
+    body: &[u8],
+) -> rtk_proto::SendMessage {
+    let space = first.header.statement.space;
+    let link = rtk_proto::ChainLink::GENESIS
+        .next(1, &first.header)
+        .unwrap();
+    let header = altered_header(id, space, &Spec::text(), body, |h| h.prev_link = link);
+    message_with(header, space, 0, body)
+}
+
 /// A synchronous POST cannot overtake an earlier live request on the
 /// same session. Each acknowledgment must take the requested return path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -239,8 +254,9 @@ async fn switching_post_mode_preserves_space_order() {
         },
     )
     .unwrap();
-    let first = Frame::wrap(3, &message(&id, space, 0, &Spec::text(), b"first")).unwrap();
-    let second = Frame::wrap(4, &message(&id, space, 0, &Spec::text(), b"second")).unwrap();
+    let sent = message(&id, space, 0, &Spec::text(), b"first");
+    let first = Frame::wrap(3, &sent).unwrap();
+    let second = Frame::wrap(4, &second_message(&id, &sent, b"second")).unwrap();
     for frame in [read, first] {
         let reply = live(frame).await;
         assert_eq!(reply.status, 200);
@@ -307,18 +323,19 @@ async fn a_local_actor_does_not_block_a_live_https_batch() {
         policy: rtk_broker::SpacePolicy::new_private(id.principal),
     };
     let send = |space, body: &[u8]| message(&id, space, 0, &Spec::text(), body);
+    let before = send(slow, b"before");
     let setup = client
         .frames(vec![
             Frame::wrap(1, &create(slow)).unwrap(),
             Frame::wrap(2, &create(fast)).unwrap(),
-            Frame::wrap(3, &send(slow, b"before")).unwrap(),
+            Frame::wrap(3, &before).unwrap(),
         ])
         .await;
     let first: SendAccepted = setup[2].open().unwrap();
     let (entered, release) = primary.hold_next_authority_append(slow);
     let requests = vec![
         Frame::wrap(4, &burn_of(&id, slow, &first)).unwrap(),
-        Frame::wrap(5, &send(slow, b"later")).unwrap(),
+        Frame::wrap(5, &second_message(&id, &before, b"later")).unwrap(),
         Frame::wrap(6, &send(fast, b"independent")).unwrap(),
     ];
     let body = rtk_codec::to_vec(&requests).unwrap();
