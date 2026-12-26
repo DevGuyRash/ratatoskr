@@ -127,6 +127,11 @@ async fn an_operator_brings_a_gateway_into_service_and_takes_it_out_again() {
     let page = std::str::from_utf8(&root.body).unwrap();
     assert!(page.contains("R0 receives no content"));
     assert!(page.contains("Authorization: Bearer") && page.contains("/v1/operations/message.read"));
+    let instructions = |class: &str| page.lines().find(|line| line.starts_with(class)).unwrap();
+    let header_only = instructions("R1:");
+    assert!(header_only.contains("GET") && header_only.contains("POST"));
+    assert!(header_only.contains("plaintext") && !header_only.contains("age -d"));
+    assert!(instructions("R2:").contains("age -d"));
 
     // The approver sees what asks before it is admitted; every member sees it afterwards.
     let space = organization.space("gateway journey");
@@ -520,16 +525,16 @@ async fn exercise(
     assert_eq!(status, 200);
     cut.truncate(12);
     assert!(serde_json::from_str::<Value>(&cut).is_err());
+    until("the first post arrived despite the lost receipt", || {
+        organization.said(space, work, "Starting now") == 1
+    })
+    .await;
     let receipt = curl.operation("message.send", authorization, &post);
     assert_eq!(receipt["status"], "completed", "{receipt}");
     assert_eq!(
         receipt["result"]["idempotency_key"],
         post["idempotency_key"]
     );
-    until("members read the post", || {
-        organization.said(space, work, "Starting now") == 1
-    })
-    .await;
 
     // Reply, once however often it is sent; no other thread takes it.
     let reply = json!({"space": space, "thread": null, "text": "On it", "reply_to": task,

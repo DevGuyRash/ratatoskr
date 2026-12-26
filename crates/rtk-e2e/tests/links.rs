@@ -477,6 +477,7 @@ async fn rtk_link_create_makes_a_drop_box_whose_deposits_the_daemon_screens() {
     );
     let received = search(&daemon, space, "stranger").await;
     assert_eq!(received.len(), 1);
+    assert_eq!(received[0].kind, rtk_types::Kind::External);
     assert_eq!(received[0].text.as_deref(), Some("from a stranger"));
     let explained = completed(
         daemon
