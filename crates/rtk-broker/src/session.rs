@@ -1887,17 +1887,20 @@ where
             ),
         refused: false,
         batches: 1,
-        local_deadline: started + NOT_FOUND_FLOOR,
+        local_deadline: started + LOOKUP_ROUND,
     };
     // No timer may abandon a write or a subscription. Cursor reads bound the
     // local membership lookup separately so a large authorized page can finish.
     let lookup = only_asks(frame.cap.as_str(), &frame.op) && spaces_of(&frame).is_some();
     let cursor = frame.is::<CursorRead>();
-    let budget = if partners {
-        PEER_FLOOR
+    // A cold actor may need to replay its journal before it can answer.
+    // Give local reads a full lookup round and hold misses for that same window.
+    let local_window = if lookup || frame.is::<SessionResume>() {
+        LOOKUP_ROUND
     } else {
         NOT_FOUND_FLOOR
     };
+    let budget = if partners { PEER_FLOOR } else { local_window };
     let result = if let Err(error) = current {
         Err(error)
     } else if shared.journals.mode() == crate::journal::ServingMode::FailClosed && !read {
@@ -1936,7 +1939,7 @@ where
     let window = if partners && held.abroad {
         PEER_FLOOR
     } else {
-        NOT_FOUND_FLOOR
+        local_window
     } * held.batches;
     let hidden = held.refused
         || match &result {
@@ -1976,7 +1979,7 @@ pub(crate) const NOT_FOUND_FLOOR: std::time::Duration = std::time::Duration::fro
 
 /// One round each for location, a read and confirmation of a miss. Use
 /// the same budget for a cache hit, a local space and a peer that stays silent.
-const PEER_ROUND: std::time::Duration = std::time::Duration::from_millis(250);
+const LOOKUP_ROUND: std::time::Duration = std::time::Duration::from_millis(250);
 const PEER_FLOOR: std::time::Duration = std::time::Duration::from_millis(800);
 
 /// Spaces one resume asks for at once.
@@ -3554,7 +3557,7 @@ where
     let frames = if resume {
         // The peer owns any subscription it already accepted, for this session
         // only. A retry on the same session is idempotent.
-        tokio::time::timeout(PEER_ROUND, query)
+        tokio::time::timeout(LOOKUP_ROUND, query)
             .await
             .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))??
     } else {
@@ -3593,7 +3596,7 @@ where
         // as evidence that a write failed.
         let (visible, available) = tokio::join!(
             tokio::time::timeout(
-                PEER_ROUND,
+                LOOKUP_ROUND,
                 federation.forward(peer, space, session, check, probationary, authorities)
             ),
             all_peers_answer(shared)
@@ -3683,7 +3686,7 @@ where
 {
     let space = cursor.space;
     let reach = tokio::time::timeout(
-        PEER_ROUND + NOT_FOUND_FLOOR,
+        LOOKUP_ROUND + NOT_FOUND_FLOOR,
         remote_space(shared, session, space),
     )
     .await
@@ -3724,7 +3727,7 @@ where
             caller,
             space,
             cursor.after,
-            tokio::time::Instant::now() + NOT_FOUND_FLOOR,
+            tokio::time::Instant::now() + LOOKUP_ROUND,
         )
         .await
         {
@@ -3829,7 +3832,7 @@ async fn locate(
     federation: &crate::federation::Federation,
     space: SpaceId,
 ) -> BrokerResult<Option<rtk_proto::BrokerId>> {
-    tokio::time::timeout(PEER_ROUND, federation.locate(space))
+    tokio::time::timeout(LOOKUP_ROUND, federation.locate(space))
         .await
         .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
 }
