@@ -308,7 +308,7 @@ rtkd remote-custodian connect --state-dir STATE --owner PUBLIC_KEY --code CODE <
 
 For each input copy the preceding step’s `handover` text. The infrastructure authority keeps its signing key in its own protected directory and gives both operators its public key through a separate trusted channel. Use canonical lowercase physical controller identifiers, including any parent hypervisor or container host. Never sign for a guest under the daemon’s control. Re-admit and repeat the check on a change of machine, owner or client key. Stop service before a transfer. The signature, distinct declared controllers, custodian installation and paired keys are checked. Actual ownership is declared and requires independent operational review.
 
-`connect` writes the `[custodian]` table of `daemon.toml` and says whether it reached the custodian. From its next start the daemon runs no custodian of its own, and secrets that its own custodian held are not moved. `serve` runs in the foreground: let that machine's service manager keep it running, under an account of its own. Nothing makes a copy of this custodian, so keep what you need to replace each secret somewhere else.
+`connect` writes the `[custodian]` table of `daemon.toml` and says whether it reached the custodian. From its next start the daemon runs no custodian of its own, and secrets that its own custodian held are not moved. `serve` runs in the foreground: let that machine's service manager keep it running, under an account of its own. Only an explicit custody backup preserves this custodian’s keys. Keep the means to replace each credential separately.
 
 After every update of `rtkd` on the custodian's machine, give it the record of the new build with `rtkd remote-custodian records --state-dir /srv/custodian --conformance conformance.rce` and restart `serve`. `init` works without the two records, and `records` brings them later.
 
@@ -323,6 +323,12 @@ Keep the clocks of both machines right. The custodian counts what the daemon kno
 For a ceremony-authorized reveal, the custodian operator runs `rtkd remote-custodian trust --state-dir DIR --connection connection.toml --fingerprint FINGERPRINT` and restarts the service. Compare the fingerprint independently with the organization. The custodian checks the deciding device against that authority and its transparency log and seals only to the confirmed ephemeral key. Without those pins a reveal is unavailable.
 
 Use the same trust pins before `rtk custodian rotate`. The remote service checks the authority, log and continuity of the certifying device. It re-seals locally, keeps spent counters, and destroys the old key. Use waits for the new statement in KT. After a lost reply use `rtk custodian rotate --args '{"replace":"OLD_KEY"}'`. Reconnect before the original configured key falls out of the 32-key history. The console refreshes its public key record on restart if a rotation was interrupted.
+
+### Back up and restore remote custody
+
+Use `rtkd recovery backup-key` on the deciding machine. On the custodian host run `rtkd remote-custodian backup-key --state-dir DIR --file PUBLIC_BINDING --name NAME` with the public binding and the name compared separately. Restart the service. Repeat after changing the recovery code. The daemon’s `rtk secret backup` still requires opt-in, the current recovery key and disclosure in each covered space. The service returns only the wrapped snapshot. Check its included and omitted principals. Partitioned slices stay out.
+
+On loss stop the old service. On the deciding device use `rtkd recovery open-backup` with the saved backup to produce its single-backup key file. Carry the backup and the owner-only key file securely to the new custody host. Run `rtkd remote-custodian restore --state-dir EMPTY --backup FILE --key-file KEY_FILE` there, then run `init` in that directory. Compare the restored key, repeat pairing and trust setup, and securely remove the key file. The certifying device binding survives. No daemon command can replace the service’s keys. Neither the recovery code nor a raw secret goes through the remote gate.
 
 ### Put a secret into it
 

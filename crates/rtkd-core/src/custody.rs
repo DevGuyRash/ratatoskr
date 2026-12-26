@@ -1136,6 +1136,24 @@ impl CustodianPeer {
         rtk_proto::CustodyBackup,
         rtk_custodian::backup::BackupCoverage,
     )> {
+        #[cfg(feature = "remote-custodian")]
+        if matches!(self, Self::Remote(_)) {
+            return match self
+                .gate(GateCall::BackupCustody {
+                    recovery,
+                    declaration,
+                    standing,
+                })
+                .await?
+            {
+                GateAnswer::CustodyBackup(backup) => Ok(*backup),
+                GateAnswer::Refused(outcome) => Err(Error::refused(
+                    outcome,
+                    "remote custody backup requires a locally pinned recovery key",
+                )),
+                _ => Err(Error::malformed("remote custody backup reply")),
+            };
+        }
         match decode(
             &self
                 .command(encode(&Command::Backup {

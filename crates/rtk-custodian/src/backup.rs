@@ -44,6 +44,8 @@ struct Held {
 /// count or revives a revoked secret.
 #[derive(Serialize, Deserialize)]
 struct Contents {
+    #[serde(default)]
+    certifier: Option<(rtk_types::DeviceId, rtk_crypto::VerifyingKey)>,
     held: Vec<Held>,
     retired: Vec<SecretHandleId>,
 }
@@ -142,7 +144,7 @@ fn aad(custodian: X25519Public, declaration: &str) -> Vec<u8> {
 pub type Standing = BTreeSet<(PrincipalId, SecretHandleId, Generation)>;
 
 /// The coverage of the snapshot actually sealed, for disclosure before releasing it.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupCoverage {
     pub included: Vec<(PrincipalId, SecretHandleId, SpaceId)>,
     /// Principals with at least one omitted secret, including pending imports.
@@ -166,7 +168,7 @@ impl Custodian {
         let own = backup_key(&seed).public_key();
         let keys = self.inner.keys.backup(own, declaration)?;
         let now = self.now();
-        let (records, retired, omitted) = self
+        let (records, retired, omitted, certifier) = self
             .read(|state, _| {
                 let (mut kept, mut retired) = (Vec::new(), Vec::new());
                 let mut omitted: BTreeSet<_> = state
@@ -189,7 +191,7 @@ impl Custodian {
                     }
                     omitted.insert(who);
                 }
-                Ok((kept, retired, omitted))
+                Ok((kept, retired, omitted, state.meta.certifier))
             })
             .await?;
         let mut held = Vec::with_capacity(records.len());
@@ -220,7 +222,11 @@ impl Custodian {
                 },
             });
         }
-        let held = Contents { held, retired };
+        let held = Contents {
+            held,
+            retired,
+            certifier,
+        };
         let plain = zeroize::Zeroizing::new(rtk_codec::to_vec(&held)?);
         let backup_key = rtk_crypto::hpke_seal(
             &recovery,
@@ -282,8 +288,13 @@ impl Custodian {
             .state_key()
             .open(&AeadNonce(restored.nonce), RESTORE_AAD, &restored.held)
             .map_err(|_| Error::new(Outcome::DecryptFailed, "restored secrets do not open"))?;
-        let Contents { held, retired } = rtk_codec::from_slice(&plain)?;
+        let Contents {
+            held,
+            retired,
+            certifier,
+        } = rtk_codec::from_slice(&plain)?;
         self.transact(|txn, _| {
+            txn.meta_mut().certifier = certifier;
             for slot in &retired {
                 txn.registry_mut().retire_slot(*slot);
             }

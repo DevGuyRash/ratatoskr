@@ -80,6 +80,9 @@ pub(crate) struct Inner {
     /// It is installed apart from its endpoint ([`Custodian::stand_apart`]).
     apart: std::sync::atomic::AtomicBool,
     bridge: std::sync::atomic::AtomicBool,
+    /// Approved locally for wrapping remote custody backups.
+    #[cfg(feature = "remote-custodian")]
+    pub remote_backup: std::sync::OnceLock<rtk_crypto::X25519Public>,
     /// What root pinned to check named keys with ([`Custodian::pin_keys`]).
     pub pins: std::sync::RwLock<Option<crate::KeyPins>>,
     #[cfg(feature = "test-support")]
@@ -222,6 +225,8 @@ impl Custodian {
                     conformance_withheld: Default::default(),
                     apart: Default::default(),
                     bridge: Default::default(),
+                    #[cfg(feature = "remote-custodian")]
+                    remote_backup: Default::default(),
                     pins: Default::default(),
                     #[cfg(feature = "test-support")]
                     recipients_vouched: Default::default(),
@@ -279,6 +284,8 @@ impl Custodian {
             conformance_withheld: Default::default(),
             apart: Default::default(),
             bridge: Default::default(),
+            #[cfg(feature = "remote-custodian")]
+            remote_backup: Default::default(),
             pins: Default::default(),
             #[cfg(feature = "test-support")]
             recipients_vouched: Default::default(),

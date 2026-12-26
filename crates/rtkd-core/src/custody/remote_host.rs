@@ -513,6 +513,75 @@ pub fn trust(state: &Path, connection: &Path, fingerprint: &str) -> Result<()> {
     )
 }
 
+/// The recovery key is public. Compare its name on the separate deciding device.
+pub fn backup_key(state: &Path, file: &Path, name: &str) -> Result<()> {
+    let files = directory(state);
+    load::<Host>(&files.join(HOST), "remote custodian")?;
+    let binding = crate::recovery::printed_backup_key(&std::fs::read(file)?)?;
+    let key = binding.statement.key;
+    if name != crate::recovery::backup_key_name(&key) {
+        return Err(Error::denied("recovery key name"));
+    }
+    write(
+        &files.join("backup-key.rce"),
+        &rtk_codec::to_vec(&key).map_err(domain)?,
+    )?;
+    print(&serde_json::json!({"recovery_key_name":name,"restart_required":true}))
+}
+
+/// Only a fresh installation can adopt a backup. The key file is the owner-only
+/// single-backup key produced by recovery open-backup on the deciding machine.
+pub fn restore(state: &Path, backup: &Path, key_file: &Path) -> Result<()> {
+    use std::io::Read;
+    rtk_ipc::ensure_secure_socket_dir(state)?;
+    if std::fs::read_dir(state)?.next().is_some() {
+        return Err(Error::denied(
+            "restore requires an empty state directory before init",
+        ));
+    }
+    let backup = crate::recovery::custody_file(backup)?;
+    let mut file = rtk_crypto::private_fs::open(key_file)?;
+    let mut seed = Zeroizing::new([0u8; 32]);
+    file.read_exact(seed.as_mut())?;
+    if file.read(&mut [0u8; 1])? != 0 {
+        return Err(Error::malformed("backup key size"));
+    }
+    // A crash before rename leaves no live key store. After rename init uses the normal
+    // crash-safe restore path before any host keys or daemon admission are published.
+    let pending = tempfile::tempdir_in(state)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(pending.path(), std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(windows)]
+    rtk_crypto::private_fs::restrict_empty_directory(pending.path())?;
+    #[cfg(windows)]
+    let keys = super::key_store_under(
+        pending.path(),
+        rtk_crypto::MachineKey::load_or_create_protected,
+    )?;
+    #[cfg(not(windows))]
+    let keys = super::key_store(pending.path())?;
+    let restored = rtk_custodian::backup::RestoredCustody::open(
+        &backup,
+        &seed,
+        keys.as_ref(),
+        &mut rand_core::OsRng,
+    )
+    .map_err(domain)?;
+    drop(keys);
+    write(
+        &pending.path().join(super::RESTORE_FILE),
+        &rtk_codec::to_vec(&restored).map_err(domain)?,
+    )?;
+    std::fs::rename(pending.path(), state.join("custodian"))?;
+    rtk_crypto::private_fs::sync_directory(state)?;
+    print(
+        &serde_json::json!({"pending":data_encoding::HEXLOWER.encode(&restored.custodian().to_bytes()),"next":"run remote-custodian init and pair again"}),
+    )
+}
+
 /// Stop the service first. Forget the admitted client and its deployment approval.
 pub fn disconnect(state: &Path) -> Result<()> {
     let files = directory(state);
@@ -554,6 +623,12 @@ pub async fn serve(state: &Path, stop: impl Future<Output = ()>) -> Result<()> {
     if path.try_exists()? {
         let pins = crate::connection::read(&path)?;
         custodian.pin_keys(crate::connection::recipient_pins(&pins.broker, pins.kt)?);
+    }
+    let key = files.join("backup-key.rce");
+    if key.try_exists()? {
+        custodian
+            .pin_remote_backup(load(&key, "backup key")?)
+            .map_err(domain)?;
     }
     custodian.establish_conformance(false);
     let listener = tokio::net::TcpListener::bind(host.listen).await?;

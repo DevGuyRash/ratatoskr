@@ -596,6 +596,12 @@ pub struct ReserveProgress {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)] // one call per frame; boxing would buy nothing
 pub enum GateCall {
+    /// §7.11 Only a locally approved recovery key, and never a partitioned slice.
+    BackupCustody {
+        recovery: X25519Public,
+        declaration: String,
+        standing: crate::backup::Standing,
+    },
     /// §4.5 Remote only. Obtain a public proposal or commit the certifier's signed change.
     RotateCustodian {
         evidence: Box<crate::KeyEvidence>,
@@ -784,6 +790,7 @@ impl GateCall {
 /// Answers on the use socket.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum GateAnswer {
+    CustodyBackup(Box<(rtk_proto::CustodyBackup, crate::backup::BackupCoverage)>),
     NextCustodianKey(X25519Public),
     /// Private spend-register progress, and this passport's won slot once proven.
     ReserveProgress(ReserveProgress),

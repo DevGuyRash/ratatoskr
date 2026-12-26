@@ -269,7 +269,9 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
     let refused = |e: Error| GateAnswer::Refused(e.outcome);
     match call {
         // Remote maintenance requires the separate transport's class and publication checks.
-        GateCall::RotateCustodian { .. } => GateAnswer::Refused(Outcome::CapabilityAbsent),
+        GateCall::BackupCustody { .. } | GateCall::RotateCustodian { .. } => {
+            GateAnswer::Refused(Outcome::CapabilityAbsent)
+        }
         GateCall::CancelGeneration { attempt, ext_key } => {
             if custodian.inner.generations.interrupt(attempt, ext_key) {
                 GateAnswer::Done

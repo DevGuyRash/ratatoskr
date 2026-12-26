@@ -1845,6 +1845,8 @@ async fn a_configured_remote_custodian_serves_the_daemon_over_its_use_api() {
     })
     .await
     .unwrap();
+    let recovery = rtk_crypto::X25519Secret::generate(&mut OsRng);
+    custodian.pin_remote_backup(recovery.public_key()).unwrap();
     let ca = rtk_testkit::TestCa::new();
     let server = ca.issue_localhost();
     let client = ca.issue_client("rtkd.test");
@@ -2052,6 +2054,90 @@ async fn a_configured_remote_custodian_serves_the_daemon_over_its_use_api() {
             .unwrap_or(true),
         "a refused put leaves no secret record"
     );
+    // Only a backup for the locally pinned recovery key can leave, even with an opt-in.
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    let cfg = rtkd_core::config::DaemonConfig::from_toml(
+        &std::fs::read_to_string(state.path().join("daemon.toml")).unwrap(),
+    )
+    .unwrap();
+    let (gate, _) = cfg.remote_custodian().unwrap().open().unwrap();
+    let digest = Some(custodian.statement().unwrap().statement.digest().unwrap());
+    let ask = |recovery| GateCall::BackupCustody {
+        recovery,
+        declaration: rtk_custodian::keys::BACKUP_DECLARATION.into(),
+        standing: [(up.principal, handle, Generation(1))]
+            .into_iter()
+            .collect(),
+    };
+    let other = rtk_crypto::X25519Secret::generate(&mut OsRng);
+    assert_eq!(
+        gate.call(ask(other.public_key()), digest).await.unwrap().0,
+        GateAnswer::Refused(Outcome::CapabilityAbsent)
+    );
+    let (GateAnswer::CustodyBackup(snapshot), _) =
+        gate.call(ask(recovery.public_key()), digest).await.unwrap()
+    else {
+        panic!("sealed backup")
+    };
+    let (backup, coverage) = *snapshot;
+    assert_eq!(
+        coverage.included,
+        vec![(up.principal, handle, up.solo.space)]
+    );
+    assert!(rtk_custodian::backup::unwrap_key(&backup, &other).is_err());
+    let seed = rtk_custodian::backup::unwrap_key(&backup, &recovery).unwrap();
+    let package = files.path().join("backup");
+    std::fs::write(
+        &package,
+        data_encoding::BASE64.encode(&rtk_codec::to_vec(&backup).unwrap()),
+    )
+    .unwrap();
+    let key_file = files.path().join("recovery.key");
+    std::io::Write::write_all(
+        &mut rtk_crypto::private_fs::create(&key_file).unwrap(),
+        seed.as_slice(),
+    )
+    .unwrap();
+    let fresh = rtk_testkit::private_tempdir().unwrap();
+    let binary = daemon_binary().await;
+    let restore = || {
+        Command::new(&binary)
+            .args(["remote-custodian", "restore", "--state-dir"])
+            .arg(fresh.path())
+            .arg("--backup")
+            .arg(&package)
+            .arg("--key-file")
+            .arg(&key_file)
+            .output()
+            .unwrap()
+    };
+    let restored = restore();
+    assert!(
+        restored.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restored.stderr)
+    );
+    assert!(
+        !restore().status.success(),
+        "a second restore cannot overwrite custody"
+    );
+    let initialized = Command::new(&binary)
+        .args(["remote-custodian", "init", "--state-dir"])
+        .arg(fresh.path())
+        .args(["--url", "https://localhost:8443", "--address", "127.0.0.1"])
+        .output()
+        .unwrap();
+    assert!(
+        initialized.status.success(),
+        "{}",
+        String::from_utf8_lossy(&initialized.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&initialized.stdout).unwrap();
+    assert_eq!(
+        report["custodian_key"],
+        data_encoding::HEXLOWER.encode(&identity.custodian_key.to_bytes())
+    );
+    assert_eq!(report["states"], "SC-3");
     daemon.stop().await;
     let _ = stop.send(());
     serving.await.unwrap().unwrap();

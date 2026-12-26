@@ -341,6 +341,16 @@ pub async fn serve_managed(
     Ok(())
 }
 
+impl Custodian {
+    /// A console-only pin. The client cannot substitute a key or install one over TLS.
+    pub fn pin_remote_backup(&self, key: rtk_crypto::X25519Public) -> Result<()> {
+        self.inner
+            .remote_backup
+            .set(key)
+            .map_err(|_| Error::policy("recovery key already installed"))
+    }
+}
+
 async fn authorized(
     custodian: &Custodian,
     call: GateCall,
@@ -358,6 +368,23 @@ async fn authorized(
         return GateAnswer::Refused(Outcome::UnsupportedForRecipient);
     }
     custodian.establish_conformance(true);
+    if let GateCall::BackupCustody {
+        recovery,
+        declaration,
+        standing,
+    } = call
+    {
+        if custodian.inner.remote_backup.get() != Some(&recovery) {
+            return GateAnswer::Refused(Outcome::CapabilityAbsent);
+        }
+        return match custodian
+            .backup_custody(recovery, &declaration, &standing)
+            .await
+        {
+            Ok(backup) => GateAnswer::CustodyBackup(Box::new(backup)),
+            Err(error) => GateAnswer::Refused(error.outcome),
+        };
+    }
     if let GateCall::RotateCustodian {
         evidence,
         rotations,

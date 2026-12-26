@@ -433,6 +433,24 @@ enum RemoteStep {
         #[arg(long)]
         code: String,
     },
+    /// On the custodian host, compare and pin the recovery code's public backup key.
+    BackupKey {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        name: String,
+    },
+    /// On a fresh custodian host, stage a local backup before init.
+    Restore {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        backup: PathBuf,
+        #[arg(long)]
+        key_file: PathBuf,
+    },
     /// After stopping the remote service, end the admitted daemon's access.
     Disconnect {
         #[arg(long)]
@@ -1925,6 +1943,16 @@ async fn remote_custodian(step: RemoteStep) -> Result<()> {
             code,
             owner,
         } => remote_host::connect(&state_dir, &code, owner.as_deref()).await,
+        RemoteStep::BackupKey {
+            state_dir,
+            file,
+            name,
+        } => remote_host::backup_key(&state_dir, &file, &name),
+        RemoteStep::Restore {
+            state_dir,
+            backup,
+            key_file,
+        } => remote_host::restore(&state_dir, &backup, &key_file),
         RemoteStep::Disconnect { state_dir } => remote_host::disconnect(&state_dir),
         RemoteStep::Trust {
             state_dir,
