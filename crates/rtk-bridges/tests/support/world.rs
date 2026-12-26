@@ -215,6 +215,7 @@ pub struct Base {
     pub log_ca: TestCa,
     pub bridge: Arc<Bridge<FakeTransport>>,
     pub store: BridgeStore,
+    pub pair_sessions: rtk_bridges::bridge::PairSessions,
     pub _dir: tempfile::TempDir,
 }
 /// Counts what an installed service shows its operator.
@@ -911,29 +912,33 @@ impl Base {
             rtk_store::EndpointStore::open(role.join("bridge.db")).unwrap(),
             pki.pool.clone(),
         );
-        let bridge = Arc::new(Bridge::new(
-            member.endpoint.clone(),
-            m.clone(),
-            store.clone(),
-            carrier,
-            Provision {
-                platform,
-                local: Local {
-                    credential: SecretHandleId::from_bytes([8; 16]),
-                    namespace: namespace.into(),
-                    target: target.into(),
+        let pair_sessions = rtk_bridges::bridge::PairSessions::default();
+        let bridge = Arc::new(
+            Bridge::new(
+                member.endpoint.clone(),
+                m.clone(),
+                store.clone(),
+                carrier,
+                Provision {
+                    platform,
+                    local: Local {
+                        credential: SecretHandleId::from_bytes([8; 16]),
+                        namespace: namespace.into(),
+                        target: target.into(),
+                    },
+                    private_repository: false,
                 },
-                private_repository: false,
-            },
-            FakeTransport::new(&transport_ca, &fake, pki, member.endpoint.clone()),
-            workers(),
-            clock,
-            Arc::new(rtk_crypto::SigningKey::generate(
-                &mut rtk_crypto::SeededRng::from_u64(77),
-                rtk_crypto::KeyClass::Device,
-            )),
-            milestones(),
-        ));
+                FakeTransport::new(&transport_ca, &fake, pki, member.endpoint.clone()),
+                workers(),
+                clock,
+                Arc::new(rtk_crypto::SigningKey::generate(
+                    &mut rtk_crypto::SeededRng::from_u64(77),
+                    rtk_crypto::KeyClass::Device,
+                )),
+                milestones(),
+            )
+            .with_pair_sessions(pair_sessions.clone()),
+        );
         // Attaching is a floor right the template does not hand out; the policy issuer grants it.
         let mut rights = alice
             .endpoint
@@ -993,6 +998,7 @@ impl Base {
             log_ca,
             bridge,
             store,
+            pair_sessions,
             _dir: bridge_dir,
         })
     }

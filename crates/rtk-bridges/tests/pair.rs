@@ -1014,3 +1014,158 @@ async fn linked_electorate() {
         Outcome::PolicyInputStale
     );
 }
+
+#[test]
+fn a_dedicated_pair_uses_the_attachment_only_to_exchange_the_invitation_and_welcome() {
+    world::on_large_stack(dedicated);
+}
+
+async fn dedicated() {
+    use rtk_sdk::{BrokerClient, pair_service::PairService};
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    s.adopted().await;
+    let service = deployment::Deployment::with_key(s.world.pki.clock.clone(), [62; 32]).await;
+    service.register(&s.member).await;
+    service.register(&s.bob).await;
+    let home = s
+        .world
+        .pki
+        .connection(s.world.broker.local_addr(), s.world.ca.cert_der().to_vec())
+        .broker;
+    let mut destination = s
+        .world
+        .pki
+        .connection(service.broker.local_addr(), service.ca.cert_der().to_vec())
+        .broker;
+    destination.broker = service.pki.broker.verifying_key();
+    let certificate = s
+        .member
+        .endpoint
+        .identity()
+        .await
+        .unwrap()
+        .certificate
+        .statement;
+    let pin = PairService {
+        home: home.broker,
+        service: destination,
+        pair: dan()
+            .pair_kind(&certificate, None, s.bob.principal)
+            .unwrap(),
+    };
+    let mut confused = pin.clone();
+    confused.service = home.clone();
+    assert_eq!(
+        s.member
+            .endpoint
+            .provision_pair(home.clone(), confused)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    s.member
+        .endpoint
+        .provision_pair(home.clone(), pin.clone())
+        .await
+        .unwrap();
+    let connect = async {
+        let pair = until(&s.member.endpoint, || async {
+            s.member
+                .endpoint
+                .succession_routes()
+                .await
+                .unwrap()
+                .first()
+                .copied()
+        })
+        .await;
+        let client = std::sync::Arc::new(BrokerClient::start_successor(
+            s.member.endpoint.clone(),
+            service.connector(),
+            pair,
+        ));
+        s.pair_sessions.lock().await.insert(pair, client.clone());
+        client
+    };
+    let ((id, pair, invitation), server) = tokio::join!(started(&s, dan()), connect);
+    assert_eq!(
+        invitation.statement.sequencer,
+        Some(rtk_proto::BrokerId::from_key(&pin.service.broker))
+    );
+    assert!(
+        s.bob
+            .endpoint
+            .consider_invitation(invitation.clone())
+            .await
+            .is_err()
+    );
+    s.bob
+        .endpoint
+        .provision_pair(home.clone(), pin.clone())
+        .await
+        .unwrap();
+    let offer = consent(&s.bob, invitation).await;
+    principal::send_pair_offer(&s.bob.endpoint, &s.b, s.space, id, pair, offer)
+        .await
+        .unwrap();
+    assert_eq!(settles(&s).await, []);
+    is_in(&s, &s.bob, pair).await;
+    let counterpart =
+        BrokerClient::start_successor(s.bob.endpoint.clone(), service.connector(), pair);
+    counterpart.connected(sdk::WAIT).await.unwrap();
+    counterpart.refresh_authority().await.unwrap();
+    for endpoint in [&s.member.endpoint, &s.bob.endpoint] {
+        assert_eq!(
+            endpoint.sequencer_key(pair).await.unwrap(),
+            pin.service.broker
+        );
+        assert_eq!(endpoint.sequencer_key(s.space).await.unwrap(), home.broker);
+        assert!(
+            !endpoint
+                .device_state()
+                .await
+                .unwrap()
+                .statement
+                .epochs
+                .iter()
+                .any(|(id, _)| *id == pair)
+        );
+    }
+    assert_eq!(
+        s.member.endpoint.sequencer_key(s.carrier).await.unwrap(),
+        home.broker
+    );
+    let registration = s.bridge.registration(id).await.unwrap();
+    writes_to_dan(&s, &registration, "only the pair").await;
+    until(&s.member.endpoint, || async {
+        (s.bridge.mirror_pass(&registration).await.unwrap().posted == 1).then_some(())
+    })
+    .await;
+    let reply = s
+        .slack_event("ev-reply", "U-dan", "U-dan", "ts-reply", "back to Bob")
+        .await;
+    s.bridge
+        .ingest_event(&registration, Inbound::Event(reply), &NoFiles, &*s.m)
+        .await
+        .unwrap();
+    until(&s.bob.endpoint, || async {
+        s.bob
+            .endpoint
+            .history(pair)
+            .await
+            .unwrap()
+            .iter()
+            .any(|row| row.kind == rtk_types::Kind::External)
+            .then_some(())
+    })
+    .await;
+    assert!(s.fake.seen.lock().unwrap().iter().any(|seen| {
+        serde_json::from_slice::<serde_json::Value>(&seen.body)
+            .is_ok_and(|post| post["text"] == "only the pair" && post["channel"] == "U-dan")
+    }));
+    counterpart.close().await;
+    s.pair_sessions.lock().await.remove(&pair);
+    let _ = server.stop().await;
+}

@@ -1,6 +1,6 @@
 //! Fetch signed broker operator declarations for live labels (PRD §3.5 input 3 and §3.8).
 use crate::{Result, endpoint::EndpointRuntime, ops::domain};
-use rtk_types::SpaceId;
+use rtk_types::{HasOutcome, SpaceId};
 use std::future::Future;
 
 /// Wait for the next PRD §7.10 / §25 C1 retirement pass while observing operator facts (§3.8).
@@ -30,7 +30,7 @@ pub async fn wait_for_label_maintenance_tick<S: Future>(
 impl EndpointRuntime {
     pub async fn refresh_operator_labels(&self, space: SpaceId) -> Result<()> {
         self.endpoint().space_info(space).await.map_err(domain)?;
-        if self.endpoint().has_successor(space).await.map_err(domain)? {
+        if self.endpoint().uses_space_session(space).await.map_err(domain)? {
             self.observe_operator(Some(space)).await
         } else {
             self.refresh_broker_operator_labels().await
@@ -40,7 +40,19 @@ impl EndpointRuntime {
     /// replacement's signed observation applies only to its appointed space (§3.8).
     pub async fn refresh_broker_operator_labels(&self) -> Result<()> {
         for space in self.endpoint().succession_routes().await.map_err(domain)? {
-            if self.endpoint().has_successor(space).await.map_err(domain)? {
+            if self
+                .endpoint()
+                .pair_service(space)
+                .await
+                .map_err(domain)?
+                .is_some()
+            {
+                if let Err(error) = self.observe_operator(Some(space)).await {
+                    tracing::debug!(%space, outcome = %error.outcome(), "pair statement unavailable");
+                }
+                continue;
+            }
+            if self.endpoint().uses_space_session(space).await.map_err(domain)? {
                 // The replacement now occupies this provisioned address. Its
                 // statement can only describe this conversation.
                 return self.observe_operator(Some(space)).await;
@@ -50,8 +62,8 @@ impl EndpointRuntime {
     }
 
     async fn observe_operator(&self, successor: Option<SpaceId>) -> Result<()> {
-        let (origin, network) = if successor.is_some() {
-            self.successor_network().await?
+        let (origin, network) = if let Some(space) = successor {
+            self.successor_network(space).await?
         } else {
             (self.broker_origin().await?, self.broker_network().await?)
         };

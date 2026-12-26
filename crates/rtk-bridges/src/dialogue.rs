@@ -482,8 +482,10 @@ impl<T: PlatformTransport> Bridge<T> {
         let Some(offer) = self.consent(pair).await? else {
             return Ok(());
         };
-        let (endpoint, client) = (&self.endpoint, &self.client);
+        let endpoint = &self.endpoint;
         let invitation = offer.invitation.clone();
+        let session = self.client_for(invitation.statement.space).await?;
+        let client = session.as_ref();
         let done = async || {
             let forgotten = endpoint.forget_native_admission(&invitation).await;
             forgotten.map_err(mapped)
@@ -515,7 +517,7 @@ impl<T: PlatformTransport> Bridge<T> {
         }
         send(
             endpoint,
-            client,
+            &self.client,
             via.config().space,
             &Dialogue::PairWelcome {
                 registration: pair,
@@ -1267,10 +1269,14 @@ impl<T: PlatformTransport> Bridge<T> {
                 return Ok(());
             }
         }
+        let session = self.client_for(space).await?;
         self.endpoint
-            .publish_space(&self.client, space)
+            .publish_space(&session, space)
             .await
             .map_err(mapped)?;
+        if !std::sync::Arc::ptr_eq(&session, &self.client) {
+            session.refresh_authority().await.map_err(mapped)?;
+        }
         let registration = Registration::pair(
             crate::registration::Config {
                 id,
