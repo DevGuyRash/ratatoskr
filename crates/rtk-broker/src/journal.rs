@@ -2,7 +2,7 @@
 //! `rtk-store`'s journal-first commit protocol, startup repair, and the restore decision.
 //!
 //! - **Commit (§19, §10.3).** Every authority event and every evidence event goes through
-//!   [`rtk_store::commit_authority_event`] / [`rtk_store::commit_evidence_event`]: validate under
+//!   [`rtk_store::commit_journal_first`] directly or via its typed wrappers: validate under
 //!   the scope's fence, append at `applied_through + 1` with a generation check, and apply with
 //!   the broker's handlers in the same primary transaction that advances `applied_through`. The
 //!   requester is acknowledged and the consequence enforced only after that returns: a

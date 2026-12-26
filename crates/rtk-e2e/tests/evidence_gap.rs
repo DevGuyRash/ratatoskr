@@ -136,15 +136,20 @@ impl Pair {
 /// gap from the broker alone: with its token it gets a proposal, and nothing is recorded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_token_settles_no_effect_the_restored_broker_marked() {
-    boundary(Backend::Sqlite).await;
+    boundary(Backend::Sqlite, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn post_backup_attempt_sqlite() {
+    boundary(Backend::Sqlite, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn post_backup_attempt_postgres() {
-    boundary(Backend::Postgres).await;
+    boundary(Backend::Postgres, true).await;
 }
 
-async fn boundary(backend: Backend) {
+async fn boundary(backend: Backend, rollback: bool) {
     let Some(env) = Env::new(backend).await else {
         return;
     };
@@ -223,51 +228,69 @@ async fn boundary(backend: Backend) {
     };
     let sink = NoAnswer(AtomicUsize::new(0));
     let request = pair.submit().await;
-    broker.stop().await;
+    let main = Stores::main(&env);
+    let missing = if rollback {
+        broker.stop().await;
+        let snapshot = async |source: &str, name: &str| {
+            match backend {
+                Backend::Sqlite => {
+                    rusqlite::Connection::open(env.path(source))
+                        .unwrap()
+                        .execute("VACUUM INTO ?1", [env.path(name).to_str().unwrap()])
+                        .unwrap();
+                }
+                Backend::Postgres => {
+                    env.pg
+                        .as_ref()
+                        .unwrap()
+                        .execute(
+                            "postgres",
+                            &format!("CREATE DATABASE {name} TEMPLATE {source}"),
+                        )
+                        .await;
+                }
+            }
+            name.to_owned()
+        };
+        let complete = Stores {
+            primary: snapshot(&main.primary, "before_complete").await,
+            ..main.clone()
+        };
+        let missing = Stores {
+            primary: snapshot(&main.primary, "before_gap").await,
+            evidence: snapshot(&main.evidence, "without_attempt").await,
+            ..main.clone()
+        };
+        let broker = env.start(options.clone()).await;
+        pair.reads_the_journal().await;
+        pair.worker.connected(WAIT).await.unwrap();
+        pair.execute(request, &sink).await;
+        broker.stop().await;
 
-    // Two copies of exactly the same primary, before anyone held the lease.
-    let snapshot = async |name: &str| {
-        let mut stores = Stores::main(&env);
-        match backend {
-            Backend::Sqlite => {
-                rusqlite::Connection::open(env.path(&stores.primary))
-                    .unwrap()
-                    .execute("VACUUM INTO ?1", [env.path(name).to_str().unwrap()])
-                    .unwrap();
-            }
-            Backend::Postgres => {
-                env.pg
-                    .as_ref()
-                    .unwrap()
-                    .execute(
-                        "postgres",
-                        &format!("CREATE DATABASE {name} TEMPLATE {}", stores.primary),
-                    )
-                    .await;
-            }
-        }
-        stores.primary = name.into();
-        stores
+        let recovered = env
+            .start_with(&complete, env.seed, options.clone(), None)
+            .await;
+        assert_eq!(recovered.mode, rtk_broker::ServingMode::Serving);
+        assert!(recovered.report.evidence_gaps.is_empty());
+        pair.reads_the_journal().await;
+        assert!(
+            pair.owner
+                .endpoint
+                .unknown_effects(Some(space))
+                .await
+                .unwrap()
+                .effects
+                .iter()
+                .any(|e| e.request == request)
+        );
+        recovered.stop().await;
+        missing
+    } else {
+        pair.execute(request, &sink).await;
+        broker.stop().await;
+        main.clone()
     };
-    let complete = snapshot("before_complete").await;
-    let missing = snapshot("before_gap").await;
-    let broker = env.start(options.clone()).await;
-    pair.reads_the_journal().await;
-    pair.worker.connected(WAIT).await.unwrap();
-    pair.execute(request, &sink).await;
     assert_eq!(sink.0.load(Ordering::SeqCst), 1);
-    broker.stop().await;
-
-    // Ordinary recovery with the complete journal replays the attempt.
-    let recovered = env
-        .start_with(&complete, env.seed, options.clone(), None)
-        .await;
-    assert_eq!(recovered.mode, rtk_broker::ServingMode::Serving);
-    assert!(recovered.report.evidence_gaps.is_empty());
-    pair.reads_the_journal().await;
-    recovered.stop().await;
-
-    // A declared restore with local-only journals cannot establish completeness.
     let restored = env
         .start_with(
             &missing,
@@ -285,7 +308,12 @@ async fn boundary(backend: Backend) {
         "{marked:?}"
     );
     restored.stop().await;
-    let broker = env.start_with(&missing, env.seed, options, None).await;
+    // The operator recovers the actual journal. The request's mark survives.
+    let repaired = Stores {
+        evidence: main.evidence,
+        ..missing
+    };
+    let broker = env.start_with(&repaired, env.seed, options, None).await;
     assert_eq!(broker.mode, rtk_broker::ServingMode::Serving);
 
     pair.reads_the_journal().await;
@@ -297,15 +325,29 @@ async fn boundary(backend: Backend) {
     );
     assert_eq!(journaled().await, before, "nothing was recorded");
 
-    // Nothing but the mark stood in its way: what is attempted now has no gap.
-    let _ = EffectRunner::new(pair.executor.endpoint.clone())
+    let retried = EffectRunner::new(pair.executor.endpoint.clone())
         .run(&pair.worker, space, request, &sink)
         .await;
+    assert!(
+        matches!(
+            retried,
+            Ok(EffectOutcome::OutcomeUnknown { .. })
+                | Err(SdkError::Outcome(
+                    rtk_types::Outcome::BrokerRecordRegressed
+                        | rtk_types::Outcome::OutcomeUnknown { .. }
+                        | rtk_types::Outcome::Fenced
+                ))
+        ),
+        "{retried:?}"
+    );
     assert_eq!(sink.0.load(Ordering::SeqCst), 1);
-    let later = pair.submit().await;
-    pair.execute(later, &sink).await;
-    pair.settles(later).await.unwrap();
-    assert!(journaled().await > before);
+    if !rollback {
+        // An unrelated effect on the intact primary still settles normally.
+        let later = pair.submit().await;
+        pair.execute(later, &sink).await;
+        pair.settles(later).await.unwrap();
+        assert!(journaled().await > before);
+    }
 
     pair.author.close().await;
     pair.worker.close().await;

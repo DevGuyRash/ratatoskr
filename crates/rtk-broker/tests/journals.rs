@@ -406,7 +406,7 @@ async fn broken_authority_chain(env: Env) {
 /// An execution-evidence journal that lost its tail cannot be shown complete (§19 steps 3 and 4,
 /// AT-RST-6): the broker starts fail-closed like for the authority journal, and every open
 /// E2/E3 request is marked `outcome-unknown: evidence-gap` in the restore report (and no E1
-/// request); attempts and sends are refused `journal-unavailable`, cursor reads are served.
+/// request). Attempts and sends are refused with the evidence gap, cursor reads are served.
 async fn evidence_gap(env: Env) {
     let broker = env.start(Start::default()).await;
     let alice_id = env.org.identity();
