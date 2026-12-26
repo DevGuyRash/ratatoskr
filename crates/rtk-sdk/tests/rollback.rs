@@ -1916,7 +1916,8 @@ async fn a_final_routing_refusal_survives_local_failure_without_retransmission()
     let _serial = FAILPOINTS.lock().await;
     let Pair {
         broker,
-        alice,
+        mut alice,
+        pki,
         a,
         space,
         ..
@@ -1929,7 +1930,7 @@ async fn a_final_routing_refusal_survives_local_failure_without_retransmission()
         .await
         .unwrap();
 
-    retry::set_retry_policy(&alice, rtk_delivery::RetryPolicy::webhook(1, 2).unwrap());
+    short_backoff(&alice, 1);
     let failure = RefuseOutboxClose::on(&alice);
     let sessions = Arc::new(AtomicUsize::new(0));
     let replies = Arc::new(Refusals {
@@ -1964,6 +1965,7 @@ async fn a_final_routing_refusal_survives_local_failure_without_retransmission()
 
     failure.lift();
     a.close().await;
+    alice.reopen(&pki).await;
     let before = broker.send_attempts();
     let b = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     common::eventually(&alice.endpoint, || async {

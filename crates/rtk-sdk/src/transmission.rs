@@ -394,23 +394,20 @@ fn definite_refusal(
     Ok(())
 }
 
-// Only a redrive carries an exhaustion time from before this budget.
-// Keep the earlier window when both events share the same clock tick.
+// With zero jitter, a first admission and exhaustion can share a
+// timestamp. The budget itself records a manual redrive. Automatic
+// recovery retains the previous uncertainty as an exported copy.
 fn prior_budget(tx: &Tx<'_>, id: OutboxId, retry: &Retry) -> Result<bool> {
-    Ok(tx
-        .get::<Timestamp>(EXHAUSTED_AT, &id.0)?
-        .is_some_and(|at| at <= retry.started))
+    Ok(retry.manual || tx.exists(EXPORTED, &id.0)?)
 }
 
 /// Whether a try of `id` before the one the broker just answered went without an answer, so that the
 /// broker may have it. Answered tries are taken off the count again ([`definite_refusal`]).
 fn unanswered_before(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
-    if let Some(retry) = ctx.tx.get::<Retry>(RETRY, &id.0)?
-        && (retry.attempts > 1 || prior_budget(ctx.tx, id, &retry)?)
-    {
-        return Ok(true);
-    }
-    ctx.tx.exists(EXPORTED, &id.0)
+    let Some(retry) = ctx.tx.get::<Retry>(RETRY, &id.0)? else {
+        return ctx.tx.exists(EXPORTED, &id.0);
+    };
+    Ok(retry.attempts > 1 || prior_budget(ctx.tx, id, &retry)?)
 }
 
 /// How often the broker refused `id` since it was last sealed or given a new budget.

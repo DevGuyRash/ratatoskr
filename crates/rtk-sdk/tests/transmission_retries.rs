@@ -1206,15 +1206,13 @@ async fn review_unanswered_sends_do_not_reserve_the_entire_window_forever() {
     eventually(ep, || async { broker.accepted() > 0 }).await;
     let mut accepted = 0;
     for id in ids {
-        if client
-            .wait_accepted(id, std::time::Duration::from_millis(100))
-            .await
-            .is_ok()
-        {
-            accepted += 1;
+        match client.wait_accepted(id, WAIT).await {
+            Ok(_) => accepted += 1,
+            Err(error) => assert_eq!(error.outcome(), Outcome::OutcomeUnknown { reason: None }),
         }
     }
-    assert!(accepted > 0);
+    assert_eq!(accepted, 1);
+    assert_eq!(broker.send_attempts(), 33);
     client.close().await;
 }
 
