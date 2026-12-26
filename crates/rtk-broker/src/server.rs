@@ -2118,7 +2118,11 @@ where
     let delivery = next_page(&shared, session);
     tokio::pin!(delivery);
     loop {
-        if session.ended(shared.now()).is_some() {
+        if let Some(reason) = session.ended(shared.now()) {
+            if reason == Outcome::Fenced {
+                let last = last_answers(server, ws, session, &mut lanes);
+                let _ = tokio::time::timeout(LAST_ANSWERS, last).await;
+            }
             return Ok(());
         }
         let expires_in =
@@ -2144,7 +2148,8 @@ where
             Some(probe) = probe_rx.recv() => {
                 ping(ws, &mut probes, probe, write_timeout).await?;
             }
-            () = session.closer.closed() => return Ok(()),
+            // Judged at the top of the loop.
+            () = session.closer.closed() => {}
             () = tokio::time::sleep_until(last_heard + idle) => {
                 return Err(BrokerError::Failed("idle timeout"));
             }
@@ -2155,6 +2160,30 @@ where
             () = shared.cancel.cancelled() => return Ok(()),
         }
     }
+}
+
+/// How long a connection whose space went to another sequencer waits for answers it still owes.
+const LAST_ANSWERS: Duration = Duration::from_secs(1);
+
+/// A session closed as `fenced` lost no right: its space goes on elsewhere. What was asked before
+/// is answered, so that a refusal does not look like an unknown outcome.
+async fn last_answers<P, J, S>(
+    server: &Arc<Server<P, J>>,
+    ws: &mut WebSocketStream<S>,
+    session: &Arc<Session>,
+    lanes: &mut Lanes,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    while let Some(answers) = lanes.answers(server, session).await {
+        for answer in answers? {
+            ws_send(ws, &answer, LAST_ANSWERS).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Only the connection ending cancels a delivery in progress.
