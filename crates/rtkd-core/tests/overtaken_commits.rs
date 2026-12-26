@@ -918,6 +918,58 @@ async fn a_change_that_only_the_broker_does_not_have_is_said_to_be_made() {
     f.close().await;
 }
 
+/// Alice loses the publication after the members have decided. Bob's maintenance
+/// publishes it. Resuming Alice's original foreground call must confirm that same
+/// generation, even though she has no publication receipt of her own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_writer_recognizes_a_publication_finished_by_another_administrator() {
+    use rtk_broker::retention_policy::{Current, Read};
+    use rtk_types::Discoverability::Unlisted;
+    let _serial = FAILPOINTS.lock().await;
+    let f = Fixture::with_members(2).await;
+    let_bob_administer(&f).await;
+    let (alice, bob) = (f.members[0].endpoint(), f.members[1].endpoint());
+    let hers = f.members[0].sequencer().await.unwrap();
+    let his = f.members[1].sequencer().await.unwrap();
+    let read = Read { space: f.space };
+    let before: Current = hers.request(&read, WAIT).await.unwrap();
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let base = alice.managed_policy(f.space).await.unwrap().generation;
+    let update = listed_as(&f, base, "unlisted");
+    let failing = Held::failing_at("journal.before_append");
+    let answer = a.call::<ops::SpaceUpdate>(&update).await.reply;
+    drop(failing);
+    assert!(matches!(
+        answer,
+        Reply::Reported {
+            outcome: Outcome::OutcomeUnknown { .. },
+            ..
+        }
+    ));
+    until(async || bob.published_visibility_differs(f.space).await.unwrap()).await;
+    let interrupted: Current = hers.request(&read, WAIT).await.unwrap();
+    assert_eq!(interrupted.policy.generation, before.policy.generation);
+
+    until(async || {
+        bob.publish_finished_changes(&his).await.unwrap();
+        shown_as_decided(&f, 1, Unlisted).await
+    })
+    .await;
+    let finished: Current = his.request(&read, WAIT).await.unwrap();
+    assert_eq!(
+        finished.policy.generation,
+        before.policy.generation.next().unwrap()
+    );
+    assert_eq!(finished.policy.visibility, Unlisted);
+
+    alice.publish_managed_policy(&hers, f.space).await.unwrap();
+    assert!(shown_as_decided(&f, 0, Unlisted).await);
+    let resumed: Current = hers.request(&read, WAIT).await.unwrap();
+    assert_eq!(resumed.policy.generation, finished.policy.generation);
+    a.close().await;
+    f.close().await;
+}
+
 /// Alice hides her space and the broker's own policy is not told of it yet. Her next change is refused,
 /// because Bob removed Carol first: the one that stands reaches the broker all the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
