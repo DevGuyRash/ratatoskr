@@ -741,6 +741,31 @@ async fn acceptance_controls_share_evidence_and_dispute_state() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn burned_locator_keeps_the_signed_acceptance_and_attests_the_loss() {
+    let team = Team::new(7956).await;
+    let request = team.submit().await;
+    team.complete(request).await;
+    let alice = &team.alice.endpoint;
+    let id = alice.send_text(team.space, team.main_thread().await, "test report".into()).await.unwrap();
+    team.through(team.a.wait_accepted(id, WAIT).await.unwrap()).await;
+    let source = alice.sent_ref(id).await.unwrap();
+    let locator = alice.create_locator_artifact(rtk_proto::LocatorTarget {
+        kind: rtk_proto::LocatorKind::Message, space: team.space, seq: source.seq, header_digest: source.header_digest,
+    }).await.unwrap();
+    let id = alice.accept_result(team.space, request, vec![AcceptanceEvidence::Locator(locator)]).await.unwrap();
+    team.through(team.a.wait_accepted(id, WAIT).await.unwrap()).await;
+    let before = alice.acceptance_evidence(team.space, request).await.unwrap().unwrap();
+    assert!(before.evidence[0].available);
+    assert!(before.evidence[0].attestation.is_none());
+    alice.burn_local(source).await.unwrap();
+    let after = alice.acceptance_evidence(team.space, request).await.unwrap().unwrap();
+    assert_eq!(before.statement.statement, after.statement.statement);
+    assert!(!after.evidence[0].available);
+    assert!(after.evidence[0].attestation.as_deref().unwrap().contains("content no longer available"));
+    team.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn both_acceptance_controls_enforce_the_reproducible_evidence_contract() {
     let mut team = Team::new(7930).await;
     let thread = team

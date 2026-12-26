@@ -3132,9 +3132,8 @@ pub fn web_locator(text: &str, home_broker: &str) -> Result<String> {
     locator::web(&locator, &origin).map_err(|_| SdkError::Outcome(Outcome::Malformed))
 }
 
-fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<LocatorResolution> {
+pub(crate) fn open_locator(ctx: &Ctx<'_>, locator: &Locator) -> Result<LocatorTarget> {
     let not_visible = || SdkError::Outcome(Outcome::NotVisible);
-    let locator = locator::parse(text).map_err(|_| not_visible())?;
     // Find the key by ID in any space this endpoint is a member of.
     let keys: Vec<(Vec<u8>, LocatorKeyId)> = ctx.tx.scan(kind::LOCATOR_KEY, &[])?;
     let (storage_key, _) = keys
@@ -3147,8 +3146,18 @@ fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<LocatorResolution> {
         .ok_or_else(not_visible)?;
     let key = Zeroizing::new(key.as_slice().try_into().map_err(|_| not_visible())?);
     let target = LocatorKey::from_sealed_control(locator.key_id, key)
-        .open(&locator)
+        .open(locator)
         .map_err(|_| not_visible())?;
+    if !storage_key.starts_with(target.space.as_bytes()) {
+        return Err(not_visible());
+    }
+    Ok(target)
+}
+
+fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<LocatorResolution> {
+    let not_visible = || SdkError::Outcome(Outcome::NotVisible);
+    let locator = locator::parse(text).map_err(|_| not_visible())?;
+    let target = open_locator(ctx, &locator)?;
     // A member who received the target: the space is held, and not left.
     let record = space::find(ctx.tx, target.space)?
         .filter(|record| record.state != space::SpaceState::Removed)
