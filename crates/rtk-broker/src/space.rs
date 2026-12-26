@@ -818,6 +818,7 @@ struct Actor<P, J> {
     // Separate from self.state: authority reloads can advance that without
     // replacing these three cached machines.
     cached_wake_seq: Option<Seq>,
+    wake_trace_started: bool,
     unresolved: Option<(rtk_proto::DedupKey, Acceptance, PendingWakes)>,
     deposed: bool,
     /// The burns decided here, which no queued frame of a burned item gets past.
@@ -837,26 +838,14 @@ where
         shared: &Shared<P, J>,
         space: SpaceId,
         history: rtk_wake::WakeHistory,
-    ) -> (WakeBudgetLedger, WakeCoalescer, WakeCycleDetector) {
-        let limits = shared.limits;
-        let window = DurationMs::from_millis(limits.wake_budget_window_ms);
-        let input = crate::wake_trace::Start {
-            history,
-            space,
-            sender: limits.wake_sender_budget,
-            recipient: limits.wake_recipient_budget,
-            window,
-            coalesce: DurationMs::from_millis(limits.wake_window_ms),
-        };
-        if let Some(sink) = shared.trace.get() {
-            sink.record(rtk_env::TraceRecord::new(
-                "runtime.wake.start",
-                rtk_codec::to_vec(&input).unwrap_or_default(),
-                rtk_codec::to_vec(&()).unwrap_or_default(),
-                shared.now(),
-            ));
+    ) -> (WakeBudgetLedger, WakeCoalescer, WakeCycleDetector, bool) {
+        let input = crate::wake_trace::Start::new(space, &shared.limits, history);
+        let sink = shared.trace.get();
+        if let Some(sink) = sink {
+            input.record(sink.as_ref(), shared.now());
         }
-        input.restore()
+        let (budgets, coalescer, cycles) = input.restore();
+        (budgets, coalescer, cycles, sink.is_some())
     }
 
     /// Load a space: its policy from the applied authority journal, its roster and state under
@@ -928,7 +917,8 @@ where
             fanout_rx,
             drained.clone(),
         ));
-        let (budgets, coalescer, cycles) = Self::restore_wakes(&shared, space, history);
+        let (budgets, coalescer, cycles, wake_trace_started) =
+            Self::restore_wakes(&shared, space, history);
         let mut actor = Self {
             command_session: None,
             space,
@@ -953,6 +943,7 @@ where
             coalescer,
             cycles,
             cached_wake_seq: state.wake_seq,
+            wake_trace_started,
             unresolved: None,
             deposed: false,
             burns: Arc::default(),
@@ -1832,8 +1823,12 @@ where
                 .get(StateTable::Registers, wake_history_key())
                 .await?
                 .ok_or(BrokerError::Failed("missing wake checkpoint"))?;
-            (self.budgets, self.coalescer, self.cycles) =
-                Self::restore_wakes(&self.shared, self.space, decode(&bytes)?);
+            (
+                self.budgets,
+                self.coalescer,
+                self.cycles,
+                self.wake_trace_started,
+            ) = Self::restore_wakes(&self.shared, self.space, decode(&bytes)?);
             self.cached_wake_seq = state.wake_seq;
         }
         if state.roster_version != self.state.roster_version {
@@ -3268,6 +3263,22 @@ where
     }
 
     fn install_wakes(&mut self, seq: Seq, pending: PendingWakes) {
+        // A sink attached after actor load needs the state *before* its first
+        // committed grant, including any earlier unobserved wakes.
+        if !self.wake_trace_started
+            && let Some(first) = pending.records.first()
+            && let Some(sink) = self.shared.trace.get()
+        {
+            let history = rtk_wake::WakeHistory::capture(
+                &self.budgets,
+                &self.coalescer,
+                &self.cycles,
+                first.at,
+            );
+            crate::wake_trace::Start::new(self.space, &self.shared.limits, history)
+                .record(sink.as_ref(), first.at);
+            self.wake_trace_started = true;
+        }
         self.cached_wake_seq = Some(seq);
         self.budgets = pending.budgets;
         self.coalescer = pending.coalescer;
@@ -3330,6 +3341,9 @@ where
                 None,
             ));
         }
+        // Attachment can race the awaits below. Observe all targets of this
+        // send together or begin with the next send.
+        let tracing = self.shared.trace.get().is_some();
         let mut pending = PendingWakes {
             budgets: self.budgets.clone(),
             coalescer: self.coalescer.clone(),
@@ -3386,7 +3400,7 @@ where
                 message_seq: Some(next_seq),
                 cycles: &pending.cycles,
             })?;
-            if self.shared.trace.get().is_some() {
+            if tracing {
                 let input = crate::wake_trace::Grant {
                     space: self.space,
                     sender: caller.principal,
