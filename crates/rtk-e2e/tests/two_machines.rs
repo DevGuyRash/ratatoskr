@@ -1444,7 +1444,8 @@ fn independent_witnesses_watch_a_server() {
 }
 
 /// One offline step of `rtkd` on `machine`, which has to succeed. A code it shows is typed back.
-fn step(machine: &Machine, args: &[&str]) {
+fn step(machine: &Machine, args: &[&str]) -> String {
+    let mut output = String::new();
     let mut child = machine
         .command(rtkd())
         .args(args)
@@ -1455,12 +1456,15 @@ fn step(machine: &Machine, args: &[&str]) {
     let mut typed = child.stdin.take().unwrap();
     for line in BufReader::new(child.stdout.take().unwrap()).lines() {
         let line = line.unwrap();
+        output.push_str(&line);
+        output.push('\n');
         let shown = serde_json::from_str::<Value>(&line).unwrap_or_default();
         if let Some(code) = shown["code"].as_str() {
             writeln!(typed, "CONFIRM {code}").unwrap();
         }
     }
     assert!(child.wait().unwrap().success(), "rtkd {args:?}");
+    output
 }
 
 /// Two operators peer their servers and list each other's organization (§18.1), with nothing but
@@ -1490,7 +1494,10 @@ fn people_of_two_servers_talk_once_their_operators_peered() {
         let add = ["server", "peer", "add", "--dir", dir];
         let files = ["--connection", &connection, "--peering", &peering];
         let told = ["--fingerprint", &partner.fingerprint];
-        step(&server.machine, &[&add[..], &files, &told].concat());
+        let next = step(&server.machine, &[&add[..], &files, &told].concat());
+        let (before_restart, _) = next.split_once("rtkd server run").unwrap();
+        assert!(before_restart.contains("rtkd org-root partners"), "{next}");
+        assert!(before_restart.contains("install --partner-orgs"), "{next}");
     }
     for service in running {
         service.stop();
@@ -1518,6 +1525,11 @@ fn people_of_two_servers_talk_once_their_operators_peered() {
     let (petra, petra_daemon, petra_id) = person(&here);
     let (nils, nils_daemon, nils_id) = person(&there);
     let status = petra.done(&["daemon", "status"]);
+    let there_org = status["partners"][0]["org"].as_str().unwrap().to_owned();
+    let here_org = nils.done(&["daemon", "status"])["partners"][0]["org"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     assert_eq!(status["partners"][0]["domain"], "example.net", "{status}");
     assert_eq!(status["partners"][0]["witnesses"], 2, "{status}");
 
@@ -1557,7 +1569,54 @@ fn people_of_two_servers_talk_once_their_operators_peered() {
     hears(&nils, "greetings from example.org");
     say(&nils, &space, "greetings from example.net");
     hears(&petra, "greetings from example.net");
-    for service in [petra_daemon, nils_daemon].into_iter().chain(running) {
+    // End trust on both sides. A machine that is off gets the new list
+    // before its daemon runs again, including each operator's own machine.
+    petra_daemon.stop();
+    nils_daemon.stop();
+    for service in running {
+        service.stop();
+    }
+    for (server, member) in [(&here, &petra), (&there, &nils)] {
+        let file = server.machine.disk.path().join("none.rce");
+        let path = file.to_str().unwrap();
+        let state = server.machine.state.to_str().unwrap();
+        step(
+            &server.machine,
+            &["org-root", "partners", "--state-dir", state, "--out", path],
+        );
+        server.machine.done(&["install", "--partner-orgs", path]);
+        let local = member.receive(&file, "none.rce");
+        member.done(&["install", "--partner-orgs", &local]);
+    }
+    for (server, org) in [(&here, &there_org), (&there, &here_org)] {
+        let dir = server.directory.to_str().unwrap();
+        let next = step(
+            &server.machine,
+            &[
+                "server",
+                "peer",
+                "remove",
+                "--dir",
+                dir,
+                "--organization",
+                org,
+            ],
+        );
+        let (before_restart, _) = next.split_once("rtkd server run").unwrap();
+        assert!(before_restart.contains("install --partner-orgs"), "{next}");
+    }
+    for (server, member, principal) in [(&here, &petra, &petra_id), (&there, &nils, &nils_id)] {
+        let service = server.run();
+        let (daemon, current) = member.up();
+        assert_eq!(&current, principal);
+        let status = member.done(&["daemon", "status"]);
+        assert!(status["partners"].is_null(), "{status}");
+        assert!(status["partners_refused"].is_null(), "{status}");
+        let up = member.done(&["up"]);
+        let local = up["solo"]["space"].as_str().unwrap();
+        say(member, local, "home after separation");
+        hears(member, "home after separation");
+        daemon.stop();
         service.stop();
     }
 }

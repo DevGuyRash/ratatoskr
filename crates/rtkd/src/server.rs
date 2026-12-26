@@ -122,7 +122,8 @@ pub enum PeerStep {
         #[arg(long)]
         fingerprint: String,
     },
-    /// Peer with an organization's server no longer.
+    /// Stop peering after installing a list without this organization on every machine.
+    /// Restart each member daemon with that list before restarting this server.
     Remove {
         #[arg(long)]
         dir: PathBuf,
@@ -385,7 +386,7 @@ async fn peer(step: PeerStep) -> Result<()> {
             let layout = Layout::new(&dir)?;
             let partner = peering::add(&layout, &connection, &file, &fingerprint).await?;
             println!(
-                "This server peers with the one of {name} ({org}) from its next start.\n\nNot done: your people do not trust that organization yet.\n\nNext:\n1. Restart: rtkd server run --dir {dir}\n2. Sign the list of all your partners while the server is stopped: rtkd org-root partners --state-dir {operator} --out partners.rce CONNECTION...\n3. On every machine of your organization, also this one: rtk install --partner-orgs partners.rce, and restart its daemon.",
+                "This server has pinned the server of {name} ({org}). Both operators must add each other.\n\n1. Once both operators have added the other server, stop yours. Sign the full list of partners with rtkd org-root partners --state-dir {operator} --out partners.rce CONNECTION...\n2. On this machine run rtk --state-dir {operator} install --partner-orgs partners.rce.\n3. Start the server with rtkd server run --dir {dir}.\n4. Give every member the signed list. On each machine run rtk install --partner-orgs partners.rce and restart its daemon.",
                 name = partner
                     .domain()
                     .unwrap_or("an organization without a domain"),
@@ -397,7 +398,7 @@ async fn peer(step: PeerStep) -> Result<()> {
         PeerStep::Remove { dir, organization } => {
             peering::remove(&Layout::new(&dir)?, organization)?;
             println!(
-                "This server stops peering with the one of {organization} at its next start.\n\nNext: restart `rtkd server run --dir {}`, and install a list of partners without that organization on every machine of yours.",
+                "This server stops peering with {organization} at its next start.\n\nBefore restarting, make sure every machine has the signed list without this partner (rtk install --partner-orgs partners.rce). Restart member daemons with the new list first. An old list can make a missing partner look like lost server data. Then start this server with rtkd server run --dir {}.",
                 dir.display()
             );
         }
