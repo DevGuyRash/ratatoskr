@@ -70,7 +70,9 @@ The service starts nothing in the operator's session, so an agent that a message
 
 **Do not count on it yet.** The [installation test](../rtk-e2e/tests/system_install_macos.rs) assumes a disposable Mac where only the account running the job can use sudo without a password. The operator is a separate administrator with no cached authorization. On the first GitHub runner, every administrator could use sudo without a password. The operator could become root and restart the custodian. The workflow now removes that group-wide exception before the test.
 
-GitHub’s macOS 15 ARM64 runner also had System Integrity Protection (SIP) disabled. The workflow reports its status. A run with SIP off can show how the services behave in that configuration. It cannot establish that installation, operation, upgrade and removal work with SIP enabled as on a new Mac, or which restrictions SIP would enforce. Do not disable SIP to install Ratatoskr.
+**Another local account may be able to interrupt the service.** On GitHub’s Intel and Apple silicon Macs running macOS 15 and 26, even a standard account could restart a system service. The installed custodian also restarted in the macOS installation trial. Restarting the custodian does not by itself give that account access to the keys or disclose the secret. A request in progress can lose its reply. If an operation reports `outcome-unknown`, check whether it took effect before submitting a new request.
+
+All those machines had System Integrity Protection (SIP) disabled. We have not tested the restart with SIP enabled and do not know whether SIP changes the result. Leave SIP enabled. The [installation test](../rtk-e2e/tests/system_install_macos.rs) prints its status and records it in the report.
 
 `sudo rtk install --system` on a Mac is to make the same installation with the same options, records, paths, upgrade and removal as [on Linux](#linux-system-install), under launchd. Each service and every custodian runs under a role account that nobody can log in as, with the aim of keeping programs under your account from reading the keys, tracing the custodian or using its socket. Do not assume that an administrator account has this protection. The conformance record names `macos-system-service-identity`; without one for exactly this build the installation reports SC-3 and says not to count your keys as separated.
 
@@ -92,7 +94,7 @@ What differs from Linux:
 
 ## Windows system install
 
-**Do not count on it yet.** The [installation test](../rtk-e2e/tests/system_install_windows.rs) started the services under separate virtual accounts and checked which accounts could connect. It stopped when `rtk secret put` reported an I/O failure. Upgrade and removal remain unverified.
+**Do not count on it yet.** The [installation test](../rtk-e2e/tests/system_install_windows.rs) started the services under separate virtual accounts and completed a secret’s creation and use. Copying the running services’ files for inspection failed with sharing violations. Upgrade and removal remain unverified.
 
 An administrator installs the services with the same options in an elevated terminal (PRD §17.5):
 
