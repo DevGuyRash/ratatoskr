@@ -3504,6 +3504,20 @@ impl Endpoint {
         &self,
         space: Option<SpaceId>,
     ) -> Result<rtk_labels::ux::UnknownAnswer> {
+        self.effect_inbox(space, false).await
+    }
+
+    /// Lookup candidates for the daemon (§10.4). A known outcome may still
+    /// need a result, but must never reappear in the person's unknown inbox.
+    pub async fn extension_questions(&self) -> Result<Vec<rtk_labels::ux::UnknownEffect>> {
+        Ok(self.effect_inbox(None, true).await?.effects)
+    }
+
+    async fn effect_inbox(
+        &self,
+        space: Option<SpaceId>,
+        include_missing_results: bool,
+    ) -> Result<rtk_labels::ux::UnknownAnswer> {
         self.run(move |ctx| {
             let me = ctx.principal()?;
             let mut inbox = rtk_labels::ux::UnknownAnswer {
@@ -3544,6 +3558,19 @@ impl Endpoint {
                         .and_then(Weak::upgrade)
                         .is_some_and(|lock| lock.try_lock().is_err());
                     let gap = match local_standing(ctx, &log, running)? {
+                        Standing::Settled
+                            if include_missing_results
+                                && !running
+                                && log.extension.is_some()
+                                && log.result.is_none()
+                                && log.record_acked
+                                && !log.evidence_gap
+                                && settlement::extension_status(ctx, &log)?.is_none()
+                                && crate::request::load(ctx.tx, id, log.request)?
+                                    .is_some_and(|h| h.result.is_none() && !h.history_only) =>
+                        {
+                            false
+                        }
                         Standing::Settled => continue,
                         Standing::Running => {
                             inbox.in_progress += 1;
@@ -3606,7 +3633,14 @@ impl Endpoint {
                     // outcome or a resolution does. An outcome reaches this device with the
                     // journal alone, so one it never read there proves nothing yet about work
                     // that was reported finished; the answer names each journal it could not read.
-                    if (held.result.is_some() && !replayed && !journaled)
+                    if include_missing_results {
+                        if held.result.is_some()
+                            || held.history_only
+                            || attempt.effect_class != EffectClass::E2
+                        {
+                            continue;
+                        }
+                    } else if (held.result.is_some() && !replayed && !journaled)
                         || outcome
                             .as_ref()
                             .is_some_and(|o| o.statement.status != OutcomeStatus::Unknown)

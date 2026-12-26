@@ -244,12 +244,12 @@ async fn extension_calls(
     let Ok(extensions) = endpoint.extensions() else {
         return Ok(());
     };
-    let inbox = endpoint
+    for effect in endpoint
         .endpoint()
-        .unknown_effects(None)
+        .extension_questions()
         .await
-        .map_err(domain)?;
-    for effect in inbox.effects {
+        .map_err(domain)?
+    {
         let Some(operation) = extensions.e2_operation(&effect.operation) else {
             continue;
         };
