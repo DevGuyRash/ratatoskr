@@ -145,7 +145,7 @@ fn export(
     include_outbox: bool,
 ) -> Result<Vec<Vec<u8>>> {
     let stamp = stamp(ctx, space)?;
-    let mut items = Vec::new();
+    let mut items = crate::contact::bundled_welcomes(ctx, space, after)?;
     let held: Vec<(Vec<u8>, receive::MessageRecord)> =
         ctx.tx.scan(kind::MESSAGE, space.as_bytes())?;
     for (_, message) in held {
@@ -283,6 +283,29 @@ fn apply_item(
 ) -> Result<Option<Outcome>> {
     let mut deliver = match item {
         BundleItem::Sequenced(deliver) => deliver.clone(),
+        BundleItem::SealedWelcome {
+            introduction,
+            invitee,
+            sealed,
+        } => {
+            if *invitee != ctx.inner.device {
+                return Ok(Some(Outcome::NotVisible));
+            }
+            if freshness == Some(&Outcome::BundleStale) {
+                return Ok(Some(Outcome::BundleStale));
+            }
+            // The surrounding transaction also records refusals. Never commit
+            // partial card or group changes alongside such a refusal.
+            ctx.tx.raw().execute_batch("SAVEPOINT bundle_welcome")?;
+            let result =
+                crate::contact::take_bundled_welcome(ctx, bundle_space, *introduction, sealed);
+            if result.is_err() {
+                ctx.tx.raw().execute_batch("ROLLBACK TO bundle_welcome")?;
+            }
+            ctx.tx.raw().execute_batch("RELEASE bundle_welcome")?;
+            result?;
+            return Ok(None);
+        }
         BundleItem::Welcome {
             space,
             invitee,
@@ -494,12 +517,15 @@ impl Endpoint {
                         Err(error) if receive::item_error(&error) => Some(error.outcome()),
                         Err(error) => return Err(error),
                     };
-                    if matches!(item, BundleItem::Welcome { .. } | BundleItem::Secret(_))
-                        && matches!(
-                            outcome,
-                            Some(Outcome::PolicyInputStale | Outcome::OfflineStale)
-                        )
-                    {
+                    if matches!(
+                        item,
+                        BundleItem::Welcome { .. }
+                            | BundleItem::SealedWelcome { .. }
+                            | BundleItem::Secret(_)
+                    ) && matches!(
+                        outcome,
+                        Some(Outcome::PolicyInputStale | Outcome::OfflineStale)
+                    ) {
                         return Ok(outcome);
                     }
                     ctx.tx.put(

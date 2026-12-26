@@ -153,8 +153,10 @@ struct Sent {
     ended_by: Option<PrincipalId>,
 }
 
-/// The devices this one let into a space by an invitation, by space and device, until it is known
-/// that they joined or they are out.
+// Retain the sealed step for offline delivery while its admission is outstanding.
+const SEALED_WELCOME: &str = "introduction-sealed-welcome";
+
+/// Devices admitted by invitation until they join or leave.
 const ADMITTED: &str = "introduction-admitted";
 /// One admission of a device, and what is known of whether the device joined by it.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -590,6 +592,67 @@ fn unjoined(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Vec<(DeviceId, Admitted
     }
     Ok(unjoined)
 }
+/// Deliver outstanding Welcomes before the history that depends on them (§5.1).
+pub(crate) fn bundled_welcomes(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    after: Seq,
+) -> Result<Vec<rtk_proto::BundleItem>> {
+    let mut items = Vec::new();
+    for (invitee, admission, refused) in unjoined(ctx, space)? {
+        if !refused
+            && let Some((seq, introduction, sealed)) =
+                ctx.tx.get::<(Seq, IntroductionId, ByteBuf)>(
+                    SEALED_WELCOME,
+                    &admitted_key(space, invitee),
+                )?
+            && admission.at == Some(seq)
+            && seq > after
+        {
+            items.push(rtk_proto::BundleItem::SealedWelcome {
+                introduction,
+                invitee,
+                sealed: sealed.into_vec(),
+            });
+        }
+    }
+    Ok(items)
+}
+
+/// A file can finish an exchange this device answered. It cannot start one.
+pub(crate) fn take_bundled_welcome(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    id: IntroductionId,
+    bytes: &[u8],
+) -> Result<()> {
+    if is_member(ctx, space)? {
+        return Ok(());
+    }
+    let Some(Received::Answered(asked) | Received::Answering(asked, _)) =
+        ctx.tx.get(RECEIVED, id.as_bytes())?
+    else {
+        return Err(Outcome::PolicyInputStale.into());
+    };
+    if asked.space != space {
+        return Err(Outcome::TargetMismatch.into());
+    }
+    let sender = facts::principal_of(ctx.tx, asked.device)?
+        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let (device, _, handoff) = open(ctx, id, sender, bytes, None)?;
+    let JoinHandoff::Welcome(welcome) = handoff else {
+        return Err(Outcome::Malformed.into());
+    };
+    if device != asked.device
+        || space::invitation_digest(&welcome.invitation)? != asked.invitation
+        || space::rules_out(ctx, &welcome)?
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    space::accept_welcome(ctx, welcome)?;
+    Ok(())
+}
+
 /// The spaces with an [`Admitted`].
 fn admitted_spaces(ctx: &Ctx<'_>) -> Result<BTreeSet<SpaceId>> {
     let admitted = ctx.tx.scan::<Admitted>(ADMITTED, &[])?;
@@ -631,6 +694,7 @@ fn settle_admissions(ctx: &mut Ctx<'_>) -> Result<()> {
             .is_some_and(|sent| sent.admitting_device() == Some(device));
         if over && !asked {
             ctx.tx.delete(ADMITTED, &key)?;
+            ctx.tx.delete(SEALED_WELCOME, &key)?;
         }
     }
     Ok(())
@@ -1628,7 +1692,15 @@ impl Endpoint {
                         let sealed = self
                             .run(move |ctx| {
                                 let to = [(device, key)].into();
-                                seal(ctx, id, recipient, &to, JoinHandoff::Welcome(welcome))
+                                let seq = welcome.commit.statement.seq;
+                                let sealed =
+                                    seal(ctx, id, recipient, &to, JoinHandoff::Welcome(welcome))?;
+                                ctx.tx.put(
+                                    SEALED_WELCOME,
+                                    &admitted_key(space, device),
+                                    &(seq, id, &sealed),
+                                )?;
+                                Ok(sealed)
                             })
                             .await?;
                         Phase::Welcome {
