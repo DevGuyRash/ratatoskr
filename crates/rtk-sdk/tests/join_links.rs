@@ -1484,3 +1484,106 @@ async fn a_redeemers_card_dated_ahead_waits_for_the_creators_clock() {
     bob_client.stop().await.ok();
     shutdown(world).await;
 }
+
+/// The network Welcome still needs the editor's facts after the editor has left.
+/// They are part of the signed handoff, outside the blob for current members.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_departed_signer_that_cannot_fit_refuses_before_the_add_or_ticket_use() {
+    let world = world().await;
+    let (space, thread, bob, b) = room(&world).await;
+    let alice = &world.alice.endpoint;
+    let (editor, e) = stranger(&world, 9121).await;
+    common::introduce(&world.alice, &editor).await;
+    common::introduce(&bob, &editor).await;
+    common::join(&world.pki, &world.alice, &world.client, &editor, space).await;
+    empower(&world, space, &editor, &["role:create"]).await;
+    let role = rtk_sdk::RoleWrite {
+        role: "callers".into(),
+        expected: rtk_types::Generation(0),
+        rights: rights(&["call:start"]),
+        constraints: Default::default(),
+        holders: [bob.principal].into(),
+        parents: Vec::new(),
+        expires: None,
+        reason: "allow calls".into(),
+        stop: Default::default(),
+    };
+    let write = editor
+        .endpoint
+        .write_role(space, role, rtk_sdk::RoleMutation::Create)
+        .await
+        .unwrap();
+    e.wait_accepted(write, WAIT).await.unwrap();
+    eventually(alice, || async {
+        alice.role_record(space, "callers".into()).await.is_ok()
+    })
+    .await;
+    let removal = alice.remove_device(space, editor.device).await.unwrap();
+    world.client.wait_accepted(removal, WAIT).await.unwrap();
+    assert_eq!(alice.space_info(space).await.unwrap().members.len(), 2);
+    let certificate = editor.endpoint.identity().await.unwrap().certificate;
+    let attributes = (0..10_000u32)
+        .map(|n| rtk_kt::KtAttribute::IdentityAttestation {
+            peer: editor.principal,
+            digest: rtk_crypto::sha256(&n.to_be_bytes()),
+        })
+        .collect();
+    let mut facts = editor.facts.clone();
+    facts.kt = vec![
+        world
+            .pki
+            .kt_with_attributes(certificate.statement, attributes),
+    ];
+    let bytes = rtk_codec::to_vec(&facts).unwrap().len();
+    assert!(bytes > 768 * 1024 && bytes < 1024 * 1024, "{bytes}");
+    alice.record_principal(facts).await.unwrap();
+
+    let (guest, g) = stranger(&world, 9122).await;
+    let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+    let seen = redeem(&world, &guest, &url).await.unwrap();
+    let parties = [(&guest.endpoint, &g), (alice, &world.client)];
+    drive(&parties, "redeemer waiting", || async {
+        !alice.link_redeemers(link).await.unwrap().is_empty()
+    })
+    .await;
+    decide(&world, link, &seen, CeremonyDecision::Confirm).await;
+    drive(&parties, "capacity refusal", || async {
+        for held in guest.endpoint.airlock().await.unwrap() {
+            if held.space == space {
+                common::accept_from_airlock(&guest, space).await;
+            }
+        }
+        status(alice, &seen).await == JoinStatus::Failed(Outcome::CapabilityAbsent)
+            && status(&guest.endpoint, &seen).await == JoinStatus::NotAdmitted
+    })
+    .await;
+    let info = world
+        .client
+        .link_get(space, link, world.origin())
+        .await
+        .unwrap();
+    assert_eq!(info.redemptions, 0);
+    assert_eq!(info.state, rtk_links::machine::State::Live);
+    assert_eq!(alice.space_info(space).await.unwrap().members.len(), 2);
+    assert!(guest.endpoint.space_info(space).await.is_err());
+
+    let newcomer = Member::enroll(&world.pki, 9123, PrincipalKind::Human).await;
+    common::introduce(&world.alice, &newcomer).await;
+    let invitation = alice.invite(space, newcomer.principal).await.unwrap();
+    let offer = match newcomer
+        .endpoint
+        .consider_invitation(invitation)
+        .await
+        .unwrap()
+    {
+        rtk_sdk::JoinDecision::Offer(offer) => *offer,
+        rtk_sdk::JoinDecision::Held { .. } => common::accept_from_airlock(&newcomer, space).await,
+        rtk_sdk::JoinDecision::Declined => panic!("group admission allowed"),
+    };
+    assert_eq!(refused(alice.admit(offer).await), Outcome::CapabilityAbsent);
+    assert_eq!(alice.space_info(space).await.unwrap().members.len(), 2);
+    for client in [b, e, g] {
+        client.stop().await.ok();
+    }
+    shutdown(world).await;
+}

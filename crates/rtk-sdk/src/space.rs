@@ -4676,11 +4676,12 @@ pub(crate) fn link_grant(
     let members = roster(ctx, staged.record.space)?;
     // The guest may know nobody here: its Welcome has to introduce everybody, and the state must
     // still have room for it.
-    let mls = members.len().saturating_mul(crate::identity_card::TREE);
+    let mls = (members.len() + 1).saturating_mul(crate::identity_card::TREE);
     crate::identity_card::require_carried(
         ctx,
         staged.record.space,
         offer,
+        &staged.admission,
         mls,
         &staged.introduced,
     )?;
@@ -4816,7 +4817,7 @@ fn admit_device(
             replaces,
         },
     )?;
-    crate::identity_card::hold(ctx, space, commit, &offer, mls, &introduced)?;
+    crate::identity_card::hold(ctx, space, commit, &offer, &admission, mls, &introduced)?;
     let right = right_name(admission.committer.statement.right);
     outbox::commit_rests_on(ctx, &record, commit, right, Some(until))?;
     record.pending_commit = Some(commit);
@@ -5409,6 +5410,9 @@ pub(crate) fn commit_accepted(
         )?;
         if let (Some(mut welcome), [newcomer]) = (release, adds.as_slice()) {
             welcome.state = crate::newcomer::handoff(ctx, space, seq, *newcomer, &welcome)?;
+            if rtk_codec::to_vec(&welcome)?.len() > crate::identity_card::MAX_WELCOME {
+                return Err(crate::identity_card::TOO_LARGE.into());
+            }
             ctx.tx.put(kind::WELCOME, &entry.id.0, &welcome)?;
         }
     }
@@ -5530,7 +5534,7 @@ fn removes_unasked(tx: &Tx<'_>, record: &SpaceRecord, summary: &CommitSummary) -
 
 /// How a device came into the space, as every member records it, whether it committed the Add,
 /// received it or joined by it: a readmitter's view must agree with the restored device's own.
-fn admission_path(requested: bool) -> &'static str {
+pub(crate) fn admission_path(requested: bool) -> &'static str {
     if requested {
         "approved-join-request"
     } else {

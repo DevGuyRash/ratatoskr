@@ -538,6 +538,91 @@ fn handoff_key(
     Ok((AeadKey::from_bytes(Zeroizing::new(bytes)), context))
 }
 
+/// The same mandatory documents travel regardless of the allowance for optional
+/// request history. Projecting the Add and releasing it must count the same signers.
+fn mandatory(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    commit: Seq,
+    newcomer: DeviceId,
+    state: State,
+    roster: &[DeviceCertificate],
+) -> Result<Handoff> {
+    let present: BTreeSet<PrincipalId> = roster.iter().map(|member| member.principal).collect();
+    let mut departed = Vec::new();
+    for principal in signers(ctx, &state)?.difference(&present) {
+        departed.extend(crate::facts::load(ctx.tx, *principal)?);
+    }
+    let labels = Some(crate::label_state::snapshot(ctx, space, roster)?);
+    let roots = crate::trust::rotations(ctx, roster)?;
+    Ok(Handoff {
+        space,
+        commit,
+        newcomer,
+        state,
+        requests: BTreeMap::new(),
+        departed,
+        labels,
+        roots,
+        missed: gaps(ctx.tx, space)?.before(u64::MAX),
+    })
+}
+
+/// Budget the signed statement's field names, Ed25519 signature, AEAD tag,
+/// byte-string lengths and optional requests map header.
+const SEAL_OVERHEAD: usize = 256;
+
+pub(crate) fn projected_size(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    admission: &space::AdmissionData,
+) -> Result<usize> {
+    let mut state = capture(ctx, space)?;
+    let candidate = &admission.certificate.statement;
+    let mut roster = space::roster(ctx, space)?;
+    roster.retain(|member| member.device != candidate.device);
+    roster.push(candidate.clone());
+    crate::governance::arrived(
+        &mut state.policy,
+        candidate.principal,
+        admission.redemption.as_ref(),
+    );
+    // The open admission can settle immediately. Count it until that is known.
+    let commit = Seq(u64::MAX);
+    state.admissions.insert(
+        candidate.device,
+        Admission {
+            seq: commit,
+            epoch: u64::MAX,
+            committer: ctx.inner.device,
+            source: ctx.principal()?,
+            asked: 0,
+            asked_at: None,
+        },
+    );
+    let mut handoff = mandatory(ctx, space, commit, candidate.device, state, &roster)?;
+    if let Some(labels) = &mut handoff.labels {
+        labels.admissions.insert(
+            candidate.device,
+            crate::label_state::provenance(
+                ctx,
+                space,
+                &handoff.state.policy,
+                candidate,
+                u64::MAX,
+                space::admission_path(admission.join_intent.is_some()),
+            )?,
+        );
+        if let Some(d) = &admission.egress {
+            labels
+                .declarations
+                .retain(|(_, old)| old.statement.device != candidate.device);
+            labels.declarations.push((commit, d.clone()));
+        }
+    }
+    Ok(rtk_codec::to_vec(&handoff)?.len() + SEAL_OVERHEAD)
+}
+
 /// The committer of the Add at `commit`, once it is applied in full: the state sealed for
 /// `newcomer`, which its Welcome carries.
 pub(crate) fn handoff(
@@ -556,29 +641,12 @@ pub(crate) fn handoff(
         .find(|member| member.device == newcomer)
         .ok_or(Outcome::NotAdmitted)?
         .principal;
-    let present: BTreeSet<PrincipalId> =
-        roster.iter().map(|member| member.principal).collect();
-    let mut departed = Vec::new();
-    for principal in signers(ctx, &state)?.difference(&present) {
-        departed.extend(crate::facts::load(ctx.tx, *principal)?);
-    }
-    let labels = Some(crate::label_state::snapshot(ctx, space, &roster)?);
-    let roots = crate::trust::rotations(ctx, space)?;
-    let mut handoff = Handoff {
-        space,
-        commit,
-        newcomer,
-        state,
-        requests: BTreeMap::new(),
-        departed,
-        labels,
-        roots,
-        missed: gaps(ctx.tx, space)?.before(u64::MAX),
-    };
-    // Leave room for signature, seal and field framing within the Welcome budget.
-    let room = crate::identity_card::MAX_WELCOME.saturating_sub(
-        rtk_codec::to_vec(welcome)?.len() + rtk_codec::to_vec(&handoff)?.len() + 256,
-    );
+    let mut handoff = mandatory(ctx, space, commit, newcomer, state, &roster)?;
+    let mandatory_size =
+        rtk_codec::to_vec(welcome)?.len() + rtk_codec::to_vec(&handoff)?.len() + SEAL_OVERHEAD;
+    let room = crate::identity_card::MAX_WELCOME
+        .checked_sub(mandatory_size)
+        .ok_or(crate::identity_card::TOO_LARGE)?;
     handoff.requests = crate::request_close::handoff::capture(
         ctx,
         space,
