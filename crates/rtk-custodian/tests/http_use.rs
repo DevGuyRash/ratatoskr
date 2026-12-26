@@ -334,6 +334,34 @@ async fn a_bound_http_use_places_the_credential_at_the_pinned_origin_and_returns
     assert_eq!(entry.attempt, Some(attempt_id));
     assert_eq!(entry.outcome, None);
     assert!(!entry.reveal_equivalent && !entry.echo_detected);
+    // A dropped reply can be recovered exactly, including the original
+    // signature. A different principal cannot discharge this obligation.
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    use rtk_custodian::serve::answer_gate;
+    let pending = GateCall::Unposted {
+        principal: principal(AGENT),
+        after: 0,
+    };
+    let queued = |owner| GateCall::Queued {
+        principal: owner,
+        sequences: vec![entry.seq],
+    };
+    for owner in [principal(7), principal(AGENT)] {
+        let GateAnswer::Ledger(page) = answer_gate(&world.custodian, pending.clone()).await else {
+            panic!("pending use")
+        };
+        assert_eq!(
+            page.as_slice(),
+            std::slice::from_ref(answer.ledger.as_ref().unwrap())
+        );
+        assert!(matches!(
+            answer_gate(&world.custodian, queued(owner)).await,
+            GateAnswer::Done
+        ));
+    }
+    assert!(
+        matches!(answer_gate(&world.custodian,pending).await,GateAnswer::Ledger(page) if page.is_empty())
+    );
 
     // Refusals, each typed and recorded: an E3 operation without a journaled attempt, a
     // parameter outside the clause, an operation the policy never granted.

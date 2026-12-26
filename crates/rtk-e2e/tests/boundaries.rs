@@ -607,6 +607,101 @@ async fn an_expired_activation_proposal_activates_nothing_postgres() {
 /// first; the broker, as every deployment runs it, commits the revocation to the authority journal
 /// of the space.
 #[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_use_reply_is_published_once_even_after_revocation() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    let (handle, proposal) = fixture.import(&canary).await;
+    completed(
+        fixture
+            .daemon
+            .call::<ops::Confirm>(&fixture.confirm(&proposal).await)
+            .await,
+    );
+    fixture
+        .restart(Some(
+            "secret.use.after_answer=crash,secret.use.before_queue=error",
+        ))
+        .await;
+    let mount = format!("CREDENTIAL={handle}@{}", fixture.api.origin());
+    let pinned = fixture.api.origin();
+    let tool = r#"curl --silent -H "Authorization: Bearer $CREDENTIAL" "$1/resource""#;
+    let _ = fixture
+        .daemon
+        .run_cli(
+            true,
+            &[
+                "run",
+                "--secret",
+                &mount,
+                "--",
+                "/usr/bin/sh",
+                "-c",
+                tool,
+                "tool",
+                &pinned,
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(fixture.api.authorized(), 1);
+    assert!(
+        String::from_utf8_lossy(&fixture.daemon.process.as_ref().unwrap().stderr())
+            .contains("rtk failpoint secret.use.after_answer: crash")
+    );
+    fixture.restart(Some("secret.use.before_queue=error")).await;
+    let view = completed(
+        fixture
+            .daemon
+            .call::<ops::SecretGet>(&SecretRequest { handle })
+            .await,
+    );
+    assert_eq!(view.handle.decode().unwrap().budget_remaining(), Some(1));
+    completed(
+        fixture
+            .daemon
+            .call::<ops::SecretRevoke>(&SecretRequest { handle })
+            .await,
+    );
+    assert!(
+        !fixture
+            .ledger(handle)
+            .await
+            .iter()
+            .any(|entry| entry.stamp.is_some())
+    );
+    for _ in 0..2 {
+        fixture.restart(None).await;
+        let spends = tokio::time::timeout(support::WAIT, async {
+            loop {
+                let entries = fixture.ledger(handle).await;
+                let spends: Vec<_> = entries
+                    .into_iter()
+                    .filter(|entry| entry.stamp.is_some())
+                    .collect();
+                if !spends.is_empty() {
+                    break spends;
+                }
+                fixture.restart(None).await;
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        })
+        .await
+        .expect("the space received the signed debit");
+        assert_eq!(spends.len(), 1);
+        assert_eq!(spends[0].scope.unwrap().space, fixture.up.solo.space);
+        assert!(matches!(
+            spends[0].stamp,
+            Some(rtk_secrets::budget::SpendStamp::Partitioned { ordinal: 1, .. })
+        ));
+        assert!(spends[0].attempt.is_some());
+        assert!(spends[0].outcome.is_none());
+        assert_eq!(fixture.api.authorized(), 1);
+    }
+    fixture.stop().await;
+}
+
+#[cfg(target_os = "linux")]
 async fn revoke_then_run(backend: common::Backend, used_first: bool) {
     let canary = Canary::generate(&mut rand_core::OsRng);
     let mut fixture = secret::Fixture::new(backend, &canary).await;

@@ -39,6 +39,7 @@ pub(crate) struct Txn<'s> {
     attempts: BTreeMap<[u8; 32], Option<AttemptBinding>>,
     twins: BTreeMap<SecretHandleId, Option<TwinGate>>,
     issuer_scopes: BTreeMap<rtk_secrets::VersionId, Option<IssuerScope>>,
+    unposted: BTreeMap<u64, Option<rtk_types::PrincipalId>>,
     open_uses: BTreeMap<[u8; 32], Option<UseLedgerEntry>>,
     preflights: BTreeMap<[u8; 32], Option<Preflight>>,
     pending: BTreeMap<SecretHandleId, Option<PendingImport>>,
@@ -105,6 +106,7 @@ impl<'s> Txn<'s> {
             attempts: BTreeMap::new(),
             twins: BTreeMap::new(),
             issuer_scopes: BTreeMap::new(),
+            unposted: BTreeMap::new(),
             open_uses: BTreeMap::new(),
             preflights: BTreeMap::new(),
             pending: BTreeMap::new(),
@@ -167,6 +169,15 @@ impl<'s> Txn<'s> {
         twins,
         SecretHandleId,
         TwinGate
+    );
+    keyed!(
+        unposted,
+        unposted_mut,
+        put_unposted,
+        remove_unposted,
+        unposted,
+        u64,
+        rtk_types::PrincipalId
     );
     keyed!(
         open_use,
@@ -294,6 +305,7 @@ impl<'s> Txn<'s> {
             attempts: self.attempts,
             twins: self.twins,
             issuer_scopes: self.issuer_scopes,
+            unposted: self.unposted,
             open_uses: self.open_uses,
             preflights: self.preflights,
             pending: self.pending,
@@ -318,6 +330,7 @@ pub(crate) struct Changes {
     attempts: BTreeMap<[u8; 32], Option<AttemptBinding>>,
     twins: BTreeMap<SecretHandleId, Option<TwinGate>>,
     issuer_scopes: BTreeMap<rtk_secrets::VersionId, Option<IssuerScope>>,
+    unposted: BTreeMap<u64, Option<rtk_types::PrincipalId>>,
     open_uses: BTreeMap<[u8; 32], Option<UseLedgerEntry>>,
     preflights: BTreeMap<[u8; 32], Option<Preflight>>,
     pending: BTreeMap<SecretHandleId, Option<PendingImport>>,
@@ -340,6 +353,7 @@ impl Changes {
             && self.attempts.is_empty()
             && self.twins.is_empty()
             && self.issuer_scopes.is_empty()
+            && self.unposted.is_empty()
             && self.open_uses.is_empty()
             && self.preflights.is_empty()
             && self.pending.is_empty()
@@ -367,6 +381,7 @@ mod key {
     pub(super) const ATTEMPT: &str = "attempt/";
     pub(super) const ISSUER_SCOPE: &str = "issuer-scope/";
     pub(super) const TWIN: &str = "twin/";
+    pub(super) const UNPOSTED: &str = "unposted/";
     pub(super) const OPEN_USE: &str = "open-use/";
     pub(super) const PREFLIGHT: &str = "preflight/";
     pub(super) const PENDING: &str = "pending/";
@@ -636,6 +651,10 @@ impl Durable {
                         rtk_secrets::VersionId(parse_hex(id)?),
                         unseal(keys, name, sealed)?,
                     );
+                } else if let Some(id) = local.strip_prefix(key::UNPOSTED) {
+                    let seq = u64::from_str_radix(id, 16)
+                        .map_err(|_| Error::malformed("ledger post key"))?;
+                    state.unposted.insert(seq, unseal(keys, name, sealed)?);
                 } else if let Some(id) = local.strip_prefix(key::OPEN_USE) {
                     state
                         .open_uses
@@ -764,6 +783,7 @@ impl Durable {
             key::ISSUER_SCOPE,
             |id: &rtk_secrets::VersionId| hex(&id.0)
         );
+        keyed!(unposted, key::UNPOSTED, |seq: &u64| format!("{seq:016x}"));
         keyed!(open_uses, key::OPEN_USE, |id: &[u8; 32]| hex(id));
         keyed!(preflights, key::PREFLIGHT, |id: &[u8; 32]| hex(id));
         keyed!(pending, key::PENDING, |id: &SecretHandleId| hex(
@@ -890,6 +910,7 @@ impl Durable {
         apply(&mut state.attempts, changes.attempts);
         apply(&mut state.twins, changes.twins);
         apply(&mut state.issuer_scopes, changes.issuer_scopes);
+        apply(&mut state.unposted, changes.unposted);
         apply(&mut state.open_uses, changes.open_uses);
         apply(&mut state.preflights, changes.preflights);
         apply(&mut state.pending, changes.pending);

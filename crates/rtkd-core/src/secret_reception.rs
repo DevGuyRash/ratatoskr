@@ -89,6 +89,9 @@ impl DispatchContext {
             {
                 tracing::warn!(target: "rtk_service", %error, "ended secrets wait");
             }
+            if let Err(error) = drain_uses(&endpoint, &custodian).await {
+                tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "use ledger publication waits");
+            }
             // After that, so that it vouches for nothing this daemon knows to be over.
             if let Err(error) = endpoint.endpoint().vouch_for_secrets().await {
                 tracing::warn!(target: "rtk_service", %error, "the word on given secrets waits");
@@ -98,6 +101,58 @@ impl DispatchContext {
                 changed = changes.changed() => if changed.is_err() { break; },
                 () = tokio::time::sleep(ROUND) => {}
             }
+        }
+    }
+}
+
+/// A lost reply leaves the same duty as a crash before enqueue. The signed
+/// scope survives revocation. Queueing is idempotent across a lost acknowledgment.
+async fn drain_uses(runtime: &EndpointRuntime, custodian: &CustodianPeer) -> Result<()> {
+    let principal = runtime.principal();
+    let mut after = 0;
+    let mut failed = Ok(());
+    loop {
+        let entries = match custodian
+            .gate(GateCall::Unposted { principal, after })
+            .await?
+        {
+            GateAnswer::Ledger(entries) => entries,
+            GateAnswer::Refused(outcome) => {
+                return Err(Error::refused(outcome, "pending use records"));
+            }
+            _ => return Err(Error::malformed("pending use records")),
+        };
+        if entries.is_empty() {
+            return failed;
+        }
+        let statement_key = custodian.describe().await?.identity.statement_key;
+        let mut sequences = Vec::new();
+        for entry in entries {
+            let scope = entry
+                .verify(&statement_key)
+                .map_err(domain)?
+                .scope
+                .filter(|s| s.principal == principal && entry.statement.seq >= after)
+                .ok_or_else(|| Error::malformed("pending use scope"))?;
+            after = entry
+                .statement
+                .seq
+                .checked_add(1)
+                .ok_or_else(|| Error::malformed("ledger sequence"))?;
+            match crate::ops::secret::queue_ledger(runtime.endpoint(), scope.space, &entry).await {
+                Ok(_) => sequences.push(entry.statement.seq),
+                Err(error) => failed = Err(error),
+            }
+        }
+        if !sequences.is_empty() {
+            crate::secret_ends::tell(
+                custodian,
+                GateCall::Queued {
+                    principal,
+                    sequences,
+                },
+            )
+            .await?;
         }
     }
 }

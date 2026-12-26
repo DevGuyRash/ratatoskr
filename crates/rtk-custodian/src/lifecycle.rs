@@ -58,6 +58,27 @@ pub struct Explanation {
     pub ledger: Vec<Signed<UseLedgerEntry>>,
 }
 
+/// Leave room for the gate envelope and transport framing. Sequences are
+/// inclusive, so callers continue with the last returned sequence plus one.
+pub(crate) fn ledger_page<'a>(
+    entries: impl Iterator<Item = &'a Signed<UseLedgerEntry>>,
+) -> Result<Vec<Signed<UseLedgerEntry>>> {
+    let mut remaining = rtk_ipc::MAX_FRAME_SIZE / 4;
+    let mut page = Vec::new();
+    for entry in entries.take(256) {
+        let size = rtk_codec::to_vec(entry)?.len();
+        if size > remaining {
+            if page.is_empty() {
+                return Err(Error::failed("ledger entry exceeds page"));
+            }
+            break;
+        }
+        remaining -= size;
+        page.push(entry.clone());
+    }
+    Ok(page)
+}
+
 impl Custodian {
     /// Inventory only handles this principal is named to receive; pending imports remain
     /// explicitly pending and cannot be used before the independent activation ceremony.

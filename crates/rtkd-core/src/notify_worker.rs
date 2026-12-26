@@ -494,14 +494,18 @@ impl<G: Gate> SecretUse<G> {
         verdict: bool,
     ) -> Result<()> {
         let runtime = self.context.endpoint()?;
-        let record = usable(&self.context, ledger.statement.handle).await?;
+        let space = match ledger.statement.scope {
+            Some(scope) if scope.principal == runtime.principal() => scope.space,
+            Some(_) => return Err(Error::refused(Outcome::PolicyDenied, "use ledger owner")),
+            None => usable(&self.context, ledger.statement.handle).await?.space,
+        };
         if verdict {
-            return crate::ops::secret::queue_ledger(runtime.endpoint(), record.space, ledger)
+            return crate::ops::secret::queue_ledger(runtime.endpoint(), space, ledger)
                 .await
                 .map(drop);
         }
         let client = runtime.sequencer().await?;
-        crate::ops::secret::post_ledger(runtime.endpoint(), &client, record.space, ledger)
+        crate::ops::secret::post_ledger(runtime.endpoint(), &client, space, ledger)
             .await
             .map(|_| ())
     }

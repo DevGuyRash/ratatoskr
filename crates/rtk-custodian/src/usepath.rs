@@ -135,6 +135,12 @@ impl Txn<'_> {
         entry.outcome = outcome;
         entry.echo_detected = echo;
         let signed = self.record(&custodian.inner.keys, entry)?;
+        // Failed verification probes are reported in aggregate by the gate.
+        if !signed.statement.use_name.ends_with(":verify")
+            && let Some(scope) = signed.statement.scope
+        {
+            self.put_unposted(signed.statement.seq, scope.principal);
+        }
         self.remove_open_use(key);
         Ok(signed)
     }
@@ -1790,6 +1796,15 @@ impl Custodian {
                     output.as_ref().err().map(|e| e.outcome.clone()),
                     echo,
                 )?;
+                if signed.statement.use_name.ends_with(":verify")
+                    && output.as_ref().is_ok_and(|bytes| {
+                        serde_json::from_slice::<serde_json::Value>(bytes)
+                            .is_ok_and(|v| v["valid"] == true)
+                    })
+                    && let Some(scope) = signed.statement.scope
+                {
+                    txn.put_unposted(signed.statement.seq, scope.principal);
+                }
                 Ok((signed, output, echo))
             })
             .await?;
@@ -1939,7 +1954,7 @@ impl Custodian {
                     )?
                 } else {
                     // Retrying an already recorded failure never debits again.
-                    txn.record(
+                    let retry = txn.record(
                         keys,
                         UseLedgerEntry {
                             scope: Some(prepared.scope),
@@ -1958,7 +1973,9 @@ impl Custodian {
                             attempt: Some(bound.attempt),
                             on_behalf_of: request.on_behalf_of,
                         },
-                    )?
+                    )?;
+                    txn.put_unposted(retry.statement.seq, prepared.scope.principal);
+                    retry
                 };
                 Ok((signed, output, echo))
             })

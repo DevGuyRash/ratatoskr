@@ -684,6 +684,13 @@ pub enum GateCall {
     },
     /// Read the installed, reviewed adapter classes without planning or invoking a use.
     AdapterClasses { operations: Vec<(String, String)> },
+    /// Signed uses still awaiting durable enqueue by this principal.
+    Unposted { principal: PrincipalId, after: u64 },
+    /// The endpoint has durably queued these ledger sequence numbers.
+    Queued {
+        principal: PrincipalId,
+        sequences: Vec<u64>,
+    },
     /// The use ledger of a secret from a sequence number on.
     Ledger {
         /// The secret.
@@ -711,6 +718,8 @@ impl GateCall {
             Self::Inventory { .. }
                 | Self::Explain { .. }
                 | Self::Ledger { .. }
+                | Self::Unposted { .. }
+                | Self::Queued { .. }
                 | Self::AdapterClasses { .. }
                 | Self::Conformance
                 | Self::Attempted { .. }

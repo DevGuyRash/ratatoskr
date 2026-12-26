@@ -402,6 +402,32 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
                     .collect(),
             )
         }
+        GateCall::Unposted { principal, after } => custodian
+            .read(|state, _| {
+                crate::lifecycle::ledger_page(
+                    state
+                        .unposted
+                        .range(after..)
+                        .filter(|(_, owner)| **owner == principal)
+                        .filter_map(|(seq, _)| state.ledger.get(seq)),
+                )
+            })
+            .await
+            .map_or_else(refused, GateAnswer::Ledger),
+        GateCall::Queued {
+            principal,
+            sequences,
+        } => custodian
+            .transact(|txn, _| {
+                for seq in &sequences {
+                    if txn.unposted(seq) == Some(&principal) {
+                        txn.remove_unposted(*seq);
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .map_or_else(refused, |()| GateAnswer::Done),
         GateCall::Ledger { handle, after } => custodian
             .ledger(handle, after)
             .await

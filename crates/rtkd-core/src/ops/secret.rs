@@ -2813,6 +2813,10 @@ pub(crate) async fn queue_ledger(
     space: rtk_types::SpaceId,
     ledger: &rtk_proto::Signed<rtk_custodian::UseLedgerEntry>,
 ) -> Result<rtk_sdk::OutboxId> {
+    if ledger.statement.event == rtk_custodian::LedgerEvent::Use {
+        rtk_env::failpoint!("secret.use.before_queue")
+            .map_err(|_| Error::refused(Outcome::Failed, "use ledger queue"))?;
+    }
     let body = rtk_codec::to_vec(ledger).map_err(domain)?;
     queue_record(endpoint, space, "rtk.secret.use-ledger/1", body).await
 }

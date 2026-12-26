@@ -435,9 +435,9 @@ mod implementation {
             self.decided.store(true, Ordering::SeqCst);
             self.binding.begun.store(true, Ordering::SeqCst);
             let answer = match self.proxy.authorize(call).await {
-                Ok(answer) => answer,
+                Ok(answer) if rtk_env::failpoint!("secret.use.after_answer").is_ok() => answer,
                 // The custodian's reply was lost: whether it reached the provider is unknown.
-                Err(_) => {
+                _ => {
                     return (
                         CallResult::Ambiguous(ExternalResponse {
                             status: None,
