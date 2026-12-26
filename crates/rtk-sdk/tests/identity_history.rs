@@ -3285,9 +3285,9 @@ impl Journal {
     }
 
     /// How many entries about Alice's devices there were, and how many steps Bob took, each time that
-    /// he derived her devices since the last call.
-    fn derived(&self) -> Vec<(f64, f64)> {
-        let log = std::mem::take(&mut *logged().lock().unwrap());
+    /// he derived her devices since the caller's snapshot. Other readers keep their lines.
+    fn derived_since(&self, offset: usize) -> Vec<(f64, f64)> {
+        let log = logged().lock().unwrap()[offset..].to_vec();
         let log = String::from_utf8(log).unwrap();
         let principal = self.met.alice.principal.to_string();
         let number = |line: &str, name: &str| -> f64 {
@@ -3303,7 +3303,7 @@ impl Journal {
 
     /// The most steps that he took at once for each entry.
     fn steps_per_entry(&self) -> f64 {
-        let derived = self.derived().into_iter();
+        let derived = self.derived_since(0).into_iter();
         derived
             .map(|(entries, steps)| steps / entries.max(1.0))
             .reduce(f64::max)
@@ -3646,10 +3646,10 @@ async fn the_pages_of_a_journal_are_taken_on_together() {
     let journal = Journal::new(20_120, |_| Vec::new()).await;
     let records = journal.many_keys(&journal.phone, 1_000);
     journal.met.broker.keep_journal(journal.listed(records));
-    journal.derived();
+    let offset = logged().lock().unwrap().len();
     assert_eq!(journal.met.read_by(0).await.rotations.len(), 1_000);
     let entries: Vec<_> = journal
-        .derived()
+        .derived_since(offset)
         .iter()
         .map(|(entries, _)| *entries)
         .collect();
