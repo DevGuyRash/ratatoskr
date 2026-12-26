@@ -1356,23 +1356,13 @@ fn record_verified(
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
     let log = crate::partner::log_of(tx, trust, credential.org)?;
-    // A principal has one org for good (§4.1), and a first device that certified itself names none,
-    // so any authority could vouch for its person. Whoever is held as one org's stays that. Only what
-    // a partner claimed gives way, where this endpoint's own log says that the person is its org's.
-    let old = match old {
-        Some(old) if old.credential.statement.org != credential.org => {
-            let own = |org| trust.org_roots.iter().any(|root| root.org() == org);
-            if !own(credential.org)
-                || own(old.credential.statement.org)
-                || !facts.kt.iter().any(KtProof::of_principal)
-            {
-                tracing::warn!(target: "rtk_sdk", principal = %credential.principal_id, org = %credential.org, "refused another org's claim to somebody");
-                return Err(SdkError::Outcome(Outcome::NotAdmitted));
-            }
-            None
-        }
-        old => old,
-    };
+    // Never discard an existing history on a different org's say-so.
+    if old
+        .as_ref()
+        .is_some_and(|held| held.credential.statement.org != credential.org)
+    {
+        return Err(Outcome::NotAdmitted.into());
+    }
     if let Some(old) = &old {
         facts.keep_first_code(old);
     }
@@ -1384,9 +1374,19 @@ fn record_verified(
         }
         proof.checkpoint.verify_log_signature(&log.kt.log_key)?;
         let entry = rtk_kt::verify_lookup(&proof.lookup, log.kt.vrf)?;
+        log.check_entry(trust, entry, false)?;
         if entry.principal != credential.principal_id {
             return Err(SdkError::Outcome(Outcome::NotAdmitted));
         }
+    }
+    if log.partner().is_some()
+        && old.is_none()
+        && !facts
+            .kt
+            .iter()
+            .any(|proof| proof.of_principal() && proof.witnessed_at(&log.kt, now).is_some())
+    {
+        return Err(Outcome::PolicyInputStale.into());
     }
     facts.device_set_with_trust(tx, now, trust)?;
     for proof in &facts.kt {

@@ -143,6 +143,10 @@ impl IdentityCard {
         self.facts.principal()
     }
 
+    pub(crate) fn org(&self) -> rtk_types::OrgId {
+        self.facts.credential.statement.org
+    }
+
     /// Add what the log shows of the principal now. It is verified with the rest of the card.
     pub(crate) fn shown_by(&mut self, proof: facts::KtProof) {
         self.facts.kt.push(proof);
@@ -155,6 +159,7 @@ impl IdentityCard {
 
     /// Check the card and keep what it proves.
     pub(crate) fn learn(self, ctx: &Ctx<'_>) -> Result<()> {
+        crate::partner::check_home(&ctx.inner.trust, &self.facts.credential.statement)?;
         self.learn_at(ctx, ctx.now)
     }
 
@@ -186,6 +191,7 @@ impl IdentityCard {
     /// the group are, and a credential that has run out still says that. Whoever asks for more than
     /// that checks the credential itself (§4.3).
     pub(crate) fn take_member(self, ctx: &Ctx<'_>) -> Result<()> {
+        crate::partner::check_home(&ctx.inner.trust, &self.facts.credential.statement)?;
         let principal = self.principal();
         let learned = self.learn_with(ctx, |facts| {
             facts::record_signer(ctx.tx, &ctx.inner.trust, ctx.now, facts)
@@ -201,7 +207,7 @@ impl IdentityCard {
         let principal = self.principal();
         // What another org claimed of this person is no part of their history, and its log says
         // nothing about this one. Which of the two stands is for the record to decide.
-        let org = self.facts.credential.statement.org;
+        let org = self.org();
         let held =
             facts::load(ctx.tx, principal)?.filter(|held| held.credential.statement.org == org);
         if !self
@@ -238,6 +244,7 @@ impl IdentityCard {
 
     /// [`take`](Self::take) a card presented in an item sequenced at `at`.
     pub(crate) fn take_at(self, ctx: &Ctx<'_>, at: Timestamp) -> Result<()> {
+        crate::partner::check_home(&ctx.inner.trust, &self.facts.credential.statement)?;
         Self::taken(self.principal(), self.learn_at(ctx, at))
     }
 

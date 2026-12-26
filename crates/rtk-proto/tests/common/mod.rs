@@ -946,6 +946,7 @@ pub fn device_certificate(keys: &Keys, admitted_by: Admitter) -> DeviceCertifica
 
 pub fn principal_credential(keys: &Keys) -> PrincipalCredential {
     PrincipalCredential {
+        home_nonce: None,
         principal_id: principal(),
         kind: PrincipalKind::Agent,
         org: org(),

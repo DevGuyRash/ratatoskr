@@ -53,6 +53,7 @@ impl RawDevice {
             .unwrap();
         let credential = Signed::sign(
             PrincipalCredential {
+                home_nonce: None,
                 principal_id: principal,
                 kind: PrincipalKind::Agent,
                 org: pki.org,

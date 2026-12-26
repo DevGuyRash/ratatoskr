@@ -338,6 +338,7 @@ pub(crate) fn verify_departed(
     let at = now
         .min(last_valid(authority))
         .min(Timestamp::from_millis(ends));
+    crate::partner::check_home(trust, &credential.statement)?;
     Ok(rtk_identity::verify_principal_credential(
         credential, authority, &root, at,
     )?)
@@ -354,6 +355,7 @@ pub(crate) fn verify_credential(
     now: Timestamp,
 ) -> Result<rtk_proto::PrincipalCredential> {
     let root = root_in(tx, trust, credential.statement.org)?;
+    crate::partner::check_home(trust, &credential.statement)?;
     Ok(rtk_identity::verify_principal_credential(
         credential,
         root.certified(authority),

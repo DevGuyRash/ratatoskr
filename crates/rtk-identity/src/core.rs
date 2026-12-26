@@ -1047,6 +1047,9 @@ pub fn verify_principal_credential(
         .verify(&authority_key.key)
         .map_err(|_| IdentityError::SignatureInvalid)?
         .clone();
+    if credential.home_nonce.is_some() && credential.require_home().is_err() {
+        return Err(IdentityError::SignatureInvalid);
+    }
     if credential.org != root.org()
         || now < credential.issued_at
         || now >= credential.expiry

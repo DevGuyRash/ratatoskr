@@ -100,7 +100,12 @@ pub(crate) fn open(
             .map_err(mapped)?;
     let content: TicketContent = rtk_codec::from_slice(&ticket.content)?;
     let declaration = content.declaration().clone();
-    if declaration.link != link || declaration.creator != principal || declaration.device != device
+    if declaration
+        .enrollment_org
+        .is_some_and(|org| org != hint.creator().org())
+        || declaration.link != link
+        || declaration.creator != principal
+        || declaration.device != device
     {
         return Err(Outcome::NotAdmitted.into());
     }
@@ -595,8 +600,11 @@ fn proven(ctx: &Ctx<'_>, redemption: &Redemption, claim: &[u8]) -> Result<bool> 
             }
             card.learn(ctx)
         });
-    if crate::receive::verdict(presented)?.is_err() {
-        return Ok(false);
+    match crate::receive::verdict(presented)? {
+        Ok(()) => {}
+        // A missing home proof leaves the reservation in place for the next poll.
+        Err(Outcome::PolicyInputStale) => return Err(Outcome::PolicyInputStale.into()),
+        Err(_) => return Ok(false),
     }
     let certified = crate::links::certificate_of(ctx, redemption.principal, redemption.device);
     Ok(crate::receive::verdict(certified)?

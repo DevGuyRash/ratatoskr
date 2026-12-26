@@ -146,18 +146,80 @@ async fn a_partner_cannot_claim_a_person_of_another_org() {
     }
     introduce(&alice, &carol).await;
     let refused = alice.endpoint.record_principal(forged.clone()).await;
-    assert_eq!(refused.unwrap_err().outcome(), Outcome::NotAdmitted);
+    assert_eq!(refused.unwrap_err().outcome(), Outcome::SignatureInvalid);
     // An endpoint does not lose itself either.
     let own = claimed_by(&partner, &alice).await;
     let refused = alice.endpoint.record_principal(own).await;
-    assert_eq!(refused.unwrap_err().outcome(), Outcome::NotAdmitted);
+    assert_eq!(refused.unwrap_err().outcome(), Outcome::SignatureInvalid);
 
-    // Dave never met her and cannot know better, until his own org's log names her.
+    // Dave has never met her. He can still reject the false claim.
     let taken = dave.endpoint.record_principal(forged.clone()).await;
-    taken.unwrap();
+    assert_eq!(taken.unwrap_err().outcome(), Outcome::SignatureInvalid);
     assert_eq!(outcome_of(&dave, &carol).await, None);
     let refused = dave.endpoint.record_principal(forged).await;
-    assert_eq!(refused.unwrap_err().outcome(), Outcome::NotAdmitted);
+    assert_eq!(refused.unwrap_err().outcome(), Outcome::SignatureInvalid);
+}
+
+/// A log and a valid signature by a trusted partner are not an assignment of somebody
+/// else's identifier, even before the first introduction. Missing evidence is retryable.
+#[tokio::test]
+async fn neither_partner_can_take_an_unseen_person_by_answering_first() {
+    let home = system_pki();
+    let (east, west) = (home.separate_org(9), home.separate_org(11));
+    let alice = Member::enroll(&home, 1, PrincipalKind::Human).await;
+    let bob = Member::enroll(&east, 2, PrincipalKind::Human).await;
+    let eve = Member::enroll(&west, 3, PrincipalKind::Human).await;
+    alice
+        .endpoint
+        .trust_partners(Some(home.partners(vec![file(&west), file(&east)])))
+        .await
+        .unwrap();
+    for (person, real, other) in [(&bob, &east, &west), (&eve, &west, &east)] {
+        let claim = claimed_by(other, person).await;
+        let refused = alice
+            .endpoint
+            .record_principal(claim.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(refused.outcome(), Outcome::SignatureInvalid);
+        let mut missing = person.facts.clone();
+        let mut unsigned = missing.credential.statement.clone();
+        unsigned.home_nonce = None;
+        missing.credential = Signed::sign(unsigned, &real.authority).unwrap();
+        let stale = alice
+            .endpoint
+            .record_principal(missing.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(stale.outcome(), Outcome::PolicyInputStale);
+        assert_eq!(
+            alice
+                .endpoint
+                .who(person.principal)
+                .await
+                .unwrap()
+                .credential,
+            None
+        );
+        let mut unlogged = person.facts.clone();
+        unlogged.kt.clear();
+        let waiting = alice.endpoint.record_principal(unlogged).await.unwrap_err();
+        assert_eq!(waiting.outcome(), Outcome::PolicyInputStale);
+        assert_eq!(outcome_of(&alice, person).await, None);
+        // Even identical installation-local labels cannot hide the foreign home.
+        alice
+            .endpoint
+            .name_own_agent(person.principal, "Operations".into())
+            .await
+            .unwrap();
+        let before = alice.endpoint.who(person.principal).await.unwrap();
+        assert_eq!(before.credential, Some((PrincipalKind::Human, real.org)));
+        assert!(before.to_string().contains(&real.org.to_string()));
+        for again in [claim, missing] {
+            assert!(alice.endpoint.record_principal(again).await.is_err());
+            assert_eq!(alice.endpoint.who(person.principal).await.unwrap(), before);
+        }
+    }
 }
 
 /// A name leads to one org: no partner has the domain of the own one, or of another partner.
@@ -194,10 +256,10 @@ async fn a_domain_belongs_to_one_org() {
     }
 }
 
-/// A partner claims Carol first, with a device of its own making and a log longer than hers. Whoever
-/// believed that takes the real Carol all the same, when her own org's log comes with her card.
+/// A partner claims Carol first, with a device of its own making and a log longer than hers. It cannot
+/// prevent a subsequent introduction by the real Carol.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_real_person_replaces_one_a_partner_made_up() {
+async fn a_partner_cannot_preempt_an_introduction_with_a_longer_log() {
     let home = system_pki();
     let partner = home.separate_org(9);
     let broker = home.sqlite_broker();
@@ -226,7 +288,8 @@ async fn the_real_person_replaces_one_a_partner_made_up() {
     forged.kt = vec![proof];
     let list = home.partners(vec![file(&partner)]);
     dave.endpoint.trust_partners(Some(list)).await.unwrap();
-    dave.endpoint.record_principal(forged).await.unwrap();
+    let refused = dave.endpoint.record_principal(forged).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::SignatureInvalid);
 
     introduce(&alice, &carol).await;
     introduce(&alice, &dave).await;

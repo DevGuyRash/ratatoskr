@@ -155,6 +155,7 @@ impl Org {
     }
     pub fn agent_plan(&mut self, n: u8, controllers: ControllerSet) -> EnrollmentPlan {
         EnrollmentPlan {
+            home_nonce: None,
             principal: PrincipalId::from_bytes([n; 16]),
             kind: PrincipalKind::Agent,
             controllers: Some(controllers),
@@ -336,6 +337,7 @@ impl Org {
     /// The plan of a human's invitation: the first device supplies its own keys.
     pub fn human_plan(&self, n: u8) -> EnrollmentPlan {
         EnrollmentPlan {
+            home_nonce: None,
             principal: PrincipalId::from_bytes([n; 16]),
             kind: PrincipalKind::Human,
             controllers: None,
@@ -984,6 +986,17 @@ pub async fn start_enrollment_host(org: &Org) -> Daemon {
 
 /// Enroll the device in `state` as a human of `org`, who can then approve headless devices.
 pub async fn enroll_approver(org: &mut Org, daemon: &Daemon, state: &Path) -> Human {
+    let plan = org.human_plan(2);
+    enroll_with_plan(org, daemon, state, plan).await
+}
+
+/// Redeem the administrator's exact plan using the stopped endpoint's actual device.
+pub async fn enroll_with_plan(
+    org: &mut Org,
+    daemon: &Daemon,
+    state: &Path,
+    plan: EnrollmentPlan,
+) -> Human {
     use rtk_crypto::{FileKeyStore, KeyStore, MachineId, MachineKey, Unlock};
     let endpoint = rtkd_core::endpoint::EndpointRuntime::open(state)
         .await
@@ -999,7 +1012,6 @@ pub async fn enroll_approver(org: &mut Org, daemon: &Daemon, state: &Path) -> Hu
         &machine,
     )
     .unwrap();
-    let plan = org.human_plan(2);
     let (ticket, bearer) = issued(
         daemon
             .call(AuthorityRequest::IssueTicket(org.invitation(&plan)))
