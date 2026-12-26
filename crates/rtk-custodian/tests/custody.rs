@@ -1355,6 +1355,58 @@ async fn only_the_same_device_import_confirmation_recovers_the_sealed_reply_unti
     ));
 }
 
+#[tokio::test]
+async fn retiring_the_expired_generation_keeps_a_newer_upload() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    let creator = Creator::new(1);
+    let key = custodian.identity().custodian_key;
+    let mut policy = policy_for_token(&creator, key, env.now());
+    policy.expires = env.now().saturating_add(DurationMs::from_mins(2));
+    import(
+        &custodian,
+        &creator,
+        &policy,
+        &Zeroizing::new(bearer()),
+        env.now(),
+    )
+    .await;
+    let first = policy.generation;
+    policy.generation.0 += 1;
+    policy.expires = env.now().saturating_add(DurationMs::from_days(1));
+    let value = Zeroizing::new(bearer());
+    let request = creator.request(&policy, IngestOrigin::Import, key, value.len(), env.now());
+    assert!(matches!(
+        custodian.put(&creator.context(), request, value).await,
+        IngestAnswer::PendingActivation { .. }
+    ));
+    env.clock.advance(DurationMs::from_mins(2));
+    custodian.retire(policy.handle, first).await.unwrap();
+    drop(custodian);
+    let custodian = env.open().await;
+    let held = custodian.explain(policy.handle).await.unwrap();
+    assert!(held.burned && !held.revoked);
+    let device = device_key();
+    let confirm = creator.confirm(&device, policy.handle, policy.generation, env.now());
+    let payload = sealed(
+        custodian
+            .activate(
+                &creator.context(),
+                policy.handle,
+                &confirm,
+                &device.verifying_key(),
+                &[],
+            )
+            .await,
+    );
+    custodian
+        .accept(payload, creator.facts(IngestOrigin::Import))
+        .await
+        .unwrap();
+    custodian.retire(policy.handle, first).await.unwrap();
+    assert!(!custodian.explain(policy.handle).await.unwrap().burned);
+}
+
 mod untrusted_input {
     use proptest::prelude::*;
     use rtk_custodian::PolicyBundle;

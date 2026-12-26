@@ -279,12 +279,39 @@ fn withdraw(
     crate::secret_word::give(ctx, space).map(drop)
 }
 
-/// Whether `message` is burned, by what this device holds of it, its burn notice or the feed.
-fn burned(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
+fn policy_burn(expires: Timestamp) -> rtk_proto::HeaderBurnClass {
+    rtk_proto::HeaderBurnClass {
+        triggers: rtk_types::BurnClass::new([rtk_types::BurnTrigger::AtTime { at: expires }]),
+        hide_until_floor: false,
+    }
+}
+
+/// Does the message burn end the handle? The §8.4 policy deadline erases the
+/// message through the normal retention gate but ends only its own generation.
+/// Independent burn notices (including an explicit burn) still end the handle.
+fn burned(ctx: &Ctx<'_>, given: &GivenSecret, gift: &SecretGift) -> Result<bool> {
+    let message = given.message;
     let key = seq_key(message.space, message.seq);
-    Ok(ctx.tx.exists("native-burn-pending", &key)?
-        || crate::facts::burn_notice(ctx.tx, message.space, message.seq)?.is_some()
-        || crate::dispatch::retention_gate(ctx, message)? == Err(Outcome::TargetBurned))
+    let pending = ctx
+        .tx
+        .get::<rtk_proto::BurnNotice>("native-burn-pending", &key)?;
+    let notice = crate::facts::burn_notice(ctx.tx, message.space, message.seq)?;
+    let erased = crate::dispatch::retention_gate(ctx, message)? == Err(Outcome::TargetBurned);
+    if !erased && pending.is_none() && notice.is_none() {
+        return Ok(false);
+    }
+    if ctx.now >= gift.expires
+        && given.gift == *gift
+        && pending
+            .iter()
+            .chain(&notice)
+            .all(|burn| burn.trigger_class == rtk_proto::BurnTriggerClass::TimeBased)
+        && let Some(held) = crate::receive::message(ctx.tx, message.space, message.seq)?
+        && held.header.statement.burn_class == policy_burn(gift.expires)
+    {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// Every gift of `handle` its creator made in `space`, oldest generation first.
@@ -311,12 +338,14 @@ pub(crate) fn end(
         .iter()
         .filter(|other| other.gift.generation >= gift.generation)
     {
-        gone |= burned(ctx, since.message)?;
+        gone |= burned(ctx, since, gift)?;
     }
     let revocation = revocation_key(gift.space, gift.handle, gift.creator);
     let through: Option<Option<Generation>> = ctx.tx.get(REVOKED, &revocation)?;
     if through == Some(None) {
-        return Ok(Some(SecretEnd::Revoked { burned: gone }));
+        return Ok(Some(SecretEnd::Revoked {
+            burned: gone || ctx.now >= gift.expires,
+        }));
     }
     if through
         .flatten()
@@ -454,6 +483,24 @@ fn current(ctx: &Ctx<'_>, space: SpaceId, creator: PrincipalId) -> Result<Vec<Gi
 }
 
 impl Endpoint {
+    /// The §8.4 trigger for a secret in the main thread. Check the same constraints as
+    /// sending it, so an incompatible policy can be refused before creation.
+    pub async fn secret_burn(
+        &self,
+        space: SpaceId,
+        expires: Timestamp,
+    ) -> Result<rtk_proto::HeaderBurnClass> {
+        self.run(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            let burn = policy_burn(expires);
+            crate::space_management::check_send(&record, &burn)?;
+            let envelope = crate::outbox::send_envelope(ctx, &record, record.main_thread, None)?;
+            rtk_retention::policy::check_send(&envelope, &burn, ctx.now)?;
+            Ok(burn)
+        })
+        .await
+    }
+
     /// Whether this device lately read the log of `space` to where the broker said it ended (§3.9,
     /// §8.5). Until it has, what it does not find there may only not have arrived yet.
     pub async fn has_read_lately(&self, space: SpaceId) -> Result<bool> {

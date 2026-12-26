@@ -1490,6 +1490,7 @@ impl Custodian {
                         &prepared.clause.destination,
                         value,
                         request.handle,
+                        record.bundle.policy.generation,
                         received,
                     ))
                     .await;

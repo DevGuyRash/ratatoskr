@@ -537,7 +537,7 @@ async fn prepare_put(
             let current = crate::secret_state::load(&context.state_dir, handle)?;
             if current.creator.principal != principal
                 || current.space != metadata.space
-                || current.payload.is_none()
+                || (current.payload.is_none() && current.outbox.is_none())
             {
                 return Err(Error::refused(
                     Outcome::PolicyDenied,
@@ -878,6 +878,11 @@ async fn plan_record(
         // Whether another host builds the cell is for its custodian to say at the use.
         !local || !matches!(info.t_cell, rtk_custodian::TCellStatus::Unavailable { .. }),
     )?;
+    endpoint
+        .endpoint()
+        .secret_burn(metadata.space, policy.expires)
+        .await
+        .map_err(domain)?;
     if !others.is_empty() {
         let client = endpoint.sequencer().await?;
         recipients::admit(&client, metadata.space, &policy, slot.nonce, others).await?;
@@ -2097,13 +2102,18 @@ async fn ceremony_inner(
             "creator pass-through grant is required for each use",
         ));
     }
-    if record.payload.is_some() {
+    if record.payload.is_some() || record.outbox.is_some() {
         return Err(Error::refused(
             Outcome::PolicyDenied,
             "activation already completed",
         ));
     }
     crate::secret_ends::require_givable(&context, &endpoint, &record).await?;
+    endpoint
+        .endpoint()
+        .secret_burn(record.space, record.policy.expires)
+        .await
+        .map_err(domain)?;
     let me = endpoint.principal();
     let activation = Activation {
         confirmation: confirmation.clone(),

@@ -332,6 +332,10 @@ pub(crate) async fn deliver(
             .payload
             .clone()
             .ok_or_else(|| Error::refused(Outcome::CeremonyRequired, "secret activation"))?;
+        let burn = sdk
+            .secret_burn(record.space, record.policy.expires)
+            .await
+            .map_err(domain)?;
         if let Some(through) = record.replaces
             && !record.replaced
         {
@@ -370,9 +374,7 @@ pub(crate) async fn deliver(
             main_thread,
             rtk_proto::Payload::Secret(payload),
         );
-        // A secret has the expiry its creator confirmed (§8.4). The space's default burn would end
-        // it earlier, unseen.
-        compose.burn = Some(Default::default());
+        compose.burn = Some(burn);
         let outbox = sdk
             .send_idempotent(compose, RequestId::from_bytes(key), intent)
             .await
@@ -402,6 +404,7 @@ pub(crate) enum Word {
     /// It was asked whether it holds this generation, and handed it where it did not.
     Holds(Generation),
     Retired(Generation),
+    Lapsed(Generation),
     Closed {
         burned: bool,
     },
@@ -469,11 +472,30 @@ async fn settle_created(
         return Ok(());
     }
     let mut created = match secret_state::load(state, handle) {
-        Ok(created) if created.payload.is_some() => created,
-        Ok(_) => return Ok(()),
+        Ok(created) => created,
         Err(error) if error.outcome() == Outcome::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
+    // An upload can lapse without ever having an active envelope or a message.
+    // Keep the proposal's generation as the high-water mark until it is replaced.
+    let now = endpoint.endpoint().now();
+    if let Some(rotation) = secret_state::load_rotation(state, handle)?
+        && rotation.proposal.expiry <= now
+        && rotation.exchanging.is_none()
+        && told.insert((handle, Word::Lapsed(rotation.policy.generation)))
+    {
+        finish_import(custodian, &rotation).await?;
+    }
+    if created.payload.is_none() && created.outbox.is_none() && created.activation.is_none() {
+        // A drop-box proposal may be renewed until the policy expires.
+        if created.policy.expires <= now
+            && created.exchanging.is_none()
+            && told.insert((handle, Word::Lapsed(created.policy.generation)))
+        {
+            finish_import(custodian, &created).await?;
+        }
+        return Ok(());
+    }
     let standing = endpoint
         .endpoint()
         .secret_standing(created.gift()?)
@@ -490,12 +512,13 @@ async fn settle_created(
                 .await?
                 .published?;
         }
-        SecretStanding::Ended(SecretEnd::Replaced) => {
+        SecretStanding::Ended(SecretEnd::Expired | SecretEnd::Replaced) => {
+            let dropped = drop_created(context, &mut created).await;
             retire(custodian, handle, created.policy.generation, told).await?;
+            dropped?;
         }
         // This device may come back into the space, and what it made itself is still its own.
-        SecretStanding::Ended(SecretEnd::Expired | SecretEnd::Outside | SecretEnd::CreatorAway) => {
-        }
+        SecretStanding::Ended(SecretEnd::Outside | SecretEnd::CreatorAway) => {}
         SecretStanding::Stands { .. } | SecretStanding::Unknown => {
             if created.outbox.is_none() && told.insert((handle, Word::Asked)) {
                 deliver(context, endpoint, &mut created).await?;
@@ -516,7 +539,8 @@ async fn settle_end(
     // endpoint that still vouches for the secret.
     let dropped = drop_envelopes(context, handle).await;
     // Local erasure and the custodian's end do not depend on successful publication.
-    let closed = close(custodian, handle, known.burned, told).await;
+    let burned = known.burned || matches!(dropped, Ok(true));
+    let closed = close(custodian, handle, burned, told).await;
     let withdrawn = (handle, Word::Withdrawn);
     if !told.contains(&withdrawn) {
         context
@@ -640,18 +664,30 @@ pub(crate) async fn standing_here(
     Ok(stands)
 }
 
-/// An ended secret's envelopes leave this daemon's records too (§8.5).
-async fn drop_envelopes(context: &DispatchContext, handle: SecretHandleId) -> Result<()> {
+/// Erase this daemon's copies (§8.5). Once the policy expires, even a previously
+/// revoked handle must also lose the envelope in custody.
+async fn drop_envelopes(context: &DispatchContext, handle: SecretHandleId) -> Result<bool> {
     let state = &context.state_dir;
     let _write = secret_state::lock(handle).await;
     let rotation = secret_state::remove_rotation(state, handle);
-    let received = drop_received(context, handle);
+    let now = context.endpoint()?.endpoint().now();
+    let received = secret_state::load_received(state, handle).and_then(|record| {
+        let Some(mut record) = record else {
+            return Ok(false);
+        };
+        drop_received(context, &mut record)?;
+        Ok(record.policy.expires <= now)
+    });
     let created = match secret_state::load(state, handle) {
-        Ok(mut record) => drop_created(context, &mut record).await,
-        Err(error) if error.outcome() == Outcome::NotFound => Ok(()),
+        Ok(mut record) => drop_created(context, &mut record)
+            .await
+            .map(|()| record.policy.expires <= now),
+        Err(error) if error.outcome() == Outcome::NotFound => Ok(false),
         Err(error) => Err(error),
     };
-    rotation.and(received).and(created)
+    rotation?;
+    let (received, created) = (received?, created?);
+    Ok(received || created)
 }
 
 /// Delete all sealed copies of this generation before attempting any outstanding post.
@@ -671,14 +707,11 @@ async fn drop_created(context: &DispatchContext, record: &mut Record) -> Result<
     Ok(())
 }
 
-fn drop_received(context: &DispatchContext, handle: SecretHandleId) -> Result<()> {
-    match secret_state::load_received(&context.state_dir, handle)? {
-        Some(mut received) if received.payload.is_some() => {
-            received.payload = None;
-            secret_state::save_received(&context.state_dir, &received)
-        }
-        _ => Ok(()),
+fn drop_received(context: &DispatchContext, received: &mut secret_state::Received) -> Result<()> {
+    if received.payload.take().is_some() {
+        secret_state::save_received(&context.state_dir, received)?;
     }
+    Ok(())
 }
 
 async fn settle_received(
@@ -690,7 +723,7 @@ async fn settle_received(
 ) -> Result<()> {
     let _write = secret_state::lock(handle).await;
     let state = &context.state_dir;
-    let Some(received) = secret_state::load_received(state, handle)? else {
+    let Some(mut received) = secret_state::load_received(state, handle)? else {
         return Ok(());
     };
     if secret_state::load_end(state, handle)?.is_some() {
@@ -703,17 +736,18 @@ async fn settle_received(
         .await
         .map_err(domain)?;
     match standing {
-        SecretStanding::Ended(SecretEnd::Expired) | SecretStanding::Unknown => Ok(()),
+        SecretStanding::Unknown => Ok(()),
         SecretStanding::Ended(end) => {
-            drop_received(context, handle)?;
+            let dropped = drop_received(context, &mut received);
             match end {
                 SecretEnd::Revoked { burned } => close(custodian, handle, burned, told).await,
                 _ => retire(custodian, handle, generation, told).await,
-            }
+            }?;
+            dropped
         }
         // A custodian restored from before it took this one in gets it again.
         SecretStanding::Stands { .. } => {
-            let Some(payload) = received.payload.filter(|_| received.accepted) else {
+            let Some(payload) = received.payload.as_ref().filter(|_| received.accepted) else {
                 return Ok(());
             };
             if crate::secret_reception::at_first_use(endpoint, custodian, received.gift.creator)
@@ -734,15 +768,15 @@ async fn settle_received(
             }
             match custodian
                 .gate(GateCall::Accept {
-                    payload,
-                    facts: received.facts,
+                    payload: payload.clone(),
+                    facts: received.facts.clone(),
                 })
                 .await?
             {
                 GateAnswer::Accepted(_) => Ok(()),
                 // It lost what was spent of the secret with its store, and gives nothing back.
                 GateAnswer::Refused(Outcome::SecretBudgetExhausted) => {
-                    drop_received(context, handle)
+                    drop_received(context, &mut received)
                 }
                 GateAnswer::Refused(outcome) => {
                     Err(Error::refused(outcome, "this device's custodian"))
