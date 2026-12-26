@@ -799,11 +799,13 @@ pub(crate) mod enabled {
         });
         let mut any = false;
         for departure in ended {
-            any = true;
-            let commit = endpoint
-                .queue_native_removal(space, departure.device)
-                .await?;
-            endpoint.commit_native_change(client, commit).await?;
+            if let Some(commit) = endpoint
+                .queue_bridge_removal(space, departure.device)
+                .await?
+            {
+                any = true;
+                endpoint.commit_native_change(client, commit).await?;
+            }
         }
         Ok(any)
     }

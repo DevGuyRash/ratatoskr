@@ -1057,9 +1057,8 @@ pub(crate) fn is_attached(ctx: &crate::endpoint::Ctx<'_>, principal: PrincipalId
 }
 
 /// Whether `member` was let into `space` for an attachment that ended, by whatever ended it, while no
-/// other stands for it (PRD §17.6). One that this endpoint cannot judge now may stand. How a member
-/// came in that this endpoint did not see come is left to those who did ([`crate::let_in`]), and a
-/// person is taken out for no attachment.
+/// other stands for it (PRD §17.6). One that this endpoint cannot judge now may stand.
+/// A person is taken out for no attachment.
 pub(crate) fn ended_for(
     ctx: &crate::endpoint::Ctx<'_>,
     space: SpaceId,
@@ -1202,14 +1201,7 @@ pub(crate) fn apply_announced(
     }
     let approved = approved.ok_or(Outcome::CeremonyRequired)?;
     judge_in_space(ctx, &record, roster, &row.attachment, &approved.approval)?;
-    // Whether it let its bridge in is no part of the state: a member that does not hold the approvals
-    // themselves, whose place in the log no clock moves, does not know it.
-    let given = approved.approval.digests()?;
-    let request = row.attachment.request_id();
-    if let Some(at) = approval::all_sequenced(ctx.tx, space, request, &given)? {
-        let attachment = (declaration.registration, bridge, declaration.device);
-        crate::let_in::announced(ctx.tx, space, roster, attachment, at)?;
-    }
+    crate::let_in::announced(ctx.tx, space, roster, declaration.registration, bridge)?;
     ctx.tx.put(ANNOUNCED, &key, &row)
 }
 

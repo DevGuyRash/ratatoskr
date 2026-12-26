@@ -433,7 +433,13 @@ fn turn(
             continue;
         }
         if member.device == ctx.inner.device {
-            return Ok(Some(before.min(LAST_TURN)));
+            // A bridge still reads new messages until it is out. Do not wait minutes for
+            // an earlier administrator that may be offline.
+            return Ok(Some(if target.reason == DepartureReason::AttachmentEnded {
+                0
+            } else {
+                before.min(LAST_TURN)
+            }));
         }
         before = before.saturating_add(1);
     }
@@ -441,7 +447,7 @@ fn turn(
 }
 
 /// The next member of `space` to remove whose removal is this device's turn, if there is one.
-fn next(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<DeviceId>> {
+fn next(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<Departure>> {
     let Some(record) = space::find(ctx.tx, space)? else {
         return Ok(None);
     };
@@ -477,7 +483,7 @@ fn next(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<DeviceId>> {
         };
         let wait = TURN.as_millis().saturating_mul(turn);
         if due.is_none() && ctx.now.saturating_since(known).as_millis() >= wait {
-            due = Some(departure.device);
+            due = Some(*departure);
         }
     }
     Ok(due)
@@ -523,6 +529,26 @@ impl Endpoint {
         .await
     }
 
+    /// Queue the native Remove only while this admission still has to end. Another commit
+    /// or a second attachment may have arrived since the caller read the departures.
+    pub async fn queue_bridge_removal(
+        &self,
+        space: SpaceId,
+        device: DeviceId,
+    ) -> Result<Option<crate::OutboxId>> {
+        self.run_changed(move |ctx| {
+            let members = space::roster(ctx, space)?;
+            let Some(member) = members.iter().find(|member| member.device == device) else {
+                return Ok(None);
+            };
+            if reason(ctx, space, member)? != Some(DepartureReason::AttachmentEnded) {
+                return Ok(None);
+            }
+            crate::space_management::queue_removal(ctx, space, device).map(Some)
+        })
+        .await
+    }
+
     /// Remove from every space of this device whoever has to leave it, where this device may and it
     /// is its turn. A removal that another member's commit overtook is looked at again in the next
     /// round. So is what is left after [`ROUND`], so that a slow broker holds up nothing else.
@@ -534,8 +560,15 @@ impl Endpoint {
 
     async fn remove_all_departed(&self, client: &BrokerClient) -> Result<()> {
         for space in self.spaces().await? {
-            while let Some(device) = self.run(move |ctx| next(ctx, space)).await? {
+            while let Some(departure) = self.run(move |ctx| next(ctx, space)).await? {
+                let device = departure.device;
                 let removed = async {
+                    if departure.reason == DepartureReason::AttachmentEnded {
+                        let Some(commit) = self.queue_bridge_removal(space, device).await? else {
+                            return Err(rtk_types::Outcome::CasConflict.into());
+                        };
+                        return self.commit_native_change(client, commit).await;
+                    }
                     let commit = self.remove_device(space, device).await?;
                     client.wait_accepted(commit, ROUND).await
                 };
