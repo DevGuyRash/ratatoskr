@@ -1984,7 +1984,7 @@ answer=$(printf %s "$word" | tr a-z A-Z)
     preview(&work);
     let sent = machine.done(None, &["request", "submit", "--args", &work.to_string()]);
     assert_eq!(sent["wake"]["granted"], "normal", "{sent}");
-    let mut mcp = Mcp::start(&machine);
+    let mut mcp = Mcp::start(&machine, None);
     let reference = json!({"space": space, "request": work["request"]});
     let answer = machine.eventually("bob returns the completed work", || {
         let reply = mcp.tool("request_get", &reference);
