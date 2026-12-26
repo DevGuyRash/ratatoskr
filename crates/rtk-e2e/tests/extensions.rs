@@ -1,12 +1,12 @@
 //! WASM extensions through the shipped daemon and broker (PRD §16, §24 T9).
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod support;
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
 #[path = "support/provisioned.rs"]
 mod provisioned;
 #[path = "support/succession.rs"]
 mod succession;
+mod support;
 use rtk_api::{dto::*, ops};
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_types::{
@@ -3198,7 +3198,11 @@ async fn an_interrupted_extension_is_settled_only_once_after_succession() {
     budgets.invocation.wall_clock = DurationMs::from_secs(15);
     provision_with_network(
         daemon.state.path(),
-        vec![e2_module(&url, &fake.outcome_url(""), DurationMs::from_days(30))],
+        vec![e2_module(
+            &url,
+            &fake.outcome_url(""),
+            DurationMs::from_days(30),
+        )],
         budgets,
         rtkd_core::extension::NetworkProvision {
             ca: vec![env.ca.cert_der().to_vec()],
@@ -3215,17 +3219,38 @@ async fn an_interrupted_extension_is_settled_only_once_after_succession() {
         principal: owner.principal,
         daemon,
     };
-    e.authorize(&["test:run", "ext:install", "ext:grant:network", "ext:grant:output"]).await;
+    e.authorize(&[
+        "test:run",
+        "ext:install",
+        "ext:grant:network",
+        "ext:grant:output",
+    ])
+    .await;
     let installation = e.install_namespace("test.net").await;
-    let mut k = Keyed { e, installation, fake, origin };
+    let mut k = Keyed {
+        e,
+        installation,
+        fake,
+        origin,
+    };
     let (state, config, _) = replacement_config(&env, &remote);
     let path = config.to_str().unwrap();
-    let (_, candidate) = k.e.daemon.cli(&["operator", "succession", "--config", path], None).await;
+    let (_, candidate) =
+        k.e.daemon
+            .cli(&["operator", "succession", "--config", path], None)
+            .await;
     let broker = candidate["broker"].as_str().unwrap();
     // The group has one administrator. Naming the operator does not give
     // the operator that administrator's vote.
-    done(&k.e.daemon, &["space", "successors", &name, "--name", broker]).await;
-    k.fake.queue(rtk_testkit::Disposition::DelayAfter(Duration::from_secs(25)));
+    done(
+        &k.e.daemon,
+        &["space", "successors", &name, "--name", broker],
+    )
+    .await;
+    k.fake
+        .queue(rtk_testkit::Disposition::DelayAfter(Duration::from_secs(
+            25,
+        )));
     let (request, grants) = k.e.network_call(&k.installation, &k.origin, 10).await;
     {
         let call = k.e.invoke(request, grants);
@@ -3244,16 +3269,44 @@ async fn an_interrupted_extension_is_settled_only_once_after_succession() {
     drop(old);
     fs::remove_file(state.join("broker.seed")).unwrap();
     k.e.daemon.restart().await;
-    let (_, offer) = k.e.daemon.cli(&["operator", "succession", "--config", path, "--space", &name], None).await;
+    let (_, offer) =
+        k.e.daemon
+            .cli(
+                &["operator", "succession", "--config", path, "--space", &name],
+                None,
+            )
+            .await;
     let file = env.path("offer.json");
     fs::write(&file, serde_json::to_vec(&offer).unwrap()).unwrap();
-    let ballot = approve(&k.e.daemon, &key, owner.device, &name, file.to_str().unwrap(), &offer).await;
+    let ballot = approve(
+        &k.e.daemon,
+        &key,
+        owner.device,
+        &name,
+        file.to_str().unwrap(),
+        &offer,
+    )
+    .await;
     assert_eq!(k.fake.counts().lookups, 0);
     let vote = env.path("vote.json");
     fs::write(&vote, serde_json::to_vec(&ballot).unwrap()).unwrap();
-    let (_, installed) = k.e.daemon.cli(&["operator", "succession", "--config", path, "--vote", vote.to_str().unwrap()], None).await;
+    let (_, installed) =
+        k.e.daemon
+            .cli(
+                &[
+                    "operator",
+                    "succession",
+                    "--config",
+                    path,
+                    "--vote",
+                    vote.to_str().unwrap(),
+                ],
+                None,
+            )
+            .await;
     assert_eq!(installed["installed"], true, "{installed}");
-    let (_replacement, _, _) = support::Process::broker(&config, &env.path("captures"), None, false).await;
+    let (_replacement, _, _) =
+        support::Process::broker(&config, &env.path("captures"), None, false).await;
     let status = rtk_proto::ResultStatus::Completed;
     let result = k.result(request, status.clone(), br#"{"outcome":1}"#).await;
     k.e.daemon.restart().await;

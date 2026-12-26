@@ -2,19 +2,19 @@
 #![cfg(target_os = "linux")]
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
+#[path = "support/dropbox.rs"]
+mod dropbox;
 #[path = "support/provisioned.rs"]
 mod provisioned;
 mod support;
-#[path = "support/dropbox.rs"]
-mod dropbox;
 
 use common::{Backend, Env};
 #[path = "support/succession.rs"]
 mod succession;
-use succession::{approve,done,group,replacement_config,up};
 use rtk_api::ops;
 use serde_json::{Value, json};
 use std::{fs, time::Duration};
+use succession::{approve, done, group, replacement_config, up};
 use support::{Daemon, Process, completed};
 
 async fn until(what: &str, mut check: impl AsyncFnMut() -> bool) {
@@ -45,30 +45,55 @@ async fn two_people_replace_a_dead_server_and_a_closed_daemon_catches_up() {
     }
 }
 
-async fn notify_preview(person: &Daemon, home: rtk_types::SpaceId, moved: rtk_types::SpaceId, cached: bool) {
-    use rtk_api::dto::{NotifyAddRequest, NotifySpace, DigestChoice, DigestCadence, Platform, PreflightRequest, PreflightAction};
+async fn notify_preview(
+    person: &Daemon,
+    home: rtk_types::SpaceId,
+    moved: rtk_types::SpaceId,
+    cached: bool,
+) {
+    use rtk_api::dto::{
+        DigestCadence, DigestChoice, NotifyAddRequest, NotifySpace, Platform, PreflightAction,
+        PreflightRequest,
+    };
     for pair in [[home, moved], [moved, home]] {
         let notify = NotifyAddRequest {
             platform: Platform::Email,
-            destinations: pair.into_iter().map(|space| NotifySpace {
-                space,
-                space_alias: if space == home { "notebook" } else { "conversation" }.into(),
-            }).collect(),
+            destinations: pair
+                .into_iter()
+                .map(|space| NotifySpace {
+                    space,
+                    space_alias: if space == home {
+                        "notebook"
+                    } else {
+                        "conversation"
+                    }
+                    .into(),
+                })
+                .collect(),
             mentions: true,
             replies: false,
             sender_alias: false,
             choice: DigestChoice::EveryMessage,
             cadence: DigestCadence::Immediate,
-            credential: Some(rtk_types::SecretHandleId::from_bytes([93;16])),
+            credential: Some(rtk_types::SecretHandleId::from_bytes([93; 16])),
             target: "owner@example.test".into(),
         };
-        let preview = completed(person.call::<ops::Preflight>(&PreflightRequest {
-            action: PreflightAction::Notify(notify),
-            cached_only: false,
-        }).await);
+        let preview = completed(
+            person
+                .call::<ops::Preflight>(&PreflightRequest {
+                    action: PreflightAction::Notify(notify),
+                    cached_only: false,
+                })
+                .await,
+        );
         assert_eq!(preview.cached_only, cached);
         for space in pair {
-            assert_eq!(preview.unknown.contains(&format!("notify policy refresh for {space:?}")), cached);
+            assert_eq!(
+                preview
+                    .unknown
+                    .contains(&format!("notify policy refresh for {space:?}")),
+                cached
+            );
         }
     }
 }
@@ -519,7 +544,10 @@ async fn two_of_three_administrators_appoint_and_an_ordinary_member_follows() {
     let url = created["share_url"].as_str().unwrap();
     let link = serde_json::from_value(created["link"].clone()).unwrap();
     let opened = rtk_links::urls::OpenUrl::parse(url).unwrap();
-    let poster = dropbox::holder_trusting(env.ca.cert_der().to_vec(), opened.fragment.origin().as_str());
+    let poster = dropbox::holder_trusting(
+        env.ca.cert_der().to_vec(),
+        opened.fragment.origin().as_str(),
+    );
     done(&a, &["send", "--space", space, "--text", "before loss"]).await;
     for member in [&b, &c, &d] {
         receives(member, "before loss").await;
@@ -611,9 +639,22 @@ async fn two_of_three_administrators_appoint_and_an_ordinary_member_follows() {
     done(&d, &["send", "--space", space, "--text", "moved together"]).await;
     receives(&a, "moved together").await;
     receives(&b, "moved together").await;
-    assert_eq!(dropbox::deposit(&poster, &certificate, url, link, b"delivered after takeover").await, Ok(200));
+    assert_eq!(
+        dropbox::deposit(
+            &poster,
+            &certificate,
+            url,
+            link,
+            b"delivered after takeover"
+        )
+        .await,
+        Ok(200)
+    );
     let received = dropbox::search(&b, group, "takeover").await;
     assert_eq!(received.len(), 1);
     assert_eq!(received[0].kind, rtk_types::Kind::External);
-    assert_eq!(received[0].text.as_deref(), Some("delivered after takeover"));
+    assert_eq!(
+        received[0].text.as_deref(),
+        Some("delivered after takeover")
+    );
 }

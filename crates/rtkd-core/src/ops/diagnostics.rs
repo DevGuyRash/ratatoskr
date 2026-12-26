@@ -146,16 +146,27 @@ async fn preflight(
         let refresh = async {
             for destination in others {
                 let client = runtime.sequencer_for(destination).await?;
-                client.preview_current(destination, deadline.saturating_duration_since(tokio::time::Instant::now()), std::future::ready(())).await.map_err(domain)?;
+                client
+                    .preview_current(
+                        destination,
+                        deadline.saturating_duration_since(tokio::time::Instant::now()),
+                        std::future::ready(()),
+                    )
+                    .await
+                    .map_err(domain)?;
             }
             runtime.sequencer_for(space).await
         };
         match tokio::time::timeout_at(deadline, refresh).await {
-            Ok(Ok(client)) => match client.preview_current(
-                space,
-                deadline.saturating_duration_since(tokio::time::Instant::now()),
-                evaluate_preflight(operation, input.clone(), context),
-            ).await.map_err(domain) {
+            Ok(Ok(client)) => match client
+                .preview_current(
+                    space,
+                    deadline.saturating_duration_since(tokio::time::Instant::now()),
+                    evaluate_preflight(operation, input.clone(), context),
+                )
+                .await
+                .map_err(domain)
+            {
                 Ok(answer) => return answer,
                 Err(error) if offline(&error) => {}
                 Err(error) => return Err(error),

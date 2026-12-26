@@ -1,6 +1,13 @@
 //! Common steps for moving a space through the operator and membership commands (§18.4).
-use crate::{common::Env, provisioned, support::{Daemon, completed}};
-use rtk_api::{dto::{ConfirmRequest, UpResult, UpRequest, CryptoProfile, HistoryPolicy, SpaceCreateRequest}, ops};
+use crate::{
+    common::Env,
+    provisioned,
+    support::{Daemon, completed},
+};
+use rtk_api::{
+    dto::{ConfirmRequest, CryptoProfile, HistoryPolicy, SpaceCreateRequest, UpRequest, UpResult},
+    ops,
+};
 use rtk_types::{Confidentiality, Discoverability};
 use serde_json::Value;
 use std::fs;

@@ -4,16 +4,16 @@
 #[cfg(target_os = "linux")]
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
+#[path = "support/dropbox.rs"]
+mod dropbox;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)] // The fixture of the secret suite; one test here needs part of it.
 #[path = "support/secret.rs"]
 mod secret;
 mod support;
-#[path = "support/dropbox.rs"]
-mod dropbox;
-use dropbox::{creator,deposit,holder_trusting,plain_box,search};
 #[cfg(target_os = "linux")]
 use dropbox::post_to_box;
+use dropbox::{creator, deposit, holder_trusting, plain_box, search};
 
 use rtk_api::{dto::*, ops};
 use rtk_links::{linkbox, urls::OpenUrl};

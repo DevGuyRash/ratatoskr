@@ -438,10 +438,13 @@ async fn succession(
     match info.kind {
         rtk_sdk::SpaceKind::Direct { .. } | rtk_sdk::SpaceKind::Group => {}
         rtk_sdk::SpaceKind::BridgedPair { .. } => {
-            return Err(Error::Explained { outcome: Outcome::CapabilityAbsent, reason: format!(
-                "{} This version cannot move a bridged conversation. The counterpart and any linked person with enrolled devices must agree. The bridge cannot vote. Ask the bridge operator to retain its private delivery records and check any unfinished posts.",
-                info.label_text
-            )});
+            return Err(Error::Explained {
+                outcome: Outcome::CapabilityAbsent,
+                reason: format!(
+                    "{} This version cannot move a bridged conversation. The counterpart and any linked person with enrolled devices must agree. The bridge cannot vote. Ask the bridge operator to retain its private delivery records and check any unfinished posts.",
+                    info.label_text
+                ),
+            });
         }
         _ => {
             return Err(Error::absent(

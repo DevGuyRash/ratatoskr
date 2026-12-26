@@ -468,7 +468,9 @@ async fn ends(env: Env) {
     let end = clock_now(&clock).saturating_add(DurationMs::from_secs(10));
     policy.expires.insert(
         id.principal,
-        ["burn", "space:admin"].map(|name| (rtk_policy::Right::new(name).unwrap(), end)).into(),
+        ["burn", "space:admin"]
+            .map(|name| (rtk_policy::Right::new(name).unwrap(), end))
+            .into(),
     );
     open_or_refusal::<SpaceCreated>(
         &owner
@@ -537,7 +539,10 @@ async fn hold(env: Env) {
         .statement
         .message_ref();
     let mut spec = close_statement();
-    spec.claim = Some((StateChange::RaiseRetentionFloor(DurationMs::from_secs(60)), Generation(0)));
+    spec.claim = Some((
+        StateChange::RaiseRetentionFloor(DurationMs::from_secs(60)),
+        Generation(0),
+    ));
     post(&mut owner, space, 0, &spec, |_| {}).await.unwrap();
     let request = BurnSubmit {
         request: Signed::sign(

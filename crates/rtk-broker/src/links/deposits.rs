@@ -364,16 +364,31 @@ where
                 let a = &q.annotation.statement;
                 let current = signer.key.verifying_key();
                 let sequencer = rtk_retention::integrity::annotation_key(
-                    a.seq, current,
-                    shared.audit.past.iter().filter(|_| shared.appointed == Some(q.space))
+                    a.seq,
+                    current,
+                    shared
+                        .audit
+                        .past
+                        .iter()
+                        .filter(|_| shared.appointed == Some(q.space))
                         .map(|prior| (prior.through, prior.key)),
                 );
                 if sequencer != current {
-                    let row = shared.journals.primary.read_space_from(q.space, a.seq, 1).await?
-                        .pop().filter(|row| row.space == q.space && row.seq == a.seq && row.generation == a.generation)
+                    let row = shared
+                        .journals
+                        .primary
+                        .read_space_from(q.space, a.seq, 1)
+                        .await?
+                        .pop()
+                        .filter(|row| {
+                            row.space == q.space
+                                && row.seq == a.seq
+                                && row.generation == a.generation
+                        })
                         .ok_or_else(BrokerError::not_found)?;
                     let record = crate::wire::LogRecord::decode(&row.ciphertext)?;
-                    if record.digest()? != a.header_digest || record.accepted_at() != a.delivered_at {
+                    if record.digest()? != a.header_digest || record.accepted_at() != a.delivered_at
+                    {
                         return Err(BrokerError::not_found());
                     }
                 }

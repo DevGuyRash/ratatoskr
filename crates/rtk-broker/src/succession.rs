@@ -82,10 +82,22 @@ impl Plan {
 
     /// The plan records a fixed set. A temporary role ending changes that
     /// set even when nobody has published another policy (§12.2, §18.4).
-    pub fn check_administrators(&self, policy: &SpacePolicy, devices: &Devices, at: Timestamp) -> BrokerResult<()> {
+    pub fn check_administrators(
+        &self,
+        policy: &SpacePolicy,
+        devices: &Devices,
+        at: Timestamp,
+    ) -> BrokerResult<()> {
         if let Some(group) = &self.group {
-            let actual = devices.values().map(|(principal, _)| *principal)
-                .filter(|principal| crate::policy::holds(&policy.rights_at(*principal, at), crate::policy::rights::ADMIN))
+            let actual = devices
+                .values()
+                .map(|(principal, _)| *principal)
+                .filter(|principal| {
+                    crate::policy::holds(
+                        &policy.rights_at(*principal, at),
+                        crate::policy::rights::ADMIN,
+                    )
+                })
                 .collect::<BTreeSet<_>>();
             if actual != group.principals {
                 return Err(denied());
@@ -610,9 +622,16 @@ pub(crate) async fn inspect<
     )
     .await?;
     check_devices(journals, &source).await?;
-    source.policy.succession.as_ref().ok_or_else(denied)?.check_administrators(
-        &source.policy, &source.devices, checked_at.max(source.state.last_at.unwrap_or(checked_at)),
-    )?;
+    source
+        .policy
+        .succession
+        .as_ref()
+        .ok_or_else(denied)?
+        .check_administrators(
+            &source.policy,
+            &source.devices,
+            checked_at.max(source.state.last_at.unwrap_or(checked_at)),
+        )?;
     let past = files(journals, space).await?;
     check_files(journals, space, &source, &past, audit, blobs).await?;
     let mut generations = BTreeMap::new();
@@ -861,7 +880,11 @@ where
         rtk_env::failpoint!("succession.after_primary").map_err(|_| fenced())?;
     }
     if resuming {
-        plan.check_administrators(&source.policy, &source.devices, history.decided_at.ok_or_else(fenced)?)?;
+        plan.check_administrators(
+            &source.policy,
+            &source.devices,
+            history.decided_at.ok_or_else(fenced)?,
+        )?;
         journals
             .primary
             .confirm_transfer(space, lease, encode(decision)?)
@@ -1004,7 +1027,10 @@ pub(crate) async fn proof<
     }
     let keys = shared.keys.clone();
     let statement = appointment.statement.clone();
-    let at = files(&shared.journals, space).await?.decided_at.ok_or_else(fenced)?;
+    let at = files(&shared.journals, space)
+        .await?
+        .decided_at
+        .ok_or_else(fenced)?;
     let signed = shared
         .journals
         .compute()

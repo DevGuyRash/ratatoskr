@@ -1638,7 +1638,11 @@ where
             {
                 return Some(Vec::new());
             }
-            if self.inner.told.lock().unwrap()
+            if self
+                .inner
+                .told
+                .lock()
+                .unwrap()
                 .get_mut(&read.space)
                 .is_some_and(|t| std::mem::take(&mut t.omit_next_read))
             {

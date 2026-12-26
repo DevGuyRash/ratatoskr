@@ -423,20 +423,30 @@ fn send(ctx: &mut Ctx<'_>, id: [u8; 32], taking: &Taking) -> Result<Option<crate
 /// A repeated acceptance returns the *original* link receipt. Redemption
 /// can precede sequencing across a transfer. Unlike the annotation, this
 /// receipt has no position. Require the named issuer, its time and link.
-fn check_redemption(ctx: &Ctx<'_>, space: SpaceId, link: LinkId, signed: &deposits::SignedReceipt) -> Result<()> {
+fn check_redemption(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    link: LinkId,
+    signed: &deposits::SignedReceipt,
+) -> Result<()> {
     use rtk_proto::{BrokerId, Issuer, ReceiptKind, ReceiptSubject};
     let issuer = signed.statement.issuer();
     let mut key = crate::sequencer::key(ctx, space)?;
     if issuer != Issuer::Broker(BrokerId::from_key(&key)) {
         let history = crate::succession::moves(ctx.tx, space)?;
-        key = history.iter().find(|term| {
-            issuer == Issuer::Broker(BrokerId::from_key(&term.previous))
-                && signed.statement.observed_at() <= term.installed.statement.1
-        }).ok_or(Outcome::TargetMismatch)?.previous;
+        key = history
+            .iter()
+            .find(|term| {
+                issuer == Issuer::Broker(BrokerId::from_key(&term.previous))
+                    && signed.statement.observed_at() <= term.installed.statement.1
+            })
+            .ok_or(Outcome::TargetMismatch)?
+            .previous;
     }
     let receipt = signed.verify(&key)?;
-    if receipt.kind() != ReceiptKind::LinkRedeemed ||
-        !matches!(receipt.subject(), ReceiptSubject::Link { link: found, .. } if *found == link) {
+    if receipt.kind() != ReceiptKind::LinkRedeemed
+        || !matches!(receipt.subject(), ReceiptSubject::Link { link: found, .. } if *found == link)
+    {
         return Err(Outcome::TargetMismatch.into());
     }
     Ok(())
@@ -471,7 +481,8 @@ impl BrokerClient {
                     .filter(|(_, saved)| saved.committed && saved.ended.is_none())
                     .map(|(_, saved)| saved.draft)
                     .filter(|d| {
-                        route.serves(d.space) && d.verb == LinkVerb::Post
+                        route.serves(d.space)
+                            && d.verb == LinkVerb::Post
                             && d.receiver.as_ref().is_some_and(|r| r.secret == secret)
                             && d.expiry.saturating_add(DurationMs::from_days(1)) > ctx.now
                     })

@@ -102,9 +102,12 @@ fn check(
     {
         return Err(Outcome::NotAdmitted.into());
     }
-    policy.succession.as_ref().ok_or(Outcome::PolicyDenied)?.check_administrators(
-        &policy, &devices, decided_at.unwrap_or(ctx.now),
-    ).map_err(refused)?;
+    policy
+        .succession
+        .as_ref()
+        .ok_or(Outcome::PolicyDenied)?
+        .check_administrators(&policy, &devices, decided_at.unwrap_or(ctx.now))
+        .map_err(refused)?;
     let statement = proposal.statement(&policy, &devices).map_err(refused)?;
     if record.cursor != statement.anchor.seq {
         return Err(Outcome::Fenced.into());

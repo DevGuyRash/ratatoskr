@@ -681,7 +681,7 @@ where
                 &leases,
                 &keys,
                 Some(decision),
-            &SystemClock,
+                &SystemClock,
                 &mut audit,
                 &blobs,
             )
