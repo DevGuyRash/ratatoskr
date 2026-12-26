@@ -271,7 +271,8 @@ async fn a_secret_crosses_only_as_the_fixed_placeholder_and_a_locator() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn burning_a_mirrored_message_requests_deletion_with_the_platforms_own_post_id() {
     let _serial = SERIAL.lock().await;
-    let s = Scenario::new().await;
+    let clock = OffsetClock::default();
+    let s = Scenario::with_clock(Arc::new(clock.clone())).await;
     let registration = s.adopted().await;
     s.opts_in(&s.alice, &s.a).await;
     let message = s.says(&s.alice, &s.a, "short-lived thought").await;
@@ -282,6 +283,11 @@ async fn burning_a_mirrored_message_requests_deletion_with_the_platforms_own_pos
         s.member.endpoint.message_facts(message).await.is_err()
     })
     .await;
+    rtk_env::failpoints::set("executor.pb4", rtk_env::failpoints::Action::Error);
+    let interrupted = s.bridge.mirror_pass(&registration).await;
+    rtk_env::failpoints::remove("executor.pb4");
+    assert!(interrupted.unwrap().deferred.is_some());
+    s.pass_time(&clock, DurationMs::from_mins(61)).await;
     let report = s.bridge.mirror_pass(&registration).await.unwrap();
     assert_eq!(report.deletions.len(), 1, "{report:?}");
     assert_eq!(report.deletions[0].0, message);
@@ -306,6 +312,7 @@ async fn burning_a_mirrored_message_requests_deletion_with_the_platforms_own_pos
         rtk_bridges::principal::burned_copy(&s.alice.endpoint, s.member.principal, s.id, message)
             .await
             .unwrap()
+            .filter(|(_, state, _)| *state == CopyState::Requested)
     })
     .await;
     assert_eq!((told.1, told.2), (CopyState::Requested, CopyFiles::None));
@@ -1405,7 +1412,8 @@ async fn an_interrupted_post_never_carries_a_timed_file() {
 async fn an_interrupted_mirror_notice_retries_only_the_notice() {
     use rtk_bridges::dialogue::{Dialogue, read_all};
     let _serial = SERIAL.lock().await;
-    let s = Scenario::new().await;
+    let clock = OffsetClock::default();
+    let s = Scenario::with_clock(Arc::new(clock.clone())).await;
     let registration = s.adopted().await;
     s.bob_opts_in().await;
     let first = s.says(&s.bob, &s.b, "accepted once").await;
@@ -1423,6 +1431,11 @@ async fn an_interrupted_mirror_notice_retries_only_the_notice() {
         assert_eq!(s.texts(), ["accepted once"]);
         assert_eq!(carried(&s, "accepted once").await, 1);
         assert_eq!(s.store.mirror_waits().await.unwrap().len(), 1);
+        if boundary == "bridge.mirror.retiring_flight" {
+            // The platform already took it. Let the grant, carrier request and
+            // author projection expire before the worker starts again.
+            s.pass_time(&clock, DurationMs::from_mins(61)).await;
+        }
     }
     let reopened = Registration::open(s.store.clone(), s.id).await.unwrap();
     let recovered = s.bridge.mirror_pass(&reopened).await.unwrap();
@@ -1432,6 +1445,7 @@ async fn an_interrupted_mirror_notice_retries_only_the_notice() {
     );
     assert!(s.store.mirror_waits().await.unwrap().is_empty());
     // Wait for a later notice from the same sender before counting the earlier one.
+    s.bob_opts_in().await;
     let next = s.says(&s.bob, &s.b, "next post").await;
     assert_eq!(s.bridge.mirror_pass(&reopened).await.unwrap().posted, 1);
     let notices = async || {

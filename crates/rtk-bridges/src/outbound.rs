@@ -335,6 +335,22 @@ impl Delivery {
         carrier: SpaceId,
         request: RequestId,
     ) -> Result<Self> {
+        let args = runner
+            .outbound_arguments(carrier, request)
+            .await
+            .map_err(mapped)?;
+        let delivery = Self::decode_plan(registration, carrier, &args)?;
+        delivery
+            .check_notice_origin(registration, runner, request)
+            .await?;
+        Ok(delivery)
+    }
+
+    pub(crate) fn decode_plan(
+        registration: &Registration,
+        carrier: SpaceId,
+        args: &[u8],
+    ) -> Result<Self> {
         #[derive(Serialize, Deserialize)]
         struct Stored {
             registration: rtk_types::RegistrationId,
@@ -344,11 +360,7 @@ impl Delivery {
             content_allowed: bool,
             body: Body,
         }
-        let args = runner
-            .outbound_arguments(carrier, request)
-            .await
-            .map_err(mapped)?;
-        let (event, payload) = rtk_sdk::OutboundEvent::decode_arguments(&args).map_err(mapped)?;
+        let (event, payload) = rtk_sdk::OutboundEvent::decode_arguments(args).map_err(mapped)?;
         let stored: Stored = rtk_codec::from_slice(&payload).map_err(malformed)?;
 
         let delivery = Self {
@@ -370,9 +382,6 @@ impl Delivery {
         {
             return Err(Outcome::TargetMismatch.into());
         }
-        delivery
-            .check_notice_origin(registration, runner, request)
-            .await?;
         delivery.disclosure_path(&registration.config.mode)?;
         Ok(delivery)
     }
@@ -447,16 +456,53 @@ impl Delivery {
     /// The message reference inside the SDK's outbound identity: the message itself, or a
     /// digest-derived reference in the carrier space, which must contain the identity's space.
     fn identity(&self) -> MessageRef {
-        match self.carrier {
-            None => self.message,
-            Some(carrier) => MessageRef {
+        Self::carried_identity(self.message, self.request_space())
+    }
+
+    fn carried_identity(message: MessageRef, carrier: SpaceId) -> MessageRef {
+        if message.space == carrier {
+            message
+        } else {
+            MessageRef {
                 space: carrier,
                 seq: rtk_types::Seq(0),
                 header_digest: rtk_types::HeaderDigest::from_bytes(rtk_crypto::sha256(
-                    &rtk_codec::to_vec(&("rtk-bridges.carried", self.message)).unwrap_or_default(),
+                    &rtk_codec::to_vec(&("rtk-bridges.carried", message)).unwrap_or_default(),
                 )),
-            },
+            }
         }
+    }
+
+    /// Check the exact registration, generation and source before retiring a
+    /// flight. Only an unsettled request needs permission to execute again.
+    pub(crate) async fn settled(
+        registration: &Registration,
+        runner: &EffectRunner,
+        client: &BrokerClient,
+        carrier: SpaceId,
+        request: RequestId,
+        source: MessageRef,
+    ) -> Result<Option<rtk_sdk::EffectStanding>> {
+        let config = registration.config();
+        if source.space != config.space {
+            return Err(Outcome::TargetMismatch.into());
+        }
+        let event = rtk_sdk::OutboundEvent {
+            registration: config.id,
+            generation: config.generation,
+            message: Self::carried_identity(source, carrier),
+        };
+        let settled = runner
+            .settled_outbound(client, event, request)
+            .await
+            .map_err(mapped)?;
+        if settled.is_some() && matches!(config.mode, Mode::Notify { .. }) {
+            runner
+                .require_local_request(carrier, request, config.registrant, config.device)
+                .await
+                .map_err(mapped)?;
+        }
+        Ok(settled)
     }
     /// Native authenticated grammar, after the endpoint has filtered the disclosure.
     #[cfg(feature = "custodian-http")]

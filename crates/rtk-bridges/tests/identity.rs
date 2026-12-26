@@ -724,3 +724,38 @@ async fn linking_and_confirming_keep_working_after_more_than_a_page_of_dialogue_
     .unwrap();
     assert_eq!(confirmed.operation().name, "deploy");
 }
+
+#[test]
+fn a_direct_post_is_remembered_after_its_grant_expires() {
+    world::on_large_stack(direct_post_recovery);
+}
+
+async fn direct_post_recovery() {
+    let _serial = SERIAL.lock().await;
+    let clock = OffsetClock::default();
+    let s = Scenario::with_clock(Arc::new(clock.clone())).await;
+    let registration = s.adopted().await;
+    let asked = principal::request_link(&s.bob.endpoint, &s.b, s.space, s.id, account())
+        .await
+        .unwrap();
+    until(&s.member.endpoint, || async {
+        s.member.endpoint.message_facts(asked).await.ok()
+    })
+    .await;
+    rtk_env::failpoints::set("bridge.direct.accepted", rtk_env::failpoints::Action::Error);
+    let stopped = s.bridge.serve_dialogue(&registration).await;
+    rtk_env::failpoints::remove("bridge.direct.accepted");
+    assert_eq!(stopped.unwrap().deferred, Some(Outcome::JournalUnavailable));
+    assert_eq!(s.fake.count(), 1);
+    s.pass_time(&clock, DurationMs::from_mins(31)).await;
+    let resumed = s.bridge.serve_dialogue(&registration).await.unwrap();
+    assert!(resumed.refused.is_empty());
+    assert!(resumed.deferred.is_none());
+    until(&s.bob.endpoint, || async {
+        principal::challenge(&s.bob.endpoint, s.space, s.member.principal, asked)
+            .await
+            .unwrap()
+    })
+    .await;
+    assert_eq!(s.fake.count(), 1);
+}
