@@ -506,7 +506,7 @@ Open:
 
 ## macOS system install
 
-[The guide](../crates/rtkd-core/README.md#macos-system-install) says what it keeps from your agents and what still reaches the keys. On GitHub’s Mac, `system_install_macos` stopped after the test administrator could restart the custodian and become root without a password. The trial did not reach upgrade or removal.
+The first GitHub runner allowed every administrator to use sudo without a password. The workflow now reserves that exception for the job account. [The installation guide](../crates/rtkd-core/README.md#macos-system-install) explains the assumptions. A complete run with System Integrity Protection enabled remains outstanding.
 
 Open:
 

@@ -61,7 +61,7 @@ A build ran through the first steps on Windows: two agents, messages in both dir
 
 ### System installation trials
 
-**Neither system installation passed its full test.** Both reported SC-3 without a conformance record and SC-2 with a test record. On [macOS 15 ARM64](../crates/rtkd-core/README.md#macos-system-install), the test administrator could restart the custodian and become root without entering a password. On [Windows](../crates/rtkd-core/README.md#windows-system-install), `rtk secret put` failed with an I/O error. Neither trial reached the upgrade and removal checks.
+**Neither system installation passed its full test.** Both reported SC-3 without a conformance record and SC-2 with a test record. The first [macOS 15 ARM64](../crates/rtkd-core/README.md#macos-system-install) runner granted passwordless sudo to all administrators. The workflow now reserves that exception for the job account. Results with System Integrity Protection disabled cannot establish behavior on a Mac with it enabled. On [Windows](../crates/rtkd-core/README.md#windows-system-install), `rtk secret put` failed with an I/O error. Neither initial trial reached upgrade or removal.
 
 ### What was only shown against stand-ins
 
