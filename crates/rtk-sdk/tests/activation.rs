@@ -959,3 +959,72 @@ async fn a_late_receipt_does_not_replace_a_newer_attempt() {
     assert_eq!(times, [last]);
     t.close().await;
 }
+
+/// The broker grants the same addressed request that wakes a live subscriber.
+/// A file keeps the signed grant for validation but never starts a run (§5.1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn current_bundle_request_is_readable_without_waking_even_after_restart_and_replay() {
+    let mut t = Pair::new(9640).await;
+    common::stopped(&t.b).await;
+    let (request, message) = t.asks().await;
+    let bytes = t
+        .alice
+        .endpoint
+        .export_bundle_with_options(
+            t.space,
+            rtk_types::Seq(message.seq.0 - 1),
+            rtk_proto::MAX_BUNDLE_LEN,
+            1,
+            false,
+        )
+        .await
+        .unwrap()
+        .remove(0);
+    let signed = rtk_proto::UnverifiedBundle::decode(&bytes)
+        .unwrap()
+        .verify(&t.alice.endpoint.device_key())
+        .unwrap();
+    let [rtk_proto::BundleItem::Sequenced(delivery)] = signed.items() else {
+        panic!("expected one request")
+    };
+    assert!(
+        delivery
+            .header
+            .statement
+            .wake_targets
+            .contains(&t.bob.principal)
+    );
+    assert_eq!(
+        delivery.annotation.statement.wake_granted,
+        WakeLevel::Normal
+    );
+    let report = t.bob.endpoint.import_bundle(bytes.clone()).await.unwrap();
+    assert_eq!(report.freshness, None);
+    assert_eq!(report.items[0].outcome, None);
+    let readable_without_wake = async |t: &Pair| {
+        let bob = &t.bob.endpoint;
+        assert!(bob.prepare_activation(16).await.unwrap().is_none());
+        assert!(bob.take_wakes(16).await.unwrap().is_empty());
+        assert!(bob.next_dispatch().await.unwrap().is_none());
+        assert_eq!(t.state(message).await, InboxState::InboxOnly);
+        assert!(
+            bob.open_requests(16)
+                .await
+                .unwrap()
+                .iter()
+                .any(|entry| entry.request == request)
+        );
+        assert!(bob.body(message).await.is_ok());
+    };
+    readable_without_wake(&t).await;
+    t.bob.reopen(&t.pki).await;
+    readable_without_wake(&t).await;
+    let replay = t.bob.endpoint.import_bundle(bytes).await.unwrap();
+    assert_eq!(replay.items, report.items);
+    readable_without_wake(&t).await;
+    assert_eq!(
+        t.bob.endpoint.dispatch(message).await.unwrap().level,
+        WakeLevel::None
+    );
+    t.close().await;
+}

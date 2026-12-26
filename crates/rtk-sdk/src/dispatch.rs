@@ -71,6 +71,9 @@ pub struct InboxEntry {
     pub mentioned: bool,
     /// A verified reply to this principal's message (§6.7).
     pub replied_to: bool,
+    /// Bundle transport cannot wake, including after a hold or an explicit read (§5.1).
+    #[serde(default)]
+    pub bundled: bool,
 }
 
 /// A message cleared for injection: the typestate value, framed with its provenance. Text is
@@ -120,7 +123,9 @@ fn index_entry(tx: &Tx<'_>, entry: &InboxEntry, priority: bool) -> Result<()> {
     let key = seq_key(entry.message.space, entry.message.seq);
     // A grant orders candidates only. The dispatch gates still decide the actual level.
     for (index, selected) in [(PRIORITY, priority), (kind::INBOX_PENDING, !priority)] {
-        if selected && entry.state == InboxState::Pending {
+        // A retry or a released view claim can put a readable entry back in
+        // Pending. Only live delivery can put it in the automatic queue.
+        if selected && !entry.bundled && entry.state == InboxState::Pending {
             tx.put(index, &key, &())?;
         } else {
             tx.delete(index, &key)?;
@@ -251,8 +256,9 @@ pub(crate) fn enqueue(
     record: &SpaceRecord,
     validated: &ValidatedMessage,
     sender: PrincipalId,
-    history_only: bool,
+    bundle_state: Option<InboxState>,
 ) -> Result<()> {
+    let history_only = bundle_state == Some(InboxState::HistoryOnly);
     let header = validated.header().statement.clone();
     if applied_only(&header.kind) && !announced(&validated.body().payload)
         || crate::reshare::announces(validated.body())?
@@ -293,7 +299,10 @@ pub(crate) fn enqueue(
         }
         _ => false,
     };
-    let state = if never_wakes(&header.kind) {
+    let bundled = bundle_state.is_some();
+    let state = if let Some(state) = bundle_state {
+        state
+    } else if never_wakes(&header.kind) {
         InboxState::InboxOnly
     } else {
         InboxState::Pending
@@ -325,7 +334,9 @@ pub(crate) fn enqueue(
     }
     if !history_only {
         crate::activation::mark_unread(ctx.tx, message)?;
-        crate::activation::arrived(ctx, &header, &validated.annotation().statement)?;
+        if !bundled {
+            crate::activation::arrived(ctx, &header, &validated.annotation().statement)?;
+        }
     }
     index_entry(
         ctx.tx,
@@ -337,6 +348,7 @@ pub(crate) fn enqueue(
             state,
             mentioned,
             replied_to,
+            bundled,
         },
         validated.annotation().statement.wake_granted >= WakeLevel::Urgent,
     )
@@ -843,6 +855,9 @@ fn gate(
     part: u64,
     tier: Option<rtk_types::WakeTier>,
 ) -> Result<Gate> {
+    if entry.bundled && !explicit {
+        return Ok(Gate::Settled(InboxState::InboxOnly));
+    }
     if !explicit {
         if !crate::handling::dispatch_ready(ctx, entry.message)? {
             return Ok(Gate::Settled(InboxState::Pending));
@@ -965,7 +980,11 @@ fn gate(
         Payload::Interrupt(payload) => Some(payload),
         _ => None,
     };
-    let mut local_ceiling = crate::quiet_hours::ceiling(ctx)?;
+    let mut local_ceiling = if entry.bundled {
+        WakeLevel::None
+    } else {
+        crate::quiet_hours::ceiling(ctx)?
+    };
     // Reopening a settled copy under a looser policy must not start a new interrupt.
     if interrupt.is_none()
         || !matches!(

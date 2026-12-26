@@ -1085,6 +1085,9 @@ pub(crate) enum Sequenced {
     Delivery {
         deliver: Box<Deliver>,
         freshness: Option<Outcome>,
+        // A current bundle and the network both have no freshness refusal.
+        #[serde(default)]
+        bundled: bool,
     },
     /// The acceptance of an outbox entry.
     Accepted {
@@ -1433,6 +1436,7 @@ fn burned_ahead(
             mls: Vec::new(),
         }),
         freshness: None,
+        bundled: false,
     })))
 }
 
@@ -1664,7 +1668,11 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
     let message = statement.message_ref();
     match item {
         Sequenced::BrokerNotice(notice) => crate::native_broker::apply_notice(ctx, *notice)?,
-        Sequenced::Delivery { deliver, freshness } => {
+        Sequenced::Delivery {
+            deliver,
+            freshness,
+            bundled,
+        } => {
             let annotation = deliver.annotation.clone();
             let header = deliver.header.clone();
             let mls = deliver.mls.clone();
@@ -1680,20 +1688,21 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                 })
                 .transpose()?
                 .flatten();
-            let history_only = freshness == Some(Outcome::BundleStale);
+            // Keep the signed grant as evidence. It never schedules work from a file,
+            // even when this delivery waited behind a gap across a restart (§5.1).
+            let bundle_state = crate::InboxState::bundle_hold(freshness.as_ref())
+                .or_else(|| bundled.then_some(crate::InboxState::InboxOnly));
+            let live = bundle_state.is_none();
             ctx.tx.raw().execute_batch("SAVEPOINT rtk_item")?;
             ctx.unjudged.set(false);
-            let processed = process_delivery(ctx, *deliver, history_only);
+            let processed = process_delivery(ctx, *deliver, bundle_state);
             let retired_progress =
-                !history_only && matches!(&processed, Ok(Processed::RetiredProgress(_)));
+                live && matches!(&processed, Ok(Processed::RetiredProgress(_)));
             let report = match processed {
                 Ok(Processed::Done(report) | Processed::RetiredProgress(report)) => {
                     ctx.tx.raw().execute_batch("RELEASE rtk_item")?;
                     // The delivery's MLS state, history and cursor commit together or not at all.
                     rtk_env::failpoint!("endpoint.apply_delivery")?;
-                    if report.denial.is_none() {
-                        hold_as(ctx, message, freshness.as_ref())?;
-                    }
                     report
                 }
                 Ok(Processed::Wait) => {
@@ -1734,7 +1743,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             }
             queue_report(ctx, &report)?;
             reports.push(report);
-            if !history_only {
+            if live {
                 crate::activation::granted(ctx.tx, &statement)?;
             }
             follow_chain(ctx, &annotation, &header, before)?;
@@ -1852,21 +1861,14 @@ impl crate::dispatch::InboxState {
     }
 }
 
-fn hold_as(ctx: &Ctx<'_>, message: MessageRef, freshness: Option<&Outcome>) -> Result<()> {
-    let Some(state) = crate::dispatch::InboxState::bundle_hold(freshness) else {
-        return Ok(());
-    };
-    if let Some(mut entry) = crate::dispatch::inbox_entry(ctx.tx, message)? {
-        entry.state = state;
-        crate::dispatch::store_entry(ctx.tx, &entry)?;
-    }
-    Ok(())
-}
-
 /// Process the next delivery: check that the annotation names this header, fence an older
 /// sequencer generation, and route it as this device's own message, a header-only item, a
 /// commit, or an application message through steps 1–5.
-fn process_delivery(ctx: &mut Ctx<'_>, deliver: Deliver, history_only: bool) -> Result<Processed> {
+fn process_delivery(
+    ctx: &mut Ctx<'_>,
+    deliver: Deliver,
+    bundle_state: Option<crate::InboxState>,
+) -> Result<Processed> {
     if crate::recovery_evidence::require_ready(ctx).is_err() {
         return Ok(Processed::Wait);
     }
@@ -1905,7 +1907,7 @@ fn process_delivery(ctx: &mut Ctx<'_>, deliver: Deliver, history_only: bool) -> 
     if deliver.mls.is_empty() {
         return header_only(ctx, &record, &annotation, &header);
     }
-    foreign_delivery(ctx, &record, deliver, history_only)
+    foreign_delivery(ctx, &record, deliver, bundle_state)
 }
 
 /// An item delivered as its header alone (§6.3, §8.5): a message not addressed to this
@@ -2390,8 +2392,9 @@ fn foreign_delivery(
     ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
     deliver: Deliver,
-    history_only: bool,
+    bundle_state: Option<crate::InboxState>,
 ) -> Result<Processed> {
+    let history_only = bundle_state == Some(crate::InboxState::HistoryOnly);
     let annotation = deliver.annotation.clone();
     let header = deliver.header.clone();
     let message = annotation.statement.message_ref();
@@ -2725,7 +2728,7 @@ fn foreign_delivery(
     ctx.tx.raw().execute_batch("RELEASE received_apply")?;
     ctx.unjudged.set(false);
     receipts.push(device_receipt(ctx, ReceiptKind::Validated, message)?);
-    crate::dispatch::enqueue(ctx, record, &validated, sender.principal, history_only)?;
+    crate::dispatch::enqueue(ctx, record, &validated, sender.principal, bundle_state)?;
     Ok(Processed::Done(DeliveryReport {
         message,
         receipts,
@@ -3086,6 +3089,7 @@ impl Endpoint {
                     Sequenced::Delivery {
                         deliver: Box::new(deliver),
                         freshness: None,
+                        bundled: false,
                     },
                 )? {
                     Taken::Applied(reports) => reports,
