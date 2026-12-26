@@ -3167,7 +3167,24 @@ fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<LocatorResolution> {
         LocatorKind::Space => return Err(SdkError::Outcome(Outcome::TargetMismatch)),
         _ => {}
     }
-    let held = receive::message(ctx.tx, target.space, target.seq)?.ok_or_else(not_visible)?;
+    let Some(held) = receive::message(ctx.tx, target.space, target.seq)? else {
+        if target.kind == LocatorKind::Thread
+            && let Some(thread) = crate::derivation::shared_thread(
+                ctx,
+                MessageRef {
+                    space: target.space,
+                    seq: target.seq,
+                    header_digest: target.header_digest,
+                },
+            )?
+        {
+            return Ok(LocatorResolution::Thread {
+                space: target.space,
+                thread,
+            });
+        }
+        return Err(not_visible());
+    };
     // Header possession is not receipt of the target (§6.12). A burned body retains its
     // authenticated sender certificate; metadata-only burn notices never acquire one.
     if !(held.has_content()

@@ -9,7 +9,9 @@ use rtk_proto::{
     TextPayload,
 };
 use rtk_sdk::{BrokerClient, Compose, SpaceKind};
-use rtk_types::{DurationMs, MessageRef, PrincipalId, RequestId, RetentionClass, SpaceId};
+use rtk_types::{
+    DurationMs, HasOutcome, MessageRef, Outcome, PrincipalId, RequestId, RetentionClass, SpaceId,
+};
 use std::time::Duration;
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -330,8 +332,96 @@ async fn a_shared_title_brings_the_threads_retention() {
         title.as_deref() == Some("brief")
     })
     .await;
+    let target = rtk_sdk::LocatorResolution::Thread { space, thread };
+    for maker in [&author.endpoint, &newcomer.endpoint] {
+        let link = maker.create_thread_locator(space, thread).await.unwrap();
+        assert_eq!(
+            author.endpoint.resolve_locator(link.clone()).await.unwrap(),
+            target
+        );
+        assert_eq!(
+            newcomer.endpoint.resolve_locator(link).await.unwrap(),
+            target
+        );
+    }
+    let next = Member::enroll(&pki, 16023, PrincipalKind::Human).await;
+    introduce(&author, &next).await;
+    introduce(&newcomer, &next).await;
+    let next_client = BrokerClient::start(next.endpoint.clone(), broker.connector());
+    next_client.connected(WAIT).await.unwrap();
+    join(&pki, &author, &a, &next, space).await;
+    common::eventually(&newcomer.endpoint, || async {
+        newcomer
+            .endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .members
+            .contains(&next.principal)
+    })
+    .await;
+    common::confirm_growth(&newcomer, space).await;
+    common::confirm_growth(&author, space).await;
+    let link = author
+        .endpoint
+        .create_thread_locator(space, thread)
+        .await
+        .unwrap();
+    assert_eq!(
+        next.endpoint
+            .resolve_locator(link.clone())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotVisible
+    );
+    let copy = newcomer
+        .endpoint
+        .thread_announcement(space, thread)
+        .await
+        .unwrap();
+    let forwarded = newcomer
+        .endpoint
+        .reshare(
+            vec![copy],
+            [next.principal].into(),
+            RequestId::from_bytes([4; 16]),
+            [4; 32],
+        )
+        .await
+        .unwrap()[0];
+    n.wait_accepted(forwarded, WAIT).await.unwrap();
+    received(
+        &next,
+        space,
+        newcomer.endpoint.sent_ref(forwarded).await.unwrap(),
+    )
+    .await;
+    assert_eq!(
+        next.endpoint
+            .thread_title(space, thread)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("brief")
+    );
+    let artifact = rtk_sdk::parse_locator(&link).unwrap();
+    assert_eq!(
+        next.endpoint
+            .resolve_locator_artifact(artifact)
+            .await
+            .unwrap(),
+        target
+    );
+    let link = next
+        .endpoint
+        .create_thread_locator(space, thread)
+        .await
+        .unwrap();
+    assert_eq!(author.endpoint.resolve_locator(link).await.unwrap(), target);
+
     let mut wrote = Vec::new();
-    for (member, client) in [(&author, &a), (&newcomer, &n)] {
+    for (member, client) in [(&author, &a), (&newcomer, &n), (&next, &next_client)] {
         let message = send(member, client, Compose::new(space, thread, text("note"))).await;
         let log = broker.log(space).await;
         let item = log
@@ -341,6 +431,51 @@ async fn a_shared_title_brings_the_threads_retention() {
     }
     assert_eq!(wrote[0].ceiling(), kept.ceiling());
     assert_eq!(wrote[1], wrote[0]);
+    assert_eq!(wrote[2], wrote[0]);
+
+    let denied = author
+        .endpoint
+        .publish_derivative_consent(space, rtk_proto::DerivativeValue::Deny)
+        .await
+        .unwrap();
+    a.wait_accepted(denied, WAIT).await.unwrap();
+    received(
+        &newcomer,
+        space,
+        author.endpoint.sent_ref(denied).await.unwrap(),
+    )
+    .await;
+    let result = newcomer
+        .endpoint
+        .reshare(
+            vec![copy],
+            [next.principal].into(),
+            RequestId::from_bytes([5; 16]),
+            [5; 32],
+        )
+        .await;
+    assert_eq!(
+        result.unwrap_err().outcome(),
+        Outcome::DeclinedByRecipientPolicy
+    );
+    let link = author
+        .endpoint
+        .create_thread_locator(space, thread)
+        .await
+        .unwrap();
+    newcomer.endpoint.burn_local(copy).await.unwrap();
+    assert_eq!(
+        newcomer
+            .endpoint
+            .resolve_locator(link)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotVisible
+    );
+    next_client.close().await;
+    n.close().await;
+    a.close().await;
 }
 
 async fn shared_space(pki: &common::Pki, creator: &Member) -> SpaceId {
