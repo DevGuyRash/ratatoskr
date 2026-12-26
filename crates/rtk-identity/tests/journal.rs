@@ -3647,3 +3647,48 @@ fn a_code_that_a_contested_device_let_others_put_in_force_ends_with_it() {
     assert!(set.device(c.phone).unwrap().is_active());
     assert_eq!(set.recovery_key(), Some(c.codes[1].verifying_key()));
 }
+
+/// §4.6, §4.11: a settlement that stands before the recovery waits for a code that comes in force only
+/// after it. The phone goes there, so it was still there when the recovery was announced and may object
+/// to it: for whoever counts devices, and for whoever asks who holds the controllers.
+#[test]
+fn a_device_that_a_waiting_settlement_removes_later_may_object_before() {
+    let c = Contested::new(true);
+    let last = SigningKey::generate(&mut SeededRng::from_u64(4641), KeyClass::RecoverySigner);
+    let mut settlement = c.settlement(&c.p.device, &c.codes[1]);
+    let rotation = RecoveryKeyRotation {
+        new_key: last.verifying_key(),
+        old_key: Some(c.codes[1].verifying_key()),
+        ..settlement.rotation.statement
+    };
+    settlement.device_signature = (c.p.device)
+        .sign(DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation)
+        .unwrap();
+    settlement.rotation = Signed::sign(rotation, &c.codes[1]).unwrap();
+    let (rotation, device_signature) =
+        next_code(&c.p, &c.codes[0], &c.codes[1], &c.p.device, 11 * HOUR);
+    let changed = DeviceSetChange::RecoveryRotated {
+        rotation,
+        device_signature,
+        signer: c.p.device.verifying_key(),
+    };
+    let changed = IdentityEvent::Record(IdentityRecord::DeviceSet(changed));
+    let mut entries = c.entries.clone();
+    let recovered = entries.iter().position(|(_, event)| {
+        matches!(
+            event,
+            IdentityEvent::Record(IdentityRecord::Recovery { .. })
+        )
+    });
+    let recovered = recovered.unwrap();
+    entries.insert(entries.len() - 1, (11 * HOUR, changed));
+    let settlement = IdentityRecord::Settlement(Box::new(settlement));
+    let before = (entries[recovered].0, IdentityEvent::Record(settlement));
+    entries.insert(recovered, before);
+    let (devices, contested) = followed(&c.p, &c.p.devices, &c.set, &entries);
+    assert!(!devices.device(c.phone).unwrap().is_active());
+    assert_eq!(devices.recovery_key(), Some(last.verifying_key()));
+    assert!(contested);
+    let state = c.p.replay_with(&devices, &c.set, &entries, &[], 31 * HOUR);
+    assert!(state.contested_recovery().is_some());
+}

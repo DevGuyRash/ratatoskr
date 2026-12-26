@@ -93,8 +93,9 @@ impl<'a> JournalIndex<'a> {
         // Since where each device is there, and has the key it has.
         let mut came: HashMap<DeviceId, u64> = HashMap::new();
         let mut keyed: HashMap<DeviceId, u64> = HashMap::new();
-        // The code in force, since when, and the one before each.
-        let (mut code, mut coded) = (device_set.first_code(), 0);
+        // The code in force, since when each was, and the one before each.
+        let mut code = device_set.first_code();
+        let mut coded: HashMap<VerifyingKey, u64> = HashMap::new();
         let mut before: HashMap<VerifyingKey, VerifyingKey> = HashMap::new();
         for entry in device_set.entries() {
             let signer = match entry.admitted_by {
@@ -109,18 +110,28 @@ impl<'a> JournalIndex<'a> {
                 let next = recovery.statement.new_key;
                 before.extend(code.replace(next).map(|code| (next, code)));
             }
-            // Whether a settlement brings this. Somebody may have put one together that does not check.
-            let settles = |index: &usize| match &self.entries[*index].event {
+            // The code with which the entry at `index` settled, if that is a settlement. Somebody may
+            // have put one together that does not check.
+            let settled = |index: usize| match &self.entries[index].event {
                 IdentityEvent::Record(IdentityRecord::Settlement(held)) => {
-                    let used = before.get(&held.rotation.statement.new_key).copied();
-                    let used = used.or(code)?;
-                    Some(held.checks_with(entry.admitted_by, device_set, &used))
+                    let rotation = &held.rotation.statement;
+                    let used = before.get(&rotation.new_key).copied();
+                    let used = rotation.old_key.or(used).or(code);
+                    let checks = |used: &_| {
+                        device_set.had_code(used)
+                            && held.checks_with(entry.admitted_by, device_set, used)
+                    };
+                    Some(used.filter(checks))
                 }
                 _ => None,
             };
+            // Since where the code that this needs is in force.
+            let since = |code: Option<&VerifyingKey>| {
+                code.and_then(|code| coded.get(code)).copied().unwrap_or(0)
+            };
             let first = || {
                 let mut holding = self.holding(&entry.kind);
-                let checks = holding.find(|index| settles(index) != Some(false));
+                let checks = holding.find(|index| settled(*index) != Some(None));
                 checks.or_else(|| self.first(&entry.kind))
             };
             match &entry.kind {
@@ -135,17 +146,21 @@ impl<'a> JournalIndex<'a> {
                 DeviceSetEntryKind::Removal(held) => {
                     if let Some(first) = first() {
                         let there = came.get(&held.statement.device).copied().unwrap_or(0);
+                        let used = settled(first).flatten();
                         let position = self.entries[first].position.max(signer).max(there);
-                        let settles = settles(&first) == Some(true);
+                        let position = position.max(since(used.as_ref()));
+                        let settles = used.is_some();
                         counted.insert(entry.position, Counted { position, settles });
                     }
                 }
-                DeviceSetEntryKind::RecoveryKeyRotation { .. } => {
+                DeviceSetEntryKind::RecoveryKeyRotation { recovery, .. } => {
+                    let next = recovery.statement.new_key;
                     if let Some(first) = first() {
-                        let position = self.entries[first].position.max(signer).max(coded);
-                        let settles = settles(&first) == Some(true);
+                        let position = self.entries[first].position.max(signer);
+                        let position = position.max(since(before.get(&next)));
+                        let settles = settled(first).flatten().is_some();
                         counted.insert(entry.position, Counted { position, settles });
-                        coded = position;
+                        coded.insert(next, position);
                     }
                 }
                 DeviceSetEntryKind::RecoveryRemoval(_) => {}
