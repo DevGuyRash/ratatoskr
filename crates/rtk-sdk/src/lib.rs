@@ -87,7 +87,8 @@ mod acceptance;
 mod acknowledgment;
 mod activation;
 pub use activation::{
-    ActivationEnd, ActivationRun, FollowedRegister, OpenRequest, Unread, UnreadPage, WokenMessage,
+    ActivationEnd, ActivationRun, FollowedRegister, OpenRequest, OpenRequestPage, Unread,
+    UnreadPage, WokenMessage,
 };
 mod admission_key;
 pub use acceptance::{AcceptanceView, EvidenceCitation};

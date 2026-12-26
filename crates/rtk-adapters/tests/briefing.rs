@@ -247,3 +247,19 @@ fn what_does_not_fit_is_counted_and_stays_unread() {
             .contains("- 2 more whose constraints could not be read; do not act on them")
     );
 }
+
+#[test]
+fn assembly_omissions_include_constraint_warning_and_routes() {
+    let text = briefing("short")
+        .render_with_omissions(RUN_LIMIT, 2, 3, 4, 5, 6)
+        .text;
+    for expected in [
+        "2 more, not shown for length; check",
+        "6 inherited restrictions on omitted requests",
+        "3 more, not shown for length; rtk notice list",
+        "4 more, not shown for length; rtk state read",
+        "5 more, not shown for length; rtk secret list",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+}
