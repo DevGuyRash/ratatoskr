@@ -312,6 +312,7 @@ impl Team {
             .await;
     }
     async fn complete(&self, request: RequestId) {
+        let before = self.alice.endpoint.space_info(self.space).await.unwrap();
         EffectRunner::new(self.bob.endpoint.clone())
             .claim(&self.b, self.space, request, Generation(1))
             .await
@@ -337,6 +338,9 @@ impl Team {
             .unwrap();
         self.through(self.b.wait_accepted(id, WAIT).await.unwrap())
             .await;
+        for member in [&self.alice, &self.bob, &self.carol] {
+            past(member, self.space, before.epoch).await;
+        }
     }
     async fn sequence_forged_control(self, name: &str, body: Vec<u8>) -> Self {
         self.sequence_refused_control(name, body, Outcome::PolicyDenied)
@@ -469,6 +473,16 @@ async fn ask(
 async fn through(member: &Member, space: SpaceId, seq: Seq) {
     eventually(&member.endpoint, || async {
         member.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+}
+
+/// A result burns the claim before it, and the device that claimed then ends `epoch` in a commit of
+/// its own (§8.1). What is sealed before that commit arrives is refused, and is tried again only
+/// after a while, which never passes on a clock that stands still.
+async fn past(member: &Member, space: SpaceId, epoch: u64) {
+    eventually(&member.endpoint, || async {
+        member.endpoint.space_info(space).await.unwrap().epoch > epoch
     })
     .await;
 }
@@ -1246,6 +1260,7 @@ async fn offline_catch_up_uses_the_same_operational_close_and_acceptance_clock()
     team.through(team.bob.endpoint.space_info(space).await.unwrap().cursor)
         .await;
     team.c.close().await;
+    let epoch = team.alice.endpoint.space_info(space).await.unwrap().epoch;
     let thread = team
         .alice
         .endpoint
@@ -1261,6 +1276,7 @@ async fn offline_catch_up_uses_the_same_operational_close_and_acceptance_clock()
         .unwrap();
     let seq = team.b.wait_accepted(id, WAIT).await.unwrap();
     through(&team.alice, space, seq).await;
+    past(&team.alice, space, epoch).await;
     // An old endpoint has the result record but no lifecycle projection (§19 upgrade).
     let db = rusqlite::Connection::open(&team.bob.db).unwrap();
     let key = [space.as_bytes().as_slice(), request.as_bytes().as_slice()].concat();
@@ -3165,31 +3181,7 @@ enum ForgedLifecycle {
 async fn raw_sequenced_bystander_acceptance_and_dispute_are_refused_by_every_receiver() {
     let mut team = Team::new(7830).await;
     let request = team.submit().await;
-    EffectRunner::new(team.bob.endpoint.clone())
-        .claim(&team.b, team.space, request, Generation(1))
-        .await
-        .unwrap();
-    let thread = team
-        .bob
-        .endpoint
-        .space_info(team.space)
-        .await
-        .unwrap()
-        .main_thread;
-    let id = team
-        .bob
-        .endpoint
-        .send_result(
-            team.space,
-            thread,
-            request,
-            ResultStatus::Completed,
-            Vec::new(),
-        )
-        .await
-        .unwrap();
-    team.through(team.b.wait_accepted(id, WAIT).await.unwrap())
-        .await;
+    team.complete(request).await;
     let key = rtk_crypto::KeyStore::signing_key(&*team.carol.keystore, rtk_sdk::DEVICE_KEY)
         .unwrap()
         .unwrap();

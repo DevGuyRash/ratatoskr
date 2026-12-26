@@ -12,12 +12,12 @@ use org_daemons::{
     another_daemon, attach, completes, decided, done, enrolled, eventually, joins, phone_of, reply,
 };
 use rtk_api::{
-    dto::{RevokedReason, SecurityQuestion, SpaceRequest, SpaceView},
+    dto::{SecurityQuestion, SpaceRequest, SpaceView},
     ops,
 };
 use rtk_labels::TypedAnswer;
 use rtk_types::{DeviceId, PrincipalId, SpaceId};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::time::Duration;
 use support::{Daemon, completed};
 
