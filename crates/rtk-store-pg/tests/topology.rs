@@ -1,7 +1,8 @@
 mod support;
 use rtk_proto::{BrokerId, DedupKey};
 use rtk_store::{
-    JournalStore, PrimaryStore, Qualification, SequencedTxn, SequencerLease, StoreError,
+    JournalApplier, JournalStore, PrimaryStore, Qualification, SequencedTxn, SequencerLease,
+    StoreError,
 };
 use rtk_store_pg::{Durability, PostgresJournalStore, PostgresPrimaryStore, Topology};
 use rtk_testkit::PgCluster;
@@ -172,6 +173,34 @@ async fn synchronous_ack_waits_for_a_standby_and_independent_journal_is_observed
         .unwrap();
     txn.commit().await.unwrap();
 
+    // The holder changed but the process died before the journal append.
+    let moved = SpaceId::from_bytes([40; 16]);
+    let replacement = BrokerId::from_bytes([41; 32]);
+    let new = SequencerLease::new(Generation(2), replacement);
+    primary
+        .advance_generation(moved, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    primary
+        .sequenced(moved, lease)
+        .await
+        .unwrap()
+        .transfer_space(replacement, rtk_types::Seq(1), vec![42])
+        .await
+        .unwrap();
+    assert_eq!(
+        primary
+            .confirm_transfer(moved, new, vec![43])
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::Fenced
+    );
+    primary
+        .confirm_transfer(moved, new, vec![42])
+        .await
+        .unwrap();
+
     // Topology can change after an E1 transaction has already passed admission.
     let mut pending = primary.sequenced(space, lease).await.unwrap();
     pending.require_e1().await.unwrap();
@@ -207,7 +236,21 @@ async fn synchronous_ack_waits_for_a_standby_and_independent_journal_is_observed
             .is_empty()
     );
     // The same live E1 gate applies even when the move appends no ciphertext.
-    let replacement = BrokerId::from_bytes([41; 32]);
+    assert_eq!(
+        primary
+            .confirm_transfer(moved, new, vec![42])
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::CapabilityAbsent
+    );
+    assert_eq!(
+        primary
+            .read_register(moved, rtk_store::pending_transfer())
+            .await
+            .unwrap(),
+        Some(vec![42])
+    );
     let transfer = primary.sequenced(space, lease).await.unwrap();
     assert_eq!(
         transfer

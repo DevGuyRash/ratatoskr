@@ -1084,6 +1084,7 @@ impl JournalStore for PostgresJournalStore {
 }
 
 pub struct PgApplyTxn {
+    require_e1: bool,
     client: Option<TransactionClient>,
     kind: JournalKind,
     head: JournalHead,
@@ -1152,6 +1153,7 @@ impl JournalApplier for PostgresPrimaryStore {
             check_restore(&client, true).await?;
         }
         Ok(PgApplyTxn {
+            require_e1: false,
             client: Some(client),
             kind,
             head,
@@ -1225,7 +1227,9 @@ impl JournalApplier for PostgresPrimaryStore {
 }
 impl ApplyTxn for PgApplyTxn {
     async fn require_e1(&mut self) -> StoreResult<()> {
-        TransactionClient::require_e1(&mut self.client).await
+        TransactionClient::require_e1(&mut self.client).await?;
+        self.require_e1 = true;
+        Ok(())
     }
 
     async fn apply_sequenced(
@@ -1533,7 +1537,7 @@ impl ApplyTxn for PgApplyTxn {
             .ok_or(StoreError::Backend(
                 "primary transaction unavailable".into(),
             ))?
-            .commit()
+            .commit_sequenced(self.require_e1)
             .await
     }
 }

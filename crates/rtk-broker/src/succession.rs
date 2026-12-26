@@ -702,6 +702,12 @@ where
             .await?;
         rtk_env::failpoint!("succession.after_primary").map_err(|_| fenced())?;
     }
+    if resuming {
+        journals
+            .primary
+            .confirm_transfer(space, lease, encode(decision)?)
+            .await?;
+    }
     if leases.acquire(scope, previous.generation).await? != lease {
         return Err(fenced());
     }
@@ -728,6 +734,7 @@ where
             },
             move |tx| {
                 Box::pin(async move {
+                    tx.require_e1().await?;
                     if !agrees(tx.head(), heads.0)
                         || tx
                             .get_sequenced(StateTable::Registers, pending_transfer())

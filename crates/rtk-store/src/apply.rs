@@ -145,6 +145,30 @@ pub trait ApplyTxn: Send {
 
 pub trait JournalApplier: PrimaryStore {
     type ApplyTxn: ApplyTxn + 'static;
+    /// A visible pending row may be the local half of a commit whose synchronous
+    /// wait was interrupted. Make a new, fenced WAL write of that same decision
+    /// and wait for its durability before advancing either journal (§18.4, §19).
+    fn confirm_transfer(
+        &self,
+        space: rtk_types::SpaceId,
+        lease: SequencerLease,
+        decision: Vec<u8>,
+    ) -> impl Future<Output = StoreResult<()>> + Send {
+        async move {
+            let mut tx = self
+                .begin_apply(JournalKind::Authority, Scope::Space(space), Some(lease))
+                .await?;
+            tx.require_e1().await?;
+            let table = crate::StateTable::Registers;
+            let key = crate::pending_transfer();
+            if tx.get_sequenced(table, key).await?.as_ref() != Some(&decision) {
+                return Err(StoreError::Fenced);
+            }
+            tx.put_sequenced(table, key, decision).await?;
+            tx.commit().await
+        }
+    }
+
     /// A live scope transaction. Commit callers supply a lease; replay takes the scope lock
     /// without impersonating the historical holder. Space transactions lock sequencer first.
     fn begin_apply(
