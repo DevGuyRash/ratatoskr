@@ -47,7 +47,7 @@ where
     }
     let scope = Scope::Space(query.space);
     shared.journals.settle(scope).await?;
-    let at = shared.now();
+    let journal = crate::endpoint_feeds::member_head(shared, query.space, caller.device).await?;
     let state: crate::journal::SpaceState = crate::wire::decode(
         &shared
             .journals
@@ -56,7 +56,8 @@ where
             .await?
             .ok_or_else(BrokerError::not_found)?,
     )?;
-    let journal = crate::endpoint_feeds::member_head(shared, query.space, caller.device).await?;
+    let at = shared.now();
+    let at = state.last_at.map_or(at, |last| last.max(at));
     if query.after > journal.position {
         return Err(BrokerError::refused(Outcome::PolicyInputStale));
     }

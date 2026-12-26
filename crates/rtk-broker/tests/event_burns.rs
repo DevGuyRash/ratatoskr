@@ -76,6 +76,7 @@ async fn burned(
         .iter()
         .find_map(|entry| {
             let (tombstone, _) = entry.verify(broker).unwrap().proof.as_ref()?;
+            assert!(tombstone.statement.time <= page.statement.head.statement.at);
             (tombstone.statement.seq == target.seq)
                 .then(|| tombstone.statement.burn_authorization.clone())
         })
