@@ -96,7 +96,7 @@ impl Custodian {
         &self,
         principal: rtk_types::PrincipalId,
         space: Option<rtk_types::SpaceId>,
-    ) -> Result<Vec<SecretHandle>> {
+    ) -> Result<Vec<(SecretHandle, Generation)>> {
         let records = self
             .read(|state, _| {
                 Ok(state
@@ -117,9 +117,9 @@ impl Custodian {
             .await?;
         let mut handles = Vec::with_capacity(records.len());
         for record in records {
-            handles.push(self.render(&record).await?);
+            handles.push((self.render(&record).await?, record.bundle.policy.generation));
         }
-        handles.sort_by_key(SecretHandle::id);
+        handles.sort_by_key(|(handle, _)| handle.id());
         Ok(handles)
     }
     /// Revoke: this custodian performs no further use (within the revocation feed's bound

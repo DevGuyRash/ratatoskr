@@ -84,8 +84,8 @@ pub(super) async fn dispatch(
             {
                 rtk_custodian::protocol::GateAnswer::Inventory(handles) => {
                     let mut views = Vec::with_capacity(handles.len());
-                    for handle in handles {
-                        views.push(noted_view(&context, &endpoint, &handle).await?);
+                    for (handle, generation) in handles {
+                        views.push(held_view(&context, &endpoint, handle, generation).await?);
                     }
                     crate::api::completed(operation, super::thread::page(views, &input)?)
                 }
@@ -1652,7 +1652,7 @@ async fn explain(
         .await?
     {
         rtk_custodian::protocol::GateAnswer::Inventory(handles)
-            if handles.iter().any(|entry| entry.id() == handle) => {}
+            if handles.iter().any(|(entry, _)| entry.id() == handle) => {}
         rtk_custodian::protocol::GateAnswer::Inventory(_) => {
             if let Some(note) = crate::secret_ends::note(&context, &endpoint, handle)
                 .await?
@@ -1736,30 +1736,16 @@ async fn explain(
         .gate(rtk_custodian::protocol::GateCall::Explain { handle })
         .await?
     {
-        rtk_custodian::protocol::GateAnswer::Explained(explanation) => {
-            // Right after a rotation the custodian may still hold the previous generation until a
-            // use delivers the new one. The panel then shows the newest generation this endpoint
-            // published, so its policy fields and its public part are one generation's (§7.11
-            // "rotate": a new value under the same handle, with a new policy generation).
-            let mut shown = explanation.handle;
-            let mut public = None;
-            if let Ok(record) = crate::secret_state::load(&context.state_dir, handle)
-                && record.creator.principal == endpoint.principal()
-            {
-                if record.policy.generation == explanation.policy.generation {
-                    public = record.public;
-                } else if record.policy.generation > explanation.policy.generation
-                    && let Some(payload) = record.payload
-                {
-                    shown = payload.handle;
-                    public = record.public;
-                }
-            }
-            crate::api::completed(
-                operation,
-                noted_view(&context, &endpoint, &shown, public.as_deref()).await?,
+        rtk_custodian::protocol::GateAnswer::Explained(explanation) => crate::api::completed(
+            operation,
+            held_view(
+                &context,
+                &endpoint,
+                explanation.handle,
+                explanation.policy.generation,
             )
-        }
+            .await?,
+        ),
         rtk_custodian::protocol::GateAnswer::Refused(outcome) => {
             crate::api::reported(operation, outcome, None, None)
         }
@@ -1781,6 +1767,30 @@ fn given_away(handle: &rtk_types::SecretHandle) -> rtk_types::SecretHandle {
         handle.expiry(),
         labels,
     )
+}
+
+/// Get and list may still see the generation in custody before the first use
+/// of its replacement. Switch the displayed handle and public part together.
+async fn held_view(
+    context: &DispatchContext,
+    endpoint: &crate::endpoint::EndpointRuntime,
+    mut handle: rtk_types::SecretHandle,
+    generation: Generation,
+) -> Result<rtk_api::dto::SecretView> {
+    let mut public = None;
+    if let Ok(record) = crate::secret_state::load(&context.state_dir, handle.id())
+        && record.creator.principal == endpoint.principal()
+    {
+        if record.policy.generation == generation {
+            public = record.public;
+        } else if record.policy.generation > generation
+            && let Some(payload) = record.payload
+        {
+            handle = payload.handle;
+            public = record.public;
+        }
+    }
+    noted_view(context, endpoint, &handle, public.as_deref()).await
 }
 
 /// A handle as the API shows it: never a value, and for a generated key its public part.

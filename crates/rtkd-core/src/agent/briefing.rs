@@ -409,8 +409,10 @@ async fn secret_handles(
     handles
         .into_iter()
         .take(MAX_ITEMS)
-        .map(|handle| SecretHandleInfo {
+        .map(|(handle, generation)| SecretHandleInfo {
             uses: crate::secret_state::load(state_dir, handle.id())
+                .ok()
+                .filter(|record| record.policy.generation == generation)
                 .map(|record| {
                     record
                         .policy
