@@ -21,8 +21,9 @@ use crate::keys::{CustodianKeys, KeyBackup, WrappedSeeds};
 use crate::protocol::AcceptFacts;
 use rtk_crypto::{AeadNonce, KeyStore, Rng, X25519Public, X25519Secret};
 use rtk_proto::{CustodyBackup, SecretPayload};
-use rtk_types::{Outcome, SecretHandleId, SpaceId};
+use rtk_types::{Generation, Outcome, PrincipalId, SecretHandleId, SpaceId};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 const HELD_INFO: &[u8] = b"ratatoskr.custodian.custody-backup";
 /// What every operation of a custodian stopped for a restore answers until it restarts.
@@ -137,6 +138,17 @@ fn aad(custodian: X25519Public, declaration: &str) -> Vec<u8> {
     aad
 }
 
+/// What the installation found still standing, assessed by the recipient of each generation.
+pub type Standing = BTreeSet<(PrincipalId, SecretHandleId, Generation)>;
+
+/// The coverage of the snapshot actually sealed, for disclosure before releasing it.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct BackupCoverage {
+    pub included: Vec<(PrincipalId, SecretHandleId, SpaceId)>,
+    /// Principals with at least one omitted secret, including pending imports.
+    pub omitted: BTreeSet<PrincipalId>,
+}
+
 impl Custodian {
     /// Back up this custodian's keys and the secrets it holds, for the holder of `recovery`, on the
     /// user's opt-in with the exact declaration (`ceremony-required` otherwise). A revoked,
@@ -148,38 +160,46 @@ impl Custodian {
         &self,
         recovery: X25519Public,
         declaration: &str,
-        standing: &std::collections::BTreeSet<(SecretHandleId, rtk_types::Generation)>,
-    ) -> Result<(CustodyBackup, Vec<(SecretHandleId, SpaceId)>)> {
+        standing: &Standing,
+    ) -> Result<(CustodyBackup, BackupCoverage)> {
         let seed = zeroize::Zeroizing::new(self.random::<32>());
         let own = backup_key(&seed).public_key();
         let keys = self.inner.keys.backup(own, declaration)?;
         let now = self.now();
-        let (records, retired) = self
+        let (records, retired, omitted) = self
             .read(|state, _| {
                 let (mut kept, mut retired) = (Vec::new(), Vec::new());
+                let mut omitted: BTreeSet<_> = state
+                    .pending
+                    .values()
+                    .map(|pending| pending.principal)
+                    .collect();
                 for record in state.handles.values() {
                     let policy = &record.bundle.policy;
-                    let backed_up = policy.budget.mode.backed_up();
+                    let who = self.inner.keys.local_recipient(policy)?.principal;
                     if record.state.live(policy, now, now).is_err()
-                        || record.envelope.is_some() && !backed_up
+                        || record.envelope.is_some() && !policy.budget.mode.backed_up()
                     {
                         retired.push(policy.handle);
                     } else if record.envelope.is_some()
-                        && standing.contains(&(policy.handle, policy.generation))
+                        && standing.contains(&(who, policy.handle, policy.generation))
                     {
-                        kept.push(record.clone());
+                        kept.push((who, record.clone()));
+                        continue;
                     }
+                    omitted.insert(who);
                 }
-                Ok((kept, retired))
+                Ok((kept, retired, omitted))
             })
             .await?;
         let mut held = Vec::with_capacity(records.len());
         let mut included = Vec::with_capacity(records.len());
-        for record in records {
-            let Some(envelope) = record.envelope.clone() else {
-                continue;
-            };
-            included.push((record.bundle.policy.handle, record.space));
+        for (who, record) in records {
+            let envelope = record
+                .envelope
+                .clone()
+                .ok_or_else(|| Error::failed("missing backup envelope"))?;
+            included.push((who, record.bundle.policy.handle, record.space));
             held.push(Held {
                 payload: SecretPayload {
                     handle: self.render(&record).await?,
@@ -219,7 +239,7 @@ impl Custodian {
                 keys: keys.envelope,
                 secrets,
             },
-            included,
+            BackupCoverage { included, omitted },
         ))
     }
 

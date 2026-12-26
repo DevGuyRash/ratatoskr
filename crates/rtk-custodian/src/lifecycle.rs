@@ -25,6 +25,8 @@ pub const ROTATE_AT_SOURCE: &str = "rotate the credential at its source";
 /// What `rtk explain secret` shows. It never contains the value.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Explanation {
+    /// The recipient whose custody and usage this panel describes.
+    pub held_for: rtk_types::PrincipalId,
     /// Owner-signed metadata; the capability token and secret envelope are absent.
     pub policy: rtk_secrets::policy::UsePolicy,
     pub mode: CarryMode,
@@ -104,12 +106,11 @@ impl Custodian {
                     .values()
                     .filter(|record| {
                         space.is_none_or(|space| record.space == space)
-                            && record
-                                .bundle
-                                .policy
-                                .recipients
-                                .iter()
-                                .any(|r| r.principal == principal)
+                            && self
+                                .inner
+                                .keys
+                                .local_recipient(&record.bundle.policy)
+                                .is_ok_and(|r| r.principal == principal)
                     })
                     .cloned()
                     .collect::<Vec<_>>())
@@ -371,15 +372,25 @@ impl Custodian {
                 labels.push(crate::scrub::comparison_bound_label());
             }
             labels.push(crate::scrub::SCRUBBING_IS_ADVISORY.to_owned());
+            // A fresh use machine starts at the policy maximum, including after a
+            // custody restore. Only a verified prefix can substantiate that balance.
+            let sequenced = observed_policy.budget.mode == rtk_secrets::budget::BudgetMode::Sequenced;
+            let mut remaining = panel.handle.budget_remaining();
+            if sequenced && let Some(log) = &record.spend {
+                remaining = remaining.map(|count| count.min(log.remaining()));
+            }
             panel.handle = SecretHandle::new(
                 panel.handle.id(),
                 panel.handle.display_name().to_owned(),
                 panel.handle.kind(),
                 panel.handle.uses().to_vec(),
-                panel.handle.budget_remaining(),
+                remaining,
                 panel.handle.expiry(),
                 labels,
             );
+            if sequenced && (record.spend.is_none() || restored && remaining != Some(0)) {
+                panel.handle = panel.handle.without_budget_evidence();
+            }
             panel.handle = record.bundle.with_grant_labels(panel.handle);
             Ok(panel)
         })
@@ -472,6 +483,11 @@ impl Custodian {
                 .push("T-DNR: mediated writes/twinless reads: reviewed, not tested".to_owned());
         }
         Ok(Explanation {
+            held_for: self
+                .inner
+                .keys
+                .local_recipient(&record.bundle.policy)?
+                .principal,
             policy: record.bundle.policy.clone(),
             mode: if record
                 .bundle

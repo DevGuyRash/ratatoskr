@@ -837,8 +837,19 @@ impl Custodian {
             if let Some(outcome) = &durable.halted {
                 return Err(Error::new(outcome.clone(), "custodian halted"));
             }
-            let commands = commands(&durable.state, &durable.verifier)?;
             let mut verifier = durable.verifier.clone();
+            // §7.11 E-INV. The clock proposes an hourly boundary. Only V can
+            // advance the deployment epoch. Stage it with the protected write,
+            // so neither a restart nor a losing CAS grants a second allowance.
+            let hour = self.now().as_millis() / rtk_types::DurationMs::from_hours(1).as_millis();
+            if hour > verifier.epoch().counter {
+                let command = verifier.epoch_command(hour)?;
+                let (authorization, proof) =
+                    self.authorize_v(&mut verifier, command, None, None).await?;
+                verifier.redeem(&authorization, command, Some(&proof))?;
+                verifier.advance_epoch(hour, Some(&proof))?;
+            }
+            let commands = commands(&durable.state, &verifier)?;
             let mut grants = std::collections::VecDeque::new();
             for (command, release) in commands {
                 grants.push_back(

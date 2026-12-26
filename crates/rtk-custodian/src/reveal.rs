@@ -202,6 +202,11 @@ impl Custodian {
                 if record.bundle.policy != policy || record.envelope.is_none() {
                     return Err(Error::new(Outcome::EpochStale, "reveal generation changed"));
                 }
+                if keys.local_recipient(&record.bundle.policy)?.principal != call.recipient {
+                    return Err(Error::denied(
+                        "the revealed secret belongs to another recipient",
+                    ));
+                }
                 let signers = record.signers();
                 let (credential, root) =
                     record.credential(call.token.clone(), call.recipient, &call.facts.revoked)?;

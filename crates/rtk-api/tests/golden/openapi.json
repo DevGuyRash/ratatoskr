@@ -30684,6 +30684,20 @@
             "$ref": "#/components/schemas/Rce",
             "description": "Canonical RCE artifact: CustodyBackup, sealed to the recovery key."
           },
+          "included_principals": {
+            "description": "Principals with at least one secret in this backup.",
+            "items": {
+              "$ref": "#/components/schemas/PrincipalId"
+            },
+            "type": "array"
+          },
+          "omitted_principals": {
+            "description": "Principals with at least one secret left out, even if others were included.",
+            "items": {
+              "$ref": "#/components/schemas/PrincipalId"
+            },
+            "type": "array"
+          },
           "secrets": {
             "items": {
               "$ref": "#/components/schemas/SecretHandleId"
@@ -30693,7 +30707,9 @@
         },
         "required": [
           "backup",
-          "secrets"
+          "secrets",
+          "included_principals",
+          "omitted_principals"
         ],
         "type": "object"
       },

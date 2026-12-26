@@ -474,6 +474,12 @@ pub struct SecretBackupView {
     pub backup: Rce<rtk_proto::CustodyBackup>,
     #[schemars(with = "Vec<Via<SecretHandleId>>")]
     pub secrets: Vec<SecretHandleId>,
+    /// Principals with at least one secret in this backup.
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub included_principals: Vec<PrincipalId>,
+    /// Principals with at least one secret left out, even if others were included.
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub omitted_principals: Vec<PrincipalId>,
 }
 
 /// Restore a custody backup into this daemon's custodian, which must hold no secret yet (§7.9,

@@ -4404,7 +4404,19 @@ async fn custody_backup_restores_a_lost_custodian(backend: common::Backend) {
     ])
     .unwrap();
     let mut fixture = secret::Fixture::new(backend, &canary).await;
-    // An uncounted secret, and one with a partitioned slice; each is held after its first use.
+    // Hold one of each budget mode. The sequenced count can change after the backup.
+    let (counted, proposal) = fixture
+        .import_with(&canary, |metadata| {
+            metadata["policy"]["budget"] = serde_json::json!({"mode": "sequenced", "uses": 2});
+        })
+        .await;
+    completed(
+        fixture
+            .daemon
+            .call::<ops::Confirm>(&fixture.confirm(&proposal).await)
+            .await,
+    );
+    assert!(ran(&use_once(&fixture, counted).await));
     let (kept, proposal) = fixture
         .import_with(&canary, |metadata| {
             metadata["policy"]["budget"] = serde_json::json!({"mode": "none"});
@@ -4427,7 +4439,7 @@ async fn custody_backup_restores_a_lost_custodian(backend: common::Backend) {
     use_once(&fixture, sliced).await;
     let mut held = listed(&fixture).await.unwrap();
     held.sort();
-    let mut both = vec![kept, sliced];
+    let mut both = vec![kept, sliced, counted];
     both.sort();
     assert_eq!(held, both);
     let (principal, code) = (fixture.up.principal, fixture.phone.code().to_owned());
@@ -4474,11 +4486,17 @@ async fn custody_backup_restores_a_lost_custodian(backend: common::Backend) {
     assert!(status.success(), "backup: {response}");
     let view: SecretBackupView =
         serde_json::from_value(response["reply"]["result"].clone()).unwrap();
+    assert_eq!(view.included_principals, vec![principal]);
     assert_eq!(
-        view.secrets,
-        vec![kept],
-        "the partitioned secret is left out"
+        view.omitted_principals,
+        vec![principal],
+        "the same person also has a partitioned slice"
     );
+    let mut backed_up = vec![kept, counted];
+    backed_up.sort();
+    let mut included = view.secrets;
+    included.sort();
+    assert_eq!(included, backed_up, "the partitioned secret is left out");
     assert!(
         scanner.scan(response.to_string().as_bytes()).is_empty(),
         "the backup crosses the API as ciphertext only"
@@ -4504,6 +4522,7 @@ async fn custody_backup_restores_a_lost_custodian(backend: common::Backend) {
         "the backup is in the disclosure ledger: {}",
         inventory.exported_objects
     );
+    assert!(ran(&use_once(&fixture, counted).await));
     // The custodian is lost: its store, and with it its identity, is gone. The endpoint stays.
     drop(fixture.daemon.process.take());
     let custodian = fixture.daemon.state.path().join("custodian");
@@ -4587,7 +4606,37 @@ async fn custody_backup_restores_a_lost_custodian(backend: common::Backend) {
         );
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     };
-    assert_eq!(held, vec![kept]);
+    let mut held = held;
+    held.sort();
+    assert_eq!(held, backed_up);
+    for handle in [counted, sliced] {
+        let view = completed(
+            fixture
+                .daemon
+                .call::<ops::SecretGet>(&SecretRequest { handle })
+                .await,
+        );
+        let shown = view.handle.decode().unwrap();
+        assert_eq!(shown.budget_remaining(), None);
+        assert!(
+            shown
+                .labels()
+                .iter()
+                .any(|line| line.contains("remaining uses not known"))
+        );
+    }
+    let refused = use_once(&fixture, counted).await;
+    assert_eq!(
+        refused["reply"]["outcome"], "secret-budget-exhausted",
+        "{refused}"
+    );
+    let view = completed(
+        fixture
+            .daemon
+            .call::<ops::SecretGet>(&SecretRequest { handle: counted })
+            .await,
+    );
+    assert_eq!(view.handle.decode().unwrap().budget_remaining(), Some(0));
     let response = use_once(&fixture, kept).await;
     assert!(
         ran(&response),
@@ -4595,7 +4644,9 @@ async fn custody_backup_restores_a_lost_custodian(backend: common::Backend) {
     );
     // The left-out partitioned secret is never accepted again: no restore re-spends its count.
     use_once(&fixture, sliced).await;
-    assert_eq!(listed(&fixture).await, Some(vec![kept]));
+    let mut held = listed(&fixture).await.unwrap();
+    held.sort();
+    assert_eq!(held, backed_up);
     // A custodian that holds a secret takes no restore.
     let again = restore(&key).await;
     assert_eq!(again["reply"]["outcome"], "policy-denied", "{again}");

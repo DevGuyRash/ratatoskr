@@ -69,7 +69,7 @@ pub(super) async fn dispatch(
                 rtk_custodian::protocol::GateAnswer::Inventory(handles) => {
                     let mut views = Vec::with_capacity(handles.len());
                     for handle in handles {
-                        views.push(noted_view(&context, &endpoint, &handle).await?);
+                        views.push(noted_view(&context, &endpoint, &handle, None).await?);
                     }
                     crate::api::completed(operation, super::thread::page(views, &input)?)
                 }
@@ -229,28 +229,54 @@ async fn backup(
     let recovery = super::backup::recipient(&endpoint, input.recovery_key).await??;
     // Sealed for the recovery code, a value is out of every later end's reach: only what stands now
     // goes in.
-    let standing = crate::secret_ends::standing_here(&context, &endpoint, peer(&context)?).await?;
-    let (backup, included) = peer(&context)?
+    let custodian = peer(&context)?;
+    let mut endpoints = std::collections::BTreeMap::new();
+    let mut standing = rtk_custodian::backup::Standing::new();
+    let mut bindings = context.agents.bindings().await;
+    bindings.push((endpoint, context.state_dir.clone()));
+    for (agent, state) in bindings {
+        let scoped = context.acting_as(agent.clone(), state);
+        let who = agent.principal();
+        let current = crate::secret_ends::standing_here(&scoped, &agent, custodian).await?;
+        standing.extend(
+            current
+                .into_iter()
+                .map(|(handle, generation)| (who, handle, generation)),
+        );
+        endpoints.insert(who, agent);
+    }
+    let (backup, coverage) = custodian
         .backup(recovery, input.declaration, standing)
         .await?;
-    // The backup reaches the caller only after it is recorded and declared: every space of a
-    // backed-up secret journals the backup in its disclosure ledger before the exposure
-    // (§7.10), and this device's plaintext declaration there says its backups include
-    // custodian keys, keeping every other destination and path it declared (§7.9).
-    let spaces: std::collections::BTreeSet<_> = included.iter().map(|(_, space)| *space).collect();
+    // Each endpoint journals and declares its own backup before the ciphertext leaves.
+    // Two agents in the same space have distinct disclosure ledgers.
+    let spaces: std::collections::BTreeSet<_> = coverage
+        .included
+        .iter()
+        .map(|&(who, _, space)| (who, space))
+        .collect();
     let digest = rtk_crypto::sha256(&rtk_codec::to_vec(&backup).map_err(domain)?);
-    for space in &spaces {
-        disclose_backup(&endpoint, *space, digest).await?;
-    }
-    for space in spaces {
-        super::backup::declare(&endpoint, space, true).await?;
+    let mut included = std::collections::BTreeSet::new();
+    for (who, space) in spaces {
+        let agent = endpoints
+            .get(&who)
+            .ok_or_else(|| Error::malformed("custody backup principal"))?;
+        disclose_backup(agent, space, digest).await?;
+        super::backup::declare(agent, space, true).await?;
+        included.insert(who);
     }
     crate::api::completed(
         OperationId::SecretBackup,
         rtk_api::dto::SecretBackupView {
             backup: rtk_api::dto::Rce::new(&backup)
                 .map_err(|_| Error::malformed("custody backup"))?,
-            secrets: included.into_iter().map(|(handle, _)| handle).collect(),
+            secrets: coverage
+                .included
+                .into_iter()
+                .map(|(_, handle, _)| handle)
+                .collect(),
+            included_principals: included.into_iter().collect(),
+            omitted_principals: coverage.omitted.into_iter().collect(),
         },
     )
 }
@@ -1659,7 +1685,7 @@ async fn explain(
                         .iter()
                         .any(|recipient| recipient.principal == endpoint.principal())
                 {
-                    payload.handle.clone()
+                    payload.handle.clone().without_budget_evidence()
                 } else {
                     given_away(&payload.handle)
                 };
@@ -1675,7 +1701,13 @@ async fn explain(
             {
                 return crate::api::completed(
                     operation,
-                    noted_view(&context, &endpoint, &payload.handle, None).await?,
+                    noted_view(
+                        &context,
+                        &endpoint,
+                        &payload.handle.clone().without_budget_evidence(),
+                        None,
+                    )
+                    .await?,
                 );
             }
             return crate::api::reported(operation, Outcome::NotFound, None, None);
@@ -1704,7 +1736,7 @@ async fn explain(
                 } else if record.policy.generation > explanation.policy.generation
                     && let Some(payload) = record.payload
                 {
-                    shown = payload.handle;
+                    shown = payload.handle.without_budget_evidence();
                     public = record.public;
                 }
             }
