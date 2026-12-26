@@ -281,7 +281,7 @@ fn apply_item(
     bundle_space: SpaceId,
     welcomes: &[crate::Welcome],
 ) -> Result<Option<Outcome>> {
-    let deliver = match item {
+    let mut deliver = match item {
         BundleItem::Sequenced(deliver) => deliver.clone(),
         BundleItem::Welcome {
             space,
@@ -318,15 +318,22 @@ fn apply_item(
         BundleItem::SignedOutbound(_) => return Ok(Some(Outcome::CapabilityAbsent)),
     };
     let annotation = crate::sequencer::verify_item(ctx, &deliver.annotation)?.clone();
+    if annotation.space != bundle_space {
+        return Err(Outcome::TargetMismatch.into());
+    }
     let message = annotation.message_ref();
     let Some(record) = space::find(ctx.tx, annotation.space)? else {
         return Ok(Some(Outcome::NotAdmitted));
     };
-    // The ceiling C from the sequencer's timestamp, before anything is shown (§5.1).
-    if let Some(ceiling) = record.policy.retention_ceiling
-        && annotation.delivered_at.saturating_add(ceiling) <= ctx.now
-    {
-        return Ok(Some(Outcome::ExpiredUndelivered));
+    // Discard expired content unread, but take its authenticated header in order.
+    // An MLS commit is a control, required to reach the next epoch.
+    let expired = deliver.header.statement.op_class != rtk_types::OpClass::Membership
+        && record
+            .policy
+            .retention_ceiling
+            .is_some_and(|ceiling| annotation.delivered_at.saturating_add(ceiling) <= ctx.now);
+    if expired {
+        deliver.mls.clear();
     }
     // Applied in sequence order like any delivery; an item past a gap waits for it.
     match receive::take(
@@ -340,7 +347,11 @@ fn apply_item(
             .into_iter()
             .find(|report| report.message == message)
             .and_then(|report| report.denial)
-            .map(|denial| denial.outcome)),
+            .map(|denial| denial.outcome)
+            .or_else(|| expired.then_some(Outcome::ExpiredUndelivered))),
+        receive::Taken::Held | receive::Taken::Already if expired => {
+            Ok(Some(Outcome::ExpiredUndelivered))
+        }
         receive::Taken::Held => Ok(Some(Outcome::DependencyMissing)),
         // Already held, or before this device joined.
         receive::Taken::Already => Ok(None),
@@ -448,6 +459,26 @@ impl Endpoint {
                 .run_changed(move |ctx| {
                     let key = progress_key(&id, index);
                     if let Some(progress) = ctx.tx.get::<Progress>(kind::IMPORT_PROGRESS, &key)? {
+                        // Older imports marked expired items complete without taking
+                        // their header. Repair a missing position on replay, even if
+                        // the clock or policy has since changed.
+                        if progress.outcome == Some(Outcome::ExpiredUndelivered)
+                            && let BundleItem::Sequenced(mut deliver) = item
+                            && deliver.annotation.statement.space == bundle_space
+                            && let Some(record) = space::find(ctx.tx, bundle_space)?
+                            && deliver.annotation.statement.seq > record.cursor
+                        {
+                            if deliver.header.statement.op_class != rtk_types::OpClass::Membership {
+                                deliver.mls.clear();
+                            }
+                            receive::take(
+                                ctx,
+                                receive::Sequenced::Delivery {
+                                    deliver: Box::new(deliver),
+                                    freshness,
+                                },
+                            )?;
+                        }
                         return Ok(progress.outcome);
                     }
                     let outcome = match apply_item(

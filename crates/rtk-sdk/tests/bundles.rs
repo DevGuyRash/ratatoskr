@@ -423,3 +423,87 @@ async fn a_large_export_splits_into_numbered_bundles_within_the_limits() {
         assert!(bob.endpoint.inbox_entry(*message).await.unwrap().is_some());
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn expired_content_leaves_no_gap_before_the_next_live_message() {
+    use rtk_env::{Clock, ManualClock, SystemClock};
+    use rtk_policy::SpaceTemplate;
+    let _serial = FAILPOINTS.lock().await;
+    let clock = ManualClock::new(SystemClock.now());
+    let pki = Pki::new(std::sync::Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 6801, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 6802, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), rtk_sdk::SpaceKind::Group)
+        .await
+        .unwrap();
+    common::join(&pki, &alice, &a, &bob, space).await;
+    common::confirm_growth(&alice, space).await;
+    let ceiling = DurationMs::from_secs(30);
+    let (policy, generation) = alice
+        .endpoint
+        .change_space_policy(
+            space,
+            Generation(1),
+            rtk_sdk::space_management::PolicyChange {
+                retention: Some(
+                    rtk_types::RetentionClass::new(DurationMs::ZERO, Some(ceiling)).unwrap(),
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    a.wait_accepted(policy, WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .policy_generation
+            == generation
+    })
+    .await;
+    b.close().await;
+    let info = bob.endpoint.space_info(space).await.unwrap();
+    let send = async |text: &str| {
+        let id = alice
+            .endpoint
+            .send_text(space, info.main_thread, text.into())
+            .await
+            .unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        alice.endpoint.sent_ref(id).await.unwrap()
+    };
+    let old = send("expired").await;
+    clock.advance(ceiling);
+    let live = send("current").await;
+    a.close().await;
+    let file = alice
+        .endpoint
+        .export_bundle(space, info.cursor, rtk_proto::MAX_BUNDLE_LEN, 100)
+        .await
+        .unwrap()
+        .remove(0);
+    let report = bob.endpoint.import_bundle(file.clone()).await.unwrap();
+    assert!(
+        report
+            .items
+            .iter()
+            .any(|item| item.outcome == Some(Outcome::ExpiredUndelivered))
+    );
+    assert!(bob.endpoint.body(old).await.is_err());
+    assert!(bob.endpoint.inbox_entry(old).await.unwrap().is_none());
+    assert_eq!(text_of(&bob, live).await, "current");
+    assert_eq!(
+        bob.endpoint.import_bundle(file).await.unwrap().items,
+        report.items
+    );
+}
