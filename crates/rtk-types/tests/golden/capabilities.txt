@@ -39,5 +39,6 @@ store.postgres.fenced | optional | active | bounds: [] | PostgreSQL primary stor
 template.team | optional | active | bounds: [] | The built-in team space template (§6.15).
 webhook.ping | optional | active | bounds: [dedup-retention rule: at least 7 days, and at least the longest declared retry and redrive horizon plus the maximum tolerated clock skew] | Ping webhooks: content-free event metadata in the §17.3 fields, E3 duplicate-tolerant, deduplicated by event ID (§17.3).
 store.e1 | optional | active | bounds: [] | The primary currently supports transactional internal effects with E1 durability. Each E1 operation rechecks availability at execution (§10.2, §19).
-space.controls/1 | space-required | active | bounds: [] | Members agree on the first shared space and device control vocabulary and its application rules, with call controls conditional on call.sframe (§23.4).
+space.controls/1 | space-required | withdrawn | bounds: [] | Withdrawn: the first control vocabulary and its application rules, superseded by space.controls/2 (§23.4).
+space.controls/2 | space-required | active | bounds: [] | Members agree on the shared space and device control vocabulary and its application rules, with call controls conditional on call.sframe. A control that may take something from somebody counts only if its signed header says so, and a member names the controls it went on without and takes copies of them (§23.4).
 wake.join | optional | active | bounds: [] | A joined delivery carries the broker's signed wake decision for this message and recipient (§11.5).

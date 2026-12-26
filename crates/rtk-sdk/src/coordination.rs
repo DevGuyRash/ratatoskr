@@ -373,12 +373,13 @@ impl Endpoint {
     pub async fn coordinate(&self, space: SpaceId, command: Command) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
             let thread = crate::space::load(ctx.tx, space)?.main_thread;
-            // `apply` judges a step as every member does. This device begins none of its own while
-            // it may have missed a stop.
-            if matches!(command, Command::BeginStep { .. })
-                && crate::missed::hole(ctx.tx, space)?.is_some()
-            {
-                return Err(Outcome::PolicyDenied.into());
+            // `apply` judges a step as every member does. What holds only this device's work, it asks
+            // itself.
+            if let Command::BeginStep { resume, .. } = command {
+                let andon = crate::andon::on_own_work(ctx, space)?;
+                if andon.stop_execution || (!resume && andon.pause_dispatch) {
+                    return Err(Outcome::PolicyDenied.into());
+                }
             }
             // Validate in a savepoint, then discard the preview: only sequence order mutates machines.
             ctx.tx

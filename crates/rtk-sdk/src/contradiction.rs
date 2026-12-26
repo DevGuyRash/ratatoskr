@@ -124,8 +124,23 @@ pub(crate) fn only_behind(tx: &Tx<'_>, record: &space::SpaceRecord) -> Result<bo
             .iter()
             .all(|(_, reason)| reason == crate::missed::BEHIND))
 }
-/// This device holds the members' state of `space` again: it no longer stands where it stopped.
+/// This device was let into `space` again and holds what one member handed it. What it has against
+/// somebody it keeps until another member confirms that state ([`confirmed_by`]).
 pub(crate) fn returned(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
+    if concerned(tx, space)?.is_empty() {
+        settled(tx, space)?;
+    }
+    Ok(())
+}
+/// `principal` confirmed the state that this device was handed in `space`.
+pub(crate) fn confirmed_by(tx: &Tx<'_>, space: SpaceId, principal: PrincipalId) -> Result<()> {
+    if concerned(tx, space)?.contains(&principal) {
+        return Ok(());
+    }
+    settled(tx, space)
+}
+/// Nothing is left of what stopped `space` here.
+pub(crate) fn settled(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
     tx.delete_prefix(kind::CONTRADICTION, space.as_bytes())?;
     for of in [FORK_POINT, CONCERNS, CONTRADICTION_SEEN] {
         tx.delete(of, space.as_bytes())?;
@@ -156,7 +171,7 @@ pub(crate) fn concerns(ctx: &Ctx<'_>, space: SpaceId, principal: PrincipalId) ->
     all.insert(principal);
     ctx.tx.put(CONCERNS, space.as_bytes(), &all)
 }
-fn concerned(tx: &Tx<'_>, space: SpaceId) -> Result<BTreeSet<PrincipalId>> {
+pub(crate) fn concerned(tx: &Tx<'_>, space: SpaceId) -> Result<BTreeSet<PrincipalId>> {
     Ok(tx.get(CONCERNS, space.as_bytes())?.unwrap_or_default())
 }
 /// Whom a decision about `space` shows as disputed: nobody where the evidence names somebody.

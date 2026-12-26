@@ -505,6 +505,13 @@ async fn an_approver_who_came_later_answers_whoever_that_question_was_put_to() {
     read_to(&erin, w.space, questions[3]).await;
     answers.push(answer(&erin, &e, w.at(questions[3]).await).await);
 
+    // What she approved, runs.
+    w.through(*answers.last().unwrap()).await;
+    for n in 1..=4 {
+        done(w.runs(id(n), &w.system).await);
+    }
+    assert_eq!(w.fake.counts().performed, 4);
+
     // And one that nobody signed.
     let mut forged = w.item(asked[4]).await.header;
     forged.statement.audience = everybody();
@@ -530,7 +537,9 @@ async fn an_approver_who_came_later_answers_whoever_that_question_was_put_to() {
     }
     w.through(*answers.last().unwrap()).await;
     stays_held(&w, 8220).await;
-    assert_eq!(w.fake.counts().performed, 0);
+    // The fifth she approved as well, and it waits.
+    w.runs(id(5), &w.system).await.unwrap_err();
+    assert_eq!(w.fake.counts().performed, 4);
     e.close().await;
     w.close().await;
 }
@@ -608,6 +617,7 @@ async fn a_private_cross_post_is_asked_about_as_privately() {
             cannot_read(&w.dave, message).await;
         }
         if forged {
+            // The first ran. This one was answered alike and waits.
             stays_held(&w, 8310).await;
         } else {
             let system = bob.export_system(plan).await.unwrap();

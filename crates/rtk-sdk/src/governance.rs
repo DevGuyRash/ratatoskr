@@ -2256,14 +2256,28 @@ impl Endpoint {
         .await
     }
 }
+/// Where the newest statement of an author about derivatives was sequenced that this device read, by
+/// space and author.
+const CONSENT_SAID: &str = "derivative-consent-said";
+pub(crate) fn consent_said(ctx: &Ctx<'_>, at: rtk_types::MessageRef, author: PrincipalId) -> Result<()> {
+    let key = rtk_codec::to_vec(&(at.space, author))?;
+    let before: Option<Seq> = ctx.tx.get(CONSENT_SAID, &key)?;
+    ctx.tx.put(CONSENT_SAID, &key, &before.max(Some(at.seq)))
+}
 pub(crate) fn derivative_narrowing_gate(
     ctx: &Ctx<'_>,
     record: &SpaceRecord,
     author: PrincipalId,
     thread: rtk_types::ThreadId,
 ) -> Result<()> {
-    // The author may have narrowed it, and this device never read that.
-    if crate::missed::may_have_taken_back(ctx.tx, record.space, author, Seq(0))? {
+    // The author may have narrowed it, and this device never read that. A later statement of theirs
+    // says what counts since.
+    let said: Option<Seq> = ctx.tx.get(
+        CONSENT_SAID,
+        &rtk_codec::to_vec(&(record.space, author))?,
+    )?;
+    let said = said.unwrap_or(Seq(0));
+    if crate::missed::may_have_taken_back(ctx.tx, record.space, author, said)? {
         return Err(Outcome::PolicyInputStale.into());
     }
     if let Some(projection) = ctx.tx.get::<rtk_proto::Signed<ConsentManifest>>(

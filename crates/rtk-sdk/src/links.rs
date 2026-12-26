@@ -749,10 +749,9 @@ fn authorize_creation(
     crate::recovery_evidence::require_ready(ctx)?;
     crate::facts::require_fresh_in(ctx, declaration.space)?;
     let record = crate::space::load(ctx.tx, declaration.space)?;
-    // A link an agent makes is an effect of its own, and it makes none while this device may have
-    // missed a stop.
+    // A link an agent makes is an effect of its own.
     if ctx.identity()?.credential.statement.kind != rtk_proto::PrincipalKind::Human
-        && crate::missed::hole(ctx.tx, declaration.space)?.is_some()
+        && crate::andon::on_own_work(ctx, declaration.space)?.stop_execution
     {
         return Err(Outcome::PolicyDenied.into());
     }

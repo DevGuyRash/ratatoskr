@@ -38,9 +38,9 @@ use crate::{Compose, Result, SdkError};
 pub(crate) const BEHIND: &str = "missing-control";
 
 /// The sealed control in which a device names what it went on without and asks for copies.
-pub(crate) const QUESTION: &str = "rtk-sdk.missed-controls/1";
+pub(crate) const QUESTION_CONTROL: &str = "rtk-sdk.missed-controls/1";
 /// The sealed control that hands one device a copy of a control it went on without.
-pub(crate) const COPY: &str = "rtk-sdk.missed-copy/1";
+pub(crate) const COPY_CONTROL: &str = "rtk-sdk.missed-copy/1";
 
 /// The controls this device went on without, by space and position.
 const MISSED: &str = "missed-control";
@@ -50,8 +50,8 @@ const HOLE: &str = "missed-control-hole";
 const BEFORE: &str = "missed-control-before";
 /// When this device asked for copies, by space.
 const SEARCH: &str = "missed-control-search";
-/// What another device said last that it lacks, by space and device.
-const LACKS: &str = "missed-control-lacks";
+/// How often this device was let in again here, and when it last was, by space.
+const RETURNS: &str = "missed-control-returns";
 /// When this device last handed a copy to another, by space, position and device.
 const GIVEN: &str = "missed-control-given";
 
@@ -61,7 +61,8 @@ pub(crate) const NAMED: usize = 256;
 const COPIES: usize = 32;
 /// How long the members have to answer before a device asks again.
 const PATIENCE: DurationMs = DurationMs::from_mins(5);
-/// How long a device waits for a copy before it comes back by a readmission.
+/// How long a device waits for a copy before it comes back by a readmission. It is also the longest
+/// that a device which was just let in again waits before it asks for that once more.
 const UNTIL: DurationMs = DurationMs::from_days(7);
 /// How many principals a device asks first, beside whoever sent what it lacks. Each further question
 /// asks four times as many.
@@ -89,10 +90,34 @@ struct Gap {
     received: bool,
     /// When this device noticed, by its own clock.
     since: Timestamp,
-    /// The state at this position can no longer be reconstructed.
+    /// No copy can close it any more: the state at this position can no longer be reconstructed, or
+    /// the content is gone.
     overtaken: bool,
+    /// Whether a holder that lacks nothing stated the same state since: it made no difference to that.
+    /// What its sender took back only from itself is not part of the state.
+    #[serde(default)]
+    agreed: bool,
+}
+impl Gap {
+    /// Whether the members had [`UNTIL`] to hand over a copy.
+    fn waited(&self, now: Timestamp) -> bool {
+        now >= self.since.saturating_add(UNTIL)
+    }
 }
 type Gaps = BTreeMap<Seq, Gap>;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct Returns {
+    times: u32,
+    last: Timestamp,
+}
+impl Returns {
+    /// How long this device waits before it asks to be let in again: twice as long each time.
+    fn rest(&self) -> DurationMs {
+        let first = crate::rejoin::REJOIN_WAIT.as_millis();
+        DurationMs::from_millis(first << self.times.saturating_sub(1).min(8)).min(UNTIL)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 struct Search {
@@ -130,10 +155,43 @@ fn gaps(tx: &Tx<'_>, space: SpaceId) -> Result<Gaps> {
 pub(crate) fn hole(tx: &Tx<'_>, space: SpaceId) -> Result<Option<Seq>> {
     tx.get(HOLE, space.as_bytes())
 }
-/// Whether this device went on without any control of `space`: what others do may rest on it, so
-/// nobody is accused.
+/// Whether this device went on without a control of `space` that may have changed its state: what
+/// others do may rest on it, so nobody is accused.
 pub(crate) fn any(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
-    tx.any_with_prefix(MISSED, space.as_bytes())
+    Ok(gaps(tx, space)?.values().any(|gap| !gap.agreed))
+}
+/// A holder that lacks nothing stated the state this device held at the start of `epoch`. What was
+/// missing before that made no difference, unless it is a hole: that one ends by its content alone.
+pub(crate) fn agreed(tx: &Tx<'_>, space: SpaceId, epoch: u64) -> Result<()> {
+    for (seq, mut gap) in gaps(tx, space)? {
+        if gap.epoch < epoch && !gap.hole && !gap.agreed {
+            gap.agreed = true;
+            tx.put(MISSED, &seq_key(space, seq), &gap)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether this device asks to be let into `record`'s space again: a hole is left that no copy closes,
+/// or none came in time. It goes on meanwhile, its people write and read, and its agents stay held. It
+/// stops only when the commit that replaces its leaf is sequenced. So nobody can take a space from its
+/// people with a control nobody can read. One return covers every hole up to then, and whoever could
+/// make this device ask over and over gets rarer and rarer answers.
+pub(crate) fn asks_to_return(tx: &Tx<'_>, record: &SpaceRecord, now: Timestamp) -> Result<bool> {
+    if record.state != SpaceState::Active || hole(tx, record.space)?.is_none() {
+        return Ok(false);
+    }
+    let before: Option<Returns> = tx.get(RETURNS, record.space.as_bytes())?;
+    if before.is_some_and(|of| of.last <= now && now < of.last.saturating_add(of.rest())) {
+        return Ok(false);
+    }
+    Ok(gaps(tx, record.space)?
+        .values()
+        .any(|gap| gap.hole && (gap.overtaken || gap.waited(now))))
+}
+/// Whether this device's stay in `space` began with such a return.
+pub(crate) fn came_back(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
+    tx.exists(RETURNS, space.as_bytes())
 }
 /// Whether `principal` may have taken back in `space` what it gave there itself at `given` (an
 /// approval, its consent to derivatives, the reach of its request) without this device having read it.
@@ -153,18 +211,21 @@ pub(crate) fn may_have_taken_back(
 ///
 /// Only what never reached it holds one up. What reached it and did not open took nobody's right
 /// where the host is honest, because it opened for no other member either, and any member could hold
-/// up its own removal with it.
-pub(crate) fn require_rights_known(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
-    if hole(tx, space)?.is_some()
-        && gaps(tx, space)?
+/// up its own removal with it. Nor does it hold one up for good: whoever read the change had
+/// [`UNTIL`] to hand it over, and a host could otherwise leave a space without anybody who can admit
+/// or remove somebody.
+pub(crate) fn require_rights_known(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
+    if hole(ctx.tx, space)?.is_some()
+        && gaps(ctx.tx, space)?
             .values()
-            .any(|gap| gap.hole && !gap.received)
+            .any(|gap| gap.hole && !gap.received && !gap.waited(ctx.now))
     {
         return Err(SdkError::MayBeBehind);
     }
     Ok(())
 }
-/// Refuse to admit anybody while this device may be behind: its newcomer would take its state.
+/// Refuse to let a device in again while this one may be behind: it would come back to the same doubt.
+/// A newcomer is told of the hole instead ([`replace`]).
 pub(crate) fn require_no_hole(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
     match hole(tx, space)? {
         Some(_) => Err(SdkError::MayBeBehind),
@@ -192,7 +253,7 @@ pub(crate) fn note(
     // What an earlier hole changed may have given its sender the right.
     let behind = hole(ctx.tx, space)?.is_some();
     let hole = takes_away
-        && (behind || sender.is_none_or(|sender| record.policy.exceeds_a_member(sender, at)));
+        && (behind || sender.is_none_or(|sender| record.policy.may_restrict_others(sender, at)));
     let gap = Gap {
         epoch: with_mls_read(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?.epoch))?,
         sender,
@@ -201,6 +262,7 @@ pub(crate) fn note(
         received,
         since: ctx.now,
         overtaken: false,
+        agreed: false,
     };
     if takes_away && !ctx.tx.exists(BEFORE, space.as_bytes())? {
         let before = (seq, crate::newcomer::cut(ctx, space)?);
@@ -247,26 +309,15 @@ pub(crate) fn burned(
     Ok(())
 }
 
-/// A commit started an epoch: what is missing from before it takes effect in its place no more, and
-/// a device it took out or let in again (`changed`) says anew what it lacks.
-pub(crate) fn epoch_started(
-    tx: &Tx<'_>,
-    space: SpaceId,
-    changed: impl Iterator<Item = DeviceId>,
-) -> Result<()> {
+/// A commit started an epoch: what is missing from before it takes effect in its place no more.
+pub(crate) fn epoch_started(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
     for (seq, mut gap) in gaps(tx, space)? {
         if gap.hole && !gap.overtaken {
             gap.overtaken = true;
             tx.put(MISSED, &seq_key(space, seq), &gap)?;
         }
     }
-    for device in changed {
-        tx.delete(LACKS, &lacks_key(space, device))?;
-    }
     tx.delete(BEFORE, space.as_bytes())
-}
-fn lacks_key(space: SpaceId, device: DeviceId) -> Vec<u8> {
-    [space.as_bytes().as_slice(), device.as_bytes()].concat()
 }
 
 /// The existing signed format for anchors and handoffs. This describes omissions for
@@ -286,7 +337,7 @@ pub(crate) fn stated(tx: &Tx<'_>, space: SpaceId, epoch: u64) -> Result<Missed> 
     let gaps = gaps(tx, space)?;
     let mut before = gaps
         .into_iter()
-        .filter(|(_, gap)| gap.epoch < epoch)
+        .filter(|(_, gap)| gap.epoch < epoch && !gap.agreed)
         .map(|(seq, _)| seq);
     let named = before.by_ref().take(NAMED).collect();
     Ok(Missed {
@@ -294,28 +345,53 @@ pub(crate) fn stated(tx: &Tx<'_>, space: SpaceId, epoch: u64) -> Result<Missed> 
         more: before.next().is_some(),
     })
 }
-/// This device takes the state its committer handed it at `commit`, and what is `handed` as missing
-/// in it. What it went on without in an earlier stay ends.
-pub(crate) fn replace(ctx: &Ctx<'_>, space: SpaceId, commit: Seq, handed: &Missed) -> Result<()> {
-    for of in [MISSED, LACKS, GIVEN] {
+/// This device takes the state its committer handed it at `commit`, and what is `handed` as missing in
+/// it, a `hole` among that if the committer had one: its newcomer may lack the same stop. What it went
+/// on without in an earlier stay ends. `again` says that it `came back` because of that.
+pub(crate) fn replace(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    commit: Seq,
+    (handed, hole): (&Missed, Option<Seq>),
+    again: bool,
+) -> Result<()> {
+    for of in [MISSED, GIVEN] {
         ctx.tx.delete_prefix(of, space.as_bytes())?;
     }
     for of in [HOLE, BEFORE, SEARCH] {
         ctx.tx.delete(of, space.as_bytes())?;
     }
-    for seq in handed.named.iter().take(NAMED).filter(|seq| **seq < commit) {
+    let named = handed.named.iter().take(NAMED).copied();
+    for seq in named.chain(hole).filter(|seq| *seq < commit) {
+        let hole = hole == Some(seq);
         let gap = Gap {
             epoch: 0,
             sender: None,
-            takes_away: false,
-            hole: false,
+            takes_away: hole,
+            hole,
             received: true,
             since: ctx.now,
-            overtaken: false,
+            overtaken: true,
+            agreed: false,
         };
-        ctx.tx.put(MISSED, &seq_key(space, *seq), &gap)?;
+        ctx.tx.put(MISSED, &seq_key(space, seq), &gap)?;
+        if hole {
+            ctx.tx.put(HOLE, space.as_bytes(), &seq)?;
+        }
     }
-    Ok(())
+    if !again {
+        return ctx.tx.delete(RETURNS, space.as_bytes());
+    }
+    let before: Option<Returns> = ctx.tx.get(RETURNS, space.as_bytes())?;
+    // One that had peace for long starts anew.
+    let recent = before.filter(|of| {
+        let twice = DurationMs::from_millis(2 * UNTIL.as_millis());
+        ctx.now < of.last.saturating_add(twice)
+    });
+    let times = recent.map_or(0, |of| of.times).saturating_add(1);
+    let last = ctx.now;
+    ctx.tx
+        .put(RETURNS, space.as_bytes(), &Returns { times, last })
 }
 
 /// Whether nobody holds the content of `held` any more: it burned, or passed the ceiling (§8.3).
@@ -337,34 +413,8 @@ fn left(ctx: &Ctx<'_>, record: &SpaceRecord, held: &MessageRecord) -> Result<Opt
     Ok(ceiling.map(|ceiling| at.saturating_add(ceiling).saturating_since(ctx.now)))
 }
 
-/// Whether a member is there that may let this device in again and has not said that it lacks the
-/// control at `seq` as well. Where nobody is, stopping would only take the space from its person.
-fn can_return(ctx: &mut Ctx<'_>, record: &SpaceRecord, seq: Seq) -> Result<bool> {
-    let me = ctx.principal()?;
-    let roster = space::roster(ctx, record.space)?;
-    let others = roster
-        .iter()
-        .filter(|member| member.device != ctx.inner.device);
-    let invites = |principal| record.policy.holds_at(principal, "invite", ctx.now);
-    // Where this principal is the only one that may invite, any other member stands in (§4.6).
-    let stands_in = invites(me)
-        && !roster
-            .iter()
-            .any(|member| member.principal != me && invites(member.principal));
-    for member in others {
-        let may = invites(member.principal) || stands_in && member.principal != me;
-        let lacks = ctx
-            .tx
-            .get::<BTreeSet<Seq>>(LACKS, &lacks_key(record.space, member.device))?;
-        if may && !lacks.is_some_and(|lacks| lacks.contains(&seq)) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// What is due about the gaps of `record`'s space, where `alone` says that no other device holds its
-/// state: stop to come back, or ask for copies. Returns the question that was queued.
+/// state: ask for copies. Returns the question that was queued.
 pub(crate) fn due(
     ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
@@ -390,18 +440,14 @@ pub(crate) fn due(
             gap.since = ctx.now;
             ctx.tx.put(MISSED, &seq_key(space, *seq), gap)?;
         }
-        let since = gap.since.max(record.opened_at);
-        let waited = ctx.now >= since.saturating_add(UNTIL);
-        let gone = match receive::message(ctx.tx, space, *seq)? {
-            Some(held) => lapsed(ctx, record, &held)?,
-            None => false,
-        };
-        if gap.hole && (gap.overtaken || gone || waited) && can_return(ctx, record, *seq)? {
-            space::contradict_with(ctx, space, BEHIND)?;
-            return Ok(None);
+        if !gap.overtaken
+            && let Some(held) = receive::message(ctx.tx, space, *seq)?
+            && lapsed(ctx, record, &held)?
+        {
+            gap.overtaken = true;
+            ctx.tx.put(MISSED, &seq_key(space, *seq), gap)?;
         }
-        // Nobody hands over what was sent before a device came.
-        if gap.epoch == 0 || gap.overtaken || gone || waited && !gap.hole {
+        if gap.overtaken || !gap.hole && gap.waited(ctx.now) {
             continue;
         }
         wanted.insert(*seq);
@@ -412,7 +458,7 @@ pub(crate) fn due(
         } else {
             DurationMs::ZERO
         };
-        first = first.min(since.saturating_add(turn));
+        first = first.min(gap.since.saturating_add(turn));
     }
     let mut search: Search = ctx.tx.get(SEARCH, space.as_bytes())?.unwrap_or_default();
     let asked_at = search.asked_at.filter(|at| *at <= ctx.now);
@@ -437,7 +483,7 @@ fn ask(
 ) -> Result<crate::OutboxId> {
     let lacks = lacks.into_iter().take(NAMED).collect();
     let body = rtk_codec::to_vec(&Question { lacks, circle })?;
-    outbox::queue(ctx, control(record, QUESTION, body))
+    outbox::queue(ctx, control(record, QUESTION_CONTROL, body))
 }
 fn control(record: &SpaceRecord, name: &str, body: Vec<u8>) -> Compose {
     let payload = Payload::Control(ControlPayload::Domain {
@@ -461,10 +507,8 @@ pub(crate) fn asked(
         max_seq_len: NAMED,
     };
     let question: Question = rtk_codec::from_slice_with_limits(bytes, limits)?;
-    ctx.tx
-        .put(LACKS, &lacks_key(space, device), &question.lacks)?;
     let record = space::load(ctx.tx, space)?;
-    if question.circle == 0 || !record.is_operational() {
+    if !record.is_operational() {
         return Ok(());
     }
     let answers = answers(ctx, &record, sender, question.circle)?;
@@ -513,7 +557,7 @@ pub(crate) fn asked(
             seq,
             body: bytes.to_vec(),
         };
-        let mut compose = control(&record, COPY, rtk_codec::to_vec(&copy)?);
+        let mut compose = control(&record, COPY_CONTROL, rtk_codec::to_vec(&copy)?);
         compose.audience = Audience::Principals([sender].into());
         // The copy outlives the original only where the floor makes it.
         if let Some(left) = left(ctx, &record, &held)? {
@@ -566,19 +610,14 @@ fn answers(
 
 /// A copy of a control this device went on without. It counts by itself: the header is the one the
 /// sequencer annotated at that position, its sender signed it, and the body is the one it commits to.
-pub(crate) fn given(
-    ctx: &mut Ctx<'_>,
-    space: SpaceId,
-    device: DeviceId,
-    bytes: &[u8],
-) -> Result<()> {
+pub(crate) fn given(ctx: &mut Ctx<'_>, space: SpaceId, bytes: &[u8]) -> Result<()> {
     let Repair { seq, body } = rtk_codec::from_slice(bytes)?;
     let key = seq_key(space, seq);
     let record = space::load(ctx.tx, space)?;
     let Some(mut gap) = ctx.tx.get::<Gap>(MISSED, &key)? else {
         return Ok(());
     };
-    if !gap.takes_away || gap.overtaken || gap.epoch == 0 || !record.is_operational() {
+    if !gap.takes_away || gap.overtaken || !record.is_operational() {
         return Ok(());
     }
     let Some(held) = receive::message(ctx.tx, space, seq)? else {
@@ -591,14 +630,6 @@ pub(crate) fn given(
     if !state_control::takes_away(copy.payload()) {
         return Err(Outcome::HeaderMismatch.into());
     }
-    // Whoever hands it over does not lack it, whatever it said before.
-    let lacks = lacks_key(space, device);
-    if let Some(mut said) = ctx.tx.get::<BTreeSet<Seq>>(LACKS, &lacks)?
-        && said.remove(&seq)
-    {
-        ctx.tx.put(LACKS, &lacks, &said)?;
-    }
-
     if state_control::of(copy.payload()).is_some() {
         let before: Option<(Seq, crate::newcomer::Cut)> = ctx.tx.get(BEFORE, space.as_bytes())?;
         let Some((from, cut)) = before.filter(|(from, _)| *from <= seq) else {
@@ -620,15 +651,7 @@ pub(crate) fn given(
     } else if !receive::take_copy(ctx, copy)? {
         return Err(Outcome::PolicyInputStale.into());
     }
-    close(ctx.tx, space, seq)?;
-    // Others may be waiting to hear that it can let them in again.
-    let still = gaps(ctx.tx, space)?.into_keys().collect();
-    let record = space::load(ctx.tx, space)?;
-    let said = ask(ctx, &record, still, 0);
-    if let Err(outcome) = receive::verdict(said)? {
-        tracing::info!(target: "rtk_sdk", %space, %outcome, "what this device lacks no more was not said");
-    }
-    Ok(())
+    close(ctx.tx, space, seq)
 }
 
 /// Judge the controls of the space's state at `positions` once more, in their order and at their

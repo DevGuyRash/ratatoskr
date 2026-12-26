@@ -1179,6 +1179,9 @@ enum Processed {
     RetiredProgress(DeliveryReport),
     Wait,
     WaitUntil(Timestamp),
+    /// A commit that replaces this device's leaf, as it had asked. What follows is for the new leaf,
+    /// which its Welcome brings.
+    Readmitted,
 }
 
 // A request that needs a fresher authority input cannot keep its space
@@ -1795,6 +1798,15 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                             &(statement.seq, deadline),
                         )?;
                     }
+                    return Ok(Step::Waiting);
+                }
+                // This device stops here, not before: until now its people wrote and read. The cursor
+                // stays before the commit, whose Welcome begins the new stay.
+                Ok(Processed::Readmitted) => {
+                    ctx.tx
+                        .raw()
+                        .execute_batch("ROLLBACK TO rtk_item; RELEASE rtk_item")?;
+                    space::contradict_with(ctx, statement.space, crate::missed::BEHIND)?;
                     return Ok(Step::Waiting);
                 }
                 Err(error) if item_error(&error) => {
@@ -2509,6 +2521,7 @@ fn with_savepoint<T>(tx: &Tx<'_>, apply: impl FnOnce() -> Result<T>) -> Result<T
 enum Decrypted {
     Application(Box<(Zeroizing<Vec<u8>>, Vec<u8>, DeviceCertificate)>),
     Commit(Box<rtk_mls::CommitSummary>),
+    Readmitted,
 }
 
 fn foreign_delivery(
@@ -2590,6 +2603,11 @@ fn foreign_delivery(
                         &group.info(p, v)?.members,
                         &summary,
                     )?;
+                    if record.state == SpaceState::Active
+                        && space::readmits(&summary, inner.device)
+                    {
+                        return Ok(Decrypted::Readmitted);
+                    }
                     group.merge(p, *staged, &consents, v, |_| Ok(()))?;
                     Ok(Decrypted::Commit(Box::new(summary)))
                 }
@@ -2599,6 +2617,7 @@ fn foreign_delivery(
     ctx.now = now;
     let (plaintext, aad, sender) = match processed {
         Ok(Decrypted::Application(parts)) => *parts,
+        Ok(Decrypted::Readmitted) => return Ok(Processed::Readmitted),
         Ok(Decrypted::Commit(summary)) => {
             space::record_commit(
                 ctx,

@@ -991,22 +991,27 @@ async fn a_device_that_missed_a_change_for_good_comes_back_by_itself() {
         bob.endpoint.space_info(group).await.unwrap().epoch >= epoch
     })
     .await;
-    tokio::time::timeout(WAIT * 3, async {
-        while state(&bob, group).await != SpaceState::Contradicted {
-            bob.endpoint.request_state_confirmations().await.unwrap();
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("the members say what they hold");
-    assert_eq!(state(&bob, other).await, SpaceState::Active);
+    // He goes on until somebody lets him in.
+    for of in [group, other] {
+        assert_eq!(state(&bob, of).await, SpaceState::Active);
+    }
+    judged(&bob, &b, group).await;
     let awaited = bob.endpoint.awaited_readmissions().await.unwrap();
     assert!(
         awaited.is_empty(),
         "it holds up no work elsewhere: {awaited:?}"
     );
 
-    returned((&bob, &b), &[(&alice, &a), (&carol, &c)], &[group]).await;
+    let back = async {
+        while bob.endpoint.space_info(group).await.unwrap().agents_held {
+            let _ = bob.endpoint.drive_rejoin(&b).await;
+            returned((&bob, &b), &[(&alice, &a), (&carol, &c)], &[group]).await;
+            bob.endpoint.request_state_confirmations().await.unwrap();
+        }
+    };
+    tokio::time::timeout(WAIT * 10, back)
+        .await
+        .expect("somebody lets him in");
     let view = bob.endpoint.authority_view(group, carol.principal).await;
     assert!(view.unwrap().rights.contains(&burn));
     eventually(&bob.endpoint, || async {

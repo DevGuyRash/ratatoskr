@@ -595,14 +595,20 @@ impl SpacePolicy {
             && self.permitted(principal, right)
     }
 
-    /// Whether `principal` holds anything at `now` that not every member holds. What a control of
-    /// anybody else can take away is only what its sender gave.
-    pub(crate) fn exceeds_a_member(&self, principal: PrincipalId, now: Timestamp) -> bool {
-        self.live_issuances(principal, now).next().is_some()
-            || self
-                .rights_at(principal, now)
-                .iter()
-                .any(|right| right.as_str() != "report" && !MEMBER_RIGHTS.contains(&right.as_str()))
+    /// Whether a control of `principal` can have stopped somebody else at `now` or taken a right from
+    /// them. Anybody else's can take back only what they gave, or end what they or a call of theirs
+    /// began.
+    pub(crate) fn may_restrict_others(&self, principal: PrincipalId, now: Timestamp) -> bool {
+        principal == self.creator
+            || [
+                "andon",
+                "space:admin",
+                "role:create",
+                "role:edit",
+                "grant:issue",
+            ]
+            .iter()
+            .any(|right| self.holds_at(principal, right, now))
     }
 
     /// When `principal` stops holding `right`, which it holds at `now`, if nothing changes: the
@@ -2879,7 +2885,7 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
         label_text,
         auditor: record.policy.auditor,
         confirmation: crate::newcomer::confirmation(ctx, space)?,
-        agents_held: crate::andon::held_here(ctx.tx, space)?,
+        agents_held: crate::andon::held_here(ctx, space)?,
         verification: if epoch == 0 && roster.is_empty() {
             rtk_kt::VerificationState::Unchecked
         } else {
@@ -3411,8 +3417,7 @@ pub(crate) fn returns(tx: &Tx<'_>, record: &SpaceRecord) -> Result<bool> {
 /// opens what follows its own admission.
 pub(crate) fn end_stay(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     with_mls(ctx, |p, _| Ok(Group::from_space(space).retire(p)?))?;
-    ctx.tx.delete_prefix(kind::AHEAD, space.as_bytes())?;
-    crate::contradiction::returned(ctx.tx, space)
+    ctx.tx.delete_prefix(kind::AHEAD, space.as_bytes())
 }
 
 /// Whether this returning device knew `principal` as a member of `record`'s space, or it is this
@@ -4483,8 +4488,9 @@ struct Staged {
     until: Timestamp,
 }
 fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Staged> {
-    // Both ordinary and link admissions hand over this device’s state.
-    crate::missed::require_no_hole(ctx.tx, offer.invitation.statement.space)?;
+    if readmission {
+        crate::missed::require_no_hole(ctx.tx, offer.invitation.statement.space)?;
+    }
     // Admitting a device is never done on stale authority (§5.1).
     facts::require_fresh_in(ctx, offer.invitation.statement.space)?;
     // Nor while this principal's recovery window withholds `invite` and `admit` (§4.6).
@@ -5040,10 +5046,14 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
     // A retry can leave more than one signed consent for this space. Select only the
     // KeyPackage named by this Welcome, then authenticate it before consuming any key.
     let (decision, _) = admission_consent_at(ctx, &statement, added_at, asked)?;
-    // A space this restored device is to return to takes a stranger to it only on its controller's
-    // word. One that removed it invites it like anybody else.
+    // A space this device is to return to takes a stranger to it, or somebody it has something against,
+    // only on its controller's word. One that removed it invites it like anybody else.
     let stranger = match &previous {
-        Some(record) if returns(ctx.tx, record)? => !knew_member(ctx, record, statement.inviter)?,
+        Some(record) if returns(ctx.tx, record)? => {
+            !knew_member(ctx, record, statement.inviter)?
+                || crate::contradiction::concerned(ctx.tx, record.space)?
+                    .contains(&statement.inviter)
+        }
         _ => false,
     };
     // The consent had to stand when the commit was sequenced. A device that was away since reads
@@ -5082,6 +5092,7 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
     let space = statement.space;
     if behind.is_some() {
         end_stay(ctx, space)?;
+        crate::contradiction::returned(ctx.tx, space)?;
     }
     let joined = with_mls(ctx, |p, v| {
         let v = &rtk_mls::Validation {
@@ -5576,6 +5587,10 @@ fn admission_path(requested: bool) -> &'static str {
     }
 }
 
+/// Whether a commit replaces the leaf of `device` with a fresh one of its own.
+pub(crate) fn readmits(summary: &CommitSummary, device: DeviceId) -> bool {
+    readmitted(summary).contains(&device)
+}
 /// The member devices whose leaf a commit replaces with a fresh one of theirs (§4.6 step 4).
 fn readmitted(summary: &CommitSummary) -> BTreeSet<DeviceId> {
     let removed = summary.removes.iter();

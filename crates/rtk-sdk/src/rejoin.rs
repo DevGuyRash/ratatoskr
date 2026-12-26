@@ -137,13 +137,20 @@ pub(crate) fn held_with(ctx: &crate::endpoint::Ctx<'_>, partner: &Partner) -> Re
     for record in space::all(ctx.tx)? {
         if record.state != SpaceState::Removed
             && (ctx.tx.exists(PARTNER_HELD, record.space.as_bytes())?
-                || space::returns(ctx.tx, &record)?)
+                || asks(ctx, &record)?)
             && crate::sequencer::partner(ctx.tx, record.space)?.as_ref() == Some(partner)
         {
             held.push(record.space);
         }
     }
     Ok(held)
+}
+
+/// Whether this device asks to be let into `record`'s space with a fresh leaf: it stopped until then, or
+/// it goes on there and is behind.
+fn asks(ctx: &crate::endpoint::Ctx<'_>, record: &space::SpaceRecord) -> Result<bool> {
+    Ok(space::returns(ctx.tx, record)?
+        || crate::missed::asks_to_return(ctx.tx, record, ctx.now)?)
 }
 
 /// Hold every space of a partner's broker until its resynchronization, after a start or a restore.
@@ -522,10 +529,12 @@ impl Endpoint {
         self.run(move |ctx| {
             let identity = ctx.identity()?;
             let record = space::load(ctx.tx, space)?;
-            if !space::returns(ctx.tx, &record)? {
+            if !asks(ctx, &record)? {
                 return Err(SdkError::Outcome(Outcome::PolicyDenied));
             }
-            if !space::knew_member(ctx, &record, readmitter)? {
+            if !space::knew_member(ctx, &record, readmitter)?
+                || crate::contradiction::concerned(ctx.tx, space)?.contains(&readmitter)
+            {
                 return Err(SdkError::Outcome(Outcome::NotAdmitted));
             }
             let keys = ctx.inner.keys();
@@ -592,8 +601,10 @@ impl Endpoint {
 const FLOW: &str = "rejoin-flow";
 /// A readmission this device was asked to perform, keyed by space and request.
 const READMIT: &str = "readmission-pending";
-/// How long a restored device waits for one readmitter before it asks another.
-const REJOIN_WAIT: DurationMs = DurationMs::from_hours(1);
+/// How long a restored device waits for one readmitter before it asks another. One that was let in
+/// because it was behind waits as long before it asks again, and longer each further time
+/// ([`crate::missed::asks_to_return`]).
+pub(crate) const REJOIN_WAIT: DurationMs = DurationMs::from_hours(1);
 /// How long each readmission commit is awaited in one pass.
 const COMMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 /// How long a readmitter waits after its first refused or failed step before it tries again; each
@@ -658,8 +669,8 @@ fn readmit_key(space: SpaceId, request: rtk_types::RequestId) -> Vec<u8> {
 /// The principal a restored device asks to readmit it: one the sequencer named, the next one after
 /// each that let a request lapse. A holder of `invite` this device knows comes before a member
 /// the sequencer names only because it knows of none. One this device did not know as a member
-/// ([`space::knew_member`]), and one its controller has since denied (§12.9), are never asked:
-/// `not-admitted` when that leaves nobody.
+/// ([`space::knew_member`]), one whose act or statement it disagreed with there, and one its
+/// controller has since denied (§12.9), are never asked: `not-admitted` when that leaves nobody.
 fn readmitter(
     ctx: &crate::endpoint::Ctx<'_>,
     space: SpaceId,
@@ -668,8 +679,12 @@ fn readmitter(
 ) -> Result<PrincipalId> {
     let record = space::load(ctx.tx, space)?;
     let me = ctx.principal()?;
+    let concerned = crate::contradiction::concerned(ctx.tx, space)?;
     let mut willing = Vec::new();
     for principal in &named.principals {
+        if concerned.contains(principal) {
+            continue;
+        }
         if *principal == me
             || space::knew_member(ctx, &record, *principal)?
                 && !space::consent_withdrawn(ctx, &record, *principal)?
@@ -772,7 +787,7 @@ impl Endpoint {
             .run(|ctx| {
                 let mut spaces = Vec::new();
                 for record in space::all(ctx.tx)? {
-                    if space::returns(ctx.tx, &record)? {
+                    if asks(ctx, &record)? {
                         spaces.push(record.space);
                     }
                 }
@@ -824,7 +839,7 @@ impl Endpoint {
             .run(move |ctx| {
                 Ok((
                     ctx.tx.exists(PARTNER_HELD, space.as_bytes())?,
-                    space::returns(ctx.tx, &space::load(ctx.tx, space)?)?,
+                    asks(ctx, &space::load(ctx.tx, space)?)?,
                 ))
             })
             .await?;
@@ -866,6 +881,7 @@ impl Endpoint {
             crate::outbox::cancel_space_sends(ctx, space)?;
             if record.state == SpaceState::Contradicted {
                 space::end_stay(ctx, space)?;
+                crate::contradiction::settled(ctx.tx, space)?;
             }
             record.state = SpaceState::Removed;
             crate::removal::forget(ctx.tx, space)?;
@@ -896,9 +912,9 @@ impl Endpoint {
         // It may have been answered in time all the same, while this device was away.
         if let Some(request) = late
             && self
-                .take_welcome(client, space, request)
+                .answered(client, space, request)
                 .await
-                .is_ok_and(|taken| taken)
+                .is_ok_and(|answered| answered)
         {
             return Ok(());
         }
@@ -909,14 +925,22 @@ impl Endpoint {
                 if named.principals.is_empty() {
                     return Ok(()); // Nobody is left to ask ([`stranded`]).
                 }
-                let (readmitter, request) = self
+                let chosen = self
                     .run(move |ctx| {
-                        Ok((
-                            readmitter(ctx, space, &named, lapsed)?,
-                            rtk_types::RequestId::from_bytes(ctx.random()),
-                        ))
+                        let active = space::load(ctx.tx, space)?.state == SpaceState::Active;
+                        match readmitter(ctx, space, &named, lapsed) {
+                            // It goes on there, whether or not somebody can let it in.
+                            Err(SdkError::Outcome(Outcome::NotAdmitted)) if active => Ok(None),
+                            chosen => Ok(Some((
+                                chosen?,
+                                rtk_types::RequestId::from_bytes(ctx.random()),
+                            ))),
+                        }
                     })
                     .await?;
+                let Some((readmitter, request)) = chosen else {
+                    return Ok(());
+                };
                 let rejoin = self.rejoin_request(space, readmitter).await?;
                 let submission = rtk_codec::to_vec(&RejoinSubmission { rejoin })?;
                 self.run_changed(move |ctx| {
@@ -950,12 +974,13 @@ impl Endpoint {
             self.run(move |ctx| ctx.tx.put(FLOW, space.as_bytes(), &sent))
                 .await?;
         }
-        self.take_welcome(client, space, flow.request).await?;
+        self.answered(client, space, flow.request).await?;
         Ok(())
     }
 
-    /// Join through the Welcome that answers `request`; whether there was one.
-    async fn take_welcome(
+    /// Join through the Welcome that answers `request`, if there is one. One that comes before this
+    /// device read the commit it belongs to waits for that.
+    async fn answered(
         &self,
         client: &crate::BrokerClient,
         space: SpaceId,
@@ -967,6 +992,12 @@ impl Endpoint {
         else {
             return Ok(false);
         };
+        let stopped = self
+            .run(move |ctx| space::returns(ctx.tx, &space::load(ctx.tx, space)?))
+            .await?;
+        if !stopped {
+            return Ok(true);
+        }
         let welcome: crate::space::Welcome = rtk_codec::from_slice(&welcome)?;
         self.meet_members(&welcome, client, None).await?;
         self.accept_welcome(welcome).await?;

@@ -940,6 +940,10 @@ fn gate(
         )? {
             return Ok(Gate::Settled(InboxState::Pending));
         }
+        // Whoever asked may have narrowed it. The copy may still come, and the request has a deadline.
+        if crate::safety::may_be_constrained(ctx, entry.message)? {
+            return Ok(Gate::Settled(InboxState::Pending));
+        }
     }
     if matches!(
         record.state,

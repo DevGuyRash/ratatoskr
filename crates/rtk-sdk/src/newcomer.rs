@@ -144,9 +144,10 @@ struct Handoff {
     /// How the roots of its members' orgs came to be the ones they are: a newcomer may have been
     /// installed before. Each authenticates itself.
     roots: Vec<crate::trust::OrgRootStatement>,
-    /// The controls the committer went on without: whatever they changed is missing in the state. None
-    /// of them may have taken anything away, or it would have admitted nobody.
+    /// The controls the committer went on without: whatever they changed is missing in the state.
     missed: missed::Missed,
+    /// The first of them that may have been a stop, or have taken a right from somebody.
+    hole: Option<Seq>,
 }
 impl rtk_proto::Statement for Handoff {
     fn statement_class(&self) -> StatementClass {
@@ -360,7 +361,6 @@ fn put_admissions(
         ctx.tx.delete(ADMISSION, &key(space, device))?;
         if device == ctx.inner.device {
             ctx.tx.delete(HANDOFF, space.as_bytes())?;
-            crate::andon::keep(ctx.tx, space, &BTreeMap::new())?;
             // The label may drop what it assumed while the speaking policy was unchecked.
             ctx.tx
                 .delete(crate::store::LABEL_INPUT_CACHE, space.as_bytes())?;
@@ -391,8 +391,7 @@ pub(crate) fn epoch_started(
         adds,
         removes.iter().map(|removed| removed.device),
     )?;
-    let changed = removes.iter().map(|removed| removed.device);
-    missed::epoch_started(ctx.tx, space, changed.chain(adds.iter().copied()))?;
+    missed::epoch_started(ctx.tx, space)?;
     crate::let_in::members_changed(ctx.tx, space, (committer.device, seq), adds, removes)?;
     let group = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?))?;
     let mut open = admissions(ctx.tx, space)?;
@@ -505,6 +504,7 @@ pub(crate) fn handoff(
         labels,
         roots,
         missed: missed::stated(ctx.tx, space, u64::MAX)?,
+        hole: missed::hole(ctx.tx, space)?,
     };
     // Leave room for signature, seal and field framing within the Welcome budget.
     let room = crate::identity_card::MAX_WELCOME.saturating_sub(
@@ -587,8 +587,8 @@ pub(crate) fn accept(
     check_documents(ctx, space, &state)?;
     crate::reporting::verify_held(space, &state.policy, &group.members)?;
     crate::bridge_approval::check_held(&state.policy, &state.bridges, &group.members, commit)?;
-    // Nobody signs that a stop was lifted, and one member says it here. Until another confirms it, this
-    // device goes on keeping to the stops it knew.
+    // Nobody signs that a stop was lifted, and one member says it here. Until another confirms it, or
+    // the log shows it, this device goes on keeping to the stops it knew.
     let mut stops = BTreeMap::new();
     if let Some(held) = held {
         if !crate::governance::continues(
@@ -612,7 +612,8 @@ pub(crate) fn accept(
     crate::calls::snapshot::install(ctx, space, state.calls.as_deref(), &group)?;
     ctx.tx.delete_prefix(ADMISSION, space.as_bytes())?;
     ctx.tx.delete(EVIDENCE, space.as_bytes())?;
-    missed::replace(ctx, space, commit, &handoff.missed)?;
+    let handed = (&handoff.missed, handoff.hole);
+    missed::replace(ctx, space, commit, handed, held.is_some())?;
     crate::verification::joined(ctx.tx, space)?;
     put_admissions(ctx, space, &state.admissions)?;
     // What is held now is exactly what was handed over, so the digest to compare is its.
@@ -622,11 +623,9 @@ pub(crate) fn accept(
     }
     if state.admissions.contains_key(&me) {
         ctx.tx.put(HANDOFF, space.as_bytes(), &signed)?;
-        // One that the state has as well ends in the log.
-        stops.retain(|scope, stop| state.andons.get(scope) != Some(stop));
-    } else {
-        stops.clear();
     }
+    // One that the state has as well ends in the log.
+    stops.retain(|scope, stop| state.andons.get(scope) != Some(stop));
     crate::andon::keep(ctx.tx, space, &stops)?;
     ctx.tx.put(
         VIEW,
@@ -730,8 +729,23 @@ pub(crate) fn receive_anchor(
         // Only a holder whose own state is confirmed vouches for it.
         return Err(Outcome::PolicyInputStale.into());
     }
+    let mine = open.get(&ctx.inner.device);
+    let source = mine.is_some_and(|mine| sources(&open, mine).contains(&sender));
     if agrees == Some(false) && complete {
+        // One whose admission rests on its committer's word alone may have been handed a false state,
+        // whatever that member said it lacks. It takes neither word, and returns through neither.
+        if let Some(mine) = mine
+            && missed::hole(ctx.tx, space)?.is_none()
+        {
+            for party in sources(&open, mine).into_iter().chain([sender]) {
+                crate::contradiction::concerns(ctx, space, party)?;
+            }
+            return space::contradict_with(ctx, space, missed::BEHIND);
+        }
         return Ok(());
+    }
+    if agrees == Some(true) && complete && !source && sender != ctx.principal()? {
+        missed::agreed(ctx.tx, space, anchor.epoch)?;
     }
     if !complete {
         // Members that hold one state decide alike whether this one agrees with it, and every member
@@ -747,8 +761,20 @@ pub(crate) fn receive_anchor(
         .iter()
         .filter(|(_, of)| of.epoch > anchor.epoch || sources(&open, of).contains(&sender))
         .map(|(device, of)| (*device, *of))
-        .collect();
-    put_admissions(ctx, space, &left)
+        .collect::<BTreeMap<_, _>>();
+    put_admissions(ctx, space, &left)?;
+    if mine.is_some() && !left.contains_key(&ctx.inner.device) {
+        // A second member says the same as the one that admitted this device.
+        crate::andon::keep(ctx.tx, space, &BTreeMap::new())?;
+        crate::contradiction::confirmed_by(ctx.tx, space, sender)?;
+    }
+    Ok(())
+}
+/// Whether this device came back to `space` because it was behind, and has no more than the word of
+/// the member that let it in for the state it holds.
+pub(crate) fn returned_unconfirmed(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+    Ok(missed::came_back(ctx.tx, space)?
+        && admission(ctx.tx, space, ctx.inner.device)?.is_some())
 }
 
 /// Two signed statements about one cut disagree: this device's own digest (or the one its
@@ -824,8 +850,9 @@ pub(crate) fn receive_request(ctx: &mut Ctx<'_>, space: SpaceId, device: DeviceI
 /// After an item of `space` was applied: queue the anchor this device owes an open admission.
 pub(crate) fn after_item(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     evidence_settled(ctx, space)?;
-    // One that may be behind vouches for nobody, and answers once it has read what it lacks.
-    if !ctx.tx.exists(DUE, space.as_bytes())? || missed::hole(ctx.tx, space)?.is_some() {
+    // One that may be behind vouches for nobody, and answers once it has read what it lacks. Nor does
+    // one that keeps to a stop which its state does not have.
+    if !ctx.tx.exists(DUE, space.as_bytes())? || crate::andon::held_here(ctx, space)? {
         return Ok(());
     }
     ctx.tx.delete(DUE, space.as_bytes())?;

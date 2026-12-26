@@ -566,16 +566,15 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
-            crate::missed::QUESTION if !own && !history_only => {
+            crate::missed::QUESTION_CONTROL if !own && !history_only => {
                 let device = header.statement.sender_device;
                 if let Err(error) = crate::missed::asked(ctx, record.space, (sender, device), bytes)
                 {
                     return Ok(Some(void(error)?));
                 }
             }
-            crate::missed::COPY if !own => {
-                let device = header.statement.sender_device;
-                if let Err(error) = crate::missed::given(ctx, record.space, device, bytes) {
+            crate::missed::COPY_CONTROL if !own => {
+                if let Err(error) = crate::missed::given(ctx, record.space, bytes) {
                     return Ok(Some(void(error)?));
                 }
             }
@@ -688,7 +687,7 @@ pub(crate) fn apply_sequenced(
                 // held nothing, and took it for the first. A loosening fails with `cas-conflict`, as
                 // a lost conditional register write does.
                 match crate::derivation::apply_consent(ctx, record.space, sender, name, bytes) {
-                    Ok(()) => {}
+                    Ok(()) => crate::governance::consent_said(ctx, message, sender)?,
                     Err(SdkError::Policy(rtk_policy::PolicyError::ProjectionRegressed)) => {
                         if sender == ctx.principal()? && name == crate::derivation::CONSENT_CONTROL
                         {
@@ -779,6 +778,7 @@ pub(crate) fn apply_sequenced(
                 ) {
                     return Ok(Some(void(error)?));
                 }
+                crate::governance::consent_said(ctx, message, sender)?;
             }
             crate::identity_journal::IDENTITY_CONTROL if !history_only && !own => {
                 if let Err(error) =

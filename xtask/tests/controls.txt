@@ -1,4 +1,4 @@
-space.controls/1
+space.controls/2
 AndonControl::PauseDispatch
 AndonControl::StopExecution
 ControlPayload::Andon
@@ -49,6 +49,8 @@ rtk-sdk.join-link/1
 rtk-sdk.leave-request
 rtk-sdk.locator-key
 rtk-sdk.mention-result
+rtk-sdk.missed-controls/1
+rtk-sdk.missed-copy/1
 rtk-sdk.observation/1
 rtk-sdk.on-behalf-of
 rtk-sdk.org-root

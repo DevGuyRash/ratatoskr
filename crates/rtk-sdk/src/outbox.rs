@@ -643,8 +643,8 @@ fn carries_content(payload: &Payload) -> Result<bool> {
                     crate::admission_key::KEY_CONTROL,
                     crate::ops::LOCATOR_KEY_CONTROL,
                     crate::space_close::CONTROL,
-                    crate::missed::QUESTION,
-                    crate::missed::COPY,
+                    crate::missed::QUESTION_CONTROL,
+                    crate::missed::COPY_CONTROL,
                 ]
                 .contains(&name.as_str()))
         }
@@ -1278,7 +1278,7 @@ pub(crate) fn commit_rests_on(
 /// the right away is on its way ahead of it. The sequencer leaves that one to its author. It is
 /// refused too while this device may have lost the right without hearing of it.
 pub(crate) fn require_lasting(ctx: &Ctx<'_>, record: &SpaceRecord, right: &str) -> Result<()> {
-    crate::missed::require_rights_known(ctx.tx, record.space)?;
+    crate::missed::require_rights_known(ctx, record.space)?;
     let me = ctx.principal()?;
     let mut policy = record.policy.clone();
     for payload in open_changes(ctx.tx, record.space)? {

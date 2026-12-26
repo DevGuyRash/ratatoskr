@@ -208,12 +208,17 @@ pub(crate) fn known(tx: &Tx<'_>, space: SpaceId) -> Result<BTreeMap<AndonScope, 
     Ok(stops)
 }
 
+/// Whether this device may be behind in `space`: it went on without what may have been a stop or have
+/// taken a right, or was let in again because of that and nobody else confirmed the state yet.
+fn in_doubt(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+    Ok(crate::missed::hole(ctx.tx, space)?.is_some()
+        || crate::newcomer::returned_unconfirmed(ctx, space)?)
+}
 /// The andon on what this device itself starts or carries out in `space`: the one in force for its
-/// principal with the stops it keeps to, and both controls while the device may be behind. What it
-/// never read may have been a stop, or have taken a right. It says nothing about anybody else's work,
-/// and no shared event is judged by it.
+/// principal with the stops it keeps to, and both controls while the device may be behind. It says
+/// nothing about anybody else's work, and no shared event is judged by it.
 pub(crate) fn on_own_work(ctx: &Ctx<'_>, space: SpaceId) -> Result<Andon> {
-    if crate::missed::hole(ctx.tx, space)?.is_some() {
+    if in_doubt(ctx, space)? {
         return Ok(Andon {
             pause_dispatch: true,
             stop_execution: true,
@@ -231,8 +236,8 @@ pub(crate) fn on_own_work(ctx: &Ctx<'_>, space: SpaceId) -> Result<Andon> {
 }
 /// Whether this device's agents are held in `space` by what only this device knows: it may be behind,
 /// or keeps to a stop that the member who let it in again does not know.
-pub(crate) fn held_here(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
-    Ok(crate::missed::hole(tx, space)?.is_some() || !kept(tx, space)?.is_empty())
+pub(crate) fn held_here(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+    Ok(in_doubt(ctx, space)? || !kept(ctx.tx, space)?.is_empty())
 }
 
 impl Endpoint {
