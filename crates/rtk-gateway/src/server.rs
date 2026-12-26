@@ -412,9 +412,6 @@ impl Gateway {
                 if args.space != registration.space {
                     return Err(Outcome::NotFound.into());
                 }
-                let generation = args
-                    .generation
-                    .unwrap_or(rtk_sdk::services::types::Generation(1));
                 let endpoint = self.endpoint.delegate(auth.context(args.request)?);
                 // What it may not see answers like what does not exist (§13.9).
                 let info = endpoint
@@ -424,6 +421,7 @@ impl Gateway {
                 if !registration.threads.contains(&info.thread) {
                     return Err(Outcome::NotFound.into());
                 }
+                let generation = args.generation.or_else(|| info.last_generation.next()).ok_or(Outcome::Fenced)?;
                 let id = endpoint
                     .claim_for(
                         args.space,

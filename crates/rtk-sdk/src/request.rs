@@ -61,6 +61,13 @@ pub(crate) struct RequestRecord {
 }
 
 impl RequestRecord {
+    pub(crate) fn last_generation(&self, tx: &Tx<'_>) -> Result<Generation> {
+        match self.claim {
+            Some(claim) => Ok(claim.generation),
+            None => Ok(tx.get("released-generation", &key(self.space, self.request_id()))?.unwrap_or(Generation(0))),
+        }
+    }
+
     pub fn message(&self) -> MessageRef {
         self.annotation.statement.message_ref()
     }
@@ -242,9 +249,7 @@ pub(crate) fn apply_claim(
     };
     match change {
         StateChange::Claim | StateChange::ClaimFor(_) => {
-            if held
-                .claim
-                .is_none_or(|claim| header.claim_generation > claim.generation)
+            if header.claim_generation > held.last_generation(tx)?
             {
                 held.claim = Some(ClaimRecord {
                     device: header.sender_device,
@@ -269,6 +274,7 @@ pub(crate) fn apply_claim(
             if held.claim.is_some_and(|claim| {
                 claim.device == header.sender_device && claim.generation == header.claim_generation
             }) {
+                tx.put("released-generation", &key(header.space, header.request_id), &header.claim_generation)?;
                 held.claim = None;
             }
         }

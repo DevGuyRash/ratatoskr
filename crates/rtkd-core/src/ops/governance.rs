@@ -1243,6 +1243,7 @@ pub async fn join_read(
     Ok(Some(crate::api::completed(
         OperationId::RequestGet,
         rtk_api::dto::RequestDetail {
+ claim: None,
             status: exchange_view(progress),
             request: None,
             result: None,

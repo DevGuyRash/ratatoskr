@@ -95,6 +95,7 @@ pub struct DelegateRequestInfo {
     pub thread: ThreadId,
     pub deadline: rtk_types::Timestamp,
     pub claim: Option<(Generation, rtk_types::Timestamp)>,
+    pub last_generation: Generation,
     /// Current deadline after all observed renewals.
     pub claim_expires_at: Option<rtk_types::Timestamp>,
     pub result: Option<(rtk_proto::ResultStatus, MessageRef)>,
@@ -394,6 +395,7 @@ pub(crate) fn request_info(
     Ok(DelegateRequestInfo {
         thread: held.header.statement.thread,
         deadline: held.deadline,
+        last_generation: held.last_generation(ctx.tx)?,
         claim: held.claim.map(|c| (c.generation, c.at)),
         claim_expires_at: held.claim.map(|c| c.expires()),
         result: held.result.clone(),

@@ -690,6 +690,11 @@ pub(crate) fn roster_key() -> rtk_proto::DedupKey {
     state_key("roster", &[])
 }
 
+// Separate from the ancestry row so pre-upgrade requests still decode.
+fn pool_key(request: RequestId) -> rtk_proto::DedupKey {
+    state_key("claim-pool", request.as_bytes())
+}
+
 fn request_key(request: RequestId) -> rtk_proto::DedupKey {
     state_key("request", request.as_bytes())
 }
@@ -2038,12 +2043,9 @@ where
             self.check_request(&mut txn, &caller, &header, &role_rights, now, proven_parent)
                 .await?;
         }
-        if let Some(change) = header.claimed_state_change
-            && !closing
-        {
-            self.apply_claim(&mut txn, &caller, &header, change, now)
-                .await?;
-        }
+        let report = if let Some(change) = header.claimed_state_change && !closing {
+            self.apply_claim(&mut txn, &caller, &header, change, now).await?
+        } else { None };
         if self
             .track_request(&mut txn, &caller, &header, digest, now)
             .await?
@@ -2090,6 +2092,18 @@ where
             return Err(BrokerError::Failed(
                 "store sequence diverged from the sequencer",
             ));
+        }
+        if header.kind == Kind::Request {
+            // The audience is fixed when sequenced. A later joiner cannot take old work.
+            let eligible: BTreeSet<DeviceId> = self.roster.members.iter().filter_map(|(device, member)| {
+                let addressed = match &header.audience {
+                    rtk_proto::Audience::Principals(targets) => targets.contains(&member.principal),
+                    rtk_proto::Audience::ThreadSubscribers => true,
+                };
+                (addressed && self.can_claim(member.principal, now)).then_some(*device)
+            }).collect();
+            let reference = MessageRef { space: self.space, seq: acceptance.seq, header_digest: digest };
+            txn.put(StateTable::Registers, pool_key(header.request_id), encode(&(reference, eligible))?).await?;
         }
         if let Some(body) = &body {
             let message = crate::posts::Sequenced {
@@ -2148,6 +2162,9 @@ where
                 Err(error) => retention::retry(&shared, self.space, &error),
             }
             return Err(error.into());
+        }
+        if let Some((sender, denial)) = report {
+            self.shared.hub.send(sender, &Frame::wrap(0, &denial)?);
         }
         self.retention_next = retention_next;
         if closure.is_some() {
@@ -2616,6 +2633,10 @@ where
                 .is_some())
     }
 
+    fn can_claim(&self, principal: PrincipalId, now: Timestamp) -> bool {
+        authorize(&self.shared.registry, principal, &self.rights_of(principal), rights::CLAIM, self.space, None, now).is_ok()
+    }
+
     /// Apply a claimed state change under the fence (§14.2), mirroring the claim into the
     /// store's claim table, which the evidence journal fences attempts against (§10.4).
     async fn apply_claim(
@@ -2625,7 +2646,7 @@ where
         header: &rtk_proto::PublicHeader,
         change: StateChange,
         now: Timestamp,
-    ) -> BrokerResult<()> {
+    ) -> BrokerResult<Option<(DeviceId, rtk_proto::Denial)>> {
         let request = header.subject_request();
         let Some(request_record) = txn
             .get(StateTable::Registers, request_key(request))
@@ -2655,11 +2676,33 @@ where
                 record.claim = None;
             }
         }
+        let pool = txn.get(StateTable::Registers, pool_key(request)).await?
+            .map(|bytes| decode::<(MessageRef, BTreeSet<DeviceId>)>(&bytes)).transpose()?;
+        let mut eligible = BTreeSet::new();
+        if let Some((_, devices)) = &pool {
+            if change.is_claim() && !devices.contains(&caller.device) {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+            eligible.clone_from(devices);
+            if change == StateChange::Decline {
+                // Retain past declines for the coordinator, but do not wait for a device
+                // that can no longer take this work.
+                for device in devices.difference(&record.declined) {
+                    if *device == caller.device { continue; }
+                    let active = match self.roster.members.get(device) {
+                        Some(entry) => self.can_claim(entry.principal, now)
+                            && !self.shared.is_revoked(entry.principal, *device).await?,
+                        None => false,
+                    };
+                    if !active { eligible.remove(device); }
+                }
+            }
+        }
         let mut coordinator = ClaimCoordinator::from_stored(
             request,
             record.last_generation,
             record.claim,
-            BTreeSet::new(),
+            eligible,
             record.declined.clone(),
         )?;
         coordinator.set_quorum(QuorumStatus::Established);
@@ -2708,7 +2751,7 @@ where
                     ClaimState::Held(claim)
                         if claim.accepts(caller.device, header.claim_generation, now) =>
                     {
-                        Ok(())
+                        Ok(None)
                     }
                     _ => Err(BrokerError::refused(Outcome::Fenced)),
                 };
@@ -2725,7 +2768,7 @@ where
             | StateChange::Dispute
             | StateChange::ResolveDispute
             | StateChange::CloseSpace => {
-                return Ok(());
+                return Ok(None);
             }
         }
         record.last_generation = coordinator.next_generation();
@@ -2735,6 +2778,14 @@ where
         };
         if change == StateChange::Decline {
             record.declined.insert(caller.device);
+        }
+        let mut report = None;
+        if change == StateChange::Decline && coordinator.exhausted()
+            && let Some((message, _)) = pool {
+            closed = true;
+            let denial = rtk_proto::Denial { message, outcome: Outcome::NoWillingExecutor };
+            crate::reports::keep(txn, request_record.requester, &[denial.clone().into()]).await?;
+            report = Some((request_record.requester, denial));
         }
         if closed {
             record.closed_at = Some(now);
@@ -2759,7 +2810,7 @@ where
             closed_at: record.closed_at,
         })
         .await?;
-        Ok(())
+        Ok(report)
     }
 
     /// A request addressed to principals that opted into a broker-enforced dispatch filter is
@@ -3739,6 +3790,10 @@ where
     /// that was removed since still answers for what it read before.
     async fn denied(&mut self, caller: Caller, denial: rtk_proto::Denial) -> BrokerResult<()> {
         self.shared.journals.require_not_fail_closed()?;
+        // Only the coordinator knows that every eligible worker declined.
+        if denial.outcome == Outcome::NoWillingExecutor {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
         self.reader(&caller, denial.message.seq).await?;
         let lease = self.writable().await?;
         let mut txn = self.begin(lease).await?;

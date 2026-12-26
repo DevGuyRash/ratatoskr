@@ -331,6 +331,7 @@ async fn act(live: &Arc<Live>, request: Request) -> Result<Value> {
             crate::api::completed(
                 operation,
                 dto::RequestDetail {
+ claim: super::request::claim_view(&snapshot),
                     status: super::request::view(snapshot),
                     request,
                     result,
@@ -341,12 +342,8 @@ async fn act(live: &Arc<Live>, request: Request) -> Result<Value> {
             space(input.space)?;
             let thread = request_thread(live, input.request).await?;
             let snapshot = snapshot(live, input.request).await?;
-            let generation = input.generation.unwrap_or_else(|| {
-                snapshot
-                    .claim
-                    .and_then(|claim| claim.1.next())
-                    .unwrap_or(Generation(1))
-            });
+            let generation = input.generation.or_else(|| snapshot.last_generation.next())
+                .ok_or_else(|| Error::refused(Outcome::Fenced, super::request::FENCED))?;
             let id = acting(live, input.request)
                 .await?
                 .claim_for(scope.space, thread, input.request, generation, input.lease)
@@ -419,7 +416,7 @@ async fn act(live: &Arc<Live>, request: Request) -> Result<Value> {
             let request = input.result.request;
             let thread = request_thread(live, request).await?;
             if held_generation(live, request, None).await? != input.generation {
-                return Err(Error::refused(Outcome::Fenced, "result claim generation"));
+                return Err(Error::refused(Outcome::Fenced, super::request::FENCED));
             }
             let output = rtk_sdk::encode_json(&input.result.output).map_err(domain)?;
             let id = acting(live, request)

@@ -1950,3 +1950,66 @@ fn agents_nobody_knows_ask_to_join_and_everybody_reads_everybody() {
 fn agents_enrolled_an_hour_ago_are_admitted_by_what_the_log_says_now() {
     strangers_ask_to_join(Duration::from_secs(65 * 60));
 }
+
+/// §6.6 and §10.4. Both agents are eligible, including the requester in this pool.
+#[test]
+fn a_decline_survives_restart_and_only_the_last_decline_closes_the_request() {
+    let mut machine = Installation::new();
+    let first = machine.done(None, &["up"]);
+    let second = machine.done(Some("bob"), &["up"]);
+    let bob = text(&second, "principal");
+    operator_edits(machine.state.path(), "[consent]\noperations = [\"send\"]\n");
+    machine.run_daemon();
+    let dm = machine.done(None, &["dm", bob]);
+    let space = text(&dm, "space");
+    machine.done(None, &["send", "--space", space, "--text", "pool"]);
+    let thread = machine.receives(Some("bob"), "pool")["thread"].clone();
+    for tag in [71, 72] {
+        let request = json!(rtk_types::RequestId::from_bytes([tag; 16]));
+        let submission = json!({
+            "space":space, "thread":thread, "request":request, "operation":"send",
+            "args":{"text":"report progress"}, "deadline":rtk_env::Clock::now(&rtk_env::SystemClock).as_millis()+3_600_000,
+            "wake":"none", "targets":[first["principal"],bob], "idempotency_key":request
+        });
+        machine.done(None, &["request","submit","--args",&submission.to_string()]);
+        let reference = json!({"space":space,"request":request}).to_string();
+        let get = ["request","get","--args",&reference];
+        machine.eventually("work arrives", || {
+            (machine.rtk(Some("bob"), &get)["status"] == "completed").then_some(())
+        });
+        let mut claim = json!({"space":space,"request":request,"lease":300_000});
+        let held = machine.done(Some("bob"), &["claim","--args",&claim.to_string()]);
+        assert_eq!(held["generation"],1);
+        claim["generation"] = json!(1);
+        machine.done(Some("bob"), &["claim","release","--args",&claim.to_string()]);
+        machine.eventually("first decline returns work to the pool", || {
+            let read = machine.done(None, &get);
+            (read["status"]["outcome"] == "declined-by-executor" && read["claim"].is_null()).then_some(())
+        });
+        machine.stop_daemon();
+        machine.run_daemon();
+        claim["generation"] = Value::Null;
+        let held = machine.done(None, &["claim","--args",&claim.to_string()]);
+        assert_eq!(held["generation"],2);
+        assert_eq!(machine.done(None, &get)["claim"]["generation"],2);
+        let mut answer = json!({"space":space,"generation":1,"result":{"request":request,"status":"completed","output":"ready"}});
+        assert_eq!(machine.refused(Some("bob"), &["result","--args",&answer.to_string()]),"fenced");
+        if tag == 71 {
+            answer["generation"] = json!(2);
+            machine.done(None, &["result","--args",&answer.to_string()]);
+            assert_eq!(machine.done(None,&get)["result"]["message"]["content"]["output"]["value"], "ready");
+        } else {
+            claim["generation"] = json!(2);
+            machine.done(None, &["claim","release","--args",&claim.to_string()]);
+            machine.stop_daemon();
+            machine.run_daemon();
+            machine.eventually("terminal decline reaches the requester", || {
+                let read = machine.done(None,&get);
+                (read["status"]["outcome"] == "no-willing-executor"
+                    && read["status"]["state"] == "operationally-closed"
+                    && read["status"]["accepted"] == false && read["result"].is_null()).then_some(())
+            });
+        }
+    }
+    machine.stop_daemon();
+}

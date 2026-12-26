@@ -244,6 +244,7 @@ async fn joining(gateway: &Gateway, input: dto::RequestRef) -> Result<serde_json
         .filter(|progress| progress.space == input.space)
         .ok_or(Outcome::NotFound)?;
     serde_json::to_value(dto::RequestDetail {
+ claim: None,
         status: join_view(progress),
         request: None,
         result: None,

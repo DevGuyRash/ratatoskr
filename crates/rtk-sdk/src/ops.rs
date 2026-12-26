@@ -181,6 +181,8 @@ pub struct RequestSnapshot {
     pub outcome: Option<Outcome>,
     pub result: Option<(ResultStatus, MessageRef)>,
     pub claim: Option<(DeviceId, Generation, Timestamp)>,
+    /// A decline releases the device but never resets the fence.
+    pub last_generation: Generation,
     /// Sequencer deadline, including earlier renewals that extended it further.
     pub claim_expires_at: Option<Timestamp>,
 }
@@ -2000,6 +2002,7 @@ impl Endpoint {
             crate::safety::retire(ctx, space, &lifecycle)?;
             // Until somebody takes the request, an executor's refusal is what became of it.
             let open = record.claim.is_none() && record.result.is_none();
+            let last_generation = record.last_generation(ctx.tx)?;
             let declined = match open && record.requester == ctx.principal()? {
                 true => crate::client::denial(ctx.tx, record.message())?,
                 false => None,
@@ -2012,7 +2015,10 @@ impl Endpoint {
                 deadline: record.deadline,
                 state: lifecycle.state(),
                 accepted: lifecycle.accepted(),
-                outcome: declined.or(lifecycle.outcome_at(ctx.now)),
+                last_generation,
+                outcome: if open && last_generation != Generation(0) && lifecycle.outcome_at(ctx.now) == Some(Outcome::DurablyQueued) {
+                    Some(Outcome::DeclinedByExecutor)
+                } else { declined.or(lifecycle.outcome_at(ctx.now)) },
                 result: record.result,
                 claim_expires_at: record.claim.map(|claim| claim.expires()),
                 claim: record

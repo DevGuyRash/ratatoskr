@@ -5,6 +5,7 @@ use rtk_types::Generation;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+pub(super) const FENCED: &str = "Stop work. Check the device, generation and expiry with rtk request get --args using space and request. Never retry a stale generation.";
 const BROKER_WAIT: Duration = Duration::from_secs(30);
 
 /// Dispatch the request lifecycle through the endpoint's typed request machine. The daemon owns
@@ -154,6 +155,7 @@ pub(super) async fn dispatch(
             crate::api::completed(
                 operation,
                 rtk_api::dto::RequestDetail {
+ claim: claim_view(&snapshot),
                     status: view(snapshot),
                     request,
                     result,
@@ -209,16 +211,11 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?
                 .ok_or_else(|| Error::refused(Outcome::NotFound, "request"))?;
-            let generation = input.generation.unwrap_or_else(|| {
+            let generation = input.generation.or_else(|| {
                 if operation == OperationId::ClaimRenew {
-                    snapshot.claim.map_or(Generation(1), |claim| claim.1)
-                } else {
-                    snapshot
-                        .claim
-                        .and_then(|claim| claim.1.next())
-                        .unwrap_or(Generation(1))
-                }
-            });
+                    snapshot.claim.map(|claim| claim.1)
+                } else { snapshot.last_generation.next() }
+            }).ok_or_else(|| Error::refused(Outcome::Fenced, FENCED))?;
             let client = endpoint.sequencer().await?;
             if operation == OperationId::Claim {
                 EffectRunner::new(endpoint.endpoint().clone())
@@ -254,7 +251,7 @@ pub(super) async fn dispatch(
                         .is_some_and(|claim| claim.0 == endpoint.device() && claim.1 == generation)
                 })
                 .and_then(|request| request.claim_expires_at)
-                .ok_or_else(|| Error::refused(Outcome::Fenced, "claim projection"))?;
+                .ok_or_else(|| Error::refused(Outcome::Fenced, FENCED))?;
             crate::api::completed(
                 operation,
                 rtk_api::dto::ClaimResult {
@@ -274,7 +271,7 @@ pub(super) async fn dispatch(
                 .ok_or_else(|| Error::refused(Outcome::NotFound, "request"))?;
             let claim = snapshot
                 .claim
-                .ok_or_else(|| Error::refused(Outcome::Fenced, "claim"))?;
+                .ok_or_else(|| Error::refused(Outcome::Fenced, FENCED))?;
             let generation = input.generation.unwrap_or(claim.1);
             let id = endpoint
                 .endpoint()
@@ -300,7 +297,7 @@ pub(super) async fn dispatch(
                 .claim
                 .is_some_and(|claim| claim.0 == endpoint.device() && claim.1 == input.generation)
             {
-                return Err(Error::refused(Outcome::Fenced, "result claim generation"));
+                return Err(Error::refused(Outcome::Fenced, FENCED));
             }
             let output = rtk_sdk::encode_json(&input.result.output).map_err(domain)?;
             let outbox = endpoint
@@ -907,6 +904,12 @@ async fn readable(
         }
         Err(error) => Err(error),
     }
+}
+
+pub(super) fn claim_view(snapshot: &RequestSnapshot) -> Option<rtk_api::dto::ClaimView> {
+    if snapshot.state != rtk_delivery::RequestState::Submitted { return None; }
+    let (device, generation, _) = snapshot.claim?;
+    Some(rtk_api::dto::ClaimView { device, generation, expires: snapshot.claim_expires_at? })
 }
 
 pub(super) fn view(snapshot: RequestSnapshot) -> rtk_api::dto::RequestView {
