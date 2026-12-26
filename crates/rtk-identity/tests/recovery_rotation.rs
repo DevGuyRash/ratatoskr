@@ -48,6 +48,7 @@ fn signed_rotation(
         principal,
         new_key: next.verifying_key(),
         rotated_at: Timestamp::from_millis(time),
+        old_key: None,
     };
     let approval = device
         .sign(DEVICE_SET_RECOVERY_KEY_ROTATION, &statement)

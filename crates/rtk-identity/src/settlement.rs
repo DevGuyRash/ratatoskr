@@ -16,12 +16,12 @@
 
 use crate::core::{
     DEVICE_SET_RECOVERY_KEY_ROTATION, DeviceSet, DeviceSetRecoveryRemoval, DeviceSetRemoval,
-    JournalPoint, RecoveryKeyRotation,
+    RecoveryKeyRotation,
 };
 use crate::error::IdentityError;
 use crate::journal::DeviceSetChange;
 use rtk_crypto::{Signature, VerifyingKey};
-use rtk_proto::Signed;
+use rtk_proto::{Admitter, Signed};
 use rtk_types::{DeviceId, PrincipalId};
 use serde::{Deserialize, Serialize};
 
@@ -81,16 +81,13 @@ impl RecoverySettlement {
         self.signed_by(set.active_with(&self.signer), set, code)
     }
 
-    /// The same where the journal holds it, at `point`.
-    pub(crate) fn check_at(
-        &self,
-        set: &DeviceSet,
-        point: JournalPoint,
-    ) -> Result<(), IdentityError> {
-        let code = set
-            .recovery_key_at(point)
-            .ok_or(IdentityError::NotAdmitted)?;
-        self.signed_by(set.member_with(&self.signer, point), set, &code)
+    /// The same where `by` signed for its device and `set` may have gone on since.
+    pub(crate) fn checks_with(&self, by: Admitter, set: &DeviceSet, code: &VerifyingKey) -> bool {
+        let by = match by {
+            Admitter::Device(by) => Some(by),
+            _ => None,
+        };
+        self.signed_by(by, set, code).is_ok()
     }
 
     fn signed_by(

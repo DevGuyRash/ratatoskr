@@ -133,6 +133,7 @@ async fn a_recovery_signer_bound_ahead_is_replaced_by_a_rightly_dated_one() {
         principal: alice.principal,
         new_key: second.verifying_key(),
         rotated_at: pki.now(),
+        old_key: None,
     };
     let device_signature = signer
         .sign(rtk_identity::DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation)

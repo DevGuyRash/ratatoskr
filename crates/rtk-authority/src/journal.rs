@@ -241,6 +241,9 @@ fn walk(
             }
             DeviceSetChange::KeyRotated { ref rotation, .. }
                 if !history.set.had(rotation.device, &rotation.new_key) => {}
+            // A device that never came.
+            DeviceSetChange::Removed { ref removal, .. }
+                if history.set.device(removal.statement.device).is_none() => {}
             change => changes.push(PlacedChange {
                 after_certificates: devices.len(),
                 change,

@@ -350,6 +350,8 @@ async fn recover<P: JournalApplier, J: JournalStore>(
     let mut changes = history.changes.iter().peekable();
     // The key each device signs with at this point of the history.
     let mut keys = std::collections::BTreeMap::new();
+    // The removals of devices that come later.
+    let mut ahead = std::collections::BTreeMap::new();
     for held in &record.devices {
         keys.insert(held.statement.device, held.statement.device_key);
         let signer = match held.statement.admitted_by {
@@ -380,16 +382,32 @@ async fn recover<P: JournalApplier, J: JournalStore>(
             certificate: held.clone(),
             signer,
         });
+        if let Some(removal) = ahead.remove(&held.statement.device) {
+            removals.push(rtk_sdk::DeviceRemoval {
+                after_certificates: chain.len(),
+                ..removal
+            });
+        }
         while let Some(placed) = changes.next_if(|placed| placed.after_certificates == chain.len())
         {
             use rtk_identity::DeviceSetChange as Change;
             let after_certificates = placed.after_certificates;
             match placed.change.clone() {
-                Change::Removed { removal, signer } => removals.push(rtk_sdk::DeviceRemoval {
-                    after_certificates,
-                    removal,
-                    signer,
-                }),
+                Change::Removed { removal, signer } => {
+                    let device = removal.statement.device;
+                    let there = keys.contains_key(&device);
+                    let removal = rtk_sdk::DeviceRemoval {
+                        after_certificates,
+                        removal,
+                        signer,
+                        signed_after: (!there).then_some(after_certificates),
+                    };
+                    if there {
+                        removals.push(removal);
+                    } else {
+                        ahead.insert(device, removal);
+                    }
+                }
                 Change::KeyRotated { rotation, .. } => {
                     keys.insert(rotation.device, rotation.new_key);
                     rotations.push(rtk_sdk::KeyRotationRecord {

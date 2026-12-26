@@ -554,14 +554,14 @@ impl PrincipalFacts {
         root: Result<OrgRoot>,
         held: Option<&Self>,
     ) -> Result<DeviceSet> {
-        if self
+        if self.removals.iter().any(|r| {
+            r.after_certificates == 0
+                || r.after_certificates > self.chain.len()
+                || (r.signed_after).is_some_and(|at| at == 0 || at >= r.after_certificates)
+        }) || self
             .removals
-            .iter()
-            .any(|r| r.after_certificates == 0 || r.after_certificates > self.chain.len())
-            || self
-                .removals
-                .windows(2)
-                .any(|pair| pair[0].after_certificates > pair[1].after_certificates)
+            .windows(2)
+            .any(|pair| pair[0].after_certificates > pair[1].after_certificates)
         {
             return Err(SdkError::Outcome(Outcome::Malformed));
         }

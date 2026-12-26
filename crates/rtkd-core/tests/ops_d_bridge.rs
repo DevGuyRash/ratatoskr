@@ -1129,6 +1129,7 @@ async fn with_a_lost_device(
         after_certificates: 2,
         removal: Signed::sign(removal, &first.unwrap().unwrap()).unwrap(),
         signer,
+        signed_after: None,
     });
     facts
 }

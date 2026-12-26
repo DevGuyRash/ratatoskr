@@ -1505,12 +1505,20 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                         &certificate.statement.device_key,
                     )?;
                 }
+                set.remove_ahead(certificate.statement.device);
             }
             while let Some(placed) =
                 changes.next_if(|placed| placed.after_certificates == index + 1)
             {
                 match placed.change {
-                    DeviceSetChange::Removed { removal, signer } => set.remove(removal, &signer)?,
+                    // A device may be removed before it is there.
+                    DeviceSetChange::Removed { removal, signer } => {
+                        if set.device(removal.statement.device).is_some() {
+                            set.remove(removal, &signer)?;
+                        } else {
+                            set.remove_later(removal, &signer)?;
+                        }
+                    }
                     DeviceSetChange::KeyRotated { rotation, .. } => {
                         set.apply_device_key_rotation(rotation)?;
                     }

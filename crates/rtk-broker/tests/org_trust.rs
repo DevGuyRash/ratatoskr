@@ -441,6 +441,7 @@ fn announcement(
         principal: certificate.statement.principal,
         new_key: next.verifying_key(),
         rotated_at: certificate.statement.issued_at,
+        old_key: None,
     };
     IdentityRecord::Recovery {
         announcement: Signed::sign(RecoveryAnnouncement::recovered(&certificate.statement), key)

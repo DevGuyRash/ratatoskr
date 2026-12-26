@@ -435,6 +435,7 @@ async fn no_member_closes_a_space_to_people_who_never_met_it() {
         )
         .unwrap(),
         signer: own_key(&frank).verifying_key(),
+        signed_after: None,
     });
     bob.endpoint.record_principal(cleared).await.unwrap();
 

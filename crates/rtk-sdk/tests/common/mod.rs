@@ -1188,6 +1188,7 @@ pub async fn sponsor(pki: &Pki, human: &Member, agent: &mut Member, seed: u64) -
         )
         .unwrap(),
         signer: device_key.verifying_key(),
+        signed_after: None,
     }];
     facts.kt.push(pki.kt_entry(entry(&second.statement)));
     endpoint.record_principal(facts.clone()).await.unwrap();

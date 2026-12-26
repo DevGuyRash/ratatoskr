@@ -49,6 +49,7 @@ fn removal(member: &Member, at: Timestamp) -> PrincipalFacts {
         )
         .unwrap(),
         signer: key.verifying_key(),
+        signed_after: None,
     });
     facts
 }

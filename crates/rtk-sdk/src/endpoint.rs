@@ -1050,6 +1050,7 @@ impl Endpoint {
                 after_certificates: facts.chain.len(),
                 removal,
                 signer,
+                signed_after: None,
             });
             facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)
         })

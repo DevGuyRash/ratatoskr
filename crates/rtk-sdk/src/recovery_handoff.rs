@@ -266,6 +266,7 @@ impl Endpoint {
                 let rotation = rtk_identity::RecoveryKeyRotation {
                     principal,
                     new_key: next,
+                    old_key: Some(key),
                     rotated_at: facts.next_change_at(ctx.now),
                 };
                 let keys = ctx.inner.keys();

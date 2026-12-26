@@ -94,6 +94,7 @@ impl Device {
             principal: recovered.principal,
             new_key: next.verifying_key(),
             rotated_at: recovered.issued_at,
+            old_key: None,
         };
         let device_signature = self
             .key

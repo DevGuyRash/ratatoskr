@@ -429,7 +429,18 @@ pub(crate) fn objection_to(
         return Err(IdentityError::NotAdmitted);
     }
     let (principal, digest) = (event.principal, event.digest()?);
-    let window = event.sequenced_at..event.window_ends;
+    // It has to stand behind the announcement and to be dated before the window ends. No other date
+    // matters: the server's clock may have been set back since the announcement. Only where nothing
+    // says where they stand (`JournalPoint::from`) the dates have to.
+    let from = match announced.position {
+        u64::MAX => event.sequenced_at,
+        _ => Timestamp::from_millis(0),
+    };
+    let window = from..event.window_ends;
+    let behind = |at: &crate::JournalPoint| at.position >= announced.position;
+    let device_vetoes = &device_vetoes[device_vetoes.partition_point(|(_, at)| !behind(at))..];
+    let recovery_vetoes =
+        &recovery_vetoes[recovery_vetoes.partition_point(|(_, at)| !behind(at))..];
     let recovered = event
         .device
         .filter(|_| event.kind == RecoveryEventKind::RecoveredWithRecoveryKey);
@@ -461,7 +472,7 @@ pub(crate) fn objection_to(
         now,
         &window,
     );
-    Ok(by_device.into_iter().chain(by_code).min())
+    Ok((by_device.into_iter().chain(by_code)).min_by_key(|at| at.position))
 }
 
 /// Constructs a recovery event with the bound-checked objection window.

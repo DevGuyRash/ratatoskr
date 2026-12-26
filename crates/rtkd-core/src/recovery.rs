@@ -592,6 +592,7 @@ fn handed_over(
     let rotation = RecoveryKeyRotation {
         principal,
         new_key: signer(next)?.verifying_key(),
+        old_key: Some(old.verifying_key()),
         rotated_at: at,
     };
     Ok(Signed {

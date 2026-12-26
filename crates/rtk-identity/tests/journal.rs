@@ -1100,6 +1100,7 @@ fn journal_position_decides_lifecycle_changes_sequenced_in_the_same_instant() {
         principal: p.id,
         new_key: fresh.verifying_key(),
         rotated_at: at(11 * HOUR),
+        old_key: None,
     };
     let signed_rotation = Signed::sign(recovery_rotation.clone(), &p.recovery).unwrap();
     let device_signature = p
@@ -1323,6 +1324,7 @@ fn a_veto_stands_after_its_device_is_removed_or_the_recovery_signer_rotates() {
             principal: p.id,
             new_key: next.verifying_key(),
             rotated_at: at(rotated_at),
+            old_key: None,
         };
         let signed = Signed::sign(rotation.clone(), &p.recovery).unwrap();
         let device_signature = p
@@ -2664,14 +2666,52 @@ fn whoever_was_there_before_a_recovery_may_object_to_it() {
     let state = p.replay_with(&devices, &set, &entries, &[], 200 * HOUR);
     assert_eq!(state.controller_set.unwrap().keys(), new.set().keys());
 
-    // Where the removal reached the journal before the recovery, that device has no voice in it.
-    let devices = begun_devices;
+    // The recovered device cannot silence it by having its removal journaled first: that counts only
+    // where the recovery brings its signer.
     let before = [
         (5 * HOUR, silenced),
         (10 * HOUR, announced),
         (20 * HOUR, by(&p.device)),
     ];
-    let state = p.replay_with(&devices, &set, &before, &[], 200 * HOUR);
+    let state = p.replay_with(&begun_devices, &set, &before, &[], 200 * HOUR);
+    assert_eq!(state.controller_set.unwrap().keys(), set.keys());
+
+    // Where a device that was there removed it before the recovery, it has no voice in that.
+    let other = DeviceId::from_bytes([62; 16]);
+    let certificate = DeviceCertificate {
+        device: other,
+        device_key: linked_key.verifying_key(),
+        admitted_by: Admitter::Device(first),
+        issued_at: at(4 * HOUR),
+        ..new.certificate.statement.clone()
+    };
+    let certificate = Signed::sign(certificate, &p.device).unwrap();
+    let mut devices = p.devices.clone();
+    devices
+        .admit_certificate(certificate, &p.device.verifying_key(), at(4 * HOUR))
+        .unwrap();
+    let removal = DeviceSetRemoval {
+        principal: p.id,
+        device: first,
+        removed_at: at(5 * HOUR),
+    };
+    let removal = Signed::sign(removal, &linked_key).unwrap();
+    let signer = linked_key.verifying_key();
+    devices.remove(removal.clone(), &signer).unwrap();
+    let next = SigningKey::generate(&mut SeededRng::from_u64(4539), KeyClass::RecoverySigner);
+    let new = Recovered::with(&p, &devices, [&p.recovery, &next], 60, 9);
+    let removed = DeviceSetChange::Removed { removal, signer };
+    let mut entries = vec![
+        (
+            5 * HOUR,
+            IdentityEvent::Record(IdentityRecord::DeviceSet(removed)),
+        ),
+        (10 * HOUR, new.announced(Some(new.named(&p, &p.recovery)))),
+    ];
+    let seen = p.replay_with(&new.devices, &set, &entries, &[], 12 * HOUR);
+    let digest = seen.recoveries[0].event.as_ref().unwrap().digest().unwrap();
+    entries.push((20 * HOUR, object(&p, digest, &p.device)));
+    let state = p.replay_with(&new.devices, &set, &entries, &[], 200 * HOUR);
     assert_eq!(state.controller_set.unwrap().keys(), new.set().keys());
 }
 
@@ -2921,6 +2961,7 @@ fn next_code(
         principal: p.id,
         new_key: new.verifying_key(),
         rotated_at: at(rotated_at),
+        old_key: None,
     };
     let agreed = key
         .sign(DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation)
@@ -3371,6 +3412,7 @@ fn a_recovery_reads_with_and_without_controllers() {
         principal: p.id,
         new_key: p.recovery.verifying_key(),
         rotated_at: at(9 * HOUR),
+        old_key: None,
     };
     for controllers in [None, Some(new.named(&p, &p.recovery))] {
         let IdentityEvent::Record(record) = new.announced(controllers.clone()) else {
@@ -3406,7 +3448,6 @@ fn a_recovery_reads_with_and_without_controllers() {
 /// authority of that recovery cannot be used to remove the phone in turn.
 #[test]
 fn a_void_code_can_neither_remove_the_decider_nor_hand_over() {
-    use rtk_identity::history::{ChainEntry, History};
     let c = Contested::new(false);
     let mut entries = c.entries.clone();
     entries.push((
@@ -3423,38 +3464,119 @@ fn a_void_code_can_neither_remove_the_decider_nor_hand_over() {
         32 * HOUR,
         IdentityEvent::Record(IdentityRecord::Settlement(Box::new(late))),
     ));
+    let (set, _) = followed(&c.p, &c.p.devices, &c.set, &entries);
+    assert!(!set.device(c.new.device).unwrap().is_active());
+    assert!(set.device(c.phone).unwrap().is_active());
+    assert_eq!(set.recovery_key(), Some(c.codes[0].verifying_key()));
+}
+
+/// The devices of `p` that everybody derives from `entries`, beginning with `devices`, and whether
+/// somebody objected to a recovery.
+fn followed(
+    p: &Principal,
+    devices: &DeviceSet,
+    controllers: &ControllerSet,
+    entries: &[(u64, IdentityEvent)],
+) -> (DeviceSet, bool) {
+    use rtk_identity::history::{ChainEntry, History};
     let entries: Vec<_> = (1..)
         .zip(entries)
         .map(|(position, (when, event))| JournaledIdentity {
             position,
-            sequenced_at: at(when),
-            event,
+            sequenced_at: at(*when),
+            event: event.clone(),
         })
         .collect();
-    let DeviceSetEntryKind::Certificate(first) = &c.p.devices.entries()[0].kind else {
-        panic!()
+    let DeviceSetEntryKind::Certificate(first) = &devices.entries()[0].kind else {
+        panic!("a set begins with a certificate");
+    };
+    let first = ChainEntry {
+        certificate: first.clone(),
+        signer: p.device.verifying_key(),
     };
     let index = JournalIndex::of(&entries);
-    let history = History::new(
-        c.p.devices.clone(),
-        ChainEntry {
-            certificate: first.clone(),
-            signer: c.p.device.verifying_key(),
-        },
-        at(33 * HOUR),
-        false,
-        &index,
-    )
-    .follow(
-        &entries,
-        &mut ContestedDevices::default(),
-        Some(&c.set),
-        Some(&c.p.root),
-    )
-    .unwrap();
-    assert!(!history.set.device(c.new.device).unwrap().is_active());
-    assert!(history.set.device(c.phone).unwrap().is_active());
-    assert_eq!(history.set.recovery_key(), Some(c.codes[0].verifying_key()));
+    let mut contested = ContestedDevices::default();
+    let history = History::new(devices.clone(), first, at(200 * HOUR), false, &index)
+        .follow(&entries, &mut contested, Some(controllers), Some(&p.root))
+        .unwrap();
+    (history.set, !contested.is_empty())
+}
+
+/// §4.6: the 72 hours to object to a recovery run between the recovery and the objection. An entry that
+/// the server dated a year ahead, before the recovery or while the hours run, neither ends nor
+/// stretches them, and its clock may have been set back in between.
+#[test]
+fn an_entry_dated_a_year_ahead_moves_no_window_to_object() {
+    let p = Principal::new();
+    let set = p.set(2);
+    let new = Recovered::new(&p);
+    let recovered = new.announced(Some(new.named(&p, &p.recovery)));
+    let seen = p.replay_with(
+        &new.devices,
+        &set,
+        &[(10 * HOUR, recovered.clone())],
+        &[],
+        11 * HOUR,
+    );
+    let digest = seen.recoveries[0].event.as_ref().unwrap().digest().unwrap();
+    let first = DeviceId::from_bytes([43; 16]);
+    let desk = SigningKey::generate(&mut SeededRng::from_u64(4621), KeyClass::Device);
+    let certificate = DeviceCertificate {
+        device: DeviceId::from_bytes([64; 16]),
+        device_key: desk.verifying_key(),
+        admitted_by: Admitter::Device(first),
+        issued_at: at(HOUR),
+        ..new.certificate.statement.clone()
+    };
+    let linked = DeviceSetChange::Admitted {
+        certificate: Signed::sign(certificate, &p.device).unwrap(),
+        signer: p.device.verifying_key(),
+    };
+    let ahead = IdentityEvent::Record(IdentityRecord::DeviceSet(linked));
+    let ahead = (365 * 24 * HOUR, ahead);
+    for (last, counts) in [(82 * HOUR - 1, true), (82 * HOUR, false)] {
+        // The recovered device removes the first one: that stands where nobody objected.
+        let objected = (last, object(&p, digest, &p.device));
+        let removal = DeviceSetRemoval {
+            principal: p.id,
+            device: first,
+            removed_at: at(83 * HOUR),
+        };
+        let removed = DeviceSetChange::Removed {
+            removal: Signed::sign(removal, &new.key).unwrap(),
+            signer: new.key.verifying_key(),
+        };
+        let removed = IdentityEvent::Record(IdentityRecord::DeviceSet(removed));
+        let recovered = (10 * HOUR, recovered.clone());
+        let removed = (83 * HOUR, removed);
+        let [before, during] = [[&ahead, &recovered], [&recovered, &ahead]];
+        for begun in [&[&recovered][..], &during, &before] {
+            let entries = begun.iter().copied().chain([&objected, &removed]);
+            let entries: Vec<_> = entries.cloned().collect();
+            let (devices, contested) = followed(&p, &p.devices, &set, &entries);
+            assert_eq!(contested, counts);
+            assert_eq!(devices.device(first).unwrap().is_active(), counts);
+        }
+    }
+}
+
+/// §4.6: whoever writes the deciding device's key beside a removal that it never signed ends no
+/// contested recovery with it.
+#[test]
+fn a_removal_that_nobody_signed_settles_nothing() {
+    let c = Contested::new(false);
+    let mut entries = c.entries.clone();
+    let forged = |signed_by: &SigningKey| {
+        IdentityEvent::Record(IdentityRecord::DeviceSet(DeviceSetChange::Removed {
+            removal: c.removal(c.new.device, signed_by),
+            signer: c.phone_key.verifying_key(),
+        }))
+    };
+    entries.push((30 * HOUR, forged(&c.new.key)));
+    let state =
+        c.p.replay_with(&c.devices, &c.set, &entries, &[], 31 * HOUR);
+    assert!(state.contested_recovery().is_some());
+    assert!(state.void_codes.is_empty());
 }
 
 /// §4.5. A carried history and a locally held one have the same rotation reserve.

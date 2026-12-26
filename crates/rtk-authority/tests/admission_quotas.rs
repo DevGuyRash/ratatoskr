@@ -63,6 +63,7 @@ fn recovery(
         principal,
         new_key: next.verifying_key(),
         rotated_at: f.clock.now(),
+        old_key: None,
     };
     let admission = rtk_identity::RecoveryAdmission {
         device_signature: key

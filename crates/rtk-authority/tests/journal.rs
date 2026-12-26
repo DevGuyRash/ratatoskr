@@ -95,6 +95,7 @@ impl Person {
             principal: self.principal,
             new_key: next.verifying_key(),
             rotated_at: f.clock.now(),
+            old_key: None,
         };
         let change = DeviceSetChange::RecoveryRotated {
             device_signature: self
@@ -122,6 +123,7 @@ impl Person {
             principal: self.principal,
             new_key: next.verifying_key(),
             rotated_at: f.clock.now(),
+            old_key: None,
         };
         RecoveryAdmission {
             device_signature: key

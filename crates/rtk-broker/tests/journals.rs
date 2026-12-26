@@ -603,6 +603,7 @@ fn spent(
         principal: device.principal,
         new_key: next.verifying_key(),
         rotated_at: now(),
+        old_key: None,
     };
     let spent = rtk_identity::SpentCode {
         signer: code.verifying_key(),
@@ -1475,6 +1476,7 @@ async fn recovery_codes(env: Env) {
         principal: other.principal,
         new_key: next.verifying_key(),
         rotated_at: now(),
+        old_key: None,
     };
     let changed = |by: &rtk_crypto::SigningKey, code: &rtk_crypto::SigningKey| {
         IdentityRecord::DeviceSet(DeviceSetChange::RecoveryRotated {
@@ -1543,6 +1545,7 @@ async fn recovery_settled(env: Env) {
         principal,
         new_key: settled.verifying_key(),
         rotated_at: now(),
+        old_key: None,
     };
     let settlement = RecoverySettlement {
         removal: Signed::sign(removal, &laptop.key).unwrap(),

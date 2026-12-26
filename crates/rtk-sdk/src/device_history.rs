@@ -6,8 +6,8 @@
 //! of what came when. It is derived again whenever something was added:
 //!
 //! 1. The entries that were read, in their order, from the principal's first device on. An entry that
-//!    does not check is tried again once a later one brought its missing dependency, in the order
-//!    they have in the journal. What a device that came through a contested recovery signs after the
+//!    does not check is tried again once a later one brought the one thing it waits for, and counts
+//!    there. No date decides that order. What a device that came through a contested recovery signs after the
 //!    objection counts for nothing. Everybody who read as far has this alike.
 //! 2. Behind that, as if the journal had it next, what this endpoint was told and no entry says: by a
 //!    card, by a space, or by this device itself. It counts as long as it checks there. It never makes
@@ -18,8 +18,8 @@
 //! any more is dropped, and counts once the journal has it.
 //!
 //! Each batch reads and replays the whole journal. Single notices can therefore cost quadratic
-//! work in total. Indexes avoid searching the prefix for each ordinary change. Late objections,
-//! unresolved code dependencies and changes learned outside the journal can require extra passes.
+//! work in total. Indexes avoid searching the prefix for each ordinary change. Late objections, a void
+//! recovery code and changes learned outside the journal can require extra passes.
 
 use crate::Result;
 use crate::device_changes::ByCertificate;
@@ -40,7 +40,7 @@ use std::collections::{BTreeSet, HashMap};
 /// The principals whose history here was derived from all that is held of their journal. What an
 /// earlier version kept has no such mark, and nor has a history that could not be derived: the next
 /// read of the journal tries again.
-const DERIVED: &str = "device-history-derived-v2";
+const DERIVED: &str = "device-history-derived-v3";
 
 /// Whether what is held of `principal` was derived from all that is held of their journal.
 pub(crate) fn derived(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<bool> {
@@ -179,11 +179,8 @@ pub(crate) fn derive(
     // and changes submitted to final validation, across the entire derivation.
     let mut visits = journal.len();
     let first = crate::first_code::in_force(ctx, &held, &journal)?;
-    // Settlements also depend on controller holdings at earlier positions.
-    let settles = journal
-        .iter()
-        .any(|e| matches!(record_in(e), Some(IdentityRecord::Settlement(_))));
-    if !settles {
+    // What an objection leads to also depends on who held the controllers.
+    if !journal.iter().filter_map(record_in).any(objects) {
         journal.retain(|entry| decides(&entry.event));
     }
     let start = PrincipalFacts {
@@ -327,7 +324,9 @@ fn told_in(facts: &PrincipalFacts) -> Vec<Told> {
             };
             tell(change, Some(entry.certificate.clone()));
         }
-        for held in &after.removals {
+        // What was decided before its device came was told then too.
+        let there = (after.removals.iter()).filter(|held| held.signed_after.is_none());
+        for held in there.chain(&after.ahead) {
             let change = DeviceSetChange::Removed {
                 removal: held.removal.clone(),
                 signer: held.signer,

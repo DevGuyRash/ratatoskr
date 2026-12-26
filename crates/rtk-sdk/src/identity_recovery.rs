@@ -668,6 +668,7 @@ impl Endpoint {
                     after_certificates,
                     removal: settlement.removal.clone(),
                     signer: settlement.signer,
+                    signed_after: None,
                 });
                 let after = tried.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust);
                 let next = crate::receive::verdict(after)?
