@@ -660,7 +660,11 @@ pub fn grant_wake(input: WakeGrantInput<'_>) -> Result<WakeGrant, WakeError> {
         });
     }
 
-    if let Some(covering_level) = coalescer.covering_level(now, recipient, granted) {
+    // Each safe-point request has its own deadline and report. It cannot borrow a
+    // previous grant, even when two requests arrive within one briefing window.
+    if requested != WakeLevel::Interrupt
+        && let Some(covering_level) = coalescer.covering_level(now, recipient, granted)
+    {
         return Ok(WakeGrant {
             requested,
             granted: WakeLevel::None,

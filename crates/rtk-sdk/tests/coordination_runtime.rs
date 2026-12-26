@@ -990,13 +990,14 @@ async fn interrupt_recipient_reports_are_visible_to_the_sender_and_deadlines_nev
         bob.endpoint.notices(space).await.unwrap().len() == 1
     })
     .await;
+    bob.endpoint.set_wake_ceiling(WakeLevel::Interrupt);
     let mut compose = Compose::new(
         space,
         thread,
         Payload::Interrupt(rtk_proto::InterruptPayload {
             request: None,
             reason: "yield before next tool".into(),
-            deadline: pki.now().saturating_add(DurationMs::from_secs(30)),
+            deadline: pki.now().saturating_add(DurationMs::from_secs(7)),
         }),
     );
     compose.audience = Audience::Principals([bob.principal].into());
@@ -1006,7 +1007,7 @@ async fn interrupt_recipient_reports_are_visible_to_the_sender_and_deadlines_nev
     a.wait_accepted(id, WAIT).await.unwrap();
     let interrupt = alice.endpoint.sent_ref(id).await.unwrap();
     common::eventually(&bob.endpoint, || async {
-        bob.endpoint.cooperative_interrupt(interrupt).await.is_ok()
+        bob.endpoint.inbox_entry(interrupt).await.unwrap().is_some()
     })
     .await;
     let dispatched = bob
@@ -1016,6 +1017,37 @@ async fn interrupt_recipient_reports_are_visible_to_the_sender_and_deadlines_nev
         .unwrap()
         .expect("interrupt dispatch");
     assert_eq!(dispatched.message, interrupt);
+    assert_eq!(dispatched.level, WakeLevel::Interrupt);
+    // Even a previous interrupt in the same window cannot cover a refused one.
+    broker.grant_no_wake(1);
+    let mut refused = Compose::new(
+        space,
+        thread,
+        Payload::Interrupt(rtk_proto::InterruptPayload {
+            request: None,
+            reason: "no broker grant".into(),
+            deadline: pki.now().saturating_add(DurationMs::from_secs(5)),
+        }),
+    );
+    refused.audience = Audience::Principals([bob.principal].into());
+    refused.wake = WakeLevel::Interrupt;
+    refused.wake_targets.insert(bob.principal);
+    let refused_id = alice.endpoint.send(refused).await.unwrap();
+    a.wait_accepted(refused_id, WAIT).await.unwrap();
+    let refused = alice.endpoint.sent_ref(refused_id).await.unwrap();
+    common::eventually(&bob.endpoint, || async {
+        bob.endpoint.inbox_entry(refused).await.unwrap().is_some()
+    })
+    .await;
+    assert!(bob.endpoint.next_dispatch().await.unwrap().is_none());
+    assert_eq!(
+        bob.endpoint
+            .cooperative_interrupt(refused)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotFound
+    );
     assert!(
         dispatched
             .active_notices
@@ -1041,6 +1073,13 @@ async fn interrupt_recipient_reports_are_visible_to_the_sender_and_deadlines_nev
             })
     })
     .await;
+    clock.advance(DurationMs::from_secs(7));
+    let SafetyView::Interrupt(expired) =
+        bob.endpoint.cooperative_interrupt(interrupt).await.unwrap()
+    else {
+        panic!("interrupt")
+    };
+    assert_eq!(expired.state(), InterruptState::DeadlineMissed);
     for (index, could_not) in [false, true].into_iter().enumerate() {
         let mut compose = Compose::new(
             space,
@@ -1052,13 +1091,19 @@ async fn interrupt_recipient_reports_are_visible_to_the_sender_and_deadlines_nev
             }),
         );
         compose.audience = Audience::Principals([bob.principal].into());
+        compose.wake = WakeLevel::Interrupt;
+        compose.wake_targets.insert(bob.principal);
         let id = alice.endpoint.send(compose).await.unwrap();
         a.wait_accepted(id, WAIT).await.unwrap();
         let next = alice.endpoint.sent_ref(id).await.unwrap();
         common::eventually(&bob.endpoint, || async {
-            bob.endpoint.cooperative_interrupt(next).await.is_ok()
+            bob.endpoint.inbox_entry(next).await.unwrap().is_some()
         })
         .await;
+        assert_eq!(
+            bob.endpoint.next_dispatch().await.unwrap().unwrap().message,
+            next
+        );
         let report = if could_not {
             SafetyCommand::CouldNotInterrupt { interrupt: next }
         } else {
@@ -1096,13 +1141,19 @@ async fn interrupt_recipient_reports_are_visible_to_the_sender_and_deadlines_nev
         }),
     );
     compose.audience = Audience::Principals([bob.principal].into());
+    compose.wake = WakeLevel::Interrupt;
+    compose.wake_targets.insert(bob.principal);
     let id = alice.endpoint.send(compose).await.unwrap();
     a.wait_accepted(id, WAIT).await.unwrap();
     let delayed = alice.endpoint.sent_ref(id).await.unwrap();
     common::eventually(&bob.endpoint, || async {
-        bob.endpoint.cooperative_interrupt(delayed).await.is_ok()
+        bob.endpoint.inbox_entry(delayed).await.unwrap().is_some()
     })
     .await;
+    assert_eq!(
+        bob.endpoint.next_dispatch().await.unwrap().unwrap().message,
+        delayed
+    );
     a.close().await;
     let id = bob
         .endpoint

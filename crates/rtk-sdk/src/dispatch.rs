@@ -105,20 +105,28 @@ pub(crate) fn inbox_entry(tx: &Tx<'_>, message: MessageRef) -> Result<Option<Inb
     tx.get(kind::INBOX, &seq_key(message.space, message.seq))
 }
 
+pub(crate) const PRIORITY: &str = "inbox-priority";
+
 /// Store an inbox entry; pending entries are indexed, so picking the next dispatch never reads
 /// the settled history.
 pub(crate) fn store_entry(tx: &Tx<'_>, entry: &InboxEntry) -> Result<()> {
+    let priority = entry.state == InboxState::Pending
+        && receive::message(tx, entry.message.space, entry.message.seq)?
+            .is_some_and(|held| held.annotation.statement.wake_granted >= WakeLevel::Urgent);
+    index_entry(tx, entry, priority)
+}
+
+fn index_entry(tx: &Tx<'_>, entry: &InboxEntry, priority: bool) -> Result<()> {
     let key = seq_key(entry.message.space, entry.message.seq);
-    if entry.state == InboxState::Pending {
-        tx.put(kind::INBOX_PENDING, &key, &())?;
-    } else {
-        tx.delete(kind::INBOX_PENDING, &key)?;
+    // A grant orders candidates only. The dispatch gates still decide the actual level.
+    for (index, selected) in [(PRIORITY, priority), (kind::INBOX_PENDING, !priority)] {
+        if selected && entry.state == InboxState::Pending {
+            tx.put(index, &key, &())?;
+        } else {
+            tx.delete(index, &key)?;
+        }
     }
-    tx.put(
-        kind::INBOX,
-        &seq_key(entry.message.space, entry.message.seq),
-        entry,
-    )
+    tx.put(kind::INBOX, &key, entry)
 }
 
 /// This endpoint's wake limits (§11.5): each sender and this recipient have a wake budget
@@ -159,7 +167,7 @@ pub(crate) struct WakeRuntime {
 impl WakeRuntime {
     pub(crate) fn new(limits: WakeLimits) -> Self {
         WakeRuntime {
-            ceiling: LOCAL_WAKE_CEILING,
+            ceiling: DEFAULT_WAKE_CEILING,
             endpoint: rtk_wake::EndpointWakeState::new(
                 rtk_wake::WakeBudget::new(limits.per_recipient, limits.window),
                 1 << 20,
@@ -288,7 +296,7 @@ pub(crate) fn enqueue(
         crate::activation::mark_unread(ctx.tx, message)?;
         crate::activation::arrived(ctx, &header, &validated.annotation().statement)?;
     }
-    store_entry(
+    index_entry(
         ctx.tx,
         &InboxEntry {
             message,
@@ -299,6 +307,7 @@ pub(crate) fn enqueue(
             mentioned,
             replied_to,
         },
+        validated.annotation().statement.wake_granted >= WakeLevel::Urgent,
     )
 }
 
@@ -750,7 +759,7 @@ fn wake_ceiling(ctx: &Ctx<'_>, record: &SpaceRecord, sender: PrincipalId) -> Res
 }
 
 /// The endpoint's own policy ceiling for wakes.
-const LOCAL_WAKE_CEILING: WakeLevel = WakeLevel::Urgent;
+const DEFAULT_WAKE_CEILING: WakeLevel = WakeLevel::Urgent;
 
 enum Gate {
     Dispatch(Box<Dispatched>),
@@ -888,7 +897,22 @@ fn gate(
     let request = WakeRequest::new(header.wake_requested, header.wake_targets.iter().copied())?;
     let rights = wake_rights(ctx, &record, entry.sender);
     let mut consent_ceiling = wake_ceiling(ctx, &record, entry.sender)?;
-    let local_ceiling = LOCAL_WAKE_CEILING.min(crate::quiet_hours::ceiling(ctx)?);
+    let interrupt = match &validated.body().payload {
+        Payload::Interrupt(payload) => Some(payload),
+        _ => None,
+    };
+    let mut local_ceiling = crate::quiet_hours::ceiling(ctx)?;
+    // Reopening a settled copy under a looser policy must not start a new interrupt.
+    if interrupt.is_none()
+        || !matches!(
+            entry.state,
+            InboxState::Pending | InboxState::Dispatched(WakeLevel::Interrupt)
+        )
+        || tier == Some(rtk_types::WakeTier::C)
+        || !crate::ops::addressed(ctx.tx, &record, &header, me)?
+    {
+        local_ceiling = local_ceiling.min(WakeLevel::Urgent);
+    }
     // A role or group mention wakes no more than one member without `wake:multicast` (§6.8). The
     // one a sender names is that member; of several, only the one that holds the claim is woken.
     if header.wake_targets.len() > 1
@@ -912,7 +936,7 @@ fn gate(
             consent_ceiling = WakeLevel::None;
         }
     }
-    let joined = if explicit {
+    let joined = if explicit || header.wake_requested == WakeLevel::Interrupt {
         None
     } else {
         crate::activation::joined(ctx.tx, message, handling_retry)?
@@ -971,7 +995,7 @@ fn gate(
                 replied_to: entry.replied_to,
             },
             now: ctx.now,
-            interrupt_deadline: ctx.now.saturating_add(rtk_types::DurationMs::from_secs(30)),
+            interrupt_deadline: interrupt.map_or(ctx.now, |payload| payload.deadline),
             // Replays within a day are refused here; older ones find their inbox entry settled.
             expires_at: ctx.now.saturating_add(rtk_types::DurationMs::from_days(1)),
         },
@@ -1144,6 +1168,11 @@ fn gate(
     if header.kind == Kind::Request && !explicit && !crate::handling::begin(ctx, message)? {
         return Ok(Gate::Settled(InboxState::Pending));
     }
+    if level == WakeLevel::Interrupt
+        && let Some(payload) = interrupt
+    {
+        crate::safety::start_interrupt(ctx, message, payload)?;
+    }
     let gates = match &joined {
         Some(covering) => GatesPassed::attest_joined(&validated, level, covering),
         None => GatesPassed::attest(&validated, level),
@@ -1218,7 +1247,7 @@ pub(crate) enum Pass {
     /// No pending entry is left behind `after`.
     Exhausted,
     /// The pass gated its batch; the next continues behind `after`.
-    More(Vec<u8>),
+    More((&'static str, Vec<u8>)),
 }
 
 /// One bounded pass for the next dispatchable message, settling the pending entries the gates
@@ -1227,18 +1256,24 @@ pub(crate) enum Pass {
 /// the entries of a space whose automation is paused, the whole space at once.
 pub(crate) fn next(
     ctx: &mut Ctx<'_>,
-    mut after: Option<Vec<u8>>,
+    cursor: Option<(&'static str, Vec<u8>)>,
     tier: Option<rtk_types::WakeTier>,
 ) -> Result<Pass> {
     crate::recovery_evidence::require_ready(ctx)?;
     crate::withdrawal::require_mandatory(ctx.tx)?;
     crate::handling::flush_closures(ctx)?;
     let mut gated = 0;
+    let (mut index, mut after) = cursor.map_or((PRIORITY, None), |(lane, key)| (lane, Some(key)));
     loop {
         let page: Vec<(Vec<u8>, ())> =
             ctx.tx
-                .scan_after(kind::INBOX_PENDING, &[], after.as_deref(), DISPATCH_BATCH)?;
+                .scan_after(index, &[], after.as_deref(), DISPATCH_BATCH)?;
         if page.is_empty() {
+            if index == PRIORITY {
+                index = kind::INBOX_PENDING;
+                after = None;
+                continue;
+            }
             return Ok(Pass::Exhausted);
         }
         for (key, ()) in page {
@@ -1248,7 +1283,7 @@ pub(crate) fn next(
             }
             after = Some(key.clone());
             let Some(mut entry) = ctx.tx.get::<InboxEntry>(kind::INBOX, &key)? else {
-                ctx.tx.delete(kind::INBOX_PENDING, &key)?;
+                ctx.tx.delete(index, &key)?;
                 continue;
             };
             if entry.state != InboxState::Pending {
@@ -1303,7 +1338,7 @@ pub(crate) fn next(
             }
             gated += 1;
             if gated >= DISPATCH_BATCH {
-                return Ok(Pass::More(key));
+                return Ok(Pass::More((index, key)));
             }
         }
     }

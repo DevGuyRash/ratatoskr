@@ -444,9 +444,12 @@ async fn delivery_write_failure(case: DeliveryWriteFailure) {
                     deadline: team.pki.now().saturating_add(DurationMs::from_secs(30)),
                 }),
             );
-            compose.audience = Audience::Principals([team.bob.principal].into());
+            // Bob records Carol's reporting slot on delivery. His own safe-point
+            // request starts only when he actually takes the granted interrupt.
+            team.bob.endpoint.set_wake_ceiling(WakeLevel::Interrupt);
+            compose.wake_targets = [team.bob.principal, team.carol.principal].into();
+            compose.audience = Audience::Principals(compose.wake_targets.clone());
             compose.wake = WakeLevel::Interrupt;
-            compose.wake_targets.insert(team.bob.principal);
             (
                 team.alice.endpoint.send(compose).await.unwrap(),
                 "cooperative-interrupt",
@@ -580,6 +583,10 @@ async fn delivery_write_failure(case: DeliveryWriteFailure) {
             RequestState::Accepted
         ),
         DeliveryWriteFailure::Interrupt => {
+            assert_eq!(
+                team.bob.endpoint.dispatch(reference).await.unwrap().level,
+                WakeLevel::Interrupt
+            );
             let rtk_delivery::SafetyView::Interrupt(interrupt) = team
                 .bob
                 .endpoint

@@ -493,7 +493,7 @@ pub(crate) fn injected(ctx: &mut Ctx<'_>, message: MessageRef, tier: WakeTier) -
 
 impl Endpoint {
     /// The highest wake level this endpoint's own policy lets dispatch (§11.2); the operator's
-    /// setting. It lowers the built-in ceiling and never raises it.
+    /// setting. Interrupts require explicit opt-in.
     pub fn set_wake_ceiling(&self, ceiling: WakeLevel) {
         self.inner
             .wake
@@ -672,14 +672,29 @@ impl Endpoint {
         .await
     }
 
+    /// Whether an urgent or interrupt grant is waiting for the dispatch gates.
+    pub async fn priority_waiting(&self) -> Result<bool> {
+        self.run(|ctx| {
+            Ok(!ctx
+                .tx
+                .scan_after::<()>(dispatch::PRIORITY, &[], None, 1)?
+                .is_empty())
+        })
+        .await
+    }
+
     /// Whether any message still waits for the dispatch gates.
     pub async fn dispatch_waiting(&self) -> Result<bool> {
         self.run(|ctx| {
             reclaim(ctx)?;
             Ok(!ctx
                 .tx
-                .scan_after::<()>(kind::INBOX_PENDING, &[], None, 1)?
-                .is_empty())
+                .scan_after::<()>(dispatch::PRIORITY, &[], None, 1)?
+                .is_empty()
+                || !ctx
+                    .tx
+                    .scan_after::<()>(kind::INBOX_PENDING, &[], None, 1)?
+                    .is_empty())
         })
         .await
     }
