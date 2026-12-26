@@ -204,6 +204,10 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     // The server took this for Bob, who is away and gets it from the next one.
     bob_daemon.stop();
     let waiting = acknowledged(&ada, &space, "while Bob was away");
+    // Stop Ada before the snapshot. Later background controls from this
+    // device would put her conversation with Dave past the restored head.
+    // Dave opened it, so Ada cannot remove him herself.
+    ada_daemon.stop();
     let (left_open, cancelled) = (old.invitation(&[]), old.invitation(&[]));
 
     let away = tempfile::tempdir().unwrap();
@@ -226,9 +230,6 @@ fn a_server_comes_back_after_its_machine_is_lost() {
         &old.directory,
         &["--to", text(&heads)],
     );
-    // Ada must learn of the expulsion from the replacement alone. Dave opened this
-    // conversation, so Ada has no administrative right to remove him herself.
-    ada_daemon.stop();
     old.machine.expel(&dave_id);
     running.lose();
 
