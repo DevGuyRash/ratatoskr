@@ -200,11 +200,21 @@ impl<S: ExternalSystem> ExternalSystem for Bound<'_, S> {
         self.inner.target()
     }
     async fn call(&self, permit: &EffectPermit, op: &str, args: &[u8]) -> CallResult {
-        let result = self.inner.call(permit, op, args).await;
         if !self.create {
-            return result;
+            // Check on the first attempt as well as after recovery. The alias
+            // may already have expired or been assigned a different destination.
+            match self.lookup(permit).await {
+                LookupAnswer::Found(response) => return CallResult::Done(response),
+                LookupAnswer::NotFound => return self.inner.call(permit, op, args).await,
+                _ => {
+                    return CallResult::Ambiguous(ExternalResponse {
+                        status: None,
+                        body: Vec::new(),
+                    });
+                }
+            }
         }
-        match result {
+        match self.inner.call(permit, op, args).await {
             CallResult::Done(response) => match released(&response, self.origin, permit) {
                 Some(_) => CallResult::Done(response),
                 None => CallResult::Ambiguous(response),
@@ -482,6 +492,9 @@ impl BrokerClient {
 
     /// Delete the short URL after the link's serving ended (§10.6): best-effort cleanup whose
     /// failure never undoes the revocation, which is authoritative at the broker. Idempotent.
+    /// The system must look up the deletion's postcondition by request: Found
+    /// when the name no longer leads to this link, NotFound only for a match,
+    /// and Unknown if it cannot establish the destination.
     pub async fn unshorten_link<S: ExternalSystem>(&self, link: LinkId, system: &S) -> Result<()> {
         let class = EffectRunner::new(self.endpoint.clone())
             .classification(UNSHORTEN, system.declaration())

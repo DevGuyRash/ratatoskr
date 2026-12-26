@@ -541,20 +541,6 @@ impl<U: ShlinkUse> rtk_sdk::ExternalSystem for Shortener<U> {
     }
 
     async fn call(&self, permit: &EffectPermit, op: &str, args: &[u8]) -> CallResult {
-        if op == rtk_sdk::links::UNSHORTEN {
-            // Check on the first attempt as well as after recovery. The alias
-            // may already have expired or been assigned a different destination.
-            match self.lookup(permit).await {
-                LookupAnswer::Found(response) => return CallResult::Done(response),
-                LookupAnswer::NotFound => {}
-                _ => {
-                    return CallResult::Ambiguous(ExternalResponse {
-                        status: None,
-                        body: Vec::new(),
-                    });
-                }
-            }
-        }
         match self.perform(permit, op, args).await {
             Ok(result) => result,
             // A fault here cannot tell whether the custodian reached the shortener.
