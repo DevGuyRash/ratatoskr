@@ -1389,15 +1389,18 @@ where
         let Some((closer, expires)) = self.command_session.take() else {
             return Ok(primary.sequenced(self.space, lease).await?);
         };
+        // The space's own time never goes back, so after a clock that ran ahead it is no measure of
+        // a session, which ends by the broker's clock.
+        let shared = self.shared.clone();
         let remaining =
-            std::time::Duration::from_millis(expires.saturating_since(self.now()).as_millis());
+            std::time::Duration::from_millis(expires.saturating_since(shared.now()).as_millis());
         let tx = tokio::select! {
             biased;
             () = closer.closed() => return Err(BrokerError::refused(closer.reason().unwrap_or(Outcome::TimedOut))),
             () = tokio::time::sleep(remaining) => { closer.close(Outcome::TimedOut); return Err(BrokerError::refused(Outcome::TimedOut)); }
             tx = primary.sequenced(self.space, lease) => tx?,
         };
-        if let Some(reason) = crate::session::ended(&closer, expires, self.now()) {
+        if let Some(reason) = crate::session::ended(&closer, expires, shared.now()) {
             return Err(BrokerError::refused(reason));
         }
         Ok(tx)
@@ -2393,7 +2396,7 @@ where
             let now = self.now();
             tracing::trace!(name: "broker.checking_send_session", space = %self.space);
             if let Some((closer, expires)) = &session
-                && let Some(reason) = crate::session::ended(closer, *expires, now)
+                && let Some(reason) = crate::session::ended(closer, *expires, self.shared.now())
             {
                 return Err(BrokerError::refused(reason));
             }

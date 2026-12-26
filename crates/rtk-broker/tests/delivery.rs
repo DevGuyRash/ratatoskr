@@ -684,20 +684,28 @@ async fn reports_while_away(env: Env) {
 }
 
 /// The broker's clock is set back by an hour. What it sequences then is dated no earlier than what
-/// came before it, because members judge an item by its time (§6.13).
+/// came before it, because members judge an item by its time (§6.13). A session opened then lasts by
+/// that clock, and not by the later time the space has reached.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_clock_set_back_dates_nothing_before_what_it_follows() {
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
-    let start = Start {
+    let mut start = Start {
         clock: Some(clock.clone()),
         ..Start::default()
     };
+    start.limits.session_ttl_ms = DurationMs::from_hours(3).as_millis();
     let broker = env.start(start).await;
-    let mut alice = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &id).await;
     let space = create_space(&mut alice).await;
     let mut last = rtk_types::Timestamp::from_millis(0);
-    for (body, hours) in [(b"one", 1), (b"two", 0), (b"six", 2)] {
+    for (body, hours) in [(b"one", 1), (b"two", 0), (b"six", 2), (b"ten", 4)] {
+        if hours == 4 {
+            alice.close().await;
+            clock.set(now().saturating_add(DurationMs::from_hours(hours)));
+            alice = Client::connect(broker.addr, &env.ca, &id).await;
+        }
         clock.set(now().saturating_add(DurationMs::from_hours(hours)));
         let sent = send_text(&mut alice, space, 0, body).await;
         let at = sent.annotation.statement.delivered_at;
@@ -705,6 +713,13 @@ async fn a_clock_set_back_dates_nothing_before_what_it_follows() {
         last = at;
     }
     assert!(last >= clock.now());
+    alice.close().await;
+
+    clock.set(now());
+    let mut alice = Client::connect(broker.addr, &env.ca, &id).await;
+    assert!(alice.expires < last);
+    let sent = send_text(&mut alice, space, 0, b"back").await;
+    assert!(sent.annotation.statement.delivered_at >= last);
     alice.close().await;
     broker.stop().await;
 }
