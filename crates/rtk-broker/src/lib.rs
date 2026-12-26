@@ -47,6 +47,7 @@
 pub mod audit;
 pub mod burn_feed;
 pub mod retention_policy;
+pub mod wake_trace;
 pub mod witnessing;
 
 mod acknowledgment;

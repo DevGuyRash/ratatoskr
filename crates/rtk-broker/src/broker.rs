@@ -489,6 +489,7 @@ where
             None => None,
         };
         let shared = Arc::new(Shared {
+            trace: Default::default(),
             enrollment: self.enrollment,
             enrollment_relay: Default::default(),
             secret_revocations: self.secret_revocations,
@@ -788,6 +789,13 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    /// Opt into local §15.4 decision observations for this instance and its clones.
+    /// Returns false if already attached. Supply a fast, non-reentrant sink: records
+    /// describe decisions inside transactions, including those later rolled back.
+    pub fn trace_decisions(&self, sink: Arc<dyn rtk_env::TraceSink>) -> bool {
+        self.shared.trace.set(sink).is_ok()
+    }
+
     /// The trusted hosted-service interface for durable lifecycle changes and replay.
     pub fn authority(&self) -> crate::router::Authority {
         crate::context::authority(&self.shared)

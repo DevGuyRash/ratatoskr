@@ -1434,11 +1434,15 @@ impl EndpointRuntime {
             .stdin(std::process::Stdio::piped());
         #[cfg(target_os = "linux")]
         command.stdin(std::process::Stdio::null());
+        command
+            .env_clear()
+            .envs(crate::process::child_environment());
+        if rtk_env::JsonLinesSink::requested() {
+            command.env(rtk_env::JsonLinesSink::DECISION_TRACE, "1");
+        }
         let child = command
             .arg("--config")
             .arg(directory.join("broker.toml"))
-            .env_clear()
-            .envs(crate::process::child_environment())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::inherit())
             .spawn()?;

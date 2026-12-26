@@ -809,7 +809,17 @@ where
         Some(path) => broker.journal_witnessing(witnessing(&config.state_path(path))?),
         None => broker,
     };
+    let trace = if rtk_env::JsonLinesSink::requested() {
+        let file = rtk_crypto::private_fs::create(config.state.dir.join("broker-decisions.jsonl"))
+            .map_err(|error| BrokerError::Config(format!("decision trace: {error}")))?;
+        Some(Arc::new(rtk_env::JsonLinesSink::from_file(file)))
+    } else {
+        None
+    };
     let broker = broker.start().await?;
+    if let Some(trace) = trace {
+        broker.trace_decisions(trace);
+    }
     let bootstrap = async {
         if !entries.is_empty() && !broker.restore_report().kt_complete {
             // A fail-closed broker still serves cursor reads (§19 step 3).

@@ -112,6 +112,7 @@ pub(crate) fn shared_lock<K: Ord>(locks: &SharedLocks<K>, key: K) -> Arc<tokio::
 }
 
 pub(crate) struct Inner {
+    pub trace: std::sync::OnceLock<Arc<dyn rtk_env::TraceSink>>,
     pub db: Db,
     pub keystore: Arc<dyn KeyStore>,
     /// The device keys in use: replaced once a device-key rotation completes (§4.5).
@@ -221,6 +222,36 @@ pub(crate) struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
+    pub(crate) fn retry_after(
+        &mut self,
+        policy: rtk_delivery::RetryPolicy,
+        failures: u32,
+        started: Timestamp,
+    ) -> rtk_delivery::Result<rtk_delivery::RetryDecision> {
+        let Some(sink) = self.inner.trace.get() else {
+            return rtk_delivery::retry_after(policy, failures, self.now, started, self.rng);
+        };
+        let mut samples = Vec::new();
+        let result = rtk_delivery::retry_with_samples(policy, failures, self.now, started, || {
+            let sample = self.rng.next_u64();
+            samples.push(sample);
+            Some(sample)
+        });
+        let input = rtk_delivery::trace::Input::Retry {
+            policy,
+            failures,
+            started,
+            samples,
+        };
+        sink.record(rtk_env::TraceRecord::new(
+            input.machine(),
+            rtk_codec::to_vec(&input).unwrap_or_default(),
+            rtk_delivery::trace::encode(&result).unwrap_or_default(),
+            self.now,
+        ));
+        result
+    }
+
     /// Isolate each independent recovery item. Snapshot keys before modifying rows
     /// so a failed decode or write cannot undo other work or skip the next key.
     pub(crate) fn recover_records(
@@ -647,6 +678,7 @@ impl Endpoint {
             pool: config.pool,
             delegate: None,
             inner: Arc::new(Inner {
+                trace: Default::default(),
                 db,
                 keystore: config.keystore,
                 keys: std::sync::RwLock::new(Arc::new(keys)),
@@ -818,6 +850,13 @@ impl Endpoint {
             let left = date.saturating_since(now).as_millis().min(500);
             tokio::time::sleep(std::time::Duration::from_millis(left)).await;
         }
+    }
+
+    /// Opt into local §15.4 decision observations for this instance and its clones.
+    /// Returns false if already attached. Supply a fast, non-reentrant sink: records
+    /// describe decisions inside transactions, including those later rolled back.
+    pub fn trace_decisions(&self, sink: Arc<dyn rtk_env::TraceSink>) -> bool {
+        self.inner.trace.set(sink).is_ok()
     }
 
     /// Share the endpoint's injected clock with public service drivers, without retaining

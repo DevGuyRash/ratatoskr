@@ -2109,6 +2109,10 @@ async fn run(
         };
         rtkd_core::second_device::require_not_second_device(&state_dir)?;
         let endpoint = rtkd_core::endpoint::EndpointRuntime::open_as(&state_dir, &enroll).await?;
+        if rtk_env::JsonLinesSink::requested() {
+            let file = rtk_crypto::private_fs::create(state_dir.join("endpoint-decisions.jsonl"))?;
+            endpoint.endpoint().trace_decisions(Arc::new(rtk_env::JsonLinesSink::from_file(file)));
+        }
         #[cfg(any(target_os = "linux", target_os = "macos", windows, feature = "remote-custodian"))]
         let endpoint = match &custodian_peer {
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]

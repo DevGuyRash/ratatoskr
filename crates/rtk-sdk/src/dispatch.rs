@@ -639,8 +639,7 @@ fn fired(
     ctx: &Ctx<'_>,
     message: MessageRef,
     header: &rtk_proto::PublicHeader,
-    generation: rtk_types::Generation,
-) -> Result<TriggerFacts> {
+) -> Result<Option<(rtk_types::BurnTrigger, rtk_types::Timestamp)>> {
     use rtk_types::BurnTrigger;
     let tx = ctx.tx;
     for trigger in header.burn_class.triggers.triggers() {
@@ -659,10 +658,47 @@ fn fired(
         if let Some(at) = at {
             // The sequencer's clock can be ahead of this one.
             let at = at.min(ctx.now);
-            return Ok(TriggerFacts::sequenced(message, *trigger, at, generation));
+            return Ok(Some((*trigger, at)));
         }
     }
-    Ok(TriggerFacts::default())
+    Ok(None)
+}
+
+// Keep evidence verification on the live path. Replay receives just the resulting
+// event and its time, never a way to deserialize arbitrary trusted TriggerFacts.
+fn evaluate_copy(
+    ctx: &Ctx<'_>,
+    message: MessageRef,
+    header: &rtk_proto::PublicHeader,
+    copy: &mut RecipientCopy,
+    envelope: &rtk_retention::policy::Envelope,
+    class: &rtk_proto::HeaderBurnClass,
+    deliver: bool,
+) -> Result<rtk_retention::copy::CopyDecision> {
+    let event = fired(ctx, message, header)?;
+    let facts = event.map_or_else(TriggerFacts::default, |(trigger, at)| {
+        TriggerFacts::sequenced(message, trigger, at, envelope.generation)
+    });
+    let trace = ctx.inner.trace.get().map(|sink| {
+        (
+            sink,
+            rtk_codec::to_vec(&(&*copy, message, envelope, class, event, deliver)),
+        )
+    });
+    let decision = if deliver {
+        copy.deliver(envelope, class, ctx.now, facts)?
+    } else {
+        copy.evaluate(envelope, class, ctx.now, facts)?
+    };
+    if let Some((sink, input)) = trace {
+        sink.record(rtk_env::TraceRecord::new(
+            "runtime.burn",
+            input.unwrap_or_default(),
+            rtk_codec::to_vec(&(&*copy, &decision)).unwrap_or_default(),
+            ctx.now,
+        ));
+    }
+    Ok(decision)
 }
 
 /// What a reader of the burned message `held` is told: whether this endpoint ever had it to show.
@@ -778,8 +814,15 @@ fn check_retention(
     }
     let envelope =
         crate::space_management::message_envelope(ctx.tx, &record, &held.header.statement)?;
-    let facts = fired(ctx, message, &held.header.statement, envelope.generation)?;
-    let decision = copy.evaluate(&envelope, &effective_burn, ctx.now, facts)?;
+    let decision = evaluate_copy(
+        ctx,
+        message,
+        &held.header.statement,
+        &mut copy,
+        &envelope,
+        &effective_burn,
+        false,
+    )?;
     ctx.tx.put(kind::COPY, &key, &copy)?;
     match decision.burn {
         rtk_retention::policy::BurnDecision::Keep => Ok(Ok(())),
@@ -958,8 +1001,15 @@ fn gate(
         .get(kind::COPY, &key)?
         .unwrap_or_else(|| RecipientCopy::new(message, me, annotation.delivered_at));
     let envelope = crate::space_management::message_envelope(ctx.tx, &record, &header)?;
-    let facts = fired(ctx, message, &header, envelope.generation)?;
-    let decision = copy.deliver(&envelope, &header.burn_class, ctx.now, facts)?;
+    let decision = evaluate_copy(
+        ctx,
+        message,
+        &header,
+        &mut copy,
+        &envelope,
+        &header.burn_class,
+        true,
+    )?;
     if let rtk_retention::policy::BurnDecision::Hide { .. } = decision.burn {
         // Hidden from every view now, deleted at the floor (§8.3).
         ctx.tx.put(kind::COPY, &key, &copy)?;

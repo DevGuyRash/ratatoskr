@@ -818,6 +818,21 @@ where
             drained.clone(),
         ));
         let window = DurationMs::from_millis(limits.wake_budget_window_ms);
+        if let Some(sink) = shared.trace.get() {
+            let input = crate::wake_trace::Start {
+                space,
+                sender: limits.wake_sender_budget,
+                recipient: limits.wake_recipient_budget,
+                window,
+                coalesce: DurationMs::from_millis(limits.wake_window_ms),
+            };
+            sink.record(rtk_env::TraceRecord::new(
+                "runtime.wake.start",
+                rtk_codec::to_vec(&input).unwrap_or_default(),
+                rtk_codec::to_vec(&()).unwrap_or_default(),
+                shared.now(),
+            ));
+        }
         let mut actor = Self {
             command_session: None,
             space,
@@ -1727,6 +1742,25 @@ where
         self.consumed = drained;
     }
 
+    fn accept(
+        &self,
+        machine: &Sequencer,
+        now: Timestamp,
+        request: &SendRequest,
+    ) -> BrokerResult<SequencerDecision> {
+        let result = machine.accept(now, request.clone());
+        if let Some(sink) = self.shared.trace.get() {
+            let input = machine.trace_accept(request.clone());
+            sink.record(rtk_env::TraceRecord::new(
+                input.machine(),
+                rtk_codec::to_vec(&input).unwrap_or_default(),
+                rtk_delivery::trace::encode(&result).unwrap_or_default(),
+                now,
+            ));
+        }
+        Ok(result?)
+    }
+
     /// The sequencer machine rebuilt from the stored next sequence and the fan-out backlog.
     fn machine(&mut self, lease: SequencerLease, next_seq: Seq) -> BrokerResult<Sequencer> {
         self.drain();
@@ -2047,7 +2081,15 @@ where
                 .budgets
                 .get(&claim.ledger)
                 .ok_or_else(|| BrokerError::refused(Outcome::BudgetDenied))?;
-            crate::budget::reserve(&mut txn, slice, &header, caller.principal, now).await?;
+            crate::budget::reserve(
+                &mut txn,
+                slice,
+                &header,
+                caller.principal,
+                now,
+                self.shared.trace.get().map(Arc::as_ref),
+            )
+            .await?;
         }
         if header.kind == Kind::Request {
             self.check_request(&mut txn, &caller, &header, &role_rights, now, proven_parent)
@@ -2088,7 +2130,7 @@ where
             header_digest: digest,
         };
         let mut machine = self.machine(lease, state.next_seq)?;
-        let decision = machine.accept(now, request.clone())?;
+        let decision = self.accept(&machine, now, &request)?;
         let acceptance = match decision {
             SequencerDecision::Accepted(acceptance) => acceptance,
             SequencerDecision::Deduplicated(prior) => {
@@ -2693,15 +2735,28 @@ where
     }
 
     fn authorize_claim(&self, principal: PrincipalId, now: Timestamp) -> BrokerResult<()> {
-        authorize(
+        let granted = self.rights_of(principal);
+        let result = authorize(
             &self.shared.registry,
             principal,
-            &self.rights_of(principal),
+            &granted,
             rights::CLAIM,
             self.space,
             None,
             now,
-        )
+        );
+        if let Some(sink) = self.shared.trace.get() {
+            // A claim has one required right. Do not copy any scoped right names.
+            let held = crate::policy::holds(&granted, rights::CLAIM);
+            sink.record(rtk_env::TraceRecord::new(
+                "runtime.authorize.claim",
+                rtk_codec::to_vec(&(principal, self.space, held)).unwrap_or_default(),
+                rtk_codec::to_vec(&result.as_ref().map_err(rtk_types::HasOutcome::outcome))
+                    .unwrap_or_default(),
+                now,
+            ));
+        }
+        result
     }
 
     /// Apply a claimed state change under the fence (§14.2), mirroring the claim into the
@@ -2777,6 +2832,21 @@ where
                 }
             }
         }
+        let lease = change.lease().unwrap_or(DurationMs::ZERO);
+        let trace = self.shared.trace.get().map(|sink| {
+            (
+                sink,
+                rtk_delivery::trace::Input::Acquire {
+                    request,
+                    last: record.last_generation,
+                    previous: record.claim,
+                    eligible: eligible.clone(),
+                    declined: record.declined.clone(),
+                    holder: caller.device,
+                    lease,
+                },
+            )
+        });
         let mut coordinator = ClaimCoordinator::from_stored(
             request,
             record.last_generation,
@@ -2785,7 +2855,6 @@ where
             record.declined.clone(),
         )?;
         coordinator.set_quorum(QuorumStatus::Established);
-        let lease = change.lease().unwrap_or(DurationMs::ZERO);
         if lease.as_millis() > self.shared.limits.claim_lease_ms {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
@@ -2798,7 +2867,16 @@ where
                     return Err(BrokerError::refused(Outcome::Fenced));
                 }
                 self.authorize_claim(caller.principal, now)?;
-                let claim = coordinator.acquire(caller.device, now, lease)?;
+                let result = coordinator.acquire(caller.device, now, lease);
+                if let Some((sink, input)) = trace {
+                    sink.record(rtk_env::TraceRecord::new(
+                        input.machine(),
+                        rtk_codec::to_vec(&input).unwrap_or_default(),
+                        rtk_delivery::trace::encode(&result).unwrap_or_default(),
+                        now,
+                    ));
+                }
+                let claim = result?;
                 if claim.claim_generation != header.claim_generation {
                     return Err(BrokerError::refused(Outcome::Fenced));
                 }
@@ -3047,6 +3125,7 @@ where
                 }
                 None => WakeLevel::Interrupt,
             };
+            let quiet = self.shared.quiet_hours_ceiling(*target, now).await?;
             let grant = grant_wake(WakeGrantInput {
                 now,
                 sender: caller.principal,
@@ -3054,7 +3133,7 @@ where
                 request: &request,
                 rights: &rights,
                 consent_ceiling,
-                quiet_hours_ceiling: self.shared.quiet_hours_ceiling(*target, now).await?,
+                quiet_hours_ceiling: quiet,
                 budgets: &mut self.budgets,
                 coalescer: &mut self.coalescer,
                 group: Some(self.space),
@@ -3062,6 +3141,24 @@ where
                 message_seq: Some(next_seq),
                 cycles: &self.cycles,
             })?;
+            if let Some(sink) = self.shared.trace.get() {
+                let input = crate::wake_trace::Grant {
+                    space: self.space,
+                    sender: caller.principal,
+                    recipient: *target,
+                    request: request.clone(),
+                    rights: rights.clone(),
+                    consent: consent_ceiling,
+                    quiet,
+                    seq: next_seq,
+                };
+                sink.record(rtk_env::TraceRecord::new(
+                    "runtime.wake",
+                    rtk_codec::to_vec(&input).unwrap_or_default(),
+                    rtk_codec::to_vec(&grant).unwrap_or_default(),
+                    now,
+                ));
+            }
             if grant.granted != WakeLevel::None {
                 grants.insert(*target, grant.granted);
                 let _ = self.cycles.record_edge(now, caller.principal, *target);
@@ -3625,7 +3722,7 @@ where
             header_digest: digest,
         };
         let mut machine = self.machine(lease, state.next_seq)?;
-        let decision = machine.accept(now, request.clone())?;
+        let decision = self.accept(&machine, now, &request)?;
         let acceptance = match decision {
             SequencerDecision::Accepted(acceptance) => {
                 // Last, so that a commit that is refused or repeated costs nobody a join.
