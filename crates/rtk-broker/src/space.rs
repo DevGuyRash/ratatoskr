@@ -3293,9 +3293,12 @@ where
             .get(&executor)
             .map_or(caller.key, RosterEntry::key);
         let previous = txn.get_claim(request).await?;
-        // A decline or cancellation before any lease leaves the original identity intact.
+        // Cancellation closes the existing generation. A requester cancelling between
+        // workers must not replace the executor and key recorded for that generation.
         let (executor, executor_key) = match &previous {
-            Some(old) if record.last_generation == Generation(0) => {
+            Some(old)
+                if change == StateChange::Cancel && old.generation == record.last_generation =>
+            {
                 (old.executor, old.executor_key)
             }
             _ => (executor, executor_key),
