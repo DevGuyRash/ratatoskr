@@ -191,6 +191,12 @@ pub(crate) async fn execute(
             }
         }
         Request::Admit { offer } => {
+            if let Some(client) = broker {
+                let invitation = &offer.invitation.statement;
+                endpoint
+                    .prepare_introductions(client, None, invitation.space, invitation.invitee)
+                    .await?;
+            }
             let pending = endpoint.admit(*offer).await?;
             object! {
                 "space" => pending.space,
@@ -211,7 +217,14 @@ pub(crate) async fn execute(
                 })
                 .await?,
         )?,
-        Request::AcceptWelcome { welcome } => encoded(endpoint.accept_welcome(*welcome).await?)?,
+        Request::AcceptWelcome { welcome } => {
+            if welcome.stored.is_some() {
+                endpoint
+                    .meet_members(&welcome, broker.ok_or(Outcome::TargetUnavailable)?, None)
+                    .await?;
+            }
+            encoded(endpoint.accept_welcome(*welcome).await?)?
+        }
         Request::Send {
             space,
             thread,

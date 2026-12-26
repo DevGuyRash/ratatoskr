@@ -54,10 +54,6 @@ const MAX_REFUSED: usize = 64;
 const MAX_WAITING: usize = 256;
 /// The most reservations one poll returns.
 const MAX_TASKS: usize = 8;
-/// How long an enrolled device can fetch its answer, whatever became of the link meanwhile. From
-/// the consumption on it is the only way to the principal made for it.
-pub const ANSWER_KEPT: DurationMs = DurationMs::from_days(7);
-
 /// The body of a redemption `POST`. Never logged: it carries the bearer credential.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -292,6 +288,36 @@ async fn write(tx: &mut impl ApplyTxn, key: DedupKey, value: &impl Serialize) ->
         .await?;
     Ok(())
 }
+/// Check an authenticated requester's unanswered exchange. Ordinary requests have no
+/// ticket. A spent reservation may already have produced an Add, so delivery continues.
+pub async fn reservation_ended(
+    primary: &impl rtk_store::PrimaryStore,
+    space: SpaceId,
+    exchange: RequestId,
+    now: Timestamp,
+) -> Result<bool> {
+    let Some(bytes) = primary.read_register(space, holder_key(exchange)).await? else {
+        return Ok(false);
+    };
+    let holder: Holder = decode(&bytes)?;
+    if holder.consumed {
+        return Ok(false);
+    }
+    let id = holder.redemption.statement.link;
+    let Some(bytes) = primary.read_register(space, row_key(id)).await? else {
+        return Ok(true);
+    };
+    let row: LinkRecord = decode(&bytes)?;
+    if row.state(now) != State::Live {
+        return Ok(true);
+    }
+    let Some(bytes) = primary.read_register(space, state_key(id)).await? else {
+        return Ok(true);
+    };
+    let state: TicketState = decode(&bytes)?;
+    Ok(!state.holders.contains_key(&exchange))
+}
+
 async fn settle(tx: &mut impl ApplyTxn, space: SpaceId, exchange: RequestId) -> Result<()> {
     let mut waiting: Waiting = read(tx, waiting_key(space)).await?.unwrap_or_default();
     waiting.remove(&exchange);
@@ -359,10 +385,9 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             let served = now < row.declaration.expiry
                 && (row.check(facts, now).is_ok()
                     || holder.consumed && row.state(now) == State::Consumed);
-            let enrolled = !join
-                && holder
-                    .consumed_at
-                    .is_some_and(|at| now < at.saturating_add(ANSWER_KEPT));
+            // Consumption may already have made a principal. Only the original signed
+            // redemption with its credential can recover that result.
+            let enrolled = !join && holder.consumed;
             let answers = holder.redemption == submission.redemption && (served || enrolled);
             return if answers {
                 Ok(holder.answer())

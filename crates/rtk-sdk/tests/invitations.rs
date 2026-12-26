@@ -15,6 +15,8 @@ mod enrollment {
         Member::enroll_with_custody(pki, seed, kind, pki.feeds(1), custody).await
     }
 }
+#[path = "common/large_cards.rs"]
+mod large_cards;
 #[path = "common/mod.rs"]
 mod sdk;
 
@@ -2497,5 +2499,41 @@ async fn an_answered_invitation_joins_by_bundle_without_a_side_channel() {
         report.items
     );
     assert_eq!(team.at(BOB).await, joined);
+    team.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bundle_introduces_members_whose_cards_did_not_fit_the_network_welcome() {
+    let _serial = FAILPOINTS.lock().await;
+    let mut team = Team::new(7841, 6).await;
+    let alice = &team.members[ALICE].endpoint;
+    for who in CAROL..team.members.len() {
+        team.invite(ALICE, who).await;
+        team.until("member admitted", async || team.is_in(who).await)
+            .await;
+    }
+    large_cards::grow(&team.world.pki, alice, &team.members[CAROL..]).await;
+    team.invite(ALICE, BOB).await;
+    team.pass(ALICE).await.unwrap();
+    team.pass(BOB).await.unwrap();
+    team.until_alone(ALICE, async || team.size(ALICE).await == 6)
+        .await;
+    team.pass(ALICE).await.unwrap();
+    close_broker_client(team.clients.remove(BOB)).await;
+    let files = alice
+        .export_bundle_with_options(
+            team.space,
+            rtk_types::Seq(0),
+            rtk_proto::MAX_BUNDLE_LEN,
+            1,
+            false,
+        )
+        .await
+        .unwrap();
+    let bob = &team.members[BOB].endpoint;
+    assert!(!team.is_in(BOB).await);
+    let report = bob.import_bundle(files[0].clone()).await.unwrap();
+    assert_eq!(report.items[0].outcome, None);
+    assert_eq!(team.size(BOB).await, 6);
     team.close().await;
 }
