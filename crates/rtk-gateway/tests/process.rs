@@ -4,6 +4,8 @@ mod common;
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod sdk;
 use common::*;
+#[path = "support/gateway_use.rs"]
+mod gateway_use;
 #[path = "support/link_fixture.rs"]
 mod link_fixture;
 #[path = "support/remote.rs"]
@@ -94,11 +96,12 @@ async fn start_with_class(
     config: &Path,
     expected: rtk_types::CustodianClass,
 ) -> tokio::process::Child {
+    let log = std::fs::File::create(config.with_extension("stderr")).unwrap();
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk-gateway"))
         .arg("run")
         .arg(config)
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::inherit())
+        .stderr(log)
         .kill_on_drop(true)
         .spawn()
         .unwrap();
@@ -750,8 +753,44 @@ async fn scenario(mut env: Env) {
             Some(&1)
         );
     }
+    for (principal, right) in [
+        (member.principal, "secret:use"),
+        (sender.principal, "secret:create"),
+    ] {
+        let view = member
+            .endpoint
+            .authority_view(space, principal)
+            .await
+            .unwrap();
+        let mut held = view.rights;
+        held.insert(rtk_policy::Right::new(right).unwrap());
+        let write = member
+            .endpoint
+            .publish_authority(
+                space,
+                principal,
+                rtk_sdk::AuthorityRules {
+                    rights: Some(held),
+                    ..view.rules
+                },
+            )
+            .await
+            .unwrap();
+        client.wait_accepted(write, WAIT).await.unwrap();
+    }
+    member
+        .endpoint
+        .publish_managed_policy(&client, space)
+        .await
+        .unwrap();
     client.close().await;
-    let remote = Box::pin(remote::Remote::start(&pki, &member.endpoint)).await;
+    let (destination, network_config) = gateway_use::Destination::start(&pki).await;
+    let remote = Box::pin(remote::Remote::start(
+        &pki,
+        &member.endpoint,
+        network_config,
+    ))
+    .await;
     let state = sdk::process::snapshot(&member, pki.now());
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -921,6 +960,8 @@ async fn scenario(mut env: Env) {
     );
     declare(&path("config.json"), "gateway account").await;
     let child = start(&path("config.json")).await;
+    std::fs::write(path("curl-ca.pem"), env.ca.cert_pem()).unwrap();
+    gateway_use::floor(&config, &bearer_header, space).await;
     tokio::time::timeout(Duration::from_secs(20), async {
         while handoffs.join("expired").exists() || handoffs.join("retrieved.expires").exists() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2211,7 +2252,19 @@ async fn scenario(mut env: Env) {
         text.contains("operator holds the secret values")
             && text.contains("External tools remain X0")
     );
+    let scan = Box::pin(gateway_use::journey(
+        &config,
+        &remote,
+        &destination,
+        &member,
+        &sender,
+        &sender_client,
+        space,
+    ))
+    .await;
     stop_standalone(state.path(), qualified).await;
+    destination.close().await;
+    gateway_use::check_files(&scan, state.path());
     remote.close().await;
     third_client.close().await;
     second_client.close().await;
