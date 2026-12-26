@@ -232,6 +232,11 @@ impl OperationSpec {
         use OperationId::*;
         match self.id {
             ThreadCreate => result.push(F::BurnConflictsRetentionFloor),
+            // It takes the checks of the action it previews, and refuses with that action's reason.
+            Preflight => {
+                result.extend(Profile::Request.outcomes());
+                result.extend([F::TargetBurned, F::DecryptFailed]);
+            }
             MessageRead | AttachmentRead | Inbox | InboxWatch | MessageSearch | LocatorResolve
             | LinkOpen | LinkRedeem | NoticeList | MessageLineage | MentionResults => {
                 result.extend([
