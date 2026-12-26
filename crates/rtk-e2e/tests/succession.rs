@@ -987,6 +987,15 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     assert_eq!(last, Seq(again.0 + 1));
     a.sees(space, last, &["one", "two", "three", "four", "five", "six"])
         .await;
+    // Both people already read this message under the first broker.
+    let burn = a.member.endpoint.request_burn(attached).await.unwrap();
+    let notice = a.client.burn(burn).await.unwrap();
+    assert!(notice.statement.seq > last);
+    b.client.read_through(space, sdk::WAIT).await.unwrap();
+    for seat in [&a, &b] {
+        assert!(seat.member.endpoint.body(attached).await
+            .is_err_and(|e| e.outcome() == Outcome::TargetBurned));
+    }
     a.client.revoke_link(space, link).await.unwrap();
     assert!(
         !b.client
