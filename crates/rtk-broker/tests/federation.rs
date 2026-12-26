@@ -81,6 +81,8 @@ on_both! {
     a_partner_in_doubt_says_so_of_a_listed_space => doubt_about_listed;
     a_late_request_of_an_earlier_session_ends_no_later_one => late_request;
     a_late_request_of_an_ended_session_shuts_no_later_one_out => late_after_the_end;
+    two_routes_share_one_device_session => two_routes;
+    two_routes_end_before_a_late_lookup_returns => late_lookup;
     a_broker_in_the_middle_passes_nothing_on_for_an_ended_session => ended_in_the_middle;
     additions_leave_room_for_other_requests_at_a_partner => room_beside_additions;
     an_addition_waits_for_a_partner_that_does_not_answer => addition_without_an_answer;
@@ -883,7 +885,7 @@ async fn partner_in_doubt(env: Env) {
     }
     let mut dave = Client::connect(pair.b.addr, &env.ca, &ids[2]).await;
     let answer = dave.call(&read(there)).await;
-    assert!(!answer.is::<Refused>() || refused(&answer) == Outcome::TargetUnavailable);
+    assert_eq!(refused(&answer), Outcome::TargetUnavailable);
 
     alice.close().await;
     pair.a.stop().await;
@@ -942,11 +944,19 @@ async fn silent_beside_another(env: Env) {
     let mut alice = Client::connect(a.addr, &env.ca, &env.org.identity()).await;
     let mut bob = Client::connect(b.addr, &env.ca, &bob_id).await;
     let space = create_space(&mut alice).await;
-    add_members(&mut alice, space, 0, &[&bob_id]).await;
+    let through = Seq(add_members(&mut alice, space, 0, &[&bob_id]).await);
     let story = async {
         let began = std::time::Instant::now();
-        let answer = bob.call(&read(space)).await;
-        assert!(!answer.is::<Refused>(), "{answer:?}");
+        let answer = bob
+            .call(&CursorRead {
+                after: through,
+                ..read(space)
+            })
+            .await;
+        assert_eq!(
+            answer.open::<rtk_proto::CursorEnd>().unwrap(),
+            rtk_proto::CursorEnd { space, through }
+        );
         assert!(began.elapsed() < PROMPT, "{:?}", began.elapsed());
     };
     tokio::select! {
@@ -1168,15 +1178,17 @@ async fn receipts_beside_a_refusal(env: Env) {
         let known = sent.annotation.statement.message_ref();
         items_through(&mut bob, known.seq.0, WAIT).await;
         carol.drain_unsolicited();
-        let receipts = vec![
-            receipt_in(&bob_id, refusing, known),
-            receipt_in(&bob_id, home, known),
-        ];
+        let expected = receipt_in(&bob_id, home, known);
+        let receipts = vec![receipt_in(&bob_id, refusing, known), expected.clone()];
         let answer = bob.call(&rtk_proto::Receipts { receipts }).await;
         assert_eq!(refused(&answer), Outcome::NotFound);
         loop {
             let frame = carol.next(WAIT).await.expect("the receipt arrives");
             if frame.is::<rtk_proto::Receipts>() {
+                assert_eq!(
+                    frame.open::<rtk_proto::Receipts>().unwrap().receipts,
+                    [expected]
+                );
                 break;
             }
         }
@@ -1350,14 +1362,24 @@ async fn answers_bounded(env: Env) {
                 };
                 frames.push(bob.corr_frame(asks.unwrap()));
             }
-            let asked = bob.send_frames(frames).await;
+            let asked = bob.send_frames(frames.clone()).await;
             // The device takes nothing until all are there.
             reaches(&seen, 64 * round).await;
             tokio::time::sleep(Duration::from_secs(1)).await;
-            for corr in asked {
-                match bob.response(corr).await.unwrap().is::<Overloaded>() {
-                    true => later += 1,
-                    false => whole += 1,
+            for (corr, request) in asked.into_iter().zip(frames) {
+                let answer = bob.response(corr).await.unwrap();
+                assert_eq!(answer.corr, corr);
+                if answer.is::<Overloaded>() {
+                    answer.open::<Overloaded>().unwrap();
+                    later += 1;
+                } else {
+                    assert_eq!(answer.cap, request.cap);
+                    assert_eq!(answer.op, request.op);
+                    assert!(
+                        answer.body == vec![corr as u8; 1_000_000],
+                        "wrong payload for {corr}"
+                    );
+                    whole += 1;
                 }
             }
             assert!(
@@ -1380,7 +1402,7 @@ async fn answers_bounded(env: Env) {
             // One frame of nearly the most that a frame may hold.
             if asked.len() == 64 {
                 for (id, mut frame) in asked.drain(..) {
-                    frame.body = vec![0; 1_000_000];
+                    frame.body = vec![frame.corr as u8; 1_000_000];
                     let frames = vec![frame];
                     fake.send(&PeerMessage::Response { id, frames }).await;
                     seen.send_modify(|seen| *seen += 1);
@@ -1762,9 +1784,7 @@ async fn late_after_the_end(env: Env) {
     a.stop().await;
 }
 
-/// A broker in the middle looks for the space before it passes a request on. When the session of that
-/// request ends meanwhile, or a later one follows it, the sequencer hears of the later one alone.
-async fn ended_in_the_middle(env: Env) {
+async fn two_neighbors(env: &Env, same_org: bool) -> (TestBroker, Org, FakePeer, FakePeer) {
     let ca = PeerCa::new();
     let site = Site::main(&env, &ca, "r.peers.test", env.org.id, "r.example");
     let (h_org, q_org) = (Org::new(false), Org::new(false));
@@ -1784,18 +1804,136 @@ async fn ended_in_the_middle(env: Env) {
     };
     let peers = vec![
         pin(&h_key, "h.peers.test", h_org.id),
-        pin(&q_key, "q.peers.test", q_org.id),
+        pin(
+            &q_key,
+            "q.peers.test",
+            if same_org { h_org.id } else { q_org.id },
+        ),
     ];
     let trust = [&env.org, &h_org, &q_org].map(|org| org.anchor.clone());
     let options = Start {
         trust: Some(trust.into()),
         ..Start::default()
     };
-    let r = site.start(&env, peers, options).await;
-    let mut h = FakePeer::connect(&site, &ca, &h_cert, h_key, None).await;
-    let mut q = FakePeer::connect(&site, &ca, &q_cert, q_key, None).await;
+    let r = site.start(env, peers, options).await;
+    let h = FakePeer::connect(&site, &ca, &h_cert, h_key, None).await;
+    let q = FakePeer::connect(&site, &ca, &q_cert, q_key, None).await;
     wait_peered(&r, h.id).await;
     wait_peered(&r, q.id).await;
+    (r, h_org, h, q)
+}
+
+/// The same authenticated home session arrives directly and via a forwarding peer.
+async fn two_routes(env: Env) {
+    let (r, org, mut h, mut q) = two_neighbors(&env, true).await;
+    let bob = org.identity();
+    let mut alice = Client::connect(r.addr, &env.ca, &env.org.identity()).await;
+    let space = create_space(&mut alice).await;
+    let through = Seq(add_members(&mut alice, space, 0, &[&bob]).await);
+    let session = SessionId::from_bytes(random16());
+    let device = bob.device;
+    let home = h.id;
+    for id in 1..=4 {
+        let mut path = route(home, id);
+        let peer = if id == 2 || id == 4 {
+            path.path.push(q.id);
+            path.hops_left -= 1;
+            &mut q
+        } else {
+            &mut h
+        };
+        let frame = Frame::wrap(
+            7,
+            &CursorRead {
+                after: through,
+                ..read(space)
+            },
+        )
+        .unwrap();
+        peer.send(&forwarded(id.into(), path, space, session, &bob, frame))
+            .await;
+        let frames = response(peer, id.into()).await;
+        assert_eq!(
+            frames[0].open::<rtk_proto::CursorEnd>().unwrap(),
+            rtk_proto::CursorEnd { space, through }
+        );
+        if id == 3 {
+            h.send(&PeerMessage::Ended { device, session }).await;
+        }
+    }
+    q.send(&PeerMessage::Ended { device, session }).await;
+    alice.close().await;
+    drop((h, q));
+    r.stop().await;
+}
+
+/// One request has reached Q and a second is looking for another space when H disconnects.
+/// Complete the lookup as soon as Q hears the end of the first relay.
+async fn late_lookup(env: Env) {
+    let (r, org, mut h, mut q) = two_neighbors(&env, false).await;
+    let bob = org.identity();
+    let session = SessionId::from_bytes(random16());
+    let device = bob.device;
+    for id in 1..=2 {
+        let space = SpaceId::from_bytes(random16());
+        let frame = Frame::wrap(7, &read(space)).unwrap();
+        h.send(&forwarded(
+            id.into(),
+            route(h.id, id),
+            space,
+            session,
+            &bob,
+            frame,
+        ))
+        .await;
+        let lookup = loop {
+            if let PeerMessage::Locate { id, .. } = q.recv(WAIT).await.unwrap() {
+                break id;
+            }
+        };
+        if id == 2 {
+            let point = format!("broker.relay_ended.{device}");
+            rtk_env::failpoints::set(&point, rtk_env::failpoints::Action::Error);
+            h.send(&PeerMessage::Ended { device, session }).await;
+            loop {
+                if let PeerMessage::Ended { session: ended, .. } = q.recv(WAIT).await.unwrap() {
+                    assert_eq!(session, ended);
+                    break;
+                }
+            }
+            rtk_env::failpoints::remove(&point);
+        }
+        q.send(&PeerMessage::Located {
+            id: lookup,
+            relays: Some(0),
+        })
+        .await;
+        if id == 1 {
+            loop {
+                if let PeerMessage::Request { .. } = q.recv(WAIT).await.unwrap() {
+                    break;
+                }
+            }
+        }
+    }
+    let deadline = tokio::time::Instant::now() + PROMPT;
+    while let Some(msg) = q
+        .recv(deadline.saturating_duration_since(tokio::time::Instant::now()))
+        .await
+    {
+        assert!(
+            !matches!(msg, PeerMessage::Request { .. }),
+            "request after Ended"
+        );
+    }
+    drop((h, q));
+    r.stop().await;
+}
+
+/// A broker in the middle looks for the space before it passes a request on. When the session of that
+/// request ends meanwhile, or a later one follows it, the sequencer hears of the later one alone.
+async fn ended_in_the_middle(env: Env) {
+    let (r, h_org, mut h, mut q) = two_neighbors(&env, false).await;
     let mut id = 0;
     for ends in [true, false] {
         let bob = h_org.identity();
