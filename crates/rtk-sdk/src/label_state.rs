@@ -260,31 +260,48 @@ pub(crate) fn host_parties(
     space: SpaceId,
     policy: &SpacePolicy,
 ) -> Result<BTreeSet<rtk_types::OperatingParty>> {
-    let mut parties = stated_host_parties(ctx, space, policy)?;
+    let route = crate::operator_labels::Route::current(ctx, space, None)?;
+    let (_, parties) = route.effects(ctx, space)?;
+    with_members(ctx, space, policy, parties)
+}
+
+fn with_members(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    policy: &SpacePolicy,
+    mut parties: BTreeSet<rtk_types::OperatingParty>,
+) -> Result<BTreeSet<rtk_types::OperatingParty>> {
+    add_host(ctx, policy, &mut parties)?;
     for observed in member_host_parties(ctx, space)?.into_values() {
         parties.extend(observed);
     }
     Ok(parties)
 }
-/// Who the host is by the space's policy and by operator statements the broker signed, without
-/// what single members say about it.
+
+/// Who the host is by policy and authenticated statements alone.
 pub(crate) fn stated_host_parties(
     ctx: &Ctx<'_>,
     space: SpaceId,
     policy: &SpacePolicy,
 ) -> Result<BTreeSet<rtk_types::OperatingParty>> {
-    let mut parties = policy.labels.host_parties.clone();
-    parties.extend(
-        ctx.tx
-            .get::<BTreeSet<rtk_types::OperatingParty>>("label-operator-parties", space.as_bytes())?
-            .unwrap_or_default(),
-    );
+    let route = crate::operator_labels::Route::current(ctx, space, None)?;
+    let (_, mut parties) = route.effects(ctx, space)?;
+    add_host(ctx, policy, &mut parties)?;
+    Ok(parties)
+}
+
+fn add_host(
+    ctx: &Ctx<'_>,
+    policy: &SpacePolicy,
+    parties: &mut BTreeSet<rtk_types::OperatingParty>,
+) -> Result<()> {
+    parties.extend(policy.labels.host_parties.iter().cloned());
     parties.extend(
         ctx.tx
             .get::<BTreeSet<rtk_types::OperatingParty>>("label-operator-parties", b"broker")?
             .unwrap_or_default(),
     );
-    Ok(parties)
+    Ok(())
 }
 pub(crate) fn inputs(
     ctx: &Ctx<'_>,
@@ -336,12 +353,10 @@ pub(crate) fn inputs(
         .iter()
         .flat_map(|i| i.declaration().destinations.iter().cloned())
         .collect();
-    let host_parties = host_parties(ctx, space, policy)?;
-    let mut operator: rtk_labels::labels::OperatorStatementEffects = ctx
-        .tx
-        .get("label-operator-effects", space.as_bytes())?
-        .unwrap_or_default();
-    for observed in [
+    let route = crate::operator_labels::Route::current(ctx, space, Some(certificates))?;
+    let (mut operator, parties) = route.effects(ctx, space)?;
+    let host_parties = with_members(ctx, space, policy, parties)?;
+    for mut observed in [
         ctx.tx
             .get::<rtk_labels::labels::OperatorStatementEffects>(
                 "label-operator-effects",
@@ -350,15 +365,10 @@ pub(crate) fn inputs(
             .unwrap_or_default(),
         crate::transparency::operator_effects(ctx.tx)?,
     ] {
-        operator.statements.extend(observed.statements);
-        operator.declares_release_signer |= observed.declares_release_signer;
-        operator.declares_enrollment_service |= observed.declares_enrollment_service;
-        operator
-            .declares_plaintext_services
-            .extend(observed.declares_plaintext_services);
-        operator.declares_plaintext_services.sort();
-        operator.declares_plaintext_services.dedup();
+        operator.statements.append(&mut observed.statements);
+        crate::operator_labels::merge(&mut operator, observed);
     }
+    operator.statements.extend(route.disclosure());
     let (join_links, standing_host_readable_paths) =
         crate::egress::standing(ctx, space, &host_parties)?;
     Ok(LabelInputs {
@@ -381,7 +391,8 @@ pub(crate) fn inputs(
             independent_witnesses: marks.kt_witnesses,
         },
         release_trust_independent: crate::conformance::release_verified(ctx.tx)?,
-        member_embedded_sequencer: crate::operator_labels::embedded(ctx.tx)?,
+        member_embedded_sequencer: crate::sequencer::partner(ctx.tx, space)?.is_none()
+            && crate::operator_labels::embedded(ctx.tx)?,
         operator,
         violated_bounds: BTreeSet::new(),
     })
@@ -475,6 +486,7 @@ pub(crate) fn accept_snapshot(
     space: SpaceId,
     snapshot: &LabelStateSnapshot,
     at: rtk_types::Timestamp,
+    members: &[DeviceCertificate],
 ) -> Result<()> {
     if snapshot.admissions.len() > 4096
         || snapshot.host_parties.len() > 4096
@@ -540,11 +552,7 @@ pub(crate) fn accept_snapshot(
             &(*seq, d),
         )?;
     }
-    for statement in &snapshot.operator_statements {
-        // No log proof is claimed by the inviter. The existing owner verifies the pinned
-        // broker signature and conservatively records the statement as unlogged.
-        crate::operator_labels::record(ctx, Some(space), statement.clone(), None, None)?;
-    }
+    crate::operator_labels::import(ctx, space, members, &snapshot.operator_statements)?;
     let mut known_parties = member_host_parties(ctx, space)?;
     for (device, observed) in &snapshot.host_parties {
         if !record.acknowledged_devices.contains(device) {

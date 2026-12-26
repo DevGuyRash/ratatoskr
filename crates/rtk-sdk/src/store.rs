@@ -556,6 +556,8 @@ impl Tx<'_> {
                 | "label-admission"
                 | "label-member-host-parties"
                 | "label-current-devices"
+                | kind::PARTNER_ORG
+                | "label-operator-signer"
                 | "label-operator-effects"
                 | "label-operator-parties"
                 | "standing-plaintext-path"
