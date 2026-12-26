@@ -1367,6 +1367,10 @@ pub(crate) struct Outbox {
 }
 
 impl Outbox {
+    fn follows(&self, space: SpaceId) -> bool {
+        self.spaces.get(&space).is_some_and(|sub| !sub.removed)
+    }
+
     fn new(tx: mpsc::Sender<Live>) -> Self {
         Self {
             tx,
@@ -1388,11 +1392,7 @@ impl Outbox {
         J: JournalStore + Clone + 'static,
     {
         // A device that was removed and added again subscribes anew.
-        if self
-            .spaces
-            .get(&cursor.space)
-            .is_some_and(|sub| !sub.removed)
-        {
+        if self.follows(cursor.space) {
             return Ok(());
         }
         // Refused before anything is subscribed, so a refusal leaves nothing to undo.
@@ -3544,7 +3544,8 @@ where
     }
     // Decide a miss before submitting the subscription, which may outlive
     // its waiter. Subscribe itself checks again under actor serialization.
-    let mut result = if session.follows(space).await {
+    let follows = session.outbox.lock().await.follows(space);
+    let mut result = if follows {
         Ok(())
     } else {
         check_cursor(cursor.after)?;
