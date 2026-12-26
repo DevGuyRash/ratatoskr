@@ -2427,6 +2427,95 @@ async fn stopped() {
 }
 
 #[test]
+fn a_provisional_burn_pauses_a_retry_without_replaying_finished_events() {
+    world::on_large_stack(paused_retry);
+}
+
+async fn paused_retry() {
+    let _serial = SERIAL.lock().await;
+    let (r, id) = repeatable().await;
+    r.road.is(CLOSED);
+    let waiting = r.says("held until checked", |_| {}).await;
+    awaited("a frozen event awaiting retry", || async {
+        r.keeps("held until checked")
+            && r.undelivered(id, waiting)
+                .await
+                .is_some_and(|row| row.reason.is_some())
+    })
+    .await;
+    r.stop_worker().await;
+    let event = r.undelivered(id, waiting).await.unwrap().event;
+
+    // Model the interval between the feed and the log in this endpoint's durable state.
+    // The SDK compaction test drives the signed proof itself, including contradiction.
+    #[derive(serde::Serialize)]
+    struct Waiting {
+        decided: rtk_types::Timestamp,
+        since: rtk_types::Timestamp,
+        authorized: bool,
+    }
+    let now = r.base.alice.endpoint.now();
+    let mut key = waiting.space.as_bytes().to_vec();
+    key.extend_from_slice(&waiting.seq.0.to_be_bytes());
+    let db = rusqlite::Connection::open(&r.base.alice.db).unwrap();
+    db.execute(
+        "INSERT INTO sdk_records(kind,key,value) VALUES ('burn-waiting',?1,?2)",
+        rusqlite::params![
+            &key,
+            rtk_codec::to_vec(&Waiting {
+                decided: now.saturating_add(DurationMs::from_hours(1)),
+                since: now,
+                authorized: false,
+            })
+            .unwrap()
+        ],
+    )
+    .unwrap();
+    r.road.is(OPEN);
+    r.base.pass_time(&r.clock, DurationMs::from_mins(2)).await;
+    r.start_worker();
+    awaited("a temporary burn deferral", || async {
+        r.undelivered(id, waiting).await.is_some_and(|row| {
+            row.state == WebhookUndeliveredState::Retrying
+                && row.reason == Some(Outcome::PolicyInputStale)
+        })
+    })
+    .await;
+    assert!(r.keeps("held until checked"));
+    let other = r.says("unaffected", |_| {}).await;
+    r.sink.wait_for(1, PATIENCE).await;
+    awaited("the unaffected delivery to finish", || async {
+        r.undelivered(id, other).await.is_none()
+    })
+    .await;
+    r.stop_worker().await;
+    let seen = r.sink.deliveries();
+    assert_eq!(seen.len(), 1);
+    assert_ne!(header(&seen[0], "webhook-id"), event);
+
+    // An eligible space with the hold lifted. A space still contradicted must not send.
+    assert_eq!(
+        db.execute(
+            "DELETE FROM sdk_records WHERE kind='burn-waiting' AND key=?1",
+            [&key]
+        )
+        .unwrap(),
+        1
+    );
+    r.base.pass_time(&r.clock, DurationMs::from_mins(1)).await;
+    r.start_worker();
+    let seen = r.sent_again(id, waiting, 2).await;
+    assert_eq!(header(&seen[1], "webhook-id"), event);
+    awaited("the retry to finish", || async {
+        r.undelivered(id, waiting).await.is_none()
+    })
+    .await;
+    assert!(!r.keeps("held until checked"));
+    assert_eq!(r.sink.deliveries().len(), 2);
+    r.close().await;
+}
+
+#[test]
 fn a_burn_takes_the_words_of_every_delivery_and_leaves_what_may_have_happened_to_settle() {
     world::on_large_stack(burned);
 }

@@ -1165,7 +1165,14 @@ impl Round<'_> {
             }
             let answer = match asked.entry(job.author) {
                 Entry::Occupied(held) => held.into_mut(),
-                Entry::Vacant(none) => none.insert(self.consent(space, job.message).await),
+                Entry::Vacant(none) => {
+                    // A burn awaiting the log concerns only this message. Do not reuse that
+                    // answer for other messages by the same author.
+                    if self.endpoint().message_facts(job.message).await.is_err() {
+                        continue;
+                    }
+                    none.insert(self.consent(space, job.message).await)
+                }
             };
             match answer {
                 Err(outcome @ (Outcome::PolicyStaleSyncRequired | Outcome::PolicyInputStale)) => {
@@ -1235,10 +1242,11 @@ impl Round<'_> {
                         job.reason = Some(outcome);
                         job.at = now.saturating_add(DEFERRAL);
                         // It waits for its author's decision by itself; others' messages go on.
-                        job.undecided = matches!(
-                            self.consent(config.space, row.message).await,
-                            Err(Outcome::PolicyStaleSyncRequired | Outcome::PolicyInputStale)
-                        );
+                        job.undecided = self.endpoint().message_facts(row.message).await.is_ok()
+                            && matches!(
+                                self.consent(config.space, row.message).await,
+                                Err(Outcome::PolicyStaleSyncRequired | Outcome::PolicyInputStale)
+                            );
                         let undecided = |of: &dyn Fn(&Job) -> bool| {
                             hook.jobs
                                 .iter()
