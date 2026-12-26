@@ -925,7 +925,7 @@ async fn appointed_resolution_burns_the_broker_copy() {
         .unwrap();
     life.accepted(0, appointment).await;
     let dispute = party
-        .dispute_request(space, request, "check", false)
+        .dispute_request(space, request, "check".into(), false)
         .await
         .unwrap();
     life.accepted(1, dispute).await;
@@ -944,7 +944,7 @@ async fn appointed_resolution_burns_the_broker_copy() {
     until(async || life.read(2, evidence).await.is_ok()).await;
     assert!(life.host(evidence).await.is_some());
     let resolution = party
-        .dispute_request(space, request, "checked", true)
+        .dispute_request(space, request, "checked".into(), true)
         .await
         .unwrap();
     life.accepted(1, resolution).await;

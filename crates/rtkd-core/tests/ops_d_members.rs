@@ -1955,7 +1955,7 @@ async fn transparent_copy(moderator: bool, reader: bool) {
     let Payload::External(public) = &body.payload else {
         panic!("a copy: {body:?}");
     };
-    let file = body.attachments.first().map(|a| a.sealed.ciphertext_hash);
+    let file = body.attachments.first().map(|a| a.ciphertext_hash);
     if reader {
         use rtk_sdk::BlobTransport;
         assert!(team.b.get(forum, file.unwrap(), 0).await.is_ok());
