@@ -1,13 +1,15 @@
 //! PRD §§14.2, 15 and 19. Recheck acceptance after principal repair and isolate its waiters.
 #![cfg(feature = "postgres")]
 mod common;
+use common::counting::Counting;
 use common::*;
 use rtk_broker::wire::{CommitBasis, QuietHoursSubmit};
 use rtk_env::failpoints::{self, Action};
-use rtk_proto::{Frame, Scope, SendAccepted, StateChange};
+use rtk_proto::{CursorRead, Frame, Scope, SendAccepted, StateChange};
 use rtk_store::{JournalApplier, JournalKind, JournalStore, PrimaryStore};
-use rtk_types::{DurationMs, EffectClass, Generation, Outcome, Seq, WakeLevel};
+use rtk_types::{DurationMs, EffectClass, Generation, Outcome, Seq, SpaceId, WakeLevel};
 use std::sync::Arc;
+use std::time::Duration;
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -121,4 +123,133 @@ async fn membership_rechecks_the_session_and_the_commit_basis_after_repair() {
             before
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_principal_repair_does_not_fill_the_postgres_pool() {
+    let _guard = SERIAL.lock().await;
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let pg = env.pg.as_ref().unwrap();
+    let pool = pg.pool(&pg.primary, 4);
+    let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pool.clone())
+        .await
+        .unwrap();
+    let journal = Counting::new(
+        rtk_store_pg::PostgresJournalStore::from_pool(pg.pool(&pg.authority, 4), &primary)
+            .await
+            .unwrap(),
+    );
+    let evidence = Counting::new(
+        rtk_store_pg::PostgresJournalStore::from_pool(pg.pool(&pg.evidence, 4), &primary)
+            .await
+            .unwrap(),
+    );
+    let primary = Counting::new(primary);
+    let broker = env
+        .run(
+            primary.clone(),
+            journal.clone(),
+            evidence,
+            Start::default(),
+            true,
+            env.seed,
+            "state",
+            None,
+        )
+        .await
+        .unwrap();
+    let mut other = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let quiet = create_space(&mut other).await;
+    let id = env.org.identity();
+    let mut member = Https::new(broker.addr, &env.ca);
+    member.establish(&id).await.unwrap();
+    interrupt_choice(&member).await;
+    let scope = Scope::Principal(id.principal);
+    let calls = primary.apply_calls(scope);
+    let committed = journal.head(scope).await.unwrap();
+    assert_eq!(
+        primary
+            .applied_head(JournalKind::Authority, scope)
+            .await
+            .unwrap()
+            .position
+            + 1,
+        committed.position
+    );
+    let (entered, release) = journal.hold_head(scope);
+    let requests = (2..=12)
+        .map(|corr| {
+            Frame::wrap(
+                corr,
+                &CursorRead {
+                    space: SpaceId::from_bytes(random16()),
+                    after: Seq(0),
+                    max: 0,
+                },
+            )
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let reply = member
+        .authed(
+            "POST",
+            "/v1/frames?live=1",
+            rtk_codec::to_vec(&requests).unwrap(),
+        )
+        .await;
+    assert_eq!(reply.status, 200);
+    assert!(
+        rtk_codec::from_slice::<Vec<Frame>>(&reply.body)
+            .unwrap()
+            .is_empty()
+    );
+    tokio::time::timeout(WAIT, entered).await.unwrap().unwrap();
+    // Give the other reads a chance to enter. A repair shared among waiters
+    // should never need the rest of the primary pool.
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while pool.status().waiting == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let sent = tokio::time::timeout(
+        Duration::from_secs(5),
+        send_text(&mut other, quiet, 0, b"unrelated"),
+    )
+    .await;
+    release.send(()).unwrap();
+    let mut pending: std::collections::BTreeSet<_> =
+        requests.iter().map(|frame| frame.corr).collect();
+    tokio::time::timeout(WAIT, async {
+        while !pending.is_empty() {
+            for frame in member.poll(500).await {
+                pending.remove(&frame.corr);
+            }
+        }
+    })
+    .await
+    .expect("all queued reads finish after repair");
+    assert_eq!(
+        primary
+            .applied_head(JournalKind::Authority, scope)
+            .await
+            .unwrap(),
+        committed
+    );
+    assert_eq!(
+        primary.apply_calls(scope),
+        calls + 1,
+        "one replay serves all waiters"
+    );
+    other.close().await;
+    broker.stop().await;
+    assert_eq!(
+        sent.expect("unrelated primary work stalled")
+            .annotation
+            .statement
+            .space,
+        quiet
+    );
 }
