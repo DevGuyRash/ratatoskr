@@ -1652,7 +1652,7 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
 
 #[derive(Subcommand, Debug)]
 pub enum BundleCommand {
-    /// Save signed bundles or encoded QR parts in their transport order.
+    /// Save signed bundles or printable QR codes and their parts in transport order.
     Export {
         #[arg(long, conflicts_with_all = ["space", "after", "include_outbox", "qr"])]
         args: Option<String>,
@@ -1662,13 +1662,14 @@ pub enum BundleCommand {
         after: Option<u64>,
         #[arg(long)]
         include_outbox: bool,
+        /// Print QR codes in the terminal, or save SVGs with --output-dir.
         #[arg(long)]
         qr: bool,
-        /// New private directory for the numbered files. Without this option the API returns staged transfers.
+        /// New private directory for the numbered files. Without this option --json returns staged transfers.
         #[arg(long)]
         output_dir: Option<PathBuf>,
     },
-    /// Import signed bundles or encoded QR parts in the order supplied.
+    /// Import signed bundles, encoded QR parts or scanner text files in the order supplied.
     Import {
         #[arg(long, conflicts_with = "file")]
         args: Option<String>,
@@ -1717,7 +1718,7 @@ fn bundle_invocation(command: BundleCommand) -> Result<Invocation, SurfaceError>
                 .into_iter()
                 .map(|path| crate::transfer::Upload {
                     id: crate::transfer::transfer_id(),
-                    source: crate::transfer::Source::File(path),
+                    source: crate::transfer::Source::Bundle(path),
                 })
                 .collect();
             let args = BundleImportRequest {
@@ -5254,25 +5255,38 @@ where
                 }
             }
         }
-        if let Some(directory) = &invocation.bundle_output
-            && value["reply"]["status"] == "completed"
-            && let Err(outcome) = {
-                let result = &value["reply"]["result"];
-                // What the backup holds and what it does not is read before the file is there.
-                if let Some(contents) = crate::backup_contents(result) {
-                    eprintln!("{contents}");
-                }
-                let transfers = if operation == OperationId::BackupCreate {
-                    serde_json::json!([result["backup"]])
-                } else {
-                    result.clone()
-                };
-                crate::transfer::export(&client, directory, &transfers, call_timeout).await
-            }
-        {
-            value = reported(operation, outcome, Some("cannot write to a new directory"));
-        }
         let mut shown = false;
+        let directory = invocation.bundle_output.as_deref();
+        let qr = operation == OperationId::BundleExport
+            && serde_json::from_slice::<BundleExportRequest>(&invocation.arguments)
+                .is_ok_and(|request| request.qr);
+        let print_qr = qr && directory.is_none() && !cli.json;
+        if (directory.is_some() || print_qr) && value["reply"]["status"] == "completed" {
+            let result = &value["reply"]["result"];
+            // What the backup holds and what it does not is read before the file is there.
+            if let Some(contents) = crate::backup_contents(result) {
+                eprintln!("{contents}");
+            }
+            let transfers = if operation == OperationId::BackupCreate {
+                serde_json::json!([result["backup"]])
+            } else {
+                result.clone()
+            };
+            match crate::transfer::export(&client, directory, &transfers, call_timeout, qr).await {
+                Ok(()) => shown = print_qr,
+                Err(outcome) => {
+                    value = reported(
+                        operation,
+                        outcome,
+                        Some(if print_qr {
+                            "cannot print QR codes"
+                        } else {
+                            "cannot write to a new directory"
+                        }),
+                    )
+                }
+            }
+        }
         if matches!(operation, OperationId::Paste | OperationId::LinkCreate)
             && value["reply"]["status"] == "completed"
         {

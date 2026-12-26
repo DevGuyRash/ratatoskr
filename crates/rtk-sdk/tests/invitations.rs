@@ -2422,3 +2422,37 @@ async fn whoever_shares_no_space_with_the_inviter_for_a_moment_is_not_removed() 
 async fn whoever_takes_nobody_of_a_role_is_not_removed_while_the_inviter_holds_it() {
     a_passing_state_is_waited_out(7711, Passing::Role).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answered_invitation_joins_by_bundle_without_a_side_channel() {
+    let _serial = FAILPOINTS.lock().await;
+    let mut team = Team::new(7831, 2).await;
+    team.let_bob_in().await;
+    close_broker_client(team.clients.remove(BOB)).await;
+    assert!(!team.is_in(BOB).await);
+    let alice = &team.members[ALICE].endpoint;
+    let bob = &team.members[BOB].endpoint;
+    let files = alice
+        .export_bundle_with_options(
+            team.space,
+            rtk_types::Seq(0),
+            rtk_proto::MAX_BUNDLE_LEN,
+            1,
+            false,
+        )
+        .await
+        .unwrap();
+    let welcome = &files[0];
+    let report = bob.import_bundle(welcome.clone()).await.unwrap();
+    assert_eq!(report.items[0].outcome, None);
+    assert!(team.is_in(BOB).await);
+    let joined = team.at(BOB).await;
+    assert_eq!(joined.0, team.at(ALICE).await.0);
+    assert_eq!(team.size(BOB).await, 2);
+    assert_eq!(
+        bob.import_bundle(welcome.clone()).await.unwrap().items,
+        report.items
+    );
+    assert_eq!(team.at(BOB).await, joined);
+    team.close().await;
+}

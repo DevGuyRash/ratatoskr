@@ -1,5 +1,6 @@
 //! Caller-owned transfers for offline bundles, links and pastes (PRD §5.1, §13.4, §13.10).
 use crate::SurfaceClient;
+use qrcodegen::{QrCode, QrCodeEcc};
 use rtk_api::{
     OperationId,
     dto::{
@@ -34,6 +35,7 @@ pub struct Upload {
 pub enum Source {
     Bytes(Zeroizing<Vec<u8>>),
     File(PathBuf),
+    Bundle(PathBuf),
 }
 
 fn completed(body: &[u8]) -> Result<Value, Outcome> {
@@ -65,8 +67,8 @@ pub async fn upload(
             )
             .await
         }
-        Source::File(path) => {
-            let input = tokio::fs::File::open(path)
+        Source::File(path) | Source::Bundle(path) => {
+            let mut input = tokio::fs::File::open(path)
                 .await
                 .map_err(|_| Outcome::NotFound)?;
             let meta = input
@@ -80,6 +82,28 @@ pub async fn upload(
                 return Err(Outcome::BoundViolated {
                     parameter: rtk_types::Param::BundleMaxSize,
                 });
+            }
+            // A scanner writes one text payload per file, optionally newline terminated.
+            if matches!(&upload.source, Source::Bundle(_)) && meta.len() <= MAX_SCAN as u64 {
+                let mut bytes = vec![0; meta.len() as usize];
+                input
+                    .read_exact(&mut bytes)
+                    .await
+                    .map_err(|_| Outcome::Malformed)?;
+                if let Some(scan) = bytes.strip_prefix(QR_PREFIX.as_bytes()) {
+                    bytes = data_encoding::BASE64URL_NOPAD
+                        .decode(scan.trim_ascii_end())
+                        .map_err(|_| Outcome::Malformed)?;
+                    rtk_proto::QrPart::decode(&bytes).map_err(|err| err.outcome())?;
+                }
+                return write(
+                    client,
+                    upload.id,
+                    bytes.as_slice(),
+                    bytes.len() as u64,
+                    timeout,
+                )
+                .await;
             }
             write(client, upload.id, input, meta.len(), timeout).await
         }
@@ -173,18 +197,93 @@ pub async fn discard(client: &SurfaceClient, id: TransferId, timeout: Duration) 
     }
 }
 
+const QR_PREFIX: &str = "RTK1:";
+const MAX_SCAN: usize = QR_PREFIX.len() + (rtk_proto::MAX_QR_PART_LEN * 4).div_ceil(3) + 2;
+
+const BORDER: i32 = 4;
+
+fn svg(code: &QrCode) -> String {
+    let side = code.size() + BORDER * 2;
+    let pixels = side * 8;
+    let mut image = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{pixels}" height="{pixels}" viewBox="0 0 {side} {side}" shape-rendering="crispEdges"><rect width="100%" height="100%" fill="white"/><path fill="black" d=""#
+    );
+    for y in 0..code.size() {
+        for x in 0..code.size() {
+            if code.get_module(x, y) {
+                image.push_str(&format!("M{} {}h1v1h-1z", x + BORDER, y + BORDER));
+            }
+        }
+    }
+    image.push_str("\"/></svg>\n");
+    image
+}
+
+// Two square modules per terminal cell. Set both colors for light and dark themes.
+// get_module returns white outside the matrix, including the four-module quiet zone.
+fn terminal(code: &QrCode) -> String {
+    let range = -BORDER..code.size() + BORDER;
+    let mut output = String::new();
+    for y in range.clone().step_by(2) {
+        output.push_str("\x1b[30;107m");
+        for x in range.clone() {
+            output.push(match (code.get_module(x, y), code.get_module(x, y + 1)) {
+                (false, false) => ' ',
+                (true, false) => '▀',
+                (false, true) => '▄',
+                (true, true) => '█',
+            });
+        }
+        output.push_str("\x1b[0m\n");
+    }
+    output
+}
+
+async fn qr_part(
+    client: &SurfaceClient,
+    transfer: &CompletedTransfer,
+    timeout: Duration,
+) -> Result<(Vec<u8>, QrCode), Outcome> {
+    if transfer.size > rtk_proto::MAX_QR_PART_LEN as u64 {
+        return Err(Outcome::Malformed);
+    }
+    let mut part = Vec::new();
+    download(client, transfer.upload, transfer.size, timeout, &mut part).await?;
+    rtk_proto::QrPart::decode(&part).map_err(|err| err.outcome())?;
+    let text = format!(
+        "{QR_PREFIX}{}",
+        data_encoding::BASE64URL_NOPAD.encode(&part)
+    );
+    let code = QrCode::encode_binary(text.as_bytes(), QrCodeEcc::Medium)
+        .map_err(|_| Outcome::Malformed)?;
+    Ok((part, code))
+}
+
 /// Write only into a new directory. A failed part never leaves a truncated file behind.
 pub async fn export(
     client: &SurfaceClient,
-    directory: &Path,
+    directory: Option<&Path>,
     result: &Value,
     timeout: Duration,
+    qr: bool,
 ) -> Result<(), Outcome> {
     let transfers: Vec<CompletedTransfer> =
         serde_json::from_value(result.clone()).map_err(|_| Outcome::Malformed)?;
     let mut written = Vec::new();
     let mut created = false;
     let saved = async {
+        let Some(directory) = directory else {
+            let mut stdout = tokio::io::stdout();
+            for (index, transfer) in transfers.iter().enumerate() {
+                let (_, code) = qr_part(client, transfer, timeout).await?;
+                let page = format!("{}/{}\n{}", index + 1, transfers.len(), terminal(&code));
+                stdout
+                    .write_all(page.as_bytes())
+                    .await
+                    .map_err(|_| Outcome::TargetUnavailable)?;
+            }
+            return stdout.flush().await.map_err(|_| Outcome::TargetUnavailable);
+        };
         #[cfg(unix)]
         tokio::fs::DirBuilder::new()
             .mode(0o700)
@@ -209,8 +308,29 @@ pub async fn export(
                 .open(&path)
                 .await
                 .map_err(|_| Outcome::TargetUnavailable)?;
-            written.push(path);
-            download(client, transfer.upload, transfer.size, timeout, &mut file).await?;
+            written.push(path.clone());
+            if qr {
+                let (part, code) = qr_part(client, transfer, timeout).await?;
+                file.write_all(&part)
+                    .await
+                    .map_err(|_| Outcome::TargetUnavailable)?;
+                let vector = path.with_extension("svg");
+                let mut image = options
+                    .open(&vector)
+                    .await
+                    .map_err(|_| Outcome::TargetUnavailable)?;
+                written.push(vector);
+                image
+                    .write_all(svg(&code).as_bytes())
+                    .await
+                    .map_err(|_| Outcome::TargetUnavailable)?;
+                image
+                    .sync_all()
+                    .await
+                    .map_err(|_| Outcome::TargetUnavailable)?;
+            } else {
+                download(client, transfer.upload, transfer.size, timeout, &mut file).await?;
+            }
             file.sync_all()
                 .await
                 .map_err(|_| Outcome::TargetUnavailable)?;
@@ -218,7 +338,10 @@ pub async fn export(
         Ok(())
     }
     .await;
-    if saved.is_err() && created {
+    if saved.is_err()
+        && created
+        && let Some(directory) = directory
+    {
         for path in written {
             let _ = tokio::fs::remove_file(path).await;
         }
