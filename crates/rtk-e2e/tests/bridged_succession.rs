@@ -147,7 +147,13 @@ async fn ballot(s: &Scenario, person: &sdk::Member, space: SpaceId, report: &str
     )
     .await;
     assert_eq!(
-        review["result"]["successors"][0]["ready_for_approval"], true,
+        review["result"]["successors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|view| view["ready_for_approval"] == true)
+            .count(),
+        1,
         "{review}"
     );
     let asked = command(
@@ -306,14 +312,27 @@ async fn journey(env: Env, linked: bool) {
             .join("\n"),
     )
     .unwrap();
-    let key = operator(&replacement, &[]).await;
-    let successor = BrokerId::from_bytes(
-        HEXLOWER
-            .decode(key["broker"].as_str().unwrap().as_bytes())
+    let third = dir.join("third.toml");
+    fs::write(
+        &third,
+        fs::read_to_string(&replacement)
             .unwrap()
-            .try_into()
-            .unwrap(),
-    );
+            .replace("successor = 2", "successor = 3"),
+    )
+    .unwrap();
+    let candidate = async |file: &Path| {
+        let key = operator(file, &[]).await;
+        BrokerId::from_bytes(
+            HEXLOWER
+                .decode(key["broker"].as_str().unwrap().as_bytes())
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        )
+    };
+    let first = candidate(&replacement).await;
+    let second = candidate(&third).await;
+    assert_ne!(first, second);
     let account = world::account_of("U-dan");
     let mut service = s
         .world
@@ -331,7 +350,7 @@ async fn journey(env: Env, linked: bool) {
                 s.bob.principal,
             )
             .unwrap(),
-        successors: [successor].into(),
+        successors: [first, second].into(),
         enrollment: linked.then(|| (p.device(), p.device_key())),
     };
     fs::write(
@@ -464,92 +483,27 @@ async fn journey(env: Env, linked: bool) {
         .continuing_pair(b, &s.m, space, s.carrier)
         .await
         .unwrap();
-    s.base.reopen_parties().await;
-    let q = &s.bob.endpoint;
-    let result = operator(&replacement, &["--space", &space.to_string()]).await;
-    let offer: Signed<Offer> = rtk_codec::from_slice(
-        &BASE64
-            .decode(result["offer"].as_str().unwrap().as_bytes())
-            .unwrap(),
-    )
-    .unwrap();
-    let operator_path = env.path("inspection.json");
-    fs::write(&operator_path, result.to_string()).unwrap();
-    let inspection = operator_path.to_str().unwrap();
-    let id_text = space.to_string();
-    let check = ["space", "successors", &id_text, "--offer", inspection];
-    let inspected = command(&s, &s.bob, &check).await;
-    assert_eq!(inspected["status"], "completed", "{inspected}");
-    assert_eq!(
-        q.approve_succession(offer.statement.proposal.clone(), None)
-            .await
-            .unwrap_err()
-            .outcome(),
-        Outcome::DependencyMissing
-    );
-    s.base.reopen_parties().await;
-    let checked = command(&s, &s.member, &check).await;
-    assert!(checked["result"]["vote"].is_null(), "{checked}");
-    assert!(checked["result"]["offer"].is_string(), "{checked}");
-    let report = env.path("continuity.json");
-    fs::write(&report, checked["result"].to_string()).unwrap();
-    let file = report.to_str().unwrap();
-    let refused = command(
-        &s,
-        &s.member,
-        &["space", "approve-successor", &id_text, "--offer", file],
-    )
-    .await;
-    assert_eq!(refused["outcome"], "policy-denied", "{refused}");
-    s.base.reopen_parties().await;
-    let mut ballots = vec![ballot(&s, &s.bob, space, file).await];
-    if linked {
-        let q = &s.bob.endpoint;
-        let held = q.succession_vote(space).await.unwrap().unwrap();
-        assert!(
-            s.member
-                .endpoint
-                .check_succession_votes(offer.statement.proposal.clone(), vec![held])
-                .await
-                .is_err()
-        );
-        s.base.reopen_parties().await;
-        ballots.push(ballot(&s, &s.carol, space, file).await);
-        let p = &s.carol.endpoint;
-        assert!(!p.spaces().await.unwrap().contains(&space));
-        assert!(!p.succession_routes().await.unwrap().contains(&space));
-    }
-    s.base.reopen_parties().await;
-    assert!(s.bob.endpoint.pair_ballot(space).await.unwrap().is_some());
-    assert_eq!(
-        s.carol.endpoint.pair_ballot(space).await.unwrap().is_some(),
-        linked
-    );
-    let mut args = Vec::new();
-    for (index, vote) in ballots.iter().enumerate() {
-        let file = env.path(&format!("vote-{index}.json"));
-        fs::write(&file, vote.to_string()).unwrap();
-        args.extend(["--vote".to_string(), file.to_str().unwrap().to_owned()]);
-    }
-    let mut follow = check.to_vec();
-    follow.push("--follow");
-    follow.extend(args.iter().map(String::as_str));
-    let followed = command(&s, &s.member, &follow).await;
-    assert_eq!(
-        followed["result"]["successors"][0]["can_take_over"], true,
-        "{followed}"
-    );
-    let installed = operator(
-        &replacement,
-        &args.iter().map(String::as_str).collect::<Vec<_>>(),
-    )
-    .await;
-    assert_eq!(installed["installed"], true);
-    for pass in 0..2 {
+    for pass in 0..3 {
+        let (config, successor) = if pass == 0 {
+            (&replacement, first)
+        } else {
+            (&third, second)
+        };
+        if pass < 2 {
+            let previous = if pass == 0 {
+                BrokerId::from_key(&original)
+            } else {
+                first
+            };
+            Box::pin(elect(
+                &env, &mut s, space, linked, config, previous, successor,
+            ))
+            .await;
+        }
         s.base.reopen_parties().await;
         let (b, q) = (&s.member.endpoint, &s.bob.endpoint);
         let registration = s.bridge.registration(id).await.unwrap();
-        let (new, address, _) = Process::broker(&replacement, &captures, None, false).await;
+        let (new, address, _) = Process::broker(config, &captures, None, false).await;
         assert_eq!(address, addr);
         let bc = connect(&env, b, addr, space);
         let qc = connect(&env, q, addr, space);
@@ -570,7 +524,7 @@ async fn journey(env: Env, linked: bool) {
                 (s.bridge.mirror_pass(&registration).await.unwrap().posted > 0).then_some(())
             })
             .await;
-        } else {
+        } else if pass == 1 {
             let burn = q.request_burn(original_message).await.unwrap();
             qc.burn(burn).await.unwrap();
             until(b, || async {
@@ -613,6 +567,8 @@ async fn journey(env: Env, linked: bool) {
                 .then_some(())
         })
         .await;
+        bc.read_through(space, sdk::WAIT).await.unwrap();
+        qc.read_through(space, sdk::WAIT).await.unwrap();
         bc.stop().await.unwrap();
         qc.stop().await.unwrap();
         drop(new);
@@ -636,4 +592,113 @@ async fn journey(env: Env, linked: bool) {
             && serde_json::from_slice::<Value>(&r.body)
                 .is_ok_and(|v| v["ts"] == format!("post-{}", index + 1))
     }));
+}
+
+async fn elect(
+    env: &Env,
+    s: &mut Scenario,
+    space: SpaceId,
+    linked: bool,
+    replacement: &Path,
+    previous: BrokerId,
+    expected: BrokerId,
+) {
+    s.base.reopen_parties().await;
+    let q = &s.bob.endpoint;
+    let result = operator(replacement, &["--space", &space.to_string()]).await;
+    let offer: Signed<Offer> = rtk_codec::from_slice(
+        &BASE64
+            .decode(result["offer"].as_str().unwrap().as_bytes())
+            .unwrap(),
+    )
+    .unwrap();
+    let operator_path = env.path("inspection.json");
+    fs::write(&operator_path, result.to_string()).unwrap();
+    let inspection = operator_path.to_str().unwrap();
+    let id_text = space.to_string();
+    let check = ["space", "successors", &id_text, "--offer", inspection];
+    let inspected = command(s, &s.bob, &check).await;
+    assert_eq!(inspected["status"], "completed", "{inspected}");
+    assert_eq!(
+        q.approve_succession(offer.statement.proposal.clone(), None)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::DependencyMissing
+    );
+    s.base.reopen_parties().await;
+    let checked = command(s, &s.member, &check).await;
+    assert!(checked["result"]["vote"].is_null(), "{checked}");
+    assert!(checked["result"]["offer"].is_string(), "{checked}");
+    let report = env.path("continuity.json");
+    fs::write(&report, checked["result"].to_string()).unwrap();
+    let file = report.to_str().unwrap();
+    let refused = command(
+        s,
+        &s.member,
+        &["space", "approve-successor", &id_text, "--offer", file],
+    )
+    .await;
+    assert_eq!(refused["outcome"], "policy-denied", "{refused}");
+    s.base.reopen_parties().await;
+    let mut ballots = vec![ballot(s, &s.bob, space, file).await];
+    if linked {
+        let q = &s.bob.endpoint;
+        let held = q.succession_vote(space).await.unwrap().unwrap();
+        assert!(
+            s.member
+                .endpoint
+                .check_succession_votes(offer.statement.proposal.clone(), vec![held])
+                .await
+                .is_err()
+        );
+        s.base.reopen_parties().await;
+        ballots.push(ballot(s, &s.carol, space, file).await);
+        let p = &s.carol.endpoint;
+        assert!(!p.spaces().await.unwrap().contains(&space));
+        assert!(!p.succession_routes().await.unwrap().contains(&space));
+    }
+    s.base.reopen_parties().await;
+    assert!(s.bob.endpoint.pair_ballot(space).await.unwrap().is_some());
+    assert_eq!(
+        s.carol.endpoint.pair_ballot(space).await.unwrap().is_some(),
+        linked
+    );
+    for endpoint in [&s.bob.endpoint]
+        .into_iter()
+        .chain(linked.then_some(&s.carol.endpoint))
+    {
+        let vote = endpoint.pair_ballot(space).await.unwrap().unwrap();
+        assert_eq!(vote.vote.statement.statement.new_broker, expected);
+        assert_eq!(
+            BrokerId::from_key(&vote.continuity.statement.previous),
+            previous
+        );
+    }
+    let mut args = Vec::new();
+    for (index, vote) in ballots.iter().enumerate() {
+        let file = env.path(&format!("vote-{index}.json"));
+        fs::write(&file, vote.to_string()).unwrap();
+        args.extend(["--vote".to_string(), file.to_str().unwrap().to_owned()]);
+    }
+    let mut follow = check.to_vec();
+    follow.push("--follow");
+    follow.extend(args.iter().map(String::as_str));
+    let followed = command(s, &s.member, &follow).await;
+    assert_eq!(
+        followed["result"]["successors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|view| view["can_take_over"] == true)
+            .count(),
+        1,
+        "{followed}"
+    );
+    let installed = operator(
+        replacement,
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+    )
+    .await;
+    assert_eq!(installed["installed"], true);
 }

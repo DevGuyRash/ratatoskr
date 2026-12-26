@@ -179,7 +179,7 @@ pub(super) async fn dispatch(
             inspected = Some(proof.statement.statement.new_broker);
         }
         plan = proof.statement.plan.clone();
-        current = BrokerId::from_key(&plan.origin);
+        current = BrokerId::from_key(&proof.statement.previous);
         if input.approve {
             decision = Some(endpoint.approve_represented(proof, None).await);
         }

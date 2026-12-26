@@ -75,8 +75,35 @@ pub struct PairRule {
 pub struct Continuity {
     pub device: DeviceId,
     pub checked_at: Timestamp,
+    pub previous: VerifyingKey,
+    pub prior: Option<Signed<Installed>>,
     pub plan: Plan,
     pub statement: SuccessionStatement,
+}
+impl Continuity {
+    /// The first report starts at the pin. Every later one carries the
+    /// predecessor's installation receipt, including its exact prior ballot.
+    pub fn predecessor(&self) -> BrokerResult<BrokerId> {
+        let previous = BrokerId::from_key(&self.previous);
+        match &self.prior {
+            None if self.previous == self.plan.origin => {}
+            Some(proof) if self.plan.brokers.contains(&previous) => {
+                let prior = &proof.verify(&self.previous)?.0;
+                if prior.space != self.statement.space
+                    || prior.new_broker != previous
+                    || prior.generation >= self.statement.generation
+                    || prior.anchor.seq > self.statement.anchor.seq
+                {
+                    return Err(fenced());
+                }
+            }
+            _ => return Err(fenced()),
+        }
+        if previous == self.statement.new_broker {
+            return Err(fenced());
+        }
+        Ok(previous)
+    }
 }
 impl Statement for Continuity {
     fn statement_class(&self) -> StatementClass {
@@ -318,7 +345,8 @@ impl Proposal {
             let required = BTreeSet::from([pair.bridge, pair.counterpart]);
             if !required.is_subset(&actual)
                 || !actual.is_subset(&required.union(&electorate).copied().collect())
-                || self.previous != BrokerId::from_key(&plan.origin)
+                || (self.previous != BrokerId::from_key(&plan.origin)
+                    && !plan.brokers.contains(&self.previous))
             {
                 return Err(denied());
             }
@@ -366,7 +394,10 @@ impl Proposal {
             (Some(pair), Some(signed)) => {
                 let (principal, key) = devices.get(&signed.statement.device).ok_or_else(denied)?;
                 let proof = signed.verify(key)?;
-                if *principal != pair.bridge || proof.plan != *plan || proof.statement != statement
+                if *principal != pair.bridge
+                    || proof.plan != *plan
+                    || proof.statement != statement
+                    || proof.predecessor()? != self.previous
                 {
                     return Err(denied());
                 }

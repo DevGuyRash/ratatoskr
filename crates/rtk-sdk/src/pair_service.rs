@@ -257,6 +257,7 @@ fn verify(ctx: &Ctx<'_>, proof: &Signed<Continuity>) -> Result<PairService> {
         proof.statement.device,
     )?;
     let ready = proof.verify(&key)?;
+    ready.predecessor().map_err(|_| Outcome::Fenced)?;
     if ctx.delegate.is_some()
         || pin.home != ctx.inner.trust.broker
         || ready.plan != plan
@@ -298,6 +299,10 @@ impl Endpoint {
                 Continuity {
                     device: ctx.inner.device,
                     checked_at: offer.statement.checked_at,
+                    previous: crate::sequencer::key(ctx, space)?,
+                    prior: crate::succession::moves(ctx.tx, space)?
+                        .pop()
+                        .map(|m| m.installed),
                     plan,
                     statement,
                 },
@@ -322,7 +327,14 @@ impl Endpoint {
                     .tx
                     .get(crate::succession::INSPECTED, hash)?
                     .ok_or(Outcome::DependencyMissing)?;
-                if report.statement.proposal.space != statement.space {
+                if report.statement.proposal.space != statement.space
+                    || report.statement.proposal.previous
+                        != BrokerId::from_key(&proof.statement.previous)
+                    || proof.statement.prior.as_ref()
+                        != crate::succession::moves(ctx.tx, statement.space)?
+                            .last()
+                            .map(|m| &m.installed)
+                {
                     return Err(Outcome::HeaderMismatch.into());
                 }
                 Some(report)
@@ -348,16 +360,22 @@ impl Endpoint {
             represented(ctx, &pin, &statement)?;
             let space = statement.space;
             if let Some(old) = ctx.tx.get::<SuccessionVote>(crate::succession::VOTE, space.as_bytes())? {
-                return if old.statement.statement == statement {
+                if old.statement.statement == statement {
                     ctx.tx.put(READY, &statement.anchor.hash, &proof)?;
-                    Ok(Ok(old))
-                } else {
-                    Err(Outcome::CasConflict.into())
-                };
+                    return Ok(Ok(old));
+                }
+                if proof.statement.prior.as_ref().map(|p| &p.statement.0) != Some(&old.statement.statement) {
+                    return Err(Outcome::CasConflict.into());
+                }
+            }
+            if proof.statement.prior.is_some()
+                && !ctx.tx.exists(crate::succession::VOTE, space.as_bytes())?
+            {
+                return Err(Outcome::DependencyMissing.into());
             }
             let at = proof.statement.checked_at;
             let typed = TypedDecision::Succession {
-                previous: BrokerId::from_key(&pin.service.broker),
+                previous: BrokerId::from_key(&proof.statement.previous),
                 inspected_at: Some(at),
                 rule: format!("{} You are the represented person outside the group. The bridge checked this checkpoint. You have no message history and will not join. {}",
                     pin.pair.bridged_label(proof.statement.plan.pair.as_ref().ok_or(Outcome::PolicyDenied)?.bridge)?
