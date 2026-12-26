@@ -60,7 +60,34 @@ struct Journey {
     store: BridgeStore,
     _dir: tempfile::TempDir,
 }
+// The unversioned values written before invitations were stored with decisions.
+#[derive(serde::Serialize)]
+enum Legacy {
+    Offered,
+    Held,
+    Closed,
+}
+
 impl Journey {
+    fn legacy(&self, registration: rtk_types::RegistrationId, decision: Legacy) {
+        let path = self._dir.path().join("member.db");
+        let db = rusqlite::Connection::open(path).unwrap();
+        let key = rtk_codec::to_vec(&("rtk-bridges", "pair-considered", registration)).unwrap();
+        let value = rtk_codec::to_vec(&decision).unwrap();
+        assert_eq!(
+            db.execute("UPDATE endpoint_kv SET value=?1 WHERE key=?2", [value, key])
+                .unwrap(),
+            1
+        );
+    }
+
+    fn reopen(&self) -> BridgeStore {
+        BridgeStore::new(
+            rtk_store::EndpointStore::open(self._dir.path().join("member.db")).unwrap(),
+            self.s.world.pki.pool.clone(),
+        )
+    }
+
     async fn new() -> Self {
         Self::on(Scenario::new().await).await
     }
@@ -260,6 +287,11 @@ async fn a_platform_user_who_messages_the_bridge_gets_a_bridged_pair_with_the_co
     })
     .await;
     assert_eq!(report.offered.len(), 1);
+    j.legacy(report.offered[0], Legacy::Offered);
+    let j = Journey {
+        store: j.reopen(),
+        ..j
+    };
     // Bob agreed and the bridge let him in. He is not there before his daemon has joined.
     let member = &j.s.member.endpoint;
     until(member, || async {
@@ -472,6 +504,12 @@ async fn a_counterpart_who_asks_decides_in_the_airlock_and_a_deny_reaches_the_us
     assert_eq!(held.held.len(), 1);
     assert_eq!(j.counterpart(&j.s.carol).await, Default::default());
     let pair = j.s.carol.endpoint.airlock().await.unwrap().remove(0).space;
+    j.legacy(held.held[0], Legacy::Held);
+    let j = Journey {
+        store: j.reopen(),
+        ..j
+    };
+    assert_eq!(j.counterpart(&j.s.carol).await, Default::default());
     // Two invitations for one pair do not displace each other: the last one is before her, once.
     let bridge = &j.s.member.endpoint;
     let another = Dialogue::PairInvitation {
@@ -713,10 +751,15 @@ async fn a_few_at_a_time_world() {
 /// conversation: the counterpart is asked again, into the same one, unless they said no.
 #[test]
 fn asking_again_after_an_invitation_ended_invites_again_unless_the_counterpart_declined() {
-    world::on_large_stack(asks_again_world);
+    world::on_large_stack(|| asks_again_world(false));
 }
 
-async fn asks_again_world() {
+#[test]
+fn legacy_decisions_survive_renewal() {
+    world::on_large_stack(|| asks_again_world(true));
+}
+
+async fn asks_again_world(legacy: bool) {
     let _serial = SERIAL.lock().await;
     let clock = OffsetClock::default();
     // The attachment outlives the invitations.
@@ -754,7 +797,8 @@ async fn asks_again_world() {
     j.talks("U-eve", CAROL_HANDLE).await;
     // Her daemon first runs days later. What it holds for her ends with the invitation all the same.
     j.s.pass_time(&clock, DurationMs::from_days(5)).await;
-    assert_eq!(hears(carol).await.held.len(), 2);
+    let pending = hears(carol).await.held;
+    assert_eq!(pending.len(), 2);
     // Asking again before the end asks nobody twice.
     j.talks("U-eve", &again(CAROL_HANDLE)).await;
     assert_eq!(j.counterpart(carol).await, Default::default());
@@ -766,6 +810,22 @@ async fn asks_again_world() {
     let declined = held().await.unwrap().space;
     carol.endpoint.decline_from_airlock(declined).await.unwrap();
     let undecided = held().await.unwrap().space;
+    if legacy {
+        j.legacy(offered[0], Legacy::Offered);
+        let pairs = j.invited_pairs().await;
+        for id in pending {
+            // The older airlock simply deleted a refusal. Without a waiting question
+            // or acceptance, Held became Closed even if the question had lapsed.
+            j.legacy(
+                id,
+                if pairs[&id] == declined {
+                    Legacy::Closed
+                } else {
+                    Legacy::Held
+                },
+            );
+        }
+    }
 
     j.s.pass_time(&clock, DurationMs::from_days(10)).await;
     // Nobody can accept it any more, so it is not before her either.
@@ -799,6 +859,22 @@ async fn asks_again_world() {
     let registration = j.s.bridge.registration(offered[0]).await.unwrap();
     let left = registration.config().expires.as_millis() - j.s.member.endpoint.now().as_millis();
     assert!(left > DurationMs::from_days(29).as_millis(), "{left}");
+    if legacy {
+        let store = j.reopen();
+        j.s.c.read_through(j.s.space, sdk::WAIT).await.unwrap();
+        let report = principal::serve_pairs(
+            &carol.endpoint,
+            &j.s.c,
+            &store,
+            j.s.space,
+            j.s.member.principal,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report, Default::default());
+        assert!(held().await.is_none());
+        return;
+    }
     // Only the one she left undecided is before her again.
     assert_eq!(hears(carol).await.held.len(), 1);
     assert_eq!(j.counterpart(carol).await, Default::default());
