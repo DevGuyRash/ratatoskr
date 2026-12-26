@@ -220,7 +220,7 @@ impl Fixture {
         )
         .await
     }
-    /// W4 uses pairwise spaces. Each sender knows its own recipients and vice versa.
+    /// W4 uses pairwise spaces. Both the sender and the daemon owner know every agent in their group.
     pub async fn storm(groups: usize, width: usize) -> Self {
         Self::build(
             groups * width,
@@ -229,7 +229,7 @@ impl Fixture {
             |i, j| {
                 i == j
                     || (i / width == j / width
-                        && (i.is_multiple_of(width) || j.is_multiple_of(width)))
+                        && (i % width <= 1 || j % width <= 1))
             },
             TEAM,
         )
