@@ -2127,22 +2127,17 @@ impl Endpoint {
     /// Ask for approval of a typed operation (§6.9): the approver renders the operation from
     /// its typed arguments and the resolved scope, never from prose.
     pub async fn request_approval(&self, request: ApprovalRequest) -> Result<OutboxId> {
-        self.run_changed(move |ctx| {
-            let audience = crate::approval::asked_of(ctx, request.space, request.request)?;
-            let mut compose = Compose::new(
-                request.space,
-                request.thread,
-                Payload::ApprovalRequest(ApprovalRequestPayload {
-                    op: request.op,
-                    args: request.args,
-                    scope: request.scope,
-                    request_id: request.request,
-                    request_generation: request.request_generation,
-                }),
-            );
-            compose.audience = audience;
-            outbox::queue(ctx, compose)
-        })
+        self.send(Compose::new(
+            request.space,
+            request.thread,
+            Payload::ApprovalRequest(ApprovalRequestPayload {
+                op: request.op,
+                args: request.args,
+                scope: request.scope,
+                request_id: request.request,
+                request_generation: request.request_generation,
+            }),
+        ))
         .await
     }
 
@@ -2194,12 +2189,11 @@ impl Endpoint {
                 )?));
             }
             let approval = approval_statement(ctx, &request, decision, expiry)?;
-            let audience = crate::approval::answered_to(ctx, &approval)?;
             let signed = Signed::sign(approval, ctx.inner.keys().signing())?;
-            let mut compose =
-                Compose::new(request.space, request.thread, Payload::Approval(signed));
-            compose.audience = audience;
-            Ok(Ok(outbox::queue(ctx, compose)?))
+            Ok(Ok(outbox::queue(
+                ctx,
+                Compose::new(request.space, request.thread, Payload::Approval(signed)),
+            )?))
         })
         .await?
     }
@@ -2304,7 +2298,6 @@ impl Endpoint {
             let approval = decision.approval;
             let space = approval.space_id;
             let thread = space::load(ctx.tx, space)?.main_thread;
-            let audience = crate::approval::answered_to(ctx, &approval)?;
             let signed = Signed::sign(approval, ctx.inner.keys().signing())?;
             let evidence = crate::approval::CeremonyEvidence {
                 approval: signed.digest()?,
@@ -2312,18 +2305,18 @@ impl Endpoint {
                 proposal: crate::ceremony::compact_approval(&pending)?,
                 confirmation,
             };
-            let evidence = Payload::Control(ControlPayload::Domain {
-                name: crate::approval::CEREMONY_CONTROL.into(),
-                body: rtk_codec::to_vec(&evidence)?,
-            });
-            let told = [evidence, Payload::Approval(signed)].map(|payload| {
-                let mut compose = Compose::new(space, thread, payload);
-                compose.audience = audience.clone();
-                compose
-            });
-            let [evidence, approval] = told;
-            outbox::queue(ctx, evidence)?;
-            let id = outbox::queue(ctx, approval)?;
+            outbox::queue(
+                ctx,
+                Compose::new(
+                    space,
+                    thread,
+                    Payload::Control(ControlPayload::Domain {
+                        name: crate::approval::CEREMONY_CONTROL.into(),
+                        body: rtk_codec::to_vec(&evidence)?,
+                    }),
+                ),
+            )?;
+            let id = outbox::queue(ctx, Compose::new(space, thread, Payload::Approval(signed)))?;
             ctx.tx.delete(kind::PROPOSAL, proposal.as_bytes())?;
             Ok(id)
         })

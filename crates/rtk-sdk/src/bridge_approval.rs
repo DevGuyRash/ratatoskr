@@ -464,26 +464,8 @@ pub(crate) fn record_ask(
     )
 }
 
-/// Each question asked whether `request` may go ahead, with its header. `None` stands for one that
-/// cannot be read here any more.
-pub(crate) fn questions(
-    ctx: &crate::endpoint::Ctx<'_>,
-    space: SpaceId,
-    request: RequestId,
-) -> Result<Vec<Option<(rtk_proto::SignedHeader, ApprovalRequest)>>> {
-    let asks: Vec<(Vec<u8>, Ask)> = ctx.tx.scan(kind::APPROVAL_ASK, &ask_key(space, request))?;
-    let read = asks.into_iter().map(|(_, ask)| {
-        let Some(question) = crate::receive::verdict(read_question(ctx, ask.message))?.ok() else {
-            return Ok(None);
-        };
-        let held = crate::receive::message(ctx.tx, space, ask.message.seq)?;
-        Ok(held.map(|held| (held.header, question)))
-    });
-    read.collect()
-}
-
-/// The approval request `message` carries.
-fn read_question(ctx: &crate::endpoint::Ctx<'_>, message: MessageRef) -> Result<ApprovalRequest> {
+/// The approval request `message` carries, if it asks for a human's decision.
+fn read_ask(ctx: &crate::endpoint::Ctx<'_>, message: MessageRef) -> Result<ApprovalRequest> {
     crate::dispatch::retention_gate(ctx, message)?.map_err(SdkError::Outcome)?;
     let held = crate::receive::message(ctx.tx, message.space, message.seq)?
         .filter(|held| held.reference() == message && held.has_content())
@@ -499,6 +481,11 @@ fn read_question(ctx: &crate::endpoint::Ctx<'_>, message: MessageRef) -> Result<
     else {
         return Err(Outcome::Malformed.into());
     };
+    // Only a decision a human confirms is prepared this way: nothing here may turn into a signed
+    // approval on the asking caller's word.
+    if !ctx.inner.registry.resolve(&ask.op).ceremony_required {
+        return Err(Outcome::PolicyDenied.into());
+    }
     Ok(ApprovalRequest {
         space: message.space,
         thread: held.header.statement.thread,
@@ -508,17 +495,6 @@ fn read_question(ctx: &crate::endpoint::Ctx<'_>, message: MessageRef) -> Result<
         args: ask.args,
         scope: ask.scope,
     })
-}
-
-/// The approval request `message` carries, if it asks for a human's decision.
-fn read_ask(ctx: &crate::endpoint::Ctx<'_>, message: MessageRef) -> Result<ApprovalRequest> {
-    let ask = read_question(ctx, message)?;
-    // Only a decision a human confirms is prepared this way: nothing here may turn into a signed
-    // approval on the asking caller's word.
-    if !ctx.inner.registry.resolve(&ask.op).ceremony_required {
-        return Err(Outcome::PolicyDenied.into());
-    }
-    Ok(ask)
 }
 
 /// The registry operation registering an egress webhook is.
