@@ -231,6 +231,7 @@ impl OperationSpec {
         let mut result = self.profile.outcomes();
         use OperationId::*;
         match self.id {
+            ThreadCreate => result.push(F::BurnConflictsRetentionFloor),
             MessageRead | AttachmentRead | Inbox | InboxWatch | MessageSearch | LocatorResolve
             | LinkOpen | LinkRedeem | NoticeList | MessageLineage | MentionResults => {
                 result.extend([
@@ -722,7 +723,7 @@ catalogue! {
     SpaceRemove: "space.remove", 4, RemoveRequest => Removal, Identity, false, "Remove a principal under membership policy, or only the one device of it that `device` names. It ends the principal's invitations and approved requests; the secrets it shared there end for everybody; there is no ban, so a rule set with space.auto_admit that covers its org lets it in again, and the reply says so.";
     SpaceFork: "space.fork", 8, ForkRequest => SpaceView, Send, false, "Create a derived space with re-encrypted, attributed history.";
     SpaceSearch: "space.search", 1, SpaceSearchRequest => Page<PostView>, Read, false, "Search a transparent space's posts at its broker, which reads the query; order them by time or by reactions.";
-    ThreadCreate: "thread.create", 2, ThreadCreateRequest => ThreadView, Write, false, "Create a thread with a sealed title.";
+    ThreadCreate: "thread.create", 3, ThreadCreateRequest => ThreadView, Write, false, "Create a thread with a sealed title.";
     ThreadList: "thread.list", 2, PageRequest => Page<ThreadView>, Read, false, "List visible threads in a space.";
     ThreadFollow: "thread.follow", 2, ThreadRequest => Empty, Write, false, "Follow a thread for local delivery.";
     ThreadUnfollow: "thread.unfollow", 2, ThreadRequest => Empty, Write, false, "Stop following a thread.";

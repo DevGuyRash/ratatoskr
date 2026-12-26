@@ -1524,6 +1524,8 @@ pub struct SpaceInfo {
 /// A thread's sealed title, announced to members inside the group.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ThreadAnnouncement {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_burn: Option<HeaderBurnClass>,
     pub thread: ThreadId,
     pub title: String,
 }
@@ -1956,6 +1958,7 @@ impl Endpoint {
             let record = load(ctx.tx, space)?;
             let thread = ThreadId::from_bytes(ctx.random());
             let announcement = ThreadAnnouncement {
+                default_burn: None,
                 thread,
                 title: title.clone(),
             };

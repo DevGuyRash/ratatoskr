@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const CONTROL: &str = "rtk-sdk.space-policy";
 const PENDING: &str = "space-policy-pending";
+const THREAD_BURN: &str = "thread-default-burn";
 const THREAD_RETENTION: &str = "thread-retention-policy";
 const NATIVE_COMMIT: &str = "native-space-commit";
 /// By space, the change of its policy by this device that the broker has not been given yet: it reads
@@ -770,6 +771,18 @@ impl Endpoint {
         title: String,
         retention: Option<RetentionClass>,
     ) -> Result<ThreadId> {
+        self.create_thread_with_policy(space, title, retention, None)
+            .await
+    }
+
+    /// Create a thread with its own envelope and optional replacement default (§8.2).
+    pub async fn create_thread_with_policy(
+        &self,
+        space: SpaceId,
+        title: String,
+        retention: Option<RetentionClass>,
+        default_burn: Option<HeaderBurnClass>,
+    ) -> Result<ThreadId> {
         self.run_changed(move |ctx| {
             let record = space::load(ctx.tx, space)?;
             space::require_sendable(&record)?;
@@ -785,7 +798,11 @@ impl Endpoint {
                 check_thread_retention(&record.policy, value)?;
             }
             let thread = ThreadId::from_bytes(ctx.random());
-            let announcement = space::ThreadAnnouncement { thread, title };
+            let announcement = space::ThreadAnnouncement {
+                thread,
+                title,
+                default_burn,
+            };
             ctx.tx.put(
                 crate::store::kind::THREAD,
                 &space::thread_key(space, thread),
@@ -798,6 +815,7 @@ impl Endpoint {
                     &retention,
                 )?;
             }
+            record_default(ctx, &record, &announcement, retention)?;
             let (name, body) = match retention {
                 Some(retention) => (
                     space::RETAINED_THREAD_CONTROL,
@@ -1021,6 +1039,41 @@ fn check_thread_retention(policy: &SpacePolicy, retention: RetentionClass) -> Re
     }
     Ok(())
 }
+pub(crate) fn default_burn(
+    tx: &crate::store::Tx<'_>,
+    record: &SpaceRecord,
+    thread: ThreadId,
+) -> Result<HeaderBurnClass> {
+    Ok(tx
+        .get(THREAD_BURN, &space::thread_key(record.space, thread))?
+        .unwrap_or_else(|| record.policy.default_burn.clone()))
+}
+
+// Keep the policy when the announcement's title burns, just like the thread envelope.
+fn record_default(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    announcement: &space::ThreadAnnouncement,
+    retention: Option<RetentionClass>,
+) -> Result<()> {
+    let Some(class) = &announcement.default_burn else {
+        return Ok(());
+    };
+    let key = space::thread_key(record.space, announcement.thread);
+    if announcement.thread == record.main_thread
+        || ctx.tx.exists(crate::store::kind::THREAD_ORIGIN, &key)?
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    check_send(record, class)?;
+    let mut envelope = thread_envelope(ctx.tx, record, announcement.thread)?;
+    if let Some(retention) = retention {
+        envelope.retention = retention;
+    }
+    envelope.validate_default(class, ctx.now)?;
+    ctx.tx.put(THREAD_BURN, &key, class)
+}
+
 pub(crate) fn thread_envelope(
     tx: &crate::store::Tx<'_>,
     record: &SpaceRecord,
@@ -1066,6 +1119,9 @@ pub(crate) fn apply_thread(
     history_only: bool,
 ) -> Result<()> {
     let (announcement, retention) = space::decode_retained_thread(name, body)?;
+    if announcement.title.len() > 4096 {
+        return Err(Outcome::Malformed.into());
+    }
     if !history_only {
         if !record.policy.holds_at(sender, "send", ctx.now)
             || !record.policy.holds_at(sender, "read", ctx.now)
@@ -1080,7 +1136,14 @@ pub(crate) fn apply_thread(
             {
                 return Err(Outcome::PolicyDenied.into());
             }
-            ctx.tx.put(THREAD_RETENTION, &key, &retention)?;
+        }
+        record_default(ctx, record, &announcement, retention)?;
+        if let Some(retention) = retention {
+            ctx.tx.put(
+                THREAD_RETENTION,
+                &space::thread_key(record.space, announcement.thread),
+                &retention,
+            )?;
         }
     }
     space::record_thread(
@@ -1103,6 +1166,12 @@ pub(crate) fn record_shared_thread(
     let key = space::thread_key(space, announcement.thread);
     if tx.exists(crate::store::kind::THREAD, &key)? {
         return Ok(());
+    }
+    if let Some(class) = &announcement.default_burn
+        && !tx.exists(THREAD_BURN, &key)?
+        && announcement.thread != space::load(tx, space)?.main_thread
+    {
+        tx.put(THREAD_BURN, &key, class)?;
     }
     // The members' locators name the original (§6.12).
     if !tx.exists(crate::store::kind::THREAD_ORIGIN, &key)? {

@@ -550,23 +550,42 @@ async fn bare_reply_outlives_its_target() {
         .await
         .unwrap();
     let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
-    let mut original = Compose::new(space, thread, Payload::Text(TextPayload {
-        text: "source words".into(), supersedes: None,
-    }));
+    let mut original = Compose::new(
+        space,
+        thread,
+        Payload::Text(TextPayload {
+            text: "source words".into(),
+            supersedes: None,
+        }),
+    );
     original.burn = Some(rtk_proto::HeaderBurnClass {
-        triggers: rtk_types::BurnClass::new([rtk_types::BurnTrigger::AfterDuration { after: DurationMs::from_secs(20) }]),
+        triggers: rtk_types::BurnClass::new([rtk_types::BurnTrigger::AfterDuration {
+            after: DurationMs::from_secs(20),
+        }]),
         hide_until_floor: false,
     });
     let source = alice.endpoint.send(original).await.unwrap();
     client.wait_accepted(source, WAIT).await.unwrap();
     let source = alice.endpoint.sent_ref(source).await.unwrap();
-    let bare = alice.endpoint.reply(source, thread, "independent".into(), None).await.unwrap();
+    let bare = alice
+        .endpoint
+        .reply(source, thread, "independent".into(), None)
+        .await
+        .unwrap();
     client.wait_accepted(bare, WAIT).await.unwrap();
     let bare = alice.endpoint.sent_ref(bare).await.unwrap();
     clock.advance(DurationMs::from_secs(20));
-    assert_eq!(alice.endpoint.body(source).await.unwrap_err().outcome(), Outcome::TargetBurned);
-    assert_eq!(alice.endpoint.reply_state(bare).await.unwrap(), ReplyState::TargetBurned);
-    assert!(matches!(alice.endpoint.body(bare).await.unwrap().payload, Payload::Text(text) if text.text == "independent"));
+    assert_eq!(
+        alice.endpoint.body(source).await.unwrap_err().outcome(),
+        Outcome::TargetBurned
+    );
+    assert_eq!(
+        alice.endpoint.reply_state(bare).await.unwrap(),
+        ReplyState::TargetBurned
+    );
+    assert!(
+        matches!(alice.endpoint.body(bare).await.unwrap().payload, Payload::Text(text) if text.text == "independent")
+    );
     client.close().await;
 }
 

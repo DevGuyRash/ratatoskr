@@ -35,11 +35,12 @@ pub(crate) fn recipients(record: &LogRecord, seq: Seq, roster: &Roster) -> BTree
         return BTreeSet::new();
     };
     let header = &message.header.statement;
-    if header.kind != rtk_types::Kind::State && !header
-        .burn_class
-        .triggers
-        .triggers()
-        .contains(&BurnTrigger::AfterAck)
+    if header.kind != rtk_types::Kind::State
+        && !header
+            .burn_class
+            .triggers
+            .triggers()
+            .contains(&BurnTrigger::AfterAck)
     {
         return BTreeSet::new();
     }

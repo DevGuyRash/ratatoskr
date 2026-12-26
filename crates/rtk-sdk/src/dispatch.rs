@@ -292,7 +292,8 @@ pub(crate) fn enqueue(
             if previous >= message.seq {
                 return Ok(());
             }
-            ctx.tx.delete(kind::INBOX, &seq_key(message.space, previous))?;
+            ctx.tx
+                .delete(kind::INBOX, &seq_key(message.space, previous))?;
             crate::activation::clear_unread(ctx.tx, message.space, previous)?;
         }
         ctx.tx.put("latest-progress", &key, &message.seq)?;
@@ -692,8 +693,9 @@ pub(crate) fn retention_gate(
             rtk_types::BurnTrigger::AfterDuration { after } => {
                 Some(replaced_at.saturating_add(after))
             }
-            rtk_types::BurnTrigger::AfterAck => crate::acknowledgment::load(ctx.tx, replacement)?
-                .map(|ack| ack.at.min(ctx.now)),
+            rtk_types::BurnTrigger::AfterAck => {
+                crate::acknowledgment::load(ctx.tx, replacement)?.map(|ack| ack.at.min(ctx.now))
+            }
             _ => None,
         };
         if let Some(at) = due {

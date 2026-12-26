@@ -258,6 +258,8 @@ pub struct RegisterWriters {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadCreateRequest {
+    /// Replace the space default for this thread. An empty trigger list turns it off.
+    pub default_burn: Option<BurnChoice>,
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
     pub title: String,

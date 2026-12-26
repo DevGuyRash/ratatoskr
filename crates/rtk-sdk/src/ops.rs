@@ -892,8 +892,11 @@ pub(crate) fn apply_sequenced(
                         &rtk_codec::to_vec(&(record.space, &write.register))?,
                     )?
                     .unwrap_or(rtk_delivery::RegisterHistory::All);
-                if let (rtk_delivery::RegisterHistory::LatestOnly(trigger), Some(seq)) = (mode, prior)
-                    && !ctx.tx.exists("register-replacement-burn", &seq_key(record.space, seq))?
+                if let (rtk_delivery::RegisterHistory::LatestOnly(trigger), Some(seq)) =
+                    (mode, prior)
+                    && !ctx
+                        .tx
+                        .exists("register-replacement-burn", &seq_key(record.space, seq))?
                 {
                     ctx.tx.put(
                         "register-replacement-burn",
@@ -901,7 +904,11 @@ pub(crate) fn apply_sequenced(
                         &(trigger, annotation.statement.delivered_at, message),
                     )?;
                     if trigger == rtk_types::BurnTrigger::AfterAck {
-                        ctx.tx.put("register-replaced", &seq_key(record.space, message.seq), &seq)?;
+                        ctx.tx.put(
+                            "register-replaced",
+                            &seq_key(record.space, message.seq),
+                            &seq,
+                        )?;
                     }
                 }
             }
@@ -1268,7 +1275,12 @@ pub(crate) fn prepare_quote(ctx: &mut Ctx<'_>, compose: &mut Compose) -> Result<
     crate::derivation::quote_consent(ctx, target, held.sender, &body)?;
     let policy = space::load(ctx.tx, compose.space)?;
     let (inherited, retention) = limits_of(ctx, &policy, &held)?;
-    let requested = compose.burn.as_ref().unwrap_or(&policy.policy.default_burn);
+    let default = crate::request_close::without_request(crate::space_management::default_burn(
+        ctx.tx,
+        &policy,
+        compose.thread,
+    )?);
+    let requested = compose.burn.as_ref().unwrap_or(&default);
     compose.burn = Some(rtk_retention::policy::tighten(requested, &inherited));
     compose.inherited = inherited.triggers;
     compose.retention = Some(rtk_retention::policy::tighten_retention(

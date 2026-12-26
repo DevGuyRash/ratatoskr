@@ -24,14 +24,20 @@ pub(crate) fn check_creation(
     let envelope = crate::space_management::thread_envelope(ctx.tx, &record, thread)?;
     let mut contract = rtk_retention::policy::AcceptanceContract::c1(request_deadline);
     contract.independently_reproducible = independently_reproducible;
-    contract.check(&envelope, &record.policy.default_burn, ctx.now)?;
+    contract.check(
+        &envelope,
+        &crate::space_management::default_burn(ctx.tx, &record, thread)?,
+        ctx.now,
+    )?;
     Ok(())
 }
 
 // Preserve the exact cited version even when the ordinary locator UI would open an edit.
 fn cited_message(ctx: &Ctx<'_>, item: &AcceptanceEvidence) -> Result<Option<MessageRef>> {
     match item {
-        AcceptanceEvidence::Message(target) | AcceptanceEvidence::TestOutput(target) => Ok(Some(*target)),
+        AcceptanceEvidence::Message(target) | AcceptanceEvidence::TestOutput(target) => {
+            Ok(Some(*target))
+        }
         AcceptanceEvidence::ArtifactHash(_) => Ok(None),
         AcceptanceEvidence::Locator(locator) => {
             let target = match crate::ops::open_locator(ctx, locator) {
@@ -39,11 +45,18 @@ fn cited_message(ctx: &Ctx<'_>, item: &AcceptanceEvidence) -> Result<Option<Mess
                 Err(SdkError::Outcome(Outcome::NotVisible)) => return Ok(None),
                 Err(error) => return Err(error),
             };
-            if target.seq.0 == 0 || target.kind == rtk_proto::LocatorKind::Space
-                || !crate::space::find(ctx.tx, target.space)?.is_some_and(|record| record.state != crate::space::SpaceState::Removed) {
+            if target.seq.0 == 0
+                || target.kind == rtk_proto::LocatorKind::Space
+                || crate::space::find(ctx.tx, target.space)?
+                    .is_none_or(|record| record.state == crate::space::SpaceState::Removed)
+            {
                 return Ok(None);
             }
-            Ok(Some(MessageRef { space: target.space, seq: target.seq, header_digest: target.header_digest }))
+            Ok(Some(MessageRef {
+                space: target.space,
+                seq: target.seq,
+                header_digest: target.header_digest,
+            }))
         }
     }
 }
@@ -338,8 +351,11 @@ impl Endpoint {
             for item in &signed.statement.evidence {
                 let (available, burned) = match cited_message(ctx, item)? {
                     Some(target) => match crate::dispatch::retention_gate(ctx, target)? {
-                        Ok(()) => (crate::receive::message(ctx.tx, target.space, target.seq)?
-                            .is_some_and(|m| m.has_content()), false),
+                        Ok(()) => (
+                            crate::receive::message(ctx.tx, target.space, target.seq)?
+                                .is_some_and(|m| m.has_content()),
+                            false,
+                        ),
                         Err(Outcome::TargetBurned | Outcome::BurnedBeforeDelivery) => (false, true),
                         Err(_) => (false, false),
                     },

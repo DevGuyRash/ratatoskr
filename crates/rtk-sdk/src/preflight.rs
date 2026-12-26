@@ -184,11 +184,25 @@ impl Endpoint {
             }
             crate::outbox::check_wake_targets(ctx, space, &wake_targets)?;
             rtk_wake::WakeRequest::new(wake, wake_targets)?;
-            let class = burn.unwrap_or_else(|| record.policy.default_burn.clone());
+            let envelope = crate::space_management::thread_envelope(ctx.tx, &record, to)?;
+            let default = crate::request_close::without_request(
+                crate::space_management::default_burn(ctx.tx, &record, to)?,
+            );
+            let class = match burn {
+                Some(choice) => {
+                    rtk_retention::policy::resolve_policy(
+                        &default,
+                        None,
+                        &choice,
+                        &Default::default(),
+                        &Default::default(),
+                    )
+                    .message
+                }
+                None => default,
+            };
             let mut conflicts = Vec::new();
-            if let Err(error) =
-                rtk_retention::policy::check_send(&record.policy.envelope()?, &class, ctx.now)
-            {
+            if let Err(error) = rtk_retention::policy::check_send(&envelope, &class, ctx.now) {
                 conflicts.push(rtk_types::HasOutcome::outcome(&error));
             }
             if let Some(quote) = quote {
@@ -199,7 +213,7 @@ impl Endpoint {
                     source: quote,
                     sequenced_at: ctx.now,
                     burn: class,
-                    retention: record.policy.envelope()?.retention,
+                    retention: envelope.retention,
                 };
                 let source = rtk_retention::derivatives::SourceClass {
                     source: quote,
@@ -207,11 +221,9 @@ impl Endpoint {
                     burn: held.header.statement.burn_class.clone(),
                     retention: held.header.statement.retention_class,
                 };
-                if let Err(error) = rtk_retention::derivatives::check_quote_class(
-                    &reply,
-                    &source,
-                    &record.policy.envelope()?,
-                ) {
+                if let Err(error) =
+                    rtk_retention::derivatives::check_quote_class(&reply, &source, &envelope)
+                {
                     conflicts.push(rtk_types::HasOutcome::outcome(&error));
                 }
             }
@@ -429,14 +441,15 @@ impl Endpoint {
             } else {
                 Default::default()
             };
+            let thread = operation.thread.unwrap_or(record.main_thread);
             let action = Action {
                 operation,
                 boundary: rtk_policy::Boundary::Dispatch,
                 recipients,
                 kind,
                 burn: Some(BurnInput {
-                    envelope: record.policy.envelope()?,
-                    class: record.policy.default_burn.clone(),
+                    envelope: crate::space_management::thread_envelope(ctx.tx, &record, thread)?,
+                    class: crate::space_management::default_burn(ctx.tx, &record, thread)?,
                     acceptance: None,
                     quote: None,
                     secret_expiry: None,
