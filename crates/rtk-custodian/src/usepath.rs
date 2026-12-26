@@ -83,7 +83,7 @@ enum Admitted {
     /// Resume a bound E2/E3 use without a new spend.
     Resume(Bound, AttemptBinding),
     /// Answer from the stored result of a finished attempt.
-    Answer(UseAnswer, bool),
+    Answer(Box<UseAnswer>, bool),
     /// A sequenced preflight passed: reserve at the space's register first.
     Reserve(ReserveRequest),
 }
@@ -483,7 +483,7 @@ impl Custodian {
                 ) {
                     tokio::time::sleep(std::time::Duration::from_millis(predicate.delay_ms)).await;
                 }
-                Ok(Some(answer))
+                Ok(Some(*answer))
             }
             Admitted::Reserve(reserve) => Ok(Some(UseAnswer {
                 result: UseResult::Refused(Outcome::SecretBudgetUnreachable),
@@ -1037,7 +1037,7 @@ impl Custodian {
                         },
                     )?;
                     return Ok(Admitted::Answer(
-                        refused(error.outcome, Some(signed)),
+                        Box::new(refused(error.outcome, Some(signed))),
                         false,
                     ));
                 }
@@ -1106,7 +1106,7 @@ impl Custodian {
                 };
                 txn.put_attempt(bound.key, binding.clone());
                 return Ok(match answer {
-                    Some(answer) => Admitted::Answer(answer, binding.release.is_some()),
+                    Some(answer) => Admitted::Answer(Box::new(answer), binding.release.is_some()),
                     None => Admitted::Resume(bound, binding),
                 });
             }
@@ -1284,10 +1284,10 @@ impl Custodian {
                     // A fresh admission refusal: no attempt was bound to this key, and
                     // nothing was sent for it.
                     Ok(Admitted::Answer(
-                        UseAnswer {
+                        Box::new(UseAnswer {
                             before_call: true,
                             ..refused(e.outcome, Some(signed))
-                        },
+                        }),
                         false,
                     ))
                 }

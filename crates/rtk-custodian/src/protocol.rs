@@ -832,7 +832,7 @@ pub enum GateAnswer {
     /// A relay's child secret.
     Relayed {
         /// The child `secret` message payload.
-        child: SecretPayload,
+        child: Box<SecretPayload>,
         /// Uses transferred.
         transferred: u64,
         /// The ledger record of the relay.

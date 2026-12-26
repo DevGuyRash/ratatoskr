@@ -115,12 +115,12 @@ impl Endpoint {
         }
         for given in self.received_secrets().await? {
             let message = given.message;
-            if let Err(error) = self.admit_gift(gate, identity.clone(), given, source).await {
-                if waits(&error.outcome()) || error.outcome() == Outcome::UnsupportedForRecipient {
-                    continue;
-                }
-                // An invalid envelope must never retire another creator’s handle.
+            if let Err(error) = self.admit_gift(gate, identity.clone(), given, source).await
+                && (waits(&error.outcome()) || error.outcome() == Outcome::UnsupportedForRecipient)
+            {
+                continue;
             }
+            // An invalid envelope must never retire another creator’s handle.
             self.secret_handed_over(message).await?;
         }
         Ok(())
