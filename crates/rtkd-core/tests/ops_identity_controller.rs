@@ -682,16 +682,24 @@ fn allows_contact(manifest: &rtk_proto::ConsentManifest) -> bool {
     rules.any(|rule| rule.action() == rtk_proto::ConsentAction::Contact)
 }
 
-fn replace_consent(
+/// The event that carries `statement` into the journal.
+fn journaled(statement: &rtk_proto::SignedControllerStatement) -> rtk_proto::AuthorityEvent {
+    rtk_identity::IdentityEvent::Statement(statement.clone())
+        .to_authority()
+        .unwrap()
+}
+
+/// `body` as controllers sign it for the journal.
+fn controller_request(
     daemon: &Clocked,
-    manifest: rtk_proto::ConsentManifest,
+    body: ControllerStatementBody,
     keys: &[&SigningKey],
 ) -> ControllerStatementRequest {
     let statement = rtk_proto::SignedControllerStatement::sign_ed25519(
         rtk_proto::ControllerStatement {
             principal: daemon.runtime.principal(),
             signed_at: daemon.runtime.endpoint().now(),
-            body: ControllerStatementBody::ConsentReplace(manifest),
+            body,
         },
         keys,
     )
@@ -699,6 +707,18 @@ fn replace_consent(
     ControllerStatementRequest {
         statement: Rce::new(&statement).unwrap(),
     }
+}
+
+fn replace_consent(
+    daemon: &Clocked,
+    manifest: rtk_proto::ConsentManifest,
+    keys: &[&SigningKey],
+) -> ControllerStatementRequest {
+    controller_request(
+        daemon,
+        ControllerStatementBody::ConsentReplace(manifest),
+        keys,
+    )
 }
 
 /// §12.9: what one controller key signed waits out its objection window and then applies, however
@@ -799,7 +819,7 @@ async fn a_consent_replacement_from_elsewhere_keeps_what_this_device_blocked() {
         .client
         .request(
             &rtk_broker::wire::IdentitySubmit {
-                event: rtk_proto::AuthorityEvent::ControllerSetChange(statement),
+                event: journaled(&statement),
                 authority: None,
             },
             REQUEST,
@@ -836,6 +856,77 @@ async fn a_consent_replacement_from_elsewhere_keeps_what_this_device_blocked() {
         "{reason}"
     );
     assert_eq!(consent_of(&daemon).await.rules, lifted.rules);
+    a.close().await;
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
+}
+
+/// §12.9: a consent statement counts once. Anybody who reads the journal can hand it over a second
+/// time with its signatures in another order, which gives it another digest: an opt-in that the
+/// controllers took back since does not return with that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_opt_in_that_was_taken_back_does_not_return_with_a_repeated_statement() {
+    let daemon = Clocked::start().await;
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    let lists = rtkd_core::config::ConsentConfig::default();
+    rtkd_core::consent::apply(&daemon.runtime, &daemon.runtime, &lists)
+        .await
+        .unwrap();
+    let both = [&daemon.working, &daemon.recovery];
+    let expiry = daemon
+        .runtime
+        .endpoint()
+        .now()
+        .saturating_add(DurationMs::from_days(20));
+    let opt_in = controller_request(
+        &daemon,
+        ControllerStatementBody::BridgeOptIn {
+            target: rtk_proto::BridgeTarget::Attachment(rtk_types::RegistrationId::from_bytes(
+                [91; 16],
+            )),
+            space: None,
+            expiry,
+        },
+        &both,
+    );
+    reported(
+        a.call::<ops::ConsentBridgeOptIn>(&opt_in).await,
+        Outcome::DurablyQueued,
+    );
+    let opted = consent_of(&daemon).await;
+    let bridged = |manifest: &rtk_proto::ConsentManifest| {
+        manifest.rules.iter().any(|rule| rule.bridge().is_some())
+    };
+    assert!(bridged(&opted));
+    let mut without = opted.clone();
+    without.rules.retain(|rule| rule.bridge().is_none());
+    without.base_version = Some(opted.version);
+    without.version += 1;
+    reported(
+        a.call::<ops::ConsentReplace>(&replace_consent(&daemon, without, &both))
+            .await,
+        Outcome::DurablyQueued,
+    );
+    assert!(!bridged(&consent_of(&daemon).await));
+
+    let mut again = opt_in.statement.decode().unwrap();
+    again.signatures.reverse();
+    let _: rtk_broker::wire::IdentityReceipt = daemon
+        .client
+        .request(
+            &rtk_broker::wire::IdentitySubmit {
+                event: journaled(&again),
+                authority: None,
+            },
+            REQUEST,
+        )
+        .await
+        .unwrap();
+    maintain_clocked(&daemon).await;
+    assert!(
+        !bridged(&consent_of(&daemon).await),
+        "a repeated statement brought the opt-in back"
+    );
     a.close().await;
     drop(daemon.runtime);
     daemon.broker.shutdown().await;
