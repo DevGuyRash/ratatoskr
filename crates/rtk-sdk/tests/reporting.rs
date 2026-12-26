@@ -405,6 +405,33 @@ async fn reporting<P, J>(
         panic!("preservation should complete")
     };
     let packet: EncryptedReport = rtk_codec::from_slice(&response.body).unwrap();
+    // The pre-digest packet has no versioned envelope. One such item,
+    // even supplied only as context, invalidates the entire bundle.
+    #[derive(serde::Serialize)]
+    struct LegacyPacket<'a> {
+        source: rtk_types::MessageRef,
+        recipient: rtk_types::DeviceId,
+        expires: rtk_types::Timestamp,
+        envelope: &'a rtk_crypto::HpkeEnvelope,
+    }
+    #[derive(serde::Serialize)]
+    struct MixedBundle<'a> {
+        reason: &'a rtk_crypto::HpkeEnvelope,
+        reported: Vec<&'a EncryptedReport>,
+        context: Vec<LegacyPacket<'a>>,
+    }
+    let mixed = rtk_codec::to_vec(&MixedBundle {
+        reason: &packet.envelope,
+        reported: vec![&packet],
+        context: vec![LegacyPacket {
+            source: packet.source,
+            recipient: packet.recipient,
+            expires: packet.expires,
+            envelope: &packet.envelope,
+        }],
+    })
+    .unwrap();
+    assert!(rtk_codec::from_slice::<rtk_sdk::ReportBundle>(&mixed).is_err());
     assert!(
         !response
             .body
@@ -528,5 +555,18 @@ async fn timed_file_never_enters_the_report_before_or_after_erasure() {
         let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::SystemClock.now()));
         let pki = Pki::new(clock.clone());
         reporting(&pki, &pki.sqlite_broker(), Some((&clock, expire_first))).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn timed_file_never_enters_the_report_on_postgresql() {
+    use rtk_env::Clock;
+    for expire_first in [false, true] {
+        let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::SystemClock.now()));
+        let pki = Pki::new(clock.clone());
+        let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+            return;
+        };
+        reporting(&pki, &broker, Some((&clock, expire_first))).await;
     }
 }

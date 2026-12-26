@@ -27,6 +27,23 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
     // retention class does not restart a source's lifetime (PRD §8.8).
     let pki = Pki::new(Arc::new(ManualClock::new(SystemClock.now())));
     let broker = pki.sqlite_broker();
+    mismatched_header(pki, broker).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mismatched_header_is_refused_on_postgresql() {
+    let pki = Pki::new(Arc::new(ManualClock::new(SystemClock.now())));
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    mismatched_header(pki, broker).await;
+}
+
+async fn mismatched_header<P, J>(pki: Pki, broker: common::TestBroker<P, J>)
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
     let mut alice = Member::enroll(&pki, 11, PrincipalKind::Human).await;
     let bob = Member::enroll(&pki, 12, PrincipalKind::Human).await;
     let mut raw = RawDevice::new(&pki, 13);

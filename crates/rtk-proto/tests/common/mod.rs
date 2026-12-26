@@ -407,7 +407,7 @@ pub fn send(keys: &Keys, mut header: PublicHeader, body: &SealedBody, buckets: &
     let commitment = commit(
         &body.franking_key,
         &header.commitment_input().unwrap(),
-        &body.encode().unwrap(),
+        &body.franking_bytes().unwrap(),
     );
     header.content_commitment = commitment;
     let signed = Signed::sign(header, &keys.device).unwrap();

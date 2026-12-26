@@ -622,7 +622,11 @@ fn attachment_deadline_is_committed_and_key_erasure_is_local_only() {
     let keys = keys();
     let mut body = full_body();
     body.attachments[0].expires_at = Some(at(5000));
-    let mut sent = send(&keys, header(Kind::Text, OpClass::Inform), &body, &[4096]);
+    let mut timed_header = header(Kind::Text, OpClass::Inform);
+    timed_header.retention_class = timed_header
+        .retention_class
+        .with_attachment_deadline(body.attachment_deadline());
+    let mut sent = send(&keys, timed_header, &body, &[4096]);
     let local = |sent: &Sent| {
         UnvalidatedMessage::from(sent.deliver.clone()).open_after_attachment_erasure(
             &keys.broker.verifying_key(),

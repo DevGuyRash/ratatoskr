@@ -189,8 +189,8 @@ pub use frame::{
 };
 pub use header::{
     AncestryDigest, Audience, BudgetClaim, CLAIM_LEASE, CapabilityRef, ChainLink,
-    DEFAULT_SIZE_BUCKETS, HeaderBurnClass, IdempotencyKey, PublicHeader, SignedHeader, SizeBucket,
-    StateChange,
+    DEFAULT_SIZE_BUCKETS, FRANKING_VERSION, HeaderBurnClass, IdempotencyKey, PublicHeader,
+    SignedHeader, SizeBucket, StateChange,
 };
 pub use identity::{
     Admitter, ControllerSet, CustodianKeyCertificate, DeviceCertificate, JoinConsent, KeyMaterial,

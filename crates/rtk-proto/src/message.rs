@@ -157,7 +157,9 @@ impl UnvalidatedMessage {
                 // honesty check. It cannot authorize a timed disclosure.
                 let projected;
                 let input = if header.retention_class.attachment_deadline().is_some() {
-                    projected = body.franking_bytes()?;
+                    projected = body
+                        .franking_bytes()
+                        .map_err(|_| ProtoError::HeaderMismatch("content_commitment"))?;
                     projected.as_slice()
                 } else {
                     rtk_codec::read_bytes(&mut &plaintext[..])?

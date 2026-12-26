@@ -133,6 +133,9 @@ pub struct EncryptedReport {
     pub source: MessageRef,
     pub recipient: DeviceId,
     pub expires: Timestamp,
+    // RCE rejects an old packet when decoding the whole bundle, before
+    // verifying any item or recording evidence, even for mixed context.
+    #[serde(rename = "envelope_v2")]
     pub envelope: HpkeEnvelope,
 }
 /// What a member reports.
