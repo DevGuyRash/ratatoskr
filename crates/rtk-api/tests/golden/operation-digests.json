@@ -37,9 +37,9 @@
   },
   "airlock.list": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
-    "request": "ab35a64732ba6361ea44f250856828e7ca97971a7ccab1dcc1a47ee912badd1a",
-    "response": "982570cbcb0a01ebd070a0f5645561ae9d810177c0d2068a2739a35ac851192c",
-    "schema": "cli.json.airlock.list/2"
+    "request": "a39c7674185f40484a9ce976d5ac6c2936f82adf5dffb378a43c20a2b6d149e1",
+    "response": "24b8b9740db73ac9831e571c741c578998879a3e6fe0c859517c62a5b78f7cd5",
+    "schema": "cli.json.airlock.list/3"
   },
   "andon": {
     "outcomes": "494b9b4419351a85043522427ab4236c04e750a867e02c37b7af7b371dae1bf0",
