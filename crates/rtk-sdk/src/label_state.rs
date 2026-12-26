@@ -492,7 +492,6 @@ pub(crate) fn check_snapshot(
     space: SpaceId,
     snapshot: &LabelStateSnapshot,
     at: rtk_types::Timestamp,
-    members: &[DeviceCertificate],
 ) -> Result<()> {
     if snapshot.admissions.len() > 4096
         || snapshot.host_parties.len() > 4096
@@ -552,6 +551,7 @@ pub(crate) fn accept_snapshot(
     space: SpaceId,
     snapshot: &LabelStateSnapshot,
     at: rtk_types::Timestamp,
+    members: &[DeviceCertificate],
 ) -> Result<()> {
     check_snapshot(ctx, space, snapshot, at)?;
     let record = space::load(ctx.tx, space)?;
