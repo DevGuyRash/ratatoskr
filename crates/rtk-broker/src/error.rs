@@ -9,6 +9,9 @@ use rtk_types::{DurationMs, HasOutcome, Outcome};
 /// bytes, keys or sealed content.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BrokerError {
+    /// The appointment would omit positions or require records this server lacks.
+    #[error(transparent)]
+    SuccessionHistory(#[from] crate::succession::HistoryGap),
     /// A typed refusal from a decision (policy, wake, sequencing, journal, storage).
     #[error("{0}")]
     Refused(Outcome),
@@ -52,9 +55,17 @@ impl BrokerError {
 impl HasOutcome for BrokerError {
     fn outcome(&self) -> Outcome {
         match self {
+            BrokerError::SuccessionHistory(gap) => gap.outcome(),
             BrokerError::Refused(outcome) => outcome.clone(),
             BrokerError::Overloaded { .. } => Outcome::Overloaded,
             BrokerError::Failed(_) | BrokerError::Config(_) => Outcome::Failed,
+        }
+    }
+
+    fn explanation(&self) -> Option<String> {
+        match self {
+            Self::SuccessionHistory(gap) => gap.explanation(),
+            _ => None,
         }
     }
 }

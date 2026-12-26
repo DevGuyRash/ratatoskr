@@ -2,7 +2,9 @@
 //! Members exchange the proposal and signed votes outside the failed server. A vote
 //! never switches routes. The successor must first acknowledge the joint decision.
 
-use rtk_broker::succession::{Appointment, Devices, Installed, Proposal};
+use rtk_broker::succession::{
+    Appointment, Devices, HistoryGap, Installed, Proposal, require_intact_tip,
+};
 use rtk_crypto::VerifyingKey;
 use rtk_delivery::{SuccessionStatement, SuccessionVote};
 use rtk_proto::{CeremonyConfirmation, Signed};
@@ -54,6 +56,14 @@ pub(crate) fn administrators(
     Ok(principals)
 }
 
+fn require_complete(tx: &Tx<'_>, record: &space::SpaceRecord, tip: Seq) -> Result<()> {
+    require_intact_tip(record.cursor, tip)?;
+    if tx.any_with_prefix(kind::AHEAD, record.space.as_bytes())? {
+        return Err(HistoryGap::Buffered.into());
+    }
+    Ok(())
+}
+
 fn check(
     ctx: &mut Ctx<'_>,
     proposal: &Proposal,
@@ -73,9 +83,6 @@ fn check(
         || record.pending_commit.is_some()
         || sequencer::partner(ctx.tx, space)?.is_some()
         || sequencer::id(ctx, space)? != proposal.previous
-        || ctx.tx.any_with_prefix(kind::AHEAD, space.as_bytes())?
-        || crate::facts::sequencer_generation(ctx.tx, space)?
-            .is_some_and(|g| g > proposal.authority.generation)
     {
         return Err(Outcome::Fenced.into());
     }
@@ -109,18 +116,22 @@ fn check(
         .check_administrators(&policy, &devices, decided_at.unwrap_or(ctx.now))
         .map_err(refused)?;
     let statement = proposal.statement(&policy, &devices).map_err(refused)?;
-    if record.cursor != statement.anchor.seq {
-        return Err(Outcome::Fenced.into());
-    }
-    // The creator checks from position one. The second member checks from the
-    // Welcome's commit, including that commit. Neither takes a digest on trust.
-    for n in record.joined_at.0.max(1)..=record.cursor.0 {
-        let annotation = receive::shown(ctx.tx, space, Seq(n))?
-            .ok_or(SdkError::Outcome(Outcome::DependencyMissing))?;
+    // Check the entire overlap first. A difference early in it must not
+    // be hidden by a matching last item or by unequal advertised lengths.
+    // A joiner can vouch only for its own stay, starting at its Welcome.
+    for n in record.joined_at.0.max(1)..=record.cursor.0.min(statement.anchor.seq.0) {
+        let annotation =
+            receive::shown(ctx.tx, space, Seq(n))?.ok_or(HistoryGap::Unverified { position: n })?;
         let seen = sequencer::verify_item(ctx, &annotation)?;
         if seen.seq != Seq(n) || !proposal.contains(seen).map_err(refused)? {
-            return Err(Outcome::HeaderMismatch.into());
+            return Err(HistoryGap::Different { position: n }.into());
         }
+    }
+    require_complete(ctx.tx, &record, statement.anchor.seq)?;
+    if crate::facts::sequencer_generation(ctx.tx, space)?
+        .is_some_and(|g| g > proposal.authority.generation)
+    {
+        return Err(Outcome::Fenced.into());
     }
     Ok((policy, devices, statement))
 }
@@ -219,7 +230,21 @@ impl Endpoint {
             if ctx.delegate.is_some() {
                 return Err(Outcome::PolicyDenied.into());
             }
-            ctx.tx.get(VOTE, space.as_bytes())
+            let vote = ctx.tx.get::<SuccessionVote>(VOTE, space.as_bytes())?;
+            if let Some(vote) = &vote {
+                let decision = &vote.statement.statement;
+                // Retain the durable one-vote constraint even when the former
+                // writer returned and advanced before installation. Never hand
+                // out that vote as permission to cut off the new end.
+                if !moves(ctx.tx, space)?
+                    .iter()
+                    .any(|m| m.installed.statement.0 == *decision)
+                {
+                    let record = space::load(ctx.tx, space)?;
+                    require_complete(ctx.tx, &record, decision.anchor.seq)?;
+                }
+            }
+            Ok(vote)
         })
         .await
     }

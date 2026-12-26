@@ -9,6 +9,12 @@ use rtk_types::{HasOutcome, Outcome, SpaceId};
 use std::path::Path;
 
 fn refusal(error: BrokerError) -> Error {
+    if let Some(reason) = error.explanation() {
+        return Error::Explained {
+            outcome: error.outcome(),
+            reason,
+        };
+    }
     let reason = match &error {
         BrokerError::Failed("missing or changed member feed projection") => {
             "Ask the storage operator to restore the original private member-feed.key. Replacing it would break the chain of burn and authority records."

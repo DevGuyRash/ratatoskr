@@ -98,6 +98,24 @@ async fn notify_preview(
     }
 }
 
+async fn wait_for_audit(state: &std::path::Path, space: rtk_types::SpaceId) {
+    let scope = rtk_codec::to_vec(&rtk_proto::Scope::Space(space)).unwrap();
+    until("signed audit prefix", async || {
+        let db = rusqlite::Connection::open_with_flags(
+            state.join("audit.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM audit_records WHERE scope=?1)",
+            [&scope],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap()
+    })
+    .await;
+}
+
 async fn journey(env: Env) {
     let (mut people, mut old, remote) = provisioned::moderated_team(&env, &["", ""], 0).await;
     let mut b = people.pop().unwrap();
@@ -153,21 +171,7 @@ async fn journey(env: Env) {
     receives(&a, "agreed").await;
     notify_preview(&a, owner.solo.space, space.parse().unwrap(), false).await;
     // Wait for the signed collector, then lose the process and its signing key.
-    let scope = rtk_codec::to_vec(&rtk_proto::Scope::Space(space.parse().unwrap())).unwrap();
-    until("signed audit prefix", async || {
-        let db = rusqlite::Connection::open_with_flags(
-            state.join("audit.db"),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .unwrap();
-        db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM audit_records WHERE scope=?1)",
-            [&scope],
-            |r| r.get::<_, bool>(0),
-        )
-        .unwrap()
-    })
-    .await;
+    wait_for_audit(&state, space.parse().unwrap()).await;
     old.signal(nix::sys::signal::Signal::SIGKILL);
     assert!(!old.wait().await.success());
     drop(old);
@@ -657,4 +661,111 @@ async fn two_of_three_administrators_appoint_and_an_ordinary_member_follows() {
         received[0].text.as_deref(),
         Some("delivered after takeover")
     );
+}
+
+/// A real administrator approved an intact tip. Before the operator installs
+/// it the previous writer returns, orders more and then dies for good (§18.4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_saved_quorum_cannot_cut_off_later_work() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (people, mut old, remote) = provisioned::moderated_team(&env, &["", ""], 0).await;
+    let [mut a, other]: [Daemon; 2] = people.try_into().unwrap_or_else(|_| panic!("two members"));
+    let key = provisioned::device_key(&mut a).await;
+    let owner = up(&a, &remote).await;
+    up(&other, &remote).await;
+    let team = group(&a).await;
+    join_group(&a, &other, team).await;
+    let name = team.to_string();
+    let space = name.as_str();
+    let (state, replacement, address) = replacement_config(&env, &remote);
+    let config = replacement.to_str().unwrap();
+    let (_, candidate) = a
+        .cli(&["operator", "succession", "--config", config], None)
+        .await;
+    let id = candidate["broker"].as_str().unwrap();
+    let original = done(&a, &["space", "successors", space, "--name", id]).await;
+    done(
+        &other,
+        &["send", "--space", space, "--text", "first stretch"],
+    )
+    .await;
+    receives(&a, "first stretch").await;
+    wait_for_audit(&state, team).await;
+    let inspect = [
+        "operator",
+        "succession",
+        "--config",
+        config,
+        "--space",
+        space,
+    ];
+    old.signal(nix::sys::signal::Signal::SIGKILL);
+    assert!(!old.wait().await.success());
+    drop(old);
+    let (_, offer) = a.cli(&inspect, None).await;
+    assert_eq!(offer["broker"], id, "{offer}");
+    let file = env.path("early.json");
+    fs::write(&file, serde_json::to_vec(&offer).unwrap()).unwrap();
+    let file = file.to_str().unwrap();
+    let ballot = approve(&a, &key, owner.device, space, file, &offer).await;
+    let vote = env.path("earlier-vote.json");
+    fs::write(&vote, serde_json::to_vec(&ballot).unwrap()).unwrap();
+
+    let returning = state.join("returning.toml");
+    fs::write(
+        &returning,
+        fs::read_to_string(state.join("broker.toml"))
+            .unwrap()
+            .replace("127.0.0.1:0", address),
+    )
+    .unwrap();
+    let (mut old, _, _) = Process::broker(&returning, &env.path("captures"), None, false).await;
+    done(
+        &other,
+        &["send", "--space", space, "--text", "after the vote"],
+    )
+    .await;
+    receives(&a, "after the vote").await;
+    old.signal(nix::sys::signal::Signal::SIGKILL);
+    assert!(!old.wait().await.success());
+    drop(old);
+    fs::remove_file(state.join("broker.seed")).unwrap();
+    let (_, complete) = a.cli(&inspect, None).await;
+    let first = offer["through"].as_u64().unwrap() + 1;
+    let last = complete["through"].as_u64().unwrap();
+    assert!(first <= last);
+    let range = format!("positions {first} through {last}");
+    let check = done(&a, &["space", "successors", space, "--offer", file]).await;
+    assert_eq!(check["current"], original["current"]);
+    assert_eq!(check["successors"][0]["can_take_over"], false);
+    assert!(
+        check["successors"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains(&range),
+        "{check}"
+    );
+    assert!(check["vote"].is_null(), "{check}");
+    for args in [
+        vec!["space", "approve-successor", space, "--offer", file],
+        vec![
+            "operator",
+            "succession",
+            "--config",
+            config,
+            "--vote",
+            vote.to_str().unwrap(),
+        ],
+    ] {
+        let (_, reply) = a.cli(&args, None).await;
+        assert_eq!(reply["reply"]["outcome"], "fenced", "{reply}");
+        let reason = reply["reply"]["reason"].as_str().unwrap();
+        assert!(
+            reason.contains(&range) && reason.contains("cannot discard"),
+            "{reason}"
+        );
+    }
+    let (_, again) = a.cli(&inspect, None).await;
+    assert_eq!(again["through"], complete["through"]);
+    receives(&a, "after the vote").await;
 }

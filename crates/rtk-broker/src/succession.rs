@@ -34,6 +34,63 @@ fn fenced() -> BrokerError {
     BrokerError::refused(Outcome::Fenced)
 }
 
+/// Why the local history cannot support an appointment at the proposed
+/// position. Two unequal lengths alone are not evidence of equivocation.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum HistoryGap {
+    #[error(
+        "This checkpoint would leave out positions {first} through {last}. This version cannot discard them and rebuild claims, balances and delivery records safely. Keep both journals and the full history. Ask the operator for a new inspection and the voters to check the full history."
+    )]
+    Discard { first: u64, last: u64 },
+    #[error(
+        "This copy is missing positions {first} through {last}. Ask the operator and the other members for the complete signed history. This version cannot discard the missing end or move the space without it."
+    )]
+    Behind { first: u64, last: u64 },
+    #[error(
+        "The signed record here and the proposed history first differ at position {position} in the stretch this device can check. Keep both versions. Compare signed records with the other members before trusting either history. This version cannot discard the disputed end."
+    )]
+    Different { position: u64 },
+    #[error(
+        "Position {position} cannot be verified in this copy. Ask the operator for the complete permitted history. A later matching message cannot fill this gap. Never restore burned content."
+    )]
+    Unverified { position: u64 },
+    #[error(
+        "This device has received later messages that it cannot yet put in order. Ask the operator for the missing signed history before voting. This version cannot discard messages waiting beyond a gap."
+    )]
+    Buffered,
+}
+
+impl rtk_types::HasOutcome for HistoryGap {
+    fn outcome(&self) -> Outcome {
+        match self {
+            Self::Different { .. } => Outcome::HeaderMismatch,
+            Self::Unverified { .. } => Outcome::DependencyMissing,
+            Self::Behind { .. } | Self::Discard { .. } | Self::Buffered => Outcome::Fenced,
+        }
+    }
+
+    fn explanation(&self) -> Option<String> {
+        Some(self.to_string())
+    }
+}
+
+/// The only restorable checkpoint is the entire verified log. A shorter
+/// checkpoint would reuse positions that still name deduplication, burns,
+/// read counters and links (§18.4, §19). Never derive a new tip from a vote.
+pub fn require_intact_tip(held: Seq, proposed: Seq) -> Result<(), HistoryGap> {
+    match held.cmp(&proposed) {
+        std::cmp::Ordering::Greater => Err(HistoryGap::Discard {
+            first: proposed.0 + 1,
+            last: held.0,
+        }),
+        std::cmp::Ordering::Less => Err(HistoryGap::Behind {
+            first: held.0 + 1,
+            last: proposed.0,
+        }),
+        std::cmp::Ordering::Equal => Ok(()),
+    }
+}
+
 /// A fresh proof of the shared checkpoint from the server named in the plan.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Offer {
@@ -422,10 +479,22 @@ pub async fn propose<P: JournalApplier, J: JournalStore>(
     successor: VerifyingKey,
 ) -> BrokerResult<Proposal> {
     Ok(checkpoint(
-        primary, authority, evidence, compute, space, successor, None,
+        primary,
+        authority,
+        evidence,
+        compute,
+        space,
+        successor,
+        Phase::Inspect,
     )
     .await?
     .0)
+}
+
+enum Phase<'a> {
+    Inspect,
+    Install(&'a Appointment),
+    Resume(&'a Appointment),
 }
 
 async fn checkpoint<P: JournalApplier, J: JournalStore>(
@@ -435,8 +504,12 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
     compute: &ComputePool,
     space: SpaceId,
     successor: VerifyingKey,
-    pending: Option<&Appointment>,
+    phase: Phase<'_>,
 ) -> BrokerResult<(Proposal, Source)> {
+    let pending = match phase {
+        Phase::Resume(appointment) => Some(appointment),
+        _ => None,
+    };
     let scope = Scope::Space(space);
     let mut auth = authority.head(scope).await?;
     let mut proof = evidence.head(scope).await?;
@@ -478,6 +551,44 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
         return Err(fenced());
     }
     drop(tx);
+    let count = source.state.next_seq.0.checked_sub(1).ok_or_else(fenced)?;
+    if let Phase::Install(decision) | Phase::Resume(decision) = phase {
+        // Do this before even completing an interrupted predecessor lease.
+        // The primary rechecks the unchanged tip again under the transfer lock.
+        require_intact_tip(Seq(count), decision.statement.anchor.seq)?;
+    }
+    if count > MAX_ITEMS as u64 {
+        return Err(BrokerError::refused(Outcome::CapabilityAbsent));
+    }
+    let mut history = Vec::with_capacity(count as usize);
+    for n in 1..=count {
+        let seq = Seq(n);
+        let mut page = primary.read_space_from(space, seq, 1).await?;
+        let row = page
+            .pop()
+            .filter(|row| row.space == space && row.seq == seq && row.generation <= auth.generation)
+            .ok_or(HistoryGap::Unverified { position: n })?;
+        history.push(
+            compute
+                .submit(move || -> BrokerResult<_> {
+                    let record = LogRecord::decode(&row.ciphertext)?;
+                    let epoch = match &record {
+                        LogRecord::Message(m) => m.epoch,
+                        LogRecord::Commit(c) => c.epoch,
+                        LogRecord::Notice(n) => n.epoch,
+                    };
+                    item(
+                        space,
+                        seq,
+                        row.generation,
+                        record.digest()?,
+                        record.accepted_at(),
+                        epoch,
+                    )
+                })?
+                .await??,
+        );
+    }
     let previous = source.previous;
     if pending.is_none() {
         // Single-coordinator acquisition advances primary, authority, evidence,
@@ -506,6 +617,9 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
         locked.require_e1().await?;
         drop(locked);
         if proof.generation != generation {
+            if !matches!(phase, Phase::Inspect) {
+                return Err(fenced());
+            }
             // Same-generation calls check the recorded holder on both journals
             // before completing either missing step. A retry is idempotent.
             authority.advance_generation(scope, g, previous).await?;
@@ -524,39 +638,6 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
                 return Err(fenced());
             }
         }
-    }
-    let count = source.state.next_seq.0.checked_sub(1).ok_or_else(fenced)?;
-    if count > MAX_ITEMS as u64 {
-        return Err(BrokerError::refused(Outcome::CapabilityAbsent));
-    }
-    let mut history = Vec::with_capacity(count as usize);
-    for n in 1..=count {
-        let seq = Seq(n);
-        let mut page = primary.read_space_from(space, seq, 1).await?;
-        let row = page
-            .pop()
-            .filter(|row| row.space == space && row.seq == seq && row.generation <= auth.generation)
-            .ok_or_else(fenced)?;
-        history.push(
-            compute
-                .submit(move || -> BrokerResult<_> {
-                    let record = LogRecord::decode(&row.ciphertext)?;
-                    let epoch = match &record {
-                        LogRecord::Message(m) => m.epoch,
-                        LogRecord::Commit(c) => c.epoch,
-                        LogRecord::Notice(n) => n.epoch,
-                    };
-                    item(
-                        space,
-                        seq,
-                        row.generation,
-                        record.digest()?,
-                        record.accepted_at(),
-                        epoch,
-                    )
-                })?
-                .await??,
-        );
     }
     let proposal = Proposal {
         space,
@@ -618,7 +699,7 @@ pub(crate) async fn inspect<
         journals.compute(),
         space,
         key,
-        None,
+        Phase::Inspect,
     )
     .await?;
     check_devices(journals, &source).await?;
@@ -805,7 +886,11 @@ where
         journals.compute(),
         space,
         key,
-        resuming.then_some(decision),
+        if resuming {
+            Phase::Resume(decision)
+        } else {
+            Phase::Install(decision)
+        },
     )
     .await?;
     check_devices(journals, &source).await?;

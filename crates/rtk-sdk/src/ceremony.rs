@@ -585,7 +585,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 None => "This proposal covers the ordering checkpoint only. No signed inspection of the journals, audit records or attachments was supplied.".into(),
             };
             text.push_str(&format!(
-                "Appoint broker {} to sequence space {} in place of broker {} at generation {}.\nThis device checked every position it received through {} (checkpoint {}). {inspected} {rule} Once installed, the old server can never take this space back. If you enabled push, this device will register its token with the replacement. This vote cannot be changed for this generation.\nAppoint it?\n",
+                "Appoint broker {} to sequence space {} in place of broker {} at generation {}.\nThis device checked every position it received through {} (checkpoint {}). No positions are being discarded. {inspected} {rule} Once installed, the old server can never take this space back. If you enabled push, this device will register its token with the replacement. This vote cannot be changed for this generation.\nAppoint it?\n",
                 hex(statement.new_broker.as_bytes()), statement.space, hex(previous.as_bytes()),
                 statement.generation.0, statement.anchor.seq.0, hex(&statement.anchor.hash),
             ));

@@ -55,6 +55,10 @@ pub async fn approve(
         assert!(words.contains(id.as_str().unwrap()), "{words}");
     }
     assert!(words.contains(&format!("through {}", offer["through"])));
+    assert!(
+        words.contains("No positions are being discarded."),
+        "{words}"
+    );
     assert!(words.contains("both journals"));
     assert!(words.contains("expires after five minutes"));
     assert!(words.contains("can never take this space back"));

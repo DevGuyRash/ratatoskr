@@ -874,6 +874,53 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
         .advance_generation(space, first_acquisition.generation, holder)
         .await
         .unwrap();
+    // An earlier ballot arrives during an interrupted old lease acquisition.
+    // A refusal must not even finish the old lease on the two journals.
+    let before = (
+        authority.head(scope).await.unwrap(),
+        evidence.head(scope).await.unwrap(),
+    );
+    let obsolete = rtk_delivery::SuccessionStatement {
+        space,
+        new_broker: successors[0],
+        generation: first_acquisition.generation,
+        anchor: rtk_delivery::Anchor {
+            seq: Seq(tip.0 - 1),
+            hash: [61; 32],
+        },
+    };
+    let old_vote = rtk_delivery::SuccessionVote {
+        device: a.member.device,
+        statement: rtk_proto::Signed::sign(obsolete.clone(), &voter.key).unwrap(),
+    };
+    let refused = world
+        .start(
+            SECOND,
+            Some(Appointment {
+                statement: obsolete,
+                votes: vec![old_vote],
+            }),
+        )
+        .await;
+    let error = refused.err().unwrap();
+    assert_eq!(error.outcome(), Outcome::Fenced);
+    assert!(
+        error
+            .explanation()
+            .unwrap()
+            .contains(&format!("positions {} through {}", tip.0, tip.0))
+    );
+    assert_eq!(
+        (
+            authority.head(scope).await.unwrap(),
+            evidence.head(scope).await.unwrap()
+        ),
+        before
+    );
+    drop(primary.sequenced(space, first_acquisition).await.unwrap());
+    let kept = primary.read_space_from(space, tip, 1).await.unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].ciphertext, last.ciphertext);
     let repaired = world.propose(space, SECOND).await.unwrap();
     assert_eq!(repaired.authority.generation, first_acquisition.generation);
     assert_eq!(repaired.evidence.generation, first_acquisition.generation);
@@ -922,26 +969,38 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
         world.propose(space, [93; 32]).await.unwrap_err().outcome(),
         Outcome::PolicyDenied
     );
-    let mut wrong = proposal.clone();
-    wrong.history.pop();
-    assert_eq!(
-        owner
-            .approve_succession(wrong, None)
-            .await
-            .unwrap_err()
-            .outcome(),
-        Outcome::Fenced
-    );
-    let mut wrong = proposal.clone();
-    wrong.history[0][0] ^= 1;
-    assert_eq!(
-        owner
-            .approve_succession(wrong, None)
-            .await
-            .unwrap_err()
-            .outcome(),
-        Outcome::HeaderMismatch
-    );
+    // A shorter report, a local gap, and a disagreement inside the
+    // overlap are distinct. Neither side can choose a convenient prefix.
+    let mut short = proposal.clone();
+    short.history.truncate(usize::try_from(tip.0 - 2).unwrap());
+    let mut long = proposal.clone();
+    long.history.extend([[91; 32], [92; 32]]);
+    let mut different = short.clone();
+    different.history[0][0] ^= 1;
+    for (wrong, expected, detail) in [
+        (
+            short,
+            Outcome::Fenced,
+            format!("leave out positions {} through {}", tip.0 - 1, tip.0),
+        ),
+        (
+            long,
+            Outcome::Fenced,
+            format!("missing positions {} through {}", tip.0 + 1, tip.0 + 2),
+        ),
+        (
+            different,
+            Outcome::HeaderMismatch,
+            "differ at position 1".to_owned(),
+        ),
+    ] {
+        let error = owner.approve_succession(wrong, None).await.unwrap_err();
+        assert_eq!(error.outcome(), expected);
+        assert!(error.explanation().unwrap().contains(&detail), "{error}");
+        assert!(owner.succession_vote(space).await.unwrap().is_none());
+        assert!(owner.succession_routes().await.unwrap().is_empty());
+        assert_eq!(owner.space_info(space).await.unwrap().cursor, tip);
+    }
     // Verification of one inspection does not extend to a confirmation
     // after it expired, or to the ordering-only proposal for another server.
     let other = world.propose(space, THIRD).await.unwrap();

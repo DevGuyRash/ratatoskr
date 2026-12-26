@@ -7,6 +7,9 @@ use rtk_types::{HasOutcome, Outcome, Timestamp};
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum SdkError {
+    /// A ballot or installation would omit or skip positions (§18.4).
+    #[error(transparent)]
+    SuccessionHistory(#[from] rtk_broker::succession::HistoryGap),
     /// The installation predates the current endpoint layout.
     #[error(
         "This installation comes from an incompatible development build. Set it up anew in a new state directory."
@@ -190,6 +193,7 @@ impl HasOutcome for SdkError {
     /// nothing after it ran.
     fn outcome(&self) -> Outcome {
         match self {
+            SdkError::SuccessionHistory(gap) => gap.outcome(),
             SdkError::Kt(error) => error.outcome(),
             SdkError::Outcome(outcome) => outcome.clone(),
             SdkError::Store(error) => error.outcome(),
@@ -230,6 +234,7 @@ impl HasOutcome for SdkError {
 
     fn explanation(&self) -> Option<String> {
         match self {
+            SdkError::SuccessionHistory(gap) => gap.explanation(),
             SdkError::IncompatibleInstallation | SdkError::HandlingBegun | SdkError::OrganizationTemplateUnavailable => Some(self.to_string()),
             SdkError::ReplyStopped(_) => Some("Check reply_review in rtk daemon status with your controller. Return a result without reply_to if only the work needs closing.".into()),
             SdkError::Withheld(why) => Some(why.to_string()),

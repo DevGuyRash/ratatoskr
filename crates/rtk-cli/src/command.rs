@@ -1470,7 +1470,7 @@ fn carried_files(paths: &[PathBuf], field: &str) -> Result<Vec<String>, SurfaceE
 }
 
 /// Why an act on this machine's own files was refused.
-struct LocalRefusal(Outcome, Option<&'static str>);
+struct LocalRefusal(Outcome, Option<String>);
 impl From<Outcome> for LocalRefusal {
     fn from(outcome: Outcome) -> Self {
         Self(outcome, None)
@@ -1478,7 +1478,7 @@ impl From<Outcome> for LocalRefusal {
 }
 impl From<rtkd_core::Error> for LocalRefusal {
     fn from(error: rtkd_core::Error) -> Self {
-        Self(error.outcome(), error.context())
+        Self(error.outcome(), error.reason().map(str::to_owned))
     }
 }
 
@@ -4737,7 +4737,7 @@ where
                 Err(_) => Err(LocalRefusal(
                     Outcome::Malformed,
                     Some(
-                        "Ask each person for their JSON file from rtk space successors after confirming.",
+                        "Ask each person for their JSON file from rtk space successors after confirming.".into(),
                     ),
                 )),
             };
@@ -4757,7 +4757,7 @@ where
                 0
             }
             Err(LocalRefusal(outcome, why)) => {
-                let reason = Some(why.unwrap_or(reason));
+                let reason = Some(why.as_deref().unwrap_or(reason));
                 let value = reported(operation_hint(&cli.command), outcome, reason);
                 emit_line(render(&value, cli.json));
                 response_exit_code(&value)

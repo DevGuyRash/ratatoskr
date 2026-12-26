@@ -340,6 +340,9 @@ pub(super) async fn confirm(
                 .confirm_succession(proposal.id, confirmation.clone())
                 .await
                 .map_err(|error| {
+                    if let Some(reason) = error.explanation() {
+                        return Error::Explained { outcome: error.outcome(), reason };
+                    }
                     let reason = match error.outcome() {
                         Outcome::SeparationRequired => {
                             "Use rtkd device confirm on your own separate device and give its answer to rtk confirm --args @FILE. A shared shell cannot approve a takeover."
@@ -395,6 +398,16 @@ pub(super) async fn confirm(
         },
     )
     .map(Some)
+}
+
+fn succession_error(error: rtk_sdk::SdkError) -> Error {
+    match error.explanation() {
+        Some(reason) => Error::Explained {
+            outcome: error.outcome(),
+            reason,
+        },
+        None => Error::refused(error.outcome(), why(error.outcome())),
+    }
 }
 
 fn why(error: Outcome) -> &'static str {
@@ -584,7 +597,11 @@ async fn succession(
         .iter()
         .map(|v| parse::<rtk_delivery::SuccessionVote>(v, "Ask each person for their signed vote."))
         .collect::<Result<Vec<_>>>()?;
-    let own = endpoint.succession_vote(space).await.map_err(domain)?;
+    let (own, withheld) = match endpoint.succession_vote(space).await {
+        Ok(vote) => (vote, None),
+        Err(error @ rtk_sdk::SdkError::SuccessionHistory(_)) => (None, error.explanation()),
+        Err(error) => return Err(domain(error)),
+    };
     if let Some(vote) = &own
         && !input.follow
         && !votes.iter().any(|v| v.device == vote.device)
@@ -596,8 +613,12 @@ async fn succession(
             .values()
             .next()
             .ok_or_else(|| Error::malformed("Ask the operator for the signed offer."))?;
-        endpoint.follow_succession(offer.clone(), votes.clone()).await.map_err(|e| Error::refused(e.outcome(),
-            "Ask the operator for the original offer and exactly the required votes. The local history, membership and published policy must match. Direct conversations require each person’s own approval."))?;
+        endpoint.follow_succession(offer.clone(), votes.clone()).await.map_err(|error| {
+            if let Some(reason) = error.explanation() {
+                return Error::Explained { outcome: error.outcome(), reason };
+            }
+            Error::refused(error.outcome(), "Ask the operator for the original offer and exactly the required votes. The local history, membership and published policy must match. Direct conversations require each person’s own approval.")
+        })?;
     }
     let current = BrokerId::from_key(&endpoint.sequencer_key(space).await.map_err(domain)?);
     let mut successors = Vec::new();
@@ -615,9 +636,13 @@ async fn succession(
         if let Some(offer) = offers.remove(&id) {
             match endpoint.inspect_succession(offer.clone()).await {
                 Err(error) if input.approve => {
-                    return Err(Error::refused(error.outcome(), why(error.outcome())));
+                    return Err(succession_error(error));
                 }
-                Err(error) => view.reason = why(error.outcome()).into(),
+                Err(error) => {
+                    view.reason = error
+                        .explanation()
+                        .unwrap_or_else(|| why(error.outcome()).into())
+                }
                 Ok(statement) => {
                     if input.approve {
                         match endpoint
@@ -634,7 +659,7 @@ async fn succession(
                                     ),
                                 );
                             }
-                            Err(e) => return Err(Error::refused(e.outcome(), why(e.outcome()))),
+                            Err(e) => return Err(succession_error(e)),
                             Ok(_) => {}
                         }
                     }
@@ -661,6 +686,8 @@ async fn succession(
     }
     let guidance = if input.follow {
         "The votes are verified. This daemon will check the installation when it connects."
+    } else if let Some(reason) = withheld.as_deref() {
+        reason
     } else if successors.is_empty() {
         "The creator or a group administrator must name replacements before the original server is lost."
     } else if own
