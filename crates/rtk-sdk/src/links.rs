@@ -239,7 +239,64 @@ struct Declared {
     ended_at: Option<Timestamp>,
 }
 
+// A coarse link intent alone says nothing about a particular message. Keep only
+// the source membership from the creator's authenticated declaration, never a
+// list response or a Welcome. A conflicting declaration leaves the scope unknown.
+const SOURCES: &str = "link-declared-sources";
+type SourcesHeld = Option<rtk_proto::ApprovalScope>;
+
+fn remember_sources(tx: &crate::store::Tx<'_>, d: &Declaration) -> Result<()> {
+    let key = rtk_codec::to_vec(&(d.space, d.ledger, d.device, d.level, d.expiry))?;
+    match tx.get::<SourcesHeld>(SOURCES, &key)? {
+        None => tx.put(SOURCES, &key, &Some(&d.scope)),
+        Some(Some(old)) if old != d.scope => tx.put(SOURCES, &key, &SourcesHeld::None),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn includes_message(
+    tx: &crate::store::Tx<'_>,
+    intent: &rtk_proto::DisclosureIntent,
+    level: LinkLevel,
+    object: Option<rtk_labels::ledger::ExportedObjectId>,
+    message: MessageRef,
+) -> Result<Option<bool>> {
+    let Some(expiry) = intent.expiry else {
+        return Ok(None);
+    };
+    let key = rtk_codec::to_vec(&(intent.space, intent.ledger_id, intent.actor, level, expiry))?;
+    let scope = match tx.get::<SourcesHeld>(SOURCES, &key)? {
+        Some(scope) => scope,
+        // Existing creator records predate the source index.
+        None => {
+            let Some(rtk_labels::ledger::ExportedObjectId::Link(link)) = object else {
+                return Ok(None);
+            };
+            let Some(creation) = tx
+                .get::<Saved>(RECORD, link.as_bytes())?
+                .and_then(|saved| saved.creation)
+            else {
+                return Ok(None);
+            };
+            let d = creation.statement.record.declaration();
+            if (d.space, d.ledger, d.device, d.level, d.expiry)
+                != (intent.space, intent.ledger_id, intent.actor, level, expiry)
+            {
+                return Ok(None);
+            }
+            Some(d.scope.clone())
+        }
+    };
+    Ok(match scope {
+        Some(rtk_proto::ApprovalScope::Resolved(items)) => {
+            Some(items.contains(&(message.seq, message.header_digest)))
+        }
+        _ => None,
+    })
+}
+
 pub(crate) fn note_declared(ctx: &Ctx<'_>, d: &Declaration) -> Result<()> {
+    remember_sources(ctx.tx, d)?;
     if ctx
         .tx
         .get::<Declared>(DECLARED, d.link.as_bytes())?
@@ -1133,6 +1190,7 @@ pub(crate) struct LedgerLinks {
 /// declaration in the same transaction as the disclosure and signature checks.
 #[cfg(feature = "gateway")]
 pub(crate) fn bind_import(tx: &crate::store::Tx<'_>, d: &Declaration) -> Result<()> {
+    remember_sources(tx, d)?;
     if let Some(previous) = ledger_links(tx, d.space)?.bindings.get(&d.ledger) {
         return if *previous == d.link {
             Ok(())
@@ -1461,17 +1519,7 @@ impl crate::ExternalSystem for CreationSystem<'_> {
     }
 
     fn disclosure(&self) -> Option<crate::Disclosure> {
-        let object = match &self.draft.scope {
-            rtk_proto::ApprovalScope::Resolved(sources) if sources.len() == 1 => {
-                let (seq, header_digest) = sources[0];
-                rtk_proto::DisclosedObject::Message(MessageRef {
-                    space: self.draft.space,
-                    seq,
-                    header_digest,
-                })
-            }
-            _ => rtk_proto::DisclosedObject::Space,
-        };
+        let object = rtk_links::machine::disclosed_object(&self.draft);
         Some(crate::Disclosure {
             object,
             path: rtk_proto::DisclosurePath::Link(self.draft.level),

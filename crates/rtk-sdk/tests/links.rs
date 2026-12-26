@@ -1908,6 +1908,21 @@ async fn a_space_admin_revokes_another_members_link() {
     let space = bare_space(&world).await;
     let boxed = made_drop(&world, drop_input(space, LinkLevel::L1, 2, &world), None).await;
     let (bob, bob_client) = second_member(&world, space, 315).await;
+    // The journal supplies an older, coarse intent. Without the original sealed
+    // declaration it establishes no particular export of a message Bob can read.
+    bob_client.synchronize_evidence(space).await.unwrap();
+    let thread = bob.endpoint.space_info(space).await.unwrap().main_thread;
+    let sent = bob
+        .endpoint
+        .send_text(space, thread, "after admission".into())
+        .await
+        .unwrap();
+    bob_client.wait_accepted(sent, WAIT).await.unwrap();
+    let message = bob.endpoint.sent_ref(sent).await.unwrap();
+    let answer = bob.endpoint.message_disclosures(message).await.unwrap();
+    assert!(answer.declared.is_empty());
+    assert!(answer.summary().contains("source selection is unavailable"));
+    assert!(!answer.summary().contains("Link holders who acquired"));
     let listed = bob_client
         .link_list(space, None, 1, world.origin())
         .await
