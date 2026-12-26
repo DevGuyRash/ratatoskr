@@ -64,6 +64,46 @@ fn outbound_gate(ctx: &crate::endpoint::Ctx<'_>, message: MessageRef) -> Result<
 }
 
 impl Endpoint {
+    /// Q's stay starts at the Add. Sequence a copy of the original broker
+    /// policy after that commit, before delivering the Welcome over home. No
+    /// rights change and neither a missing notice nor an invitation substitutes
+    /// for the authenticated copy on Q's own device.
+    pub async fn publish_pair_policy(
+        &self,
+        client: &crate::BrokerClient,
+        space: SpaceId,
+    ) -> Result<()> {
+        let change = self
+            .run(move |ctx| {
+                if crate::pair_service::space(ctx.tx)? != Some(space) {
+                    return Ok(None);
+                }
+                let record = crate::space::load(ctx.tx, space)?;
+                let mut policy: rtk_broker::SpacePolicy = ctx
+                    .tx
+                    .get(crate::join::BROKER_POLICY, space.as_bytes())?
+                    .ok_or(Outcome::PolicyInputStale)?;
+                if record.policy.creator != ctx.principal()?
+                    || policy.succession != record.policy.succession
+                    || policy.lock != crate::space::admission_lock(&record.group)
+                {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+                if policy.generation != rtk_types::Generation(1) {
+                    return Ok(None);
+                }
+                policy.generation = rtk_types::Generation(2);
+                Ok(Some(rtk_broker::wire::PolicyChange { space, policy }))
+            })
+            .await?;
+        if let Some(change) = change {
+            let _: rtk_broker::wire::AuthorityAck = client
+                .request(&change, std::time::Duration::from_secs(10))
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Check the creator's first invitation against its own device, both policy copies
     /// and the current membership (§6.11, §18.4). The linked principal need not have
     /// joined. Their account link and enrollment are separate evidence at the bridge.

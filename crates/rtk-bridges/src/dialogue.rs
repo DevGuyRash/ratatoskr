@@ -511,6 +511,10 @@ impl<T: PlatformTransport> Bridge<T> {
             // Nobody knows yet whether they are in.
             Err(_) => return Err(Outcome::DurablyQueued.into()),
         };
+        endpoint
+            .publish_pair_policy(client, admission.space)
+            .await
+            .map_err(mapped)?;
         if !self.reaches(via, invitation.statement.invitee).await? {
             self.pair_unreachable(pair).await?;
             return Err(Outcome::TargetUnavailable.into());
