@@ -95,6 +95,36 @@ async fn a_block_holds_on_every_device_of_the_person() {
         }
     }
 
+    // Publish to Bob after learning a block from the phone about someone outside this space.
+    let outsider = PrincipalId::from_bytes([73; 16]);
+    blocks(&phone, outsider).await;
+    comes_to_refuse(&desk, outsider).await;
+    let id = desk.endpoint.publish_contact_consent(shared).await.unwrap();
+    d.wait_accepted(id, WAIT).await.unwrap();
+    let message = desk.endpoint.sent_ref(id).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.body(message).await.is_ok()
+    })
+    .await;
+    let Payload::Control(ControlPayload::Domain { body, .. }) =
+        bob.endpoint.body(message).await.unwrap().payload
+    else {
+        panic!("expected contact rules")
+    };
+    for private in [bob.principal, outsider] {
+        assert!(!body.windows(16).any(|bytes| bytes == private.as_bytes()));
+    }
+    let manifest = common::consent::manifest(&desk).await;
+    let general = manifest
+        .rules
+        .iter()
+        .find(|rule| {
+            rule.action() == ConsentAction::Contact && *rule.subject() == ConsentSubject::Anyone
+        })
+        .unwrap();
+    let encoded = rtk_codec::to_vec(general).unwrap();
+    assert!(body.windows(encoded.len()).any(|bytes| bytes == encoded));
+
     // Carol is blocked while the phone is away.
     p.close().await;
     blocks(&desk, carol.principal).await;
