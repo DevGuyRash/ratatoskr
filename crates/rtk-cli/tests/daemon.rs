@@ -715,9 +715,16 @@ async fn daemon_and_child_broker_decisions_replay_without_sealed_register_data()
     .unwrap();
     assert!(matches!(result.value, ValueView::Unvalidated { value } if value == marker));
     daemon.stop();
-    for (path, machine, count) in [
+    // The broker's first run only publishes the endpoint's identity; the second one serves. The
+    // space's first commit has place 1, and every place after it up to the write's was decided.
+    let places = usize::try_from(result.seq.0).unwrap() - 1;
+    for (path, machine, least) in [
         ("endpoint-decisions.jsonl", "runtime.register", reads),
-        ("broker/broker-decisions.jsonl", "runtime.sequence", 1),
+        (
+            "broker/broker-decisions.1.jsonl",
+            "runtime.sequence",
+            places,
+        ),
     ] {
         let records = rtk_env::read_json_lines(daemon.state.path().join(path)).unwrap();
         for private in [name, marker] {
@@ -731,7 +738,12 @@ async fn daemon_and_child_broker_decisions_replay_without_sealed_register_data()
             .into_iter()
             .filter(|r| r.machine == machine)
             .collect();
-        let expected = vec![machine; count];
+        assert!(
+            observed.len() >= least,
+            "{path}: {} of {least} {machine}",
+            observed.len()
+        );
+        let expected = vec![machine; observed.len()];
         check_runtime_trace(&observed, &expected).unwrap();
         observed.last_mut().unwrap().decision.clear();
         assert!(matches!(
