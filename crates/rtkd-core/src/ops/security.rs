@@ -135,11 +135,14 @@ async fn readers(runtime: &EndpointRuntime, space: rtk_types::SpaceId) -> Result
             error.outcome()
         ));
     }
-    let inventory = runtime
+    let mut inventory = runtime
         .endpoint()
         .space_inventories(space)
         .await
         .map_err(domain)?;
+    if let Err(error) = super::labels::room_links(runtime, space, &mut inventory.exported).await {
+        unknown.push(format!("current live links ({})", error.outcome()));
+    }
     unknown.extend(
         inventory
             .plaintext

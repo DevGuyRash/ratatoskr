@@ -235,6 +235,18 @@ async fn a_member_creates_reads_lists_and_revokes_a_link_through_the_local_api()
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].link, created.link);
 
+    let indicator = completed(
+        api.call::<ops::SpaceInventory>(&SpaceRequest { space })
+            .await,
+    )
+    .exported_objects;
+    assert!(indicator.contains("1 live sealed link"));
+    assert!(indicator.contains(&created.link.to_string()));
+    assert!(indicator.contains("holders of link"));
+    assert!(indicator.contains(&expiry.rfc3339()));
+    assert!(!indicator.contains(text));
+    assert!(!indicator.contains('#'));
+
     let revoked = completed(
         api.call::<ops::LinkRevoke>(&LinkRevokeRequest {
             link: created.link,
@@ -254,6 +266,13 @@ async fn a_member_creates_reads_lists_and_revokes_a_link_through_the_local_api()
             .await,
     );
     assert!(view.revoked);
+    let indicator = completed(
+        api.call::<ops::SpaceInventory>(&SpaceRequest { space })
+            .await,
+    )
+    .exported_objects;
+    assert!(!indicator.contains(&created.link.to_string()));
+    assert!(!indicator.contains("1 live sealed link"));
     api.close().await;
     server.shutdown().await;
 }

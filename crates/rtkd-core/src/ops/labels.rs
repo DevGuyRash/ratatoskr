@@ -1,5 +1,22 @@
 //! Thin local API assembly for PRD §3.5, §7.5, and §7.10; the SDK owns every decision.
 use super::*;
+/// The ledger can describe only disclosures held here. Replace its live link counts
+/// from a single sequencer observation without importing any pre-admission evidence.
+pub(super) async fn room_links(
+    runtime: &EndpointRuntime,
+    space: rtk_types::SpaceId,
+    exported: &mut rtk_labels::ledger::ExportedObjects,
+) -> Result<std::collections::BTreeMap<rtk_types::LinkId, rtk_links::endpoint::LiveLink>> {
+    let live = runtime
+        .sequencer()
+        .await?
+        .link_inventory(space)
+        .await
+        .map_err(domain)?;
+    exported.set_live_links(live.values().map(|item| item.level));
+    Ok(live)
+}
+
 pub(super) async fn dispatch(
     operation: OperationId,
     request: Request,
@@ -31,10 +48,30 @@ pub(super) async fn dispatch(
             {
                 return Err(e);
             }
-            let inventory = endpoint
+            let mut inventory = endpoint
                 .space_inventories(input.space)
                 .await
                 .map_err(domain)?;
+            let links = room_links(&runtime, input.space, &mut inventory.exported).await;
+            let mut exported_objects = inventory.exported.render();
+            match links {
+                Ok(live) => {
+                    for (id, link) in live {
+                        exported_objects.push_str(&format!(
+                            "\n{id} {} {:?} {:?}, {}, expires {}",
+                            link.level,
+                            link.verb,
+                            link.mode,
+                            link.audience(),
+                            link.expiry.rfc3339()
+                        ));
+                    }
+                }
+                Err(error) => exported_objects.push_str(&format!(
+                    "\nLive links unverified ({}). Counts reflect local disclosures only.",
+                    error.outcome()
+                )),
+            }
             crate::api::completed(
                 operation,
                 rtk_api::dto::SpaceInventoryResult {
@@ -69,7 +106,7 @@ pub(super) async fn dispatch(
                     roster: rtk_api::dto::Rce::new(&inventory.roster).map_err(domain)?,
                     history: rtk_api::dto::Rce::new(&inventory.history).map_err(domain)?,
                     declared_destinations: inventory.plaintext.render(),
-                    exported_objects: inventory.exported.render(),
+                    exported_objects,
                     declarations: inventory
                         .plaintext
                         .members
