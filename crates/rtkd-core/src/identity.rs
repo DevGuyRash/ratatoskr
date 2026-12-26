@@ -89,6 +89,13 @@ fn authority_key(runtime: &EndpointRuntime) -> Result<Option<SigningKey>> {
 /// sequencer and, holding the org's identity-authority key, publish the principal's state in
 /// KT. Returns the publication, if one was made.
 pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> {
+    maintain_endpoint(runtime, true).await
+}
+
+async fn maintain_endpoint(
+    runtime: &EndpointRuntime,
+    members: bool,
+) -> Result<Option<KtPublished>> {
     let client = runtime.sequencer().await?;
     let before = runtime.endpoint().device_state().await.map_err(domain)?;
     // First, because everything below is checked under the org's root as it is now.
@@ -131,7 +138,8 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
     {
         tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "members enrolled after the copy was made were not looked for");
     }
-    let published = maintain_with(runtime.endpoint(), &client, authority.as_ref()).await;
+    let published =
+        maintain_session(runtime.endpoint(), &client, authority.as_ref(), members).await;
     // Where a recovered device removed this one, the broker still says so, and until when this one
     // can object. `rtk daemon status` and every other command then tell the person.
     if let Err(error) = &published
@@ -285,19 +293,16 @@ pub async fn maintain_with(
     client: &BrokerClient,
     authority: Option<&SigningKey>,
 ) -> Result<Option<KtPublished>> {
-    // What people decided about this principal goes first: no space whose broker does not answer
-    // holds it up. The spaces follow whatever became of it, since a journal may stay unreadable.
-    let published = publish_with(endpoint, client, authority).await;
-    // A change of a space whose answer never came holds up everything else there, the removals below
-    // among it.
-    if let Err(error) = endpoint.finish_native_changes(client).await {
-        tracing::warn!(target: "rtk_service", outcome = %rtk_types::HasOutcome::outcome(&error), "unanswered changes of spaces were not looked for");
-    }
-    // A member that the journals say was revoked leaves the spaces this device may remove it from
-    // (§4.7). What stops that now is tried again next round.
-    if let Err(error) = endpoint.remove_departed(client).await {
-        tracing::warn!(target: "rtk_service", outcome = %rtk_types::HasOutcome::outcome(&error), "revoked members were not looked for");
-    }
+    maintain_session(endpoint, client, authority, true).await
+}
+
+async fn maintain_session(
+    endpoint: &Endpoint,
+    client: &BrokerClient,
+    authority: Option<&SigningKey>,
+    members: bool,
+) -> Result<Option<KtPublished>> {
+    let published = publish_with(endpoint, client, authority, members).await;
     let _ = endpoint.finish_device_rotation(client).await;
     // A space whose state only one member has vouched for to this device is asked for a second
     // (PRD §7.7), so a holder that was away or is silent does not leave it unconfirmed.
@@ -321,7 +326,50 @@ async fn publish_with(
     endpoint: &Endpoint,
     client: &BrokerClient,
     authority: Option<&SigningKey>,
+    members: bool,
 ) -> Result<Option<KtPublished>> {
+    // Publish our own decision first. Even a failed publication leaves
+    // existing orders and other members' journals to service.
+    let (published, certified) = publish_local(endpoint, client, authority).await;
+    let others = async {
+        let Some(authority) = authority.filter(|_| certified) else {
+            return Ok(());
+        };
+        for other in endpoint
+            .certified_principals(authority.verifying_key())
+            .await
+            .map_err(domain)?
+        {
+            if let Err(error) = publish_principal(endpoint, client, authority, other, None).await {
+                tracing::warn!(target: "rtk_service", %other, outcome = %error.outcome(), "principal not published");
+            }
+        }
+        Result::Ok(())
+    };
+    let sweep = async {
+        if members {
+            endpoint.maintain_members(client).await.map_err(domain)?;
+        }
+        Result::Ok(())
+    };
+    let (others, swept) = tokio::join!(others, sweep);
+    if members && certified {
+        // The authority can have advanced a cursor after the member read.
+        if let Err(error) = endpoint.remove_departed(client).await {
+            tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "departures after publication");
+        }
+    }
+    let published = published?;
+    others?;
+    swept?;
+    Ok(published)
+}
+
+async fn publish_local(
+    endpoint: &Endpoint,
+    client: &BrokerClient,
+    authority: Option<&SigningKey>,
+) -> (Result<Option<KtPublished>>, bool) {
     // A recovered identity opens its objection window as soon as it reaches the sequencer. Until
     // it does, its high-risk rights stay withheld, so a refusal here only delays them; the next
     // round tries again.
@@ -338,35 +386,24 @@ async fn publish_with(
         .submit_device_set_changes(client)
         .await
         .map_err(domain);
-    endpoint.sync_identity(client).await.map_err(domain)?;
-    // The other principals of this device's spaces may have no device left to broadcast a
-    // recovery or re-issuance: their journals are read here too (§4.6, §12.9).
-    endpoint
-        .sync_member_identities(client)
-        .await
-        .map_err(domain)?;
+    if let Err(error) = endpoint.sync_identity(client).await {
+        return (Err(domain(error)), false);
+    }
     let Some(authority) = authority else {
-        return journaled.map(|()| None);
+        return (journaled.map(|()| None), false);
     };
-    let identity = endpoint.identity().await.map_err(domain)?;
+    let identity = match endpoint.identity().await {
+        Ok(identity) => identity,
+        Err(error) => return (Err(domain(error)), false),
+    };
     if identity.authority.key != authority.verifying_key() {
-        return journaled.map(|()| None);
+        return (journaled.map(|()| None), false);
     }
     let published = match journaled {
         Ok(()) => publish_own(endpoint, client, authority, identity).await,
         Err(error) => Err(error),
     };
-    // As the org's identity authority, publish what the other principals it certified have
-    // journaled since: a device one of them linked or removed has no authority key of its own.
-    // One that cannot be read or published now is tried again next round.
-    for other in endpoint
-        .certified_principals(authority.verifying_key())
-        .await
-        .map_err(domain)?
-    {
-        let _ = publish_principal(endpoint, client, authority, other, None).await;
-    }
-    published
+    (published, true)
 }
 
 /// Publish this daemon's own principal in KT as its org's identity authority. Returns the
@@ -649,25 +686,58 @@ pub async fn run_maintenance(
     consent: crate::config::ConsentConfig,
     stop: CancellationToken,
 ) {
-    let mut wait = FIRST_MAINTENANCE;
+    let publication = async {
+        tokio::time::sleep(FIRST_MAINTENANCE).await;
+        loop {
+            // Agents journal first so the owner can publish their changes.
+            for agent in agents.endpoints().await {
+                unfinished(&runtime, round(&agent, &runtime, &consent, false).await);
+            }
+            unfinished(&runtime, round(&runtime, &runtime, &consent, false).await);
+            tokio::time::sleep(MAINTENANCE_INTERVAL).await;
+        }
+    };
+    // Both loops own their futures. On shutdown drop the waits; the journal
+    // cursors and pending commits belong to the endpoint and survive restart.
+    tokio::select! {
+        () = stop.cancelled() => {}
+        () = publication => {}
+        () = member_rounds(&runtime, &agents) => {}
+    }
+}
+
+/// Slow renewal, KT and other agents' responses cannot extend this cadence.
+/// The directory retains revoked agents. Take a fresh snapshot on every tick
+/// for additions and use only each endpoint's currently attached session.
+async fn member_rounds(runtime: &Arc<EndpointRuntime>, agents: &crate::api::AgentDirectory) {
+    use futures::{StreamExt, stream::FuturesUnordered};
+    let mut tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + FIRST_MAINTENANCE,
+        MAINTENANCE_INTERVAL,
+    );
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut running = std::collections::BTreeSet::new();
+    let mut rounds = FuturesUnordered::new();
     loop {
         tokio::select! {
-            () = stop.cancelled() => return,
-            () = tokio::time::sleep(wait) => {}
+            Some(device) = rounds.next(), if !rounds.is_empty() => { running.remove(&device); }
+            _ = tick.tick() => {
+                let mut endpoints = agents.endpoints().await;
+                endpoints.push(runtime.clone());
+                for endpoint in endpoints {
+                    let device = endpoint.device();
+                    if !running.insert(device) { continue }
+                    rounds.push(async move {
+                        let result = async {
+                            let client = endpoint.sequencer().await?;
+                            endpoint.endpoint().maintain_members(&client).await.map_err(domain)
+                        }.await;
+                        unfinished(&endpoint, result);
+                        device
+                    });
+                }
+            }
         }
-        wait = MAINTENANCE_INTERVAL;
-        // Nothing is lost by a failed round: the journal and KT are read afresh next time.
-        // The agents journal first: the owner, as their org's authority, publishes what they said.
-        for agent in agents.endpoints().await {
-            unfinished(
-                &runtime,
-                maintenance_round(&agent, &runtime, &consent).await,
-            );
-        }
-        unfinished(
-            &runtime,
-            maintenance_round(&runtime, &runtime, &consent).await,
-        );
     }
 }
 
@@ -688,13 +758,22 @@ pub async fn maintenance_round(
     founder: &EndpointRuntime,
     consent: &crate::config::ConsentConfig,
 ) -> Result<()> {
+    round(runtime, founder, consent, true).await
+}
+
+async fn round(
+    runtime: &EndpointRuntime,
+    founder: &EndpointRuntime,
+    consent: &crate::config::ConsentConfig,
+    members: bool,
+) -> Result<()> {
     if let Err(error) = crate::renewal::renew_own(runtime).await {
         tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "this installation's own credential was not renewed");
     }
     if let Err(error) = crate::renewal::ask(runtime).await {
         tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "the organization's authority gave no renewed credential");
     }
-    let maintained = maintain(runtime).await.map(drop);
+    let maintained = maintain_endpoint(runtime, members).await.map(drop);
     let erased = runtime.endpoint().erase_ended_key_packages().await;
     let consented = crate::consent::apply(runtime, founder, consent).await;
     maintained
@@ -724,7 +803,7 @@ pub(crate) async fn confirm(
     // Publish the grown or shrunk device set, or the binding, at once; a failed publication is
     // retried by the next maintenance round, so it does not undo the completed decision. A space
     // whose broker does not answer does not keep whoever decided it waiting either.
-    let _ = tokio::time::timeout(AFTER_DECISION, maintain(runtime)).await;
+    let _ = tokio::time::timeout(AFTER_DECISION, maintain_endpoint(runtime, false)).await;
     match outcome {
         IdentityOutcome::Bound(ControllerWrite::Pending(change)) => reported(
             OperationId::Confirm,
@@ -2035,7 +2114,7 @@ pub(crate) async fn enroll_link(
                     .await
                     .map_err(domain)?;
                 if own_principal {
-                    publish_with(endpoint, &client, Some(&authority)).await?;
+                    publish_with(endpoint, &client, Some(&authority), false).await?;
                 } else {
                     publish_principal(endpoint, &client, &authority, principal, None).await?;
                 }
