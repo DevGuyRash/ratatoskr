@@ -44,6 +44,8 @@ pub struct DeliveryReport {
     pub receipts: Vec<Signed<Receipt>>,
     /// The typed denial, forwarded to the sender by the broker.
     pub denial: Option<Denial>,
+    /// Local bundle outcome only. Expiry is not a denial sent to the author.
+    pub expired_undelivered: bool,
 }
 
 /// How a held message stands.
@@ -280,6 +282,7 @@ fn deny(
         message,
         receipts,
         denial: Some(Denial { message, outcome }),
+        expired_undelivered: false,
     })
 }
 
@@ -1779,11 +1782,12 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             let live = bundle_state.is_none();
             ctx.tx.raw().execute_batch("SAVEPOINT rtk_item")?;
             ctx.unjudged.set(false);
-            let processed = process_delivery(ctx, *deliver, bundle_state);
+            let mut expired = false;
+            let processed = process_delivery(ctx, *deliver, bundle_state, &mut expired);
             // Erasure evidence comes from the sequencer even when the matching
             // header arrived by file. Its transport still cannot grant a wake.
             let retired_progress = matches!(&processed, Ok(Processed::RetiredProgress(_)));
-            let report = match processed {
+            let mut report = match processed {
                 Ok(Processed::Done(report) | Processed::RetiredProgress(report)) => {
                     ctx.tx.raw().execute_batch("RELEASE rtk_item")?;
                     // The delivery's MLS state, history and cursor commit together or not at all.
@@ -1815,7 +1819,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                         ctx,
                         &annotation,
                         &header,
-                        &mls,
+                        if expired { &[] } else { &mls },
                         sender,
                         None,
                         1,
@@ -1830,6 +1834,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                     return Err(error);
                 }
             };
+            report.expired_undelivered = expired;
             if ctx.unjudged.take() {
                 crate::newcomer::missed(ctx, message.space, message.seq)?;
                 crate::secret_word::unread(ctx, &header.statement)?;
@@ -1965,6 +1970,7 @@ fn process_delivery(
     ctx: &mut Ctx<'_>,
     deliver: Deliver,
     bundle_state: Option<crate::InboxState>,
+    expired: &mut bool,
 ) -> Result<Processed> {
     if crate::recovery_evidence::require_ready(ctx).is_err() {
         return Ok(Processed::Wait);
@@ -1987,6 +1993,7 @@ fn process_delivery(
         message,
         receipts: Vec::new(),
         denial: None,
+        expired_undelivered: false,
     };
     if header.statement.sender_device == ctx.inner.device {
         own_delivery(ctx, &record, &annotation, &header)?;
@@ -2001,11 +2008,18 @@ fn process_delivery(
         // MLS state was discarded: nothing can be decrypted until this device rejoins.
         return Ok(Processed::Done(quiet));
     }
-    // A bundle may have arrived before its deadline, but remained buffered
-    // until a missing predecessor or thread policy became available.
-    if deliver.mls.is_empty()
-        || (bundle_state.is_some() && crate::bundle::expired(ctx, &record, &deliver)?)
-    {
+    // Only here is the preceding policy in force and the header bound to
+    // its annotation. Never open expired content, even after a buffered wait.
+    // Membership commits are controls needed to reach the next epoch.
+    if bundle_state.is_some() && header.statement.op_class != OpClass::Membership {
+        let envelope =
+            crate::space_management::message_envelope(ctx.tx, &record, &header.statement)?;
+        *expired = envelope
+            .retention
+            .ceiling()
+            .is_some_and(|ceiling| statement.delivered_at.saturating_add(ceiling) <= ctx.now);
+    }
+    if deliver.mls.is_empty() || *expired {
         return header_only(ctx, &record, &annotation, &header, bundle_state.is_some());
     }
     foreign_delivery(ctx, &record, deliver, bundle_state)
@@ -2106,6 +2120,7 @@ fn header_only(
         message,
         receipts: Vec::new(),
         denial: None,
+        expired_undelivered: false,
     };
     // A live sequencer withholds expired progress under a retention floor.
     // No erasure proof exists yet. Project only the signed transition, after
@@ -2640,6 +2655,7 @@ fn foreign_delivery(
                 message,
                 receipts: Vec::new(),
                 denial: None,
+                expired_undelivered: false,
             }));
         }
         // The endpoint's own storage or runtime failed while the message was processed: nothing
@@ -2968,6 +2984,7 @@ fn foreign_delivery(
         message,
         receipts,
         denial: None,
+        expired_undelivered: false,
     }))
 }
 
