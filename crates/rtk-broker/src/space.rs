@@ -4608,7 +4608,7 @@ where
                 // A burn removed what was counted, and nothing is counted after it.
                 if !self.is_burned(&mut txn, reference.seq).await? {
                     let target = crate::quorum::QuorumTarget::Message(*reference);
-                    self.arrive(&mut txn, &target, caller.principal, self.shared.now())
+                    self.arrive(&mut txn, &target, caller.principal, self.now())
                         .await?;
                 }
             }
@@ -4726,10 +4726,10 @@ where
         use crate::quorum::{MAX_PARTICIPANTS, QuorumTarget};
         self.member_write(&caller).await?;
         let lease = self.writable().await?;
-        let now = self.shared.now();
         let key = crate::quorum::key(&asked.target);
         let mut txn = self.begin(lease).await?;
         self.sync(&mut txn).await?;
+        let now = self.now();
         self.member(&caller)?;
         let mut presence: crate::quorum::Presence =
             match txn.get(StateTable::Registers, key).await? {
@@ -6560,12 +6560,12 @@ where
         noticed_through: Option<u64>,
     ) -> BrokerResult<Vec<Seq>> {
         let lease = self.writable().await?;
-        let now = self.now();
         let mut txn = self.begin(lease).await?;
         let mut state = self.sync(&mut txn).await?;
         let mut sequenced = Vec::new();
         for (key, mut notice) in notices {
-            notice.accepted_at = state.stamp(now);
+            // An acknowledgment and its resulting tombstone share one decision time.
+            notice.accepted_at = state.stamp(notice.accepted_at);
             notice.epoch = state.epoch;
             let record = LogRecord::Notice(notice);
             let item = txn.append_ciphertext(key, record.encode()?).await?;
