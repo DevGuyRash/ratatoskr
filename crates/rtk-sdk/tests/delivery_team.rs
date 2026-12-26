@@ -1148,6 +1148,177 @@ async fn offline_catch_up_uses_the_same_operational_close_and_acceptance_clock()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provider_slots_cover_the_subtree_until_proven_finished() {
+    let team = Team::new(7832).await;
+    let endpoint = &team.alice.endpoint;
+    let [root, left, leaf, right] = [1, 2, 3, 4].map(|n| BudgetId([n; 16]));
+    endpoint
+        .monetary_budget(Budget::Create {
+            ledger: root,
+            mode: BudgetMode::Strict,
+            control: CredentialControl::Controlled,
+            ceiling: 100,
+            concurrency: 1,
+        })
+        .await
+        .unwrap();
+    for (parent, child, amount) in [(root, left, 40), (left, leaf, 25), (root, right, 30)] {
+        endpoint
+            .monetary_budget(Budget::Delegate {
+                parent,
+                child,
+                amount,
+                concurrency: 2,
+            })
+            .await
+            .unwrap();
+    }
+    for ledger in [root, leaf, right] {
+        endpoint
+            .monetary_budget(Budget::Prices {
+                ledger,
+                prices: rtk_delivery::PriceTable {
+                    version: Generation(1),
+                    input_price: 1,
+                    output_price: 2,
+                },
+            })
+            .await
+            .unwrap();
+    }
+    let first = team.submit().await;
+    let second = team.submit().await;
+    let third = team.submit().await;
+    let reserve = |ledger, request| Budget::Reserve {
+        ledger,
+        space: team.space,
+        request,
+        input: rtk_delivery::CostInput {
+            max_input: Some(4),
+            max_output: Some(3),
+            provider_output_cap: true,
+            tool_cost: Some(0),
+        },
+    };
+    for _ in 0..2 {
+        endpoint
+            .monetary_budget(reserve(leaf, first))
+            .await
+            .unwrap();
+    }
+    endpoint.begin_provider_usage(leaf, first).await.unwrap();
+    assert_eq!(
+        endpoint
+            .begin_provider_usage(leaf, first)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    for command in [reserve(right, second), reserve(root, third)] {
+        assert_eq!(
+            endpoint
+                .monetary_budget(command)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::BudgetDenied
+        );
+    }
+    // Simulate the pre-counter schema with an outstanding reservation.
+    rusqlite::Connection::open(&team.alice.db)
+        .unwrap()
+        .execute(
+            "DELETE FROM sdk_records WHERE kind='monetary-subtree-in-flight' AND key=?1",
+            [root.0.as_slice()],
+        )
+        .unwrap();
+    let view = endpoint
+        .monetary_budget(Budget::Cancel {
+            ledger: leaf,
+            request: first,
+        })
+        .await
+        .unwrap();
+    assert_eq!((view.reserved, view.settled, view.disputed), (0, 10, 10));
+    assert_eq!(
+        endpoint
+            .monetary_budget(reserve(right, second))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::BudgetDenied
+    );
+    endpoint
+        .settle_provider_usage(leaf, first, 3, 1)
+        .await
+        .unwrap();
+    let view = endpoint
+        .monetary_budget(Budget::Cancel {
+            ledger: leaf,
+            request: first,
+        })
+        .await
+        .unwrap();
+    assert_eq!((view.settled, view.disputed, view.headroom), (5, 0, 20));
+
+    endpoint
+        .monetary_budget(reserve(right, second))
+        .await
+        .unwrap();
+    assert_eq!(
+        endpoint
+            .monetary_budget(reserve(root, third))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::BudgetDenied
+    );
+    let id = endpoint
+        .safety_control(
+            team.space,
+            SafetyCommand::Cancel {
+                request: second,
+                cleanup: Vec::new(),
+                reason: "before dispatch".into(),
+            },
+        )
+        .await
+        .unwrap();
+    team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
+        .await;
+    assert_eq!(
+        endpoint
+            .begin_provider_usage(right, second)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let view = endpoint
+        .monetary_budget(Budget::Cancel {
+            ledger: right,
+            request: second,
+        })
+        .await
+        .unwrap();
+    assert_eq!((view.settled, view.disputed, view.headroom), (0, 0, 30));
+    endpoint
+        .monetary_budget(reserve(root, third))
+        .await
+        .unwrap();
+    assert_eq!(
+        endpoint
+            .monetary_budget(reserve(leaf, team.submit().await))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::BudgetDenied
+    );
+    team.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_cancels_unstarted_reservations_and_only_reconciles_started_work() {
     let mut team = Team::new(7760).await;
     let ledger = BudgetId([77; 16]);
