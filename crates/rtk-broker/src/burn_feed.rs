@@ -48,16 +48,7 @@ where
     let scope = Scope::Space(query.space);
     shared.journals.settle(scope).await?;
     let journal = crate::endpoint_feeds::member_head(shared, query.space, caller.device).await?;
-    let state: crate::journal::SpaceState = crate::wire::decode(
-        &shared
-            .journals
-            .primary
-            .read_register(query.space, crate::journal::space_state_key())
-            .await?
-            .ok_or_else(BrokerError::not_found)?,
-    )?;
-    let at = shared.now();
-    let at = state.last_at.map_or(at, |last| last.max(at));
+    let (through, at) = crate::space::observe(shared, query.space, shared.now()).await?;
     if query.after > journal.position {
         return Err(BrokerError::refused(Outcome::PolicyInputStale));
     }
@@ -91,7 +82,6 @@ where
             )?)
         })
         .collect::<BrokerResult<Vec<_>>>()?;
-    let through = rtk_types::Seq(state.next_seq.0.saturating_sub(1));
     let head = Signed::sign(
         rtk_retention::feed::BurnFeedHead {
             space: query.space,

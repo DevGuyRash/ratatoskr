@@ -15,6 +15,7 @@ use rtk_types::{
 use std::sync::Arc;
 
 on_both! {
+    idle_feed_time_and_claims_survive_clock_rollback => idle_feed;
     editors_cannot_extend_a_projected_right => editor;
     publication_rechecks_an_already_closed_request => resume_request;
     deletions_wait_for_the_sealed_hold_across_role_publication => hold;
@@ -812,4 +813,72 @@ async fn editor(env: Env) {
     editor.close().await;
     reader.close().await;
     broker.stop().await;
+}
+
+async fn feed_time(
+    client: &mut Client,
+    key: &rtk_crypto::VerifyingKey,
+    space: SpaceId,
+) -> Timestamp {
+    let query = Query {
+        space,
+        after: 0,
+        nonce: random32(),
+    };
+    let frame = client.corr_frame(Frame {
+        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: "burn.sync".into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&Signed::sign(query, &client.id.key).unwrap()).unwrap(),
+    });
+    let response = client.call_frame(frame).await;
+    let page: Signed<Page> = rtk_codec::from_slice(&response.body).unwrap();
+    page.verify(key).unwrap().head.verify(key).unwrap().at
+}
+
+async fn idle_feed(env: Env) {
+    let start = now();
+    let clock = Arc::new(rtk_env::ManualClock::new(start));
+    let broker = env
+        .start(Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        })
+        .await;
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    clock.advance(DurationMs::from_secs(10));
+    let first = feed_time(&mut owner, &broker.key, space).await;
+    assert_eq!(first, clock_now(&clock));
+    owner.close().await;
+    broker.stop().await;
+    clock.set(start);
+    let broker = env
+        .start(Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        })
+        .await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let second = feed_time(&mut owner, &broker.key, space).await;
+    let request = Spec::request(EffectClass::E1);
+    let sent = post(&mut owner, space, 0, &request, |_| {}).await.unwrap();
+    assert_eq!(sequenced(&sent).1, first);
+    let claim = Spec::claim(
+        request.request,
+        StateChange::ClaimFor(DurationMs::from_secs(5)),
+        Generation(1),
+    );
+    let held = post(&mut owner, space, 0, &claim, |_| {}).await.unwrap();
+    assert_eq!(sequenced(&held).1, first);
+    clock.set(first.saturating_add(DurationMs::from_secs(1)));
+    let done = Spec::claim(request.request, StateChange::Complete, Generation(1));
+    post(&mut owner, space, 0, &done, |_| {}).await.unwrap();
+    owner.close().await;
+    broker.stop().await;
+    assert!(
+        second >= first,
+        "a confirmed head would contradict the space"
+    );
 }

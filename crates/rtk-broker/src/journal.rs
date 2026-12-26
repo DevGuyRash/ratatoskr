@@ -1517,10 +1517,14 @@ pub(crate) struct SpaceState {
 }
 
 impl SpaceState {
+    pub(crate) fn time(&self, now: Timestamp) -> Timestamp {
+        self.last_at.map_or(now, |last| last.max(now))
+    }
+
     /// The time of the next item, sequenced at `now`: a clock that was set back, or another broker's
     /// that runs behind, must not date it before the one it follows.
     pub(crate) fn stamp(&mut self, now: Timestamp) -> Timestamp {
-        let at = self.last_at.map_or(now, |last| last.max(now));
+        let at = self.time(now);
         self.last_at = Some(at);
         at
     }
@@ -1752,6 +1756,21 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                 crate::closure::apply(tx, *space, record).await
             }
             AuthorityEvent::Burn(notice) => {
+                if let Some(proof) = &data.burn_proof
+                    && let Some(bytes) = tx
+                        .get_sequenced(StateTable::Registers, space_state_key())
+                        .await?
+                {
+                    let mut state: SpaceState =
+                        rtk_codec::from_slice(&bytes).map_err(store_invalid)?;
+                    state.stamp(proof.0.statement.time);
+                    tx.put_sequenced(
+                        StateTable::Registers,
+                        space_state_key(),
+                        store_encode(&state)?,
+                    )
+                    .await?;
+                }
                 tx.burn_ciphertext(notice.seq).await?;
                 crate::posts::burned(tx, notice.seq).await?;
                 tx.put(burn_key(notice.seq), store_encode(notice)?).await

@@ -69,6 +69,10 @@ pub(crate) use retention::start as start_retention;
 /// What a space actor is asked to do.
 pub(crate) enum Command {
     RetentionTick,
+    Observe {
+        at: Timestamp,
+        reply: oneshot::Sender<BrokerResult<(Seq, Timestamp)>>,
+    },
     SecretRevocation {
         credential: Box<rtk_proto::Signed<rtk_proto::PrincipalCredential>>,
         event: rtk_proto::AuthorityEvent,
@@ -327,6 +331,26 @@ where
         .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
 }
 
+/// A signed freshness observation is an ordered clock read even on an idle space.
+pub(crate) async fn observe<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    space: SpaceId,
+    at: Timestamp,
+) -> BrokerResult<(Seq, Timestamp)>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let (reply, response) = oneshot::channel();
+    handle(shared, space).submit(
+        Command::Observe { at, reply },
+        DurationMs::from_millis(shared.limits.retry_after_ms),
+    )?;
+    response
+        .await
+        .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
+}
+
 /// The entry of `device` of `principal` in the stored roster of `space` at this broker, if it is listed.
 pub(crate) async fn listed<P, J>(
     shared: &Arc<Shared<P, J>>,
@@ -537,6 +561,7 @@ fn refuse(command: Command, error: BrokerError) {
         Command::Floor { reply, .. } => drop(reply.send(Err(error))),
         Command::Quorum { reply, .. } => drop(reply.send(Err(error))),
         Command::RetentionTick => {}
+        Command::Observe { reply, .. } => drop(reply.send(Err(error))),
         Command::BudgetSettle { reply, .. } => drop(reply.send(Err(error))),
         Command::Deliver { reply, .. } => drop(reply.send(Err(error))),
         Command::MemberTransport { reply, .. } => drop(reply.send(Err(error))),
@@ -1184,7 +1209,21 @@ where
     }
 
     fn now(&self) -> Timestamp {
-        self.shared.now()
+        self.state.time(self.shared.now())
+    }
+
+    async fn observe(&mut self, at: Timestamp) -> BrokerResult<(Seq, Timestamp)> {
+        let lease = self.writable().await?;
+        let mut tx = self.begin(lease).await?;
+        let mut state = self.sync(&mut tx).await?;
+        let at = state.stamp(at);
+        if state != self.state {
+            tx.put(StateTable::Registers, space_state_key(), encode(&state)?)
+                .await?;
+            tx.commit().await?;
+            self.state = state;
+        }
+        Ok((Seq(state.next_seq.0.saturating_sub(1)), at))
     }
 
     fn retry_after(&self) -> DurationMs {
@@ -1346,6 +1385,10 @@ where
             }
         }
         match command {
+            Command::Observe { at, reply } => {
+                let result = self.observe(at).await;
+                let _ = reply.send(self.fenced(result).await);
+            }
             Command::RetentionTick => {
                 let result = self.expire_content(None).await;
                 let result = self.fenced(result).await;
@@ -2215,6 +2258,7 @@ where
                     }
                 }
                 Accepting::Message(header, now) => {
+                    let now = state.time(now);
                     if header.kind == Kind::Request
                         && let Audience::Principals(targets) = &header.audience
                     {
@@ -2314,7 +2358,6 @@ where
         let header = message.header.statement.clone();
         let digest = message.header.digest()?;
         let now = self.now();
-        let mut retention_next = self.retention_deadline(&header, now)?;
         let (epoch, body) = self.read_content(&caller, &message).await?;
         let key = SendKey {
             sender_device: caller.device,
@@ -2342,6 +2385,10 @@ where
             // the guest. The commit pass repeats all checks under the fence.
             return Ok(None);
         };
+        // All checks, leases, wake decisions and the signed annotation use this cut.
+        let before_send = state;
+        let now = state.stamp(now);
+        let mut retention_next = self.retention_deadline(&header, now)?;
         if let Some(limit) = policy_decision.per_minute {
             crate::metadata::debit(&mut txn, caller.principal, now, limit).await?;
         }
@@ -2359,9 +2406,7 @@ where
         if header.policy_generation != self.policy.generation {
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
         }
-        // After dedup and before any effects. A retry keeps its original stamp.
-        let before_send = state;
-        let accepted_at = state.stamp(now);
+        let accepted_at = now;
         if let Some(deadline) = header.retention_class.attachment_deadline() {
             let envelope =
                 retention::retention_envelope(&header, self.retention_policy, state.pending_floor)?;
@@ -2391,12 +2436,7 @@ where
         {
             return Err(BrokerError::refused(Outcome::HeaderMismatch));
         }
-        if closing
-            && !self.policy.may_close(
-                caller.principal,
-                state.last_at.map_or(now, |last| last.max(now)),
-            )
-        {
+        if closing && !self.policy.may_close(caller.principal, now) {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
         if let Some(StateChange::RaiseRetentionFloor(_)) = header.claimed_state_change {
@@ -2407,17 +2447,11 @@ where
             {
                 return Err(BrokerError::refused(Outcome::HeaderMismatch));
             }
-            if !holds(
-                &self.rights_at(
-                    caller.principal,
-                    state.last_at.map_or(now, |last| last.max(now)),
-                ),
-                rights::ADMIN,
-            ) {
+            if !holds(&self.rights_at(caller.principal, now), rights::ADMIN) {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
         }
-        let role_rights = self.rights_of(caller.principal);
+        let role_rights = self.rights_at(caller.principal, now);
         let registry = &shared.registry;
         if let Some(guest) = self.guest(caller.principal) {
             // A guest's `send` is for the threads its link names (§13.5).
@@ -2787,7 +2821,7 @@ where
         let mut tx = self.begin(lease).await?;
         let mut state = self.sync(&mut tx).await?;
         self.member(&caller)?;
-        let role_rights = self.rights_of(caller.principal);
+        let role_rights = self.rights_at(caller.principal, now);
         authorize(
             &shared.registry,
             caller.principal,
@@ -3213,7 +3247,7 @@ where
     }
 
     fn authorize_claim(&self, principal: PrincipalId, now: Timestamp) -> BrokerResult<()> {
-        let granted = self.rights_of(principal);
+        let granted = self.rights_at(principal, now);
         let result = authorize(
             &self.shared.registry,
             principal,
@@ -4070,6 +4104,7 @@ where
         let (mut txn, state, prior, enrollment) = self
             .begin_acceptance(lease, &caller, dedup, Accepting::Membership(&commit))
             .await?;
+        let now = state.time(now);
         if let Some(prior) = prior {
             drop(txn);
             if prior.header_digest != digest {
@@ -4096,7 +4131,7 @@ where
         if header.policy_generation != self.policy.generation {
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
         }
-        let role_rights = self.rights_of(caller.principal);
+        let role_rights = self.rights_at(caller.principal, now);
         let registry = &shared.registry;
         let mut added = BTreeSet::new();
         // Whether the commit takes `invite`: all but a readmission by a stand-in do.
@@ -5017,16 +5052,15 @@ where
         let current = self.policy.clone();
         let policy = change.policy;
         policy.validate(self.space)?;
-        let at = self.state.last_at.map_or(now, |last| last.max(now));
         policy.check_change(
             &current,
             caller.principal,
             floor_update.as_ref().map(|(action, _)| action),
-            at,
+            now,
         )?;
         // Retention comes with every published policy; only an administrator's sets it.
         let retention =
-            retention.filter(|_| holds(&current.rights_at(caller.principal, at), rights::ADMIN));
+            retention.filter(|_| holds(&current.rights_at(caller.principal, now), rights::ADMIN));
         if policy.card.is_some()
             && (current.visibility != policy.visibility || policy.card != current.card)
         {
@@ -5288,7 +5322,6 @@ where
         let lease = self.writable().await?;
         let shared = self.shared.clone();
         let now = self.now();
-        let now = self.state.last_at.map_or(now, |last| last.max(now));
         request.verify(&caller.key)?;
         let target = request.statement.target;
         if request.statement.requester != caller.device || target.space != self.space {
@@ -5422,6 +5455,9 @@ where
                 move |tx| inputs.validate(tx),
             )
             .await?;
+        if matches!(&outcome, rtk_store::AppendOutcome::Committed(_)) {
+            self.state.stamp(now);
+        }
         // Decided: no queued frame of the item is sent from now on.
         self.burns.burn(seq);
         self.publish_notices().await?;
@@ -6288,7 +6324,7 @@ where
                 if resolution.statement.reconciler != caller.device {
                     return Err(BrokerError::refused(Outcome::PolicyDenied));
                 }
-                let role_rights = self.rights_of(caller.principal);
+                let role_rights = self.rights_at(caller.principal, now);
                 authorize(
                     &shared.registry,
                     caller.principal,

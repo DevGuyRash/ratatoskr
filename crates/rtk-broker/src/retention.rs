@@ -386,7 +386,6 @@ where
         }
         let shared = self.shared.clone();
         let now = self.now();
-        let now = self.state.last_at.map_or(now, |last| last.max(now));
         let full_scan = targets.is_none();
         if full_scan && self.retention_next.is_none_or(|at| at > now) {
             return Ok(hidden);
@@ -590,6 +589,7 @@ where
                         move |tx| inputs.validate(tx),
                     )
                     .await?;
+                self.state.stamp(now);
                 self.burns.burn(item.seq);
             }
         }
