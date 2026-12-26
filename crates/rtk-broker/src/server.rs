@@ -49,6 +49,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::context::Shared;
 use crate::error::{BrokerError, BrokerResult};
@@ -2079,8 +2080,7 @@ where
     let mut lanes = Lanes::default();
     // Keep a partially consumed page across socket and request wins, even
     // when delivery is waiting for a space actor.
-    let delivery = next_page(&shared, session);
-    tokio::pin!(delivery);
+    let mut delivery = next_page(&shared, session);
     loop {
         if session.ended(shared.now()).is_some() {
             return Ok(());
@@ -2099,11 +2099,12 @@ where
                 }
             }
             page = &mut delivery => {
+                let page = page.map_err(|_| BrokerError::Failed("a delivery's task"))?;
                 let Some(frames) = page? else { return Ok(()) };
                 for frame in frames {
                     ws_send(ws, &frame, write_timeout).await?;
                 }
-                delivery.set(next_page(&shared, session));
+                delivery = next_page(&shared, session);
             }
             Some(probe) = probe_rx.recv() => {
                 ping(ws, &mut probes, probe, write_timeout).await?;
@@ -2121,11 +2122,22 @@ where
     }
 }
 
-/// Only the connection ending cancels a delivery in progress.
-async fn next_page<P, J>(
-    shared: &Arc<Shared<P, J>>,
-    session: &Session,
-) -> BrokerResult<Option<Vec<Frame>>>
+type Page = BrokerResult<Option<Vec<Frame>>>;
+
+/// Only the connection ending cancels a delivery in progress. It goes on in a task of its own while
+/// the connection reads, writes or answers a request: it can hold the store's only writer, which the
+/// request may be waiting for.
+fn next_page<P, J>(shared: &Arc<Shared<P, J>>, session: &Arc<Session>) -> AbortOnDropHandle<Page>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let (owner, session) = (shared.clone(), session.clone());
+    let page = async move { wait_for_page(&owner, &session).await };
+    AbortOnDropHandle::new(shared.tracker.spawn(page))
+}
+
+async fn wait_for_page<P, J>(shared: &Arc<Shared<P, J>>, session: &Session) -> Page
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
