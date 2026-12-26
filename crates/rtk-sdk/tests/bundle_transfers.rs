@@ -217,3 +217,84 @@ async fn withdrawal_during_staging_invalidates_the_whole_handoff() {
     );
     assert!(endpoint.withdraw_text(first).await.unwrap());
 }
+
+use common as sdk;
+#[path = "common/large_cards.rs"]
+mod large_cards;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explicit_welcome_transfers_stored_cards_only_in_the_private_binding() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 6670, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 6671, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    let sender = &alice.endpoint;
+    let space = sender
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let mut members = Vec::new();
+    for seed in 6672..6676 {
+        let member = Member::enroll(&pki, seed, PrincipalKind::Human).await;
+        introduce(&alice, &member).await;
+        let peer = BrokerClient::start(member.endpoint.clone(), broker.connector());
+        peer.connected(WAIT).await.unwrap();
+        common::join(&pki, &alice, &a, &member, space).await;
+        peer.close().await;
+        members.push(member);
+    }
+    large_cards::grow(&pki, sender, &members).await;
+    let invitation = sender.invite(space, bob.principal).await.unwrap();
+    let offer = match bob.endpoint.consider_invitation(invitation).await.unwrap() {
+        JoinDecision::Offer(offer) => *offer,
+        JoinDecision::Held { .. } => common::accept_from_airlock(&bob, space).await,
+        JoinDecision::Declined => panic!("group admission allowed"),
+    };
+    sender
+        .prepare_introductions(&a, None, space, bob.principal)
+        .await
+        .unwrap();
+    let pending = sender.admit(offer).await.unwrap();
+    a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let welcome = sender.welcome(pending).await.unwrap();
+    assert!(welcome.stored.is_some());
+    a.close().await;
+    assert_eq!(
+        sender
+            .export_welcome_bundle(welcome.clone(), bob.device)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    let (file, binding) = sender
+        .export_portable_welcome_bundle(welcome, bob.device)
+        .await
+        .unwrap();
+    assert!(binding.stored.is_none());
+    assert_eq!(binding.introductions.len(), 5);
+    let bundle = UnverifiedBundle::decode(&file)
+        .unwrap()
+        .verify(&sender.device_key())
+        .unwrap();
+    assert!(
+        matches!(bundle.items(), [BundleItem::Welcome { space: id, invitee, mls }]
+        if *id == space && *invitee == bob.device && *mls == binding.welcome)
+    );
+    let report = bob
+        .endpoint
+        .import_bundle_with_welcomes(file, vec![binding])
+        .await
+        .unwrap();
+    assert_eq!(report.items[0].outcome, None);
+    let joined = bob.endpoint.space_info(space).await.unwrap();
+    assert_eq!(joined.members.len(), 6);
+    assert!(
+        members
+            .iter()
+            .all(|member| joined.members.contains(&member.principal))
+    );
+}
