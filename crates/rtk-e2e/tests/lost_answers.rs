@@ -410,7 +410,9 @@ async fn a_commit_stored_while_the_server_stops_is_made_once() {
     let _alone = ONE_AT_A_TIME.lock().await;
     let mut world = World::new(Env::new(Backend::Sqlite).await.unwrap()).await;
     let epoch = world.alice_epoch().await;
-    let (id, ()) = world.stopped_in_the_gap(0, async |world| (remove_carol(world).await, ())).await;
+    let (id, ()) = world
+        .stopped_in_the_gap(0, async |world| (remove_carol(world).await, ()))
+        .await;
     is_made_once(world, id, epoch).await;
 }
 
