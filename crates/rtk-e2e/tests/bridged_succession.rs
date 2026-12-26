@@ -1,6 +1,8 @@
 //! Dedicated pair service loss with the shipped broker and operator, real MLS
 //! endpoints and the local Slack stand-in (PRD §§6.11, 17.6, 18.4, 19).
 #![cfg(target_os = "linux")]
+#[path = "../../rtkd-core/tests/support/ops_l_api.rs"]
+mod api;
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
 #[path = "../../rtk-bridges/tests/support/deployment.rs"]
@@ -18,9 +20,9 @@ mod world;
 use common::{Backend, Env, Stores};
 use data_encoding::{BASE64, HEXLOWER};
 use rtk_bridges::{Platform, inbound::Inbound, outbound::operation_descriptors, principal};
-use rtk_broker::succession::{Offer, PairBallot};
+use rtk_broker::succession::Offer;
 use rtk_proto::{BrokerId, CeremonyChannel, CeremonyDecision, Signed};
-use rtk_sdk::{BrokerClient, Endpoint, SdkError, pair_service::PairService};
+use rtk_sdk::{BrokerClient, Endpoint, pair_service::PairService};
 use rtk_types::{HasOutcome, MessageRef, Outcome, SpaceId};
 use serde_json::{Value, json};
 use std::{fs, net::SocketAddr, path::Path, sync::Arc};
@@ -102,12 +104,63 @@ async fn link(s: &Scenario) {
     assert_eq!(denied, None);
 }
 
-async fn ballot(person: &Endpoint, space: SpaceId, error: SdkError) -> PairBallot {
-    let SdkError::CeremonyRequired(id) = error else {
-        panic!("expected a separated decision: {error}")
+// Use the production dispatcher with the same open endpoint as the Slack
+// fixture. Close the API between commands. No test handler casts a ballot.
+async fn command(s: &Scenario, member: &sdk::Member, args: &[&str]) -> Value {
+    let (path, home) = if member.principal == s.member.principal {
+        (s._dir.path(), s.m.clone())
+    } else {
+        (member.dir.path(), s.client_of(member).clone())
     };
-    let rendered = person.proposal(id).await.unwrap();
-    let confirmation = person
+    let pki = &s.world.pki;
+    let runtime = rtkd_core::endpoint::EndpointRuntime::from_endpoint(
+        member.endpoint.clone(),
+        pki.release.clone(),
+        pki.root.verifying_key(),
+        path.to_path_buf(),
+        Some(home),
+    )
+    .await
+    .unwrap();
+    let api = api::Api::start(path, Arc::new(runtime)).await;
+    let token = api.context().tokens.mint(&mut rand_core::OsRng).unwrap();
+    let output = std::process::Command::new(support::binary("rtk-cli", "rtk").await)
+        .current_dir(path)
+        .env_clear()
+        .env("RTK_API_SOCKET", path.join("api.sock"))
+        .env("RTK_API_TOKEN", token.authorization_header().as_str())
+        .arg("--json")
+        .args(args)
+        .output()
+        .unwrap();
+    api.close().await;
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    response["reply"].clone()
+}
+
+async fn ballot(s: &Scenario, person: &sdk::Member, space: SpaceId, report: &str) -> Value {
+    let space = space.to_string();
+    let review = command(
+        s,
+        person,
+        &["space", "successors", &space, "--offer", report],
+    )
+    .await;
+    assert_eq!(
+        review["result"]["successors"][0]["ready_for_approval"], true,
+        "{review}"
+    );
+    let asked = command(
+        s,
+        person,
+        &["space", "approve-successor", &space, "--offer", report],
+    )
+    .await;
+    assert_eq!(asked["outcome"], "ceremony-required", "{asked}");
+    let id = asked["proposal_id"].as_str().unwrap().parse().unwrap();
+    let rendered = person.endpoint.proposal(id).await.unwrap();
+    let yes = person
+        .endpoint
         .confirm_proposal(
             rendered.proposal,
             CeremonyDecision::Confirm,
@@ -115,8 +168,48 @@ async fn ballot(person: &Endpoint, space: SpaceId, error: SdkError) -> PairBallo
         )
         .await
         .unwrap();
-    person.confirm_succession(id, confirmation).await.unwrap();
-    person.pair_ballot(space).await.unwrap().unwrap()
+    let confirmation = serde_json::to_string(&rtk_api::dto::ConfirmRequest {
+        proposal: id,
+        confirmation: Some(rtk_api::dto::Rce::new(&yes).unwrap()),
+        secret_grants: vec![],
+    })
+    .unwrap();
+    let result = command(s, person, &["confirm", "--args", &confirmation]).await;
+    assert_eq!(result["status"], "completed", "{result}");
+    let answer = command(s, person, &["space", "successors", &space]).await;
+    assert!(answer["result"]["vote"].is_string(), "{answer}");
+    answer["result"].clone()
+}
+
+async fn provision(
+    path: &Path,
+    pin: &PairService,
+    home: &rtk_sdk::provision::RemoteBrokerProvision,
+) {
+    fs::write(
+        path.join("remote-broker.rce"),
+        rtk_codec::to_vec(home).unwrap(),
+    )
+    .unwrap();
+    let from = path.join("pin.json");
+    fs::write(&from, json!({"digest":null,"value":pin}).to_string()).unwrap();
+    let output = std::process::Command::new(support::binary("rtk-cli", "rtk").await)
+        .env_clear()
+        .arg("--json")
+        .arg("--state-dir")
+        .arg(path)
+        .args(["operator", "write", "pair-service", "--from"])
+        .arg(from)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let value: PairService =
+        rtk_codec::from_slice(&fs::read(path.join("pair-service.rce")).unwrap()).unwrap();
+    assert_eq!(value, *pin);
 }
 
 async fn say(s: &Scenario, space: SpaceId, client: &BrokerClient, text: &str) -> MessageRef {
@@ -241,11 +334,30 @@ async fn journey(env: Env, linked: bool) {
         successors: [successor].into(),
         enrollment: linked.then(|| (p.device(), p.device_key())),
     };
-    for endpoint in [b, q].into_iter().chain(linked.then_some(p)) {
-        endpoint
-            .provision_pair(home.clone(), pin.clone())
-            .await
-            .unwrap();
+    fs::write(
+        s._dir.path().join("bridge-role/carrier"),
+        s.carrier.to_string(),
+    )
+    .unwrap();
+    for member in [&s.member, &s.bob]
+        .into_iter()
+        .chain(linked.then_some(&s.carol))
+    {
+        let path = if member.principal == s.member.principal {
+            s._dir.path()
+        } else {
+            member.dir.path()
+        };
+        provision(path, &pin, &home).await;
+        let _runtime = rtkd_core::endpoint::EndpointRuntime::from_endpoint(
+            member.endpoint.clone(),
+            s.world.pki.release.clone(),
+            s.world.pki.root.verifying_key(),
+            path.to_owned(),
+            None,
+        )
+        .await
+        .unwrap();
     }
     let open = s.bridge.start_talking(
         &via,
@@ -361,7 +473,13 @@ async fn journey(env: Env, linked: bool) {
             .unwrap(),
     )
     .unwrap();
-    let decision = q.inspect_succession(offer.clone()).await.unwrap();
+    let operator_path = env.path("inspection.json");
+    fs::write(&operator_path, result.to_string()).unwrap();
+    let inspection = operator_path.to_str().unwrap();
+    let id_text = space.to_string();
+    let check = ["space", "successors", &id_text, "--offer", inspection];
+    let inspected = command(&s, &s.bob, &check).await;
+    assert_eq!(inspected["status"], "completed", "{inspected}");
     assert_eq!(
         q.approve_succession(offer.statement.proposal.clone(), None)
             .await
@@ -370,70 +488,57 @@ async fn journey(env: Env, linked: bool) {
         Outcome::DependencyMissing
     );
     s.base.reopen_parties().await;
-    let (b, q, p) = (&s.member.endpoint, &s.bob.endpoint, &s.carol.endpoint);
-    s.store
-        .continuing_pair(b, &s.m, space, s.carrier)
-        .await
-        .unwrap();
-    let proof = b.attest_pair(offer.clone()).await.unwrap();
-    assert_eq!(proof.statement.statement, decision);
-    assert!(
-        b.approve_succession(offer.statement.proposal.clone(), None)
-            .await
-            .is_err()
-    );
-    assert!(b.succession_vote(space).await.unwrap().is_none());
-    assert_eq!(
-        q.review_pair(proof.clone()).await.unwrap(),
-        Some(offer.clone())
-    );
-    let mut ballots = vec![
-        ballot(
-            q,
-            space,
-            q.approve_succession(offer.statement.proposal.clone(), None)
-                .await
-                .unwrap_err(),
-        )
-        .await,
-    ];
+    let checked = command(&s, &s.member, &check).await;
+    assert!(checked["result"]["vote"].is_null(), "{checked}");
+    assert!(checked["result"]["offer"].is_string(), "{checked}");
+    let report = env.path("continuity.json");
+    fs::write(&report, checked["result"].to_string()).unwrap();
+    let file = report.to_str().unwrap();
+    let refused = command(
+        &s,
+        &s.member,
+        &["space", "approve-successor", &id_text, "--offer", file],
+    )
+    .await;
+    assert_eq!(refused["outcome"], "policy-denied", "{refused}");
+    s.base.reopen_parties().await;
+    let mut ballots = vec![ballot(&s, &s.bob, space, file).await];
     if linked {
+        let q = &s.bob.endpoint;
+        let held = q.succession_vote(space).await.unwrap().unwrap();
         assert!(
-            b.check_succession_votes(
-                offer.statement.proposal.clone(),
-                vec![ballots[0].vote.clone()]
-            )
-            .await
-            .is_err()
+            s.member
+                .endpoint
+                .check_succession_votes(offer.statement.proposal.clone(), vec![held])
+                .await
+                .is_err()
         );
-        assert!(p.review_pair(proof.clone()).await.unwrap().is_none());
-        ballots.push(
-            ballot(
-                p,
-                space,
-                p.approve_represented(proof, None).await.unwrap_err(),
-            )
-            .await,
-        );
+        s.base.reopen_parties().await;
+        ballots.push(ballot(&s, &s.carol, space, file).await);
+        let p = &s.carol.endpoint;
         assert!(!p.spaces().await.unwrap().contains(&space));
         assert!(!p.succession_routes().await.unwrap().contains(&space));
     }
     s.base.reopen_parties().await;
-    let (b, q, p) = (&s.member.endpoint, &s.bob.endpoint, &s.carol.endpoint);
-    assert!(q.pair_ballot(space).await.unwrap().is_some());
-    assert_eq!(p.pair_ballot(space).await.unwrap().is_some(), linked);
-    let votes = ballots.iter().map(|v| v.vote.clone()).collect::<Vec<_>>();
-    b.follow_succession(offer, votes).await.unwrap();
+    assert!(s.bob.endpoint.pair_ballot(space).await.unwrap().is_some());
+    assert_eq!(
+        s.carol.endpoint.pair_ballot(space).await.unwrap().is_some(),
+        linked
+    );
     let mut args = Vec::new();
     for (index, vote) in ballots.iter().enumerate() {
         let file = env.path(&format!("vote-{index}.json"));
-        fs::write(
-            &file,
-            json!({"vote":BASE64.encode(&rtk_codec::to_vec(vote).unwrap())}).to_string(),
-        )
-        .unwrap();
+        fs::write(&file, vote.to_string()).unwrap();
         args.extend(["--vote".to_string(), file.to_str().unwrap().to_owned()]);
     }
+    let mut follow = check.to_vec();
+    follow.push("--follow");
+    follow.extend(args.iter().map(String::as_str));
+    let followed = command(&s, &s.member, &follow).await;
+    assert_eq!(
+        followed["result"]["successors"][0]["can_take_over"], true,
+        "{followed}"
+    );
     let installed = operator(
         &replacement,
         &args.iter().map(String::as_str).collect::<Vec<_>>(),
