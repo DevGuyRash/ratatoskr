@@ -1611,6 +1611,16 @@ async fn quorums(env: Env) {
     // Registering another watch reclaimed the old slots while the watcher was away.
     assert_eq!(state(&mut second, &claimed).await.unwrap(), met);
     assert_eq!(state(&mut second, &unclaimed).await.unwrap(), unmet);
+    // An independent member has no access to the first member's local watch IDs.
+    let reused = QuorumWatch {
+        deadline: after.deadline,
+        ..more(3)
+    };
+    assert_eq!(
+        state(&mut owner, &reused).await.unwrap().decision,
+        QuorumDecision::Pending
+    );
+    assert_eq!(state(&mut second, &claimed).await.unwrap(), met);
     let another = QuorumWatch {
         deadline: after.deadline,
         ..watch(19, QuorumTarget::Message(message), 1)
@@ -3087,6 +3097,8 @@ async fn reconcile_evidence(env: Env) {
         ReconciliationRecord {
             resolution: Resolution::ConfirmedDone,
             ceremony: Some(Box::new(ReconciliationCeremony {
+                // The declaration is opaque at this tier. SDK tests verify its signer.
+                posture: Some(vec![1].into()),
                 created_at: time,
                 expiry: proposal.expiry,
                 confirmation,
@@ -3109,6 +3121,12 @@ async fn reconcile_evidence(env: Env) {
         Outcome::PolicyInputStale
     );
     let confirmed = confirm(Some(Resolution::Abandoned));
+    let mut missing = confirmed.clone();
+    missing.ceremony.as_mut().unwrap().posture = None;
+    assert_eq!(
+        submit(&mut owner, missing).await.unwrap_err(),
+        Outcome::PolicyDenied
+    );
     let mut changed = confirmed.clone();
     changed.resolution = Resolution::Abandoned;
     assert_eq!(

@@ -1952,6 +1952,21 @@ impl EffectRunner {
                     ctx.tx.delete(GAP_NOTE, proposal.as_bytes())?;
                     return Ok(Err(SdkError::Outcome(Outcome::PolicyInputStale)));
                 }
+                // Capture the declaration in the transaction that checked the ceremony.
+                // Its signature and lifetime must also verify at the confirmation time.
+                let posture = crate::posture::signed(
+                    ctx.tx,
+                    &ctx.inner.trust,
+                    confirmation.statement.device,
+                    ctx.now,
+                )?
+                .ok_or(Outcome::SeparationRequired)?;
+                check_confirmation_posture(
+                    ctx,
+                    pending.principal,
+                    &confirmation.statement,
+                    &posture,
+                )?;
                 let note = ctx.tx.get_secret(GAP_NOTE, proposal.as_bytes())?;
                 let note = note.map_or_else(String::new, |note| {
                     String::from_utf8_lossy(&note).into_owned()
@@ -1959,6 +1974,7 @@ impl EffectRunner {
                 Ok(Ok((
                     note,
                     Box::new(rtk_proto::ReconciliationCeremony {
+                        posture: Some(rtk_codec::to_vec(&posture)?.into()),
                         previous: decided.previous,
                         created_at: pending.created_at,
                         expiry: pending.expiry,
@@ -2369,6 +2385,21 @@ pub(crate) fn record_reconciliation(ctx: &Ctx<'_>, space: SpaceId, body: &[u8]) 
     apply_reconciliation(ctx, space, &record)
 }
 
+fn check_confirmation_posture(
+    ctx: &Ctx<'_>,
+    principal: rtk_types::PrincipalId,
+    confirmation: &rtk_proto::CeremonyConfirmation,
+    signed: &Signed<crate::MemberPosture>,
+) -> Result<()> {
+    let posture = crate::posture::presented(
+        ctx,
+        signed,
+        (principal, confirmation.device),
+        confirmation.confirmed_at,
+    )?;
+    crate::ceremony::check_separation(ctx, &posture)
+}
+
 /// Called only with a broker receipt or from authenticated journal replay.
 pub(crate) fn apply_reconciliation(
     ctx: &Ctx<'_>,
@@ -2396,18 +2427,16 @@ pub(crate) fn apply_reconciliation(
         decision
             .verify_ceremony(space, &key)
             .map_err(|_| SdkError::Outcome(Outcome::PolicyDenied))?;
-        crate::ceremony::separated_device_at(
-            ctx,
-            principal,
-            device,
-            proof.confirmation.statement.confirmed_at,
-        )
-        .map_err(|error| match error {
-            SdkError::Outcome(Outcome::SeparationRequired) => {
-                SdkError::Outcome(Outcome::PolicyDenied)
-            }
-            other => other,
-        })?;
+        let bytes = proof.posture.as_deref().ok_or(Outcome::PolicyDenied)?;
+        let posture =
+            rtk_codec::from_slice(bytes).map_err(|_| SdkError::Outcome(Outcome::PolicyDenied))?;
+        check_confirmation_posture(ctx, principal, &proof.confirmation.statement, &posture)
+            .map_err(|error| match error {
+                SdkError::Outcome(Outcome::SeparationRequired) => {
+                    SdkError::Outcome(Outcome::PolicyDenied)
+                }
+                other => other,
+            })?;
     }
     let mut storage = log_key(space, record.statement.request_id);
     storage.extend_from_slice(record.statement.attempt_id.as_bytes());

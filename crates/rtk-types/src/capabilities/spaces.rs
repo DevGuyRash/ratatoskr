@@ -15,13 +15,20 @@ pub const SPACE_BRIDGED_PAIR: &str = "space.bridged-pair";
 
 /// The shared control semantics of every SDK space, including note-to-self (§23.4).
 /// Additions and semantic changes require a fresh identifier and control inventory.
-pub const SPACE_CONTROLS: &str = "space.controls/1";
+pub const SPACE_CONTROLS: &str = "space.controls/2";
 
 pub(super) const ENTRIES: &[CapabilityDef] = &[
     CapabilityDef {
-        id: SPACE_CONTROLS,
+        id: "space.controls/1",
         kind: SpaceRequired,
         semantics: "Members agree on the first shared space and device control vocabulary and its application rules, with call controls conditional on call.sframe (§23.4).",
+        bounds: &[],
+        withdrawn: true,
+    },
+    CapabilityDef {
+        id: SPACE_CONTROLS,
+        kind: SpaceRequired,
+        semantics: "Shared space controls include the signed deployment declaration for replay of human reconciliation decisions, with call controls conditional on call.sframe (§23.4).",
         bounds: &[],
         withdrawn: false,
     },

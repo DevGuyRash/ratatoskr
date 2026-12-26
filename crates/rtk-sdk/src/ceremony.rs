@@ -1093,26 +1093,24 @@ pub(crate) fn separated_device(
     principal: PrincipalId,
     device: DeviceId,
 ) -> Result<()> {
-    separated_device_at(ctx, principal, device, ctx.now)
+    let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, device, ctx.now)?
+        .filter(|p| p.principal == principal)
+        .ok_or(Outcome::SeparationRequired)?;
+    check_separation(ctx, &posture)
 }
 
-/// A decision replayed after the posture expired was made at the confirmation time.
-pub(crate) fn separated_device_at(
-    ctx: &Ctx<'_>,
-    principal: PrincipalId,
-    device: DeviceId,
-    at: Timestamp,
-) -> Result<()> {
+/// Apply the same separation and custody rules to a verified declaration,
+/// whether it came from the local store or accompanied a recorded decision.
+pub(crate) fn check_separation(ctx: &Ctx<'_>, posture: &crate::MemberPosture) -> Result<()> {
+    let principal = posture.principal;
+    let device = posture.device;
     let refused = || SdkError::Outcome(Outcome::SeparationRequired);
-    let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, device, at)?
-        .filter(|p| p.principal == principal)
-        .ok_or_else(refused)?;
     if posture.declaration.controller_separation == rtk_types::ControllerSeparation::Cc3 {
         return Err(refused());
     }
     if posture.issued.is_some() {
         let facts = crate::facts::load(ctx.tx, principal)?.ok_or_else(refused)?;
-        let set = crate::declaration::set_of(ctx.tx, &facts, &posture)?.ok_or_else(refused)?;
+        let set = crate::declaration::set_of(ctx.tx, &facts, posture)?.ok_or_else(refused)?;
         let (records, active) = crate::identity_journal::custody(ctx, principal)?;
         if !records.decides(device, &set, &active) {
             return Err(refused());
