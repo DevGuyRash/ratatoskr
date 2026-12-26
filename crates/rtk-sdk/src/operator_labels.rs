@@ -476,34 +476,14 @@ pub(crate) fn storage_facts(ctx: &crate::endpoint::Ctx<'_>, space: SpaceId) -> R
                 )
             })
         };
-        let encryption = statement
-            .map(|(method, _)| method.trim())
-            .filter(|v| {
-                !matches!(
-                    *v,
-                    "" | "not declared by the operator" | "operating system storage"
-                )
-            })
-            .filter(|v| !v.chars().any(char::is_control))
-            .unwrap_or("unknown");
-        let backup = match statement.and_then(|(_, retention)| retention) {
-            Some(ms) if ms.is_multiple_of(86_400_000) => format!(
-                "broker backups may retain ciphertext for up to {} days after deletion",
-                ms / 86_400_000
-            ),
-            Some(ms) => format!(
-                "broker backups may retain ciphertext for up to {ms} milliseconds after deletion"
-            ),
-            None => "backup retention after deletion: unknown".into(),
-        };
+        let (method, retention) = statement.unwrap_or_default();
+        let storage = rtk_kt::StorageDeclaration::new(method, retention);
         let source = if statement.is_some() {
             "last known signed declaration, advisory"
         } else {
             "no unambiguous declaration held"
         };
-        facts.push(format!(
-            "{role} ({source}) — metadata encryption at rest: {encryption}. {backup}."
-        ));
+        facts.push(format!("{role} ({source}) — {storage}"));
     }
     Ok(facts)
 }

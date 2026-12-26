@@ -55,6 +55,76 @@ pub struct OperatorStatement {
     pub transparency_report_cadence: String,
     pub gateway_configs: Vec<GatewayKeyConfig>,
 }
+/// The storage part of an operator statement (§3.8, §19). The layer is explicit so arbitrary
+/// prose, including legacy descriptions, never silently becomes an affirmative claim.
+pub struct StorageDeclaration<'a> {
+    method: &'a str,
+    retention_ms: Option<u64>,
+}
+
+impl<'a> StorageDeclaration<'a> {
+    pub fn new(method: &'a str, retention_ms: Option<u64>) -> Self {
+        let method = if method.len() > 512 || method.chars().any(char::is_control) {
+            "unknown"
+        } else {
+            match method.trim() {
+                "" | "not declared by the operator" | "operating system storage" => "unknown",
+                value => value,
+            }
+        };
+        Self {
+            method,
+            retention_ms,
+        }
+    }
+
+    /// Qualification of the declaration alone. No attestation of disks or journal independence.
+    pub fn qualified(&self) -> bool {
+        let Some(("volume" | "storage-layer", name)) = self.method.split_once(':') else {
+            return false;
+        };
+        self.retention_ms.is_some()
+            && !matches!(
+                name.trim().to_ascii_lowercase().as_str(),
+                "" | "none"
+                    | "unknown"
+                    | "unspecified"
+                    | "unencrypted"
+                    | "no"
+                    | "off"
+                    | "not declared by the operator"
+                    | "operating system storage"
+            )
+    }
+}
+
+impl std::fmt::Display for StorageDeclaration<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let status = if self.qualified() {
+            "declared"
+        } else {
+            "unqualified"
+        };
+        write!(
+            f,
+            "§19 storage: {status}. metadata encryption at rest: {}. ",
+            self.method
+        )?;
+        match self.retention_ms {
+            Some(ms) if ms.is_multiple_of(86_400_000) => write!(
+                f,
+                "broker backups may retain ciphertext for up to {} days after deletion.",
+                ms / 86_400_000
+            ),
+            Some(ms) => write!(
+                f,
+                "broker backups may retain ciphertext for up to {ms} milliseconds after deletion."
+            ),
+            None => f.write_str("backup retention after deletion: unknown."),
+        }
+    }
+}
+
 pub type SignedOperatorStatement = Signed<OperatorStatement>;
 impl Statement for OperatorStatement {
     fn statement_class(&self) -> StatementClass {
@@ -62,6 +132,10 @@ impl Statement for OperatorStatement {
     }
 }
 impl OperatorStatement {
+    pub fn storage(&self) -> StorageDeclaration<'_> {
+        StorageDeclaration::new(&self.at_rest_encryption, self.backup_retention_ms)
+    }
+
     pub fn digest(&self) -> Result<[u8; 32], KtError> {
         Ok(rtk_crypto::sha256(&rtk_crypto::signed_bytes(
             OPERATOR_STATEMENT,

@@ -55,7 +55,7 @@ pub use monitor::{
 };
 pub use operator::{
     GatewayKeyConfig, GatewayKeyConfigCache, OperatorRole, OperatorStatement,
-    SignedOperatorStatement, sign_operator_statement, validate_gateway_configs,
+    SignedOperatorStatement, StorageDeclaration, sign_operator_statement, validate_gateway_configs,
     verify_operator_statement,
 };
 pub use policy::{

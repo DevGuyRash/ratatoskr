@@ -175,7 +175,7 @@ pub struct InitArgs {
     /// credential. This can't be changed later.
     #[arg(long, value_name = "FILE")]
     journals: Option<PathBuf>,
-    /// What encrypts stored metadata? Name the volume or storage encryption, or say "none".
+    /// What encrypts stored metadata? Use "volume: METHOD", "storage-layer: METHOD" or "none".
     /// Leave out if unknown.
     #[arg(long, value_name = "METHOD")]
     at_rest_encryption: Option<String>,
@@ -334,7 +334,7 @@ async fn init(setup: Setup) -> Result<()> {
     println!(
         "The server for {domain} is set up in {dir}.\n\
          \n  Organization  {org}\n  Broker        {address}\n  Certificate   {certificate}\n  Journals      {journals}\n  Connection    {connection}\n  Fingerprint   {fingerprint}\n\
-         \nNot done: nothing runs yet, nobody is invited, and no independent witness watches the transparency log, so spaces here are sealed and never host-confidential. Check [operator] in {config}. What encrypts stored metadata (at_rest_encryption)? How many days can deleted messages stay in backups (backup_retention_days)? Members see unknown for anything you leave undeclared.\n\
+         \nNot done: nothing runs yet, nobody is invited, and no independent witness watches the transparency log, so spaces here are sealed and never host-confidential. Check [operator] in {config}. What encrypts stored metadata (at_rest_encryption)? How many days can deleted messages stay in backups (backup_retention_days)? Use 'volume: METHOD' or 'storage-layer: METHOD' and a day limit, or members see §19 storage as unqualified.\n\
          \nNext:\n\
          1. Start it: rtkd server run --dir {dir}\n\
          2. Give people {connection}. It is public. Tell them the fingerprint over another channel, such as a call: whoever replaces the file decides whom they trust.\n\

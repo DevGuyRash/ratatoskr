@@ -251,6 +251,10 @@ async fn launch_with(
     let held = hold(directory).await?;
     config.check_primary_layout().await?;
     let copied = standing(config, restored)?;
+    let statement = operator_statement(&config.operator);
+    if !statement.storage().qualified() {
+        tracing::warn!(target: "rtk_service", "§19 storage: unqualified. Declare volume or storage-layer encryption and a backup retention bound.");
+    }
     let mut launched = launch_stores(config, copied.is_some(), enrollment, metadata).await?;
     if copied.is_some() && launched.mode() == ServingMode::Serving {
         // Nothing is missing from it, so it is the server.
