@@ -289,7 +289,9 @@ fn send_in(
         if crate::transparent::travels(&record, &kind)? {
             return Err(Outcome::PolicyDenied.into());
         }
-        if let Err(error) = crate::attachment::check_deadline(&record, &envelope, at, ctx.now) {
+        if let Err(error) =
+            crate::attachment::check_deadline(&record, envelope.retention, at, ctx.now)
+        {
             let outcome = rtk_types::HasOutcome::outcome(&error);
             if !conflicts.contains(&outcome) {
                 conflicts.push(outcome);

@@ -172,7 +172,7 @@ fn cache_key(message: MessageRef, attachment: usize) -> Result<Vec<u8>> {
 
 pub(crate) fn check_deadline(
     record: &crate::space::SpaceRecord,
-    envelope: &rtk_retention::policy::Envelope,
+    retention: rtk_types::RetentionClass,
     at: Timestamp,
     sent: Timestamp,
 ) -> Result<()> {
@@ -181,7 +181,10 @@ pub(crate) fn check_deadline(
         hide_until_floor: false,
     };
     crate::space_management::check_send(record, &class)?;
-    rtk_retention::policy::check_send(envelope, &class, sent)?;
+    rtk_retention::policy::check_attachment_floor(
+        retention.with_attachment_deadline(Some(at)),
+        sent,
+    )?;
     Ok(())
 }
 

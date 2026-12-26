@@ -1994,7 +1994,7 @@ where
         };
         let dedup = send_dedup_key(&key)?;
         let mut txn = self.begin(lease).await?;
-        let state = self.sync(&mut txn).await?;
+        let mut state = self.sync(&mut txn).await?;
         self.member(&caller)?;
         if let Some(prior) = txn.get_dedup(dedup).await? {
             drop(txn);
@@ -2025,6 +2025,16 @@ where
         crate::mls::check_epoch(epoch, state.epoch)?;
         if header.policy_generation != self.policy.generation {
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
+        }
+        // After dedup and before any effects. A retry keeps its original stamp.
+        let accepted_at = state.stamp(now);
+        if let Some(deadline) = header.retention_class.attachment_deadline() {
+            let envelope = crate::retention::retention_envelope(&header, self.retention_policy)?;
+            rtk_retention::policy::check_attachment_floor(
+                envelope.retention.with_attachment_deadline(Some(deadline)),
+                accepted_at,
+            )
+            .map_err(|error| BrokerError::from_outcome(&error))?;
         }
         let closing = header.claimed_state_change == Some(StateChange::CloseSpace);
         if header.kind != Kind::Reaction
@@ -2159,7 +2169,7 @@ where
         let record = LogRecord::Message(MessageRecord {
             header: message.header,
             mls: message.mls,
-            accepted_at: next.stamp(now),
+            accepted_at,
             epoch,
             grants,
             wake,
@@ -3149,8 +3159,6 @@ where
                 None => WakeLevel::Interrupt,
             }
             .min(ceiling);
-=======
-            };
             let quiet = self.shared.quiet_hours_ceiling(*target, now).await?;
             let grant = grant_wake(WakeGrantInput {
                 now,
@@ -3748,6 +3756,8 @@ where
             header_digest: digest,
         };
         let mut machine = self.machine(lease, state.next_seq)?;
+        let decision = self.accept(&machine, now, &request)?;
+        let acceptance = match decision {
             SequencerDecision::Accepted(acceptance) => {
                 // Last, so that a commit that is refused or repeated costs nobody a join.
                 self.limit_joins(&caller, &commit, &validations, now)

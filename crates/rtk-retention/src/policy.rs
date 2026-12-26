@@ -185,6 +185,17 @@ pub fn trigger_deadline(
     }
 }
 
+/// Check the signed attachment limit at the sequencer's timestamp (§8.3).
+/// A later read or retry uses the original stamp, never its local clock.
+pub fn check_attachment_floor(class: RetentionClass, sequenced_at: Timestamp) -> Result<(), Error> {
+    if let Some(at) = class.attachment_deadline()
+        && at < add(sequenced_at, class.floor())?
+    {
+        return Err(Error::Refused(Outcome::BurnConflictsRetentionFloor));
+    }
+    Ok(())
+}
+
 /// Pure preflight: it never claims a read or writes any record.
 pub fn check_send(
     envelope: &Envelope,
