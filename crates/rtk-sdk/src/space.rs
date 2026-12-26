@@ -114,7 +114,8 @@ impl SpaceKind {
                         linked_principal,
                         counterpart,
                     },
-                    BTreeSet::new(),
+                    BTreeSet::from([rtk_types::capabilities::SPACE_BRIDGED_PAIR
+                        .parse().map_err(|_| SdkError::Invalid("capability id"))?]),
                     principals,
                 )
             }

@@ -102,6 +102,11 @@ impl GroupPolicy {
         rtk_proto::check_requirements(supported, &self.required)?;
         self.history.validate()?;
         match &self.membership {
+            MembershipLock::BridgedPair { .. }
+                if !self.required.iter().any(|id| id.as_str() == rtk_types::capabilities::SPACE_BRIDGED_PAIR) =>
+            {
+                return Err(Error::MembershipLock);
+            }
             MembershipLock::Pair(p, q) if p == q => return Err(Error::MembershipLock),
             // A locked space is a sealed space (§6.11).
             lock if self.is_transparent() && *lock != MembershipLock::Unlocked => {
