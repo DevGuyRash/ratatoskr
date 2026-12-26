@@ -267,7 +267,11 @@ pub(crate) fn settle(ctx: &Ctx<'_>, state: Option<&IdentityState>) -> Result<()>
             lifted.extend(rule);
         }
     }
-    crate::consent_review::take_blocks(ctx, &standing, &lifted)
+    let signed = match state {
+        Some(state) if !lifted.is_empty() => crate::identity_journal::signed_manifest(ctx, state)?,
+        _ => None,
+    };
+    crate::consent_review::take_blocks(ctx, &standing, &lifted, signed)
 }
 
 /// Whether `record` is a note-to-self that another device of this principal is in as well. A paste is

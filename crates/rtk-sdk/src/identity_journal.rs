@@ -607,6 +607,28 @@ fn consent_in_effect(state: &IdentityState) -> Vec<(Timestamp, &StatementRecord)
     order
 }
 
+/// The last signed manifest actually installed here, before adding device blocks.
+pub(crate) fn signed_manifest<'a>(
+    ctx: &Ctx<'_>,
+    state: &'a IdentityState,
+) -> Result<Option<&'a rtk_proto::ConsentManifest>> {
+    for (_, record) in consent_in_effect(state).into_iter().rev() {
+        if let Some(next) = record.statement.statement.body.next_manifest()
+            && applied_here(ctx, record)?
+        {
+            return Ok(Some(next));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn applied_here(ctx: &Ctx<'_>, record: &StatementRecord) -> Result<bool> {
+    Ok(ctx
+        .tx
+        .get::<Option<Outcome>>(kind::IDENTITY_EFFECT, &record.digest)?
+        == Some(None))
+}
+
 /// Put in force here what the consent statements in effect say (§12.9), each once.
 ///
 /// A sealed one whose opening is not here holds up every later one that changes the manifest: what

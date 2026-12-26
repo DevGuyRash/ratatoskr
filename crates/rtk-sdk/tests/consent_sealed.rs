@@ -686,3 +686,71 @@ async fn whoever_lost_every_device_starts_their_rules_anew() {
     n.close().await;
     o.close().await;
 }
+
+/// The controllers lift a block and later refuse the same person again, by a start anew or
+/// by a plain replacement. A device that was away follows the last word.
+async fn a_later_refusal_stands(seed: u64, anew: bool) {
+    let mut two = Two::new(seed).await;
+    let notes = two.note_to_self().await;
+    let bob = person(91);
+    blocks(&two.desk, bob).await;
+    comes_to_refuse(&two.phone, bob).await;
+    two.p.close().await;
+    let lift = lifting(&two.desk, bob).await;
+    submits(&two.desk, &two.d, lift.clone()).await;
+    assert!(!refuses(&two.desk, bob).await);
+    let again = if anew {
+        reset_now(&two.desk, &denies(bob)).await
+    } else {
+        decided(&two.desk, based(&two.desk, &denies(bob)).await)
+    };
+    submits(&two.desk, &two.d, again.clone()).await;
+    assert!(refuses(&two.desk, bob).await);
+
+    // The phone reads the journal before it hears the words of the desk.
+    let journal = two.desk.endpoint.identity_notices().await.unwrap();
+    let phone = &two.phone.endpoint;
+    phone.take_identity_notices(journal).await.unwrap();
+    let known = if anew {
+        vec![opening(&again)]
+    } else {
+        vec![opening(&lift), opening(&again)]
+    };
+    phone.take_consent_openings(known).await.unwrap();
+    assert!(refuses(&two.phone, bob).await, "before the word on blocks");
+    // A later message on the same sender chain is a delivery barrier for the lift.
+    let thread = two
+        .desk
+        .endpoint
+        .space_info(notes)
+        .await
+        .unwrap()
+        .main_thread;
+    let marker = two
+        .desk
+        .endpoint
+        .send_text(notes, thread, "after lift".into())
+        .await
+        .unwrap();
+    let through = two.d.wait_accepted(marker, WAIT).await.unwrap();
+    two.p = online(&two.broker, &two.phone).await;
+    eventually(phone, || async {
+        phone.space_info(notes).await.unwrap().cursor >= through
+    })
+    .await;
+    two.phone.endpoint.sync_identity(&two.p).await.unwrap();
+    two.desk.endpoint.sync_identity(&two.d).await.unwrap();
+    assert!(refuses(&two.desk, bob).await, "desk");
+    assert!(refuses(&two.phone, bob).await, "phone lost the refusal");
+    two.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_in_a_start_anew_outlasts_an_earlier_lift() {
+    a_later_refusal_stands(8_801, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_in_a_replacement_outlasts_an_earlier_lift() {
+    a_later_refusal_stands(8_811, false).await;
+}

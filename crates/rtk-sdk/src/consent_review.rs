@@ -279,6 +279,7 @@ pub(crate) fn take_blocks(
     ctx: &Ctx<'_>,
     standing: &[ConsentRule],
     lifted: &[ConsentRule],
+    signed: Option<&ConsentManifest>,
 ) -> Result<()> {
     let mut denials = denials(ctx)?;
     let mut manifest = crate::ops::consent_config(ctx.tx)?.0;
@@ -311,7 +312,10 @@ pub(crate) fn take_blocks(
         issued_at: ctx.now,
     });
     let mut next = held.clone();
-    next.rules.retain(|rule| !ended.contains(rule));
+    // The lift retires the device's decision even if a later controller
+    // decision independently requires exactly the same refusal.
+    next.rules
+        .retain(|rule| !ended.contains(rule) || signed.is_some_and(|m| m.rules.contains(rule)));
     added.retain(|rule| !next.rules.contains(rule));
     next.rules.extend(added);
     if next.rules == held.rules {
