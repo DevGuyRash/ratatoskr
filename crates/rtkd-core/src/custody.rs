@@ -128,20 +128,23 @@ impl StagedCodes {
 
 /// Refuse `operation` because a use lacks the creator's grant. `ceremony-required` names the
 /// `proposal` that somebody can confirm (§20.1); where none waits, the use is denied.
+#[cfg(any(test, all(target_os = "linux", feature = "egress-proxy")))]
+pub(crate) fn ungranted(
+    operation: rtk_api::OperationId,
+    proposal: Option<rtk_types::ProposalId>,
+) -> Result<serde_json::Value> {
+    let reason = Some(grant_confirmation(proposal)?);
+    crate::api::reported(operation, Outcome::CeremonyRequired, proposal, reason)
+}
 #[cfg(any(
     test,
     feature = "notify",
     all(target_os = "linux", feature = "egress-proxy")
 ))]
-pub(crate) fn ungranted(
-    operation: rtk_api::OperationId,
-    proposal: Option<rtk_types::ProposalId>,
-) -> Result<serde_json::Value> {
-    if proposal.is_none() {
-        return Err(no_grant());
-    }
-    let reason = Some("creator pass-through grant");
-    crate::api::reported(operation, Outcome::CeremonyRequired, proposal, reason)
+pub(crate) fn grant_confirmation(proposal: Option<rtk_types::ProposalId>) -> Result<&'static str> {
+    proposal
+        .map(|_| "creator pass-through grant")
+        .ok_or_else(no_grant)
 }
 #[cfg(any(
     test,

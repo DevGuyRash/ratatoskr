@@ -1241,6 +1241,47 @@ async fn local_use() {
             data_encoding::BASE64.encode(&rtk_crypto::hmac_sha256(&raw, &signed))
         )
     };
+    // The bound operation is MRA-4 too. Its form permits a use and its own
+    // policy specifies E1. Preview must not perform the verification.
+    let preview = rtk_api::dto::PreflightRequest {
+        action: rtk_api::dto::PreflightAction::SecretUse(rtk_api::dto::SecretUseRequest {
+            space: r.base.space,
+            request: rtk_types::RequestId::from_bytes([1; 16]),
+            handle,
+            use_name: "bound:webhook-verify:verify".into(),
+            args: serde_json::json!({
+                "parameters": {"msg_id":"event-1","timestamp":now,"signature":signature("event-1")},
+                "content_base64": data_encoding::BASE64.encode(body),
+            }),
+            deadline: fresh(),
+        }),
+        cached_only: true,
+    };
+    let answer = rtkd_core::ops::dispatch(
+        rtk_api::OperationId::Preflight,
+        rtk_api::Request::Preflight(preview),
+        context.clone(),
+    )
+    .await
+    .unwrap();
+    let response =
+        serde_json::from_value::<rtk_api::dto::Response<rtk_api::dto::PreflightResult>>(answer)
+            .unwrap();
+    let Reply::Completed { result } = response.reply else {
+        panic!("bound use preview")
+    };
+    assert_eq!(result.effect, EffectClass::E1);
+    assert_eq!(result.secrets.len(), 1);
+    assert_eq!(result.secrets[0].outcome, None);
+    assert!(result.secrets[0].reveal_equivalent);
+    assert!(
+        custody
+            .custodian
+            .ledger(handle, 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     for (id, valid) in [("event-1", true), ("event-2", false)] {
         let answer = call(
             1,

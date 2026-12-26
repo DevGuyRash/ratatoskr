@@ -341,15 +341,62 @@ impl Asked {
     }
 }
 
+async fn separate(context: &DispatchContext) -> bool {
+    let classes = context.current_classes().await;
+    classes.custodian != CustodianClass::Sc3 && classes.enforcement != EnforcementClass::X0
+}
+
+fn confirmation(
+    record: &crate::secret_state::Usable,
+    clause: &UseClause,
+) -> Result<Option<&'static str>> {
+    if record.payload.is_none() {
+        return Ok(Some("secret activation"));
+    }
+    if clause.class == UseClass::Mediated(MraClass::Mra4) && record.grant(&clause.name).is_none() {
+        return crate::custody::grant_confirmation(record.proposal).map(Some);
+    }
+    Ok(None)
+}
+
+/// Check a new call up to the live authority and reservation boundary. Never submit a
+/// request, refresh authority, or construct a reservation just to preview its digest.
+pub(crate) async fn preview(input: &SecretUseRequest, context: &DispatchContext) -> Result<()> {
+    if !separate(context).await {
+        return Err(Error::refused(
+            Outcome::UnsupportedForRecipient,
+            "secret use path",
+        ));
+    }
+    let mut asked = Asked::read(input, Named::read(input, None), context).await?;
+    if let Some(reason) = confirmation(&asked.record, &asked.clause)? {
+        return Err(Error::refused(Outcome::CeremonyRequired, reason));
+    }
+    if input.deadline.min(asked.record.policy.expires) <= context.endpoint()?.endpoint().now() {
+        return Err(Error::refused(Outcome::TimedOut, "secret use deadline"));
+    }
+    if asked.provider.is_some() {
+        asked.clause.parameters.remove("reservation_sha256");
+        let mut parameters = asked.wanted.parameters().clone();
+        parameters.remove("reservation_sha256");
+        return asked
+            .clause
+            .validate_parameters(&parameters)
+            .map_err(domain);
+    }
+    asked
+        .clause
+        .validate_parameters(asked.wanted.parameters())
+        .map_err(domain)
+}
+
 pub(crate) async fn use_secret(
     input: SecretUseRequest,
     context: Arc<DispatchContext>,
     behalf: Option<Arc<Live>>,
 ) -> Result<Value> {
     let endpoint = context.endpoint()?;
-    let classes = context.current_classes().await;
-    let separate =
-        classes.custodian != CustodianClass::Sc3 && classes.enforcement != EnforcementClass::X0;
+    let separate = separate(&context).await;
     let unsupported = || {
         Error::refused(
             Outcome::UnsupportedForRecipient,
@@ -434,16 +481,13 @@ pub(crate) async fn use_secret(
     if !separate {
         return Err(unsupported());
     }
-    if record.payload.is_none() {
+    if let Some(reason) = confirmation(&record, &clause)? {
         return crate::api::reported(
             OperationId::SecretUse,
             Outcome::CeremonyRequired,
             record.proposal,
-            Some("secret activation"),
+            Some(reason),
         );
-    }
-    if reveal_equivalent && record.grant(&clause.name).is_none() {
-        return crate::custody::ungranted(OperationId::SecretUse, record.proposal);
     }
     let now = endpoint.endpoint().now();
     let mut deadline = input.deadline.min(record.policy.expires);
