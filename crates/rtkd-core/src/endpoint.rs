@@ -1304,6 +1304,21 @@ impl EndpointRuntime {
         Ok(())
     }
 
+    async fn successor_route(&self) -> Result<RemoteRoute> {
+        let provision = load_remote_provision(&self.state_dir)?.ok_or_else(|| {
+            Error::absent("The operator must supply the original remote server provision.")
+        })?;
+        let lan = crate::lan::Lan::load(&self.state_dir)?;
+        provisioned_route(provision, lan.as_ref()).await
+    }
+
+    pub(crate) async fn successor_network(&self) -> Result<(String, rtk_net::Network)> {
+        let route = self.successor_route().await?;
+        let origin = route.origin()?;
+        let network = route.network(&rtk_net::Destination::parse(&origin).map_err(domain)?)?;
+        Ok((origin, network))
+    }
+
     /// The transport for this conversation. A scoped session cannot answer
     /// home requests or make another space use a replacement key.
     pub(crate) async fn sequencer_for(
@@ -1330,10 +1345,7 @@ impl EndpointRuntime {
                         continue;
                     }
                     let connect = async {
-                        let Some(config) = load_remote_provision(&self.state_dir)? else {
-                            return Ok(());
-                        };
-                        let route = provisioned_route(config, None).await?;
+                        let route = self.successor_route().await?;
                         let connector = routed_connector(&route)?;
                         let client = rtk_sdk::BrokerClient::start_successor(
                             self.endpoint.clone(),

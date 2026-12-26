@@ -11,7 +11,7 @@ use rtk_api::{
     dto::{ConfirmRequest, UpRequest, UpResult},
     ops,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{fs, time::Duration};
 use support::{Daemon, Process, completed};
 
@@ -149,6 +149,7 @@ async fn journey(env: Env) {
     let text = fs::read_to_string(state.join("broker.toml"))
         .unwrap()
         .replace("127.0.0.1:0", address)
+        .replace("Example Operator", "Replacement Operator")
         .replace("[state]\n", "[state]\nsuccessor = 2\n");
     fs::write(
         &replacement,
@@ -285,5 +286,81 @@ async fn journey(env: Env) {
     assert_eq!(fetched["complete"], true);
     done(&b, &["send", "--space", space, "--text", "back"]).await;
     receives(&a, "back").await;
+    // Even the daemon that restarted without a home session can fetch
+    // the successor's own statement, verified against its installed key.
+    let args = json!({"space":space}).to_string();
+    let inventory = done(&b, &["space", "inventory", "--args", &args]).await;
+    let statements = inventory["operator_statements"].as_array().unwrap();
+    let shown = statements
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        shown.contains("Replacement Operator operator statement"),
+        "{shown}"
+    );
+    assert!(shown.contains("Appointed sequencer"), "{shown}");
+    assert!(
+        shown.contains(&format!("https://{address}/v1/operator-statement")),
+        "{shown}"
+    );
+    assert!(!shown.contains("Another organization's broker"), "{shown}");
+    let action = json!({"operation":"message.send","arguments":{
+        "space":space,"text":"preview","idempotency_key":rtk_types::RequestId::from_bytes([55;16])
+    }});
+    let preflight = json!({"action":action,"cached_only":false}).to_string();
+    let preview = done(&a, &["preflight", "--args", &preflight]).await;
+    assert_eq!(preview["cached_only"], false, "{preview}");
+    let trace =
+        json!({"target":{"kind":"message","id":sent["message"]},"diagram":false}).to_string();
+    let explained = done(&b, &["explain", "--args", &trace]).await;
+    assert!(
+        !explained["authority"].as_array().unwrap().is_empty(),
+        "{explained}"
+    );
+    assert!(
+        !explained["unknown"]
+            .to_string()
+            .contains("evidence journal"),
+        "{explained}"
+    );
+
+    let inbox = done(&a, &["inbox"]).await;
+    let reply = inbox["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["text"] == "back")
+        .unwrap();
+    let submit = json!({
+        "space":space,"thread":reply["thread"],"request":rtk_types::RequestId::from_bytes([57;16]),
+        "operation":"send","args":{"text":"please check the log"},
+        "deadline":rtk_env::Clock::now(&rtk_env::SystemClock).as_millis()+3_600_000,
+        "wake":"none","targets":[other.principal],"idempotency_key":rtk_types::RequestId::from_bytes([58;16])
+    }).to_string();
+    let request = done(&a, &["request", "submit", "--args", &submit]).await;
+    let trace =
+        json!({"target":{"kind":"request","id":request["request"]},"diagram":false}).to_string();
+    let explained = done(&a, &["explain", "--args", &trace]).await;
+    assert!(
+        !explained["unknown"]
+            .to_string()
+            .contains("current attempt and outcome journal"),
+        "{explained}"
+    );
+    assert!(
+        !explained["unknown"]
+            .to_string()
+            .contains("authority journal positions"),
+        "{explained}"
+    );
+    // Force-close reads the journal before it checks the invoking member's
+    // authority. Neither voter gains administrative rights from succession.
+    let close = json!({"space":space,"request":request["request"]}).to_string();
+    let (_, refused) = a
+        .cli(&["request", "force-close", "--args", &close], None)
+        .await;
+    assert_eq!(refused["reply"]["outcome"], "policy-denied", "{refused}");
     assert!(!state.join("broker.seed").exists());
 }

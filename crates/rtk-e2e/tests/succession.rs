@@ -758,6 +758,20 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
         );
         seat.connect(&world, space, second.local_addr()).await;
     }
+    let former = rtk_kt::sign_operator_statement(
+        rtk_broker::operator_statement(&common::operator()),
+        &pki.broker,
+    )
+    .unwrap();
+    assert_eq!(
+        a.member
+            .endpoint
+            .record_successor_operator(space, former, "https://localhost".into())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::SignatureInvalid
+    );
     let preserved = second.audit_records(scope, 1).await.unwrap();
     assert!(preserved.starts_with(&audit));
     // The recipient has never fetched these bytes. Ask the replacement now.

@@ -33,6 +33,27 @@ impl Endpoint {
         .await
     }
 
+    /// The provisioned origin serves an appointed sequencer. A home or
+    /// partner signature at this address cannot speak for the replacement.
+    pub async fn record_successor_operator(
+        &self,
+        space: SpaceId,
+        signed: rtk_kt::SignedOperatorStatement,
+        origin: String,
+    ) -> Result<()> {
+        let origin = rtk_net::Origin::parse(&origin)
+            .map_err(|_| crate::SdkError::from(Outcome::Malformed))?;
+        let origin = origin.as_str().to_owned();
+        self.run_changed(move |ctx| {
+            let key = crate::succession::current(ctx.tx, space)?.ok_or(Outcome::Fenced)?;
+            signed.verify(&key)?;
+            save(ctx, Some(space), key, signed, None, None)?;
+            ctx.tx
+                .put("label-successor-origin", space.as_bytes(), &(key, origin))
+        })
+        .await
+    }
+
     pub async fn record_operator_statement(
         &self,
         space: SpaceId,
@@ -61,6 +82,8 @@ pub(crate) struct Route {
     home: VerifyingKey,
     sequencer: VerifyingKey,
     others: Vec<(VerifyingKey, String)>,
+    appointed: bool,
+    origin: Option<String>,
 }
 
 impl Route {
@@ -111,10 +134,21 @@ impl Route {
                 }
             }
         }
+        let appointed = sequencer != home && crate::succession::current(ctx.tx, space)?.is_some();
+        let origin = if appointed {
+            ctx.tx
+                .get::<(VerifyingKey, String)>("label-successor-origin", space.as_bytes())?
+                .filter(|(key, _)| *key == sequencer)
+                .map(|(_, origin)| origin)
+        } else {
+            None
+        };
         Ok(Self {
             home,
             sequencer,
             others,
+            appointed,
+            origin,
         })
     }
 
@@ -177,14 +211,33 @@ impl Route {
         if self.home == self.sequencer && self.others.is_empty() {
             return Vec::new();
         }
-        let mut lines = vec![exposure(
-            self.home != self.sequencer,
-            BrokerId::from_key(&self.sequencer),
-        )];
-        lines.push(format!(
-            "Your home broker {:?} — operator statement /v1/operator-statement",
-            BrokerId::from_key(&self.home)
-        ));
+        let mut lines = if self.appointed {
+            let id = BrokerId::from_key(&self.sequencer);
+            let origin = self.origin.as_deref().unwrap_or("");
+            vec![
+                format!(
+                    "The members appointed a replacement in your organization. It runs this space as sequencer {id:?}. It sees membership, who writes and when, and sealed control headers."
+                ),
+                format!(
+                    "Appointed sequencer {id:?} — operator statement {origin}/v1/operator-statement"
+                ),
+                format!(
+                    "Your home broker {:?} is retired from this space.",
+                    BrokerId::from_key(&self.home)
+                ),
+            ]
+        } else {
+            vec![
+                exposure(
+                    self.home != self.sequencer,
+                    BrokerId::from_key(&self.sequencer),
+                ),
+                format!(
+                    "Your home broker {:?} — operator statement /v1/operator-statement",
+                    BrokerId::from_key(&self.home)
+                ),
+            ]
+        };
         for (key, origin) in &self.others {
             let role = if *key == self.sequencer {
                 "Sequencer"
