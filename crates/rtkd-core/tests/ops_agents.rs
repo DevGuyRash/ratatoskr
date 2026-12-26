@@ -1103,6 +1103,7 @@ async fn completed_or_queued(w: &World, message: MessageRef) {
         .call::<ops::Ack>(&AckRequest {
             message,
             acted_upon: false,
+            preserve_for_report: None,
         })
         .await;
     assert!(matches!(

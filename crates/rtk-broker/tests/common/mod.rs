@@ -3203,3 +3203,27 @@ pub fn consent_filter(
     .unwrap()
     .to_wire()
 }
+
+/// Snapshot just the stopped primary. Keep both journals live across rollback (§19).
+pub async fn older_primary(env: &Env) -> Stores {
+    let mut stores = Stores::main(env);
+    if let Some(pg) = &env.pg {
+        pg.execute(
+            "postgres",
+            &format!(
+                "CREATE DATABASE before_decision TEMPLATE \"{}\"",
+                stores.primary
+            ),
+        )
+        .await;
+        stores.primary = "before_decision".into();
+    } else {
+        let backup = "before-decision.db";
+        rusqlite::Connection::open(env.path(&stores.primary))
+            .unwrap()
+            .execute("VACUUM INTO ?1", [env.path(backup).to_str().unwrap()])
+            .unwrap();
+        stores.primary = backup.into();
+    }
+    stores
+}

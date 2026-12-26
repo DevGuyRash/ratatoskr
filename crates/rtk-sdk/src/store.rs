@@ -319,7 +319,7 @@ impl Db {
                     tx.put(kind::SINGLETON, RECORD_VERSION_KEY, &rtk_codec::RECORD_VERSION)?;
                 }
             }
-            Ok(())
+            crate::burn::discard_timed_evidence(tx)
         })?;
         Ok(db)
     }

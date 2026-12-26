@@ -633,6 +633,7 @@ async fn a_quorum_wake_fires_once_and_an_unmet_one_expires() {
     let acknowledge = AckRequest {
         message: first,
         acted_upon: false,
+        preserve_for_report: None,
     };
     assert_eq!(
         outcome(p.bob.call::<ops::Ack>(&acknowledge).await),

@@ -3845,3 +3845,146 @@ async fn a_defect_reaches_both_owners_but_wakes_only_one() {
     assert_eq!(woken, [owners[0].min(owners[1])]);
     team.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn withdrawn_locator_stays_signed_but_cannot_be_opened_or_cited_again() {
+    let mut team = Team::new(7976).await;
+    let accepted = team.submit().await;
+    team.complete(accepted).await;
+    let pending = team.submit().await;
+    team.complete(pending).await;
+    let alice = &team.alice.endpoint;
+    let other = alice
+        .create_space(
+            team.pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    let thread = alice.space_info(other).await.unwrap().main_thread;
+    let id = alice
+        .send_text(other, thread, "evidence".into())
+        .await
+        .unwrap();
+    team.a.wait_accepted(id, WAIT).await.unwrap();
+    let source = alice.sent_ref(id).await.unwrap();
+    assert_ne!(source.space, team.space);
+    let text = alice.create_locator(source).await.unwrap();
+    let citation = AcceptanceEvidence::Locator(rtk_sdk::parse_locator(&text).unwrap());
+    let id = alice
+        .accept_result(team.space, accepted, vec![citation.clone()])
+        .await
+        .unwrap();
+    team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
+        .await;
+    let before = alice
+        .acceptance_evidence(team.space, accepted)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(before.evidence[0].available);
+    let lost = alice.burn_consequences(source).await.unwrap().evidence_lost;
+    assert_eq!(
+        lost,
+        [format!(
+            "evidence that {} accepted the result of request {}",
+            team.alice.principal, accepted
+        )]
+    );
+
+    // No transport can release either control until after withdrawal.
+    team.a.close().await;
+    let queued = alice
+        .accept_request(team.space, pending, vec![citation.clone()])
+        .await
+        .unwrap();
+    let rotation = alice.rotate_locator_key(team.space).await.unwrap();
+    let withdrawal = rtk_policy::CapabilityWithdrawal {
+        capability: "locator".parse().unwrap(),
+        withdrawn_at: team.pki.now(),
+        reason: "retired mechanism".into(),
+    };
+    let withdrawn = Outcome::CapabilityWithdrawn {
+        id: withdrawal.capability.clone(),
+    };
+    alice
+        .withdraw_capability(rtk_proto::Signed::sign(withdrawal, &team.pki.release).unwrap())
+        .await
+        .unwrap();
+    assert!(matches!(alice.resolve_locator(text).await, Err(e) if e.outcome() == withdrawn));
+    let after = alice
+        .acceptance_evidence(team.space, accepted)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.statement, before.statement);
+    assert!(!after.evidence[0].available);
+    assert!(after.evidence[0].attestation.is_none());
+    assert!(
+        alice
+            .burn_consequences(source)
+            .await
+            .unwrap()
+            .evidence_lost
+            .is_empty()
+    );
+    assert_eq!(
+        alice
+            .accept_result(team.space, pending, vec![citation.clone()])
+            .await
+            .unwrap_err()
+            .outcome(),
+        withdrawn
+    );
+    assert_eq!(
+        alice
+            .dispute_request_with_evidence(
+                team.space,
+                accepted,
+                "review".into(),
+                vec![citation],
+                false
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        withdrawn
+    );
+
+    team.a = BrokerClient::start(alice.clone(), team.broker.connector());
+    team.a.connected(WAIT).await.unwrap();
+    for id in [queued, rotation] {
+        assert_eq!(
+            team.a.wait_accepted(id, WAIT).await.unwrap_err().outcome(),
+            withdrawn
+        );
+    }
+    // A direct citation is independent of the withdrawn mechanism.
+    let direct = alice
+        .accept_result(
+            team.space,
+            pending,
+            vec![AcceptanceEvidence::Message(source)],
+        )
+        .await
+        .unwrap();
+    team.a.wait_accepted(direct, WAIT).await.unwrap();
+    assert!(
+        alice
+            .acceptance_evidence(team.space, pending)
+            .await
+            .unwrap()
+            .unwrap()
+            .evidence[0]
+            .available
+    );
+    let lost = alice.burn_consequences(source).await.unwrap().evidence_lost;
+    assert_eq!(
+        lost,
+        [format!(
+            "evidence that {} accepted the result of request {}",
+            team.alice.principal, pending
+        )]
+    );
+    team.close().await;
+}

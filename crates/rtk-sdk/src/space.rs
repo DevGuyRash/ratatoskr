@@ -65,6 +65,12 @@ pub enum SpaceKind {
     },
 }
 
+pub(crate) fn control_requirement() -> Result<rtk_types::CapabilityId> {
+    rtk_types::capabilities::SPACE_CONTROLS
+        .parse()
+        .map_err(|_| SdkError::Invalid("capability id"))
+}
+
 impl SpaceKind {
     /// Derive MLS membership, mandatory capabilities and initial principals from the
     /// authenticated space kind (§6.11). Space options may add more capabilities.
@@ -73,7 +79,7 @@ impl SpaceKind {
         me: PrincipalId,
         history_none: bool,
     ) -> Result<(GroupPolicy, Vec<PrincipalId>)> {
-        let (membership, required, principals) = match self.clone() {
+        let (membership, mut required, principals) = match self.clone() {
             SpaceKind::Group => (MembershipLock::Unlocked, BTreeSet::new(), vec![me]),
             SpaceKind::Direct { peer } => {
                 let direct = "space.direct"
@@ -121,6 +127,7 @@ impl SpaceKind {
                 )
             }
         };
+        required.insert(control_requirement()?);
         let group = GroupPolicy {
             required,
             membership,
@@ -139,6 +146,10 @@ impl SpaceKind {
     /// Check the invitation's membership and mandatory capabilities before
     /// using its group policy to select contact or admission consent.
     pub fn verify_membership(&self, creator: PrincipalId, group: &GroupPolicy) -> Result<()> {
+        let controls = control_requirement()?;
+        if !group.required.contains(&controls) {
+            return Err(Outcome::UnsupportedRequirement { id: controls }.into());
+        }
         let (expected, _) = self.initial_group(creator, false)?;
         if group.membership != expected.membership || !expected.required.is_subset(&group.required)
         {
@@ -602,15 +613,13 @@ impl SpacePolicy {
             .filter_map(|role| role.statement.expires);
         let grants = self.grants.iter().flat_map(|grant| &grant.statement.grants);
         let mut ends: Vec<_> = roles
-            .chain(grants.map(|grant| grant.expiry))
+            // A grant includes its last millisecond. A role ends at its expiry.
+            .chain(grants.map(|grant| grant.expiry.saturating_add(DurationMs::from_millis(1))))
             .filter(|end| *end > now)
             .collect();
         ends.sort_unstable();
-        ends.into_iter().find(|end| {
-            // A grant still counts at the instant it ends.
-            let after = end.saturating_add(DurationMs::from_millis(1));
-            !self.holds_at(principal, right, after)
-        })
+        ends.into_iter()
+            .find(|end| !self.holds_at(principal, right, *end))
     }
 
     pub(crate) fn permitted(&self, principal: PrincipalId, right: &str) -> bool {
@@ -3275,6 +3284,9 @@ fn verify_invitation_signature(
         &statement.policy,
         &statement.policy_statement,
     )?;
+    // Name the peer's missing requirement before checking for omissions from
+    // our own minimum. Check before answering the invitation or accepting a Welcome.
+    rtk_proto::check_requirements(&ctx.inner.supported, &statement.group.required)?;
     statement
         .policy
         .kind
@@ -5400,7 +5412,7 @@ pub(crate) fn commit_accepted(
             &removes,
         )?;
         if let (Some(mut welcome), [newcomer]) = (release, adds.as_slice()) {
-            welcome.state = crate::newcomer::handoff(ctx, space, seq, *newcomer)?;
+            welcome.state = crate::newcomer::handoff(ctx, space, seq, *newcomer, &welcome)?;
             ctx.tx.put(kind::WELCOME, &entry.id.0, &welcome)?;
         }
     }

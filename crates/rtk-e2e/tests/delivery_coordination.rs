@@ -1380,3 +1380,101 @@ async fn cli_bundle_export_and_import_preserve_files_and_replay_progress() {
         }
     }
 }
+
+/// §8.4: cancellation closes the work, but the request remains reportable until
+/// the dispute is resolved. Read the actual original message across the transition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dispute_resolution_burns_the_cancelled_request() {
+    let daemon = Daemon::start().await;
+    let solo = completed(
+        daemon
+            .call::<ops::Up>(&UpRequest {
+                broker: None,
+                display_name: None,
+            })
+            .await,
+    )
+    .solo;
+    let space = solo.space;
+    let thread = completed(
+        daemon
+            .call::<ops::ThreadList>(&PageRequest {
+                space: Some(space),
+                ..Default::default()
+            })
+            .await,
+    )
+    .items[0]
+        .thread;
+    completed(
+        daemon
+            .call::<ops::SpacePolicySetEnvelope>(&EnvelopeRequest {
+                space,
+                if_generation: solo.policy_generation,
+                retention: rtk_types::RetentionClass::new(
+                    DurationMs::ZERO,
+                    Some(DurationMs::from_days(30)),
+                )
+                .unwrap(),
+                allowed_triggers: vec![BurnTriggerKind::OnDisputeClose],
+                default_burn: Some(rtk_types::BurnTrigger::OnDisputeClose),
+                compact_tombstones: false,
+                force_mls_update: true,
+                reporting: false,
+                auditor: None,
+            })
+            .await,
+    );
+    let request = request(&daemon, space, thread, 211).await.request;
+    let reference = RequestRef { space, request };
+    let original = completed(daemon.call::<ops::RequestGet>(&reference).await);
+    let Some(ReadableMessage::Readable { message, .. }) = original.request else {
+        panic!("the new request is readable");
+    };
+    let content = MessageRequest {
+        message: message.message,
+    };
+    completed(
+        daemon
+            .call::<ops::RequestCancel>(&CancelRequest {
+                space,
+                request,
+                reason: "work stopped".into(),
+            })
+            .await,
+    );
+    let dispute = DisputeRequest {
+        space,
+        request,
+        reason: "check what was cancelled".into(),
+        evidence: vec![],
+    };
+    assert_eq!(
+        completed(daemon.call::<ops::RequestDispute>(&dispute).await).state,
+        RequestStateView::Disputed
+    );
+    completed(daemon.call::<ops::MessageRead>(&content).await);
+    let args = serde_json::to_string(&dispute).unwrap();
+    let (status, reply) = daemon
+        .cli(&["request", "resolve", "--args", &args], None)
+        .await;
+    assert!(status.success(), "{reply}");
+    assert_eq!(
+        completed(serde_json::from_value::<Response<RequestView>>(reply).unwrap()).state,
+        RequestStateView::DisputeClosed
+    );
+    tokio::time::timeout(support::WAIT, async {
+        loop {
+            if let Reply::Reported {
+                outcome: Outcome::TargetBurned,
+                ..
+            } = daemon.call::<ops::MessageRead>(&content).await.reply
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("resolved evidence burned");
+}

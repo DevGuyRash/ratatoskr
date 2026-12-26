@@ -620,3 +620,48 @@ async fn a_copy_of_moved_databases_refuses_to_open_the_originals() {
         1
     );
 }
+
+/// §19. A moved space reads its own applied state on the transaction and
+/// the principal's applied state from the original root shard.
+#[tokio::test]
+async fn sequenced_reads_keep_space_and_principal_records_on_their_own_shards() {
+    let _serial = SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = SqlitePrimaryStore::open(dir.path().join("main.db")).unwrap();
+    let hot = SqlitePrimaryStore::open(dir.path().join("hot.db")).unwrap();
+    let router = SqliteShardRouter::new(vec![root.clone()]).unwrap();
+    let space = SpaceId::from_bytes([3; 16]);
+    let principal = Scope::Principal(rtk_types::PrincipalId::from_bytes([5; 16]));
+    let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([3; 32]));
+    router
+        .advance_generation(space, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    let key = DedupKey([1; 32]);
+    let kind = JournalKind::Authority;
+    for (scope, value) in [(principal, 7), (Scope::Space(space), 9)] {
+        let mut tx = router.begin_apply(kind, scope, None).await.unwrap();
+        tx.put(key, vec![value]).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+    root.move_space_to(&hot, space, lease).await.unwrap();
+    let mut tx = router.sequenced(space, lease).await.unwrap();
+    let keys = [key, DedupKey([2; 32]), key];
+    assert_eq!(
+        tx.journal_values(kind, principal, &keys).await.unwrap(),
+        [Some(vec![7]), None, Some(vec![7])]
+    );
+    assert_eq!(
+        tx.journal_values(kind, Scope::Space(space), &keys)
+            .await
+            .unwrap(),
+        [Some(vec![9]), None, Some(vec![9])]
+    );
+    assert_eq!(
+        tx.journal_values(JournalKind::Evidence, principal, &keys)
+            .await
+            .unwrap(),
+        [None, None, None]
+    );
+    tx.commit().await.unwrap();
+}

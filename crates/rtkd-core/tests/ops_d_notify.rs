@@ -78,6 +78,80 @@ async fn email_notify_is_recipient_owned_policy_checked_declared_and_removed_dur
         )
         .await
         .unwrap();
+    let preview = |notify: &NotifyAddRequest| PreflightRequest {
+        action: PreflightAction::Notify(notify.clone()),
+        cached_only: false,
+    };
+    let mut multi = input.clone();
+    multi.destinations.push(input.destinations[0].clone());
+    assert!(matches!(
+        api.call::<ops::Preflight>(&preview(&multi)).await.reply,
+        Reply::Reported {
+            outcome: Outcome::Malformed,
+            ..
+        }
+    ));
+    assert!(matches!(
+        api.call::<ops::NotifyAdd>(&multi).await.reply,
+        Reply::Reported {
+            outcome: Outcome::Malformed,
+            ..
+        }
+    ));
+
+    let other = runtime
+        .endpoint()
+        .create_space(
+            runtime
+                .release_template(rtk_policy::SpaceTemplate::Solo)
+                .unwrap(),
+            rtk_sdk::SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    runtime.publish_space(other).await.unwrap();
+    multi.destinations[1] = NotifySpace {
+        space: other,
+        space_alias: "second".into(),
+    };
+    let first = completed(api.call::<ops::Preflight>(&preview(&multi)).await);
+    assert!(!first.cached_only);
+    let id = runtime
+        .endpoint()
+        .publish_contact_consent(other)
+        .await
+        .unwrap();
+    let accepted = runtime
+        .sequencer()
+        .await
+        .unwrap()
+        .wait_accepted(id, std::time::Duration::from_secs(20))
+        .await
+        .unwrap();
+    // Only the second space advanced. A refresh must wait for its new position too.
+    let next = completed(api.call::<ops::Preflight>(&preview(&multi)).await);
+    assert!(!next.cached_only);
+    assert!(
+        runtime
+            .endpoint()
+            .space_position(other)
+            .await
+            .unwrap()
+            .cursor
+            >= accepted
+    );
+    let mut cached = preview(&multi);
+    cached.cached_only = true;
+    let cached = completed(api.call::<ops::Preflight>(&cached).await);
+    assert!(cached.cached_only);
+    for destination in [space, other] {
+        assert!(
+            cached
+                .unknown
+                .iter()
+                .any(|item| item.contains(&format!("{destination:?}")))
+        );
+    }
     let registration = completed(api.call::<ops::NotifyAdd>(&input).await);
     assert_eq!(registration.destinations, input.destinations);
     let explanation = completed(

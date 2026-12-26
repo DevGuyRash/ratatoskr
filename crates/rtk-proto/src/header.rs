@@ -212,6 +212,9 @@ pub enum StateChange {
     /// Close the space (§8.4 `on-space-close`). The signed header that carries it is the signed
     /// close statement: the sequencer acts on it without reading the sealed body.
     CloseSpace,
+    /// Keep deletion decisions pending until the broker receives the space envelope
+    /// covering this sealed policy change (§8.3).
+    RetentionPolicy,
 }
 
 /// The duration agreed by the broker and endpoints for an unqualified claim or renewal.

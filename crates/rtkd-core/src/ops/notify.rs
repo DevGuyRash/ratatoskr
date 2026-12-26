@@ -13,20 +13,39 @@ pub(super) fn bridge_milestone_present(platform: rtk_bridges::Platform) -> bool 
             .is_ok_and(|records| records.has(platform, rtk_bridges::platform::Stage::IngestMirror))
 }
 
-pub(super) fn notify_milestone_present(platform: rtk_api::dto::Platform) -> bool {
+pub(super) fn validate_destinations(input: &rtk_api::dto::NotifyAddRequest) -> Result<()> {
+    if input.destinations.is_empty()
+        || input.destinations.len() > 256
+        || input
+            .destinations
+            .iter()
+            .any(|destination| destination.space_alias.chars().count() > 32)
+        || input
+            .destinations
+            .iter()
+            .map(|destination| destination.space)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            != input.destinations.len()
+    {
+        return Err(Error::malformed("notify destinations"));
+    }
+    Ok(())
+}
+
+pub(super) fn notify_platform(platform: rtk_api::dto::Platform) -> Option<&'static str> {
     #[cfg(feature = "notify")]
     {
-        milestones().is_ok_and(|milestones| {
-            milestones.has(
-                enabled::platform(platform),
-                rtk_bridges::platform::Stage::NotifyEgress,
-            )
-        })
+        let platform = enabled::platform(platform);
+        milestones()
+            .ok()?
+            .has(platform, rtk_bridges::platform::Stage::NotifyEgress)
+            .then_some(platform.name())
     }
     #[cfg(not(feature = "notify"))]
     {
         let _ = platform;
-        false
+        None
     }
 }
 
@@ -471,22 +490,7 @@ pub(crate) mod enabled {
                 Some("notify platform milestone absent (PRD §25 E3)"),
             );
         }
-        if input.destinations.is_empty()
-            || input.destinations.len() > 256
-            || input
-                .destinations
-                .iter()
-                .any(|destination| destination.space_alias.chars().count() > 32)
-            || input
-                .destinations
-                .iter()
-                .map(|destination| destination.space)
-                .collect::<std::collections::BTreeSet<_>>()
-                .len()
-                != input.destinations.len()
-        {
-            return Err(Error::malformed("notify destinations"));
-        }
+        super::validate_destinations(&input)?;
         for destination in &input.destinations {
             endpoint
                 .check_notify_registration(destination.space, platform.name().into())

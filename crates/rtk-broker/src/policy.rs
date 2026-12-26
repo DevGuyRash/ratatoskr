@@ -120,6 +120,8 @@ pub fn enforces(right: &Right) -> bool {
 pub struct Departure {
     pub conferred: BTreeSet<Right>,
     pub withheld: BTreeSet<Right>,
+    /// First instant at which a projected deletion right no longer holds.
+    pub ends: BTreeMap<String, Timestamp>,
 }
 
 // A member whose rights depart from its assigned roles holds one role of its own with the result.
@@ -172,6 +174,12 @@ pub struct SpacePolicy {
     /// Eligible replacements and the electorate (§18.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub succession: Option<crate::succession::Plan>,
+    /// Exclusive deadlines for time-limited burn and close authority (§8.6).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub deletion_ends: BTreeMap<PrincipalId, BTreeMap<String, Timestamp>>,
+    /// Last log position considered by the administrator publishing the envelope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_through: Option<rtk_types::Seq>,
 }
 fn allowed() -> bool {
     true
@@ -242,6 +250,8 @@ impl SpacePolicy {
             webhooks: true,
             awaiting_card: false,
             succession: None,
+            deletion_ends: BTreeMap::new(),
+            retention_through: None,
         }
     }
 
@@ -316,7 +326,13 @@ impl SpacePolicy {
     pub fn with_departures(&self, departures: &BTreeMap<PrincipalId, Departure>) -> Self {
         let assigned = self.assigned();
         let mut policy = assigned.clone();
+        policy.deletion_ends.clear();
         for (principal, departure) in departures {
+            if !departure.ends.is_empty() {
+                policy
+                    .deletion_ends
+                    .insert(*principal, departure.ends.clone());
+            }
             let mut rights = assigned.rights_of(*principal);
             rights.retain(|right| {
                 !departure
@@ -404,14 +420,30 @@ impl SpacePolicy {
         self.lock.permits(principal)
     }
 
+    pub(crate) fn unexpired(&self, principal: PrincipalId, right: &str, at: Timestamp) -> bool {
+        self.deletion_ends
+            .get(&principal)
+            .and_then(|ends| ends.get(right))
+            .is_none_or(|end| at < *end)
+    }
+
+    /// An expired administrator may not publish a policy that erases the deadline.
+    pub(crate) fn administers(&self, principal: PrincipalId, at: Timestamp) -> bool {
+        holds(&self.rights_of(principal), rights::ADMIN)
+            && self.unexpired(principal, rights::ADMIN, at)
+    }
+
     /// Whether `principal` may close the space (§8.4): an administrator of a general space, and
     /// either party of a direct or bridged one, which has no administrator (§6.11).
-    pub(crate) fn may_close(&self, principal: PrincipalId) -> bool {
-        let held = self.rights_of(principal);
+    pub(crate) fn may_close(&self, principal: PrincipalId, at: Timestamp) -> bool {
         match self.lock {
-            MembershipLock::None => holds(&held, rights::ADMIN),
+            MembershipLock::None => self.administers(principal, at),
             MembershipLock::Solo(_) => false,
-            _ => self.lock_permits(principal) && holds(&held, rights::SEND),
+            _ => {
+                self.lock_permits(principal)
+                    && holds(&self.rights_of(principal), rights::SEND)
+                    && self.unexpired(principal, rights::SEND, at)
+            }
         }
     }
 
@@ -468,6 +500,7 @@ impl SpacePolicy {
         &self,
         current: &SpacePolicy,
         principal: PrincipalId,
+        at: Timestamp,
         floor_action: Option<&rtk_delivery::FloorAction>,
     ) -> BrokerResult<()> {
         if current.generation.next() != Some(self.generation) {
@@ -482,7 +515,7 @@ impl SpacePolicy {
         // change nothing else.
         let realigns = holds(&held, rights::ROLE_EDIT) && self.realigns(current, &held);
         let lists = holds(&held, rights::LIST) && self.only_lists(current);
-        if !holds(&held, rights::ADMIN) && !realigns && !lists {
+        if !current.administers(principal, at) && !realigns && !lists {
             // Request/yield may update only the separately authenticated floor state,
             // never a role, budget, lock or other administrator-owned policy field.
             let mut expected = current.clone();

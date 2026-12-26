@@ -6,7 +6,10 @@ use crate::{BrokerError, BrokerResult, Caller};
 use rtk_crypto::{KeyClass, StatementClass};
 use rtk_proto::{Audience, Frame, Issuer, Receipt, ReceiptSubject, Signed, Statement};
 use rtk_retention::{copy::ReadClaims, integrity::DeviceAuthority};
-use rtk_store::{JournalApplier, JournalStore, PrimaryStore, SequencedTxn, StateTable};
+use rtk_store::{
+    ApplyTxn, JournalApplier, JournalStore, PrimaryStore, SequencedTxn, SequencerLease, StateTable,
+    StoreError,
+};
 use rtk_types::{MessageRef, Outcome, PrincipalId};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -85,12 +88,18 @@ pub(crate) fn verify(
 
 /// Record the attempt in the sequencer's own transaction and return what the broker may grant.
 /// The caller established that this device was handed the message and that it is not burned.
-pub(crate) async fn record<T: SequencedTxn>(
-    mut tx: T,
+pub(crate) async fn record<P, J>(
+    shared: &crate::context::Shared<P, J>,
+    lease: SequencerLease,
+    mut tx: P::Txn,
     caller: &Caller,
     message: MessageRef,
     request: ReadClaimRequest,
-) -> BrokerResult<ReadClaimGrant> {
+) -> BrokerResult<ReadClaimGrant>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
     let stored = tx
         .ciphertext(message.seq)
         .await?
@@ -110,9 +119,10 @@ pub(crate) async fn record<T: SequencedTxn>(
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
     let key = key(message, caller.principal);
-    let mut claims = match tx.get(StateTable::Registers, key).await? {
+    let prior = tx.get(StateTable::Registers, key).await?;
+    let mut claims = match prior.as_deref() {
         Some(bytes) => {
-            let row: Row = crate::wire::decode(&bytes)?;
+            let row: Row = crate::wire::decode(bytes)?;
             if row.granted.receipt == request.receipt {
                 return Ok(row.granted);
             }
@@ -146,9 +156,29 @@ pub(crate) async fn record<T: SequencedTxn>(
         .record_attempt(&granted.receipt, &devices)
         .map_err(refused)?;
     let row = Row { claims, granted };
-    tx.put(StateTable::Registers, key, crate::wire::encode(&row)?)
+    drop(tx);
+    let event = rtk_proto::AuthorityEvent::ViewConsumed {
+        space: message.space,
+        counter: crate::wire::encode(&row)?,
+    };
+    shared
+        .journals
+        .commit_authority(lease, &event, move |tx| {
+            Box::pin(async move {
+                if tx
+                    .get(crate::journal::burn_key(message.seq))
+                    .await?
+                    .is_some()
+                {
+                    return Err(StoreError::Refused(Outcome::TargetBurned));
+                }
+                if tx.get_sequenced(StateTable::Registers, key).await? != prior {
+                    return Err(StoreError::Refused(Outcome::CasConflict));
+                }
+                Ok(())
+            })
+        })
         .await?;
-    tx.commit().await?;
     Ok(row.granted)
 }
 
@@ -180,4 +210,21 @@ where
         body: rtk_codec::to_vec(&grant)?,
         ..frame.clone()
     })
+}
+
+pub(crate) async fn apply(
+    tx: &mut impl ApplyTxn,
+    space: rtk_types::SpaceId,
+    counter: &[u8],
+) -> rtk_store::StoreResult<()> {
+    let row: Row = rtk_codec::from_slice(counter).map_err(crate::journal::store_invalid)?;
+    if row.claims.target().space != space {
+        return Err(StoreError::Refused(Outcome::Malformed));
+    }
+    tx.put_sequenced(
+        StateTable::Registers,
+        key(row.claims.target(), row.claims.principal()),
+        counter.to_vec(),
+    )
+    .await
 }

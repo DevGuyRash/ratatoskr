@@ -311,3 +311,88 @@ async fn a_courier_can_change_nothing_in_a_relayed_send() {
     drop((a, alice, bob, members, dirs));
     broker.shutdown().await;
 }
+
+/// The public import response distinguishes buffered text from refusals
+/// and carries a manifest warning even if every individual item succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn import_reports_the_missing_position_and_stale_text_history() {
+    let fixture = governance::Fixture::with_members(2).await;
+    let space = fixture.space;
+    let (alice, bob) = (&fixture.members[0], &fixture.members[1]);
+    let reader = api::Api::start(fixture.dirs[1].path(), bob.clone()).await;
+    let sender = alice.endpoint();
+    let thread = sender.space_info(space).await.unwrap().main_thread;
+    let a = alice.sequencer().await.unwrap();
+    let b = bob.sequencer().await.unwrap();
+    b.stop().await.unwrap();
+    let before = bob.endpoint().space_info(space).await.unwrap().cursor;
+    let mut messages = Vec::new();
+    for text in ["first", "second", "third"] {
+        let id = sender.send_text(space, thread, text.into()).await.unwrap();
+        a.wait_accepted(id, governance::WAIT).await.unwrap();
+        messages.push(sender.sent_ref(id).await.unwrap());
+    }
+    assert_eq!(messages[0].seq.0, before.0 + 1);
+    let file = sender
+        .export_bundle_with_options(space, before, rtk_proto::MAX_BUNDLE_LEN, 100, false)
+        .await
+        .unwrap()
+        .remove(0);
+    let source = UnverifiedBundle::decode(&file)
+        .unwrap()
+        .verify(&sender.device_key())
+        .unwrap();
+    let seal = |items, stamp| {
+        rtk_proto::Bundle::seal(
+            &fixture.devices[0],
+            sender.device(),
+            space,
+            stamp,
+            1,
+            1,
+            items,
+        )
+        .unwrap()
+        .encode()
+        .unwrap()
+    };
+    let mut stamp = source.manifest().stamp;
+    let tail = seal(source.items()[1..].to_vec(), stamp);
+    let waiting = import(&reader, 81, &tail).await;
+    assert_eq!(
+        (waiting.accepted, waiting.history, waiting.rejected),
+        (0, 0, 0)
+    );
+    assert_eq!(
+        waiting.waiting,
+        [BundleWait {
+            space,
+            position: messages[0].seq,
+            count: 2
+        }]
+    );
+    assert!(bob.endpoint().body(messages[2]).await.is_err());
+
+    stamp.policy_generation = rtk_types::Generation(0);
+    let stale = seal(vec![source.items()[0].clone()], stamp);
+    let result = import(&reader, 82, &stale).await;
+    assert_eq!(
+        (result.accepted, result.history, result.rejected),
+        (0, 1, 0)
+    );
+    assert!(result.waiting.is_empty());
+    assert!(result.outcomes.contains(&Outcome::BundleStale));
+    assert_eq!(
+        bob.endpoint()
+            .inbox_entry(messages[0])
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        rtk_sdk::InboxState::HistoryOnly
+    );
+    assert!(bob.endpoint().body(messages[2]).await.is_ok());
+    reader.close().await;
+    drop((a, b));
+    fixture.close().await;
+}

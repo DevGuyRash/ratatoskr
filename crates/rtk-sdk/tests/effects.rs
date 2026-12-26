@@ -17,6 +17,8 @@
 mod common;
 #[path = "common/damage.rs"]
 mod damage;
+#[path = "common/retry.rs"]
+mod retry;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -4748,6 +4750,11 @@ async fn a_different_device_delivers_after_the_settler_is_lost_and_returns() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_settled_result_survives_exhausted_routing_refusals() {
+    extension_handover(End::Outage).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replacement_reports_a_422_after_pb4_without_contacting_the_service() {
     extension_handover(End::Refused).await;
 }
@@ -4772,10 +4779,29 @@ async fn a_replacement_reports_an_extension_that_could_not_send() {
     extension_handover(End::NotSent).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn original_settler_finishes_after_the_replacement_disappears() {
+    extension_handover(End::Returning).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn original_settler_finishes_after_two_replacements_disappear() {
+    extension_handover(End::ReturningAfterThird).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn second_holder_with_the_answer_finishes_after_the_third_disappears() {
+    extension_handover(End::SecondReturns).await;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum End {
     Interrupted,
     Settled,
+    Outage,
+    Returning,
+    ReturningAfterThird,
+    SecondReturns,
     Refused,
     NotSent,
     Completed,
@@ -4784,16 +4810,31 @@ enum End {
 }
 
 async fn extension_handover(end: End) {
-    let lost_after_settlement = end == End::Settled;
+    let original_returns = matches!(end, End::Returning | End::ReturningAfterThird);
+    let returning = original_returns || end == End::SecondReturns;
+    let third_claims = matches!(end, End::ReturningAfterThird | End::SecondReturns);
+    let lost_after_settlement = matches!(end, End::Settled | End::Outage) || returning;
     let pb4 = matches!(end, End::Refused | End::NotSent | End::Completed);
     let expected = match end {
         End::Refused | End::NotSent | End::NotDone => ResultStatus::Failed(Outcome::Failed),
         End::Abandoned => ResultStatus::Failed(Outcome::OutcomeUnknown { reason: None }),
-        End::Interrupted | End::Settled | End::Completed => ResultStatus::Completed,
+        End::Interrupted
+        | End::Settled
+        | End::Outage
+        | End::Returning
+        | End::ReturningAfterThird
+        | End::SecondReturns
+        | End::Completed => ResultStatus::Completed,
     };
     let performed = u64::from(matches!(
         end,
-        End::Interrupted | End::Settled | End::Completed
+        End::Interrupted
+            | End::Settled
+            | End::Outage
+            | End::Returning
+            | End::ReturningAfterThird
+            | End::SecondReturns
+            | End::Completed
     ));
     use rtk_sdk::{ExternalSystem, RoleMutation, RoleWrite};
     struct Extension(HttpSystem, String, End);
@@ -5005,79 +5046,162 @@ async fn extension_handover(end: End) {
         .open_extension_question(&t.c, space, request, &prefix, retention)
         .await
         .unwrap();
-    if matches!(end, End::Interrupted | End::Settled) {
-        let permit = question.unwrap();
-        assert_eq!(permit.executor, t.bob.device);
-        let rtk_sdk::LookupAnswer::Found(response) = system.lookup(&permit).await else {
-            panic!("the original key finds the charge")
-        };
-        assert_eq!(response.body, br#"{"outcome":1}"#);
-        if lost_after_settlement {
+    if original_returns {
+        // Carol disappears after acquiring generation two, before the GET.
+        assert!(question.is_some());
+    } else {
+        if matches!(
+            end,
+            End::Interrupted | End::Settled | End::Outage | End::SecondReturns
+        ) {
+            let permit = question.unwrap();
+            assert_eq!(permit.executor, t.bob.device);
+            let rtk_sdk::LookupAnswer::Found(response) = system.lookup(&permit).await else {
+                panic!("the original key finds the charge")
+            };
+            assert_eq!(response.body, br#"{"outcome":1}"#);
+            if lost_after_settlement {
+                assert!(
+                    !replacement
+                        .settle_shown(
+                            &t.c,
+                            &permit,
+                            rtk_sdk::Shown {
+                                resolution: Resolution::ConfirmedNotDone,
+                                response: None,
+                                note: String::new(),
+                            }
+                        )
+                        .await
+                        .unwrap(),
+                    "a contradictory lookup cannot replace the settlement"
+                );
+                assert!(
+                    replacement
+                        .pending_extension_results()
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+            }
             assert!(
-                !replacement
+                replacement
                     .settle_shown(
                         &t.c,
                         &permit,
                         rtk_sdk::Shown {
-                            resolution: Resolution::ConfirmedNotDone,
-                            response: None,
+                            resolution: Resolution::ConfirmedDone,
+                            response: Some(response),
                             note: String::new(),
                         }
                     )
                     .await
-                    .unwrap(),
-                "a contradictory lookup cannot replace the settlement"
-            );
-            assert!(
-                replacement
-                    .pending_extension_results()
-                    .await
                     .unwrap()
-                    .is_empty()
+            );
+        } else {
+            assert!(
+                question.is_none(),
+                "the journal suffices without an external lookup"
             );
         }
-        assert!(
-            replacement
-                .settle_shown(
-                    &t.c,
-                    &permit,
-                    rtk_sdk::Shown {
-                        resolution: Resolution::ConfirmedDone,
-                        response: Some(response),
-                        note: String::new(),
-                    }
-                )
-                .await
-                .unwrap()
-        );
-    } else {
-        assert!(
-            question.is_none(),
-            "the journal suffices without an external lookup"
-        );
-    }
-    if expected == ResultStatus::Completed {
-        assert_eq!(
-            replacement
-                .done_response(space, request)
-                .await
-                .unwrap()
-                .unwrap()
-                .body,
-            br#"{"outcome":1}"#
-        );
+        if expected == ResultStatus::Completed {
+            assert_eq!(
+                replacement
+                    .done_response(space, request)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .body,
+                br#"{"outcome":1}"#
+            );
+        }
     }
     drop(replacement);
     t.c.close().await;
-    t.carol.reopen(&t.pki).await;
-    let c = BrokerClient::start(t.carol.endpoint.clone(), t.broker.connector());
+    let previous_holder = t.carol.device;
+    let (finisher, previous, previous_generation) = if returning {
+        if third_claims {
+            // The requester is also an eligible owner. It takes over from
+            // Carol, then goes offline before it can ask for the response.
+            t.clock.advance(DurationMs::from_mins(11));
+            t.alice.endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
+            let a = BrokerClient::start(t.alice.endpoint.clone(), t.broker.connector());
+            a.connected(WAIT).await.unwrap();
+            eventually(&t.alice.endpoint, || async {
+                t.alice
+                    .endpoint
+                    .request_snapshot(space, request)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .claim
+                    .is_some_and(|(d, g, _)| d == t.carol.device && g == Generation(2))
+            })
+            .await;
+            let third = EffectRunner::new(t.alice.endpoint.clone());
+            assert!(
+                third
+                    .open_extension_question(&a, space, request, &prefix, retention)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            a.close().await;
+        }
+        let device = if original_returns {
+            t.bob.endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
+            &mut t.bob
+        } else {
+            t.carol.endpoint.apply_feeds(t.pki.feeds(3)).await.unwrap();
+            &mut t.carol
+        };
+        if third_claims {
+            (device, t.alice.device, Generation(3))
+        } else {
+            (device, previous_holder, Generation(2))
+        }
+    } else {
+        (&mut t.carol, t.bob.device, Generation(1))
+    };
+    finisher.reopen(&t.pki).await;
+    let c = BrokerClient::start(finisher.endpoint.clone(), t.broker.connector());
     c.connected(WAIT).await.unwrap();
-    let replacement = EffectRunner::new(t.carol.endpoint.clone());
+    let replacement = EffectRunner::new(finisher.endpoint.clone());
+    if returning {
+        eventually(&finisher.endpoint, || async {
+            finisher
+                .endpoint
+                .request_snapshot(space, request)
+                .await
+                .unwrap()
+                .unwrap()
+                .claim
+                .is_some_and(|(d, g, _)| (d, g) == (previous, previous_generation))
+        })
+        .await;
+        // The original settler can already see its own decision. A returning
+        // replacement must refresh its replay via discovery after expiry.
+        if original_returns {
+            assert_eq!(
+                replacement.pending_extension_results().await.unwrap(),
+                [(space, request)]
+            );
+        }
+        assert_eq!(
+            replacement
+                .finish_extension_result(&c, space, request)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::Fenced
+        );
+        t.clock.advance(DurationMs::from_mins(11));
+        finisher.endpoint.apply_feeds(t.pki.feeds(4)).await.unwrap();
+    }
     if end != End::Interrupted {
         // The restart discards replay completeness. Rediscovery refreshes it
         // without asking the external system for the same response again.
-        if !t
-            .carol
+        if !finisher
             .endpoint
             .extension_questions()
             .await
@@ -5097,14 +5221,70 @@ async fn extension_handover(end: End) {
         replacement.pending_extension_results().await.unwrap(),
         [(space, request)]
     );
+    if end == End::Outage {
+        retry::set_retry_policy(
+            finisher,
+            rtk_delivery::RetryPolicy {
+                base: DurationMs::from_secs(1),
+                cap: DurationMs::from_secs(4),
+                horizon: DurationMs::from_mins(5),
+                max_attempts: 2,
+                poison_after: 2,
+            },
+        );
+        let before = t.broker.send_attempts();
+        t.broker.refuse_sends(2, Outcome::TargetUnavailable);
+        replacement
+            .finish_extension_result(&c, space, request)
+            .await
+            .unwrap();
+        for attempt in 1..=2 {
+            eventually(&finisher.endpoint, || async {
+                t.broker.send_attempts() >= before + attempt
+            })
+            .await;
+            // The read answers behind the refusal on this connection.
+            c.read_through(space, WAIT).await.unwrap();
+            t.clock.advance(DurationMs::from_secs(5));
+            c.flush();
+        }
+        // Even with routing restored, polling cannot reset this claim's budget.
+        replacement
+            .finish_extension_result(&c, space, request)
+            .await
+            .unwrap();
+        c.read_through(space, WAIT).await.unwrap();
+        assert!(
+            replacement
+                .pending_extension_results()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(t.broker.send_attempts(), before + 2);
+        assert_eq!(
+            finisher
+                .endpoint
+                .request_result(space, request)
+                .await
+                .unwrap(),
+            None
+        );
+        t.clock.advance(DurationMs::from_mins(11));
+        finisher.endpoint.apply_feeds(t.pki.feeds(3)).await.unwrap();
+        assert_eq!(
+            replacement.pending_extension_results().await.unwrap(),
+            [(space, request)]
+        );
+    }
     for _ in 0..2 {
         replacement
             .finish_extension_result(&c, space, request)
             .await
             .unwrap();
     }
-    eventually(&t.carol.endpoint, || async {
-        t.carol
+    eventually(&finisher.endpoint, || async {
+        finisher
             .endpoint
             .request_result(space, request)
             .await
@@ -5119,7 +5299,11 @@ async fn extension_handover(end: End) {
             .unwrap()
             .is_empty()
     );
-    t.alice.endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
+    t.alice
+        .endpoint
+        .apply_feeds(t.pki.feeds(if third_claims { 3 } else { 2 }))
+        .await
+        .unwrap();
     let a = BrokerClient::start(t.alice.endpoint.clone(), t.broker.connector());
     a.connected(WAIT).await.unwrap();
     eventually(&t.alice.endpoint, || async {
@@ -5141,7 +5325,7 @@ async fn extension_handover(end: End) {
         .result;
     assert_eq!(
         result,
-        t.carol
+        finisher
             .endpoint
             .request_snapshot(space, request)
             .await
@@ -5149,7 +5333,8 @@ async fn extension_handover(end: End) {
             .unwrap()
             .result
     );
-    if lost_after_settlement {
+    let winner = finisher.device;
+    if end == End::Settled {
         t.bob.endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
         t.bob.reopen(&t.pki).await;
         let b = BrokerClient::start(t.bob.endpoint.clone(), t.broker.connector());
@@ -5207,8 +5392,8 @@ async fn extension_handover(end: End) {
         "the replacement must not settle the same attempt again"
     );
     let lookups = match end {
-        End::Interrupted => 1,
-        End::Settled => 2,
+        End::Interrupted | End::Returning | End::ReturningAfterThird => 1,
+        End::Settled | End::Outage | End::SecondReturns => 2,
         _ => 0,
     };
     assert_eq!(
@@ -5230,8 +5415,15 @@ async fn extension_handover(end: End) {
         1,
         "one sequenced result, including across retries"
     );
-    assert_eq!(results[0].sender_device, t.carol.device);
-    assert_eq!(results[0].claim_generation, Generation(2));
+    assert_eq!(results[0].sender_device, winner);
+    assert_eq!(
+        results[0].claim_generation,
+        if end == End::Outage {
+            Generation(3)
+        } else {
+            previous_generation.next().unwrap()
+        }
+    );
     a.close().await;
     c.close().await;
 }

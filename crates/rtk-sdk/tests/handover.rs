@@ -45,13 +45,18 @@ async fn submit(
     request
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn last_decline_burns_progress_before_the_requester_reconnects() {
-    let w = world::world().await;
-    let space = world::bare_space(&w).await;
-    let (first, first_client) = world::second_member(&w, space, 4200).await;
+struct BetweenWorkers {
+    first: common::Member,
+    first_client: BrokerClient,
+    bob: common::Member,
+    client: BrokerClient,
+    request: RequestId,
+}
+
+async fn after_first_decline(w: &world::World, space: SpaceId) -> BetweenWorkers {
+    let (first, first_client) = world::second_member(w, space, 4200).await;
     let bob = common::Member::enroll(&w.pki, 4201, rtk_proto::PrincipalKind::Human).await;
-    let client = world::session(&w, &bob).await;
+    let client = world::session(w, &bob).await;
     common::introduce(&w.alice, &bob).await;
     common::introduce(&first, &bob).await;
     common::join(&w.pki, &w.alice, &w.client, &bob, space).await;
@@ -86,17 +91,86 @@ async fn last_decline_burns_progress_before_the_requester_reconnects() {
         .await
         .unwrap();
     let seq = first_client.wait_accepted(release, WAIT).await.unwrap();
-    eventually(worker, || async {
-        worker.space_info(space).await.unwrap().cursor >= seq
-    })
-    .await;
-    let open = worker
-        .request_snapshot(space, request)
+    for endpoint in [worker, &bob.endpoint] {
+        eventually(endpoint, || async {
+            endpoint.space_info(space).await.unwrap().cursor >= seq
+        })
+        .await;
+        let open = endpoint
+            .request_snapshot(space, request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(open.state, RequestState::Submitted);
+        assert_eq!(open.outcome, Some(Outcome::DeclinedByExecutor));
+        assert!(open.claim.is_none());
+        assert_eq!(open.last_generation, Generation(1));
+    }
+    BetweenWorkers {
+        first,
+        first_client,
+        bob,
+        client,
+        request,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn requester_cancels_after_one_worker_declines() {
+    let w = world::world().await;
+    let space = world::bare_space(&w).await;
+    let BetweenWorkers {
+        first,
+        first_client,
+        bob,
+        client,
+        request,
+    } = after_first_decline(&w, space).await;
+    let id = bob
+        .endpoint
+        .safety_control(
+            space,
+            rtk_delivery::SafetyCommand::Cancel {
+                request,
+                cleanup: Vec::new(),
+                reason: "stop before takeover".into(),
+            },
+        )
         .await
-        .unwrap()
         .unwrap();
-    assert_eq!(open.state, RequestState::Submitted);
-    assert_eq!(open.outcome, Some(Outcome::DeclinedByExecutor));
+    let seq = client.wait_accepted(id, WAIT).await.unwrap();
+    for endpoint in [&bob.endpoint, &first.endpoint, &w.alice.endpoint] {
+        eventually(endpoint, || async {
+            endpoint.space_info(space).await.unwrap().cursor >= seq
+        })
+        .await;
+        let closed = endpoint
+            .request_snapshot(space, request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(closed.state, RequestState::OperationallyClosed);
+        assert_eq!(closed.last_generation, Generation(1));
+        assert!(!closed.accepted && closed.result.is_none() && closed.claim.is_none());
+    }
+    first_client.close().await;
+    client.close().await;
+    world::shutdown(w).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn last_decline_burns_progress_before_the_requester_reconnects() {
+    let w = world::world().await;
+    let space = world::bare_space(&w).await;
+    let BetweenWorkers {
+        first,
+        first_client,
+        bob,
+        client,
+        request,
+    } = after_first_decline(&w, space).await;
+    let worker = &w.alice.endpoint;
+    let thread = worker.space_info(space).await.unwrap().main_thread;
     let take = worker
         .claim(space, thread, request, Generation(2))
         .await
@@ -312,6 +386,12 @@ async fn bundled_result_waits_for_erased_claim_proofs_and_survives_replay_once()
         .unwrap();
     w.client.wait_accepted(done, WAIT).await.unwrap();
     let result = worker.sent_ref(done).await.unwrap();
+    let text = worker
+        .send_text(space, thread, "unrelated conversation".into())
+        .await
+        .unwrap();
+    w.client.wait_accepted(text, WAIT).await.unwrap();
+    let later = worker.sent_ref(text).await.unwrap();
 
     // Check the real log has replaced both bodies before handing the file over.
     eventually(worker, || async {
@@ -352,7 +432,7 @@ async fn bundled_result_waits_for_erased_claim_proofs_and_survives_replay_once()
         .unwrap()
         .verify(&worker.device_key())
         .unwrap();
-    for target in [claim, progress, result] {
+    for target in [claim, progress, result, later] {
         let delivery = verified
             .items()
             .iter()
@@ -363,7 +443,10 @@ async fn bundled_result_waits_for_erased_claim_proofs_and_survives_replay_once()
                 _ => None,
             })
             .unwrap();
-        assert_eq!(delivery.mls.is_empty(), target != result);
+        assert_eq!(
+            delivery.mls.is_empty(),
+            target == claim || target == progress
+        );
     }
 
     let imported = reader.import_bundle(file.clone()).await.unwrap();
@@ -373,6 +456,13 @@ async fn bundled_result_waits_for_erased_claim_proofs_and_survives_replay_once()
             .iter()
             .any(|i| i.outcome == Some(Outcome::DependencyMissing))
     );
+    let later_index = verified.items().iter().position(|item|
+        matches!(item, BundleItem::Sequenced(d) if d.annotation.statement.message_ref()==later)).unwrap();
+    assert_eq!(
+        imported.items[later_index].waiting_for,
+        Some((space, claim.seq))
+    );
+    assert!(reader.body(later).await.is_err());
     let pending = reader
         .request_snapshot(space, request)
         .await
@@ -387,7 +477,8 @@ async fn bundled_result_waits_for_erased_claim_proofs_and_survives_replay_once()
     let client = world::connect(&w, &bob);
     client.connected(WAIT).await.unwrap();
     eventually(reader, || async {
-        reader.request_result(space, request).await.unwrap() == Some(ResultStatus::Completed)
+        reader.space_info(space).await.unwrap().cursor >= later.seq
+            && reader.request_result(space, request).await.unwrap() == Some(ResultStatus::Completed)
             && reader
                 .body(progress)
                 .await
@@ -414,6 +505,9 @@ async fn bundled_result_waits_for_erased_claim_proofs_and_survives_replay_once()
             panic!("result")
         };
         assert_eq!(body.output, b"finished");
+        assert!(
+            matches!(reader.body(later).await.unwrap().payload,Payload::Text(t) if t.text=="unrelated conversation")
+        );
         assert_eq!(
             reader.inbox_entry(result).await.unwrap().unwrap().state,
             InboxState::InboxOnly

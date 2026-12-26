@@ -1981,6 +1981,37 @@ async fn preflight_send(api: &api::Api, space: rtk_types::SpaceId) -> PreflightR
     preflight_mention(api, space, None, true).await
 }
 
+fn proposed_send(
+    space: rtk_types::SpaceId,
+    mentioned: Option<rtk_types::PrincipalId>,
+) -> MessageSendRequest {
+    MessageSendRequest {
+        space,
+        thread: None,
+        text: "would you see this?".into(),
+        idempotency_key: rtk_types::RequestId::from_bytes([61; 16]),
+        reply_to: None,
+        automatic: None,
+        quote: None,
+        mentions: mentioned
+            .into_iter()
+            .map(|principal| rtk_proto::Mention {
+                target: rtk_proto::MentionTarget::Principal(principal),
+                start: 6,
+                end: 9,
+            })
+            .collect(),
+        role_mentions: Vec::new(),
+        refs: Vec::new(),
+        attachments: Vec::new(),
+        wake: rtk_types::WakeLevel::None,
+        wake_targets: Vec::new(),
+        retention: None,
+        burn: None,
+        derivative_policy: None,
+    }
+}
+
 async fn preflight_mention(
     api: &api::Api,
     space: rtk_types::SpaceId,
@@ -1989,31 +2020,7 @@ async fn preflight_mention(
 ) -> PreflightResult {
     let reply = api
         .call::<ops::Preflight>(&PreflightRequest {
-            action: PreflightAction::Send(MessageSendRequest {
-                space,
-                thread: None,
-                text: "would you see this?".into(),
-                idempotency_key: rtk_types::RequestId::from_bytes([61; 16]),
-                reply_to: None,
-                automatic: None,
-                quote: None,
-                mentions: mentioned
-                    .into_iter()
-                    .map(|principal| rtk_proto::Mention {
-                        target: rtk_proto::MentionTarget::Principal(principal),
-                        start: 6,
-                        end: 9,
-                    })
-                    .collect(),
-                role_mentions: Vec::new(),
-                refs: Vec::new(),
-                attachments: Vec::new(),
-                wake: rtk_types::WakeLevel::None,
-                wake_targets: Vec::new(),
-                retention: None,
-                burn: None,
-                derivative_policy: None,
-            }),
+            action: PreflightAction::Send(proposed_send(space, mentioned)),
             cached_only,
         })
         .await;
@@ -2260,6 +2267,20 @@ async fn a_signed_withdrawal_is_applied_spread_and_refused_through_the_api() {
             .await,
         Outcome::PolicyDenied,
     );
+    // This space does not require locator. Only a message carrying one needs it.
+    let native = f.members[0]
+        .endpoint()
+        .create_space_locator(f.space)
+        .await
+        .unwrap();
+    let mut send = proposed_send(f.space, None);
+    send.refs
+        .push(Rce::new(&rtk_sdk::parse_locator(&native).unwrap()).unwrap());
+    let preview = |send: &MessageSendRequest| PreflightRequest {
+        action: PreflightAction::Send(send.clone()),
+        cached_only: true,
+    };
+    api::completed(a.call::<ops::Preflight>(&preview(&send)).await);
     let applied = api::completed(
         a.call::<ops::CapabilityWithdraw>(&withdrawal(release, &locator))
             .await,
@@ -2272,6 +2293,33 @@ async fn a_signed_withdrawal_is_applied_spread_and_refused_through_the_api() {
                 .await
         )
         .newly_withdrawn
+    );
+    let withdrawn = Outcome::CapabilityWithdrawn {
+        id: locator.clone(),
+    };
+    reported(
+        a.call::<ops::Preflight>(&preview(&send)).await,
+        withdrawn.clone(),
+    );
+    reported(a.call::<ops::MessageSend>(&send).await, withdrawn);
+    send.refs.clear();
+    api::completed(a.call::<ops::Preflight>(&preview(&send)).await);
+    assert!(matches!(
+        a.call::<ops::MessageSend>(&send).await.reply,
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: Outcome::DurablyQueued,
+                ..
+            }
+    ));
+    send.text.push('!');
+    reported(
+        a.call::<ops::Preflight>(&preview(&send)).await,
+        Outcome::CasConflict,
+    );
+    reported(
+        a.call::<ops::MessageSend>(&send).await,
+        Outcome::CasConflict,
     );
     let requiring: SpaceCreateRequest = serde_json::from_value(serde_json::json!({
         "name": "requires a withdrawn mechanism",

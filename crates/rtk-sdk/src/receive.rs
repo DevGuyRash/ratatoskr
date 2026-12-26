@@ -1105,6 +1105,16 @@ pub(crate) fn short(ctx: &Ctx<'_>) -> Result<Vec<(SpaceId, Seq)>> {
     }
     Ok(short)
 }
+/// A verified item at the next position may hold a later withdrawal
+/// behind it even after the initial resume, or after a bundle import.
+pub(crate) fn waiting_at_cursor(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
+    let Some(record) = space::find(tx, space)? else {
+        return Ok(false);
+    };
+    let next = Seq(record.cursor.0.saturating_add(1));
+    tx.exists(kind::AHEAD, &seq_key(space, next))
+}
+
 /// The position of the notice, still ahead of the cursor, that says a position still ahead burned.
 const BURNED_AHEAD: &str = "burned-ahead";
 
@@ -1165,7 +1175,12 @@ enum Processed {
     /// still be checked in log order, before the result that triggered the burn.
     RetiredProgress(DeliveryReport),
     Wait,
+    WaitUntil(Timestamp),
 }
+
+// A request that needs a fresher authority input cannot keep its space
+// waiting after its own deadline (§6.5, §10.1). One head per space.
+const REQUEST_WAIT: &str = "request-wait-deadline";
 
 /// Take one sequenced item. Everything that depends on order (MLS epochs, registers, edits,
 /// sender chains, the resume cursor) is applied strictly in sequence order: the next item is
@@ -1537,6 +1552,9 @@ fn drain_space(
                 learned |= asked;
                 ctx.tx.delete(kind::AHEAD, &key)?;
                 ctx.tx.delete(BURNED_AHEAD, &key)?;
+                if ctx.tx.exists(REQUEST_WAIT, space.as_bytes())? {
+                    ctx.tx.delete(REQUEST_WAIT, space.as_bytes())?;
+                }
                 applied = true;
             }
             Step::Waiting => return Ok((applied, learned)),
@@ -1684,6 +1702,15 @@ pub(crate) fn shown(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<Option<Sign
 }
 /// Try again the items that waited for their time. A driver calls this periodically.
 pub(crate) fn retry_early(ctx: &mut Ctx<'_>) -> Result<()> {
+    for (key, deadline) in ctx.tx.scan::<Timestamp>(REQUEST_WAIT, &[])? {
+        if deadline <= ctx.clock {
+            ctx.tx.delete(REQUEST_WAIT, &key)?;
+            let space = SpaceId::from_bytes(crate::store::exact(&key, "waiting request space")?);
+            if space::find(ctx.tx, space)?.is_some() {
+                drain(ctx, space, &mut Vec::new())?;
+            }
+        }
+    }
     for (key, ()) in ctx.tx.scan::<()>(EARLY, &[])? {
         ctx.tx.delete(EARLY, &key)?;
         let space = SpaceId::from_bytes(crate::store::exact(&key, "early item's space")?);
@@ -1742,10 +1769,14 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                     rtk_env::failpoint!("endpoint.apply_delivery")?;
                     report
                 }
-                Ok(Processed::Wait) => {
+                Ok(wait @ (Processed::Wait | Processed::WaitUntil(_))) => {
                     ctx.tx
                         .raw()
                         .execute_batch("ROLLBACK TO rtk_item; RELEASE rtk_item")?;
+                    if let Processed::WaitUntil(deadline) = wait {
+                        ctx.tx
+                            .put(REQUEST_WAIT, statement.space.as_bytes(), &deadline)?;
+                    }
                     return Ok(Step::Waiting);
                 }
                 Err(error) if item_error(&error) => {
@@ -1811,6 +1842,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
     crate::newcomer::after_item(ctx, statement.space)?;
     crate::acknowledgment::settle(ctx, statement.space)?;
     crate::request_close::settle(ctx, statement.space)?;
+    crate::derivation::finish_item(ctx, message)?;
     crate::verification::after_item(ctx, statement.space)?;
     Ok(Step::Applied)
 }
@@ -1942,7 +1974,11 @@ fn process_delivery(
         // MLS state was discarded: nothing can be decrypted until this device rejoins.
         return Ok(Processed::Done(quiet));
     }
-    if deliver.mls.is_empty() {
+    // A bundle may have arrived before its deadline, but remained buffered
+    // until a missing predecessor or thread policy became available.
+    if deliver.mls.is_empty()
+        || (bundle_state.is_some() && crate::bundle::expired(ctx, &record, &deliver)?)
+    {
         return header_only(ctx, &record, &annotation, &header, bundle_state.is_some());
     }
     foreign_delivery(ctx, &record, deliver, bundle_state)
@@ -2485,6 +2521,18 @@ fn foreign_delivery(
                 sender,
             ))));
         }
+        crate::succession::require_ready(ctx, space_id)?;
+        if !labeled_commit
+            && let Some(opening) = ctx.opening.take()
+            && let Some(app) = opening.apply(tx, &deliver)?
+        {
+            is_commit = Some(false);
+            return Ok(Decrypted::Application(Box::new((
+                app.plaintext,
+                app.aad,
+                app.sender,
+            ))));
+        }
         crate::endpoint::with_space_mls(ctx, space_id, |p, v| {
             let group = Group::from_space(space_id);
             match group.process(p, &mls, &header, v)? {
@@ -2591,7 +2639,8 @@ fn foreign_delivery(
                 ctx,
                 &annotation,
                 &header,
-                &mls,
+                // An invalid clear frame can itself contain a key. Keep only the denial.
+                if clear { &[] } else { &mls },
                 sender,
                 None,
                 step,
@@ -2682,6 +2731,8 @@ fn foreign_delivery(
     let waiting_control = matches!(&opened.body().payload,
         Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
             if name == space::ADMISSION_CONTROL);
+    // A mismatched header cannot tell us whether the opening contains a timed key.
+    let timed = opened.body().has_timed_attachments();
     let at = annotation.statement.delivered_at;
     let judged = at_time(ctx, at, |ctx| {
         let retention = header.statement.retention_class;
@@ -2703,23 +2754,43 @@ fn foreign_delivery(
         Err(Rejection::Step(4, Outcome::PolicyInputStale)) if waiting_control => {
             return Ok(Processed::Wait);
         }
-        // It waits for the sequencer's reservation, and no longer than anybody could run it.
         Err(Rejection::Step(4, Outcome::PolicyInputStale))
-            if deadline.is_some_and(|deadline| ctx.now < deadline)
-                && header.statement.budget_claim.is_some()
-                && header.statement.policy_generation
-                    <= space::header_generation(ctx.tx, record)?
-                && matches!(
-                    crate::budget::check(ctx, record, &header.statement),
-                    Err(SdkError::Outcome(Outcome::PolicyInputStale))
-                ) =>
+            if let Some(deadline) = deadline
+                && (facts::marks_in(ctx, record.space)?
+                    .revocation
+                    .is_none_or(|(_, read)| {
+                        at.saturating_since(read) > rtk_types::defaults::REVOCATION_FEED_FRESHNESS
+                    })
+                    || (header.statement.budget_claim.is_some()
+                        && header.statement.policy_generation
+                            <= space::header_generation(ctx.tx, record)?
+                        && matches!(
+                            crate::budget::check(ctx, record, &header.statement),
+                            Err(SdkError::Outcome(Outcome::PolicyInputStale))
+                        ))) =>
         {
-            return Ok(Processed::Wait);
+            // A delayed feed may still validate this request. Roll back
+            // the ratchet too so that a fresh signed feed can retry it.
+            if ctx.clock < deadline {
+                return Ok(Processed::WaitUntil(deadline));
+            }
+            return Ok(Processed::Done(deny(
+                ctx,
+                &annotation,
+                &header,
+                &mls,
+                sender.principal,
+                (!history_only).then_some(&record.policy),
+                4,
+                Outcome::TimedOut,
+                receipts,
+            )?));
         }
         Err(Rejection::Step(step, outcome)) => {
             // Step 1 already verified the opening. Keep evidence away from all normal
             // body readers, including those that read the raw message column.
             if step == 3
+                && !timed
                 && matches!(
                     outcome,
                     Outcome::HeaderMismatch
@@ -2751,6 +2822,29 @@ fn foreign_delivery(
             )?));
         }
     };
+    // §7.3, §8.6: a member who joined mid-request may never have seen even
+    // its signed header. It cannot judge who may terminate a dependent copy.
+    // Keep the chain position but neither plaintext nor recoverable ciphertext.
+    // A quote follows the target's burn feed independently of request parties (§6.7).
+    let subject = &header.statement;
+    if subject.kind != rtk_types::Kind::Request
+        && subject.op_class != OpClass::Control
+        && validated.body().quote.is_none()
+        && crate::request_close::burns_with_request(subject)
+        && !crate::request_close::known(ctx.tx, subject.space, subject.subject_request())?
+    {
+        return Ok(Processed::Done(deny(
+            ctx,
+            &annotation,
+            &header,
+            &[],
+            sender.principal,
+            (!history_only).then_some(&record.policy),
+            4,
+            Outcome::DependencyMissing,
+            receipts,
+        )?));
+    }
     ctx.tx.raw().execute_batch("SAVEPOINT received_apply")?;
     ctx.tx.put_with_secret(
         kind::MESSAGE,
@@ -3165,7 +3259,17 @@ impl Endpoint {
     /// return the reports of everything it let this endpoint apply, in sequence order: an item
     /// past a gap is held until the gap closes.
     pub async fn process_delivery(&self, deliver: Deliver) -> Result<Vec<DeliveryReport>> {
+        let opening = self.prepare_opening(&deliver).await;
+        self.apply_delivery(deliver, opening).await
+    }
+
+    pub(crate) async fn apply_delivery(
+        &self,
+        deliver: Deliver,
+        opening: Option<crate::opening::Opening>,
+    ) -> Result<Vec<DeliveryReport>> {
         self.run_changed(move |ctx| {
+            ctx.opening = opening;
             Ok(
                 match take(
                     ctx,

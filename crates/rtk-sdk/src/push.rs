@@ -66,6 +66,9 @@ fn load(tx: &Tx<'_>) -> Result<Option<Record>> {
 impl BrokerClient {
     /// Receive a content-free ping for this broker (§11.4). Only an admitted
     /// ping reads the device's cursors. No ping can dispatch a message.
+    /// Try the remaining spaces after a failed read, returning the first
+    /// failure at the end. Each read gets an equal share of the time left
+    /// for the spaces still to visit. The timeout bounds the whole pass.
     pub async fn receive_push_ping(&self, timeout: std::time::Duration) -> Result<PingDecision> {
         let decision = self
             .endpoint
@@ -79,9 +82,10 @@ impl BrokerClient {
         if decision == PingDecision::RateLimited {
             return Ok(decision);
         }
+        let started = tokio::time::Instant::now();
         tokio::time::timeout(timeout, async {
-            // A ping names a broker. Resolve its scope from the persisted
-            // appointments, including after the app has been restarted.
+            // Keep reading a pending departure through its removal commit.
+            // Once applied, the retained history no longer grants cursor access.
             let only = self.successor_space;
             let spaces = self
                 .endpoint
@@ -89,15 +93,26 @@ impl BrokerClient {
                     let (route, _) = crate::succession::Route::load(ctx, only)?;
                     Ok(crate::space::all(ctx.tx)?
                         .into_iter()
+                        .filter(|record| {
+                            record.state != crate::SpaceState::Removed && route.serves(record.space)
+                        })
                         .map(|record| record.space)
-                        .filter(|space| route.serves(*space))
                         .collect::<Vec<_>>())
                 })
                 .await?;
-            for space in spaces {
-                self.read_through(space, timeout).await?;
+            let mut first_error = None;
+            let total = spaces.len();
+            for (index, space) in spaces.into_iter().enumerate() {
+                let remaining = timeout.saturating_sub(started.elapsed());
+                let share = remaining / u32::try_from(total - index).unwrap_or(u32::MAX);
+                if share.is_zero() {
+                    return Err(Outcome::TimedOut.into());
+                }
+                if let Err(error) = self.read_through(space, share).await {
+                    first_error.get_or_insert(error);
+                }
             }
-            Ok(decision)
+            first_error.map_or(Ok(decision), Err)
         })
         .await
         .map_err(|_| crate::SdkError::Outcome(Outcome::TimedOut))?

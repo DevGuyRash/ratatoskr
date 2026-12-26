@@ -28,7 +28,8 @@ pub struct SendPreviewInput {
     pub wake: WakeLevel,
     pub wake_targets: BTreeSet<rtk_types::PrincipalId>,
     pub burn: Option<HeaderBurnClass>,
-    pub quote: Option<MessageRef>,
+    pub reply_to: Option<MessageRef>,
+    pub quote: Option<rtk_proto::Quote>,
 }
 
 impl Endpoint {
@@ -154,11 +155,13 @@ impl Endpoint {
         .await
     }
     /// Evaluate send's space, posting-right, wake-shape and retention gates without queuing,
-    /// allocating identifiers, making a claim, opening content or recording a disclosure.
+    /// allocating identifiers, consuming a view or recording a disclosure. Quoted excerpts
+    /// are checked against the held body without returning its contents.
     /// Recipient-local consent is deliberately absent: the surface must report it unknown.
     pub async fn preflight_send(&self, input: SendPreviewInput) -> Result<SendPreview> {
         self.inspect(move |ctx| {
-            send_in(ctx, input, TextFacts::default()).map(|(preview, _)| preview)
+            let (compose, deadlines) = input.compose(ctx, String::new())?;
+            send_in(ctx, compose, deadlines).map(|(preview, _)| preview)
         })
         .await
     }
@@ -169,73 +172,113 @@ impl Endpoint {
         input: SendPreviewInput,
         text: String,
         mentions: Vec<rtk_proto::Mention>,
-        reply: Option<MessageRef>,
         automatic: Option<bool>,
         retention: Option<rtk_types::RetentionClass>,
     ) -> Result<(SendPreview, EndpointPreview)> {
         self.inspect(move |ctx| {
-            let space = input.space;
-            let thread = input.thread;
-            let wake = rtk_wake::WakeRequest::new(input.wake, input.wake_targets.iter().copied())?;
-            let mut operation =
-                rtk_policy::OperationRequest::new("send", rtk_codec::to_vec(&text)?);
-            let (mut preview, delivery) = send_in(
-                ctx,
-                input,
-                TextFacts {
-                    text,
-                    mentions,
-                    reply,
-                    automatic,
-                    retention,
-                },
-            )?;
-            operation.thread = Some(thread.unwrap_or(preview.info.main_thread));
-            operation.wake_requested = wake.wake_requested();
-            let evaluated = evaluate_in(
-                ctx,
-                space,
-                operation,
-                rtk_explain::preflight::ActionKind::Text(wake),
-                None,
-                delivery,
-            )?;
-            preview.snapshot = evaluated.report.snapshot_id.0;
-            Ok((preview, evaluated))
+            let (mut compose, deadlines) = input.compose(ctx, text)?;
+            compose.mentions = mentions;
+            compose.automatic = automatic;
+            compose.retention = retention;
+            preview_in(ctx, compose, deadlines)
+        })
+        .await
+    }
+
+    /// Inspect the actual text submission before uploading its attachments. An identical
+    /// retry reuses the previous entry, so there is no new delivery to predict.
+    pub async fn preview_submission(
+        &self,
+        mut compose: crate::Compose,
+        copies: Vec<(MessageRef, usize)>,
+        max_bytes: u64,
+        deadlines: Vec<rtk_types::Timestamp>,
+        key: rtk_types::RequestId,
+        intent: [u8; 32],
+    ) -> Result<Option<(SendPreview, EndpointPreview)>> {
+        self.inspect(move |ctx| {
+            for (source, index) in copies {
+                crate::attachment::copy_source(ctx, source, index, compose.space, max_bytes)?
+                    .map_err(SdkError::Outcome)?;
+                compose.derived_from.insert(source);
+            }
+            if crate::outbox::replay_idempotent(ctx, compose.space, key, intent)?.is_some() {
+                return Ok(None);
+            }
+            preview_in(ctx, compose, deadlines).map(Some)
         })
         .await
     }
 }
 
-#[derive(Default)]
-struct TextFacts {
-    text: String,
-    mentions: Vec<rtk_proto::Mention>,
-    reply: Option<MessageRef>,
-    automatic: Option<bool>,
-    retention: Option<rtk_types::RetentionClass>,
+impl SendPreviewInput {
+    fn compose(
+        self,
+        ctx: &crate::endpoint::Ctx<'_>,
+        text: String,
+    ) -> Result<(crate::Compose, Vec<rtk_types::Timestamp>)> {
+        let thread = match self.thread {
+            Some(thread) => thread,
+            None => crate::space::load(ctx.tx, self.space)?.main_thread,
+        };
+        let mut compose = crate::Compose::new(
+            self.space,
+            thread,
+            rtk_proto::Payload::Text(rtk_proto::TextPayload {
+                text,
+                supersedes: None,
+            }),
+        );
+        compose.wake = self.wake;
+        compose.wake_targets = self.wake_targets;
+        compose.reply_to = self.reply_to;
+        compose.quote = self.quote;
+        compose.burn = self.burn;
+        Ok((compose, self.attachment_deadlines))
+    }
+}
+
+fn preview_in(
+    ctx: &mut crate::endpoint::Ctx<'_>,
+    compose: crate::Compose,
+    deadlines: Vec<rtk_types::Timestamp>,
+) -> Result<(SendPreview, EndpointPreview)> {
+    let rtk_proto::Payload::Text(rtk_proto::TextPayload {
+        text,
+        supersedes: None,
+    }) = &compose.payload
+    else {
+        return Err(Outcome::Malformed.into());
+    };
+    let space = compose.space;
+    let wake = rtk_wake::WakeRequest::new(compose.wake, compose.wake_targets.iter().copied())?;
+    let mut operation = rtk_policy::OperationRequest::new("send", rtk_codec::to_vec(text)?);
+    operation.thread = Some(compose.thread);
+    operation.wake_requested = wake.wake_requested();
+    let (mut preview, delivery) = send_in(ctx, compose, deadlines)?;
+    let evaluated = evaluate_in(
+        ctx,
+        space,
+        operation,
+        rtk_explain::preflight::ActionKind::Text(wake),
+        None,
+        delivery,
+    )?;
+    preview.snapshot = evaluated.report.snapshot_id.0;
+    Ok((preview, evaluated))
 }
 
 fn send_in(
     ctx: &mut crate::endpoint::Ctx<'_>,
-    input: SendPreviewInput,
-    facts: TextFacts,
+    mut compose: crate::Compose,
+    attachment_deadlines: Vec<rtk_types::Timestamp>,
 ) -> Result<(SendPreview, Delivery)> {
-    let SendPreviewInput {
-        attachment_deadlines,
-        space,
-        thread,
-        wake,
-        wake_targets,
-        burn,
-        quote,
-    } = input;
-
+    let space = compose.space;
+    let to = compose.thread;
     let record = crate::space::load(ctx.tx, space)?;
     crate::space::require_sendable(&record)?;
-    crate::withdrawal::require_usable(ctx.tx, &record.group.required)?;
+    crate::outbox::check_mechanisms(ctx, &record, &compose.payload, &compose.refs)?;
     let kind = rtk_types::Kind::Text;
-    let to = thread.unwrap_or(record.main_thread);
     if !record.policy.posts(ctx.principal()?, &kind, to, ctx.now) {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -253,35 +296,21 @@ fn send_in(
     }
     let ceremony_required = (membership_grew && human && record.policy.policy.expansion_hold)
         || crate::egress::held(ctx, space)?;
-    if let Some(thread) = thread
-        && !crate::space::knows_thread(ctx.tx, &record, thread)?
-    {
+    if !crate::space::knows_thread(ctx.tx, &record, to)? {
         return Err(Outcome::NotFound.into());
     }
-    crate::outbox::check_wake_targets(ctx, space, &wake_targets)?;
-    rtk_wake::WakeRequest::new(wake, wake_targets.iter().copied())?;
-    let mut compose = crate::Compose::new(
-        space,
-        to,
-        rtk_proto::Payload::Text(rtk_proto::TextPayload {
-            text: facts.text,
-            supersedes: None,
-        }),
-    );
-    compose.mentions = facts.mentions;
-    compose.wake_targets = wake_targets;
-    compose.reply_to = facts.reply;
-    compose.automatic = facts.automatic;
-    compose.burn = burn;
+    crate::outbox::check_wake_targets(ctx, space, &compose.wake_targets)?;
+    rtk_wake::WakeRequest::new(compose.wake, compose.wake_targets.iter().copied())?;
+    crate::ops::prepare_quote(ctx, &mut compose)?;
     crate::ops::prepare_reply(ctx, &compose)?;
     crate::mention::prepare(ctx, &mut compose)?;
-    let class = crate::outbox::chosen_burn(ctx, &record, &compose)?;
-    let envelope = crate::outbox::send_envelope(ctx, &record, to, facts.retention)?;
+    let (class, _) = crate::outbox::inherited_burn(ctx, &record, &compose)?;
+    let envelope = crate::outbox::send_envelope(ctx, &record, to, compose.retention)?;
     let delivery = Delivery {
         mentions: compose.mentions,
-        reply_to: facts.reply,
+        reply_to: compose.reply_to,
         burn: Some(class.clone()),
-        retention: facts.retention,
+        retention: compose.retention,
         ..Default::default()
     };
     let mut conflicts = Vec::new();
@@ -300,28 +329,6 @@ fn send_in(
     }
     if let Err(error) = rtk_retention::policy::check_send(&envelope, &class, ctx.now) {
         conflicts.push(rtk_types::HasOutcome::outcome(&error));
-    }
-    if let Some(quote) = quote {
-        let held = crate::receive::message(ctx.tx, quote.space, quote.seq)?
-            .filter(|held| held.reference() == quote)
-            .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-        let reply = rtk_retention::derivatives::SourceClass {
-            source: quote,
-            sequenced_at: ctx.now,
-            burn: class,
-            retention: envelope.retention,
-        };
-        let source = rtk_retention::derivatives::SourceClass {
-            source: quote,
-            sequenced_at: held.annotation.statement.delivered_at,
-            burn: held.header.statement.burn_class.clone(),
-            retention: held.header.statement.retention_class,
-        };
-        if let Err(error) =
-            rtk_retention::derivatives::check_quote_class(&reply, &source, &envelope)
-        {
-            conflicts.push(rtk_types::HasOutcome::outcome(&error));
-        }
     }
     let destinations = crate::gateway_inventory::records(ctx, space)?
         .into_iter()
@@ -368,6 +375,43 @@ impl Endpoint {
             .preview_operation(space, operation, kind, capability, None)
             .await?
             .report)
+    }
+
+    /// The label is for the primary space. Bind every destination's registration
+    /// decision to the same read transaction without recording a growth proposal.
+    pub async fn preview_notify(
+        &self,
+        spaces: Vec<SpaceId>,
+        platform: String,
+        operation: rtk_policy::OperationRequest,
+        kind: rtk_explain::preflight::ActionKind,
+    ) -> Result<EndpointPreview> {
+        self.inspect(move |ctx| {
+            let primary = *spaces.first().ok_or(Outcome::Malformed)?;
+            let mut positions = Vec::with_capacity(spaces.len());
+            for space in spaces {
+                let record = crate::space::load(ctx.tx, space)?;
+                crate::consent::check_notify(ctx, &record, platform.clone())?;
+                if let Some(proposal) = crate::space::changes(ctx, &record)?.proposal {
+                    return Err(SdkError::CeremonyRequired(proposal.id));
+                }
+                positions.push((
+                    space,
+                    record.cursor,
+                    record.membership_generation,
+                    record.acknowledged_generation,
+                    rtk_crypto::sha256(&rtk_codec::to_vec(&record.policy)?),
+                ));
+            }
+            let mut preview =
+                evaluate_in(ctx, primary, operation, kind, None, Delivery::default())?;
+            preview.report.snapshot_id.0 = rtk_crypto::sha256(&rtk_codec::to_vec(&(
+                preview.report.snapshot_id.0,
+                positions,
+            ))?);
+            Ok(preview)
+        })
+        .await
     }
 
     /// A new request has an intended audience and acceptance contract, but no signed

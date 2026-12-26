@@ -25,14 +25,28 @@ pub struct DeclaredBridge {
     pub mode: rtk_proto::BridgeMode,
 }
 
+// Serde calls this only for a supplied key. Keep explicit null through typed
+// clients and forwarding so the SDK can distinguish withdrawal from omission.
+fn declaration<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(input).map(Some)
+}
+
+/// Set wake_tier, declared_enforcement, declared_reach or declared_disclosure to null to withdraw it.
 /// The card fields that are edited. An absent field keeps what the card says; an empty string
 /// removes the gateway or hides the handle. A space's name, join mode, admission key, label and
 /// egress summary follow from the space, and it declares no availability or handle.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct CardEdit {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub declared_disclosure: Option<CardDisclosure>,
+    #[serde(
+        default,
+        deserialize_with = "declaration",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Option<CardDisclosure>")]
+    pub declared_disclosure: Option<Option<CardDisclosure>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -45,17 +59,29 @@ pub struct CardEdit {
     /// Declared policy, never a live state; availability changes at most once an hour.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accepts_introductions: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "declaration",
+        skip_serializing_if = "Option::is_none"
+    )]
     #[schemars(with = "Option<Via<WakeTier>>")]
-    pub wake_tier: Option<WakeTier>,
+    pub wake_tier: Option<Option<WakeTier>>,
     /// Controller claim only. Does not grant authority or prove confinement.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "declaration",
+        skip_serializing_if = "Option::is_none"
+    )]
     #[schemars(with = "Option<Via<rtk_types::EnforcementClass>>")]
-    pub declared_enforcement: Option<rtk_types::EnforcementClass>,
+    pub declared_enforcement: Option<Option<rtk_types::EnforcementClass>>,
     /// Controller claim about where the endpoint lives.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "declaration",
+        skip_serializing_if = "Option::is_none"
+    )]
     #[schemars(with = "Option<Via<rtk_types::ReachClass>>")]
-    pub declared_reach: Option<rtk_types::ReachClass>,
+    pub declared_reach: Option<Option<rtk_types::ReachClass>>,
     /// The HTTPS origin of the gateway this principal operates.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gateway: Option<String>,

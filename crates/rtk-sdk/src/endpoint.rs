@@ -142,6 +142,10 @@ pub(crate) struct Inner {
     pub effect_locks: crate::effect::EffectLocks,
     /// One complete evidence replay per space, shared by every endpoint client.
     pub evidence_locks: crate::evidence::ReplayLocks,
+    /// One speculative MLS application opening at a time per group.
+    pub openings: SharedLocks<SpaceId>,
+    #[cfg(feature = "test-support")]
+    pub opened: std::sync::OnceLock<Box<dyn Fn(SpaceId) + Send + Sync>>,
     /// One sender at a time for each commit that `commit_native_change` sends.
     pub commit_locks: SharedLocks<crate::OutboxId>,
     /// Wake state that lasts across dispatches.
@@ -233,6 +237,7 @@ pub(crate) struct Ctx<'a> {
     pub unjudged: std::cell::Cell<bool>,
     /// Whether waiting items may be tried now ([`crate::receive::retry_waiting`]).
     pub waiting: std::cell::Cell<crate::receive::Waiting>,
+    pub opening: Option<crate::opening::Opening>,
 }
 
 impl Ctx<'_> {
@@ -374,6 +379,7 @@ pub(crate) fn supported() -> BTreeSet<CapabilityId> {
         .map(|def| def.capability_id())
         .collect();
     for extra in [
+        rtk_types::capabilities::SPACE_CONTROLS,
         "space.direct",
         rtk_types::capabilities::SPACE_BRIDGED_PAIR,
         rtk_types::capabilities::SPACE_TRANSPARENT,
@@ -725,6 +731,9 @@ impl Endpoint {
                 duplicate: std::sync::atomic::AtomicBool::new(false),
                 effect_locks: Default::default(),
                 evidence_locks: Default::default(),
+                openings: Default::default(),
+                #[cfg(feature = "test-support")]
+                opened: Default::default(),
                 commit_locks: Default::default(),
                 wake: Mutex::new(crate::dispatch::WakeRuntime::new(config.wake)),
                 told_public: Default::default(),
@@ -1206,6 +1215,7 @@ impl Inner {
                 delegate: None,
                 unjudged: std::cell::Cell::new(false),
                 waiting: std::cell::Cell::default(),
+                opening: None,
             };
             if ctx.preview.is_some() {
                 return apply(&mut ctx);

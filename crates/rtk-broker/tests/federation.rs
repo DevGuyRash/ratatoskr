@@ -94,6 +94,7 @@ on_both! {
     receipts_for_a_private_space_at_a_peer_find_nothing => receipts_nowhere;
     many_spaces_at_a_stopped_partner_hold_up_no_message_at_home => many_spaces_away;
     a_silent_peer_holds_up_no_other_request_and_no_delivery => silent_peer;
+    two_silent_partners_leave_room_for_home_delivery => two_silent_partners;
     a_silent_peer_does_not_hold_a_home_send_in_the_same_https_batch => silent_https;
     a_commit_that_waits_for_a_silent_home_holds_up_no_other_space => silent_home;
     what_a_silent_peer_leaves_open_leaves_room_for_others => room_beside_the_silent;
@@ -1671,6 +1672,111 @@ async fn reaches(seen: &tokio::sync::watch::Sender<usize>, count: usize) {
     );
 }
 
+/// Both links answer discovery but hold every forwarded read. The client
+/// offers 48 different spaces to each partner, then publishes at home on
+/// that same socket, without waiting for the excess reads to be refused.
+async fn two_silent_partners(env: Env) {
+    let ca = PeerCa::new();
+    let site = Site::main(&env, &ca, "r.peers.test", env.org.id, "r.example");
+    let (left, right) = (Org::new(false), Org::new(false));
+    let pin = |name: &str, org: OrgId| {
+        let key = FakePeer::key_below(site.id());
+        let peer = Peer {
+            key: key.verifying_key(),
+            name: name.into(),
+            address: ([127, 0, 0, 1], rtk_testkit::free_port()).into(),
+            roots: vec![ca.root()],
+            orgs: [org].into(),
+            kt: peer_kt([org]),
+            handle_domains: BTreeSet::new(),
+        };
+        (peer, ca.issue(name), key)
+    };
+    let (a, cert_a, key_a) = pin("a.peers.test", left.id);
+    let (b, cert_b, key_b) = pin("b.peers.test", right.id);
+    let trust = [&env.org, &left, &right].map(|org| org.anchor.clone());
+    let broker = site
+        .start(
+            &env,
+            vec![a, b],
+            Start {
+                trust: Some(trust.into()),
+                ..Start::default()
+            },
+        )
+        .await;
+    let mut a = FakePeer::connect(&site, &ca, &cert_a, key_a, None).await;
+    let mut b = FakePeer::connect(&site, &ca, &cert_b, key_b, None).await;
+    wait_peered(&broker, a.id).await;
+    wait_peered(&broker, b.id).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut reader = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let (home, added) = space_with(&mut owner, &mut [&mut reader]).await;
+    let seen_a = tokio::sync::watch::Sender::new(0);
+    let seen_b = tokio::sync::watch::Sender::new(0);
+    async fn hold(peer: &mut FakePeer, prefix: u8, seen: &tokio::sync::watch::Sender<usize>) {
+        loop {
+            match peer.recv(WAIT).await.expect("partner link stays open") {
+                PeerMessage::Locate { id, space, .. } => {
+                    let relays = (space.as_bytes()[0] == prefix).then_some(0);
+                    peer.send(&PeerMessage::Located { id, relays }).await;
+                }
+                PeerMessage::Request { space, .. } => {
+                    assert_eq!(space.as_bytes()[0], prefix);
+                    seen.send_modify(|n| *n += 1);
+                }
+                _ => {}
+            }
+        }
+    }
+    let probes = |owner: &mut Client, prefix, count| {
+        (0..count)
+            .map(|_| {
+                let mut id = random16();
+                id[0] = prefix;
+                owner.frame(&read(SpaceId::from_bytes(id)))
+            })
+            .collect::<Vec<_>>()
+    };
+    let story = async {
+        let mut first = probes(&mut owner, 1, 48);
+        first.extend(probes(&mut owner, 2, 32));
+        owner.send_frames(first).await;
+        reaches(&seen_a, 48).await;
+        reaches(&seen_b, 32).await;
+        let mut batch = probes(&mut owner, 2, 16);
+        let send = message(&owner.id, home, 1, &Spec::text(), b"at home");
+        batch.push(owner.frame(&send));
+        let mut corrs = owner.send_frames(batch).await;
+        let corr = corrs.pop().unwrap();
+        let accepted: SendAccepted = owner.response(corr).await.unwrap().open().unwrap();
+        assert_eq!(accepted.annotation.statement.seq, Seq(added + 1));
+        let delivered = items(&mut reader, 1, WAIT).await;
+        assert_eq!(delivered[0].body().unwrap(), b"at home");
+        assert_eq!(
+            delivered[0].annotation().statement.message_ref(),
+            accepted.annotation.statement.message_ref()
+        );
+        for corr in corrs {
+            let answer = owner.response(corr).await.unwrap();
+            assert_eq!(
+                retry_after(&answer).unwrap().as_millis(),
+                Start::default().limits.retry_after_ms
+            );
+        }
+        assert_eq!((*seen_a.borrow(), *seen_b.borrow()), (48, 32));
+    };
+    tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(20), story) => result.expect("home progress before the 30-second peer timeout"),
+        () = hold(&mut a, 1, &seen_a) => unreachable!(),
+        () = hold(&mut b, 2, &seen_b) => unreachable!(),
+    }
+    owner.close().await;
+    reader.close().await;
+    drop((a, b));
+    broker.stop().await;
+}
+
 /// While a partner's server leaves requests unanswered, a device goes on sending and receiving in its
 /// spaces at home, also with more such requests than a connection holds. Those beyond are refused.
 async fn silent_peer(env: Env) {
@@ -2372,14 +2478,14 @@ async fn silent_partner(env: Env) {
     a.stop().await;
 }
 
-/// A peer that has a space takes a message, a commit and a read and says nothing. It may have stored
-/// the first two, so the device hears that nobody knows. Once the peer's link is down, a message
+/// A peer takes a message, a commit, a policy change and a read but says nothing. It may have stored
+/// the first three, so the device hears that nobody knows. Once the peer's link is down, a message
 /// surely did not leave, and the device hears that too.
 async fn unanswered_send(env: Env) {
     let f_org = Org::new(false);
     let (_, a, mut fake) = with_fake_peer(&env, &f_org, None).await;
     let space = SpaceId::from_bytes(random16());
-    let ids = [env.org.identity(), env.org.identity(), env.org.identity()];
+    let ids = std::array::from_fn::<_, 4, _>(|_| env.org.identity());
     let send = |id: &Identity| {
         Frame::wrap(0, &message(id, space, 0, &Spec::text(), b"anybody there?")).unwrap()
     };
@@ -2387,6 +2493,17 @@ async fn unanswered_send(env: Env) {
         (send(&ids[0]), Outcome::OutcomeUnknown { reason: None }),
         (
             Frame::wrap(0, &commit(&ids[1], space, 0, Generation(1), &[], &[])).unwrap(),
+            Outcome::OutcomeUnknown { reason: None },
+        ),
+        (
+            Frame::wrap(
+                0,
+                &rtk_broker::wire::PolicyChange {
+                    space,
+                    policy: rtk_broker::SpacePolicy::new_private(ids[2].principal),
+                },
+            )
+            .unwrap(),
             Outcome::OutcomeUnknown { reason: None },
         ),
         (
@@ -2407,7 +2524,7 @@ async fn unanswered_send(env: Env) {
     }
     let hears = async {
         let mut taken = 0;
-        while taken < 3 {
+        while taken < ids.len() {
             match fake.recv(WAIT).await {
                 Some(PeerMessage::Locate { id, .. }) => {
                     let relays = Some(0);

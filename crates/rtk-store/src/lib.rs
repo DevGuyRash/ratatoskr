@@ -377,6 +377,15 @@ pub trait SequencedTxn: Sized + Send {
     ) -> impl Future<Output = StoreResult<()>> + Send {
         async { Err(StoreError::Refused(Outcome::CapabilityAbsent)) }
     }
+    /// Read applied journal records for this space or a non-space scope without borrowing
+    /// another writer or pool connection. The broker settles blocked scopes first.
+    fn journal_values(
+        &mut self,
+        kind: JournalKind,
+        scope: Scope,
+        keys: &[DedupKey],
+    ) -> impl Future<Output = StoreResult<Vec<Option<Vec<u8>>>>> + Send;
+
     /// Require E1 through commit. Local transactions already have this property.
     fn require_e1(&mut self) -> impl Future<Output = StoreResult<()>> + Send {
         async { Ok(()) }

@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use rtk_proto::{BrokerId, Frame, caps, ops as core_ops};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
 use rtk_types::{DurationMs, OrgId, PrincipalId, SpaceId};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use tokio::task::JoinSet;
 
 use crate::config::Limits;
@@ -20,11 +21,11 @@ use crate::server::Server;
 use crate::session::{Session, dispatch, only_asks, refusal, spaces_of};
 use crate::wire;
 
-/// Keep the existing window at one partner, with another half-window for
-/// local work, route discovery and other partners. Charge a route only once
-/// it is known, never wait for the actor or the lookup during placement.
+/// Half of the spare window lets another partner progress and half
+/// remains available for home even when several partners are silent.
+const RUNNING: usize = 96;
 const PER_PEER: usize = 64;
-const RUNNING: usize = PER_PEER + PER_PEER / 2;
+const FOREIGN: usize = PER_PEER + (RUNNING - PER_PEER) / 2;
 /// Additional waiting requests, together at most one request body.
 const WAITING: usize = 256;
 /// Request bodies of the largest size that the answers may come to together until they are taken. A read
@@ -40,30 +41,51 @@ enum Lane {
 
 /// Session permits are keyed by configured brokers, never by untrusted space IDs.
 /// Completion and cancellation both return the permit.
-#[derive(Default)]
-pub(crate) struct PeerSlots(Mutex<HashMap<BrokerId, Arc<tokio::sync::Semaphore>>>);
+pub(crate) struct PeerSlots {
+    foreign: Semaphore,
+    peers: Mutex<HashMap<BrokerId, Arc<Semaphore>>>,
+}
+
+impl Default for PeerSlots {
+    fn default() -> Self {
+        Self {
+            foreign: Semaphore::new(FOREIGN),
+            peers: Mutex::default(),
+        }
+    }
+}
 
 impl PeerSlots {
+    /// Charge even a discovery or a request waiting for several homes.
+    /// Waiting for a permit here would itself occupy a running slot.
+    pub(crate) fn reserve(&self, limits: &Limits) -> BrokerResult<SemaphorePermit<'_>> {
+        self.foreign.try_acquire().map_err(|_| overloaded(limits))
+    }
+
     pub(crate) fn take(
         &self,
         peer: BrokerId,
         limits: &Limits,
-    ) -> BrokerResult<tokio::sync::OwnedSemaphorePermit> {
-        let mut slots = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        slots
+    ) -> BrokerResult<(SemaphorePermit<'_>, OwnedSemaphorePermit)> {
+        let foreign = self.reserve(limits)?;
+        let mut slots = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        let place = slots
             .entry(peer)
-            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(PER_PEER)))
+            .or_insert_with(|| Arc::new(Semaphore::new(PER_PEER)))
             .clone()
             .try_acquire_owned()
-            .map_err(|_| overloaded(limits))
+            .map_err(|_| overloaded(limits))?;
+        Ok((foreign, place))
     }
 
     pub(crate) fn full(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .any(|s| s.available_permits() == 0)
+        self.foreign.available_permits() == 0
+            || self
+                .peers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .any(|s| s.available_permits() == 0)
     }
 }
 

@@ -713,6 +713,9 @@ pub struct AckRequest {
     /// Say `acted-upon` instead of `acknowledged-by-agent` (PRD §9.2). Neither implies the other.
     #[serde(default)]
     pub acted_upon: bool,
+    /// Keep a moderator-only report before an acknowledgment that may burn this message (§9.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserve_for_report: Option<bool>,
 }
 
 /// Read or long-poll a bounded page. A stream uses exactly these parameters.
@@ -1198,9 +1201,19 @@ fn bundle_uploads<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Transfer
     Ok(uploads)
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BundleWait {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<Seq>")]
+    pub position: Seq,
+    pub count: u64,
+}
+
 /// Bundle progress and exact per-item outcomes, including stale history.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BundleResult {
+    pub waiting: Vec<BundleWait>,
     pub accepted: u64,
     pub history: u64,
     pub rejected: u64,

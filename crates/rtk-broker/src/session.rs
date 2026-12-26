@@ -266,7 +266,7 @@ pub(crate) struct Session {
     nonces: Mutex<NonceWindow>,
     /// The subscriptions and the frames ready to send.
     pub(crate) outbox: tokio::sync::Mutex<Outbox>,
-    /// One partner cannot hold every request slot of a device (§15.2).
+    /// Reserve home capacity against all partner waits together (§15.2).
     peer_slots: crate::lanes::PeerSlots,
     /// Places for questions to the homes of devices that this session adds.
     pub(crate) questions: tokio::sync::Semaphore,
@@ -1188,8 +1188,8 @@ impl Session {
         ended(&self.closer, self.expires, now)
     }
 
-    /// Up to `max` frames ready to send: live items already received, then at most one store
-    /// page of catch-up work.
+    /// Up to `max` frames ready to send, taking at most one completed catch-up page.
+    /// A pending store read never owns either delivery lock.
     pub(crate) async fn ready_frames<P, J>(
         &self,
         shared: &Arc<Shared<P, J>>,
@@ -1214,7 +1214,9 @@ impl Session {
         }
         let mut live = self.live.lock().await;
         let mut outbox = self.outbox.lock().await;
-        outbox.fill(shared, &mut live, max).await
+        outbox
+            .fill(shared, &mut live, max, &self.delivery_changed)
+            .await
     }
 
     /// Whether something is still to be sent: catch-up work, or live frames that a page's byte
@@ -1352,6 +1354,12 @@ struct Sub {
     burns: Arc<crate::hub::Burns>,
 }
 
+impl Sub {
+    fn pending(&self) -> bool {
+        !self.removed && (self.catch_up != CatchUp::Live || self.lagged.load(Ordering::Acquire))
+    }
+}
+
 /// A frame waiting to be sent, with the space-log item it carries (its space, position, and
 /// the space's burn count when its content was produced), if it carries one.
 struct Ready {
@@ -1359,20 +1367,36 @@ struct Ready {
     item: Option<(SpaceId, Seq, u64)>,
 }
 
+/// One blocked read leaves a second slot for other spaces. Only the
+/// outbox advances the cursor, after collecting a successful page.
+const PAGE_READS: usize = 2;
+
+struct Page {
+    frames: Vec<Ready>,
+    last: Option<Seq>,
+    removed_at: Option<Seq>,
+}
+
 /// A session's delivery state.
 pub(crate) struct Outbox {
     pub(crate) tx: mpsc::Sender<Live>,
     spaces: BTreeMap<SpaceId, Sub>,
     last_page: Option<SpaceId>,
+    reading: Vec<(SpaceId, oneshot::Receiver<BrokerResult<Page>>)>,
     ready: VecDeque<Ready>,
 }
 
 impl Outbox {
+    fn follows(&self, space: SpaceId) -> bool {
+        self.spaces.get(&space).is_some_and(|sub| !sub.removed)
+    }
+
     fn new(tx: mpsc::Sender<Live>) -> Self {
         Self {
             tx,
             spaces: BTreeMap::new(),
             last_page: None,
+            reading: Vec::new(),
             ready: VecDeque::new(),
         }
     }
@@ -1389,11 +1413,7 @@ impl Outbox {
         J: JournalStore + Clone + 'static,
     {
         // A device that was removed and added again subscribes anew.
-        if self
-            .spaces
-            .get(&cursor.space)
-            .is_some_and(|sub| !sub.removed)
-        {
+        if self.follows(cursor.space) {
             return Ok(());
         }
         // Refused before anything is subscribed, so a refusal leaves nothing to undo.
@@ -1439,9 +1459,7 @@ impl Outbox {
 
     /// Whether any subscription still has catch-up work.
     fn catching_up(&self) -> bool {
-        self.spaces.values().any(|sub| {
-            !sub.removed && (sub.catch_up != CatchUp::Live || sub.lagged.load(Ordering::Acquire))
-        })
+        self.spaces.values().any(Sub::pending)
     }
 
     /// Take in one live item or frame.
@@ -1453,7 +1471,15 @@ impl Outbox {
                 let Some(sub) = self.spaces.get_mut(&item.space) else {
                     return;
                 };
-                if sub.removed || sub.catch_up != CatchUp::Live || item.seq <= sub.delivered {
+                if sub.removed || item.seq <= sub.delivered {
+                    return;
+                }
+                if sub.catch_up != CatchUp::Live {
+                    // Fan-out is already armed during Tail. Its snapshot
+                    // may predate this item, so read again before going live.
+                    if sub.catch_up == CatchUp::Tail {
+                        sub.lagged.store(true, Ordering::Release);
+                    }
                     return;
                 }
                 if item.seq != after(sub.delivered) {
@@ -1478,12 +1504,13 @@ impl Outbox {
         }
     }
 
-    /// Up to `max` frames ready to send, doing at most one store page of catch-up work.
+    /// Drain live items and accept at most one completed catch-up page before handoff.
     async fn fill<P, J>(
         &mut self,
         shared: &Arc<Shared<P, J>>,
         live: &mut mpsc::Receiver<Live>,
         max: usize,
+        changed: &tokio::sync::watch::Sender<()>,
     ) -> BrokerResult<Vec<Frame>>
     where
         P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -1494,6 +1521,7 @@ impl Outbox {
         if shared.journals.mode() == crate::journal::ServingMode::FailClosed {
             while live.try_recv().is_ok() {}
         }
+        let room = self.ready.len() < max;
         while shared.journals.mode() != crate::journal::ServingMode::FailClosed
             && self.ready.len() < max
         {
@@ -1502,25 +1530,11 @@ impl Outbox {
                 Err(_) => break,
             }
         }
-        if self.ready.len() < max {
-            // Rotate pages so a busy space routed by cursor cannot
-            // monopolize a shared session's catch-up work.
-            use std::ops::Bound::{Excluded, Unbounded};
-            let start = self.last_page.map_or(Unbounded, Excluded);
-            let space = self
-                .spaces
-                .range((start, Unbounded))
-                .chain(self.spaces.iter())
-                .take(self.spaces.len())
-                .find(|(_, sub)| {
-                    !sub.removed
-                        && (sub.catch_up != CatchUp::Live || sub.lagged.load(Ordering::Acquire))
-                })
-                .map(|(space, _)| *space);
-            if let Some(space) = space {
-                self.last_page = Some(space);
-                self.catch_up_page(shared, space).await?;
-            }
+        // Alternate even under a continuous stream of live items. At most
+        // one extra page can enter the ready queue before it drains.
+        if room {
+            self.collect_page()?;
+            self.start_pages(shared, changed);
         }
         // At most `max` frames and, past the first, a response body's worth of bytes; never a
         // frame of an item burned since its content was produced.
@@ -1570,32 +1584,75 @@ impl Outbox {
             .collect())
     }
 
-    async fn catch_up_page<P, J>(
+    fn start_pages<P, J>(
         &mut self,
         shared: &Arc<Shared<P, J>>,
+        changed: &tokio::sync::watch::Sender<()>,
+    ) where
+        P: PrimaryStore + JournalApplier + Clone + 'static,
+        J: JournalStore + Clone + 'static,
+    {
+        use std::ops::Bound::{Excluded, Unbounded};
+        while self.reading.len() < PAGE_READS {
+            let start = self.last_page.map_or(Unbounded, Excluded);
+            let next = self
+                .spaces
+                .range((start, Unbounded))
+                .chain(self.spaces.iter())
+                .take(self.spaces.len())
+                .find(|(space, sub)| {
+                    sub.pending() && !self.reading.iter().any(|(id, _)| id == *space)
+                })
+                .map(|(&space, _)| space);
+            let Some(space) = next else { break };
+            self.last_page = Some(space);
+            let Some(sub) = self.spaces.get_mut(&space) else {
+                break;
+            };
+            let from = match sub.catch_up {
+                CatchUp::Live => {
+                    let from = after(sub.delivered);
+                    sub.catch_up = CatchUp::Notices { from };
+                    from
+                }
+                CatchUp::Notices { from } | CatchUp::Items { from, .. } => from,
+                CatchUp::Tail => after(sub.delivered),
+            };
+            let phase = sub.catch_up;
+            let recipient = sub.recipient;
+            let burns = sub.burns.count();
+            let (mut tx, rx) = oneshot::channel();
+            self.reading.push((space, rx));
+            let owner = shared.clone();
+            let notify = changed.clone();
+            shared.tracker.spawn(async move {
+                // The session owns the receiver. Drop the read on disconnect
+                // or broker shutdown, without retaining the session itself.
+                tokio::select! {
+                    () = tx.closed() => {}
+                    () = owner.cancel.cancelled() => {}
+                    result = Self::read_page(&owner, space, phase, from, recipient, burns) => {
+                        let _ = tx.send(result);
+                        notify.send_replace(());
+                    }
+                }
+            });
+        }
+    }
+
+    async fn read_page<P, J>(
+        shared: &Arc<Shared<P, J>>,
         space: SpaceId,
-    ) -> BrokerResult<()>
+        phase: CatchUp,
+        from: Seq,
+        recipient: Recipient,
+        burns: u64,
+    ) -> BrokerResult<Page>
     where
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
         let page = shared.limits.catch_up_page;
-        let Some(sub) = self.spaces.get_mut(&space) else {
-            return Ok(());
-        };
-        if sub.catch_up == CatchUp::Live {
-            // The fan-out found this subscription's channel full: catch up from the store.
-            sub.catch_up = CatchUp::Notices {
-                from: after(sub.delivered),
-            };
-        }
-        let from = match sub.catch_up {
-            CatchUp::Notices { from } | CatchUp::Items { from, .. } => from,
-            CatchUp::Tail => after(sub.delivered),
-            CatchUp::Live => return Ok(()),
-        };
-        // The burn count before the read: a burn decided after it is caught at send time.
-        let burns = sub.burns.count();
         let items = shared
             .journals
             .primary
@@ -1610,8 +1667,6 @@ impl Outbox {
             ));
         }
         let last = items.last().map(|item| item.seq);
-        let recipient = sub.recipient;
-        let phase = sub.catch_up;
         let mut wanted: Vec<(Seq, rtk_types::Generation, LogRecord, ViewClass)> = records
             .into_iter()
             .filter_map(|(seq, generation, record)| {
@@ -1653,15 +1708,47 @@ impl Outbox {
             })
             .await?
         };
+        Ok(Page {
+            frames,
+            last,
+            removed_at,
+        })
+    }
+
+    fn collect_page(&mut self) -> BrokerResult<()> {
+        use oneshot::error::TryRecvError;
+        // Oldest completed read first, so a busy space never wins just
+        // because its identifier sorts before the other subscriptions.
+        let completed = self
+            .reading
+            .iter_mut()
+            .enumerate()
+            .find_map(|(i, (_, rx))| {
+                let result = match rx.try_recv() {
+                    Ok(result) => result,
+                    Err(TryRecvError::Empty) => return None,
+                    Err(TryRecvError::Closed) => Err(BrokerError::Failed("catch-up page task")),
+                };
+                Some((i, result))
+            });
+        let Some((i, result)) = completed else {
+            return Ok(());
+        };
+        let (space, _) = self.reading.remove(i);
+        let Page {
+            frames,
+            last,
+            removed_at,
+        } = result?;
         let Some(sub) = self.spaces.get_mut(&space) else {
             return Ok(());
         };
         self.ready.extend(frames);
-        match (phase, last) {
+        match (sub.catch_up, last) {
             (CatchUp::Notices { .. }, Some(last)) => {
                 sub.catch_up = CatchUp::Notices { from: after(last) };
             }
-            (CatchUp::Notices { .. }, None) => {
+            (CatchUp::Notices { from }, None) => {
                 sub.catch_up = CatchUp::Items {
                     from: after(sub.delivered),
                     noticed: Seq(from.0.saturating_sub(1)),
@@ -1974,12 +2061,32 @@ where
     B: FnOnce(oneshot::Sender<BrokerResult<T>>) -> Command,
 {
     let (reply, response) = oneshot::channel();
-    let submitted = space.submit(build(reply), shared_retry);
+    let command = build(reply);
+    // A closed mailbox proves non-delivery. Once admitted, only a query
+    // can safely treat the actor's disappearance as unavailability.
+    let inner = match &command {
+        Command::Session { command, .. } => command.as_ref(),
+        other => other,
+    };
+    let query = matches!(
+        inner,
+        Command::Member { .. }
+            | Command::Rights { .. }
+            | Command::Reading { .. }
+            | Command::Readmitters { .. }
+            | Command::BridgeHandoffs { .. }
+            | Command::JoinCard { .. }
+    );
+    let submitted = space.submit(command, shared_retry);
     async move {
         submitted?;
-        response
-            .await
-            .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
+        response.await.map_err(|_| {
+            if query {
+                BrokerError::refused(Outcome::TargetUnavailable)
+            } else {
+                unanswered()
+            }
+        })?
     }
 }
 
@@ -2178,7 +2285,7 @@ where
         .await
     };
     match local {
-        Some((asker, space)) => unless_elsewhere(shared, &asker, space, result).await,
+        Some((asker, space)) => unless_elsewhere(shared, session, &asker, space, result).await,
         None => result,
     }
 }
@@ -2357,6 +2464,7 @@ where
                     let adds = adds.map(|(added, permission)| {
                         (permission.statement.org, added.clone(), permission.clone())
                     });
+                    let _place = session.peer_slots.reserve(&shared.limits)?;
                     Vouched::by_homes(shared, session, adds.collect()).await
                 } else {
                     Vouched::default()
@@ -2842,6 +2950,11 @@ where
                             return Err(BrokerError::refused(Outcome::CapabilityAbsent));
                         }
                     }
+                    let interrupted_service = if only_asks(&cap, &op) {
+                        BrokerError::refused(Outcome::TargetUnavailable)
+                    } else {
+                        unanswered()
+                    };
                     let handled = service.handle(ServiceRequest {
                         caller,
                         selection,
@@ -2852,7 +2965,7 @@ where
                     tokio::select! {
                         frames = handled => Ok(frames),
                         () = shared.cancel.cancelled() => {
-                            Err(BrokerError::refused(Outcome::TargetUnavailable))
+                            Err(interrupted_service)
                         }
                     }
                 }
@@ -3339,6 +3452,7 @@ where
             let vouched = match entry {
                 Some(entry) => {
                     let asked = (caller.org, entry.certificate, upgrade.permission.clone());
+                    let _place = session.peer_slots.reserve(&shared.limits)?;
                     Vouched::by_homes(shared, session, vec![asked]).await
                 }
                 None => Vouched::default(),
@@ -3557,7 +3671,7 @@ where
     })
     .await;
     match reach {
-        Reach::Here => unless_elsewhere(shared, caller, space, result).await,
+        Reach::Here => unless_elsewhere(shared, session, caller, space, result).await,
         _ => result,
     }
 }
@@ -3609,7 +3723,8 @@ where
     }
     // Decide a miss before submitting the subscription, which may outlive
     // its waiter. Subscribe itself checks again under actor serialization.
-    let mut result = if session.follows(space).await {
+    let follows = session.outbox.lock().await.follows(space);
+    let mut result = if follows {
         Ok(())
     } else {
         check_cursor(cursor.after)?;
@@ -3634,7 +3749,7 @@ where
         }
     };
     if matches!(reach, Reach::Here) {
-        result = unless_elsewhere(shared, caller, space, result).await;
+        result = unless_elsewhere(shared, session, caller, space, result).await;
     }
     match result {
         Ok(()) => Ok(Resumed::Yes),
@@ -3676,6 +3791,7 @@ where
     if crate::space::exists(shared, space).await.unwrap_or(true) {
         return Ok(Reach::Here);
     }
+    let _place = session.peer_slots.reserve(&shared.limits)?;
     Ok(match locate(federation, space).await? {
         Some(peer) => Reach::Peer(peer),
         None => Reach::Nowhere,
@@ -3686,6 +3802,7 @@ where
 /// space stands only if every peer can be asked ([`all_peers_answer`]).
 async fn unless_elsewhere<P, J, T>(
     shared: &Arc<Shared<P, J>>,
+    session: &Session,
     caller: &Caller,
     space: SpaceId,
     result: BrokerResult<T>,
@@ -3701,6 +3818,7 @@ where
             Ok(Ok(_))
         )
     {
+        let _place = session.peer_slots.reserve(&shared.limits)?;
         all_peers_answer(shared).await?;
     }
     result
@@ -4274,6 +4392,19 @@ where
         .unwrap_or(usize::MAX)
         .clamp(1, shared.limits.catch_up_page);
     let from = Seq(read.after.0.saturating_add(1)).max(recipient.joined_at);
+    // Sample the durable head before the rows. A concurrent append
+    // can then advance the answer only if this page actually read it.
+    // Burned rows can be absent, and a restored broker must still be
+    // able to report a head behind the reader's cursor (§4.6, §19).
+    let state = shared
+        .journals
+        .primary
+        .read_register(read.space, crate::journal::space_state_key())
+        .await?
+        .ok_or_else(BrokerError::not_found)?;
+    let state: crate::journal::SpaceState = wire::decode(&state)?;
+    let end = Seq(state.next_seq.0.saturating_sub(1));
+    let end = recipient.until.map_or(end, |until| until.min(end));
     // A zero-item read asks only for the authorized high-water mark (§21.5).
     // It must never send a delivery into the caller's ordinary receive loop.
     let items = if read.max == 0 {
@@ -4309,6 +4440,10 @@ where
     let mut size = 0usize;
     let mut wanted = Vec::new();
     for item in items {
+        if recipient.until.is_some_and(|until| item.seq > until) {
+            whole = true;
+            break;
+        }
         if size >= budget {
             whole = false;
             break;
@@ -4327,20 +4462,7 @@ where
             wanted.push((item.seq, item.generation, record, class));
         }
     }
-    // At the end of the log the answer is where the space stands, also when that is before the
-    // reader's cursor: a broker that was restored from an older record says so (§4.6, §19). The
-    // rows would not do, because a burned one is gone. Nor would what this process holds of the
-    // space: where another holds the lease, the store alone has what was sequenced since.
     let through = if whole {
-        let state = shared
-            .journals
-            .primary
-            .read_register(read.space, crate::journal::space_state_key())
-            .await?
-            .ok_or_else(BrokerError::not_found)?;
-        let state: crate::journal::SpaceState = wire::decode(&state)?;
-        let end = Seq(state.next_seq.0.saturating_sub(1));
-        let end = recipient.until.map_or(end, |until| until.min(end));
         last_read.map_or(end, |last| last.max(end))
     } else {
         last_read.unwrap_or(read.after)

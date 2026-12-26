@@ -27,7 +27,7 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
     // retention class does not restart a source's lifetime (PRD §8.8).
     let pki = Pki::new(Arc::new(ManualClock::new(SystemClock.now())));
     let broker = pki.sqlite_broker();
-    let alice = Member::enroll(&pki, 11, PrincipalKind::Human).await;
+    let mut alice = Member::enroll(&pki, 11, PrincipalKind::Human).await;
     let bob = Member::enroll(&pki, 12, PrincipalKind::Human).await;
     let mut raw = RawDevice::new(&pki, 13);
     introduce(&alice, &bob).await;
@@ -239,6 +239,59 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
         alice.endpoint.preservable(class_lie).await.unwrap(),
         Some(bob.principal)
     );
+    // A mismatched header omitting the timed key must not leave the opening in
+    // quarantine. The ordinary mismatch above remains reportable.
+    let request = RequestId::from_bytes([97; 16]);
+    let timed_header = PublicHeader {
+        request_id: request,
+        ancestry_digest: AncestryDigest::root(&space, &request),
+        idempotency_key: IdempotencyKey([97; 16]),
+        ..header_template.clone()
+    };
+    let mut timed = SealedBody::new(
+        Payload::Text(TextPayload {
+            text: "unreported".into(),
+            supersedes: None,
+        }),
+        raw.franking(),
+    );
+    let (_, sealed) = rtk_crypto::seal_attachment(&mut rtk_crypto::OsRng, b"brief").unwrap();
+    timed.attachments.push(rtk_proto::Attachment {
+        expires_at: Some(pki.now().saturating_add(DurationMs::from_mins(1))),
+        sealed,
+        size: 5,
+        name: "brief.txt".into(),
+        media_type: "text/plain".into(),
+    });
+    let send = raw.seal(&pki, space, timed_header, &timed);
+    let accepted: rtk_proto::SendAccepted =
+        broker.sequence_raw(raw.device, send).await.open().unwrap();
+    let rejected = accepted.annotation.statement.message_ref();
+    eventually(&alice.endpoint, || async {
+        alice
+            .endpoint
+            .history_entry(rejected)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    assert_eq!(
+        alice
+            .endpoint
+            .history_entry(rejected)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        HistoryStatus::Denied(Outcome::HeaderMismatch)
+    );
+    assert_eq!(alice.endpoint.preservable(rejected).await.unwrap(), None);
+    assert_eq!(
+        alice.endpoint.preservable(lie).await.unwrap(),
+        Some(bob.principal)
+    );
+
     // Sender-authenticated source lineage may lower trust or tighten read limits,
     // never erase inherited sources or raise their provenance (§14.8, §8.8).
     let mut compose = Compose::new(
@@ -678,6 +731,32 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
     assert_eq!(alice.endpoint.preservable(class_lie).await.unwrap(), None);
     a.close().await;
     b.close().await;
+
+    // Recreate the old database layout. The original ordinary mismatch must survive
+    // while reopening removes the timed opening, even before its deadline.
+    let key = [space.as_bytes().as_slice(), &rejected.seq.0.to_be_bytes()].concat();
+    let evidence = |member: &Member, key: &[u8]| -> bool {
+        rusqlite::Connection::open(&member.db).unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM sdk_records WHERE kind='header-mismatch-evidence' AND key=?1 AND secret IS NOT NULL)",
+            [key], |row| row.get(0),
+        ).unwrap()
+    };
+    assert!(!evidence(&alice, &key));
+    {
+        let db = rusqlite::Connection::open(&alice.db).unwrap();
+        db.execute(
+            "DELETE FROM sdk_records WHERE kind='singleton' AND key=?1",
+            [b"timed-evidence-removed".as_slice()],
+        )
+        .unwrap();
+        db.execute("INSERT INTO sdk_records(kind,key,value,secret) VALUES('header-mismatch-evidence',?1,?2,?3)",
+            rusqlite::params![&key, rtk_codec::to_vec(&timed.reply_to).unwrap(), timed.to_plaintext(&[]).unwrap().1.as_slice()]).unwrap();
+    }
+    assert!(evidence(&alice, &key));
+    alice.reopen(&pki).await;
+    assert!(!evidence(&alice, &key));
+    let original = [space.as_bytes().as_slice(), &lie.seq.0.to_be_bytes()].concat();
+    assert!(evidence(&alice, &original));
 }
 
 async fn burning_pair(

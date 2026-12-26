@@ -28,7 +28,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.ack/3"
+    "schema": "cli.json.ack/4"
   },
   "admission.reattest": {
     "operation": "admission.reattest",
@@ -490,11 +490,12 @@
         "outcomes": [
           "bundle-stale"
         ],
-        "rejected": 1
+        "rejected": 1,
+        "waiting": []
       },
       "status": "completed"
     },
-    "schema": "cli.json.bundle.import/4"
+    "schema": "cli.json.bundle.import/5"
   },
   "burn": {
     "operation": "burn",
@@ -1383,7 +1384,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.directory.edit/2"
+    "schema": "cli.json.directory.edit/3"
   },
   "directory.list": {
     "operation": "directory.list",
@@ -1395,7 +1396,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.directory.list/2"
+    "schema": "cli.json.directory.list/3"
   },
   "directory.search": {
     "operation": "directory.search",
@@ -11392,6 +11393,6 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.burn.own_copy/1"
+    "schema": "cli.json.burn.own_copy/2"
   }
 }

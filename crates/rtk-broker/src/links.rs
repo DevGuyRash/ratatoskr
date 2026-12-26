@@ -31,9 +31,9 @@ use rtk_links::{
 };
 use rtk_policy::Right;
 use rtk_proto::{DedupKey, Frame, Refused, Scope, Signed};
-use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore};
+use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore, StateTable};
 use rtk_types::{HasOutcome, LinkId, LinkLevel, Outcome, SpaceId};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock, Weak};
 
 /// The capabilities ordinary links travel under (§4.1): one per level, so a session that did
@@ -391,10 +391,53 @@ where
                 let store = self
                     .member_store(&shared, caller, query.space, &restore)
                     .await?;
-                let inventory = store
-                    .inventory(query.nonce)
+                let mut scan = store
+                    .inventory_rows()
                     .await
                     .map_err(|e| BrokerError::from_outcome(&e))?;
+                let room = RoomFacts::load(&mut scan.tx).await?;
+                let mut candidates = Vec::new();
+                while let Some(row) = scan
+                    .next_candidate()
+                    .await
+                    .map_err(|e| BrokerError::from_outcome(&e))?
+                {
+                    let d = row.declaration();
+                    let facts = room.for_link(&mut scan.tx, d).await?;
+                    // The broker can attest an L3 registration, never the gateway's private
+                    // per-reader checks. Only check the public serving gate for other levels.
+                    let open = if d.level == LinkLevel::L3 {
+                        row.effective_state(&facts, scan.now) == State::Live
+                    } else {
+                        row.check(&facts, scan.now).is_ok()
+                    };
+                    if open {
+                        candidates.push((d.device, d.link, endpoint::LiveLink::from(d)));
+                    }
+                }
+                // Never acquire a principal fence while holding the space writer.
+                drop(scan);
+                let mut revoked = BTreeMap::new();
+                let mut live = BTreeMap::new();
+                for (device, id, item) in candidates {
+                    let key = (item.creator, device);
+                    let denied = match revoked.get(&key) {
+                        Some(value) => *value,
+                        None => {
+                            let value = shared.is_revoked(item.creator, device).await?;
+                            revoked.insert(key, value);
+                            value
+                        }
+                    };
+                    if !denied {
+                        live.insert(id, item);
+                    }
+                }
+                let inventory = endpoint::LinkInventory {
+                    space: query.space,
+                    nonce: query.nonce,
+                    live,
+                };
                 let key = shared.keys.signing().clone();
                 let signed = shared
                     .journals
@@ -692,19 +735,115 @@ where
     J: JournalStore + Clone + 'static,
 {
     shared.journals.settle(Scope::Space(space)).await?;
-    let policy: crate::policy::SpacePolicy = crate::wire::decode(
-        &shared
-            .journals
-            .authority_state(Scope::Space(space), crate::journal::policy_key())
-            .await?
-            .ok_or_else(BrokerError::not_found)?,
-    )?;
+    let mut tx = shared
+        .journals
+        .primary
+        .begin_apply(JournalKind::Authority, Scope::Space(space), None)
+        .await?;
+    let policy = policy_in(&mut tx)
+        .await?
+        .ok_or_else(BrokerError::not_found)?;
+    admission_key(&mut tx, &policy).await
+}
+
+async fn policy_in(tx: &mut impl ApplyTxn) -> BrokerResult<Option<crate::policy::SpacePolicy>> {
+    tx.get(crate::journal::policy_key())
+        .await?
+        .map(|bytes| crate::wire::decode(&bytes))
+        .transpose()
+}
+
+async fn admission_key(
+    tx: &mut impl ApplyTxn,
+    policy: &crate::policy::SpacePolicy,
+) -> BrokerResult<Option<rtk_crypto::X25519Public>> {
     if policy.visibility == rtk_types::Discoverability::Private
-        || crate::space::admission_suspended(&shared.journals.primary, space, &policy).await?
+        || crate::space::suspended(
+            policy,
+            tx.get_sequenced(StateTable::Registers, crate::space::withdrawn_key())
+                .await?,
+        )?
     {
         return Ok(None);
     }
-    Ok(policy.card.and_then(|card| card.statement.admission_key))
+    Ok(policy
+        .card
+        .as_ref()
+        .and_then(|card| card.statement.admission_key))
+}
+
+/// Common serving inputs, read once per inventory under the space fence.
+struct RoomFacts {
+    roster: crate::wire::Roster,
+    policy: Option<crate::policy::SpacePolicy>,
+    closed: bool,
+}
+impl RoomFacts {
+    async fn load(tx: &mut impl ApplyTxn) -> BrokerResult<Self> {
+        let bytes = tx
+            .get_sequenced(StateTable::Registers, crate::space::roster_key())
+            .await?
+            .ok_or_else(BrokerError::not_found)?;
+        Ok(Self {
+            roster: crate::wire::decode(&bytes)?,
+            policy: policy_in(tx).await?,
+            closed: tx
+                .get_sequenced(StateTable::Registers, crate::closure::key())
+                .await?
+                .is_some(),
+        })
+    }
+
+    async fn for_link(
+        &self,
+        tx: &mut impl ApplyTxn,
+        d: &rtk_links::machine::Declaration,
+    ) -> BrokerResult<ActionFacts> {
+        let creator = self
+            .roster
+            .members
+            .get(&d.device)
+            .is_some_and(|member| member.principal == d.creator);
+        let inviting = !matches!(
+            d.verb,
+            rtk_links::LinkVerb::JoinGuest | rtk_links::LinkVerb::Enroll
+        ) || self.policy.as_ref().is_some_and(|policy| {
+            crate::policy::holds(&policy.rights_of(d.creator), crate::policy::rights::INVITE)
+        });
+        let ended = tx
+            .get(crate::journal::link_ended_key(d.link))
+            .await?
+            .is_some();
+        let mut burned = false;
+        if let rtk_proto::ApprovalScope::Resolved(sources) = &d.scope {
+            for batch in sources.chunks(128) {
+                let keys: Vec<_> = batch
+                    .iter()
+                    .map(|(seq, _)| crate::journal::burn_key(*seq))
+                    .collect();
+                if tx.get_many(&keys).await?.iter().any(Option::is_some) {
+                    burned = true;
+                    break;
+                }
+            }
+        }
+        let admission_key = if d.level == LinkLevel::L0 {
+            admission_key(tx, self.policy.as_ref().ok_or_else(BrokerError::not_found)?).await?
+        } else {
+            None
+        };
+        Ok(ActionFacts {
+            creator_authorized: creator && inviting && !ended && !self.closed,
+            revoked_capabilities: BTreeSet::new(),
+            visible: d.level != LinkLevel::L0 || admission_key.is_some(),
+            admission_key,
+            rate_allowed: true,
+            burned,
+            author_allows: true,
+            delegate_authorized: d.level != LinkLevel::L3,
+            burn_synchronized: true,
+        })
+    }
 }
 
 /// Current action-time facts for `d` (§13.8) from the broker's own authority state. Facts only
@@ -718,64 +857,15 @@ where
     J: JournalStore + Clone + 'static,
 {
     shared.journals.settle(Scope::Space(d.space)).await?;
-    let ended = shared
+    let mut tx = shared
         .journals
-        .authority_state(
-            Scope::Space(d.space),
-            crate::journal::link_ended_key(d.link),
-        )
-        .await?
-        .is_some();
-    let creator = crate::gateway::roster(shared, d.space)
-        .await?
-        .members
-        .get(&d.device)
-        .is_some_and(|member| member.principal == d.creator);
-    let revoked = shared.is_revoked(d.creator, d.device).await?;
-    // A closed space reaches nobody outside it any more (§8.4).
-    let closed = crate::closure::load(&shared.journals.primary, d.space)
-        .await?
-        .is_some();
-    // A ticket lets somebody in, which its creator must still be able to do (§4.7, §13.8). The
-    // rights only the endpoints know, they check at the Add.
-    let inviting = !matches!(
-        d.verb,
-        rtk_links::LinkVerb::JoinGuest | rtk_links::LinkVerb::Enroll
-    ) || shared
-        .journals
-        .authority_state(Scope::Space(d.space), crate::journal::policy_key())
-        .await?
-        .map(|bytes| crate::wire::decode::<crate::policy::SpacePolicy>(&bytes))
-        .transpose()?
-        .is_some_and(|policy| {
-            crate::policy::holds(&policy.rights_of(d.creator), crate::policy::rights::INVITE)
-        });
-    let mut burned = false;
-    if let rtk_proto::ApprovalScope::Resolved(sources) = &d.scope {
-        for (seq, _) in sources {
-            burned |= shared
-                .journals
-                .authority_state(Scope::Space(d.space), crate::journal::burn_key(*seq))
-                .await?
-                .is_some();
-        }
-    }
-    let admission_key = if d.level == LinkLevel::L0 {
-        handle_key(shared, d.space).await?
-    } else {
-        None
-    };
-    Ok(ActionFacts {
-        creator_authorized: creator && inviting && !revoked && !ended && !closed,
-        revoked_capabilities: BTreeSet::new(),
-        visible: d.level != LinkLevel::L0 || admission_key.is_some(),
-        admission_key,
-        rate_allowed: true,
-        burned,
-        author_allows: true,
-        delegate_authorized: d.level != LinkLevel::L3,
-        burn_synchronized: true,
-    })
+        .primary
+        .begin_apply(JournalKind::Authority, Scope::Space(d.space), None)
+        .await?;
+    let mut facts = RoomFacts::load(&mut tx).await?.for_link(&mut tx, d).await?;
+    drop(tx);
+    facts.creator_authorized &= !shared.is_revoked(d.creator, d.device).await?;
+    Ok(facts)
 }
 
 /// Cover the whole authenticated lookup, including rights and actor startup.

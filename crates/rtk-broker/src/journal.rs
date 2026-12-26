@@ -36,9 +36,9 @@ use rtk_crypto::ComputePool;
 use rtk_proto::{AuthorityEvent, EvidenceEvent, JournalEntry, RevocationTarget, Scope};
 use rtk_store::{
     AppendOutcome, ApplyFuture, ApplyTxn, EvidenceGap, JournalApplier, JournalHealth, JournalKind,
-    JournalStore, PrimaryStore, Qualification, RestoreDecision, RestoreFailure, SequencerLease,
-    StateTable, StoreError, decide_restore, evidence_gap_id, inspect_journal, mark_witnessed_gaps,
-    replay_journal,
+    JournalStore, PrimaryStore, Qualification, RestoreDecision, RestoreFailure, SequencedTxn,
+    SequencerLease, StateTable, StoreError, decide_restore, evidence_gap_id, inspect_journal,
+    mark_witnessed_gaps, replay_journal,
 };
 use rtk_types::{DeviceId, Outcome, PrincipalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -659,6 +659,16 @@ where
         Ok(outcome)
     }
 
+    /// Fast path for a sequencer deciding whether to discover repair dependencies.
+    pub(crate) fn has_blocked_scope(&self) -> bool {
+        !self
+            .unrepaired
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .blocked
+            .is_empty()
+    }
+
     /// Whether `scope`'s derived state may be behind its authority journal.
     pub(crate) fn needs_repair(&self, scope: Scope) -> bool {
         self.unrepaired
@@ -989,12 +999,49 @@ where
             .await?)
     }
 
+    /// Inside a space write, read on its existing connection. The caller has settled
+    /// the dependencies before taking the fence. If a new repair starts meanwhile,
+    /// refuse this attempt instead of queuing a second writer behind ourselves.
+    pub(crate) async fn authority_at(
+        &self,
+        tx: Option<&mut P::Txn>,
+        scope: Scope,
+        key: rtk_proto::DedupKey,
+    ) -> BrokerResult<Option<Vec<u8>>> {
+        let Some(tx) = tx else {
+            return self.authority_state(scope, key).await;
+        };
+        self.require_settled(scope)?;
+        let mut values = tx
+            .journal_values(JournalKind::Authority, scope, &[key])
+            .await?;
+        self.require_settled(scope)?;
+        values
+            .pop()
+            .ok_or_else(|| BrokerError::refused(Outcome::JournalUnavailable))
+    }
+
+    fn require_settled(&self, scope: Scope) -> BrokerResult<()> {
+        if self.needs_repair(scope) {
+            return Err(BrokerError::refused(Outcome::JournalUnavailable));
+        }
+        Ok(())
+    }
+
     /// The quiet hours a principal last chose, and when.
     pub(crate) async fn quiet_hours(
         &self,
         principal: PrincipalId,
     ) -> BrokerResult<Option<(Timestamp, Option<rtk_types::QuietHours>)>> {
-        self.authority_state(Scope::Principal(principal), quiet_hours_key())
+        self.quiet_hours_at(None, principal).await
+    }
+
+    pub(crate) async fn quiet_hours_at(
+        &self,
+        tx: Option<&mut P::Txn>,
+        principal: PrincipalId,
+    ) -> BrokerResult<Option<(Timestamp, Option<rtk_types::QuietHours>)>> {
+        self.authority_at(tx, Scope::Principal(principal), quiet_hours_key())
             .await?
             .map(|bytes| crate::wire::decode(&bytes))
             .transpose()
@@ -1007,20 +1054,39 @@ where
         principal: PrincipalId,
         device: DeviceId,
     ) -> BrokerResult<bool> {
+        self.is_revoked_at(None, principal, device).await
+    }
+
+    pub(crate) async fn is_revoked_at(
+        &self,
+        mut tx: Option<&mut P::Txn>,
+        principal: PrincipalId,
+        device: DeviceId,
+    ) -> BrokerResult<bool> {
         let scope = Scope::Principal(principal);
+        let keys = [revoked_device_key(device), revoked_principal_key()];
         let repairs = || self.unrepaired.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            self.settle(scope).await?;
+            if tx.is_some() {
+                self.require_settled(scope)?;
+            } else {
+                self.settle(scope).await?;
+            }
             let version = repairs().version(principal);
-            if self
-                .primary
-                .contains_either(
-                    JournalKind::Authority,
-                    scope,
-                    [revoked_device_key(device), revoked_principal_key()],
-                )
-                .await?
-            {
+            let revoked = if let Some(tx) = tx.as_deref_mut() {
+                let values = tx
+                    .journal_values(JournalKind::Authority, scope, &keys)
+                    .await?;
+                if values.len() != keys.len() {
+                    return Err(BrokerError::refused(Outcome::JournalUnavailable));
+                }
+                values.iter().any(Option::is_some)
+            } else {
+                self.primary
+                    .contains_either(JournalKind::Authority, scope, keys)
+                    .await?
+            };
+            if revoked {
                 return Ok(true);
             }
             let state = repairs();
@@ -1455,6 +1521,9 @@ pub(crate) struct SpaceState {
     /// ([`Self::stamp`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) last_at: Option<Timestamp>,
+    /// Latest sealed retention change not yet covered by a publication.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) pending_retention: Option<rtk_types::Seq>,
 }
 
 impl SpaceState {
@@ -1483,6 +1552,8 @@ impl<'de> Deserialize<'de> for SpaceState {
             last_at: crate::wire::compat::Newer<Option<Timestamp>>,
             #[serde(default)]
             wake_seq: crate::wire::compat::Newer<Option<rtk_types::Seq>>,
+            #[serde(default)]
+            pending_retention: crate::wire::compat::Newer<Option<rtk_types::Seq>>,
         }
         let fields: Fields = crate::wire::compat::fields(deserializer)?;
         Ok(Self {
@@ -1494,6 +1565,7 @@ impl<'de> Deserialize<'de> for SpaceState {
             changes: fields.changes.0,
             last_at: fields.last_at.0,
             wake_seq: fields.wake_seq.0,
+            pending_retention: fields.pending_retention.0,
         })
     }
 }
@@ -1542,6 +1614,7 @@ impl Default for SpaceState {
             changes: None,
             last_at: None,
             wake_seq: None,
+            pending_retention: None,
         }
     }
 }
@@ -1731,6 +1804,12 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                 let (_, key) = revocation_state(target);
                 tx.put(key, store_encode(at)?).await
             }
+            AuthorityEvent::ViewConsumed { space, counter } => {
+                crate::read_claim::apply(tx, *space, counter).await
+            }
+            AuthorityEvent::SpaceClosed { space, record } => {
+                crate::closure::apply(tx, *space, record).await
+            }
             AuthorityEvent::Burn(notice) => {
                 tx.burn_ciphertext(notice.seq).await?;
                 crate::posts::burned(tx, notice.seq).await?;
@@ -1760,6 +1839,9 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                     None => SpaceState::default(),
                 };
                 state.policy_generation = *generation;
+                if data.retention.is_some() {
+                    state.pending_retention = None;
+                }
                 crate::posts::policy_applied(tx, before.as_ref(), &policy, state.next_seq).await?;
                 tx.put_sequenced(
                     StateTable::Registers,

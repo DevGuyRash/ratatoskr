@@ -488,25 +488,7 @@ impl EffectRunner {
             .run(|ctx| {
                 let mut pending = Vec::new();
                 for (_, log) in ctx.tx.scan::<AttemptLog>(kind::ATTEMPT, &[])? {
-                    if log.extension.is_none()
-                        || !log.record_acked
-                        || log.evidence_gap
-                        || !crate::request::load(ctx.tx, log.space, log.request)?
-                            .is_some_and(|held| held.result.is_none() && !held.history_only)
-                    {
-                        continue;
-                    }
-                    if let Some(id) = log.result
-                        && !crate::outbox::load(ctx.tx, id)?.is_some_and(|entry| {
-                            matches!(
-                                entry.status(),
-                                crate::outbox::OutboxStatus::Failed(Outcome::Fenced)
-                            )
-                        })
-                    {
-                        continue;
-                    }
-                    if extension_status(ctx, &log)?.is_some() {
+                    if pending_result(ctx, &log)? {
                         pending.push((log.space, log.request));
                     }
                 }
@@ -527,31 +509,43 @@ impl EffectRunner {
         if self.endpoint.broker_regressed() || held.result.is_some() || held.history_only {
             return Ok(());
         }
-        let Some(claim) = held
-            .claim
-            .filter(|claim| claim.device == self.endpoint.device())
-        else {
-            return Err(Outcome::Fenced.into());
+        let generation = match held.claim {
+            Some(claim) if claim.expires() > self.endpoint.now() => {
+                if claim.device != self.endpoint.device() {
+                    return Err(Outcome::Fenced.into());
+                }
+                claim.generation
+            }
+            Some(claim) if claim.device == self.endpoint.device() => {
+                let next = claim.generation.next().ok_or(Outcome::Fenced)?;
+                self.claim(client, space, request, next).await?;
+                next
+            }
+            _ => {
+                // A previous replacement can itself disappear. Refresh the
+                // journal before competing for the next lease with a saved answer.
+                if !client.evidence_is_whole(space, request).await {
+                    return Ok(());
+                }
+                let Some(attempt) = self.latest_attempt(space, request).await? else {
+                    return Ok(());
+                };
+                let Some(next) = self
+                    .endpoint
+                    .run(move |ctx| takeover_generation(ctx, space, request, attempt))
+                    .await?
+                else {
+                    return Ok(());
+                };
+                self.claim(client, space, request, next).await?;
+                next
+            }
         };
-        if claim.expires() <= self.endpoint.now() {
-            self.claim(
-                client,
-                space,
-                request,
-                claim.generation.next().ok_or(Outcome::Fenced)?,
-            )
-            .await?;
-        }
         let _guard = self.lock(space, request).await;
         let mut log = self.log(space, request).await?;
-        if log.claim_generation < claim.generation {
-            self.remember_claim(
-                space,
-                request,
-                held.header.statement.thread,
-                claim.generation,
-            )
-            .await?;
+        if log.claim_generation < generation {
+            self.remember_claim(space, request, held.header.statement.thread, generation)
+                .await?;
             log = self.log(space, request).await?;
         }
         let Some(record) = &log.record else {
@@ -563,25 +557,22 @@ impl EffectRunner {
         {
             return Ok(());
         }
-        if let Some(id) = log.result {
-            if !matches!(
-                self.endpoint.outbox_status(id).await?,
-                crate::outbox::OutboxStatus::Failed(Outcome::Fenced)
-            ) {
-                return Ok(());
-            }
-            log.result = None;
-        }
         let Some(status) = self
             .endpoint
             .run({
                 let log = log.clone();
-                move |ctx| extension_status(ctx, &log)
+                move |ctx| {
+                    if !result_released(ctx, &log, Some(log.claim_generation))? {
+                        return Ok(None);
+                    }
+                    extension_status(ctx, &log)
+                }
             })
             .await?
         else {
             return Ok(());
         };
+        log.result = None;
         if let Some(outcome) = log
             .outcome
             .clone()
@@ -629,6 +620,83 @@ impl EffectRunner {
             })
             .await
     }
+}
+
+fn takeover_generation(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    attempt: AttemptId,
+) -> Result<Option<Generation>> {
+    let Some(log) = read_log(ctx, &log_key(space, request))? else {
+        return Ok(None);
+    };
+    let held = crate::request::require(ctx.tx, space, request)?;
+    if held.claim.is_some_and(|claim| claim.expires() > ctx.now)
+        || !holds_reconcile(ctx, space)?
+        || log.record.as_ref().map(|r| r.statement.attempt_id) != Some(attempt)
+        || !pending_result(ctx, &log)?
+        || missing_attempt(ctx, space, request, log.effect)?
+    {
+        return Ok(None);
+    }
+    let saved = log.extension.as_ref().and_then(|c| c.shown).or_else(|| {
+        log.outcome
+            .as_ref()
+            .and_then(|o| crate::evidence::outcome_decision(o.statement.status))
+    });
+    if saved.is_none() || saved != recovered_decision(ctx, space, request, attempt)? {
+        return Ok(None);
+    }
+    Ok(Some(
+        held.last_generation(ctx.tx)?
+            .next()
+            .ok_or(Outcome::Fenced)?,
+    ))
+}
+
+pub(super) fn can_queue_result(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<bool> {
+    result_released(ctx, log, None)
+}
+
+fn result_released(ctx: &Ctx<'_>, log: &AttemptLog, sending: Option<Generation>) -> Result<bool> {
+    let Some(id) = log.result else {
+        return Ok(true);
+    };
+    // Only a stored failure releases the old send. An exhausted but
+    // unanswered transmission still owns its prepared bytes.
+    let Some(entry) = crate::outbox::load(ctx.tx, id)? else {
+        return Ok(false);
+    };
+    match entry.state {
+        crate::outbox::EntryState::Failed(Outcome::Fenced) => Ok(true),
+        crate::outbox::EntryState::Failed(Outcome::TargetUnavailable) => {
+            // One bounded result send per claim. Expiry allows discovery,
+            // but finish_extension_result must win a new claim before queuing.
+            let refused = entry.meta.claim_generation;
+            if let Some(generation) = sending {
+                return Ok(generation > refused);
+            }
+            Ok(
+                crate::request::load(ctx.tx, log.space, log.request)?.is_some_and(|held| {
+                    held.claim.is_none_or(|claim| {
+                        claim.expires() <= ctx.now || claim.generation > refused
+                    })
+                }),
+            )
+        }
+        _ => Ok(false),
+    }
+}
+
+fn pending_result(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<bool> {
+    Ok(log.extension.is_some()
+        && log.record_acked
+        && !log.evidence_gap
+        && crate::request::load(ctx.tx, log.space, log.request)?
+            .is_some_and(|held| held.result.is_none() && !held.history_only)
+        && can_queue_result(ctx, log)?
+        && extension_status(ctx, log)?.is_some())
 }
 
 pub(super) fn extension_status(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<Option<ResultStatus>> {

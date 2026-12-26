@@ -392,3 +392,24 @@ fn preflight_preserves_each_supported_operation_and_its_arguments() {
     assert!(serde_json::from_value::<Request>(unsupported.clone()).is_ok());
     assert!(serde_json::from_value::<PreflightAction>(unsupported).is_err());
 }
+
+#[test]
+fn listing_edits_preserve_explicit_withdrawals_through_typed_forwarding() {
+    for operation in [ops::DirectoryList::spec(), ops::DirectoryEdit::spec()] {
+        for field in [
+            "wake_tier",
+            "declared_reach",
+            "declared_enforcement",
+            "declared_disclosure",
+        ] {
+            let input = json!({"card": {(field): null, "name": "Worker"}});
+            let request = operation
+                .decode_request(&serde_json::to_vec(&input).unwrap())
+                .unwrap();
+            let forwarded: serde_json::Value =
+                serde_json::from_slice(&request.arguments_json().unwrap()).unwrap();
+            assert_eq!(forwarded, input);
+            assert_request(request);
+        }
+    }
+}

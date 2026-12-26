@@ -743,3 +743,25 @@ async fn daemon_and_child_broker_decisions_replay_without_sealed_register_data()
         ));
     }
 }
+
+#[test]
+fn local_commands_have_no_api_argument_schema() {
+    for args in [
+        &["completion", "bash"][..],
+        &["connect", "connection.json"],
+        &["operator", "show", "monitoring"],
+        &["ext", "provision", "--template", "error-watcher"],
+        &["daemon", "run"],
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_rtk"))
+            .env_clear()
+            .envs(rtkd_core::process::child_environment())
+            .args(args)
+            .arg("--schema")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("no API argument schema"));
+    }
+}

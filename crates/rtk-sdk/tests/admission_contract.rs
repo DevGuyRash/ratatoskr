@@ -808,3 +808,120 @@ async fn an_administrator_is_not_blamed_for_a_grant_dated_late() {
 async fn an_administrator_is_not_blamed_for_a_role_dated_late_before_an_epoch() {
     blames_nobody(7631, Misdated::RoleBeforeAnEpoch).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn incompatible_controls_stop_before_consent_and_before_add() {
+    let pki = common::system_pki();
+    let alice = Member::enroll(&pki, 7601, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 7602, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let controls: rtk_types::CapabilityId = "space.controls/1".parse().unwrap();
+    let future: rtk_types::CapabilityId = "space.controls/2".parse().unwrap();
+    let invitation = alice.endpoint.invite(space, bob.principal).await.unwrap();
+    assert!(invitation.statement.group.required.contains(&controls));
+    let key = alice
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    for replacement in [None, Some(future)] {
+        let mut changed = invitation.statement.clone();
+        changed.group.required.remove(&controls);
+        changed.group.required.extend(replacement.clone());
+        let signed = Signed::sign(changed, &key).unwrap();
+        assert_eq!(
+            bob.endpoint
+                .consider_invitation(signed)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::UnsupportedRequirement {
+                id: replacement.unwrap_or_else(|| controls.clone())
+            }
+        );
+        assert!(bob.endpoint.airlock().await.unwrap().is_empty());
+    }
+    let mut strict = invitation.statement.clone();
+    strict.group.required_proven.insert(controls.clone());
+    assert_eq!(
+        bob.endpoint
+            .consider_invitation(Signed::sign(strict, &key).unwrap())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::UnsupportedRequirement {
+            id: controls.clone()
+        }
+    );
+    assert!(matches!(
+        bob.endpoint.consider_invitation(invitation).await.unwrap(),
+        JoinDecision::Offer(_)
+    ));
+
+    // An invitee may skip its own checks. The inviter must check the actual signed leaf.
+    let mut raw = common::raw::RawDevice::new(&pki, 7603);
+    alice
+        .endpoint
+        .record_principal(raw.facts.clone())
+        .await
+        .unwrap();
+    raw.know(&alice.facts);
+    let broker = pki.sqlite_broker();
+    broker.register_device(raw.device, raw.signer.verifying_key().unwrap());
+    let client = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let invitation = alice.endpoint.invite(space, raw.principal).await.unwrap();
+    assert!(raw.supported.remove(&controls));
+    let incomplete = raw.offer(&pki, invitation.clone());
+    assert_eq!(
+        alice
+            .endpoint
+            .admit(incomplete)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::UnsupportedRequirement {
+            id: controls.clone()
+        }
+    );
+    raw.supported.insert(controls);
+    let pending = alice
+        .endpoint
+        .admit(raw.offer(&pki, invitation))
+        .await
+        .unwrap();
+    client.wait_accepted(pending.commit, WAIT).await.unwrap();
+    raw.join(&pki, &alice.endpoint.welcome(pending).await.unwrap());
+    assert_eq!(
+        alice
+            .endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .members
+            .len(),
+        2
+    );
+    client.close().await;
+}
+
+#[test]
+fn a_second_device_needs_the_same_controls_in_note_to_self() {
+    let owner = rtk_types::PrincipalId::from_bytes([1; 16]);
+    let (mut policy, _) = SpaceKind::Solo.initial_group(owner, true).unwrap();
+    let id = "space.controls/1".parse().unwrap();
+    SpaceKind::Solo.verify_membership(owner, &policy).unwrap();
+    assert!(policy.required.remove(&id));
+    assert_eq!(
+        SpaceKind::Solo
+            .verify_membership(owner, &policy)
+            .unwrap_err()
+            .outcome(),
+        Outcome::UnsupportedRequirement { id }
+    );
+}

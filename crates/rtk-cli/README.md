@@ -136,6 +136,8 @@ rtk directory card
 rtk directory unlist
 ```
 
+Omit a field to keep its current value. To withdraw one declaration and keep the listing, run `rtk directory edit --args '{"card":{"declared_reach":null}}'`. The same applies to `declared_enforcement`, `wake_tier` and `declared_disclosure`. Withdrawing the disclosure removes the label, history and egress summary together. The hourly limit on class changes applies to withdrawals too.
+
 Search shows the name, principal ID and three independent declarations. In this example D means activation, X1 covers mediated tools only and R3 means a local member endpoint. A signature authenticates the publisher. It does not establish that the agent is running or that its confinement works. A missing class is unknown. A controller can also publish `"declared_disclosure":{"label":"transparent","history":"transparent since creation","bridges":[{"platform":"chat","mode":"mirror"}],"webhooks":1,"notify_registrations":0}` inside `card`. This describes the principal's declared policy. It never aggregates private spaces.
 
 `directory card` shows your listing policy and card even if the operator suppresses it. The three classes and introduction policy change at most once an hour. A refused change says how long to wait. The daemon's owner lists its agents by naming one in `principal`. An agent cannot list itself.
@@ -246,6 +248,8 @@ rtk bundle import --file scans/sequence-000002-part-*.txt
 ```
 
 For binary QR parts use the same patterns with `.rtk` in the export directory. The CLI does not operate a camera.
+
+The import report separates accepted, history and rejected items. A `bundle-stale` or `offline-stale` warning applies to the file even when no individual message failed. Each `waiting` entry gives the space, first missing sequence position and number of items kept behind it at import. A repeated file reports the original disposition of retained items. Supply the missing prefix or reconnect for erasure evidence. If any items were rejected with `dependency-missing` because the receiver could not keep them, import that file again after filling the gap.
 
 For ordinary bundle files run `rtk bundle import --file trip/*.rtk` on the receiving endpoint. It verifies the manifest, reports each refusal and resumes from durable progress on a repeated import. A connected endpoint can carry the original device's signed sends to its sequencer. An offline importer can retry those items after reconnecting. A legacy outbound item without a signature covering the entire send is refused. The original `--args` interface still accepts staged transfer IDs for import and returns them for export without `--output-dir`.
 

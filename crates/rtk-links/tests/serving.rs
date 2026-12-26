@@ -20,6 +20,17 @@ fn request(n: u8, method: Method, _key: u8) -> ServeRequest<'static> {
         ip: IpClass::Public,
     }
 }
+async fn candidates<P: JournalApplier, J: JournalStore>(
+    store: &LinkStore<'_, P, J>,
+) -> std::collections::BTreeMap<LinkId, LinkLevel> {
+    let mut scan = store.inventory_rows().await.unwrap();
+    let mut found = std::collections::BTreeMap::new();
+    while let Some(row) = scan.next_candidate().await.unwrap() {
+        let d = row.declaration();
+        found.insert(d.link, d.level);
+    }
+    found
+}
 async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) {
     let clock = rtk_env::ManualClock::new(NOW);
     let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([3; 32]));
@@ -329,15 +340,13 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
     assert_eq!(journal.head(Scope::Space(space())).await.unwrap(), prior);
     // Only the handle and the large sealed box remain. Exclude the failed creation,
     // both revoked links, the invalidated link and the consumed one.
-    let inventory = store.inventory([11; 32]).await.unwrap();
-    assert_eq!(inventory.space, space());
-    assert_eq!(inventory.nonce, [11; 32]);
+    let inventory = candidates(&store).await;
     assert_eq!(
-        inventory.live.keys().copied().collect::<Vec<_>>(),
+        inventory.keys().copied().collect::<Vec<_>>(),
         [id(1), id(18)]
     );
-    assert_eq!(inventory.live[&id(1)].level, LinkLevel::L0);
-    assert_eq!(inventory.live[&id(18)].level, LinkLevel::L1);
+    assert_eq!(inventory[&id(1)], LinkLevel::L0);
+    assert_eq!(inventory[&id(18)], LinkLevel::L1);
     // Action-time loss of authority, author consent, burn, visibility and expiry.
     store
         .create(row(5, LinkLevel::L1, RetrievalMode::Repeatable).0, vec![1])
@@ -703,23 +712,9 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
     );
     // Expired and consumed use precisely the same response as unknown.
     let expiry = store.inspect(id(5)).await.unwrap().declaration().expiry;
-    assert!(
-        store
-            .inventory([12; 32])
-            .await
-            .unwrap()
-            .live
-            .contains_key(&id(5))
-    );
+    assert!(candidates(&store).await.contains_key(&id(5)));
     clock.set(expiry);
-    assert!(
-        !store
-            .inventory([13; 32])
-            .await
-            .unwrap()
-            .live
-            .contains_key(&id(5))
-    );
+    assert!(!candidates(&store).await.contains_key(&id(5)));
     let prior = journal.head(Scope::Space(space())).await.unwrap();
     assert_eq!(
         store
@@ -756,11 +751,11 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         let handle = NewLink::new(plan.activate_handle().unwrap(), None, None).unwrap();
         store.create(handle, vec![1]).await.unwrap();
     }
-    let inventory = store.inventory([14; 32]).await.unwrap();
+    let inventory = candidates(&store).await;
     for link in handles {
-        assert_eq!(inventory.live[&link].level, LinkLevel::L0);
+        assert_eq!(inventory[&link], LinkLevel::L0);
     }
-    assert!(!inventory.live.contains_key(&id(2)));
+    assert!(!inventory.contains_key(&id(2)));
     let closed = RestoreDecision::FailClosed {
         failures: vec![],
         evidence_gaps: vec![],

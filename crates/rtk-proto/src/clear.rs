@@ -140,6 +140,12 @@ impl ClearMessage {
             &body.encode()?,
         )
         .map_err(|_| ProtoError::HeaderMismatch("content commitment"))?;
+        // Clear frames are themselves durable plaintext copies at the broker (§7.9).
+        if body.has_timed_attachments() {
+            return Err(ProtoError::HeaderMismatch(
+                "timed attachment in clear frame",
+            ));
+        }
         if body.payload.kind() != statement.kind {
             return Err(ProtoError::HeaderMismatch("kind"));
         }

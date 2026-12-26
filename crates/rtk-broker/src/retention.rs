@@ -372,6 +372,12 @@ where
         }
         let shared = self.shared.clone();
         let now = self.now();
+        let now = self.state.last_at.map_or(now, |last| last.max(now));
+        if self.state.pending_retention.is_some() {
+            // Publication invalidates the deadline and schedules a new scan.
+            self.retention_next = None;
+            return Ok(());
+        }
         let full_scan = targets.is_none();
         if full_scan && self.retention_next.is_none_or(|at| at > now) {
             return Ok(());
@@ -471,7 +477,9 @@ where
                     .map_err(|e| BrokerError::from_outcome(&e))?;
                 let authorization = match (decision.burn, fired.event) {
                     (BurnDecision::Delete(BurnCause::Ceiling), _) => BurnAuthorization::Ceiling {
-                        policy_generation: envelope.generation,
+                        // A rights-only publication carries the same envelope forward.
+                        // A newcomer can verify the generation it joined under.
+                        policy_generation: self.policy.generation,
                     },
                     (
                         BurnDecision::Delete(BurnCause::Trigger(
@@ -522,7 +530,7 @@ where
                 let event = rtk_proto::AuthorityEvent::Burn(tombstone.statement.notice()?);
                 let mut tx = self.begin(lease).await?;
                 let (inputs, mut history) =
-                    crate::delivery_outcome::for_burn(&mut tx, target).await?;
+                    crate::delivery_outcome::for_burn(&mut tx, target, self.state).await?;
                 let ceiling = if matches!(
                     tombstone.statement.burn_authorization,
                     BurnAuthorization::Ceiling { .. }

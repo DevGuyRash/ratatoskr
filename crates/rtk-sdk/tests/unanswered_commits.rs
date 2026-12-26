@@ -185,6 +185,9 @@ async fn every_kind_of_change_is_finished(seed: u64, cut_off: CutOff) {
     carol.endpoint.accept_welcome(welcome).await.unwrap();
 
     let mut group = alice.managed_group_policy(t.space).await.unwrap();
+    // A caller replacing its own requirements need not repeat the implicit controls.
+    let controls: rtk_types::CapabilityId = "space.controls/1".parse().unwrap();
+    assert!(group.required.remove(&controls));
     group.required.insert("link.l2".parse().unwrap());
     let change = rtk_sdk::space_management::PolicyChange {
         group: Some(group.clone()),
@@ -197,6 +200,7 @@ async fn every_kind_of_change_is_finished(seed: u64, cut_off: CutOff) {
         .unwrap();
     t.finished_after(cut_off, change).await;
     let now = alice.managed_group_policy(t.space).await.unwrap();
+    group.required.insert(controls);
     assert_eq!(now.required, group.required);
 
     t.quiet().await;

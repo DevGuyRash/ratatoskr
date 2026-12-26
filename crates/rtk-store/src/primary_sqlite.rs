@@ -237,6 +237,7 @@ impl PrimaryStore for SqlitePrimaryStore {
         })
         .await?;
         Ok(SqliteSequencedTxn {
+            principal_store: None,
             session,
             space,
             lease,
@@ -247,6 +248,7 @@ impl PrimaryStore for SqlitePrimaryStore {
 
 /// Owns the shard writer's actual transaction until commit or drop.
 pub struct SqliteSequencedTxn {
+    principal_store: Option<Database>,
     session: Session,
     space: SpaceId,
     lease: SequencerLease,
@@ -287,6 +289,24 @@ impl SequencedTxn for SqliteSequencedTxn {
         }).await?;
         self.lease = SequencerLease::new(generation, holder);
         self.commit().await.map(|_| ())
+    }
+
+    async fn journal_values(
+        &mut self,
+        kind: JournalKind,
+        scope: Scope,
+        keys: &[DedupKey],
+    ) -> StoreResult<Vec<Option<Vec<u8>>>> {
+        let keys = keys.to_vec();
+        let read = move |db: &Connection| journal_values(db, kind, scope, &keys);
+        if let Scope::Space(space) = scope {
+            if space != self.space {
+                return Err(StoreError::Fenced);
+            }
+        } else if let Some(store) = &self.principal_store {
+            return self.session.read_from(store, read).await;
+        }
+        self.session.call(read).await
     }
 
     async fn delete(&mut self, table: StateTable, key: DedupKey) -> StoreResult<()> {

@@ -684,12 +684,17 @@ fn evaluate_copy(
     let facts = event.map_or_else(TriggerFacts::default, |(trigger, at)| {
         TriggerFacts::sequenced(message, trigger, at, envelope.generation)
     });
-    let trace = ctx.inner.trace.get().map(|sink| {
-        (
-            sink,
-            rtk_codec::to_vec(&(&*copy, message, envelope, class, event, deliver)),
-        )
-    });
+    let trace = ctx
+        .inner
+        .trace
+        .get()
+        .filter(|_| ctx.preview.is_none())
+        .map(|sink| {
+            (
+                sink,
+                rtk_codec::to_vec(&(&*copy, message, envelope, class, event, deliver)),
+            )
+        });
     let decision = if deliver {
         copy.deliver(envelope, class, ctx.now, facts)?
     } else {
@@ -766,6 +771,17 @@ fn check_retention(
     }
     match held.status {
         MessageStatus::Burned => return Ok(Err(burned(ctx, &held)?)),
+        _ if reporting
+            && held.has_content()
+            && held
+                .header
+                .statement
+                .retention_class
+                .attachment_deadline()
+                .is_some() =>
+        {
+            return Ok(Err(Outcome::PolicyDenied));
+        }
         MessageStatus::Denied(_)
             if reporting
                 && held.refused_at == Some(3)
@@ -778,7 +794,9 @@ fn check_retention(
         _ => {}
     }
     if facts::burn_notice(ctx.tx, message.space, message.seq)?.is_some() {
-        receive::burn_copy(ctx, message.space, message.seq)?;
+        if ctx.preview.is_none() {
+            receive::burn_copy(ctx, message.space, message.seq)?;
+        }
         return Ok(Err(Outcome::TargetBurned));
     }
     if crate::burn_sync::hidden(ctx, message.space, message.seq)? {
@@ -794,28 +812,10 @@ fn check_retention(
         .get(kind::COPY, &key)?
         .unwrap_or_else(|| RecipientCopy::new(message, me, held.annotation.statement.delivered_at));
     let mut effective_burn = held.header.statement.burn_class.clone();
-    if let Some((trigger, replaced_at, replacement)) =
-        ctx.tx
-            .get::<(rtk_types::BurnTrigger, rtk_types::Timestamp, MessageRef)>(
-                "register-replacement-burn",
-                &key,
-            )?
-    {
-        let due = match trigger {
-            rtk_types::BurnTrigger::AtTime { at } => Some(at),
-            rtk_types::BurnTrigger::AfterDuration { after } => {
-                Some(replaced_at.saturating_add(after))
-            }
-            rtk_types::BurnTrigger::AfterAck => {
-                crate::acknowledgment::load(ctx.tx, replacement)?.map(|ack| ack.at.min(ctx.now))
-            }
-            _ => None,
-        };
-        if let Some(at) = due {
-            let mut triggers = effective_burn.triggers.triggers().to_vec();
-            triggers.push(rtk_types::BurnTrigger::AtTime { at });
-            effective_burn.triggers = rtk_types::BurnClass::new(triggers);
-        }
+    if let Some(at) = crate::ops::replacement_deadline(ctx, &key)? {
+        let mut triggers = effective_burn.triggers.triggers().to_vec();
+        triggers.push(rtk_types::BurnTrigger::AtTime { at });
+        effective_burn.triggers = rtk_types::BurnClass::new(triggers);
     }
     let envelope =
         crate::space_management::message_envelope(ctx.tx, &record, &held.header.statement)?;
@@ -828,12 +828,17 @@ fn check_retention(
         &effective_burn,
         false,
     )?;
-    ctx.tx.put(kind::COPY, &key, &copy)?;
+    // A quote preview evaluates a temporary copy. Only a real boundary advances it.
+    if ctx.preview.is_none() {
+        ctx.tx.put(kind::COPY, &key, &copy)?;
+    }
     match decision.burn {
         rtk_retention::policy::BurnDecision::Keep => Ok(Ok(())),
         rtk_retention::policy::BurnDecision::Hide { .. } => Ok(Err(Outcome::NotVisible)),
         rtk_retention::policy::BurnDecision::Delete(_) => {
-            receive::burn_copy(ctx, message.space, message.seq)?;
+            if ctx.preview.is_none() {
+                receive::burn_copy(ctx, message.space, message.seq)?;
+            }
             Ok(Err(Outcome::TargetBurned))
         }
     }

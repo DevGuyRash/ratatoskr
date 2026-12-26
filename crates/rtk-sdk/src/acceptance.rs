@@ -50,7 +50,11 @@ fn cited_message(ctx: &Ctx<'_>, item: &AcceptanceEvidence) -> Result<Option<Mess
         AcceptanceEvidence::Locator(locator) => {
             let target = match crate::ops::open_locator(ctx, locator) {
                 Ok(target) => target,
-                Err(SdkError::Outcome(Outcome::NotVisible)) => return Ok(None),
+                // A historical signature survives withdrawal. The citation now has no
+                // resolvable target, which is not evidence of a burn.
+                Err(SdkError::Outcome(
+                    Outcome::NotVisible | Outcome::CapabilityWithdrawn { .. },
+                )) => return Ok(None),
                 Err(error) => return Err(error),
             };
             if target.seq.0 == 0
@@ -120,11 +124,7 @@ pub(crate) fn check_evidence(
         {
             return Err(Outcome::BurnConflictsAcceptanceContract.into());
         }
-        let mut envelope = space.policy.envelope()?;
-        envelope.retention = rtk_retention::policy::live_retention(
-            envelope.retention,
-            held.header.statement.retention_class,
-        )?;
+        let envelope = crate::space_management::message_envelope(ctx.tx, &space, header)?;
         contract.check(
             &envelope,
             &held.header.statement.burn_class,
@@ -278,20 +278,29 @@ pub(crate) fn record(
 /// request with an acceptance contract that it states or answers (§8.4).
 pub(crate) fn evidence_in(ctx: &Ctx<'_>, message: MessageRef) -> Result<Vec<String>> {
     let mut lines = Vec::new();
-    for (_, accepted) in ctx
-        .tx
-        .scan::<Accepted>(ACCEPTED, message.space.as_bytes())?
-    {
-        let statement = &accepted.signed.statement;
-        for item in &statement.evidence {
-            if cited_message(ctx, item)? != Some(message) {
-                continue;
-            }
-            lines.push(format!(
-                "evidence that {} accepted the result of request {}",
-                statement.authority, statement.request
-            ));
+    // Acceptances are filed under the request space, which need not be the
+    // evidence space. Compare the full message reference across all held pages.
+    let mut after = None;
+    loop {
+        let page = ctx
+            .tx
+            .scan_after::<Accepted>(ACCEPTED, &[], after.as_deref(), 64)?;
+        if page.is_empty() {
             break;
+        }
+        for (key, accepted) in page {
+            after = Some(key);
+            let statement = &accepted.signed.statement;
+            for item in &statement.evidence {
+                if cited_message(ctx, item)? != Some(message) {
+                    continue;
+                }
+                lines.push(format!(
+                    "evidence that {} accepted the result of request {}",
+                    statement.authority, statement.request
+                ));
+                break;
+            }
         }
     }
     let held = crate::receive::held(ctx.tx, message)?;
@@ -360,8 +369,19 @@ impl Endpoint {
                 let (available, burned) = match cited_message(ctx, item)? {
                     Some(target) => match crate::dispatch::retention_gate(ctx, target)? {
                         Ok(()) => (
-                            crate::receive::message(ctx.tx, target.space, target.seq)?
-                                .is_some_and(|m| m.has_content()),
+                            crate::receive::message(ctx.tx, target.space, target.seq)?.is_some_and(
+                                |m| {
+                                    m.has_content()
+                                        && m.header
+                                            .statement
+                                            .retention_class
+                                            .attachment_deadline()
+                                            .is_none_or(|at| ctx.clock < at)
+                                },
+                            ) && !ctx.tx.exists(
+                                crate::attachment::ERASED,
+                                &crate::store::seq_key(target.space, target.seq),
+                            )?,
                             false,
                         ),
                         Err(Outcome::TargetBurned | Outcome::BurnedBeforeDelivery) => (false, true),

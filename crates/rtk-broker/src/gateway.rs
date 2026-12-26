@@ -10,8 +10,8 @@ use rtk_links::{
     queue::{PostResult, Standing},
     serving::BrokerSigner,
 };
-use rtk_proto::{Frame, Refused, Scope, Signed, Statement};
-use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore, StateTable};
+use rtk_proto::{Frame, Refused, Signed, Statement};
+use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
 use rtk_types::{HasOutcome, Outcome, SpaceId};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock, Weak};
@@ -312,25 +312,6 @@ where
                 .map_err(|e| BrokerError::from_outcome(&e))?,
         ),
     })
-}
-pub(crate) async fn roster<P, J>(
-    shared: &Shared<P, J>,
-    space: SpaceId,
-) -> BrokerResult<crate::wire::Roster>
-where
-    P: PrimaryStore + JournalApplier + Clone + 'static,
-    J: JournalStore + Clone + 'static,
-{
-    let mut tx = shared
-        .journals
-        .primary
-        .begin_apply(JournalKind::Authority, Scope::Space(space), None)
-        .await?;
-    let bytes = tx
-        .get_sequenced(StateTable::Registers, crate::space::roster_key())
-        .await?
-        .ok_or_else(BrokerError::not_found)?;
-    crate::wire::decode(&bytes)
 }
 async fn facts<P, J>(
     shared: &Shared<P, J>,

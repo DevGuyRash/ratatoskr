@@ -705,7 +705,7 @@ impl Endpoint {
         &self,
         space: SpaceId,
     ) -> Result<rtk_proto::DerivativePolicy> {
-        let candidates = self
+        let (candidates, preview) = self
             .run(move |ctx| {
                 let attached = crate::bridge_approval::standing(ctx, space)?
                     .into_iter()
@@ -718,7 +718,10 @@ impl Endpoint {
                         )
                     });
                 let pair = pair_of(ctx, space)?.map(|pair| pair.candidate());
-                Ok(attached.chain(pair).collect::<Vec<_>>())
+                Ok((
+                    attached.chain(pair).collect::<Vec<_>>(),
+                    ctx.preview.is_some(),
+                ))
             })
             .await?;
         let mut policy = self
@@ -728,7 +731,7 @@ impl Endpoint {
             return Ok(policy);
         }
         // A message is sent whether or not the projection can be; without it the bridge withholds.
-        if let Err(error) = self.sync_bridge_consent(space, candidates.clone()).await {
+        if !preview && let Err(error) = self.sync_bridge_consent(space, candidates.clone()).await {
             tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "bridge consent not published before a message");
         }
         policy.bridge_platforms = self

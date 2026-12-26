@@ -39,7 +39,7 @@ pub trait MlsKv { fn get(&self, k: &[u8]) -> Result<Option<Vec<u8>>, KvError>; f
 - To reject a commit: drop the `StagedCommit`, roll back, reload. If the transaction is committed instead, re-processing that commit gives `SecretReuseError`. Per spec the space goes `contradicted` anyway.
 - `ProcessedWelcome::new_from_welcome` deletes the consumed (non-last-resort) KeyPackage, so run it inside the same transaction.
 - Values are serde_json of OpenMLS internals, and the storage format changed between 0.8 and 0.9 (there is a `0-8-1-storage-format` feature). Treat an `openmls` bump as a storage migration. MLS state is never restored from backups anyway (spec 02 #74).
-- MLS calls therefore run on the thread that holds the transaction. That is fine to start with. If writer-thread time ever matters, a write-buffering `MlsKv` is a drop-in replacement; don't build it up front.
+- The SDK prepares independent application openings on the compute pool (§15.1). `opening.rs` captures one group's provider reads and buffers its writes. The delivery transaction compares the exact item and every input, including absent keys, before installing the writes inside the MLS savepoint. A mismatch, an extra key or a failed opening takes the ordinary transactional path. Membership processing stays in that transaction.
 
 ## Group, GroupContext extension, RequiredCapabilities
 

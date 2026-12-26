@@ -1067,7 +1067,7 @@ impl Federation {
             .entry(device)
             .or_default()
             .insert(peer, session.id);
-        let sequenced = crate::session::is_sequenced(frame.cap.as_str(), &frame.op);
+        let query = query_only(&frame);
         match self
             .ask(peer, |id| PeerMessage::Request {
                 id,
@@ -1088,7 +1088,7 @@ impl Federation {
             other => {
                 // The next request locates the space afresh, perhaps through another peer.
                 self.forget_route(space, peer);
-                Err(unanswered(other.err(), sequenced))
+                Err(unanswered(other.err(), query))
             }
         }
     }
@@ -1398,12 +1398,17 @@ fn out_of_reach(answer: &Frame) -> bool {
         .is_ok_and(|refused| refused.outcome == Outcome::TargetUnavailable)
 }
 
-/// What a device hears of a request without an answer. A peer that may have a message or a commit may
-/// have stored it, and nobody knows (§10.1, §19).
-fn unanswered(silence: Option<Silence>, sequenced: bool) -> BrokerError {
+fn query_only(frame: &Frame) -> bool {
+    crate::session::only_asks(frame.cap.as_str(), &frame.op)
+        || crate::session::is_read(frame.cap.as_str(), &frame.op)
+}
+
+/// What a device hears of a request without an answer. A forwarded change may already have
+/// taken effect (§10.1, §19).
+fn unanswered(silence: Option<Silence>, query: bool) -> BrokerError {
     BrokerError::refused(match silence {
         Some(Silence::NotAsked) => Outcome::TargetUnavailable,
-        _ if sequenced => Outcome::OutcomeUnknown { reason: None },
+        _ if !query => Outcome::OutcomeUnknown { reason: None },
         _ => Outcome::TargetUnavailable,
     })
 }
@@ -2705,7 +2710,7 @@ where
         path,
         hops_left: route.hops_left - 1,
     };
-    let sequenced = crate::session::is_sequenced(frame.cap.as_str(), &frame.op);
+    let query = query_only(&frame);
     let asked = federation.ask(next, |id| PeerMessage::Request {
         id,
         route: onward,
@@ -2716,7 +2721,7 @@ where
     });
     let answer = tokio::select! {
         biased;
-        () = over.cancelled() => return refused(unanswered(Some(Silence::NoAnswer), sequenced)),
+        () = over.cancelled() => return refused(unanswered(Some(Silence::NoAnswer), query)),
         answer = asked => answer,
     };
     match answer {
@@ -2728,7 +2733,7 @@ where
         }
         other => {
             federation.forget_route(space, next);
-            refused(unanswered(other.err(), sequenced))
+            refused(unanswered(other.err(), query))
         }
     }
 }

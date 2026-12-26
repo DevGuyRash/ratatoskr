@@ -434,6 +434,16 @@ async fn a_commit_waiting_for_identity_facts_is_applied_once_they_arrive_case<P,
         .unwrap();
     common::join(pki, &alice, &a, &bob, space).await;
     let before = bob.endpoint.space_info(space).await.unwrap().epoch;
+    b.close().await;
+    let waiting = bob
+        .endpoint
+        .send_text(
+            space,
+            bob.endpoint.space_info(space).await.unwrap().main_thread,
+            "wait for the add".into(),
+        )
+        .await
+        .unwrap();
     // Carol is added before Bob has her identity facts: the Add carries the device claim, and no card
     // that says who she is.
     alice.endpoint.admit_without_card(space).await.unwrap();
@@ -446,7 +456,21 @@ async fn a_commit_waiting_for_identity_facts_is_applied_once_they_arrive_case<P,
         .unwrap();
     a.wait_accepted(id, WAIT).await.unwrap();
     let after = alice.endpoint.sent_ref(id).await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let attempts = broker.send_attempts();
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    let read = b
+        .read_through(space, std::time::Duration::from_millis(500))
+        .await;
+    assert!(matches!(
+        read,
+        Err(rtk_sdk::SdkError::Outcome(Outcome::TimedOut))
+    ));
+    assert_eq!(
+        broker.send_attempts(),
+        attempts,
+        "even a refused stale send would be too soon"
+    );
     // The commit waits at Bob's cursor: not skipped, not refused.
     let info = bob.endpoint.space_info(space).await.unwrap();
     assert_eq!(info.epoch, before);
@@ -465,6 +489,7 @@ async fn a_commit_waiting_for_identity_facts_is_applied_once_they_arrive_case<P,
         bob.endpoint.space_info(space).await.unwrap().epoch,
         alice.endpoint.space_info(space).await.unwrap().epoch
     );
+    assert!(b.wait_accepted(waiting, WAIT).await.unwrap() > after.seq);
     for client in [a, b, c] {
         client.close().await;
     }
@@ -997,4 +1022,102 @@ async fn a_refused_send_leaves_no_gap_in_its_senders_chain_on_postgresql() {
         return;
     };
     a_refused_send_leaves_no_gap_in_its_senders_chain_case(&pki, &broker).await;
+}
+
+/// PRD §15.1. Hold both real openings before either can return its
+/// ratchet update. The test's timeout bounds failure, not success.
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn independent_groups_open_together_and_commit_in_order() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 575, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 576, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let mut spaces = Vec::new();
+    for _ in 0..2 {
+        let space = alice
+            .endpoint
+            .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+            .await
+            .unwrap();
+        common::join(&pki, &alice, &a, &bob, space).await;
+        b.read_through(space, WAIT).await.unwrap();
+        spaces.push(space);
+    }
+    let (entered, mut openings) = tokio::sync::mpsc::channel(2);
+    let (release, wait) = std::sync::mpsc::sync_channel(2);
+    let wait = std::sync::Mutex::new(wait);
+    bob.endpoint.on_opening(move |space| {
+        entered.try_send(space).unwrap();
+        wait.lock().unwrap().recv_timeout(WAIT).unwrap();
+    });
+    let mut messages = Vec::new();
+    for space in &spaces {
+        let thread = alice
+            .endpoint
+            .space_position(*space)
+            .await
+            .unwrap()
+            .main_thread;
+        let id = alice
+            .endpoint
+            .send_text(*space, thread, "parallel".into())
+            .await
+            .unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        messages.push(alice.endpoint.sent_ref(id).await.unwrap());
+    }
+    let mut active = BTreeSet::new();
+    for _ in 0..2 {
+        active.insert(
+            tokio::time::timeout(WAIT, openings.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    assert_eq!(active, spaces.iter().copied().collect());
+    // Advance one group's own sending ratchet while its snapshot is
+    // outstanding. The receive must reload instead of overwriting it.
+    let space = spaces[0];
+    let thread = bob
+        .endpoint
+        .space_position(space)
+        .await
+        .unwrap()
+        .main_thread;
+    let local = bob
+        .endpoint
+        .send_text(space, thread, "racing write".into())
+        .await
+        .unwrap();
+    let _ = bob.endpoint.outbox_batch(1).await.unwrap();
+    for _ in 0..2 {
+        release.send(()).unwrap();
+    }
+    for message in messages {
+        eventually(&bob.endpoint, || async {
+            status(&bob, message.space, message).await == Some(HistoryStatus::Validated)
+        })
+        .await;
+    }
+    b.wait_accepted(local, WAIT).await.unwrap();
+    let next = bob
+        .endpoint
+        .send_text(space, thread, "after the race".into())
+        .await
+        .unwrap();
+    b.wait_accepted(next, WAIT).await.unwrap();
+    let after = bob.endpoint.sent_ref(next).await.unwrap();
+    eventually(&alice.endpoint, || async {
+        status(&alice, space, after).await == Some(HistoryStatus::Validated)
+    })
+    .await;
+    a.close().await;
+    b.close().await;
 }

@@ -787,3 +787,75 @@ async fn timely_attachment_acceptance_survives_late_delivery() {
     close_broker_client(a).await;
     close_broker_client(b).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reproducible_request_rejects_short_lived_attachment() {
+    use rtk_types::{HasOutcome, Outcome, RequestId};
+    let world = World::start(DurationMs::from_hours(12)).await;
+    let [alice, bob] = world.members(7397).await;
+    let a = world.deployment.client(&alice).await;
+    let b = world.deployment.client(&bob).await;
+    let space = world.space((&alice, &a), &[&bob]).await;
+    world.join((&alice, &a), (&bob, &b), space).await;
+    let endpoint = &alice.endpoint;
+    endpoint.acknowledge_membership(space, None).await.unwrap();
+    let thread = endpoint.space_info(space).await.unwrap().main_thread;
+    let now = world.clock.now();
+    let capability = endpoint
+        .request_capability(space, "send".into(), DurationMs::from_mins(5))
+        .await
+        .unwrap();
+    let make = |id| {
+        let mut compose = Compose::new(
+            space,
+            thread,
+            Payload::Request(rtk_proto::RequestPayload {
+                op: "send".into(),
+                args: rtk_codec::to_vec(&std::collections::BTreeMap::from([(
+                    "text",
+                    "test evidence",
+                )]))
+                .unwrap(),
+                deadline: now.saturating_add(DurationMs::from_mins(1)),
+                independently_reproducible_evidence: true,
+            }),
+        );
+        compose.request = Some(rtk_sdk::RequestHeader {
+            request_id: RequestId::from_bytes([id; 16]),
+            parent: None,
+            op_class: sdk::operations().resolve("send").op_class,
+            effect_class: Some(rtk_types::EffectClass::E1),
+            capability: Some(capability.clone()),
+            effect_key: None,
+        });
+        compose
+    };
+    let file = endpoint
+        .prepare_attachment(
+            space,
+            std::io::Cursor::new(b"pass".to_vec()),
+            "output.txt".into(),
+            "text/plain".into(),
+            4,
+            a.as_ref(),
+        )
+        .await
+        .unwrap();
+    let mut short = make(47);
+    short.attachments.push(
+        file.expire_at(now.saturating_add(DurationMs::from_hours(1)), &a)
+            .await
+            .unwrap(),
+    );
+    endpoint
+        .send(make(48))
+        .await
+        .expect("the enclosing policy permits reproducible evidence");
+    let result = endpoint.send(short).await;
+    close_broker_client(a).await;
+    close_broker_client(b).await;
+    assert_eq!(
+        result.unwrap_err().outcome(),
+        Outcome::BurnConflictsAcceptanceContract
+    );
+}

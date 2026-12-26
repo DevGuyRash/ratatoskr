@@ -3717,7 +3717,7 @@ impl Endpoint {
                             if include_missing_results
                                 && !running
                                 && log.extension.is_some()
-                                && log.result.is_none()
+                                && settlement::can_queue_result(ctx, &log)?
                                 && log.record_acked
                                 && !log.evidence_gap
                                 && settlement::extension_status(ctx, &log)?.is_none()

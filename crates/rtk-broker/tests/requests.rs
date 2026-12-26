@@ -38,6 +38,7 @@ on_both! {
     apns_uses_h2_and_rotating_credential_handles_for_content_free_pings => push_apns;
     requests_carry_authenticated_ancestry_within_the_hop_limit => ancestry;
     one_claim_generation_is_valid_and_stale_holders_are_fenced => claims;
+    only_the_requester_can_cancel_between_workers => cancel_between_workers;
     operator_force_close_is_journaled_idempotent_and_fences_new_attempts => force_close_requests;
     floor_changes_are_authorized_and_no_ops_keep_the_generation => floor_changes;
     an_editor_of_named_roles_realigns_enforced_rights_and_nothing_else => realigned_rights;
@@ -619,6 +620,38 @@ async fn ancestry(env: Env) {
 
     owner.close().await;
     reader.close().await;
+    broker.stop().await;
+}
+
+async fn cancel_between_workers(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut first = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut second = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut first, &mut second]).await;
+    let request = Spec::request(EffectClass::E3);
+    open_or_refusal::<SendAccepted>(&send(&mut owner, space, &request, b"work").await).unwrap();
+    for change in [StateChange::Claim, StateChange::Decline] {
+        let spec = Spec::claim(request.request, change, Generation(1));
+        open_or_refusal::<SendAccepted>(&send(&mut first, space, &spec, b"work").await).unwrap();
+    }
+
+    let mut cancel = Spec::claim(request.request, StateChange::Cancel, Generation(0));
+    cancel.kind = Kind::Control;
+    assert_eq!(
+        refused(&send(&mut second, space, &cancel, b"stop").await),
+        Outcome::Fenced
+    );
+    open_or_refusal::<SendAccepted>(&send(&mut owner, space, &cancel, b"stop").await).unwrap();
+    let takeover = Spec::claim(request.request, StateChange::Claim, Generation(2));
+    assert_eq!(
+        refused(&send(&mut second, space, &takeover, b"mine").await),
+        Outcome::Fenced
+    );
+
+    owner.close().await;
+    first.close().await;
+    second.close().await;
     broker.stop().await;
 }
 
