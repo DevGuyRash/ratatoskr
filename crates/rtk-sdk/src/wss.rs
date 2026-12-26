@@ -10,14 +10,20 @@ use rtk_proto::{Frame, FrameTransport, MAX_FRAME_LEN, ProtoError, TransportError
 
 use crate::client::{Connector, SessionBatch};
 use crate::error::Result;
+use crate::https::{Fallback, Previous};
 
 /// The RFC 8446 exporter label of the session's channel binding.
 pub const EXPORTER_LABEL: &[u8] = b"EXPORTER-ratatoskr-session";
 
-/// A frame transport over one WSS connection.
+/// A broker transport, preferring a binary WebSocket.
 pub struct WssTransport {
-    socket: WebSocket,
+    binding: Binding,
     max_frame_len: usize,
+}
+
+enum Binding {
+    Socket(Box<WebSocket>),
+    Https(Box<Fallback>),
 }
 
 impl FrameTransport for WssTransport {
@@ -28,6 +34,10 @@ impl FrameTransport for WssTransport {
     /// Sends one binary message. The client never drops a pending send, so a partially
     /// flushed message is not left behind.
     async fn send(&mut self, frame: Frame) -> std::result::Result<(), TransportError> {
+        let socket = match &mut self.binding {
+            Binding::Socket(socket) => socket,
+            Binding::Https(http) => return http.send(frame).await,
+        };
         let bytes = if SessionBatch::is(&frame) {
             frame.body
         } else {
@@ -40,7 +50,7 @@ impl FrameTransport for WssTransport {
             }
             .into());
         }
-        self.socket
+        socket
             .send(
                 WebSocketMessage::Binary(bytes.into()),
                 SendProgress::default(),
@@ -50,8 +60,12 @@ impl FrameTransport for WssTransport {
     }
 
     async fn recv(&mut self) -> std::result::Result<Frame, TransportError> {
+        let socket = match &mut self.binding {
+            Binding::Socket(socket) => socket,
+            Binding::Https(http) => return http.recv().await,
+        };
         loop {
-            match self.socket.receive().await {
+            match socket.receive().await {
                 Ok(Some(WebSocketMessage::Binary(bytes))) => {
                     return Ok(Frame::decode(&bytes, self.max_frame_len)?);
                 }
@@ -70,13 +84,26 @@ pub struct WssConnector {
     network: Network,
     destination: Destination,
     limits: Limits,
+    previous: Option<Previous>,
 }
 
 impl WssConnector {
+    /// The HTTPS listener to authorize alongside a broker WSS destination. Both must
+    /// independently pass the supplied network policy.
+    pub fn https_destination(ws: &Destination) -> Result<Destination> {
+        let authority = ws
+            .origin()
+            .as_str()
+            .strip_prefix("wss://")
+            .ok_or(crate::SdkError::Invalid("broker scheme"))?;
+        Ok(Destination::parse(&format!("https://{authority}/"))?)
+    }
+
     /// A connector to `destination` (a `wss://` URL) through `network`. Each operation on the
     /// connection, including waiting for the next frame, is bounded by `limits.absolute`.
     pub fn new(network: Network, destination: Destination, limits: Limits) -> Self {
         WssConnector {
+            previous: None,
             network,
             destination,
             limits: Limits {
@@ -92,19 +119,46 @@ impl Connector for WssConnector {
     type Transport = WssTransport;
 
     async fn connect(&mut self) -> Result<(WssTransport, Option<[u8; 32]>)> {
-        let socket = self
+        if let Some(previous) = &self.previous {
+            previous.close(&self.network, self.limits).await?;
+            self.previous = None;
+        }
+        let mut exporter = [0u8; 32];
+        let binding = match self
             .network
             .connect_websocket(
                 self.destination.clone(),
                 self.limits,
                 SendProgress::default(),
             )
-            .await?;
-        let mut exporter = [0u8; 32];
-        socket.export_keying_material(&mut exporter, EXPORTER_LABEL, None)?;
+            .await
+        {
+            Ok(socket) => {
+                socket.export_keying_material(&mut exporter, EXPORTER_LABEL, None)?;
+                Binding::Socket(Box::new(socket))
+            }
+            Err(error)
+                if error.first_byte_written
+                    && matches!(
+                        error.kind,
+                        rtk_net::ErrorKind::Transport | rtk_net::ErrorKind::Deadline
+                    ) =>
+            {
+                let (http, previous) = Fallback::connect(
+                    self.network.clone(),
+                    self.destination.clone(),
+                    self.limits,
+                    &mut exporter,
+                )
+                .await?;
+                self.previous = Some(previous);
+                Binding::Https(Box::new(http))
+            }
+            Err(error) => return Err(error.into()),
+        };
         Ok((
             WssTransport {
-                socket,
+                binding,
                 max_frame_len: self.limits.response_bytes,
             },
             Some(exporter),

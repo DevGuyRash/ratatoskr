@@ -126,6 +126,29 @@ impl Connection {
     /// Send one request over this connection. Origin changes are refused before any
     /// request bytes leave; dropping this future closes the connection.
     pub async fn send_http(self, request: HttpRequest, limits: Limits) -> Result<HttpResponse> {
+        self.receive_http(request, limits, None).await
+    }
+
+    /// Stream a successful event-stream response under the same byte and time budgets as
+    /// send_http. The caller drives this future alongside the receiver. Dropping it closes
+    /// the connection, including when the receiver is applying backpressure (§5).
+    pub async fn receive_events(
+        self,
+        request: HttpRequest,
+        limits: Limits,
+        chunks: tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> Result<()> {
+        self.receive_http(request, limits, Some(chunks))
+            .await
+            .map(|_| ())
+    }
+
+    async fn receive_http(
+        self,
+        request: HttpRequest,
+        limits: Limits,
+        events: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+    ) -> Result<HttpResponse> {
         request.check(limits)?;
         limits.deadlines()?;
         if request.destination.origin() != &self.origin {
@@ -185,14 +208,32 @@ impl Connection {
                 {
                     return Err(Error::new(ErrorKind::ResponseTooLarge));
                 }
+                if events.is_some()
+                    && (parts.status != StatusCode::OK
+                        || parts
+                            .headers
+                            .get(header::CONTENT_TYPE)
+                            .is_none_or(|v| v != "text/event-stream"))
+                {
+                    return Err(Error::new(ErrorKind::Transport));
+                }
+                let mut remaining = limits.response_bytes;
                 let mut body = Zeroizing::new(Vec::new());
                 while let Some(frame) = incoming.frame().await {
                     let frame = frame.map_err(|error| transport_error(&error))?;
                     if let Ok(chunk) = frame.into_data() {
-                        if chunk.len() > limits.response_bytes.saturating_sub(body.len()) {
+                        if chunk.len() > remaining {
                             return Err(Error::new(ErrorKind::ResponseTooLarge));
                         }
-                        body.extend_from_slice(&chunk);
+                        remaining -= chunk.len();
+                        if let Some(events) = &events {
+                            events
+                                .send(chunk.to_vec())
+                                .await
+                                .map_err(|_| Error::new(ErrorKind::Transport))?;
+                        } else {
+                            body.extend_from_slice(&chunk);
+                        }
                     }
                 }
                 Ok(body)

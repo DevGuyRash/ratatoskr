@@ -263,13 +263,18 @@ fn private_write(path: &Path, bytes: &[u8]) -> Result<()> {
 pub fn connector(directory: &Path, port: u16, clock: Arc<dyn Clock>) -> Result<WssConnector> {
     let destination = rtk_net::Destination::parse(&format!("wss://127.0.0.1:{port}/v1/ws"))?;
     let mut policy = rtk_net::NetworkPolicy::default();
-    policy.allowed_ports.insert((rtk_net::Protocol::Wss, port));
-    policy
-        .internal_destinations
-        .push(rtk_net::InternalDestination {
-            origin: destination.origin().clone(),
-            addresses: [std::net::Ipv4Addr::LOCALHOST.into()].into(),
-        });
+    for route in [
+        &destination,
+        &WssConnector::https_destination(&destination)?,
+    ] {
+        policy.allowed_ports.insert((route.protocol(), port));
+        policy
+            .internal_destinations
+            .push(rtk_net::InternalDestination {
+                origin: route.origin().clone(),
+                addresses: [std::net::Ipv4Addr::LOCALHOST.into()].into(),
+            });
+    }
     let certificate = std::fs::read(directory.join("tls.der")).map_err(io)?;
     let tls = rtk_net::tls::ClientTls::new(
         rtk_net::tls::TrustRoots::Private(vec![certificate.into()]),

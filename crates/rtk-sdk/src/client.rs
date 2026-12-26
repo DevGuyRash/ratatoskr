@@ -839,7 +839,11 @@ impl BrokerClient {
         self.commands
             .send(Command::Close)
             .await
-            .map_err(|_| SdkError::Outcome(Outcome::TargetUnavailable))
+            .map_err(|_| SdkError::Outcome(Outcome::TargetUnavailable))?;
+        // Dropping the last handle aborts the driver. Let it finish session.close
+        // first, as an HTTPS session can outlive the socket that carried a request.
+        self.commands.closed().await;
+        Ok(())
     }
 
     /// Close the session and observe the driver ending.
@@ -1383,8 +1387,12 @@ async fn handshake<T: FrameTransport>(
         expires: endpoint.now().saturating_add(SESSION_LIFETIME),
     };
     let proof = Signed::sign(proof, keys.signing())?;
-    transport
-        .send(Frame::wrap(
+    crate::https::prove(
+        endpoint,
+        &key,
+        statement.session,
+        &mut transport,
+        Frame::wrap(
             0,
             &SessionProve {
                 proof,
@@ -1392,8 +1400,9 @@ async fn handshake<T: FrameTransport>(
                 credential: identity.credential,
                 authority: Some(rtk_codec::to_vec(&identity.authority)?),
             },
-        )?)
-        .await?;
+        )?,
+    )
+    .await?;
     // Only the authenticated broker's response to our device proof may
     // quarantine a new connection. An earlier refusal cannot retire a key.
     let ready: SessionReady = match recv_within(&mut transport, HANDSHAKE_DEADLINE).await {
