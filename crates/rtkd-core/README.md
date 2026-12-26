@@ -68,9 +68,9 @@ The service starts nothing in the operator's session, so an agent that a message
 
 ## macOS system install
 
-**Do not count on it yet.** It is written, and no Mac has run it: its [proof](../rtk-e2e/tests/system_install_macos.rs) has not passed. What follows says how it is built.
+**Do not count on it yet.** On GitHub’s macOS 15 ARM64 runner, the [installation test](../rtk-e2e/tests/system_install_macos.rs) installed the services and completed a secret’s creation and use. The test administrator could then restart the custodian and become root without entering a password. [GitHub documents passwordless sudo on these runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#administrative-privileges), but the test used a separately created administrator. [Apple describes a password prompt](https://support.apple.com/guide/terminal/enter-administrator-commands-apd5b0b6259-a7d4-4435-947d-0dff528912ba/mac) for ordinary sudo use. The run does not establish why that account succeeded or what happens on a Mac with standard settings.
 
-`sudo rtk install --system` on a Mac is to make the same installation with the same options, records, paths, upgrade and removal as [on Linux](#linux-system-install), under launchd. Each service and every custodian runs under a role account that nobody can log in as, so that the programs of your account cannot read the keys, trace the custodian or use its socket, also when your account is an administrator's. The conformance record names `macos-system-service-identity`; without one for exactly this build the installation reports SC-3 and says not to count your keys as separated.
+`sudo rtk install --system` on a Mac is to make the same installation with the same options, records, paths, upgrade and removal as [on Linux](#linux-system-install), under launchd. Each service and every custodian runs under a role account that nobody can log in as, with the aim of keeping programs under your account from reading the keys, tracing the custodian or using its socket. Do not assume that an administrator account has this protection. The conformance record names `macos-system-service-identity`; without one for exactly this build the installation reports SC-3 and says not to count your keys as separated.
 
 **What still reaches the keys**, and only you can prevent:
 
@@ -90,7 +90,7 @@ What differs from Linux:
 
 ## Windows system install
 
-**Do not count on it yet.** It is written, and its [proof](../rtk-e2e/tests/system_install_windows.rs) has not passed on Windows. What follows says how it is built.
+**Do not count on it yet.** The [installation test](../rtk-e2e/tests/system_install_windows.rs) started the services under separate virtual accounts and checked which accounts could connect. It stopped when `rtk secret put` reported an I/O failure. Upgrade and removal remain unverified.
 
 An administrator installs the services with the same options in an elevated terminal (PRD §17.5):
 

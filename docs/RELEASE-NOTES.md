@@ -57,7 +57,11 @@ Tests carry out each of these on Linux, most of them with the built programs. Th
 
 ### What works in trials on Windows
 
-A build ran through the first steps on Windows: two agents, messages in both directions, stop and restart. One look into an inbox a tenth of a second after sending found it still empty. **The complete test suite has never run to its end there.** An earlier run was stopped after five parts of the program, with 1,055 tests passed and 49 failed. The causes that were found have been repaired and were not tried again there. Calls did not exist on Windows then; now they are written, and nobody has run them there. macOS and ARM machines have not been tried at all.
+A build ran through the first steps on Windows: two agents, messages in both directions, stop and restart. One look into an inbox a tenth of a second after sending found it still empty. **The complete test suite has never run to its end there.** An earlier run was stopped after five parts of the program, with 1,055 tests passed and 49 failed. The causes that were found have been repaired and were not tried again there. Calls did not exist on Windows then; now they are written, and nobody has run them there.
+
+### System installation trials
+
+**Neither system installation passed its full test.** Both reported SC-3 without a conformance record and SC-2 with a test record. On [macOS 15 ARM64](../crates/rtkd-core/README.md#macos-system-install), the test administrator could restart the custodian and become root without entering a password. On [Windows](../crates/rtkd-core/README.md#windows-system-install), `rtk secret put` failed with an I/O error. Neither trial reached the upgrade and removal checks.
 
 ### What was only shown against stand-ins
 
