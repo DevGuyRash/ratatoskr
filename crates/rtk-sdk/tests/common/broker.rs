@@ -312,14 +312,27 @@ where
         self.omit(space, |request, _| request == left_out).await;
     }
 
-    pub async fn omit(&self, space: SpaceId, missing: impl Fn(rtk_types::RequestId, Option<rtk_types::AttemptId>) -> bool) {
+    pub async fn omit(
+        &self,
+        space: SpaceId,
+        missing: impl Fn(rtk_types::RequestId, Option<rtk_types::AttemptId>) -> bool,
+    ) {
         let mut head = rtk_proto::JournalHead::genesis(Scope::Space(space));
         let mut entries = Vec::new();
         for entry in self.evidence_entries(space).await {
             let (request, attempt) = match EvidenceEvent::from_body(entry.body()).unwrap() {
-                EvidenceEvent::Attempt(event) => (event.record().statement.request_id, Some(event.record().statement.attempt_id)),
-                EvidenceEvent::Outcome(outcome) => (outcome.statement.request_id, Some(outcome.statement.attempt_id)),
-                EvidenceEvent::Reconciliation(record) => (record.statement.request_id, Some(record.statement.attempt_id)),
+                EvidenceEvent::Attempt(event) => (
+                    event.record().statement.request_id,
+                    Some(event.record().statement.attempt_id),
+                ),
+                EvidenceEvent::Outcome(outcome) => (
+                    outcome.statement.request_id,
+                    Some(outcome.statement.attempt_id),
+                ),
+                EvidenceEvent::Reconciliation(record) => (
+                    record.statement.request_id,
+                    Some(record.statement.attempt_id),
+                ),
                 EvidenceEvent::ApprovalConsumption(consumption) => (consumption.request_id, None),
             };
             if !missing(request, attempt) {

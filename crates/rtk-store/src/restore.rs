@@ -223,7 +223,9 @@ pub async fn inspect_journal<J: JournalStore>(
     failures.dedup();
     JournalHealth {
         head: Some(head),
-        verified_witness: witnessed_head.filter(|_| witnessed).map(|head| head.position),
+        verified_witness: witnessed_head
+            .filter(|_| witnessed)
+            .map(|head| head.position),
         failures,
     }
 }
@@ -296,13 +298,18 @@ pub fn closed_after_id(request: RequestId) -> crate::DedupKey {
 /// A late cosignature does not move a journal boundary. Only exclude a
 /// terminal request when the fence ordered its closure before a verified entry.
 pub async fn mark_witnessed_gaps<P: crate::JournalApplier>(
-    primary: &P, space: rtk_types::SpaceId, witness: Option<u64>,
+    primary: &P,
+    space: rtk_types::SpaceId,
+    witness: Option<u64>,
 ) -> crate::StoreResult<Vec<EvidenceGap>> {
     mark_since(primary, space, Timestamp::UNIX_EPOCH, witness).await
 }
 
 async fn mark_since<P: crate::JournalApplier>(
-    primary: &P, space: rtk_types::SpaceId, since: Timestamp, witness: Option<u64>,
+    primary: &P,
+    space: rtk_types::SpaceId,
+    since: Timestamp,
+    witness: Option<u64>,
 ) -> crate::StoreResult<Vec<EvidenceGap>> {
     use crate::ApplyTxn;
     let scope = Scope::Space(space);
@@ -313,7 +320,9 @@ async fn mark_since<P: crate::JournalApplier>(
     let mut candidates = evidence_gap_requests(&claims, since);
     if let Some(position) = witness {
         for claim in claims.iter().filter(|c| c.closed_at.is_some()) {
-            if let Some(bytes) = tx.get_sequenced(crate::StateTable::Registers, closed_after_id(claim.request)).await?
+            if let Some(bytes) = tx
+                .get_sequenced(crate::StateTable::Registers, closed_after_id(claim.request))
+                .await?
                 && let Ok(raw) = <[u8; 8]>::try_from(bytes)
                 && u64::from_be_bytes(raw) < position
             {
@@ -321,9 +330,7 @@ async fn mark_since<P: crate::JournalApplier>(
             }
         }
     }
-    let gaps: Vec<_> = candidates.into_iter()
-        .map(EvidenceGap::new)
-        .collect();
+    let gaps: Vec<_> = candidates.into_iter().map(EvidenceGap::new).collect();
     for gap in &gaps {
         tx.put(
             evidence_gap_id(gap.request_id),

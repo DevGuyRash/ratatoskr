@@ -104,15 +104,24 @@ enum Status {
 
 impl rtk_proto::Statement for Evidence {
     fn statement_class(&self) -> rtk_crypto::StatementClass {
-        rtk_crypto::StatementClass::new("ratatoskr.broker.ping-evidence/1", rtk_crypto::KeyClass::Broker)
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.broker.ping-evidence/1",
+            rtk_crypto::KeyClass::Broker,
+        )
     }
 }
 
 impl Evidence {
     pub(crate) fn dedup(&self) -> BrokerResult<DedupKey> {
-        Ok(wire::state_key("ping-evidence", &wire::encode(&(
-            self.registration, &self.event, self.possible_duplicates, self.status == Status::Started,
-        ))?))
+        Ok(wire::state_key(
+            "ping-evidence",
+            &wire::encode(&(
+                self.registration,
+                &self.event,
+                self.possible_duplicates,
+                self.status == Status::Started,
+            ))?,
+        ))
     }
 
     pub(crate) fn from_entry(entry: &rtk_proto::JournalEntry) -> BrokerResult<Option<Self>> {
@@ -120,8 +129,10 @@ impl Evidence {
             return Ok(None);
         };
         let record = signed.verify(&signed.statement.executor)?;
-        if entry.scope() != Scope::Space(record.space) || entry.dedup_key() != record.dedup()?
-            || entry.generation() != record.generation {
+        if entry.scope() != Scope::Space(record.space)
+            || entry.dedup_key() != record.dedup()?
+            || entry.generation() != record.generation
+        {
             return Err(BrokerError::refused(Outcome::Malformed));
         }
         Ok(Some(signed.statement))
@@ -133,9 +144,22 @@ pub(crate) fn report_key(id: RegistrationId) -> DedupKey {
 }
 
 impl Hook {
-    fn dead_letter(&mut self, registration: RegistrationId, event: &FrozenEvent, at: Timestamp, possible_duplicates: u64, through: Seq) {
-        self.dead.push(DeadLettered { registration, event: event.id().clone(), at, possible_duplicates });
-        self.dead.drain(..self.dead.len().saturating_sub(DEAD_LETTERS));
+    fn dead_letter(
+        &mut self,
+        registration: RegistrationId,
+        event: &FrozenEvent,
+        at: Timestamp,
+        possible_duplicates: u64,
+        through: Seq,
+    ) {
+        self.dead.push(DeadLettered {
+            registration,
+            event: event.id().clone(),
+            at,
+            possible_duplicates,
+        });
+        self.dead
+            .drain(..self.dead.len().saturating_sub(DEAD_LETTERS));
         self.cursor = through;
         self.pending = None;
     }
@@ -630,18 +654,29 @@ where
     }
     let event = FrozenEvent::restore(&pending.event, pending.digest).map_err(mapped)?;
     let scope = Scope::Space(space);
-    let previous = shared.journals.primary.state(
-        rtk_store::JournalKind::Evidence, scope, report_key(id)
-    ).await?.as_deref().map(wire::decode::<Evidence>).transpose()?;
-    if previous.as_ref().is_some_and(|prior| prior.status == Status::Delivered && prior.through >= through) {
+    let previous = shared
+        .journals
+        .primary
+        .state(rtk_store::JournalKind::Evidence, scope, report_key(id))
+        .await?
+        .as_deref()
+        .map(wire::decode::<Evidence>)
+        .transpose()?;
+    if previous
+        .as_ref()
+        .is_some_and(|prior| prior.status == Status::Delivered && prior.through >= through)
+    {
         // The outcome committed but the primary cursor update did not survive.
         hook.cursor = through;
         hook.pending = None;
         hook.save(shared, Some(stored), false).await?;
         return Ok(true);
     }
-    let duplicates = previous.filter(|prior| &prior.event == event.id())
-        .map_or(u64::from(pending.failures), |prior| prior.possible_duplicates.saturating_add(1));
+    let duplicates = previous
+        .filter(|prior| &prior.event == event.id())
+        .map_or(u64::from(pending.failures), |prior| {
+            prior.possible_duplicates.saturating_add(1)
+        });
     let created = pending.created;
     if now >= created.saturating_add(defaults::RETRY_HORIZON) {
         hook.dead_letter(id, &event, now, duplicates.saturating_sub(1), through);
@@ -653,28 +688,58 @@ where
     if shared.leases.held(scope).is_none() {
         stored = hook.save(shared, Some(stored), false).await?;
     }
-    let lease = shared.leases.held(scope).ok_or_else(|| BrokerError::refused(Outcome::Fenced))?;
-    let effect = rtk_types::EffectId::from_bytes(rtk_crypto::sha256(event.id().as_str().as_bytes()));
+    let lease = shared
+        .leases
+        .held(scope)
+        .ok_or_else(|| BrokerError::refused(Outcome::Fenced))?;
+    let effect =
+        rtk_types::EffectId::from_bytes(rtk_crypto::sha256(event.id().as_str().as_bytes()));
     let mut evidence = Evidence {
-        space, registration: id, event: event.id().clone(), through,
+        space,
+        registration: id,
+        event: event.id().clone(),
+        through,
         generation: lease.generation,
-        commitment: rtk_crypto::args_commitment(&shared.keys.ping_effect_key()?, "webhook.ping",
-            &(event.id(),event.digest()), &hook.registration.config().sink_url, &effect)?,
-        possible_duplicates: duplicates, at: shared.now(), status: Status::Started,
+        commitment: rtk_crypto::args_commitment(
+            &shared.keys.ping_effect_key()?,
+            "webhook.ping",
+            &(event.id(), event.digest()),
+            &hook.registration.config().sink_url,
+            &effect,
+        )?,
+        possible_duplicates: duplicates,
+        at: shared.now(),
+        status: Status::Started,
         executor: shared.keys.verifying_key(),
     };
     let sign = async |record: Evidence| {
         let key = shared.keys.signing().clone();
-        let signed = shared.journals.compute().submit(move || rtk_proto::Signed::sign(record, &key))?.await??;
-        Ok::<_,BrokerError>(signed)
+        let signed = shared
+            .journals
+            .compute()
+            .submit(move || rtk_proto::Signed::sign(record, &key))?
+            .await??;
+        Ok::<_, BrokerError>(signed)
     };
-    shared.journals.commit_ping(lease, sign(evidence.clone()).await?, Some(stored.clone())).await?;
+    shared
+        .journals
+        .commit_ping(lease, sign(evidence.clone()).await?, Some(stored.clone()))
+        .await?;
     let status = send(shared, &hook, &event).await;
     let now = shared.now();
-    let delivered = status.as_ref().is_ok_and(|status| (200..300).contains(status));
+    let delivered = status
+        .as_ref()
+        .is_ok_and(|status| (200..300).contains(status));
     evidence.at = now;
-    evidence.status = if delivered { Status::Delivered } else { Status::Unknown };
-    shared.journals.commit_ping(lease, sign(evidence).await?, None).await?;
+    evidence.status = if delivered {
+        Status::Delivered
+    } else {
+        Status::Unknown
+    };
+    shared
+        .journals
+        .commit_ping(lease, sign(evidence).await?, None)
+        .await?;
     let Some(pending) = hook.pending.as_mut() else {
         return Ok(true);
     };

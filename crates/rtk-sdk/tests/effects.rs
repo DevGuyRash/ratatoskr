@@ -4342,13 +4342,25 @@ async fn a_clock_set_back_hides_no_second_unknown() {
     let carol = EffectRunner::new(t.carol.endpoint.clone());
     eventually(&t.carol.endpoint, || async {
         carol.known_attempts(t.space, request).await.unwrap().len() == 2
-    }).await;
+    })
+    .await;
     t.clock.advance(DurationMs::from_mins(11));
     for member in [&t.alice, &t.bob, &t.carol] {
         member.endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
     }
-    let sealed = t.carol.endpoint.unknown_effects(Some(t.space)).await.unwrap();
-    assert!(sealed.effects.iter().any(|entry| entry.attempt == Some(second.attempt_id)), "{sealed:?}");
+    let sealed = t
+        .carol
+        .endpoint
+        .unknown_effects(Some(t.space))
+        .await
+        .unwrap();
+    assert!(
+        sealed
+            .effects
+            .iter()
+            .any(|entry| entry.attempt == Some(second.attempt_id)),
+        "{sealed:?}"
+    );
     t.a.synchronize_evidence(t.space).await.unwrap();
     let inbox = t.alice.endpoint.unknown_effects(None).await.unwrap();
     assert_eq!(
@@ -4363,14 +4375,35 @@ async fn a_clock_set_back_hides_no_second_unknown() {
     // earlier one. A token alone cannot settle this history.
     unknown_effect(&t, 31).await;
     unknown_effect(&t, 32).await;
-    t.broker.omit(t.space, |_, id| id == Some(first.attempt_id)).await;
+    t.broker
+        .omit(t.space, |_, id| id == Some(first.attempt_id))
+        .await;
     t.a.synchronize_evidence(t.space).await.unwrap();
-    let inbox = t.alice.endpoint.unknown_effects(Some(t.space)).await.unwrap();
-    assert!(inbox.effects.iter().any(|row| row.attempt == Some(second.attempt_id) && row.evidence_gap));
-    let by_token = EffectRunner::new(t.alice.endpoint.clone()).reconcile(
-        &t.a, t.space, request, Resolution::ConfirmedNotDone, String::new()
-    ).await;
-    assert!(matches!(by_token, Err(SdkError::CeremonyRequired(_))), "{by_token:?}");
+    let inbox = t
+        .alice
+        .endpoint
+        .unknown_effects(Some(t.space))
+        .await
+        .unwrap();
+    assert!(
+        inbox
+            .effects
+            .iter()
+            .any(|row| row.attempt == Some(second.attempt_id) && row.evidence_gap)
+    );
+    let by_token = EffectRunner::new(t.alice.endpoint.clone())
+        .reconcile(
+            &t.a,
+            t.space,
+            request,
+            Resolution::ConfirmedNotDone,
+            String::new(),
+        )
+        .await;
+    assert!(
+        matches!(by_token, Err(SdkError::CeremonyRequired(_))),
+        "{by_token:?}"
+    );
     t.a.close().await;
     t.b.close().await;
     t.c.close().await;

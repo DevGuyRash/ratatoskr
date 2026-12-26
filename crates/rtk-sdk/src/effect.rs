@@ -2017,11 +2017,21 @@ fn gap_decision(
 
 /// The current journal must account for all known attempts, including
 /// earlier ones that a later successful replay might otherwise obscure.
-fn missing_attempt(ctx: &Ctx<'_>, space: SpaceId, request: RequestId, effect: EffectId) -> Result<bool> {
+fn missing_attempt(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    effect: EffectId,
+) -> Result<bool> {
     for source in [kind::ATTEMPT_COPY, crate::evidence::ATTEMPT] {
-        for (_, record) in ctx.tx.scan::<Signed<AttemptRecord>>(source, effect.as_bytes())? {
-            if record.statement.request_id == request && record.statement.effect_id == effect
-                && !crate::evidence::holds(ctx, space, record.statement.attempt_id)? {
+        for (_, record) in ctx
+            .tx
+            .scan::<Signed<AttemptRecord>>(source, effect.as_bytes())?
+        {
+            if record.statement.request_id == request
+                && record.statement.effect_id == effect
+                && !crate::evidence::holds(ctx, space, record.statement.attempt_id)?
+            {
                 verify_stored_attempt(ctx, &record)?;
                 return Ok(true);
             }
@@ -2057,7 +2067,9 @@ fn needs_person(
     // A sealed copy is not the journal, nor is what an earlier replay showed: an attempt that the
     // journal just replayed does not hold shows that it lost some or was replaced.
     let effect = crate::outbound::effect_id(ctx.tx, space, request)?;
-    if !crate::evidence::holds(ctx, space, attempt)? || missing_attempt(ctx, space, request, effect)? {
+    if !crate::evidence::holds(ctx, space, attempt)?
+        || missing_attempt(ctx, space, request, effect)?
+    {
         return Ok(true);
     }
     let definite =
@@ -3434,13 +3446,18 @@ impl Endpoint {
                         continue;
                     };
                     let effect = crate::outbound::effect_id(ctx.tx, id, *request)?;
-                    let of_effect = records.iter().filter(|record| record.statement.effect_id == effect);
+                    let of_effect = records
+                        .iter()
+                        .filter(|record| record.statement.effect_id == effect);
                     let gap = replayed && missing_attempt(ctx, id, *request, effect)?;
                     let mut ordered = Vec::new();
                     let mut candidates = Vec::new();
                     for record in of_effect {
                         let key = crate::evidence::outcome_key(id, record.statement.attempt_id);
-                        if ctx.tx.exists("attempt-position", &key)? && (!replayed || crate::evidence::holds(ctx, id, record.statement.attempt_id)?) {
+                        if ctx.tx.exists("attempt-position", &key)?
+                            && (!replayed
+                                || crate::evidence::holds(ctx, id, record.statement.attempt_id)?)
+                        {
                             ordered.push(record);
                         } else {
                             candidates.push(record);
@@ -3449,42 +3466,48 @@ impl Endpoint {
                     candidates.extend(latest_of(ctx, id, *request, ordered)?);
                     let settled = resolutions(ctx, id, *request)?;
                     for candidate in candidates {
-                    let attempt = &candidate.statement;
-                    if own.contains(&attempt.attempt_id) {
-                        continue;
-                    }
-                    verify_stored_attempt(ctx, candidate)?;
-                    let outcome: Option<Signed<OutcomeRecord>> = ctx.tx.get(
-                        crate::evidence::OUTCOME,
-                        &crate::evidence::outcome_key(id, attempt.attempt_id),
-                    )?;
-                    // An executor's result and the time on a sealed copy cannot
-                    // resolve an attempt. Only its outcome or resolution can.
-                    if outcome.as_ref().is_some_and(|o| o.statement.status != OutcomeStatus::Unknown)
-                        || settled.iter().any(|resolution| resolution.attempt_id == attempt.attempt_id) {
-                        continue;
-                    }
-                    if !gap && outcome.is_none()
-                        && held.claim.as_ref().is_some_and(|claim| {
-                            claim.generation == attempt.claim_generation
-                                && claim.expires() > ctx.now
-                        })
-                    {
-                        inbox.in_progress += 1;
-                        continue;
-                    }
-                    inbox.effects.push(rtk_labels::ux::UnknownEffect {
-                        space: id,
-                        request: *request,
-                        operation: held.op.clone(),
-                        attempt: Some(attempt.attempt_id),
-                        effect_class: Some(attempt.effect_class),
-                        executor: Some(attempt.executor),
-                        attempted_at: Some(attempt.time),
-                        evidence_gap: gap,
-                        call_started: None,
-                        may_reconcile,
-                    });
+                        let attempt = &candidate.statement;
+                        if own.contains(&attempt.attempt_id) {
+                            continue;
+                        }
+                        verify_stored_attempt(ctx, candidate)?;
+                        let outcome: Option<Signed<OutcomeRecord>> = ctx.tx.get(
+                            crate::evidence::OUTCOME,
+                            &crate::evidence::outcome_key(id, attempt.attempt_id),
+                        )?;
+                        // An executor's result and the time on a sealed copy cannot
+                        // resolve an attempt. Only its outcome or resolution can.
+                        if outcome
+                            .as_ref()
+                            .is_some_and(|o| o.statement.status != OutcomeStatus::Unknown)
+                            || settled
+                                .iter()
+                                .any(|resolution| resolution.attempt_id == attempt.attempt_id)
+                        {
+                            continue;
+                        }
+                        if !gap
+                            && outcome.is_none()
+                            && held.claim.as_ref().is_some_and(|claim| {
+                                claim.generation == attempt.claim_generation
+                                    && claim.expires() > ctx.now
+                            })
+                        {
+                            inbox.in_progress += 1;
+                            continue;
+                        }
+                        inbox.effects.push(rtk_labels::ux::UnknownEffect {
+                            space: id,
+                            request: *request,
+                            operation: held.op.clone(),
+                            attempt: Some(attempt.attempt_id),
+                            effect_class: Some(attempt.effect_class),
+                            executor: Some(attempt.executor),
+                            attempted_at: Some(attempt.time),
+                            evidence_gap: gap,
+                            call_started: None,
+                            may_reconcile,
+                        });
                     }
                 }
             }

@@ -14,7 +14,9 @@ use std::{sync::Arc, time::Duration};
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_ping_waits_for_evidence_and_journals_each_retry() {
     for backend in [Backend::Sqlite, Backend::Postgres] {
-        let Some(env) = Env::new(backend).await else { continue };
+        let Some(env) = Env::new(backend).await else {
+            continue;
+        };
         let clock = Arc::new(rtk_env::ManualClock::new(now()));
         let origin = hooks::network::Origin::start(&env.ca, clock.clone()).await;
         let options = Start {
@@ -26,23 +28,56 @@ async fn a_ping_waits_for_evidence_and_journals_each_retry() {
         let mut client = Client::connect(broker.addr, &env.ca, &owner).await;
         let space = SpaceId::from_bytes(random16());
         let mut policy = rtk_broker::SpacePolicy::new_private(owner.principal);
-        policy.roles.get_mut("owner").unwrap().insert(rtk_policy::Right::new("webhook:register:ping").unwrap());
-        open_or_refusal::<SpaceCreated>(&client.call(&SpaceCreate { space, epoch: 0, policy }).await).unwrap();
+        policy
+            .roles
+            .get_mut("owner")
+            .unwrap()
+            .insert(rtk_policy::Right::new("webhook:register:ping").unwrap());
+        open_or_refusal::<SpaceCreated>(
+            &client
+                .call(&SpaceCreate {
+                    space,
+                    epoch: 0,
+                    policy,
+                })
+                .await,
+        )
+        .unwrap();
         let registration = RegistrationId::from_bytes(random16());
-        let declare = PingHook { space, action: PingHookAction::Declare {
-            registration, sink_url: origin.url.clone(), expires: now().saturating_add(DurationMs::from_hours(1)),
-            signing: Default::default(), kind: false, wake_granted: false,
-        }};
+        let declare = PingHook {
+            space,
+            action: PingHookAction::Declare {
+                registration,
+                sink_url: origin.url.clone(),
+                expires: now().saturating_add(DurationMs::from_hours(1)),
+                signing: Default::default(),
+                kind: false,
+                wake_granted: false,
+            },
+        };
         let status: PingHookStatus = open_or_refusal(&client.call(&declare).await).unwrap();
         let challenge = status.challenge.unwrap();
         let uri: http::Uri = challenge.url.parse().unwrap();
-        origin.tokens.lock().unwrap().insert(uri.path().to_owned(), challenge.token);
-        let verify = PingHook { space, action: PingHookAction::Verify(registration) };
+        origin
+            .tokens
+            .lock()
+            .unwrap()
+            .insert(uri.path().to_owned(), challenge.token);
+        let verify = PingHook {
+            space,
+            action: PingHookAction::Verify(registration),
+        };
         let verified: PingHookStatus = open_or_refusal(&client.call(&verify).await).unwrap();
         assert_eq!(verified.state, rtk_webhooks::registration::State::Verified);
-        let position = async || env.journal_head(Db::Evidence, rtk_proto::Scope::Space(space)).await.position;
+        let position = async || {
+            env.journal_head(Db::Evidence, rtk_proto::Scope::Space(space))
+                .await
+                .position
+        };
         let before = position().await;
-        origin.sink.queue_reply(rtk_testkit::Reply::DelayedFailure(Duration::from_secs(3)));
+        origin
+            .sink
+            .queue_reply(rtk_testkit::Reply::DelayedFailure(Duration::from_secs(3)));
         failpoints::set("journal.before_append", Action::Error);
         send_text(&mut client, space, 0, b"activity").await;
         tokio::time::sleep(Duration::from_secs(7)).await;
@@ -50,15 +85,25 @@ async fn a_ping_waits_for_evidence_and_journals_each_retry() {
         assert!(origin.sink.deliveries().is_empty());
         assert_eq!(position().await, before);
         origin.sink.wait_for(1, WAIT).await;
-        assert_eq!(position().await, before + 1, "started, sink has not answered");
+        assert_eq!(
+            position().await,
+            before + 1,
+            "started, sink has not answered"
+        );
         let posts = origin.sink.wait_for(2, Duration::from_secs(60)).await;
         assert_eq!(posts[0].body, posts[1].body);
         tokio::time::timeout(WAIT, async {
             while position().await < before + 4 {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-        }).await.unwrap();
-        assert_eq!(position().await, before + 4, "two attempts and two outcomes");
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            position().await,
+            before + 4,
+            "two attempts and two outcomes"
+        );
         client.close().await;
         broker.stop().await;
         let broker = env.start(options).await;

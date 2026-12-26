@@ -2557,7 +2557,8 @@ where
                 effect_class,
                 claimable_at: now,
                 closed_at: None,
-            }).await?;
+            })
+            .await?;
         }
         let record = RequestRecord {
             digest: header.ancestry_digest,
@@ -2758,10 +2759,21 @@ where
         // Journal appends take this same fence. A strictly later witnessed
         // position proves the request was already closed. Without an observation
         // leave it uncertain rather than making closure depend on journal uptime.
-        if closed && effect_class != EffectClass::E1
-            && let Ok(head) = self.shared.journals.evidence.head(Scope::Space(self.space)).await
+        if closed
+            && effect_class != EffectClass::E1
+            && let Ok(head) = self
+                .shared
+                .journals
+                .evidence
+                .head(Scope::Space(self.space))
+                .await
         {
-            txn.put(StateTable::Registers, rtk_store::closed_after_id(request), head.position.to_be_bytes().to_vec()).await?;
+            txn.put(
+                StateTable::Registers,
+                rtk_store::closed_after_id(request),
+                head.position.to_be_bytes().to_vec(),
+            )
+            .await?;
         }
         let executor = record.claim.map_or(caller.device, |claim| claim.holder);
         let executor_key = self
@@ -2772,7 +2784,9 @@ where
         let previous = txn.get_claim(request).await?;
         // A decline or cancellation before any lease leaves the original identity intact.
         let (executor, executor_key) = match &previous {
-            Some(old) if record.last_generation == Generation(0) => (old.executor, old.executor_key),
+            Some(old) if record.last_generation == Generation(0) => {
+                (old.executor, old.executor_key)
+            }
             _ => (executor, executor_key),
         };
         txn.put_claim(SeqClaim {

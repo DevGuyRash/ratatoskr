@@ -64,7 +64,9 @@ impl TransactionClient {
         // Removing the quorum can release a COMMIT already waiting on replication.
         // Once sent, its local effects may exist even if we cannot acknowledge them.
         if require_quorum {
-            check_quorum(&self).await.map_err(|_| StoreError::CommitUnknown)?;
+            check_quorum(&self)
+                .await
+                .map_err(|_| StoreError::CommitUnknown)?;
         }
         self.0.take(); // Only a successfully committed session returns to the pool.
         Ok(())
@@ -298,9 +300,14 @@ impl PostgresPrimaryStore {
 // A disconnected standby looks exactly like no standby. Streaming replication
 // must be disabled until restart. Check again on every writer connection.
 async fn standalone(client: &deadpool_postgres::Client) -> StoreResult<bool> {
-    Ok(client.query_one(
-        "SELECT current_setting('max_wal_senders') = '0' AND NOT pg_is_in_recovery()", &[]
-    ).await.map_err(pg_error)?.get(0))
+    Ok(client
+        .query_one(
+            "SELECT current_setting('max_wal_senders') = '0' AND NOT pg_is_in_recovery()",
+            &[],
+        )
+        .await
+        .map_err(pg_error)?
+        .get(0))
 }
 
 async fn check_quorum(client: &deadpool_postgres::Client) -> StoreResult<()> {

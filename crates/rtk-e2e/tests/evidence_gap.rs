@@ -11,8 +11,8 @@ mod sdk;
 use common::{Backend, Env, Start, Stores, WAIT};
 use rtk_proto::{PrincipalKind, Resolution, Scope};
 use rtk_sdk::{BrokerClient, EffectOutcome, EffectRunner, SdkError};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use rtk_types::{DurationMs, Generation, RequestId, SpaceId, WakeLevel};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// An outside system whose answer never says whether it acted.
 struct NoAnswer(AtomicUsize);
@@ -145,7 +145,9 @@ async fn post_backup_attempt_postgres() {
 }
 
 async fn boundary(backend: Backend) {
-    let Some(env) = Env::new(backend).await else { return };
+    let Some(env) = Env::new(backend).await else {
+        return;
+    };
     let (pki, anchor) = pki::broker_pki(&env);
     let owner = sdk::Member::enroll(&pki, 7901, PrincipalKind::Human).await;
     let executor = sdk::Member::enroll(&pki, 7902, PrincipalKind::Agent).await;
@@ -214,7 +216,11 @@ async fn boundary(backend: Backend) {
         worker,
         space,
     };
-    let journaled = async || env.journal_head(common::Db::Evidence, Scope::Space(space)).await.position;
+    let journaled = async || {
+        env.journal_head(common::Db::Evidence, Scope::Space(space))
+            .await
+            .position
+    };
     let sink = NoAnswer(AtomicUsize::new(0));
     let request = pair.submit().await;
     broker.stop().await;
@@ -224,11 +230,20 @@ async fn boundary(backend: Backend) {
         let mut stores = Stores::main(&env);
         match backend {
             Backend::Sqlite => {
-                rusqlite::Connection::open(env.path(&stores.primary)).unwrap()
-                    .execute("VACUUM INTO ?1", [env.path(name).to_str().unwrap()]).unwrap();
+                rusqlite::Connection::open(env.path(&stores.primary))
+                    .unwrap()
+                    .execute("VACUUM INTO ?1", [env.path(name).to_str().unwrap()])
+                    .unwrap();
             }
             Backend::Postgres => {
-                env.pg.as_ref().unwrap().execute("postgres", &format!("CREATE DATABASE {name} TEMPLATE {}", stores.primary)).await;
+                env.pg
+                    .as_ref()
+                    .unwrap()
+                    .execute(
+                        "postgres",
+                        &format!("CREATE DATABASE {name} TEMPLATE {}", stores.primary),
+                    )
+                    .await;
             }
         }
         stores.primary = name.into();
@@ -244,17 +259,26 @@ async fn boundary(backend: Backend) {
     broker.stop().await;
 
     // Ordinary recovery with the complete journal replays the attempt.
-    let recovered = env.start_with(&complete, env.seed, options.clone(), None).await;
+    let recovered = env
+        .start_with(&complete, env.seed, options.clone(), None)
+        .await;
     assert_eq!(recovered.mode, rtk_broker::ServingMode::Serving);
     assert!(recovered.report.evidence_gaps.is_empty());
     pair.reads_the_journal().await;
     recovered.stop().await;
 
     // A declared restore with local-only journals cannot establish completeness.
-    let restored = env.start_with(&missing, env.seed, Start {
-            restored: true,
-            ..options.clone()
-        }, None).await;
+    let restored = env
+        .start_with(
+            &missing,
+            env.seed,
+            Start {
+                restored: true,
+                ..options.clone()
+            },
+            None,
+        )
+        .await;
     let marked = &restored.report.evidence_gaps;
     assert!(
         marked.iter().any(|(_, gap)| gap.request_id == request),
@@ -275,7 +299,8 @@ async fn boundary(backend: Backend) {
 
     // Nothing but the mark stood in its way: what is attempted now has no gap.
     let _ = EffectRunner::new(pair.executor.endpoint.clone())
-        .run(&pair.worker, space, request, &sink).await;
+        .run(&pair.worker, space, request, &sink)
+        .await;
     assert_eq!(sink.0.load(Ordering::SeqCst), 1);
     let later = pair.submit().await;
     pair.execute(later, &sink).await;

@@ -857,7 +857,9 @@ where
     /// §10.6. A duplicate starter is a previously authorized call, never
     /// permission for a second HTTP send under the same attempt number.
     pub(crate) async fn commit_ping(
-        &self, lease: SequencerLease, signed: rtk_proto::Signed<crate::ping_hook::Evidence>,
+        &self,
+        lease: SequencerLease,
+        signed: rtk_proto::Signed<crate::ping_hook::Evidence>,
         pending: Option<Vec<u8>>,
     ) -> BrokerResult<()> {
         self.require_serving()?;
@@ -865,16 +867,25 @@ where
         self.ensure_registered(JournalKind::Evidence, scope).await?;
         let key = crate::ping_hook::key(signed.statement.registration);
         let outcome = rtk_store::commit_journal_first(
-            &self.primary, &self.evidence, JournalKind::Evidence, lease,
+            &self.primary,
+            &self.evidence,
+            JournalKind::Evidence,
+            lease,
             (scope, signed.statement.dedup()?, encode(&signed)?),
-            move |tx| Box::pin(async move {
-                if let Some(expected) = pending
-                    && tx.get_sequenced(StateTable::Registers, key).await? != Some(expected) {
-                    return Err(StoreError::Fenced);
-                }
-                Ok(())
-            }), &apply_evidence::<P::ApplyTxn>,
-        ).await.map_err(journal_error)?;
+            move |tx| {
+                Box::pin(async move {
+                    if let Some(expected) = pending
+                        && tx.get_sequenced(StateTable::Registers, key).await? != Some(expected)
+                    {
+                        return Err(StoreError::Fenced);
+                    }
+                    Ok(())
+                })
+            },
+            &apply_evidence::<P::ApplyTxn>,
+        )
+        .await
+        .map_err(journal_error)?;
         if matches!(outcome, AppendOutcome::Deduplicated(_)) {
             return Err(BrokerError::refused(Outcome::CasConflict));
         }
@@ -1258,7 +1269,8 @@ where
             if complete {
                 continue;
             }
-            let marked = mark_witnessed_gaps(&self.primary, space, boundaries.get(&scope).copied()).await?;
+            let marked =
+                mark_witnessed_gaps(&self.primary, space, boundaries.get(&scope).copied()).await?;
             gaps.extend(marked.into_iter().map(|gap| (space, gap)));
         }
         Ok(gaps)
@@ -1751,8 +1763,15 @@ fn apply_evidence<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> Ap
         if let Ok(envelope) = decode::<crate::e1::Envelope>(entry.body()) {
             return crate::e1::apply(tx, envelope.e1).await;
         }
-        if let Some(report) = crate::ping_hook::Evidence::from_entry(entry).map_err(store_invalid)? {
-            return tx.put(crate::ping_hook::report_key(report.registration), store_encode(&report)?).await;
+        if let Some(report) =
+            crate::ping_hook::Evidence::from_entry(entry).map_err(store_invalid)?
+        {
+            return tx
+                .put(
+                    crate::ping_hook::report_key(report.registration),
+                    store_encode(&report)?,
+                )
+                .await;
         }
         let event = EvidenceEvent::from_body(entry.body()).map_err(store_invalid)?;
         match &event {

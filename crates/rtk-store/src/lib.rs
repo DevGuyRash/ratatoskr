@@ -38,9 +38,9 @@ pub use primary_sqlite::{
     SpacePlacement, SqlitePrimaryStore, SqliteSequencedTxn, SqliteShardRouter,
 };
 pub use restore::{
-    EvidenceGap, JournalHealth, RestoreDecision, RestoreFailure, RestoreStore, decide_restore,
-    closed_after_id, mark_witnessed_gaps, evidence_gap_id, evidence_gap_requests, inspect_journal, mark_evidence_gaps,
-    restore_refusal_from_record,
+    EvidenceGap, JournalHealth, RestoreDecision, RestoreFailure, RestoreStore, closed_after_id,
+    decide_restore, evidence_gap_id, evidence_gap_requests, inspect_journal, mark_evidence_gaps,
+    mark_witnessed_gaps, restore_refusal_from_record,
 };
 
 /// A holder of a sequencer lease. `BrokerId` is the protocol's stable broker identity and is

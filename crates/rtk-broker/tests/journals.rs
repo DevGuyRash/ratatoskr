@@ -416,9 +416,15 @@ async fn evidence_gap(env: Env) {
     let (space, added) = space_with(&mut alice, &mut [&mut bob]).await;
     let closed = request_and_claim(&mut bob, space, EffectClass::E3).await;
     let done = Spec::claim(closed, rtk_proto::StateChange::Complete, Generation(1));
-    open_or_refusal::<rtk_proto::SendAccepted>(&bob.call(&message(&bob_id,space,1,&done,b"done")).await).unwrap();
+    open_or_refusal::<rtk_proto::SendAccepted>(
+        &bob.call(&message(&bob_id, space, 1, &done, b"done")).await,
+    )
+    .unwrap();
     let open = Spec::request(EffectClass::E3);
-    open_or_refusal::<rtk_proto::SendAccepted>(&bob.call(&message(&bob_id,space,1,&open,b"open")).await).unwrap();
+    open_or_refusal::<rtk_proto::SendAccepted>(
+        &bob.call(&message(&bob_id, space, 1, &open, b"open")).await,
+    )
+    .unwrap();
     // An entry after the first closure establishes its order. A witness
     // signs that head only after another request has closed.
     let before = request_and_claim(&mut bob, space, EffectClass::E3).await;
@@ -438,7 +444,10 @@ async fn evidence_gap(env: Env) {
     let ack: AttemptAck = open_or_refusal(&reply).unwrap();
     assert_eq!(ack.position, 2, "acknowledged once durable in the journal");
     let late = Spec::claim(attempted, rtk_proto::StateChange::Complete, Generation(1));
-    open_or_refusal::<rtk_proto::SendAccepted>(&bob.call(&message(&bob_id,space,1,&late,b"late")).await).unwrap();
+    open_or_refusal::<rtk_proto::SendAccepted>(
+        &bob.call(&message(&bob_id, space, 1, &late, b"late")).await,
+    )
+    .unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     let mut anchors = witnessed(&[head], &log_key(7));
     anchors.evidence = std::mem::take(&mut anchors.authority);
@@ -457,7 +466,12 @@ async fn evidence_gap(env: Env) {
         .await;
     assert_eq!(removed, 1, "the evidence journal lost its tail");
 
-    let broker = env.start(Start { witnessed: Some(anchors), ..Start::default() }).await;
+    let broker = env
+        .start(Start {
+            witnessed: Some(anchors),
+            ..Start::default()
+        })
+        .await;
     assert_eq!(broker.mode, ServingMode::FailClosed);
     let gap = Outcome::OutcomeUnknown {
         reason: Some(UnknownReason::EvidenceGap),
