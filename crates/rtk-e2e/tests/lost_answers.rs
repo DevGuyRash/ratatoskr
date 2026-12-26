@@ -622,7 +622,7 @@ async fn execute(
         ];
         sdk::eventually(&bob.endpoint, || async {
             world.env.query_count(Db::Primary,
-                "SELECT count(*) FROM space_log WHERE space_id=$1 AND seq=$2 AND burned=1 AND length(ciphertext)=0",
+                "SELECT count(*) FROM space_log WHERE space_id=$1 AND seq=$2 AND burned AND length(ciphertext)=0",
                 &params).await == 1
         }).await;
     }
