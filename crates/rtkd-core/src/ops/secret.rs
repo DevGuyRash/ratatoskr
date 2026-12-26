@@ -2275,7 +2275,17 @@ async fn revoke(handle: SecretHandleId, context: Arc<DispatchContext>) -> Result
     let write = crate::secret_state::lock(handle).await;
     let mut made_elsewhere = None;
     let (space, generation) = match crate::secret_state::load(&context.state_dir, handle) {
-        Ok(record) => (record.space, record.policy.generation),
+        Ok(record) => {
+            if record.creator.principal != endpoint.principal()
+                || record.policy.creator != endpoint.principal()
+            {
+                return Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "only whoever created a secret revokes it",
+                ));
+            }
+            (record.space, record.policy.generation)
+        }
         // Another device of this principal made it.
         Err(error) if error.outcome() == Outcome::NotFound => {
             let given = endpoint

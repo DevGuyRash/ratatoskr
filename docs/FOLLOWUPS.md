@@ -499,7 +499,6 @@ Open:
 - **One mark for all services.** When one service of a new version served and another cannot start, the new version stays, and the saved stores of both are given up.
 - **An authority or enrollment broker inside a service** starts before the service says that it serves, so going back could undo what it issued. The installer sets up neither.
 - **Removing one bridge** is not possible. `--uninstall` removes everything, with every key.
-- **The agents' token** can stop a service or revoke a secret.
 
 ## macOS system install
 
