@@ -5366,8 +5366,7 @@ pub(crate) fn commit_accepted(
             &removes,
         )?;
         if let (Some(mut welcome), [newcomer]) = (release, adds.as_slice()) {
-            let by_link = welcome.invitation.statement.link.is_some();
-            welcome.state = crate::newcomer::handoff(ctx, space, seq, *newcomer, by_link)?;
+            welcome.state = crate::newcomer::handoff(ctx, space, seq, *newcomer, &welcome)?;
             ctx.tx.put(kind::WELCOME, &entry.id.0, &welcome)?;
         }
     }

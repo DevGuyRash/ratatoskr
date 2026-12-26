@@ -633,7 +633,14 @@ impl Life {
     async fn answer(&self, request: RequestId, output: &[u8]) -> MessageRef {
         let worker = self.f.members[1].endpoint();
         let (space, thread) = (self.space(), self.thread().await);
-        until(async || worker.request_result(space, request).await.is_ok()).await;
+        until(async || {
+            worker
+                .request_snapshot(space, request)
+                .await
+                .unwrap()
+                .is_some()
+        })
+        .await;
         let claim = worker
             .claim(space, thread, request, rtk_types::Generation(1))
             .await
@@ -1320,13 +1327,13 @@ async fn closure_redacts_a_quote_and_burns_the_edited_input() {
     life.close().await;
 }
 
-/// §7.3, §8.6: joining after the request differs from being outside its audience.
-/// No old header reached the newcomer, so no body dependent on that proof may stick.
+/// §7.3, §8.6: the newcomer is outside this earlier request's audience.
+/// No old header may reach it, so no body dependent on that proof may stick.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_missing_request_header_leaves_no_unverifiable_input() {
     let life = Life::new().await;
     life.envelope(DurationMs::ZERO, None).await;
-    let request = life.ask(224, None).await;
+    let request = life.ask(224, Some(life.f.members[1].principal())).await;
     life.admit_newcomer().await;
     let input = life
         .about(
@@ -1348,5 +1355,64 @@ async fn a_missing_request_header_leaves_no_unverifiable_input() {
     assert_eq!(life.find(2, "temporary instructions").await, None);
     let next = life.send(0, life.message("independent news", None)).await;
     until(async || life.read(2, next).await.is_ok()).await;
+    life.close().await;
+}
+
+/// §7.3, §8.4: the worker claimed before the Add. The new subscriber can verify
+/// completion and lose the input without receiving the request or progress history.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_subscriber_can_verify_an_earlier_claim_without_history() {
+    let life = Life::new().await;
+    life.envelope(DurationMs::ZERO, None).await;
+    let request = life.ask(225, None).await;
+    let (space, thread) = (life.space(), life.thread().await);
+    let worker = life.f.members[1].endpoint();
+    until(async || {
+        worker
+            .request_snapshot(space, request)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    let claim = worker
+        .claim(space, thread, request, rtk_types::Generation(1))
+        .await
+        .unwrap();
+    let progress = life.accepted(1, claim).await;
+    life.admit_newcomer().await;
+    let late = life.f.members[2].endpoint();
+    assert!(
+        late.request_snapshot(space, request)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(late.history_entry(progress).await.unwrap().is_none());
+    let input = life
+        .about(
+            0,
+            request,
+            "new instructions",
+            Some(BurnTrigger::OnOperationalClose),
+            None,
+        )
+        .await;
+    assert!(life.read(2, input).await.is_ok());
+    let result = worker
+        .send_result(
+            space,
+            thread,
+            request,
+            rtk_proto::ResultStatus::Completed,
+            b"finished".to_vec(),
+        )
+        .await
+        .unwrap();
+    life.accepted(1, result).await;
+    for member in 0..3 {
+        life.gone(member, input).await;
+    }
+    until(async || life.host(input).await.is_none()).await;
     life.close().await;
 }
