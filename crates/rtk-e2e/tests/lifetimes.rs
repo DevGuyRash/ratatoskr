@@ -897,6 +897,38 @@ fn a_person_who_lost_the_device_that_decides_gets_another_with_their_code() {
         .rtk(None, &["device", "revoke", "--args", &taken]);
     assert_eq!(asked["outcome"], "ceremony-required", "{asked}");
     person.removes(&person.phone_id, &next.device);
+
+    // The first replacement arrived after the local authority adopted this principal.
+    let last = person.recover("last", &next.written);
+    person.home.clock.pass(73 * HOUR);
+    person.decides(&last.device);
+    let (_, current) = person.ask(&last);
+    let previous = text(&decides, "device");
+    let devices = |home: &Machine| {
+        home.done(None, &["device", "list", &person.principal])["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| text(item, "device").to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        devices(&person.home)
+            .iter()
+            .any(|device| device == previous)
+    );
+    person.removes(previous, &last.device);
+    person.home.stop();
+    person.home.start();
+    let active = devices(&person.home);
+    assert!(!active.contains(&person.phone_id));
+    assert!(!active.iter().any(|device| device == previous));
+    assert!(
+        active
+            .iter()
+            .any(|device| device == text(&current, "device"))
+    );
+    person.decides(&last.device);
     person.home.stop();
 }
 
