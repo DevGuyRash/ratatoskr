@@ -362,6 +362,7 @@ pub(crate) fn supported() -> BTreeSet<CapabilityId> {
         .map(|def| def.capability_id())
         .collect();
     for extra in [
+        rtk_types::capabilities::SPACE_CONTROLS,
         "space.direct",
         rtk_types::capabilities::SPACE_BRIDGED_PAIR,
         rtk_types::capabilities::SPACE_TRANSPARENT,

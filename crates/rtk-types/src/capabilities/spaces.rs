@@ -10,7 +10,18 @@ pub const SPACE_TRANSPARENT: &str = "space.transparent";
 /// A group locked to a bridge and its recorded parties (§6.11).
 pub const SPACE_BRIDGED_PAIR: &str = "space.bridged-pair";
 
+/// The shared control semantics of every SDK space, including note-to-self (§23.4).
+/// Additions and semantic changes require a fresh identifier and control inventory.
+pub const SPACE_CONTROLS: &str = "space.controls/1";
+
 pub(super) const ENTRIES: &[CapabilityDef] = &[
+    CapabilityDef {
+        id: SPACE_CONTROLS,
+        kind: SpaceRequired,
+        semantics: "Members agree on the first shared space and device control vocabulary and its application rules, with call controls conditional on call.sframe (§23.4).",
+        bounds: &[],
+        withdrawn: false,
+    },
     CapabilityDef {
         id: "space.direct",
         kind: SpaceRequired,

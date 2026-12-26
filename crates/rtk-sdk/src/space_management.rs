@@ -648,7 +648,9 @@ impl Endpoint {
             } else if next.policy.join_mode != rtk_proto::JoinMode::AutoAdmit {
                 next.auto_admit = None;
             }
-            let group = options.group.unwrap_or_else(|| record.group.clone());
+            let mut group = options.group.unwrap_or_else(|| record.group.clone());
+            // A policy edit replaces user requirements. Every space still needs its controls.
+            group.required.insert(space::control_requirement()?);
             let mut before_hold = record.policy.clone();
             before_hold.generation = next.generation;
             before_hold.retention_floor = next.retention_floor;
