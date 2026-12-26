@@ -503,7 +503,9 @@ Open:
 
 ## macOS system install
 
-The first GitHub runner allowed every administrator to use sudo without a password. The workflow now reserves that exception for the job account. [The installation guide](../crates/rtkd-core/README.md#macos-system-install) explains the assumptions. A complete run with System Integrity Protection enabled remains outstanding.
+[Another account may interrupt a service](../crates/rtkd-core/README.md#macos-system-install) even when only the workflow account has passwordless sudo. All observed restarts were on machines with System Integrity Protection disabled. The result with it enabled remains unknown.
+
+The Linux, macOS and Windows installation tests exercise new uses after restarting a custodian. None shows what happened to a request already under way at the instant of a restart. The [HTTP recovery test](../crates/rtk-custodian/tests/http_use.rs) counts calls and budget charges across controlled process crashes with a test destination. It runs separately from the installed services.
 
 Open:
 

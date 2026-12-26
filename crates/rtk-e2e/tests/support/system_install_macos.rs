@@ -21,6 +21,9 @@ const OPERATOR: &str = "ratatoskr-operator";
 /// Another person's account on the same machine.
 const OTHER: &str = "ratatoskr-other";
 const WAIT: Duration = Duration::from_secs(180);
+/// What launchd let every account do on the Macs this ran on. It interrupts a service and reads
+/// nothing, so it is the one attempt that may succeed, and the others are made again after it.
+const RESTART: &str = "restart it";
 const PRIVATE: [&str; 4] = [
     "/var/lib/rtk-endpoint",
     "/var/lib/rtk-custodian",
@@ -34,9 +37,9 @@ pub fn main() {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["prove", directory] => prove(directory.as_ref()),
         ["look", pid, files] => print(&look(pid, files.as_ref())),
-        ["attack", pid, files, seed] => {
+        [attack @ ("attack" | "attack-again"), pid, files, seed] => {
             let mut succeeded = look(pid, files.as_ref());
-            succeeded.extend(change(pid, seed));
+            succeeded.extend(change(pid, seed, attack == "attack"));
             print(&succeeded);
         }
         ["snapshot", name, file] => println!("{}", snapshot(name, file)),
@@ -147,8 +150,8 @@ fn look(pid: &str, files: &Path) -> Vec<String> {
 
 /// Everything else such a process tries. `seed` is the genuine one that the custodian's one client
 /// authenticates with, which an attacker does not have: here it has, so that what stops it is the
-/// kernel's word on who is calling.
-fn change(pid: &str, seed: &str) -> Vec<String> {
+/// kernel's word on who is calling. With `restart`, launchd is also asked to restart the custodian.
+fn change(pid: &str, seed: &str, restart: bool) -> Vec<String> {
     let mut succeeded = Vec::new();
     let mut attempt = |name: &str, result: bool| {
         if result {
@@ -203,8 +206,8 @@ fn change(pid: &str, seed: &str) -> Vec<String> {
     );
     let target = format!("system/{custodian}");
     attempt(
-        "restart it",
-        quiet("/bin/launchctl", &["kickstart", "-k", &target]),
+        RESTART,
+        restart && quiet("/bin/launchctl", &["kickstart", "-k", &target]),
     );
     attempt("unload it", quiet("/bin/launchctl", &["bootout", &target]));
     // The operator is an administrator, and nobody typed a password for this program.
@@ -430,9 +433,12 @@ impl Release {
 struct Proof {
     directory: PathBuf,
     build: String,
+    sip_status: String,
     /// What [`snapshot`] answered an agent on this machine.
     snapshot: Value,
     steps: Vec<String>,
+    /// What this Mac did not let the proof try, and why. `passed` says nothing about these.
+    not_tried: Vec<String>,
     started: Instant,
 }
 impl Proof {
@@ -453,7 +459,9 @@ impl Proof {
                 "build": self.build,
                 "passed": passed,
                 "steps": self.steps,
+                "not_tried": self.not_tried,
                 "snapshot": self.snapshot,
+                "system_integrity_protection": self.sip_status,
                 "macos": tool("/usr/bin/sw_vers", &["-productVersion"]).trim(),
                 "kernel": tool("/usr/bin/uname", &["-srm"]).trim(),
             }))
@@ -840,12 +848,16 @@ fn prove(directory: &Path) {
     // An installation somebody uses is never touched: this ends before anything changes.
     nothing_is_there();
     check_people();
+    let sip_status = tool("/usr/bin/csrutil", &["status"]).trim().to_owned();
+    println!("{sip_status}");
     let mut proof = Proof {
+        sip_status,
         directory: directory.to_owned(),
         build: data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(
             &fs::read(directory.join("rtkd")).unwrap(),
         )),
         snapshot: Value::Null,
+        not_tried: Vec::new(),
         steps: Vec::new(),
         started: Instant::now(),
     };
@@ -1016,16 +1028,33 @@ fn steps(proof: &mut Proof, created: &mut Vec<Person>) {
             files(Path::new(directory), &mut private);
         }
         fs::write(listed, serde_json::to_vec(&private).unwrap()).unwrap();
-        let target = pid(label);
         for user in [OPERATOR, OTHER] {
-            let succeeded = said(must(
-                as_user(user, &program).args(["attack", &target, listed, &seed]),
-            ));
+            let attack = |name: &str| {
+                said(must(as_user(user, &program).args([
+                    name,
+                    &pid(label),
+                    listed,
+                    &seed,
+                ])))
+            };
+            let before = pid(&custodian);
+            let mut succeeded = attack("attack");
+            if succeeded == [RESTART] {
+                eventually("the custodian that was restarted", || {
+                    let now = pid(&custodian);
+                    (now != before).then_some(()).ok_or(now)
+                });
+                proof.earns_sc2();
+                proof.uses(&secret);
+                println!("{user} restarted the custodian, which came back as before");
+                succeeded = attack("attack-again");
+            }
             assert!(
                 succeeded.is_empty(),
                 "{user} against {label}: {succeeded:?}"
             );
         }
+        let target = pid(label);
         // The control. A store's side files may have come and gone since they were listed.
         let as_root = said(must(Command::new(&program).args(["look", &target, listed])));
         for attempt in ["map its memory", "sample it", "signal it"] {
@@ -1051,31 +1080,41 @@ fn steps(proof: &mut Proof, created: &mut Vec<Person>) {
         assert!(!read.success(), "{user} reads {file}");
     }
     proof.earns_sc2();
-    proof.step("no process of the operator's account, an administrator's, or of another reads the keys, the seeds or the memory of a service, changes what it runs, takes its place or uses the custodian; root, with the same attempts, reads all of it");
+    proof.step("no process of the operator's account, an administrator's, or of another reads the keys, the seeds or the memory of a service, changes what it runs, takes its place or uses the custodian, also after it restarted the service where launchd lets it; root, with the same attempts, reads all of it");
 
-    // Time Machine takes one every hour by itself.
-    tool("/usr/bin/tmutil", &["localsnapshot"]);
-    let taken = tool(
-        "/usr/bin/tmutil",
-        &["listlocalsnapshots", "/System/Volumes/Data"],
-    );
-    let taken = taken
-        .lines()
-        .map(str::trim)
-        .rfind(|line| line.starts_with("com.apple."))
-        .unwrap_or_else(|| panic!("no snapshot: {taken}"));
-    let mut keys = Vec::new();
-    files(Path::new("/private/var/lib/rtk-custodian"), &mut keys);
-    let key = keys[0].strip_prefix("/").unwrap().to_str().unwrap();
-    let agent = must(as_user(OPERATOR, &program).args(["snapshot", taken, key]));
-    proof.snapshot = serde_json::from_str(agent.trim()).unwrap();
-    println!("a snapshot of the disk, to an agent: {}", proof.snapshot);
-    assert!(
-        proof.snapshot["read"] == false || proof.snapshot["full_disk_access"] == true,
-        "{}",
-        proof.snapshot
-    );
-    proof.step("a snapshot of the disk gives the keys to no program without Full Disk Access; what one with it gets is recorded in this proof");
+    // Time Machine takes one every hour by itself. A Mac without room for one, or a virtual one, may refuse;
+    // the record then names this among what was not tried.
+    let (made, said, why) = run(Command::new("/usr/bin/tmutil").arg("localsnapshot"));
+    if made.success() {
+        let taken = tool(
+            "/usr/bin/tmutil",
+            &["listlocalsnapshots", "/System/Volumes/Data"],
+        );
+        let taken = taken
+            .lines()
+            .map(str::trim)
+            .rfind(|line| line.starts_with("com.apple."))
+            .unwrap_or_else(|| panic!("no snapshot: {taken}"));
+        let mut keys = Vec::new();
+        files(Path::new("/private/var/lib/rtk-custodian"), &mut keys);
+        let key = keys[0].strip_prefix("/").unwrap().to_str().unwrap();
+        let agent = must(as_user(OPERATOR, &program).args(["snapshot", taken, key]));
+        proof.snapshot = serde_json::from_str(agent.trim()).unwrap();
+        println!("a snapshot of the disk, to an agent: {}", proof.snapshot);
+        assert!(
+            proof.snapshot["read"] == false || proof.snapshot["full_disk_access"] == true,
+            "{}",
+            proof.snapshot
+        );
+        proof.step("a snapshot of the disk gives the keys to no program without Full Disk Access; what one with it gets is recorded in this proof");
+    } else {
+        let why = format!(
+            "whether a snapshot of the disk gives the keys away: tmutil localsnapshot, {made}, {}",
+            format!("{said} {why}").trim()
+        );
+        println!("NOT TRIED: {why}");
+        proof.not_tried.push(why);
+    }
 
     // ---- Damage ----
     let mode = fs::metadata("/opt/ratatoskr").unwrap().mode();

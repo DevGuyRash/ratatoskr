@@ -278,6 +278,26 @@ fn change(seed: &str) -> Vec<String> {
 
 // ---- Helpers ------------------------------------------------------------------------------------
 
+/// Wait for the service manager before copying stores or checking recovery.
+fn set_running(name: &str, running: bool) {
+    let script = r"
+        $ErrorActionPreference = 'Stop'
+        $service = Get-Service -Name $env:RTK_SERVICE
+        if ($env:RTK_TARGET -eq 'Running') {
+            $service.Start()
+        } else {
+            $service.Stop()
+        }
+        $service.WaitForStatus($env:RTK_TARGET, [TimeSpan]::FromSeconds(120))
+    ";
+    must(
+        powershell()
+            .args(["-Command", script])
+            .env("RTK_SERVICE", name)
+            .env("RTK_TARGET", if running { "Running" } else { "Stopped" }),
+    );
+}
+
 /// The process of the Windows service `name`, once it has one.
 fn pid(name: &str) -> String {
     eventually(name, || {
@@ -419,11 +439,10 @@ impl Proof {
     /// which is what it takes: where each file lies, and its copy.
     fn kept(copy: &Path) -> Vec<(PathBuf, PathBuf)> {
         rtk_ipc::ensure_secure_socket_dir(copy).unwrap();
-        // A pipe's marker is open to nobody while the pipe is there.
         let mut backup = Command::new(system("robocopy.exe"));
         backup
             .args([data().join("services").as_path(), copy])
-            .args(["/E", "/B", "/COPY:DT", "/DCOPY:T", "/XJ", "/XF", "*.sock"])
+            .args(["/E", "/B", "/COPY:DT", "/DCOPY:T", "/XJ"])
             .args(["/R:1", "/W:1", "/NP", "/NJH", "/NJS"]);
         let (status, out, err) = run(&mut backup);
         assert_eq!(status.code(), Some(1), "backup: {status} {out}{err}");
@@ -650,6 +669,18 @@ fn steps(proof: &mut Proof, created: &mut Vec<String>) {
     let secret = proof.secret();
     proof.uses(&secret);
     proof.earns_sc2();
+    // An administrator can read each current log while the service writes to it.
+    // A consistent backup of the stores, like an upgrade, requires a clean stop.
+    for name in services() {
+        let running = pid(&name);
+        let log = data().join("services").join(&name).join("service.log");
+        fs::read(&log).unwrap_or_else(|error| panic!("read {}: {error}", log.display()));
+        assert_eq!(pid(&name), running);
+    }
+    proof.step("the administrator reads both service logs while the services run");
+    for name in services().into_iter().rev() {
+        set_running(&name, false);
+    }
     // The proof workspace is shared with the test accounts. Provision a
     // private directory for the backup before asking IPC to verify it.
     let backup = rtk_testkit::private_tempdir().unwrap();
@@ -669,6 +700,13 @@ fn steps(proof: &mut Proof, created: &mut Vec<String>) {
         }
     }
     backup.close().unwrap();
+    for name in services() {
+        set_running(&name, true);
+    }
+    assert_eq!(proof.up(), principal);
+    proof.earns_sc2();
+    proof.uses(&secret);
+    proof.step("the stopped services' files were copied and compared, and both services resumed with the same identity and SC-2");
     proof.step("the operator makes a secret with rtk, the person confirms it on a device of their own that an administrator admitted, the service's custodian uses it, and no file holds its value or the plain key");
 
     // ---- An agent under the operator's account, and another account ----
