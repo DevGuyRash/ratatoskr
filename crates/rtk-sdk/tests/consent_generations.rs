@@ -1049,10 +1049,19 @@ async fn an_agent_cannot_opt_in_with_two_keys_on_its_host() {
     )
     .unwrap();
     let refused = endpoint
-        .submit_controller_statement(&client, opt)
+        .submit_controller_statement(&client, opt.clone())
         .await
         .unwrap_err();
     assert_eq!(refused.outcome(), Outcome::SeparationRequired);
+    let separated = pki
+        .posture(endpoint, 3, rtk_types::EnforcementClass::X0)
+        .await;
+    endpoint.record_posture(separated).await.unwrap();
+    common::consent::submits(&agent, &client, opt).await;
+    let manifest = common::consent::manifest(&agent).await;
+    assert!(manifest.rules.iter().any(|rule| rule.bridge()
+        == Some(&rtk_proto::BridgeTarget::Attachment(BRIDGE))
+        && rule.decision() == rtk_proto::ConsentDecision::Allow));
     client.close().await;
 }
 
