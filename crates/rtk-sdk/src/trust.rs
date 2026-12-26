@@ -232,14 +232,16 @@ fn concerned(ctx: &mut Ctx<'_>, space: rtk_types::SpaceId) -> Result<Vec<OrgId>>
     Ok(own.chain(partners).collect())
 }
 
-/// The rotations of every org that concerns `space`, for a newcomer that may not have heard of
+/// The rotations of every org in the post-Add roster, for a newcomer that may not have heard of
 /// them.
 pub(crate) fn rotations(
-    ctx: &mut Ctx<'_>,
-    space: rtk_types::SpaceId,
+    ctx: &Ctx<'_>,
+    roster: &[rtk_proto::DeviceCertificate],
 ) -> Result<Vec<OrgRootStatement>> {
     let mut statements = Vec::new();
-    for org in concerned(ctx, space)? {
+    let partners = crate::partner::orgs_of(ctx.tx, roster, crate::partner::orgs(ctx.tx)?)?;
+    let own = ctx.inner.trust.org_roots.iter().map(OrgRoot::org);
+    for org in own.chain(partners) {
         statements.extend(live(ctx.tx, &ctx.inner.trust, org)?.rotations);
     }
     Ok(statements)

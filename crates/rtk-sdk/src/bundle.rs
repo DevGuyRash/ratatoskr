@@ -753,7 +753,9 @@ impl Endpoint {
 
     /// MLS Welcomes travel in the core bundle unchanged. Their invitation, broker commit
     /// annotation and checkpoint bindings accompany the file through this verified input
-    /// seam; no unsigned sequence field can establish the new cursor.
+    /// seam; no unsigned sequence field can establish the new cursor. For stored
+    /// introductions supply the binding returned by [`Self::export_portable_welcome_bundle`]
+    /// over the invitee's confidential channel, not the original network Welcome.
     pub async fn import_bundle_with_welcomes(
         &self,
         bytes: Vec<u8>,
@@ -920,11 +922,31 @@ impl Endpoint {
 impl Endpoint {
     /// Export an HPKE-encrypted Welcome in the standard bundle format. Carry the returned
     /// file together with the original `Welcome` binding into `import_bundle_with_welcomes`.
+    /// Only inline introductions work with that binding. For larger rosters use
+    /// [`Self::export_portable_welcome_bundle`].
     pub async fn export_welcome_bundle(
         &self,
         welcome: crate::Welcome,
         invitee_device: rtk_types::DeviceId,
     ) -> Result<Vec<u8>> {
+        if welcome.stored.is_some() {
+            return Err(Outcome::PolicyInputStale.into());
+        }
+        Ok(self
+            .export_portable_welcome_bundle(welcome, invitee_device)
+            .await?
+            .0)
+    }
+
+    /// Export the signed file and its complete offline binding (§5.1). Only the
+    /// file may travel by courier. Send the second value, including member cards,
+    /// confidentially to the invitee for [`Self::import_bundle_with_welcomes`].
+    /// Missing or expired card snapshots require fresh introductions.
+    pub async fn export_portable_welcome_bundle(
+        &self,
+        welcome: crate::Welcome,
+        invitee_device: rtk_types::DeviceId,
+    ) -> Result<(Vec<u8>, crate::Welcome)> {
         self.run(move |ctx| {
             let space = welcome.invitation.statement.space;
             let principal = crate::facts::principal_of(ctx.tx, invitee_device)?
@@ -932,7 +954,8 @@ impl Endpoint {
             if principal != welcome.invitation.statement.invitee {
                 return Err(Outcome::NotAdmitted.into());
             }
-            Ok(Bundle::seal(
+            let binding = crate::identity_card::portable(ctx, welcome)?;
+            let file = Bundle::seal(
                 ctx.inner.keys().signing(),
                 ctx.inner.device,
                 space,
@@ -942,10 +965,11 @@ impl Endpoint {
                 vec![BundleItem::Welcome {
                     space,
                     invitee: invitee_device,
-                    mls: welcome.welcome,
+                    mls: binding.welcome.clone(),
                 }],
             )?
-            .encode()?)
+            .encode()?;
+            Ok((file, binding))
         })
         .await
     }

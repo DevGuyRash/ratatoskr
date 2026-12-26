@@ -29,7 +29,7 @@ pub struct IdentityCard {
 }
 
 /// What is not carried at all, because of its size.
-const TOO_LARGE: Outcome = Outcome::CapabilityAbsent;
+pub(crate) const TOO_LARGE: Outcome = Outcome::CapabilityAbsent;
 /// The most the newcomer's card takes of its admission data.
 const MAX_CANDIDATE: usize = 64 * 1024;
 /// The most the members' cards take of a Welcome.
@@ -437,33 +437,20 @@ pub(crate) fn require_carried(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     offer: &crate::JoinOffer,
+    admission: &crate::space::AdmissionData,
     mls: usize,
     introductions: &Introductions,
 ) -> Result<()> {
-    // The checkpoint names the head of each device's chain.
-    const HEAD: usize = 128;
-    let roster = crate::space::roster(ctx, space)?;
-    // Labels travel in the sealed handoff. The Add's carrier has yet to sequence
-    // the candidate's declaration, so include it in the estimate here.
-    let mut labels = crate::label_state::snapshot(ctx, space, &roster)?;
-    if let Some(d) = &offer.egress {
-        labels
-            .declarations
-            .retain(|(_, old)| old.statement.device != d.statement.device);
-        labels
-            .declarations
-            .push((rtk_types::Seq(u64::MAX), d.clone()));
-    }
-    let size = [
-        mls,
-        rtk_codec::to_vec(&labels)?.len(),
-        crate::newcomer::state_size(ctx, space)?,
-        rtk_codec::to_vec(&offer.invitation)?.len(),
-        roster.len() * HEAD,
-        rtk_codec::to_vec(introductions)?.len(),
-    ]
-    .into_iter()
-    .sum::<usize>();
+    // The checkpoint can also name former senders. Count the actual heads
+    // and reserve space for the committer's next head, the signed control
+    // header, annotation, checkpoint envelope and Welcome field framing.
+    const ENVELOPE: usize = 4096;
+    let size = mls
+        + crate::newcomer::projected_size(ctx, space, admission)?
+        + rtk_codec::to_vec(&offer.invitation)?.len()
+        + rtk_codec::to_vec(&crate::chain::heads(ctx.tx, space)?)?.len()
+        + rtk_codec::to_vec(introductions)?.len()
+        + ENVELOPE;
     if size > MAX_WELCOME {
         return Err(TOO_LARGE.into());
     }
@@ -476,10 +463,11 @@ pub(crate) fn hold(
     space: SpaceId,
     commit: crate::OutboxId,
     offer: &crate::JoinOffer,
+    admission: &crate::space::AdmissionData,
     mls: usize,
     introductions: &Introductions,
 ) -> Result<()> {
-    require_carried(ctx, space, offer, mls, introductions)?;
+    require_carried(ctx, space, offer, admission, mls, introductions)?;
     ctx.tx.put(FOR_WELCOME, &commit.0, introductions)
 }
 

@@ -490,13 +490,27 @@ pub(crate) fn require_two_orgs(
 
 /// The partner orgs that have a member in `space`.
 pub(crate) fn orgs_in(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<BTreeSet<OrgId>> {
+    let partners = orgs(ctx.tx)?;
+    if partners.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let roster = crate::space::roster(ctx, space)?;
+    orgs_of(ctx.tx, &roster, partners)
+}
+
+/// Partner organizations in an actual or projected membership (§18.6).
+pub(crate) fn orgs_of(
+    tx: &Tx<'_>,
+    roster: &[rtk_proto::DeviceCertificate],
+    partners: Vec<OrgId>,
+) -> Result<BTreeSet<OrgId>> {
     let mut found = BTreeSet::new();
-    let partners: BTreeSet<_> = orgs(ctx.tx)?.into_iter().collect();
+    let partners: BTreeSet<_> = partners.into_iter().collect();
     if partners.is_empty() {
         return Ok(found);
     }
-    for member in crate::space::roster(ctx, space)? {
-        if let Some(facts) = crate::facts::load(ctx.tx, member.principal)? {
+    for member in roster {
+        if let Some(facts) = crate::facts::load(tx, member.principal)? {
             found.extend(partners.get(&facts.credential.statement.org));
         }
     }
