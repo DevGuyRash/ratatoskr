@@ -2032,7 +2032,12 @@ async fn changed_retry_leaves_a_stored_attachment_view_for_its_recipient() {
             data: b"once".to_vec(),
         },
     });
-    let message = api::completed(a.call::<ops::MessageSend>(&source).await).message;
+    let MessageSendResult::Accepted(sent) =
+        api::completed(a.call::<ops::MessageSend>(&source).await)
+    else {
+        panic!("source was not accepted")
+    };
+    let message = sent.message;
     until(async || {
         f.members[1]
             .endpoint()

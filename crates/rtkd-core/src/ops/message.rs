@@ -282,7 +282,8 @@ pub(super) async fn dispatch(
             let saved = queued_send.is_ok();
             let mut reply = queued(operation, queued_send, &context).await?;
             if saved {
-                reply["reply"]["idempotency_key"] = serde_json::json!(idempotency_key);
+                reply["reply"]["result"] =
+                    serde_json::json!(rtk_api::dto::MessageSendResult::Queued { idempotency_key });
             }
             Ok(reply)
         }

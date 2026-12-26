@@ -187,7 +187,6 @@ async fn directory(
                 outcome: Outcome::TargetUnavailable,
                 result: Some(page),
                 proposal_id: None,
-                idempotency_key: None,
                 retry_after: None,
                 reason: Some(format!("{unresolved} directory cards skipped: authenticated owner/device resolution unavailable")),
             },

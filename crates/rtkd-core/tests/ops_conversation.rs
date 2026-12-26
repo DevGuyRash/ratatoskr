@@ -224,10 +224,12 @@ async fn a_send_does_not_wait_for_a_server_that_is_away() {
     })
     .await;
     let begun = std::time::Instant::now();
-    assert_eq!(
-        outcome(p.alice.call::<ops::MessageSend>(&message).await),
-        Outcome::DurablyQueued
-    );
+    let reply = p.alice.call::<ops::MessageSend>(&message).await.reply;
+    assert!(matches!(reply, Reply::Reported {
+        outcome: Outcome::DurablyQueued,
+        result: Some(MessageSendResult::Queued { idempotency_key }),
+        ..
+    } if idempotency_key == message.idempotency_key));
     assert!(begun.elapsed() < Duration::from_secs(2));
 }
 
@@ -588,7 +590,11 @@ async fn quiet_hours_hold_back_a_wake_at_the_broker() {
     let mut wake = p.message(p.main, "still asleep?");
     wake.wake = WakeLevel::Normal;
     wake.wake_targets = vec![bob];
-    let sent = completed(p.alice.call::<ops::MessageSend>(&wake).await);
+    let MessageSendResult::Accepted(sent) =
+        completed(p.alice.call::<ops::MessageSend>(&wake).await)
+    else {
+        panic!("wake was not accepted")
+    };
     assert_eq!(
         (sent.granted, &sent.wake_outcome),
         (WakeLevel::None, &held.outcome)

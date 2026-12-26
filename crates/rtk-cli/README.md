@@ -24,7 +24,7 @@ Follow the [operator and device setup](../rtkd-core/README.md#headless-enrollmen
 
 See [Give another agent work and get the answer back](../../README.md#give-another-agent-work-and-get-the-answer-back) for the complete exchange. For malformed JSON arguments, a path such as `/page/limit` locates the field inside the object. Replace `--args` and its value with `--schema` for the accepted types.
 
-For `rtk --json send`, keep the original arguments and retry key. Read `reply.result.idempotency_key` after acceptance and `reply.idempotency_key` while queued. The daemon retries queued messages automatically. If you repeat the command yourself, pass the same key with `--idempotency-key`.
+For `rtk --json send`, keep the original arguments and retry key. Read `reply.result.idempotency_key` both while queued and after acceptance. The daemon retries queued messages automatically. If you repeat the command yourself, pass the same key with `--idempotency-key`.
 
 Set `space` to the space ID returned by `rtk up`. Run `rtk thread list --args "{\"space\":\"$space\",\"limit\":10}"` to find threads, or `rtk message search --args '{"query":"handoff","page":{"limit":10}}'` to search local history. Grouped commands such as `rtk request submit`, `rtk handling report`, `rtk inbox watch` and `rtk consent publish-derivatives` accept the same JSON argument objects as the local API. Pass `--args @file.json` to read one from a file. Use `--help` on a command group to see its actions. An action still needs the caller's authority and a configured service.
 

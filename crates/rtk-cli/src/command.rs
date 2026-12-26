@@ -3977,7 +3977,6 @@ fn rehearse(args: &RehearseArgs, json_mode: bool) -> i32 {
             outcome: Outcome::Failed,
             result: Some(result),
             proposal_id: None,
-            idempotency_key: None,
             retry_after: None,
             reason: Some(format!(
                 "rehearsal did not fully pass: {}",

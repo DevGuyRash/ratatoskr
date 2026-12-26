@@ -163,7 +163,6 @@ fn malformed_or_mismatched_contracts_are_rejected() {
         outcome: Outcome::CapabilityAbsent,
         result: None,
         proposal_id: None,
-        idempotency_key: None,
         retry_after: None,
         reason: Some("no-vetting-record:cpace".into()),
     })
@@ -321,7 +320,6 @@ fn serialization_enforces_outcomes_and_mandatory_details() {
                 outcome,
                 result: None,
                 proposal_id: None,
-                idempotency_key: None,
                 retry_after: None,
                 reason: None,
             },

@@ -396,7 +396,6 @@ async fn explain(
                     outcome: Outcome::TargetUnavailable,
                     result: Some(result),
                     proposal_id: None,
-                    idempotency_key: None,
                     retry_after: None,
                     reason: Some("Partial revocation trace (PRD §4.7): token expiries, historical readable epochs, remote custodian holdings, contained uses, disclosures and suspect-range actions are not completely observed.".into()),
                 },
@@ -1044,7 +1043,6 @@ async fn explain_endpoint(
                     outcome: Outcome::TargetUnavailable,
                     result: Some(result),
                     proposal_id: None,
-                    idempotency_key: None,
                     retry_after: None,
                     reason: Some("Partial external-key trace: retained controller bindings are shown; fresh KT role and external-status observations are unavailable (PRD §4.11).".into()),
                 },
@@ -1474,7 +1472,7 @@ async fn external_key_metadata(
     let revoked = key.revoked;
     result.key = Some(key);
     if !kt_live && !revoked {
-        return serde_json::to_value(rtk_api::dto::Response{operation,schema:operation.spec().schema_id(),reply:rtk_api::dto::Reply::Reported{outcome:Outcome::PolicyInputStale,result:Some(result),proposal_id:None,idempotency_key: None,retry_after:None,reason:Some("Fresh witnessed KT role evidence is unavailable; binding acceptance and monitor observations are shown separately (PRD §4.11).".into())}}).map(Some).map_err(|_|Error::malformed("key evidence response"));
+        return serde_json::to_value(rtk_api::dto::Response{operation,schema:operation.spec().schema_id(),reply:rtk_api::dto::Reply::Reported{outcome:Outcome::PolicyInputStale,result:Some(result),proposal_id:None,retry_after:None,reason:Some("Fresh witnessed KT role evidence is unavailable; binding acceptance and monitor observations are shown separately (PRD §4.11).".into())}}).map(Some).map_err(|_|Error::malformed("key evidence response"));
     }
     crate::api::completed(operation, result).map(Some)
 }

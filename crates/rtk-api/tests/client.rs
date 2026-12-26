@@ -571,7 +571,7 @@ async fn send_then_read_preserves_the_same_json_and_typed_surface_contract() {
                                     outcome: Outcome::WakeDowngraded {
                                         reason: Some(rtk_types::WakeReason::RateLimit)
                                     },
-                                    result: Some(SendResult {
+                                    result: Some(MessageSendResult::Accepted(SendResult {
                                         idempotency_key: None,
                                         message,
                                         requested: args.wake,
@@ -579,9 +579,8 @@ async fn send_then_read_preserves_the_same_json_and_typed_surface_contract() {
                                         wake_outcome: Some(Outcome::WakeDowngraded {
                                             reason: Some(rtk_types::WakeReason::RateLimit)
                                         })
-                                    }),
+                                    })),
                                     proposal_id: None,
-                                    idempotency_key: None,
                                     retry_after: None,
                                     reason: None
                                 })

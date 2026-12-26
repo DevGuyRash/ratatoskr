@@ -185,7 +185,9 @@ async fn exercise(moving: bool) {
         .cli(&["send", "--space", id, "--text", "roaming"], None)
         .await;
     assert_eq!(queued["reply"]["outcome"], "durably-queued", "{queued}");
-    let key = queued["reply"]["idempotency_key"].as_str().unwrap();
+    let key = queued["reply"]["result"]["idempotency_key"]
+        .as_str()
+        .unwrap();
     let retry = [
         "send",
         "--space",
@@ -196,7 +198,7 @@ async fn exercise(moving: bool) {
         key,
     ];
     let (_, repeated) = daemon.cli(&retry, None).await;
-    assert_eq!(repeated["reply"]["idempotency_key"], key);
+    assert_eq!(repeated["reply"]["result"]["idempotency_key"], key);
     std::fs::write(&config, text).unwrap();
     let mut command = std::process::Command::new(daemon.executable());
     command
