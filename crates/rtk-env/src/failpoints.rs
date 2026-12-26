@@ -305,7 +305,9 @@ pub fn pause_once(name: &'static str, pause: impl Future<Output = ()> + Send + '
 
 /// Take the configured pause before polling it, so other callers keep moving.
 pub async fn rendezvous(name: &'static str) {
-    let Some(pauses) = ASYNC_PAUSES.get() else { return };
+    let Some(pauses) = ASYNC_PAUSES.get() else {
+        return;
+    };
     let pause = pauses
         .lock()
         .unwrap_or_else(|e| e.into_inner())
