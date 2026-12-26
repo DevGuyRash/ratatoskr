@@ -92,7 +92,8 @@ async fn answer(question: SecurityQuestion, context: &DispatchContext) -> Result
                 .without(unplaced)
         }
         SecurityQuestion::Guarantee { space, guarantee } => {
-            guarantees(&runtime, space, guarantee).await?
+            let evidence = context.config.verified_evidence(&context.state_dir).await?;
+            guarantees(&runtime, space, guarantee, evidence.as_ref()).await?
         }
     })
 }
@@ -890,6 +891,7 @@ async fn guarantees(
     runtime: &EndpointRuntime,
     space: rtk_types::SpaceId,
     selected: Option<String>,
+    evidence: Option<&rtk_labels::VerifiedManifest>,
 ) -> Result<SecurityAnswer> {
     use rtk_labels::guarantees::{Bounds, catalog, evaluate, lookup};
     let rtk_sdk::CheckedConditions { conditions, bounds } = runtime
@@ -898,17 +900,14 @@ async fn guarantees(
         .await
         .map_err(domain)?;
     let bounds = Bounds::violated(bounds);
-    let ids: Vec<&'static str> = match &selected {
-        Some(id) => vec![
-            lookup(id)
-                .ok_or_else(|| Error::refused(Outcome::NotFound, "guarantee"))?
-                .id,
-        ],
-        None => catalog().map(|entry| entry.id).collect(),
+    let entries = match &selected {
+        Some(id) => vec![lookup(id).ok_or_else(|| Error::refused(Outcome::NotFound, "guarantee"))?],
+        None => catalog().collect(),
     };
     let mut views = Vec::new();
-    for id in ids {
-        // No verified evidence manifest is consulted, so no assurance is claimed from one.
+    let withdrawn = runtime.endpoint().withdrawals().await.map_err(domain)?;
+    for entry in entries {
+        let id = entry.id;
         let view = evaluate(id, &bounds, &BTreeSet::new(), None).map_err(domain)?;
         let unmet = view
             .record
@@ -917,7 +916,23 @@ async fn guarantees(
             .filter(|condition| conditions.get(&condition.name) == Some(&false))
             .map(|condition| condition.id.clone())
             .collect();
-        views.push(evaluate(id, &bounds, &unmet, None).map_err(domain)?);
+        let mut view = evaluate(id, &bounds, &unmet, evidence).map_err(domain)?;
+        if let Some(statement) = withdrawn.iter().find(|w| {
+            entry
+                .capabilities
+                .contains(&w.statement.capability.as_str())
+        }) {
+            let outcome = Outcome::CapabilityWithdrawn {
+                id: statement.statement.capability.clone(),
+            };
+            view.assurance = None;
+            view.evidence_label = "unavailable".into();
+            view.unavailable = Some(rtk_labels::guarantees::UnavailableReason {
+                reason: outcome.to_string(),
+                outcome: Some(outcome),
+            });
+        }
+        views.push(view);
     }
     Ok(SecurityAnswer::guarantee(
         &views,

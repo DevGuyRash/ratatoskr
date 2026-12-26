@@ -1060,34 +1060,63 @@ impl ConfigStore {
                 .collect::<String>()
         )
     }
+    fn running_hash() -> Result<[u8; 32]> {
+        use std::io::Read;
+        #[cfg(target_os = "linux")]
+        let executable = PathBuf::from("/proc/self/exe");
+        #[cfg(not(target_os = "linux"))]
+        let executable = std::env::current_exe()?;
+        let file = std::fs::File::open(executable)?;
+        if file.metadata()?.len() > 512 * 1024 * 1024 {
+            return Err(Error::malformed("running executable size"));
+        }
+        let mut bytes = Vec::new();
+        file.take(512 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > 512 * 1024 * 1024 {
+            return Err(Error::malformed("running executable size"));
+        }
+        Ok(rtk_crypto::sha256(&bytes))
+    }
+
+    /// Without a published artifact return only the running identity and obligations.
+    /// Empty status sets and no signature mean no evidence, including for implementation.
     pub async fn evidence(&self, state_dir: &Path) -> Result<rtk_labels::EvidenceManifest> {
+        if let Some(verified) = self.verified_evidence(state_dir).await? {
+            return Ok(verified.manifest().clone());
+        }
+        let build = self
+            .pool
+            .submit(Self::running_hash)
+            .map_err(|e| Error::refused(rtk_types::HasOutcome::outcome(&e), "evidence queue"))?
+            .await
+            .map_err(|e| Error::refused(rtk_types::HasOutcome::outcome(&e), "evidence worker"))??;
+        let mut missing = rtk_labels::EvidenceManifest::new(build, self.evidence_configuration());
+        for evidence in missing.capabilities.values_mut() {
+            evidence.statuses.clear();
+        }
+        Ok(missing)
+    }
+
+    /// Only an installer-pinned signature over this executable and active configuration
+    /// can supply evidence for local guarantees. Never trust a key from the artifact.
+    pub(crate) async fn verified_evidence(
+        &self,
+        state_dir: &Path,
+    ) -> Result<Option<rtk_labels::VerifiedManifest>> {
         let active = self.active.clone();
         let configuration = self.evidence_configuration();
         let pool = self.pool.clone();
         let artifact = state_dir.join("evidence-manifest.json");
         pool.submit(move || {
             use std::io::Read;
-            #[cfg(target_os = "linux")]
-            let executable = PathBuf::from("/proc/self/exe");
-            #[cfg(not(target_os = "linux"))]
-            let executable = std::env::current_exe()?;
-            let file = std::fs::File::open(executable)?;
-            if file.metadata()?.len() > 512 * 1024 * 1024 {
-                return Err(Error::malformed("running executable size"));
-            }
-            let mut bytes = Vec::new();
-            file.take(512 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
-            if bytes.len() > 512 * 1024 * 1024 {
-                return Err(Error::malformed("running executable size"));
-            }
-            let build = rtk_crypto::sha256(&bytes);
             let file = match std::fs::File::open(artifact) {
                 Ok(file) => file,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(rtk_labels::EvidenceManifest::new(build, configuration));
+                    return Ok(None);
                 }
                 Err(e) => return Err(e.into()),
             };
+            let build = Self::running_hash()?;
             let mut bytes = Vec::new();
             file.take(rtk_api::dto::MAX_JSON_BYTES as u64 + 1)
                 .read_to_end(&mut bytes)?;
@@ -1109,18 +1138,17 @@ impl ConfigStore {
                     "evidence build or active configuration mismatch",
                 ));
             }
-            if !active.release_signers().iter().any(|key| {
-                published
-                    .manifest
-                    .verify(key, &build, &configuration)
-                    .is_ok()
-            }) {
-                return Err(Error::refused(
-                    rtk_types::Outcome::SignatureInvalid,
-                    "evidence release signer",
-                ));
-            }
-            Ok(published.manifest)
+            let verified = active
+                .release_signers()
+                .iter()
+                .find_map(|key| published.manifest.verify(key, &build, &configuration).ok())
+                .ok_or_else(|| {
+                    Error::refused(
+                        rtk_types::Outcome::SignatureInvalid,
+                        "evidence release signer",
+                    )
+                })?;
+            Ok(Some(verified))
         })
         .map_err(|e| Error::refused(rtk_types::HasOutcome::outcome(&e), "evidence queue"))?
         .await
