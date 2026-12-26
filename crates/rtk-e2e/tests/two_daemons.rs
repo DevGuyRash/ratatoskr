@@ -1077,3 +1077,308 @@ async fn daemons_deliver_over_wss_long_poll_and_events() {
         pair.reads(&pair.alice, "an answer").await;
     }
 }
+
+fn scan_symbol(image: &std::path::Path) -> Vec<u8> {
+    let scan = std::process::Command::new("zbarimg")
+        .args(["--quiet", "--raw"])
+        .arg(image)
+        .output()
+        .expect("QR integration test requires zbarimg (zbar-tools)");
+    assert!(scan.status.success(), "{scan:?}");
+    scan.stdout
+}
+
+/// Rasterize every terminal symbol for the same independent reader as the SVGs.
+fn scan_terminal(output: &str, directory: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut lines = output.lines().peekable();
+    let mut paths = Vec::new();
+    while let Some(name) = lines.next() {
+        let mut rows = Vec::new();
+        while let Some(line) = lines.next_if(|line| line.starts_with("\x1b[30;107m")) {
+            rows.push(
+                line.strip_prefix("\x1b[30;107m")
+                    .unwrap()
+                    .strip_suffix("\x1b[0m")
+                    .unwrap(),
+            );
+        }
+        assert!(!rows.is_empty(), "{output}");
+        let width = rows[0].chars().count() * 6;
+        let mut pixels = format!("P5\n{width} {}\n255\n", rows.len() * 12).into_bytes();
+        for row in rows {
+            for half in ['▀', '▄'] {
+                let line: Vec<u8> = row
+                    .chars()
+                    .flat_map(|c| [if c == '█' || c == half { 0 } else { 255 }; 6])
+                    .collect();
+                assert_eq!(line.len(), width);
+                pixels.extend(line.repeat(6));
+            }
+        }
+        let image = directory.join("terminal.pgm");
+        std::fs::write(&image, pixels).unwrap();
+        let scan = scan_symbol(&image);
+        let payload = scan.trim_ascii_end().strip_prefix(b"RTK1:").unwrap();
+        let part = data_encoding::BASE64URL_NOPAD.decode(payload).unwrap();
+        let decoded = rtk_proto::QrPart::decode(&part).unwrap();
+        let sequence = name
+            .strip_prefix("sequence-")
+            .unwrap()
+            .split_once("-part-")
+            .unwrap()
+            .0
+            .parse::<usize>()
+            .unwrap();
+        assert_eq!(
+            name,
+            format!(
+                "sequence-{sequence:06}-part-{:03}-of-{:03}",
+                decoded.index() + 1,
+                decoded.total()
+            )
+        );
+        let path = directory.join(format!("{name}.txt"));
+        std::fs::write(&path, scan).unwrap();
+        paths.push(path);
+    }
+    paths
+}
+
+async fn receive_export(
+    bob: &Daemon,
+    requests: &[RequestSubmitRequest],
+    paths: &[std::path::PathBuf],
+    sequences: usize,
+) {
+    let state = tempfile::tempdir().unwrap();
+    copy_state(bob.state.path(), state.path());
+    let receiver = Daemon::resume(state).await;
+    let reference = |input: &RequestSubmitRequest| RequestRef {
+        space: input.space,
+        request: input.request,
+    };
+    for input in requests {
+        assert!(matches!(
+            receiver
+                .call::<ops::RequestGet>(&reference(input))
+                .await
+                .reply,
+            Reply::Reported {
+                outcome: Outcome::NotFound,
+                ..
+            }
+        ));
+    }
+    let mut consumed = 0;
+    // Expand one documented filename pattern per invocation.
+    for number in 1..=sequences.max(1) {
+        let prefix = format!("sequence-{number:06}-part-");
+        let mut import = vec!["bundle", "import", "--file"];
+        import.extend(
+            paths
+                .iter()
+                .filter(|p| {
+                    sequences == 0
+                        || p.file_name()
+                            .unwrap()
+                            .to_str()
+                            .unwrap()
+                            .starts_with(&prefix)
+                })
+                .map(|p| p.to_str().unwrap()),
+        );
+        consumed += import.len() - 3;
+        assert!((1..=256).contains(&(import.len() - 3)));
+        let (code, reply) = receiver.cli(&import, None).await;
+        assert!(code.success(), "{reply}");
+        let result: BundleResult = completed(serde_json::from_value(reply).unwrap());
+        assert_eq!(result.rejected, 0, "{result:?}");
+        assert!(
+            result.accepted + result.history > 0,
+            "the submitted request must travel"
+        );
+        let (code, reply) = receiver.cli(&import, None).await;
+        assert!(code.success(), "{reply}");
+        let replay: BundleResult = completed(serde_json::from_value(reply).unwrap());
+        assert_eq!(result, replay);
+    }
+
+    assert_eq!(consumed, paths.len());
+    for input in requests {
+        let detail = completed(receiver.call::<ops::RequestGet>(&reference(input)).await);
+        assert_eq!(detail.status.request, input.request);
+        let Some(ReadableMessage::Readable { message }) = detail.request else {
+            panic!("missing request body")
+        };
+        let Some(MessageContent::Request {
+            request,
+            operation,
+            arguments,
+            ..
+        }) = message.content
+        else {
+            panic!("wrong message kind")
+        };
+        assert_eq!(request, Some(input.request));
+        assert_eq!(operation, input.operation);
+        match arguments {
+            ValueView::Typed { value, .. } | ValueView::Unvalidated { value } => {
+                assert_eq!(value, input.args)
+            }
+            ValueView::Opaque { .. } => panic!("unreadable arguments"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cli_bundle_export_and_import_preserve_files_and_replay_progress() {
+    use std::os::unix::fs::PermissionsExt;
+    support::binary("rtk-cli", "rtk").await;
+    let (mut pair, _) = paired("\n[operational]\nbundle-max-items=1\n", 0, true).await;
+    pair.bob_joins().await;
+    pair.alice_says("before export", 190).await;
+    pair.bob_reads("before export").await;
+    let after = pair
+        .message(&pair.bob, "before export")
+        .await
+        .unwrap()
+        .seq
+        .0
+        .to_string();
+    drop(pair.bob.process.take());
+    let daemon = &pair.alice;
+    let threads = completed(
+        daemon
+            .call::<ops::ThreadList>(&PageRequest {
+                space: Some(pair.space),
+                ..Default::default()
+            })
+            .await,
+    );
+    let mut requests = Vec::new();
+    for tag in [193u8, 195] {
+        let input = RequestSubmitRequest {
+            independently_reproducible_evidence: false,
+            space: pair.space,
+            thread: threads.items[0].thread,
+            request: RequestId::from_bytes([tag; 16]),
+            operation: "send".into(),
+            args: serde_json::json!({"text":format!("work {tag}")}),
+            capability_ref: None,
+            parent_request: None,
+            deadline: rtk_env::Clock::now(&rtk_env::SystemClock)
+                .saturating_add(DurationMs::from_mins(10)),
+            wake: rtk_types::WakeLevel::None,
+            targets: vec![],
+            idempotency_key: RequestId::from_bytes([tag + 1; 16]),
+        };
+        completed(daemon.call::<ops::RequestSubmit>(&input).await);
+        requests.push(input);
+    }
+    // Neither scanned export nor the binary files can be helped by live delivery.
+    drop(pair._broker);
+    let root = tempfile::tempdir().unwrap();
+    let space = pair.space.to_string();
+    for qr in [false, true] {
+        let dir = root.path().join(if qr { "qr" } else { "files" });
+        let mut args = vec![
+            "bundle",
+            "export",
+            "--space",
+            &space,
+            "--after",
+            &after,
+            "--output-dir",
+            dir.to_str().unwrap(),
+        ];
+        if qr {
+            args.push("--qr");
+        }
+        let (code, result) = daemon.cli(&args, None).await;
+        assert!(code.success(), "{result}");
+        let transfers: Vec<CompletedTransfer> = completed(serde_json::from_value(result).unwrap());
+        assert!(!transfers.is_empty());
+        let mut paths: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "rtk"))
+            .collect();
+        paths.sort();
+        assert_eq!(paths.len(), transfers.len());
+        let mut sequences = Vec::new();
+        for (index, (path, t)) in paths.iter().zip(&transfers).enumerate() {
+            let metadata = std::fs::metadata(path).unwrap();
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+            assert_eq!(metadata.len(), t.size);
+            if qr {
+                let part = rtk_proto::QrPart::decode(&std::fs::read(path).unwrap()).unwrap();
+                if sequences.last() != Some(&part.sequence()) {
+                    sequences.push(part.sequence());
+                    assert_eq!(part.index(), 0);
+                }
+                assert_eq!(
+                    path,
+                    &dir.join(format!(
+                        "sequence-{:06}-part-{:03}-of-{:03}.rtk",
+                        sequences.len(),
+                        part.index() + 1,
+                        part.total()
+                    ))
+                );
+            } else {
+                assert_eq!(path, &dir.join(format!("{:06}.rtk", index + 1)));
+            }
+        }
+        let original = std::fs::read(&paths[0]).unwrap();
+        assert!(!original.windows(4).any(|w| w == b"work"));
+        assert!(!daemon.cli(&args, None).await.0.success());
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), original);
+        if qr {
+            let (code, printed) = daemon
+                .cli_human(&[
+                    "bundle", "export", "--space", &space, "--after", &after, "--qr",
+                ])
+                .await;
+            assert!(code.success(), "{printed}");
+            assert_eq!(sequences.len(), 2, "the export must split");
+            assert!(printed.starts_with("sequence-000001-part-001-of-"));
+            assert!(
+                printed
+                    .lines()
+                    .any(|line| line.starts_with("sequence-000002-part-001-of-"))
+            );
+            let terminal = scan_terminal(&printed, root.path());
+            receive_export(&pair.bob, &requests, &terminal, 2).await;
+        }
+        let paths = if qr {
+            paths
+                .into_iter()
+                .map(|path| {
+                    let svg = path.with_extension("svg");
+                    assert_eq!(
+                        std::fs::metadata(&svg).unwrap().permissions().mode() & 0o777,
+                        0o600
+                    );
+                    let png = path.with_extension("png");
+                    let converted = std::process::Command::new("rsvg-convert")
+                        .arg("--output")
+                        .arg(&png)
+                        .arg(&svg)
+                        .output()
+                        .expect("QR integration test requires rsvg-convert (librsvg2-bin)");
+                    assert!(converted.status.success(), "{converted:?}");
+                    let scan = scan_symbol(&png);
+                    let raw = std::fs::read(&path).unwrap();
+                    let expected = format!("RTK1:{}", data_encoding::BASE64URL_NOPAD.encode(&raw));
+                    assert_eq!(scan.trim_ascii_end(), expected.as_bytes());
+                    let text = path.with_extension("txt");
+                    std::fs::write(&text, scan).unwrap();
+                    text
+                })
+                .collect::<Vec<_>>()
+        } else {
+            paths
+        };
+        receive_export(&pair.bob, &requests, &paths, sequences.len()).await;
+    }
+}
