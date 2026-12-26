@@ -692,10 +692,12 @@ impl Endpoint {
         request: RequestId,
     ) -> Result<Option<SafetyView>> {
         self.run(move |ctx| {
-            Ok(tree(ctx, space, request, false)?
-                .cancellation(request)
-                .cloned()
-                .map(SafetyView::Cancellation))
+            let tree = tree(ctx, space, request, false)?;
+            let Some(mut cancellation) = tree.cancellation(request).cloned() else {
+                return Ok(None);
+            };
+            cancellation.local_generation = crate::monetary::generation_stop(ctx, space, request)?;
+            Ok(Some(SafetyView::Cancellation(cancellation)))
         })
         .await
     }
