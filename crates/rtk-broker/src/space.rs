@@ -5218,6 +5218,9 @@ where
             )
             .await?;
         self.policy = policy;
+        // Committed whatever becomes of the steps below. A burn is refused while this differs from
+        // what is stored.
+        self.state.policy_generation = self.policy.generation;
         if let Some((_, floor)) = floor_update {
             self.floor = floor;
         }
@@ -5236,7 +5239,6 @@ where
             .await?;
             tx.commit().await?;
         }
-        self.state.policy_generation = self.policy.generation;
         self.list();
         self.publish_notices().await?;
         Ok(ack(&outcome))
