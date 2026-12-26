@@ -1594,19 +1594,17 @@ where
     };
     // A handle of a domain a peer hosts resolves through that peer's KT, by exact match
     // (§18.1); its answer passes through unchanged and the client verifies it.
+    let content = "application/vnd.ratatoskr.kt-lookup";
     if let LookupIdentifier::Handle(handle) = &identifier
         && let Some(federation) = &shared.federation
-        && let Some(peer) = federation.kt_home(handle)
     {
-        return kt_answer(
-            federation.lookup(peer, identifier).await,
-            "application/vnd.ratatoskr.kt-lookup",
-        );
+        match federation.kt_home(handle) {
+            Ok(Some(peer)) => return kt_answer(federation.lookup(peer, identifier).await, content),
+            Err(error) => return kt_answer(Err(error), content),
+            Ok(None) => {}
+        }
     }
-    kt_answer(
-        home_lookup(&shared, identifier).await,
-        "application/vnd.ratatoskr.kt-lookup",
-    )
+    kt_answer(home_lookup(&shared, identifier).await, content)
 }
 
 /// A peer asks the same log as a client attached directly to this broker (§18.1).

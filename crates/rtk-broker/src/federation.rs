@@ -780,30 +780,29 @@ impl Federation {
             .map(|(id, _)| *id)
     }
 
-    /// A routed question needs one destination. Overlapping transit pins
-    /// are not a reason to choose the first broker as somebody's home.
-    pub(crate) fn route_to_home(&self, org: OrgId) -> BrokerResult<BrokerId> {
-        let mut routes = self
-            .peers
-            .iter()
-            .filter(|(_, peer)| peer.orgs.contains(&org));
-        let (id, _) = routes.next().ok_or_else(BrokerError::not_found)?;
+    /// A routed question needs one destination. Overlapping pins neither select
+    /// the first broker nor show that a name is absent from both logs.
+    fn unique_route(&self, hosts: impl Fn(&Peer) -> bool) -> BrokerResult<Option<BrokerId>> {
+        let mut routes = self.peers.iter().filter(|(_, peer)| hosts(peer));
+        let first = routes.next().map(|(id, _)| *id);
         if routes.next().is_some() {
             return Err(BrokerError::refused(Outcome::TargetUnavailable));
         }
-        Ok(*id)
+        Ok(first)
+    }
+
+    pub(crate) fn route_to_home(&self, org: OrgId) -> BrokerResult<BrokerId> {
+        self.unique_route(|peer| peer.orgs.contains(&org))?
+            .ok_or_else(BrokerError::not_found)
     }
 
     /// The peer hosting the KT of a handle's domain, if any.
-    pub(crate) fn kt_home(&self, handle: &str) -> Option<BrokerId> {
-        let (_, domain) = handle.rsplit_once('@')?;
+    pub(crate) fn kt_home(&self, handle: &str) -> BrokerResult<Option<BrokerId>> {
+        let Some((_, domain)) = handle.rsplit_once('@') else {
+            return Ok(None);
+        };
         let domain = domain.to_ascii_lowercase();
-        let mut routes = self
-            .peers
-            .iter()
-            .filter(|(_, peer)| peer.handle_domains.contains(&domain));
-        let (id, _) = routes.next()?;
-        routes.next().is_none().then_some(*id)
+        self.unique_route(|peer| peer.handle_domains.contains(&domain))
     }
 
     pub(crate) fn peer_key(&self, peer: BrokerId) -> Option<VerifyingKey> {

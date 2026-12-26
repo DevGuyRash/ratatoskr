@@ -33,6 +33,7 @@ use rtk_types::{EffectClass, Generation, OrgId, Outcome, Seq, SpaceId};
 on_both! {
     peered_brokers_carry_a_cross_org_space_both_ways => cross_org_space;
     handles_resolve_through_the_hosting_peers_kt_by_exact_match => handle_resolution;
+    an_ambiguous_handle_route_is_not_an_unknown_name => ambiguous_handle;
     an_introduction_reaches_its_recipient_at_the_peer_that_homes_it => introduction_across;
     an_endpoint_asks_each_sequencer_about_its_own_spaces => endpoint_questions;
     revocations_take_effect_at_peers_and_survive_a_partition => revocation_propagation;
@@ -2171,7 +2172,7 @@ async fn two_neighbors(env: &Env, same_org: bool) -> (TestBroker, Org, FakePeer,
         roots: vec![ca.root()],
         orgs: [org].into(),
         kt: peer_kt([org]),
-        handle_domains: BTreeSet::new(),
+        handle_domains: ["both.example".to_owned()].into(),
     };
     let peers = vec![
         pin(&h_key, "h.peers.test", h_org.id),
@@ -2192,6 +2193,26 @@ async fn two_neighbors(env: &Env, same_org: bool) -> (TestBroker, Org, FakePeer,
     wait_peered(&r, h.id).await;
     wait_peered(&r, q.id).await;
     (r, h_org, h, q)
+}
+
+/// Both peers claim the same domain. Neither one was uniquely selected to answer.
+async fn ambiguous_handle(env: Env) {
+    let (r, _, h, q) = two_neighbors(&env, false).await;
+    let https = Https::new(r.addr, &env.ca);
+    let reply = https
+        .request(
+            "POST",
+            "/v1/kt/lookup",
+            rtk_codec::to_vec(&rtk_kt::LookupIdentifier::Handle(
+                "name@both.example".into(),
+            ))
+            .unwrap(),
+            &[],
+        )
+        .await;
+    assert_eq!(reply.status, 503);
+    drop((h, q));
+    r.stop().await;
 }
 
 /// The same authenticated home session arrives directly and via a forwarding peer.
@@ -3159,6 +3180,14 @@ async fn unanswered_question(env: Env) {
     let asked = ask();
     let Some(PeerMessage::Lookup { id, .. }) = fake.recv(WAIT).await else {
         panic!("the hosting peer must receive the question")
+    };
+    fake.send(&PeerMessage::Found { id, response: None }).await;
+    let (missing, _) = tokio::time::timeout(WAIT, asked).await.unwrap().unwrap();
+    assert_eq!(missing.status, 404);
+    assert_eq!(missing.body, baseline.body);
+    let asked = ask();
+    let Some(PeerMessage::Lookup { id, .. }) = fake.recv(WAIT).await else {
+        panic!("the peer must receive the repeated question")
     };
     fake.send(&PeerMessage::LookupUnavailable { id }).await;
     let (unavailable, _) = tokio::time::timeout(WAIT, asked).await.unwrap().unwrap();
@@ -4690,6 +4719,26 @@ async fn revocation_propagation(env: Env) {
         .await;
     wait_peered(&a, b_site.id()).await;
     await_events(&env, &a_site.stores, &laptop_id, 2).await;
+    // Both the live decision and the one learned by replay keep their original scope.
+    let authority = a.running.authority();
+    for (device, revoked) in [(&phone_id, true), (&tablet_id, true), (&laptop_id, false)] {
+        assert_eq!(
+            authority
+                .revoked(RevocationTarget::Device {
+                    principal: laptop_id.principal,
+                    device: device.device,
+                })
+                .await
+                .unwrap(),
+            revoked
+        );
+    }
+    assert!(
+        !authority
+            .revoked(RevocationTarget::Principal(laptop_id.principal))
+            .await
+            .unwrap()
+    );
     assert_eq!(
         Client::establish(b.addr, &env.ca, &tablet_id, Binding::Exporter)
             .await
