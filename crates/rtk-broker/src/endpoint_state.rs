@@ -49,6 +49,30 @@ impl Statement for StartupEvidence {
     }
 }
 
+/// The same two durable observations for startup and a disconnected ballot.
+pub(crate) async fn observed_generation<T: ApplyTxn>(
+    tx: &mut T,
+    device: DeviceId,
+) -> BrokerResult<(Option<u64>, Option<u64>)> {
+    let registered = tx
+        .get(crate::wire::state_key(
+            "sdk-device-state",
+            device.as_bytes(),
+        ))
+        .await?
+        .map(|bytes| crate::wire::decode::<Signed<DeviceState>>(&bytes))
+        .transpose()?;
+    let sent: Option<u64> = tx
+        .get(crate::wire::state_key(
+            "sdk-device-generation",
+            device.as_bytes(),
+        ))
+        .await?
+        .map(|bytes| crate::wire::decode(&bytes))
+        .transpose()?;
+    Ok((registered.map(|state| state.statement.generation), sent))
+}
+
 pub(crate) async fn handle<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &crate::Caller,
@@ -108,21 +132,9 @@ where
             .primary
             .begin_apply(JournalKind::Authority, scope, None)
             .await?;
-        let registered = tx
-            .get(state_key)
-            .await?
-            .map(|bytes| crate::wire::decode::<Signed<DeviceState>>(&bytes))
-            .transpose()?;
-        let sent: Option<u64> = tx
-            .get(crate::wire::state_key(
-                "sdk-device-generation",
-                caller.device.as_bytes(),
-            ))
-            .await?
-            .map(|bytes| crate::wire::decode(&bytes))
-            .transpose()?;
+        let (registered, sent) = observed_generation(&mut tx, caller.device).await?;
         let generation = match registered {
-            Some(prior) => prior.statement.generation.max(sent.unwrap_or(0)),
+            Some(prior) => prior.max(sent.unwrap_or(0)),
             None if local.epochs.is_empty() && local.generation == 0 => sent.unwrap_or(0),
             // A device registers with its home broker alone. A peer's device is told what it sent
             // here, which is all this broker knows of it (§18.1).

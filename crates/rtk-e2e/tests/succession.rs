@@ -607,6 +607,8 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     let proposal = world.propose(space, SECOND).await.unwrap();
     assert_eq!(proposal.history.len() as u64, tip.0);
     let inspection = rtk_broker::succession::Offer {
+        epoch: 1,
+        generations: Default::default(),
         checked_at: pki
             .now()
             .checked_sub(rtk_types::DurationMs::from_mins(6))

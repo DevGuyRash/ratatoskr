@@ -124,8 +124,8 @@ impl Endpoint {
             {
                 return Err(Outcome::CasConflict.into());
             }
-            ctx.tx
-                .put(INSPECTED, &decision.anchor.hash, &inspection.checked_at)?;
+            ballot_ready(ctx, inspection)?;
+            ctx.tx.put(INSPECTED, &decision.anchor.hash, &offer)?;
             Ok(decision)
         })
         .await
@@ -209,30 +209,21 @@ impl Endpoint {
                 }
                 return Err(Outcome::CasConflict.into());
             }
-            // An offline ballot signs no MLS content and releases no work. Only
-            // a freshly inspected proposal can take this path. Traffic still
-            // requires the successor's nonce comparison after installation.
-            if require_ready(ctx, space).is_err() {
-                let inspected = ctx
-                    .tx
-                    .get::<rtk_types::Timestamp>(INSPECTED, &statement.anchor.hash)?;
-                let local = ctx.local()?.generation;
-                if !inspected
-                    .is_some_and(|at| at.is_fresh(ctx.now, rtk_types::DurationMs::from_mins(5)))
-                    || crate::contradiction::device_lost(ctx.tx)?
-                    || ctx.inner.keystore.state_counter() != local
-                    || crate::recovery_evidence::confirmed_generation(ctx.tx)?
-                        .is_none_or(|g| g > local)
-                    || crate::facts::device_key(
-                        ctx.tx,
-                        ctx.now,
-                        &ctx.inner.trust,
-                        ctx.principal()?,
-                        ctx.inner.device,
-                    )? != ctx.inner.keys().signing().verifying_key()
+            let report = ctx
+                .tx
+                .get::<Signed<rtk_broker::succession::Offer>>(INSPECTED, &statement.anchor.hash)?;
+            if let Some(report) = &report {
+                let inspection = report.verify(&proposal.successor)?;
+                if inspection.proposal != proposal
+                    || !inspection
+                        .checked_at
+                        .is_fresh(ctx.now, rtk_types::DurationMs::from_mins(5))
                 {
-                    return Err(Outcome::PolicyInputStale.into());
+                    return Err(Outcome::PolicyStaleSyncRequired.into());
                 }
+                ballot_ready(ctx, inspection)?;
+            } else {
+                require_ready(ctx, space)?;
             }
             let typed = TypedDecision::Succession {
                 previous: proposal.previous,
@@ -396,6 +387,71 @@ fn compared(ctx: &Ctx<'_>, space: SpaceId, key: VerifyingKey) -> bool {
         == Some(&key)
 }
 
+// A fresh signed inspection can establish readiness for a ballot. It never
+// authorizes resumption. Only compare() records the live nonce comparison.
+fn compare_state(
+    ctx: &Ctx<'_>,
+    local: &crate::DeviceState,
+    generation: u64,
+    epoch: u64,
+    queued_handshakes: u64,
+) -> Result<()> {
+    let identity = ctx.identity()?;
+    let device_key = crate::facts::device_key(
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        identity.credential.statement.principal_id,
+        local.device,
+    )?;
+    if device_key != ctx.inner.keys().signing().verifying_key() {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    let [(_, held)] = local.epochs.as_slice() else {
+        return Err(Outcome::Fenced.into());
+    };
+    let decision = rtk_identity::safe_rejoin_decision(rtk_identity::SafeRejoinInput {
+        local_generation: local.generation,
+        broker_generation: generation,
+        hardware_counter: Some(ctx.inner.keystore.state_counter()),
+        local_epoch: *held,
+        broker_epoch: epoch,
+        queued_handshakes,
+        checkpoint_generation: None,
+        key_status: rtk_identity::KeyAdmissionStatus::Active,
+    })?;
+    let confirmed = crate::recovery_evidence::confirmed_generation(ctx.tx)?;
+    if *held != epoch
+        || !matches!(
+            decision,
+            rtk_identity::SafeRejoinDecision::Normal
+                | rtk_identity::SafeRejoinDecision::BrokerRegressed
+        )
+        || confirmed.is_none_or(|g| g > generation)
+    {
+        return Err(Outcome::Fenced.into());
+    }
+    Ok(())
+}
+
+fn ballot_ready(ctx: &mut Ctx<'_>, inspection: &rtk_broker::succession::Offer) -> Result<()> {
+    let space = inspection.proposal.space;
+    if require_ready(ctx, space).is_ok() {
+        return Ok(());
+    }
+    let generation = *inspection
+        .generations
+        .get(&ctx.inner.device)
+        .ok_or(Outcome::NotAdmitted)?;
+    let local = crate::recovery_evidence::one_space(ctx, space)?;
+    if crate::contradiction::device_lost(ctx.tx)?
+        || ctx.inner.keystore.state_counter() != local.generation
+    {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    compare_state(ctx, &local, generation, inspection.epoch, 0)
+}
+
 pub(crate) async fn compare(
     endpoint: &Endpoint,
     space: SpaceId,
@@ -424,41 +480,13 @@ pub(crate) async fn compare(
             {
                 return Err(Outcome::PolicyInputStale.into());
             }
-            let identity = ctx.identity()?;
-            let device_key = crate::facts::device_key(
-                ctx.tx,
-                ctx.now,
-                &ctx.inner.trust,
-                identity.credential.statement.principal_id,
-                local.device,
+            compare_state(
+                ctx,
+                &local,
+                value.generation,
+                epoch.epoch,
+                epoch.queued_handshakes,
             )?;
-            if device_key != ctx.inner.keys().signing().verifying_key() {
-                return Err(Outcome::NotAdmitted.into());
-            }
-            let [(_, held)] = local.epochs.as_slice() else {
-                return Err(Outcome::Fenced.into());
-            };
-            let decision = rtk_identity::safe_rejoin_decision(rtk_identity::SafeRejoinInput {
-                local_generation: local.generation,
-                broker_generation: value.generation,
-                hardware_counter: Some(ctx.inner.keystore.state_counter()),
-                local_epoch: *held,
-                broker_epoch: epoch.epoch,
-                queued_handshakes: epoch.queued_handshakes,
-                checkpoint_generation: None,
-                key_status: rtk_identity::KeyAdmissionStatus::Active,
-            })?;
-            let confirmed = crate::recovery_evidence::confirmed_generation(ctx.tx)?;
-            if *held != epoch.epoch
-                || !matches!(
-                    decision,
-                    rtk_identity::SafeRejoinDecision::Normal
-                        | rtk_identity::SafeRejoinDecision::BrokerRegressed
-                )
-                || confirmed.is_none_or(|g| g > value.generation)
-            {
-                return Err(Outcome::Fenced.into());
-            }
             Ok(())
         })
         .await?;

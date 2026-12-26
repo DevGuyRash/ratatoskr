@@ -38,6 +38,8 @@ fn fenced() -> BrokerError {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Offer {
     pub checked_at: Timestamp,
+    pub epoch: u64,
+    pub generations: BTreeMap<DeviceId, u64>,
     pub proposal: Proposal,
 }
 impl Statement for Offer {
@@ -531,9 +533,10 @@ pub(crate) async fn inspect<
     journals: &Journals<P, J>,
     space: SpaceId,
     keys: &crate::BrokerKeys,
+    checked_at: Timestamp,
     audit: &mut crate::audit::AuditStore,
     blobs: &crate::blob::BlobStore,
-) -> BrokerResult<Proposal> {
+) -> BrokerResult<Offer> {
     check_companions(journals, space).await?;
     check_projection(&journals.primary, space, keys).await?;
     let key = keys.verifying_key();
@@ -550,7 +553,22 @@ pub(crate) async fn inspect<
     check_devices(journals, &source).await?;
     let past = files(journals, space).await?;
     check_files(journals, space, &source, &past, audit, blobs).await?;
-    Ok(proposal)
+    let mut generations = BTreeMap::new();
+    for (&device, &(principal, _)) in &source.devices {
+        let mut tx = journals
+            .primary
+            .begin_apply(JournalKind::Authority, Scope::Principal(principal), None)
+            .await?;
+        let (registered, sent) =
+            crate::endpoint_state::observed_generation(&mut tx, device).await?;
+        generations.insert(device, registered.max(sent).unwrap_or(0));
+    }
+    Ok(Offer {
+        checked_at,
+        epoch: source.state.epoch,
+        generations,
+        proposal,
+    })
 }
 
 async fn check_devices<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static>(

@@ -659,13 +659,15 @@ where
     }
     match job {
         Job::Inspect(space) => {
-            let proposal =
-                crate::succession::inspect(&journals, space, &keys, &mut audit, &blobs).await?;
-            // A fresh inspection does not change a vote over the same checkpoint.
-            let offer = crate::succession::Offer {
-                checked_at: SystemClock.now(),
-                proposal,
-            };
+            let offer = crate::succession::inspect(
+                &journals,
+                space,
+                &keys,
+                SystemClock.now(),
+                &mut audit,
+                &blobs,
+            )
+            .await?;
             let signed = journals
                 .compute()
                 .submit(move || rtk_proto::Signed::sign(offer, keys.signing()))?
