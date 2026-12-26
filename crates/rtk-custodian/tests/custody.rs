@@ -736,13 +736,19 @@ async fn the_same_value_imported_twice_joins_one_lineage() {
     }
     let standing = uncounted
         .iter()
-        .map(|policy| (policy.handle, policy.generation))
+        .map(|policy| {
+            (
+                policy.recipients[0].principal,
+                policy.handle,
+                policy.generation,
+            )
+        })
         .collect();
     let (backup, included) = custodian
         .backup_custody(code.public_key(), BACKUP_DECLARATION, &standing)
         .await
         .unwrap();
-    assert_eq!(included.len(), 2);
+    assert_eq!(included.included.len(), 2);
     let restored_env = Env::new();
     let seed = rtk_custodian::backup::unwrap_key(&backup, &code).unwrap();
     let restored = rtk_custodian::backup::RestoredCustody::open(
@@ -1820,7 +1826,13 @@ async fn a_custody_backup_restores_the_held_secrets_but_never_a_partitioned_slic
     // Nor does one that stands in a newer generation than this custodian holds.
     let named = |generation| {
         [&sliced, &uncounted, &revoked]
-            .map(|policy| (policy.handle, rtk_types::Generation(generation)))
+            .map(|policy| {
+                (
+                    policy.recipients[0].principal,
+                    policy.handle,
+                    rtk_types::Generation(generation),
+                )
+            })
             .into()
     };
     let standing = named(1);
@@ -1829,7 +1841,7 @@ async fn a_custody_backup_restores_the_held_secrets_but_never_a_partitioned_slic
             .backup_custody(recovery, BACKUP_DECLARATION, &other)
             .await
             .unwrap();
-        assert_eq!(none, []);
+        assert!(none.included.is_empty());
     }
     let (backup, included) = custodian
         .backup_custody(recovery, BACKUP_DECLARATION, &standing)
@@ -1837,8 +1849,9 @@ async fn a_custody_backup_restores_the_held_secrets_but_never_a_partitioned_slic
         .unwrap();
     assert_eq!(
         included
+            .included
             .iter()
-            .map(|(handle, _)| *handle)
+            .map(|(_, handle, _)| *handle)
             .collect::<Vec<_>>(),
         vec![uncounted.handle],
         "the partitioned and the revoked secrets are left out"

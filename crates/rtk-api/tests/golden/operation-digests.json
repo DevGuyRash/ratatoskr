@@ -1310,7 +1310,7 @@
   "secret.backup": {
     "outcomes": "827a83a1d5cc3c4a4514de0da01e36c6d0012274e1d0d19ca71b923de3dd3ea9",
     "request": "108a5f94a02f33ca181bcbdbfcb824170ad638705d7eba2934744aa12aa846d3",
-    "response": "e5e93634abd223925f567d0c9c599399dc993f0397ce69d47db2513e3f931291",
+    "response": "9669dfe47c5a61418a87441f795ba0337c956c2c56f17b4d99a66f6dcda8c6ef",
     "schema": "cli.json.secret.backup/1"
   },
   "secret.forward": {

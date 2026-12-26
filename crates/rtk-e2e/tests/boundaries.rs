@@ -4211,6 +4211,12 @@ async fn custody_backup_restores_a_lost_custodian(backend: common::Backend) {
     assert!(status.success(), "backup: {response}");
     let view: SecretBackupView =
         serde_json::from_value(response["reply"]["result"].clone()).unwrap();
+    assert_eq!(view.included_principals, vec![principal]);
+    assert_eq!(
+        view.omitted_principals,
+        vec![principal],
+        "the same person also has a partitioned slice"
+    );
     let mut backed_up = vec![kept, counted];
     backed_up.sort();
     let mut included = view.secrets;

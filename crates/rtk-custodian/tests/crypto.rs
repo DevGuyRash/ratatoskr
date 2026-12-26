@@ -145,6 +145,98 @@ fn jwt_call(
     )
 }
 
+/// §4.9, §7.11. Restore both agents on a fresh custodian. Each key must still
+/// perform its own signed use, only from its own recipient's cell.
+#[tokio::test]
+async fn shared_custody_backup_restores_each_agents_signing_key() {
+    use rtk_custodian::{backup, keys::BACKUP_DECLARATION};
+    let env = Env::new();
+    let service = open(&env).await;
+    let creator = Creator::new(1);
+    let key = service.identity().custodian_key;
+    let mut standing = BTreeSet::new();
+    let mut agents = Vec::new();
+    for n in [AGENT, 3, 4] {
+        let mut policy = policy(
+            &creator,
+            key,
+            SecretKind::SigningKey,
+            vec![jwt_clause()],
+            None,
+            env.now(),
+        );
+        policy.recipients[0].principal = principal(n);
+        let mut request = creator.request(&policy, IngestOrigin::Generate, key, 0, env.now());
+        request.recipients[0].principal = principal(n);
+        request.recipients[0].device = DeviceId::from_bytes([n; 16]);
+        let IngestAnswer::Sealed {
+            payload, public, ..
+        } = service
+            .generate(&creator.context(), request, GenerateSpec::Ed25519SigningKey)
+            .await
+        else {
+            panic!("generated");
+        };
+        service
+            .accept(payload, creator.facts(IngestOrigin::Generate))
+            .await
+            .unwrap();
+        // An assessment by another principal cannot put the third key in the backup.
+        standing.insert((
+            principal(if n == 4 { AGENT } else { n }),
+            policy.handle,
+            policy.generation,
+        ));
+        agents.push((principal(n), policy, public.unwrap()));
+    }
+    let code = rtk_crypto::X25519Secret::generate(&mut OsRng);
+    let (sealed, coverage) = service
+        .backup_custody(code.public_key(), BACKUP_DECLARATION, &standing)
+        .await
+        .unwrap();
+    assert_eq!(coverage.included.len(), 2);
+    assert_eq!(coverage.omitted, BTreeSet::from([principal(4)]));
+    let fresh = Env::new();
+    let seed = backup::unwrap_key(&sealed, &code).unwrap();
+    let opened =
+        backup::RestoredCustody::open(&sealed, &seed, fresh.key_store.as_ref(), &mut OsRng)
+            .unwrap();
+    let mut config = fresh.config();
+    config.reviewed_adapters = REVIEWED.iter().map(|a| reviewed(a)).collect();
+    let restored = Custodian::open_restored(config, &opened).await.unwrap();
+    assert!(
+        restored
+            .inventory(principal(4), None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    for (who, policy, public) in &agents[..2] {
+        let cell = Cell::register_for(&restored, *who, fresh.now()).await;
+        for (owner, other, _) in &agents[..2] {
+            let answer = restored
+                .use_secret(jwt_call(&cell, &creator, other, 600, &fresh))
+                .await;
+            if who != owner {
+                assert!(matches!(answer.result, UseResult::Refused(_)));
+                continue;
+            }
+            assert_eq!(other.handle, policy.handle);
+            let output: serde_json::Value = serde_json::from_slice(&done(&answer)).unwrap();
+            let (signed, encoded) = output["token"].as_str().unwrap().rsplit_once('.').unwrap();
+            let bytes = data_encoding::BASE64URL_NOPAD
+                .decode(encoded.as_bytes())
+                .unwrap();
+            let signature = ed25519_dalek::Signature::from_slice(&bytes).unwrap();
+            let key: [u8; 32] = public.clone().try_into().unwrap();
+            ed25519_dalek::VerifyingKey::from_bytes(&key)
+                .unwrap()
+                .verify_strict(signed.as_bytes(), &signature)
+                .unwrap();
+        }
+    }
+}
+
 /// SEC-7.11-MRA1, SEC-7.11-ADAPTER-CRYPTO-SIGN, APX-F-NO-RAW-CRYPTO: a key-bound use returns
 /// only a token the gate built from typed claims, verifiable with the public key; the policy
 /// pins issuer, audience and key ID, and no token outlives the policy.

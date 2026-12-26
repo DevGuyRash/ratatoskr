@@ -666,7 +666,7 @@ enum Command {
         recovery: rtk_crypto::X25519Public,
         declaration: String,
         /// The secrets that may go in, as the daemon found them to stand.
-        standing: std::collections::BTreeSet<(SecretHandleId, rtk_types::Generation)>,
+        standing: rtk_custodian::backup::Standing,
     },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -693,7 +693,7 @@ enum Answer {
     Backup(
         Box<(
             rtk_proto::CustodyBackup,
-            Vec<(SecretHandleId, rtk_types::SpaceId)>,
+            rtk_custodian::backup::BackupCoverage,
         )>,
     ),
     NextKey(rtk_crypto::X25519Public),
@@ -1111,10 +1111,10 @@ impl CustodianPeer {
         &self,
         recovery: rtk_crypto::X25519Public,
         declaration: String,
-        standing: std::collections::BTreeSet<(SecretHandleId, rtk_types::Generation)>,
+        standing: rtk_custodian::backup::Standing,
     ) -> Result<(
         rtk_proto::CustodyBackup,
-        Vec<(SecretHandleId, rtk_types::SpaceId)>,
+        rtk_custodian::backup::BackupCoverage,
     )> {
         match decode(
             &self
