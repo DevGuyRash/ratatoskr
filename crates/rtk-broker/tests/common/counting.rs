@@ -58,6 +58,7 @@ struct RegisterStall {
 #[derive(Clone)]
 pub struct Counting<S> {
     inner: S,
+    fence: Option<(SpaceId, Arc<tokio::sync::Barrier>)>,
     reads: Arc<Mutex<Vec<(Scope, u64)>>>,
     apply_failure: Arc<Mutex<Option<ApplyFailure>>>,
     apply_calls: Arc<Mutex<std::collections::BTreeMap<Scope, usize>>>,
@@ -76,6 +77,7 @@ impl<S> Counting<S> {
     pub fn new(inner: S) -> Self {
         Self {
             inner,
+            fence: None,
             reads: Arc::default(),
             apply_failure: Arc::default(),
             apply_calls: Arc::default(),
@@ -88,6 +90,15 @@ impl<S> Counting<S> {
             register_stall: Arc::default(),
             apply_stall: Arc::default(),
             register_failure: Arc::default(),
+        }
+    }
+
+    /// Pause both contenders after they have observed the old journal generation
+    /// and before either can advance it. Both acquire the same holder and term.
+    pub fn rendezvous(inner: S, space: SpaceId, barrier: Arc<tokio::sync::Barrier>) -> Self {
+        Self {
+            fence: Some((space, barrier)),
+            ..Self::new(inner)
         }
     }
 
@@ -292,13 +303,22 @@ impl<S: PrimaryStore> PrimaryStore for Counting<S> {
         self.inner.ensure_space(space)
     }
 
-    fn advance_generation(
+    async fn advance_generation(
         &self,
         space: SpaceId,
         generation: Generation,
         holder: BrokerId,
-    ) -> impl Future<Output = StoreResult<()>> + Send {
-        self.inner.advance_generation(space, generation, holder)
+    ) -> StoreResult<()> {
+        if let Some((target, barrier)) = &self.fence
+            && space == *target
+        {
+            tokio::time::timeout(super::WAIT, barrier.wait())
+                .await
+                .expect("both actors observed the generation");
+        }
+        self.inner
+            .advance_generation(space, generation, holder)
+            .await
     }
 
     async fn read_space_from(
