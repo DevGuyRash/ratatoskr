@@ -2861,6 +2861,7 @@ fn foreign_delivery(
             &header,
             &[],
             sender.principal,
+            (!history_only).then_some(&record.policy),
             4,
             Outcome::DependencyMissing,
             receipts,
