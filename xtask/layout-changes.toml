@@ -20,3 +20,7 @@
 "card.rs rtk-proto::Card.label: ConfidentialityLabel -> Option<ConfidentialityLabel> default skip_serializing_if=Option::is_none with=present" = "present reads and writes a declared ConfidentialityLabel directly, preserving the signed-card golden bytes."
 "lib.rs rtk-store-pg::Durability: removed type AsyncOnly nothing, SynchronousQuorum nothing" = "Re-exported from rtk-store with both released unit variants unchanged."
 "preflight.rs rtk-explain::EffectReport.declared: added EffectClass without a known default and omission pair" = "Serialize-only preview of a proposed action. The release never reads this report back."
+"config.rs rtk-broker::OperatorConfig.at_rest_encryption: String -> String default" = "Deserialize-only operator configuration. A declared value is read as before and an omitted one now defaults to the empty string."
+"explain.rs rtk-explain::MessageReport.disclosures: added DisclosureAnswer without a known default and omission pair" = "Serialize-only explanation of a message. No stored report is decoded."
+"model.rs rtk-types::RetentionClass.attachment_deadline: added Option<Timestamp> without a known default and omission pair" = "Both serde directions use RawRetentionClass, which defaults the deadline to None and omits it when absent."
+"config.rs rtkd-core::RawConfig.required_proven_broker: added BTreeSet<CapabilityId> skip_serializing_if=BTreeSet::is_empty without a known default and omission pair" = "RawConfig has a struct-level serde default. Missing proof requirements become an empty set and the writer omits that set."
