@@ -530,17 +530,15 @@ mod implementation {
         if clause.effect == rtk_types::EffectClass::E1 {
             return Box::pin(execute_internal(binding, proxy, request, client)).await;
         }
-        // The journal holds the digest of the use's content and a typed use's operation and
-        // parameters, never the request or the value (§7.11 step 4).
-        let arguments = match &request.parameters {
-            None => request
-                .content_digest
-                .map_or_else(Vec::new, |digest| digest.to_vec()),
-            Some(parameters) => {
-                rtk_codec::to_vec(&(&request.use_name, parameters, request.content_digest))
-                    .map_err(domain)?
-            }
-        };
+        // §7.11 step 4: both forms commit to the mounted handle and clause.
+        // Only a typed operation has parameters. Content stays behind its digest.
+        let arguments = rtk_codec::to_vec(&(
+            binding.record.policy.handle,
+            &request.use_name,
+            &request.parameters,
+            request.content_digest,
+        ))
+        .map_err(domain)?;
         let system = ProxyEffect {
             binding,
             proxy: proxy.clone(),
