@@ -1858,12 +1858,21 @@ impl BrokerClient {
     /// say how many. A driver calls this for as long as it has a session. A copy that its space
     /// has to keep for now is asked about again.
     pub async fn burn_copies(&self) -> Result<usize> {
-        let waiting = self
+        let scope = self.successor_space;
+        let (route, waiting) = self
             .endpoint
-            .run(|ctx| ctx.tx.scan::<MessageRef>(BURNS, &[]))
+            .run(move |ctx| {
+                Ok((
+                    crate::succession::Route::load(ctx, scope)?.0,
+                    ctx.tx.scan::<MessageRef>(BURNS, &[])?,
+                ))
+            })
             .await?;
         let mut burned = 0;
         for (key, copy) in waiting {
+            if !route.serves(copy.space) {
+                continue;
+            }
             let asked = match self.endpoint.request_burn(copy).await {
                 Ok(request) => self.burn(request).await.map(drop),
                 Err(error) => Err(error),

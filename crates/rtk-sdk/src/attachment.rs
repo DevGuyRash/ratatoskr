@@ -14,6 +14,11 @@ use zeroize::Zeroizing;
 /// acknowledges durable ciphertext storage. Partial uploads contain no key and are reclaimable
 /// by the broker. A delete is requested only after a verified global burn.
 pub trait BlobTransport: Send + Sync {
+    /// A connection to an appointed sequencer owns only this space's deletions.
+    fn successor_space(&self) -> Option<SpaceId> {
+        None
+    }
+
     fn put(
         &self,
         space: SpaceId,
@@ -825,10 +830,36 @@ impl Endpoint {
         blobs: &B,
         limit: usize,
     ) -> Result<usize> {
+        let scope = blobs.successor_space();
         let pending = self
             .run(move |ctx| {
-                ctx.tx
-                    .scan_after::<(MessageRef, [u8; 32])>(DELETE, &[], None, limit.min(128))
+                let (route, _) = crate::succession::Route::load(ctx, scope)?;
+                let mut pending = Vec::new();
+                let mut after = None;
+                let prefix = scope.as_ref().map_or(&[][..], |s| &s.as_bytes()[..]);
+                // A page of deletions for an offline server must not hide work
+                // for a connected one. Count only this route against its budget.
+                while pending.len() < limit.min(128) {
+                    let rows = ctx.tx.scan_after::<(MessageRef, [u8; 32])>(
+                        DELETE,
+                        prefix,
+                        after.as_deref(),
+                        128,
+                    )?;
+                    if rows.is_empty() {
+                        break;
+                    }
+                    for (key, (message, hash)) in rows {
+                        after = Some(key.clone());
+                        if route.serves(message.space) {
+                            pending.push((key, (message, hash)));
+                            if pending.len() == limit.min(128) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Ok(pending)
             })
             .await?;
         let mut count = 0;
@@ -932,6 +963,10 @@ pub(crate) fn copy_prepared(value: &PreparedAttachment) -> PreparedAttachment {
 }
 
 impl BlobTransport for crate::BrokerClient {
+    fn successor_space(&self) -> Option<SpaceId> {
+        self.successor_space
+    }
+
     async fn seal(
         &self,
         space: rtk_types::SpaceId,

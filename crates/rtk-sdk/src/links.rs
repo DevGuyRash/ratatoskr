@@ -2305,9 +2305,17 @@ impl BrokerClient {
     /// message, a tightening by an included author, or the loss of the creator's own
     /// authority. A gap in what this endpoint knows ends nothing. Returns the links ended.
     pub async fn enforce_links(&self) -> Result<Vec<LinkId>> {
+        let scope = self.successor_space;
+        let route = self
+            .endpoint
+            .run(move |ctx| Ok(crate::succession::Route::load(ctx, scope)?.0))
+            .await?;
         let candidates = self.live_links().await?;
         let mut ended = Vec::new();
         for d in candidates {
+            if !route.serves(d.space) {
+                continue;
+            }
             let checked = {
                 let d = d.clone();
                 self.endpoint

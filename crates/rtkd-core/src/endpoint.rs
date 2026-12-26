@@ -211,6 +211,79 @@ struct BrokerSession {
     /// its own spaces and nothing else.
     _partners: tokio_util::task::AbortOnDropHandle<()>,
 }
+// Link invalidation, copy burns and attachment deletion follow the space (§8.5,
+// §13.8, §18.4). Only the home session refreshes device and org authority.
+fn maintenance(
+    endpoint: &Endpoint,
+    client: &Arc<rtk_sdk::BrokerClient>,
+    home: bool,
+) -> tokio_util::task::AbortOnDropHandle<()> {
+    let mut changes = endpoint.changes();
+    let worker = Arc::downgrade(client);
+    let follow = endpoint.clone();
+    let mut roots: Option<tokio::time::Instant> = None;
+    let mut requests: Option<tokio::time::Instant> = None;
+    let mut authority: Option<tokio::time::Instant> = None;
+    tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {}
+                result = changes.changed() => if result.is_err() { break; }
+            }
+            let Some(client) = worker.upgrade() else {
+                break;
+            };
+            if let Err(error) = client.enforce_links().await {
+                tracing::debug!(outcome = %error.outcome(), "link enforcement deferred");
+            }
+            if home && let Err(error) = client.drive_deposits().await {
+                tracing::debug!(outcome = %error.outcome(), "drop box duties deferred");
+            }
+            if client.connected(std::time::Duration::ZERO).await.is_ok()
+                && let Err(error) = client.burn_copies().await
+            {
+                tracing::debug!(outcome = %error.outcome(), "copies of burned messages stay for now");
+            }
+            if client.connected(std::time::Duration::ZERO).await.is_ok()
+                && let Err(error) = follow.flush_blob_deletions(client.as_ref(), 32).await
+            {
+                tracing::debug!(outcome = %error.outcome(), "attachments of burned messages stay for now");
+            }
+            if requests.is_none_or(|settled| settled.elapsed() >= REQUEST_INTERVAL) {
+                requests = Some(tokio::time::Instant::now());
+                if let Err(error) = follow.settle_due_burns().await {
+                    tracing::debug!(outcome = %error.outcome(), "messages whose time came stay for now");
+                }
+            }
+            if !home {
+                continue;
+            }
+            // Whatever starts an effect or lets somebody in needs current authority (§5.1). One
+            // that was read at the start would be too old after five quiet minutes.
+            if authority.is_none_or(|read| read.elapsed() >= AUTHORITY_RETRY)
+                && client.connected(std::time::Duration::ZERO).await.is_ok()
+                && follow.authority_due().await.unwrap_or(false)
+            {
+                authority = Some(tokio::time::Instant::now());
+                if let Err(error) = client.refresh_authority().await {
+                    tracing::debug!(outcome = %error.outcome(), "current authority was not read");
+                }
+            }
+            // A device that shares no space with whoever changed the org's root learns of it
+            // here (§18.6).
+            if roots.is_none_or(|read| read.elapsed() >= ORG_ROOT_INTERVAL)
+                && client.connected(std::time::Duration::ZERO).await.is_ok()
+            {
+                roots = Some(tokio::time::Instant::now());
+                if let Err(error) = follow.sync_org_roots(&client).await {
+                    tracing::debug!(outcome = %error.outcome(), "the org's root was not read");
+                }
+            }
+        }
+    }))
+}
 impl BrokerSession {
     fn new(
         endpoint: &Endpoint,
@@ -219,71 +292,10 @@ impl BrokerSession {
         local: Option<LocalBroker>,
         remote: Option<RemoteRoute>,
     ) -> Self {
-        let mut changes = endpoint.changes();
-        let worker = Arc::downgrade(&client);
-        let follow = endpoint.clone();
-        let mut roots: Option<tokio::time::Instant> = None;
-        let mut requests: Option<tokio::time::Instant> = None;
-        let mut authority: Option<tokio::time::Instant> = None;
-        let links = tokio::spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    _ = tick.tick() => {}
-                    result = changes.changed() => if result.is_err() { break; }
-                }
-                let Some(client) = worker.upgrade() else {
-                    break;
-                };
-                if let Err(error) = client.enforce_links().await {
-                    tracing::debug!(outcome = %error.outcome(), "link enforcement deferred");
-                }
-                if let Err(error) = client.drive_deposits().await {
-                    tracing::debug!(outcome = %error.outcome(), "drop box duties deferred");
-                }
-                if client.connected(std::time::Duration::ZERO).await.is_ok()
-                    && let Err(error) = client.burn_copies().await
-                {
-                    tracing::debug!(outcome = %error.outcome(), "copies of burned messages stay for now");
-                }
-                if client.connected(std::time::Duration::ZERO).await.is_ok()
-                    && let Err(error) = follow.flush_blob_deletions(client.as_ref(), 32).await
-                {
-                    tracing::debug!(outcome = %error.outcome(), "attachments of burned messages stay for now");
-                }
-                if requests.is_none_or(|settled| settled.elapsed() >= REQUEST_INTERVAL) {
-                    requests = Some(tokio::time::Instant::now());
-                    if let Err(error) = follow.settle_due_burns().await {
-                        tracing::debug!(outcome = %error.outcome(), "messages whose time came stay for now");
-                    }
-                }
-                // Whatever starts an effect or lets somebody in needs current authority (§5.1). One
-                // that was read at the start would be too old after five quiet minutes.
-                if authority.is_none_or(|read| read.elapsed() >= AUTHORITY_RETRY)
-                    && client.connected(std::time::Duration::ZERO).await.is_ok()
-                    && follow.authority_due().await.unwrap_or(false)
-                {
-                    authority = Some(tokio::time::Instant::now());
-                    if let Err(error) = client.refresh_authority().await {
-                        tracing::debug!(outcome = %error.outcome(), "current authority was not read");
-                    }
-                }
-                // A device that shares no space with whoever changed the org's root learns of it
-                // here (§18.6).
-                if roots.is_none_or(|read| read.elapsed() >= ORG_ROOT_INTERVAL)
-                    && client.connected(std::time::Duration::ZERO).await.is_ok()
-                {
-                    roots = Some(tokio::time::Instant::now());
-                    if let Err(error) = follow.sync_org_roots(&client).await {
-                        tracing::debug!(outcome = %error.outcome(), "the org's root was not read");
-                    }
-                }
-            }
-        });
+        let links = maintenance(endpoint, &client, true);
         let partners = tokio::spawn(with_partners(endpoint.clone(), Arc::downgrade(&client)));
         Self {
-            _links: tokio_util::task::AbortOnDropHandle::new(links),
+            _links: links,
             _partners: tokio_util::task::AbortOnDropHandle::new(partners),
             client,
             child,
@@ -1344,6 +1356,7 @@ impl EndpointRuntime {
     /// daemon recovers the same work from its database at startup (§18.4).
     pub async fn follow_successors(&self, stop: tokio_util::sync::CancellationToken) {
         let mut changes = self.endpoint.changes();
+        let mut workers = Vec::new();
         loop {
             if let Ok(spaces) = self.endpoint.succession_routes().await {
                 for space in spaces {
@@ -1358,7 +1371,9 @@ impl EndpointRuntime {
                             connector,
                             space,
                         );
-                        self.successors.lock().await.insert(space, Arc::new(client));
+                        let client = Arc::new(client);
+                        workers.push(maintenance(&self.endpoint, &client, false));
+                        self.successors.lock().await.insert(space, client);
                         Ok::<(), Error>(())
                     };
                     if let Err(error) = connect.await {
@@ -1372,6 +1387,7 @@ impl EndpointRuntime {
                 () = tokio::time::sleep(std::time::Duration::from_secs(30)) => {},
             }
         }
+        drop(workers);
         let clients = std::mem::take(&mut *self.successors.lock().await);
         for client in clients.into_values() {
             match Arc::try_unwrap(client) {

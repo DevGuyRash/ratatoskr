@@ -418,6 +418,18 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
             .unwrap()
             .contains_key(&link)
     );
+    let (other_creation, other, _) =
+        live_links::make_box(evidence, space, &voter, first.broker_id(), false).await;
+    a.client
+        .domain_request(
+            rtk_links::endpoint::capability(rtk_links::LinkLevel::L1)
+                .parse()
+                .unwrap(),
+            rtk_links::endpoint::CREATE.into(),
+            other_creation.statement,
+        )
+        .await
+        .unwrap();
     // Two authorized ends survive the restart. Neither is evidence of data loss.
     for expire in [true, false] {
         let attachment = owner
@@ -799,6 +811,37 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
             .await
             .unwrap()
             .contains_key(&link)
+    );
+    // The same signed invalidation as the background worker (§13.8), routed
+    // through both the endpoint and server's per-space session gates.
+    assert!(
+        b.client
+            .link_inventory(space)
+            .await
+            .unwrap()
+            .contains_key(&other.link)
+    );
+    a.client
+        .domain_request(
+            rtk_links::endpoint::capability(rtk_links::LinkLevel::L1)
+                .parse()
+                .unwrap(),
+            rtk_links::endpoint::INVALIDATE.into(),
+            rtk_links::wire::InvalidateLink {
+                link: other.link,
+                space,
+                device: voter.device,
+                cause: rtk_links::wire::InvalidationCause::CreatorAuthorityLost,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !b.client
+            .link_inventory(space)
+            .await
+            .unwrap()
+            .contains_key(&other.link)
     );
     let listed = a
         .client

@@ -2172,7 +2172,10 @@ where
     let result = if frame.cap.as_str() == AUTHORITY_CAP {
         Box::pin(dispatch_authority(shared, sessions, session, caller, frame)).await
     } else {
-        Box::pin(dispatch_here(shared, sessions, router, session, caller, frame, held)).await
+        Box::pin(dispatch_here(
+            shared, sessions, router, session, caller, frame, held,
+        ))
+        .await
     };
     match local {
         Some((asker, space)) => unless_elsewhere(shared, &asker, space, result).await,
@@ -3781,6 +3784,13 @@ pub fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
     let space = match (frame.cap.as_str(), frame.op.as_str()) {
         (caps::SIGNATURE_BINDING, crate::succession::INSTALLED) => {
             wire::decode::<SpaceId>(&frame.body).ok()?
+        }
+        #[cfg(feature = "gateway-links")]
+        ("link.l0" | "link.l1" | "link.l2" | "link.l3", rtk_links::endpoint::INVALIDATE) => {
+            wire::decode::<Signed<rtk_links::wire::InvalidateLink>>(&frame.body)
+                .ok()?
+                .statement
+                .space
         }
         #[cfg(feature = "gateway-links")]
         ("link.l0" | "link.l1" | "link.l2" | "link.l3", rtk_links::endpoint::INVENTORY) => {

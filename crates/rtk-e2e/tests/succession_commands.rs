@@ -362,5 +362,23 @@ async fn journey(env: Env) {
         .cli(&["request", "force-close", "--args", &close], None)
         .await;
     assert_eq!(refused["reply"]["outcome"], "policy-denied", "{refused}");
+    // The recipient could have cached the plaintext. Check the actual server
+    // chunk, not just the message that disappeared from the recipient's inbox.
+    let space_id: rtk_types::SpaceId = space.parse().unwrap();
+    let dir = state
+        .join("blobs")
+        .join(data_encoding::HEXLOWER.encode(space_id.as_bytes()));
+    let mut chunks = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("0"))
+        .filter(|chunk| chunk.is_file());
+    let chunk = chunks.next().expect("uploaded ciphertext");
+    assert!(chunks.next().is_none());
+    let burn = json!({"message":sent["message"]}).to_string();
+    done(&a, &["burn", "--args", &burn]).await;
+    until("the successor deletes the burned attachment", async || {
+        !chunk.try_exists().unwrap()
+    })
+    .await;
     assert!(!state.join("broker.seed").exists());
 }
