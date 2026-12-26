@@ -1259,3 +1259,59 @@ async fn held_progress_after_a_bundle_on_sqlite() {
 async fn held_progress_after_a_bundle_on_postgres() {
     held_progress(Backend::Postgres, true).await;
 }
+
+/// A real broker has burned the target. The reader gets the signed feed
+/// over WSS while the corresponding ordered notice is still missing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_burn_feed_waits_one_day_for_the_log() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let clock = Arc::new(rtk_env::ManualClock::new(common::now()));
+    let mut world =
+        World::with_clocks(env, sdk::Pki::new(clock.clone()), Some(clock.clone())).await;
+    let space = world.space;
+    let Seat { member, client } = world.people.pop().unwrap();
+    let owner = &world.people[0];
+    let target = say(&owner.member, &owner.client, space, "one day").await;
+    reads(&member, target, "one day").await;
+    client.close().await;
+    let (mut probe, observed) = Probe::new(
+        connector(&world.env, &world.pki, world.address),
+        Watch::Read {
+            space,
+            blocked: Arc::new(AtomicBool::new(false)),
+        },
+    );
+    probe.hold_burn = Some(target);
+    let reader = resume(&member, probe);
+    reader.connected(sdk::WAIT).await.unwrap();
+    let endpoint = &member.endpoint;
+    let cursor = endpoint.space_info(space).await.unwrap().cursor;
+    clock.advance(DurationMs::from_secs(1));
+    let signed = owner.member.endpoint.request_burn(target).await.unwrap();
+    owner.client.burn(signed).await.unwrap();
+    reader.synchronize_burns().await.unwrap();
+    sdk::eventually(endpoint, || async {
+        observed.seen.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    reader.close().await;
+    assert_eq!(
+        endpoint.body(target).await.unwrap_err().outcome(),
+        Outcome::NotVisible
+    );
+    clock.advance(DurationMs::from_millis(86_399_999));
+    endpoint.settle_due_burns().await.unwrap();
+    assert_eq!(
+        endpoint.erasure(target).await.unwrap(),
+        rtk_sdk::Erasure::Held
+    );
+    clock.advance(DurationMs::from_millis(1));
+    endpoint.settle_due_burns().await.unwrap();
+    assert_ne!(
+        endpoint.erasure(target).await.unwrap(),
+        rtk_sdk::Erasure::Held
+    );
+    assert_eq!(endpoint.space_info(space).await.unwrap().cursor, cursor);
+    world.close().await;
+}
