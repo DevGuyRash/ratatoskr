@@ -5,6 +5,8 @@
 #![cfg(unix)]
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
+#[path = "federated_space/removals.rs"]
+mod removals;
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod sdk;
 
@@ -47,17 +49,18 @@ fn client(
     member: &sdk::Member,
     address: std::net::SocketAddr,
 ) -> BrokerClient {
-    BrokerClient::start_bootstrap(
-        member.endpoint.clone(),
-        rtk_sdk::WssConnector::new(
-            sdk::loopback_network(&env.ca, pki.clock.clone(), &[address.port()]),
-            rtk_net::Destination::parse(&format!("wss://{address}/v1/ws")).unwrap(),
-            rtk_net::Limits {
-                request_bytes: rtk_proto::MAX_FRAME_LEN,
-                response_bytes: rtk_proto::MAX_FRAME_LEN,
-                ..Default::default()
-            },
-        ),
+    BrokerClient::start_bootstrap(member.endpoint.clone(), connector(env, pki, address))
+}
+
+fn connector(env: &Env, pki: &sdk::Pki, address: std::net::SocketAddr) -> rtk_sdk::WssConnector {
+    rtk_sdk::WssConnector::new(
+        sdk::loopback_network(&env.ca, pki.clock.clone(), &[address.port()]),
+        rtk_net::Destination::parse(&format!("wss://{address}/v1/ws")).unwrap(),
+        rtk_net::Limits {
+            request_bytes: rtk_proto::MAX_FRAME_LEN,
+            response_bytes: rtk_proto::MAX_FRAME_LEN,
+            ..Default::default()
+        },
     )
 }
 
@@ -99,6 +102,10 @@ impl World {
     }
 
     async fn peered_on(backend: Backend) -> Self {
+        Self::peered_through(backend, None).await
+    }
+
+    async fn peered_through(backend: Backend, gate: Option<&mut removals::Gate>) -> Self {
         let env = Env::new(backend).await.unwrap();
         let ca = PeerCa::new();
         let mut a_pki = sdk::system_pki();
@@ -109,15 +116,20 @@ impl World {
         b_pki.broker = broker_key(&b_site.seed);
         assert_eq!(a_pki.broker.verifying_key(), a_site.key);
         let options = || trusting(&a_pki, &b_pki);
-        let a = a_site
-            .start(&env, vec![b_site.as_peer(&ca)], options())
+        let (mut a_peer, mut b_peer) = (a_site.as_peer(&ca), b_site.as_peer(&ca));
+        if let Some(gate) = gate {
+            // The lower broker ID initiates the one full-duplex link.
+            gate.interpose(if a_site.id() < b_site.id() {
+                &mut b_peer
+            } else {
+                &mut a_peer
+            })
             .await;
-        let b = b_site
-            .start(&env, vec![a_site.as_peer(&ca)], options())
-            .await;
+        }
+        let a = a_site.start(&env, vec![b_peer.clone()], options()).await;
+        let b = b_site.start(&env, vec![a_peer.clone()], options()).await;
         wait_peered(&a, b_site.id()).await;
         wait_peered(&b, a_site.id()).await;
-        let (a_peer, b_peer) = (a_site.as_peer(&ca), b_site.as_peer(&ca));
         World {
             env,
             a_pki,
@@ -235,28 +247,23 @@ fn trusting(a: &sdk::Pki, b: &sdk::Pki) -> Start {
 /// Alice and Bob, each connected to the own broker. Bob is a person: an agent accepts no inviter of
 /// another org, whatever its manifest allows.
 async fn seated(world: &World) -> (Seat, Seat) {
+    seated_with(world, |c| c).await
+}
+
+async fn seated_with<C: rtk_sdk::Connector>(
+    world: &World,
+    observe: impl FnOnce(rtk_sdk::WssConnector) -> C,
+) -> (Seat, Seat) {
     let alice = sdk::Member::enroll_org_managed(&world.a_pki, 9101).await;
     // His device reads the heads of the log from his broker, which has a log of its own.
     let kind = rtk_proto::PrincipalKind::Human;
     let feeds = world.b_pki.feeds_without_kt(1);
     let bob = sdk::Member::enroll_with_feeds(&world.b_pki, 9102, kind, feeds).await;
-    let identity = bob.endpoint.identity().await.unwrap();
-    world
-        .bobs()
-        .running
-        .kt_append(
-            rtk_kt::LookupIdentifier::Principal(bob.principal),
-            rtk_kt::KtEntry {
-                principal: bob.principal,
-                devices: vec![identity.certificate.statement.clone()],
-                custodian_keys: vec![],
-                credentials: vec![identity.credential.statement.clone()],
-                controller_set: identity.credential.statement.controller_set.clone(),
-                attributes: vec![],
-            },
-        )
-        .await;
-    let alice_client = client(&world.env, &world.a_pki, &alice, world.alices().addr);
+    list_b(world, &bob).await;
+    let alice_client = BrokerClient::start_bootstrap(
+        alice.endpoint.clone(),
+        observe(connector(&world.env, &world.a_pki, world.alices().addr)),
+    );
     let bob_client = client(&world.env, &world.b_pki, &bob, world.bobs().addr);
     alice_client.connected(sdk::WAIT).await.unwrap();
     bob_client.connected(sdk::WAIT).await.unwrap();
@@ -271,6 +278,30 @@ async fn seated(world: &World) -> (Seat, Seat) {
             client: bob_client,
         },
     )
+}
+
+async fn list_b(world: &World, bob: &sdk::Member) {
+    let identity = bob.endpoint.identity().await.unwrap();
+    world
+        .bobs()
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(bob.principal),
+            rtk_kt::KtEntry {
+                principal: bob.principal,
+                devices: bob
+                    .facts
+                    .chain
+                    .iter()
+                    .map(|entry| entry.certificate.statement.clone())
+                    .collect(),
+                custodian_keys: vec![],
+                credentials: vec![identity.credential.statement.clone()],
+                controller_set: identity.credential.statement.controller_set.clone(),
+                attributes: vec![],
+            },
+        )
+        .await;
 }
 
 /// A space of Alice's, live at A's broker.
