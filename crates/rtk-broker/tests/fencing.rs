@@ -176,11 +176,18 @@ async fn deposed_sequencer(env: Env) {
     let alice_id = env.org.identity();
     let carol_id = env.org.identity();
     let mut alice = Client::connect(first.addr, &env.ca, &alice_id).await;
-    let mut carol_first = Client::connect(first.addr, &env.ca, &carol_id).await;
-    let (space, _) = space_with(&mut alice, &mut [&mut carol_first]).await;
-    carol_first.close().await;
+    let reader_id = env.org.identity();
+    let mut reader = Client::connect(first.addr, &env.ca, &reader_id).await;
+    let space = create_space(&mut alice).await;
+    let added = add_members(&mut alice, space, 0, &[&carol_id, &reader_id]).await;
+    resume(&mut reader, space, added).await;
     let before = send_text(&mut alice, space, 1, b"first broker").await;
     let first_generation = before.annotation.statement.generation;
+    let got = items(&mut reader, 1, WAIT).await;
+    assert_eq!(
+        got[0].annotation().statement.message_ref(),
+        before.annotation.statement.message_ref()
+    );
 
     let mut carol = Client::connect(second.addr, &env.ca, &carol_id).await;
     if env.backend == Backend::Postgres {
@@ -239,6 +246,16 @@ async fn deposed_sequencer(env: Env) {
         .call(&message(&alice_id, space, 1, &Spec::text(), b"deposed"))
         .await;
     assert_eq!(refused(&reply), Outcome::Fenced);
+    // A quiet reader learns of the loss without sending another request.
+    assert_eq!(reader.ended(WAIT).await, Some(Some(Outcome::Fenced)));
+    let mut replacement = Client::connect(second.addr, &env.ca, &reader_id).await;
+    resume(&mut replacement, space, before.annotation.statement.seq.0).await;
+    let caught_up = items(&mut replacement, 1, WAIT).await;
+    assert_eq!(
+        caught_up[0].annotation().statement.message_ref(),
+        taken.annotation.statement.message_ref()
+    );
+    replacement.close().await;
 
     let rows = env
         .query_pairs(

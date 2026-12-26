@@ -1265,6 +1265,15 @@ where
 
     async fn stop(&mut self) {
         if self.deposed {
+            // The successor has a different fan-out. A session cannot keep
+            // claiming to follow this space after its sequencer is gone.
+            for subscriber in self
+                .subscribers
+                .values()
+                .filter_map(std::sync::Weak::upgrade)
+            {
+                subscriber.closer.close(Outcome::Fenced);
+            }
             self.shared
                 .retention_deadlines
                 .lock()

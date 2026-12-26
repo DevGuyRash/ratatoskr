@@ -136,6 +136,7 @@ pub(crate) enum Live {
 /// A session's subscription to one space, as the fan-out sees it.
 #[derive(Debug)]
 pub(crate) struct Subscriber {
+    pub(crate) closer: Arc<Closer>,
     pub(crate) session: SessionId,
     pub(crate) tx: mpsc::Sender<Live>,
     pub(crate) lagged: AtomicBool,

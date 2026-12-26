@@ -1428,6 +1428,7 @@ impl Outbox {
         // This future owns the subscription until the outbox takes it.
         // Cancellation at any await drops it, including before the reply.
         let subscriber = Arc::new(Subscriber {
+            closer: session.closer.clone(),
             session: session.id,
             tx: self.tx.clone(),
             lagged: AtomicBool::new(true),
