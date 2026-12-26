@@ -543,6 +543,14 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
         row.verify(&first.verifying_key()).unwrap();
     }
     first.shutdown().await;
+    // The low-level link fixture appends its attempts directly. Before losing
+    // the old process permanently, let the ordinary restart replay them.
+    let replay = world.start(env.seed, None).await.unwrap();
+    replay.shutdown().await;
+    let applied = primary.applied_head(JournalKind::Evidence, scope).await.unwrap();
+    let durable = evidence.head(scope).await.unwrap();
+    assert!(durable.position >= 2);
+    assert_eq!((applied.position, applied.hash), (durable.position, durable.hash));
     let last = primary
         .read_space_from(space, tip, 1)
         .await
