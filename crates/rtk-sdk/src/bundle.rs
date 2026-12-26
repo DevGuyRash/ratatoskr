@@ -112,15 +112,21 @@ impl Progress {
             return Ok(false);
         }
         if let BundleItem::Sequenced(delivery) = item
-            && self.outcome == Some(Outcome::DependencyMissing)
+            && matches!(
+                self.outcome,
+                Some(Outcome::DependencyMissing | Outcome::BurnConflictsRetentionFloor)
+            )
         {
             let at = &delivery.annotation.statement;
             if let Some(record) = space::find(ctx.tx, at.space)?
                 && at.seq > record.cursor
             {
-                if !ctx
-                    .tx
-                    .exists(kind::AHEAD, &crate::store::seq_key(at.space, at.seq))?
+                // Older importers judged a new floor against the old ceiling
+                // before the policy change could reach the cursor.
+                if self.outcome == Some(Outcome::BurnConflictsRetentionFloor)
+                    || !ctx
+                        .tx
+                        .exists(kind::AHEAD, &crate::store::seq_key(at.space, at.seq))?
                 {
                     return Ok(false);
                 }
@@ -561,28 +567,6 @@ fn open(ctx: &Ctx<'_>, bytes: &[u8]) -> Result<(Bundle, [u8; 32], Option<Outcome
     Ok((bundle, id, freshness))
 }
 
-/// Check the ceiling at import and again if the item waited behind a gap.
-/// Membership commits are controls required to reach the next epoch.
-pub(crate) fn expired(
-    ctx: &Ctx<'_>,
-    record: &space::SpaceRecord,
-    delivery: &Deliver,
-) -> Result<bool> {
-    let header = &delivery.header.statement;
-    if header.op_class == rtk_types::OpClass::Membership {
-        return Ok(false);
-    }
-    let envelope = crate::space_management::message_envelope(ctx.tx, record, header)?;
-    Ok(envelope.retention.ceiling().is_some_and(|ceiling| {
-        delivery
-            .annotation
-            .statement
-            .delivered_at
-            .saturating_add(ceiling)
-            <= ctx.now
-    }))
-}
-
 fn apply_item(
     ctx: &mut Ctx<'_>,
     item: &BundleItem,
@@ -592,7 +576,7 @@ fn apply_item(
     bundle_space: SpaceId,
     welcomes: &[crate::Welcome],
 ) -> Result<Option<Outcome>> {
-    let mut deliver = match item {
+    let deliver = match item {
         BundleItem::Sequenced(deliver) => deliver.clone(),
         BundleItem::SealedWelcome {
             introduction,
@@ -656,18 +640,14 @@ fn apply_item(
         return Err(Outcome::TargetMismatch.into());
     }
     let message = annotation.message_ref();
-    let Some(record) = space::find(ctx.tx, annotation.space)? else {
+    if space::find(ctx.tx, annotation.space)?.is_none() {
         return Ok(Some(Outcome::NotAdmitted));
-    };
-    // Only a header bound to the verified annotation can supply the ceiling.
+    }
+    // Reject an unbound header before buffering anything.
     if deliver.header.statement.space != bundle_space
         || deliver.header.digest()? != annotation.header_digest
     {
         return Err(Outcome::HeaderMismatch.into());
-    }
-    let expired = expired(ctx, &record, &deliver)?;
-    if expired {
-        deliver.mls.clear();
     }
     // Applied in sequence order like any delivery; an item past a gap waits for it.
     match receive::take(
@@ -682,12 +662,13 @@ fn apply_item(
         receive::Taken::Applied(reports) => Ok(reports
             .into_iter()
             .find(|report| report.message == message)
-            .and_then(|report| report.denial)
-            .map(|denial| denial.outcome)
-            .or_else(|| expired.then_some(Outcome::ExpiredUndelivered))),
-        receive::Taken::Held | receive::Taken::Already if expired => {
-            Ok(Some(Outcome::ExpiredUndelivered))
-        }
+            .and_then(|report| {
+                report.denial.map(|denial| denial.outcome).or_else(|| {
+                    report
+                        .expired_undelivered
+                        .then_some(Outcome::ExpiredUndelivered)
+                })
+            })),
         receive::Taken::Held => Ok(Some(Outcome::DependencyMissing)),
         // Already held, or before this device joined.
         receive::Taken::Already => Ok(None),
