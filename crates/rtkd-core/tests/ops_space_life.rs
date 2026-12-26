@@ -382,6 +382,7 @@ async fn a_message_burns_once_every_recipient_acknowledged_it() {
                 .call::<ops::Ack>(&AckRequest {
                     message,
                     acted_upon: false,
+                    preserve_for_report: None,
                 })
                 .await,
             Outcome::DurablyQueued,
@@ -651,7 +652,14 @@ impl Life {
     async fn answer(&self, request: RequestId, output: &[u8]) -> MessageRef {
         let worker = self.f.members[1].endpoint();
         let (space, thread) = (self.space(), self.thread().await);
-        until(async || worker.request_result(space, request).await.is_ok()).await;
+        until(async || {
+            worker
+                .request_snapshot(space, request)
+                .await
+                .unwrap()
+                .is_some()
+        })
+        .await;
         let claim = worker
             .claim(space, thread, request, rtk_types::Generation(1))
             .await
@@ -812,7 +820,10 @@ async fn a_forced_close_deletes_the_inputs_before_anybody_reads() {
 async fn a_member_burns_its_own_copy_and_the_floor_holds_it_back() {
     let life = Life::new().await;
     let message = life.send(0, life.message("mine and yours", None)).await;
-    let own = MessageRequest { message };
+    let own = rtk_api::dto::BurnRequest {
+        message,
+        preserve_for_report: None,
+    };
     completed(life.api[1].call::<ops::BurnOwnCopy>(&own).await);
     life.gone(1, message).await;
     assert_eq!(life.find(1, "mine and yours").await, None);
@@ -824,7 +835,10 @@ async fn a_member_burns_its_own_copy_and_the_floor_holds_it_back() {
     let held = life.send(0, life.message("on record", None)).await;
     assert_outcome(
         &life.api[1]
-            .call::<ops::BurnOwnCopy>(&MessageRequest { message: held })
+            .call::<ops::BurnOwnCopy>(&rtk_api::dto::BurnRequest {
+                message: held,
+                preserve_for_report: None,
+            })
             .await,
         Outcome::BurnConflictsRetentionFloor,
     );
@@ -934,6 +948,7 @@ async fn hide_until_floor_is_the_senders_choice_and_hides_without_deleting() {
             .call::<ops::Ack>(&AckRequest {
                 message: acknowledged,
                 acted_upon: false,
+                preserve_for_report: None,
             })
             .await,
         Outcome::DurablyQueued,
@@ -1249,5 +1264,174 @@ async fn the_attachments_of_a_burned_message_leave_the_host() {
     until(async || !stored(sent[0].1).await).await;
     until(async || !stored(sent[1].1).await).await;
     assert!(stored(sent[2].1).await);
+    life.close().await;
+}
+
+/// §6.7: a request's closure erases the excerpt, not the rest of a conversation.
+/// An edit of the input itself remains subject to the very same request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closure_redacts_a_quote_and_burns_the_edited_input() {
+    let life = Life::new().await;
+    life.envelope(DurationMs::ZERO, None).await;
+    let request = life.ask(222, None).await;
+    let input = life
+        .about(
+            0,
+            request,
+            "the original detail",
+            Some(BurnTrigger::OnOperationalClose),
+            None,
+        )
+        .await;
+    let mut reply = life.message("please clarify", None);
+    reply.reply_to = Some(input);
+    reply.quote = Some(QuoteInput {
+        excerpt: rtk_proto::Excerpt::Text("original detail".into()),
+    });
+    let quoted = life.send(1, reply).await;
+    let mut bare = life.message("all clear", None);
+    bare.reply_to = Some(input);
+    let bare = life.send(1, bare).await;
+    let header = life.host(quoted).await.unwrap().header.statement;
+    assert_eq!(header.parent_request, None);
+    assert_ne!(header.request_id, request);
+    assert!(
+        header
+            .burn_class
+            .triggers
+            .triggers()
+            .contains(&BurnTrigger::OnOperationalClose)
+    );
+    let edited = life.api[0]
+        .call::<ops::MessageEdit>(&MessageEditRequest {
+            message: input,
+            text: "corrected detail".into(),
+            idempotency_key: RequestId::from_bytes([223; 16]),
+            automatic: None,
+        })
+        .await;
+    assert!(
+        matches!(
+            edited.reply,
+            Reply::Completed { .. }
+                | Reply::Reported {
+                    outcome: Outcome::DurablyQueued,
+                    ..
+                }
+        ),
+        "{edited:?}"
+    );
+    until(async || life.find(1, "corrected detail").await.is_some()).await;
+    let edit = life.find(1, "corrected detail").await.unwrap();
+    assert_eq!(
+        life.host(edit)
+            .await
+            .unwrap()
+            .header
+            .statement
+            .subject_request(),
+        request
+    );
+    life.answer(request, b"complete").await;
+    for member in 0..2 {
+        life.gone(member, input).await;
+        life.gone(member, edit).await;
+        for reply in [quoted, bare] {
+            let view = life.read(member, reply).await.unwrap().reply.unwrap();
+            assert_eq!(view.target, ReplyTargetState::TargetBurned);
+            assert_eq!(view.quote, None);
+        }
+    }
+    until(async || life.host(edit).await.is_none()).await;
+    life.close().await;
+}
+
+/// §7.3, §8.6: the newcomer is outside this earlier request's audience.
+/// No old header may reach it, so no body dependent on that proof may stick.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_missing_request_header_leaves_no_unverifiable_input() {
+    let life = Life::new().await;
+    life.envelope(DurationMs::ZERO, None).await;
+    let request = life.ask(224, Some(life.f.members[1].principal())).await;
+    life.admit_newcomer().await;
+    let input = life
+        .about(
+            0,
+            request,
+            "temporary instructions",
+            Some(BurnTrigger::OnOperationalClose),
+            None,
+        )
+        .await;
+    assert!(life.read(1, input).await.is_ok());
+    let late = life.f.members[2].endpoint();
+    let row = late.history_entry(input).await.unwrap().unwrap();
+    assert_eq!(
+        row.status,
+        rtk_sdk::HistoryStatus::Denied(Outcome::DependencyMissing)
+    );
+    assert!(late.body(input).await.is_err());
+    assert_eq!(life.find(2, "temporary instructions").await, None);
+    let next = life.send(0, life.message("independent news", None)).await;
+    until(async || life.read(2, next).await.is_ok()).await;
+    life.close().await;
+}
+
+/// §7.3, §8.4: the worker claimed before the Add. The new subscriber can verify
+/// completion and lose the input without receiving the request or progress history.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_subscriber_can_verify_an_earlier_claim_without_history() {
+    let life = Life::new().await;
+    life.envelope(DurationMs::ZERO, None).await;
+    let request = life.ask(225, None).await;
+    let (space, thread) = (life.space(), life.thread().await);
+    let worker = life.f.members[1].endpoint();
+    until(async || {
+        worker
+            .request_snapshot(space, request)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    let claim = worker
+        .claim(space, thread, request, rtk_types::Generation(1))
+        .await
+        .unwrap();
+    let progress = life.accepted(1, claim).await;
+    life.admit_newcomer().await;
+    let late = life.f.members[2].endpoint();
+    assert!(
+        late.request_snapshot(space, request)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(late.history_entry(progress).await.unwrap().is_none());
+    let input = life
+        .about(
+            0,
+            request,
+            "new instructions",
+            Some(BurnTrigger::OnOperationalClose),
+            None,
+        )
+        .await;
+    assert!(life.read(2, input).await.is_ok());
+    let result = worker
+        .send_result(
+            space,
+            thread,
+            request,
+            rtk_proto::ResultStatus::Completed,
+            b"finished".to_vec(),
+        )
+        .await
+        .unwrap();
+    life.accepted(1, result).await;
+    for member in 0..3 {
+        life.gone(member, input).await;
+    }
+    until(async || life.host(input).await.is_none()).await;
     life.close().await;
 }

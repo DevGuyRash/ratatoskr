@@ -132,8 +132,16 @@ impl BurnInputs {
 pub(crate) async fn for_burn<T: rtk_store::SequencedTxn>(
     tx: &mut T,
     target: MessageRef,
+    expected: crate::journal::SpaceState,
 ) -> crate::BrokerResult<(BurnInputs, DeliveryHistory)> {
     use rtk_store::StateTable;
+    // A second holder may have sequenced a hold or a new role projection since
+    // authorization. Check here and again under the journal append fence.
+    let state_key = crate::journal::space_state_key();
+    let state = tx.get(StateTable::Registers, state_key).await?;
+    if state.as_deref().map(crate::wire::decode).transpose()? != Some(expected) {
+        return Err(crate::BrokerError::refused(rtk_types::Outcome::CasConflict));
+    }
     let prior = tx.get(StateTable::Registers, key(target.seq)).await?;
     let mut history = prior
         .as_ref()
@@ -149,6 +157,7 @@ pub(crate) async fn for_burn<T: rtk_store::SequencedTxn>(
         .transpose()?
         .unwrap_or_default();
     let mut inputs = BurnInputs(vec![
+        (state_key, state),
         (key(target.seq), prior),
         (candidates_key(target.seq), candidates),
     ]);

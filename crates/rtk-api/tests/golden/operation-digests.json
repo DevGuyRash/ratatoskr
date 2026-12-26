@@ -7,9 +7,9 @@
   },
   "ack": {
     "outcomes": "494b9b4419351a85043522427ab4236c04e750a867e02c37b7af7b371dae1bf0",
-    "request": "53d09c8f81e27b6faa71563288cf43d8e769f1989cce4408c6c4753055668159",
-    "response": "07b39e48537e441b2cf2956f9a26c486c506cd403c0af1fccf1ce5fdd41f945a",
-    "schema": "cli.json.ack/3"
+    "request": "b25cc37bf72df04d1cca25f10a1c5d68262fbddd172ca44a7c50117929ba60b1",
+    "response": "42e9639202cfeabcd5bd1aebeab18fbcbd1d7d143046a0bc1c1a90248cf4c255",
+    "schema": "cli.json.ack/4"
   },
   "adapter.hooks": {
     "outcomes": "7c66d0973630f03031613a5631a25787a28e46a390f8d33efb46ca0f4a3c54bc",
@@ -253,9 +253,9 @@
   },
   "burn.own_copy": {
     "outcomes": "261c9583f22845ccc432d4ef9e3c407104c84a74cff93f6f18b234a55f305fcf",
-    "request": "ef6792676dcd461e80678130145b97e2995060a98f15fba945ca24059fbe8fbc",
-    "response": "6a0d9fc0c83a47eee84c862c873fc1b0a4a5dcf8798d4e6a9e9228a1d6f4b846",
-    "schema": "cli.json.burn.own_copy/1"
+    "request": "10b8d034b1ea09112f0f69a18d1aa872ed21d5e07fcfdfbabb4cad118ad94b88",
+    "response": "c26b7e2331aa1d7122b3aaec0ee9bb5178830c3786b2d6b643a305e9318d1b07",
+    "schema": "cli.json.burn.own_copy/2"
   },
   "call.audio_read": {
     "outcomes": "390722f0d9a436cb859360bbb9674c0c5418365b56052d76f03744b3385c74d8",

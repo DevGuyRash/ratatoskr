@@ -236,6 +236,16 @@ pub(super) async fn dispatch(
         }
         (OperationId::BurnOwnCopy, Request::BurnOwnCopy(input)) => {
             entry(&endpoint, input.message).await?;
+            if let Some(answer) = super::reports::before_burn(
+                operation,
+                &endpoint,
+                input.message,
+                input.preserve_for_report,
+            )
+            .await?
+            {
+                return Ok(answer);
+            }
             endpoint
                 .endpoint()
                 .burn_own_copy(input.message)
@@ -244,7 +254,12 @@ pub(super) async fn dispatch(
             context
                 .changes
                 .send_modify(|value| *value = value.wrapping_add(1));
-            crate::api::completed(operation, input)
+            crate::api::completed(
+                operation,
+                rtk_api::dto::MessageRequest {
+                    message: input.message,
+                },
+            )
         }
         (OperationId::AttachmentRead, Request::AttachmentRead(input)) => {
             let blobs = endpoint.sequencer().await?;
@@ -284,7 +299,28 @@ pub(super) async fn dispatch(
             }
         }
         (OperationId::Ack, Request::Ack(input)) => {
-            entry(&endpoint, input.message).await?;
+            let trace = endpoint
+                .endpoint()
+                .message_trace(input.message)
+                .await
+                .map_err(domain)?;
+            if !input.acted_upon
+                && (trace.burn.is_per_principal()
+                    || trace
+                        .burn
+                        .triggers
+                        .triggers()
+                        .contains(&rtk_types::BurnTrigger::AfterAck))
+                && let Some(answer) = super::reports::before_burn(
+                    operation,
+                    &endpoint,
+                    input.message,
+                    input.preserve_for_report,
+                )
+                .await?
+            {
+                return Ok(answer);
+            }
             if input.acted_upon {
                 endpoint.endpoint().acted_upon(input.message).await
             } else {

@@ -78,6 +78,13 @@
           },
           "message": {
             "$ref": "#/components/schemas/MessageRef"
+          },
+          "preserve_for_report": {
+            "description": "Keep a moderator-only report before an acknowledgment that may burn this message (§9.4).",
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         },
         "required": [
@@ -35522,7 +35529,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.ack/3"
+                          "const": "cli.json.ack/4"
                         }
                       }
                     }
@@ -35547,7 +35554,7 @@
         },
         "summary": "Record a member acknowledgment.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.ack/3",
+        "x-rtk-json-capability": "cli.json.ack/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -41637,7 +41644,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/MessageRequest"
+                "$ref": "#/components/schemas/BurnRequest"
               }
             }
           },
@@ -41722,7 +41729,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.burn.own_copy/1"
+                          "const": "cli.json.burn.own_copy/2"
                         }
                       }
                     }
@@ -41747,7 +41754,7 @@
         },
         "summary": "Delete this endpoint's own copy of a message. Other members keep theirs.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.burn.own_copy/1",
+        "x-rtk-json-capability": "cli.json.burn.own_copy/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",

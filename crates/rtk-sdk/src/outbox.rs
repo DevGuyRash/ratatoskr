@@ -716,10 +716,14 @@ fn chosen_burn(ctx: &Ctx<'_>, record: &SpaceRecord, compose: &Compose) -> Result
     // until the ceiling, against its label, so an explicit choice is refused and a space's
     // default does not apply.
     if compose.request.is_none()
-        && compose
-            .burn
-            .as_ref()
-            .is_some_and(|burn| crate::request_close::waits(&burn.triggers))
+        && compose.burn.as_ref().is_some_and(|burn| {
+            burn.triggers.triggers().iter().any(|trigger| {
+                // §6.7: the reply is not a request child. Its sealed quote follows
+                // the target's authenticated global burn, without revealing reply_to.
+                crate::request_close::waits_for_a_request(*trigger)
+                    && !(compose.quote.is_some() && compose.inherited.triggers().contains(trigger))
+            })
+        })
     {
         return Err(Outcome::PolicyDenied.into());
     }

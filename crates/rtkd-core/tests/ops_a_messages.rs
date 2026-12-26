@@ -245,6 +245,7 @@ async fn authorized_reads_checkpoint_and_missing_message_outcomes_use_the_sdk() 
             .call::<Ack>(&AckRequest {
                 message: missing,
                 acted_upon: false,
+                preserve_for_report: None,
             })
             .await,
         Outcome::NotFound,

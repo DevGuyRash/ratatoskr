@@ -1511,6 +1511,9 @@ pub(crate) struct SpaceState {
     /// ([`Self::stamp`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) last_at: Option<Timestamp>,
+    /// Latest sealed retention change not yet covered by a publication.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) pending_retention: Option<rtk_types::Seq>,
 }
 
 impl SpaceState {
@@ -1539,6 +1542,8 @@ impl<'de> Deserialize<'de> for SpaceState {
             last_at: crate::wire::compat::Newer<Option<Timestamp>>,
             #[serde(default)]
             wake_seq: crate::wire::compat::Newer<Option<rtk_types::Seq>>,
+            #[serde(default)]
+            pending_retention: crate::wire::compat::Newer<Option<rtk_types::Seq>>,
         }
         let fields: Fields = crate::wire::compat::fields(deserializer)?;
         Ok(Self {
@@ -1550,6 +1555,7 @@ impl<'de> Deserialize<'de> for SpaceState {
             changes: fields.changes.0,
             last_at: fields.last_at.0,
             wake_seq: fields.wake_seq.0,
+            pending_retention: fields.pending_retention.0,
         })
     }
 }
@@ -1598,6 +1604,7 @@ impl Default for SpaceState {
             changes: None,
             last_at: None,
             wake_seq: None,
+            pending_retention: None,
         }
     }
 }
@@ -1735,6 +1742,12 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                 let (_, key) = revocation_state(target);
                 tx.put(key, store_encode(at)?).await
             }
+            AuthorityEvent::ViewConsumed { space, counter } => {
+                crate::read_claim::apply(tx, *space, counter).await
+            }
+            AuthorityEvent::SpaceClosed { space, record } => {
+                crate::closure::apply(tx, *space, record).await
+            }
             AuthorityEvent::Burn(notice) => {
                 tx.burn_ciphertext(notice.seq).await?;
                 crate::posts::burned(tx, notice.seq).await?;
@@ -1764,6 +1777,9 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                     None => SpaceState::default(),
                 };
                 state.policy_generation = *generation;
+                if data.retention.is_some() {
+                    state.pending_retention = None;
+                }
                 crate::posts::policy_applied(tx, before.as_ref(), &policy, state.next_seq).await?;
                 tx.put_sequenced(
                     StateTable::Registers,

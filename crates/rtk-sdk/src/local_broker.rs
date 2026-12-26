@@ -460,6 +460,12 @@ pub(crate) fn departures(
                         &rtk_policy::Right::new(*name)?,
                     )?;
             }
+            if may
+                && matches!(name, rights::BURN | rights::ADMIN | rights::SEND)
+                && let Some(end) = record.policy.runs_out(*principal, name, ctx.now)
+            {
+                departure.ends.insert(name.to_owned(), end);
+            }
             let by_default = names
                 .iter()
                 .any(|name| crate::governance::covers(&expected, name));

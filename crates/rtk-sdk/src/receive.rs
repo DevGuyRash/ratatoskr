@@ -1834,6 +1834,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
     crate::newcomer::after_item(ctx, statement.space)?;
     crate::acknowledgment::settle(ctx, statement.space)?;
     crate::request_close::settle(ctx, statement.space)?;
+    crate::derivation::finish_item(ctx, message)?;
     crate::verification::after_item(ctx, statement.space)?;
     Ok(Step::Applied)
 }
@@ -2811,6 +2812,28 @@ fn foreign_delivery(
             )?));
         }
     };
+    // §7.3, §8.6: a member who joined mid-request may never have seen even
+    // its signed header. It cannot judge who may terminate a dependent copy.
+    // Keep the chain position but neither plaintext nor recoverable ciphertext.
+    // A quote follows the target's burn feed independently of request parties (§6.7).
+    let subject = &header.statement;
+    if subject.kind != rtk_types::Kind::Request
+        && subject.op_class != OpClass::Control
+        && validated.body().quote.is_none()
+        && crate::request_close::burns_with_request(subject)
+        && !crate::request_close::known(ctx.tx, subject.space, subject.subject_request())?
+    {
+        return Ok(Processed::Done(deny(
+            ctx,
+            &annotation,
+            &header,
+            &[],
+            sender.principal,
+            4,
+            Outcome::DependencyMissing,
+            receipts,
+        )?));
+    }
     ctx.tx.raw().execute_batch("SAVEPOINT received_apply")?;
     ctx.tx.put_with_secret(
         kind::MESSAGE,
