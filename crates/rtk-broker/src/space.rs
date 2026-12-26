@@ -2908,6 +2908,8 @@ where
                 );
                 continue;
             }
+            // Apply the extension at the source of the ceiling. A joined
+            // wake must obey it just as a new grant does.
             let consent_ceiling = match self.shared.consent_filter(*target).await? {
                 Some(filter) => {
                     let world = self.consent_world(caller, header);
@@ -2916,14 +2918,15 @@ where
                         .unwrap_or(WakeLevel::None)
                 }
                 None => WakeLevel::Interrupt,
-            };
+            }
+            .min(ceiling);
             let grant = grant_wake(WakeGrantInput {
                 now,
                 sender: caller.principal,
                 recipient: *target,
                 request: &request,
                 rights: &rights,
-                consent_ceiling: consent_ceiling.min(ceiling),
+                consent_ceiling,
                 quiet_hours_ceiling: self.shared.quiet_hours_ceiling(*target, now).await?,
                 budgets: &mut self.budgets,
                 coalescer: &mut self.coalescer,

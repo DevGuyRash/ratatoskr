@@ -17,12 +17,14 @@ use tokio::sync::oneshot;
 on_both! {
     policy_isolation_delivery_and_retry => delivery;
     only_listed_covered_slots_move => ranking;
+    coalesced_wakes_respect_the_second_ceiling => joined;
 }
 
 #[derive(Default)]
 struct Policy {
     spaces: Vec<SpaceId>,
     fail: AtomicBool,
+    urgent: Option<rtk_types::RequestId>,
     gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
 }
 impl MetadataExtension for Policy {
@@ -40,6 +42,12 @@ impl MetadataExtension for Policy {
         if let Some((entered, resume)) = self.gate.lock().unwrap().take() {
             entered.send(()).unwrap();
             resume.blocking_recv().unwrap();
+        }
+        if let Some(first) = self.urgent {
+            return Ok(Decision {
+                wake_ceiling: (header.request_id != first).then_some(WakeLevel::Normal),
+                ..Default::default()
+            });
         }
         if self.fail.load(Ordering::Acquire) {
             return Err(Outcome::PolicyDenied);
@@ -165,5 +173,97 @@ async fn ranking(env: Env) {
             names
         );
     }
+    broker.stop().await;
+}
+
+async fn joined(env: Env) {
+    let target = env.org.identity();
+    let space = SpaceId::from_bytes(random16());
+    let urgent = || Spec::text().wake(WakeLevel::Urgent, [target.principal]);
+    let first = urgent();
+    let mut start = Start {
+        metadata: Some(Arc::new(Policy {
+            spaces: vec![space],
+            urgent: Some(first.request),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    start.limits.wake_window_ms = 60_000;
+    let broker = env.start(start).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let extra: Vec<_> = rtk_types::capabilities::lookup("wake.join")
+        .map(|d| d.capability_id())
+        .into_iter()
+        .collect();
+    let mut member = Client::connect_offering(broker.addr, &env.ca, &target, &extra).await;
+    let reply = owner
+        .call(&SpaceCreate {
+            space,
+            epoch: 0,
+            policy: SpacePolicy::new_private(owner.id.principal),
+        })
+        .await;
+    open_or_refusal::<SpaceCreated>(&reply).unwrap();
+    let seq = add_members(&mut owner, space, 0, &[&target]).await;
+    resume(&mut member, space, 0).await;
+    items_through(&mut member, seq, WAIT).await;
+    let send = message(&owner.id, space, 1, &first, b"first");
+    let accepted: SendAccepted = open_or_refusal(&owner.call(&send).await).unwrap();
+    assert_eq!(accepted.wake, None);
+    let got = items(&mut member, 1, WAIT).await;
+    assert_eq!(
+        got[0].annotation().statement.wake_granted,
+        WakeLevel::Urgent
+    );
+    let send = message(&owner.id, space, 1, &urgent(), b"second");
+    let accepted: SendAccepted = open_or_refusal(&owner.call(&send).await).unwrap();
+    assert_eq!(
+        accepted.wake,
+        Some(Outcome::WakeDowngraded {
+            reason: Some(rtk_types::WakeReason::RecipientPolicy)
+        })
+    );
+    let frame = member.next(WAIT).await.unwrap();
+    let delivery = if extra.is_empty() {
+        frame.open::<rtk_proto::Deliver>().unwrap()
+    } else {
+        // Decode the optional wire contract independently so this test also
+        // runs on builds whose protocol crate only knows ordinary Deliver.
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct Join {
+            message: rtk_types::MessageRef,
+            recipient: rtk_types::PrincipalId,
+            level: WakeLevel,
+        }
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct Joined {
+            delivery: rtk_proto::Deliver,
+            join: Signed<Join>,
+        }
+        assert_eq!(frame.op, "deliver.joined");
+        let joined: Joined = rtk_codec::from_slice(&frame.body).unwrap();
+        broker
+            .key
+            .verify(
+                rtk_crypto::StatementClass::new(
+                    "ratatoskr.wake-join",
+                    rtk_crypto::KeyClass::Broker,
+                ),
+                &joined.join.statement,
+                &joined.join.signature,
+            )
+            .unwrap();
+        assert_eq!(joined.join.statement.level, WakeLevel::Normal);
+        assert_eq!(joined.join.statement.recipient, target.principal);
+        assert_eq!(
+            joined.join.statement.message,
+            joined.delivery.annotation.statement.message_ref()
+        );
+        joined.delivery
+    };
+    delivery.annotation.verify(&broker.key).unwrap();
+    assert_eq!(delivery.annotation.statement.wake_granted, WakeLevel::None);
+    assert_eq!(delivery.header.statement.wake_requested, WakeLevel::Urgent);
     broker.stop().await;
 }
