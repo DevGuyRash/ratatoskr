@@ -1521,15 +1521,26 @@ impl Custodian {
                         .await;
                 }
                 Plan::Http(http) => {
-                    let (status, body) = self
-                        .send_http(
-                            adapter.manifest(),
-                            &prepared.clause.destination,
-                            http,
-                            value,
-                            received,
-                        )
-                        .await?;
+                    let send = self.send_http(
+                        adapter.manifest(),
+                        &prepared.clause.destination,
+                        http,
+                        value,
+                        received,
+                    );
+                    let (status, body) = match request.effect {
+                        UseEffect::Journaled {
+                            attempt_id,
+                            ext_key,
+                            ..
+                        } if prepared.model_reservation.is_some() => {
+                            self.inner
+                                .generations
+                                .run(attempt_id, ext_key, send)
+                                .await?
+                        }
+                        _ => send.await?,
+                    };
                     adapter.finish(
                         &input,
                         StepResult::Http {

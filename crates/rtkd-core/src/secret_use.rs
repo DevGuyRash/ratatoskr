@@ -770,10 +770,13 @@ impl ExternalSystem for Journaled<'_> {
                 return refused(error.outcome());
             }
         }
-        let performed = self
-            .custody
-            .perform(self.handle, wanted, Some(permit))
-            .await;
+        let work = self.custody.perform(self.handle, wanted, Some(permit));
+        let performed = match &self.provider {
+            Some((endpoint, budget)) => {
+                provider_budget::watch(endpoint, budget.ledger, permit, self.custodian, work).await
+            }
+            None => work.await,
+        };
         if let Some((endpoint, budget)) = &self.provider {
             let usage = match &performed.used {
                 Used::Done(output) => provider_budget::usage(output),

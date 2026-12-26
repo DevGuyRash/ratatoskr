@@ -268,6 +268,13 @@ async fn serve_gate(
 pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
     let refused = |e: Error| GateAnswer::Refused(e.outcome);
     match call {
+        GateCall::CancelGeneration { attempt, ext_key } => {
+            if custodian.inner.generations.interrupt(attempt, ext_key) {
+                GateAnswer::Done
+            } else {
+                GateAnswer::Refused(Outcome::NotFound)
+            }
+        }
         GateCall::PreflightReserve(call) => custodian
             .preflight_reserve(*call)
             .await

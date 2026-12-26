@@ -13,6 +13,7 @@ const BINDING: &str = "monetary-binding";
 const RESERVATION: &str = "monetary-reservation";
 const RETIRED: &str = "monetary-reservation-retired";
 const BY_REQUEST: &str = "monetary-by-request";
+const CANCELLED: &str = "monetary-provider-cancelled";
 const STARTED: &str = "monetary-provider-started";
 const ENDED: &str = "monetary-generation-ended";
 const IN_FLIGHT: &str = "monetary-subtree-in-flight";
@@ -393,6 +394,9 @@ impl Endpoint {
                     if !started && uncertain_history(ctx)? {
                         return Err(Outcome::OutcomeUnknown { reason: None }.into());
                     }
+                    if started && ledger.reservation(attempt).is_some() {
+                        ctx.tx.put(CANCELLED, &binding_key(id, request), &())?;
+                    }
                     if let Some(row) = ledger.reservation(attempt) {
                         match row.state {
                             rtk_delivery::ReservationState::Reserved => {
@@ -582,6 +586,33 @@ impl Endpoint {
         })
         .await
     }
+    /// Wait for a sequenced request cancellation (including an ancestor's) or the
+    /// operator cancelling this particular reservation. Subscribe before the first
+    /// read so a cancellation racing the start marker cannot be missed.
+    pub async fn wait_provider_cancel(
+        &self,
+        ledger: BudgetId,
+        space: rtk_types::SpaceId,
+        request: RequestId,
+    ) -> Result<()> {
+        let mut changes = self.changes();
+        loop {
+            if self
+                .run(move |ctx| {
+                    Ok(ctx.tx.exists(CANCELLED, &binding_key(ledger, request))?
+                        || crate::safety::cancelled(ctx.tx, space, request)?)
+                })
+                .await?
+            {
+                return Ok(());
+            }
+            changes
+                .changed()
+                .await
+                .map_err(|_| SdkError::Outcome(Outcome::TargetUnavailable))?;
+        }
+    }
+
     /// Persist immediately before the existing effect runner may call the provider (§14.3).
     /// Recovery charges at the maximum; verified unstarted work can be cancelled explicitly.
     pub async fn begin_provider_usage(&self, ledger: BudgetId, request: RequestId) -> Result<()> {

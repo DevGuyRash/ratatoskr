@@ -326,6 +326,13 @@ pub(crate) fn boundary(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Res
     }
     Ok(())
 }
+pub(crate) fn cancelled(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    request: RequestId,
+) -> Result<bool> {
+    Ok(node(tx, space, request)?.1.is_some())
+}
 pub(crate) fn boundary_for_result(
     tx: &crate::store::Tx<'_>,
     space: SpaceId,
