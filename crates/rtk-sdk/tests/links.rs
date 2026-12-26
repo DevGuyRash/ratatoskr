@@ -713,6 +713,17 @@ async fn a_burn_of_an_included_message_ends_serving() {
         !world.serving(&made).await
     })
     .await;
+    // The stored row still awaits the creator's sweep. The signed indicator
+    // must already agree with the failed fetch.
+    assert_eq!(world.state(&made).await, State::Live);
+    assert!(
+        !world
+            .client
+            .link_inventory(made.space)
+            .await
+            .unwrap()
+            .contains_key(&made.prepared.link)
+    );
     // The creator's endpoint applies the burn feed and then ends serving for the same cause.
     let ended = std::sync::Mutex::new(Vec::new());
     common::eventually(&world.alice.endpoint, || async {
@@ -1897,6 +1908,21 @@ async fn a_space_admin_revokes_another_members_link() {
     let space = bare_space(&world).await;
     let boxed = made_drop(&world, drop_input(space, LinkLevel::L1, 2, &world), None).await;
     let (bob, bob_client) = second_member(&world, space, 315).await;
+    // The journal supplies an older, coarse intent. Without the original sealed
+    // declaration it establishes no particular export of a message Bob can read.
+    bob_client.synchronize_evidence(space).await.unwrap();
+    let thread = bob.endpoint.space_info(space).await.unwrap().main_thread;
+    let sent = bob
+        .endpoint
+        .send_text(space, thread, "after admission".into())
+        .await
+        .unwrap();
+    bob_client.wait_accepted(sent, WAIT).await.unwrap();
+    let message = bob.endpoint.sent_ref(sent).await.unwrap();
+    let answer = bob.endpoint.message_disclosures(message).await.unwrap();
+    assert!(answer.declared.is_empty());
+    assert!(answer.summary().contains("source selection is unavailable"));
+    assert!(!answer.summary().contains("Link holders who acquired"));
     let listed = bob_client
         .link_list(space, None, 1, world.origin())
         .await
@@ -3629,6 +3655,14 @@ async fn an_l0_handle_serves_instructions_and_the_admission_key_to_every_reader_
     let text = String::from_utf8(page.body.to_vec()).unwrap();
     assert!(!text.contains(&advertised));
     assert!(text.contains(&data_encoding::BASE64URL_NOPAD.encode(&current.public.to_bytes())));
+    assert!(
+        world
+            .client
+            .link_inventory(space)
+            .await
+            .unwrap()
+            .contains_key(&prepared.link)
+    );
     // Stepping the space back to Private invalidates the handle for the future (§13.9) and no
     // new one is made, but the creator can still end the one it has.
     let policy = endpoint.managed_policy(space).await.unwrap();
@@ -3651,6 +3685,14 @@ async fn an_l0_handle_serves_instructions_and_the_admission_key_to_every_reader_
     assert_eq!(
         world.plain(&created.summary.public_url, false).await.status,
         404
+    );
+    assert!(
+        !world
+            .client
+            .link_inventory(space)
+            .await
+            .unwrap()
+            .contains_key(&prepared.link)
     );
     let again = endpoint
         .prepare_link(handle_input(space, &world), world.origin(), None)

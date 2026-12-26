@@ -101,6 +101,7 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
     let space_id = space.to_string();
     let kept = send(&daemon, space, 1, "stays here").await;
     let shared = send(&daemon, space, 2, "leaves by a link").await;
+    let second = send(&daemon, space, 3, "another selected message").await;
     // PRD §12.9: nothing leaves a space before its author's decision about that is published there.
     completed(
         daemon
@@ -110,30 +111,31 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
             })
             .await,
     );
-    let link = completed(
-        daemon
-            .call::<ops::LinkCreate>(&LinkCreateRequest {
-                passphrase_transfer: None,
-                uses: None,
-                shortener: None,
-                space,
-                level: rtk_types::LinkLevel::L1,
-                verb: rtk_policy::LinkVerb::View,
-                mode: rtk_policy::RetrievalMode::Repeatable,
-                messages: vec![shared],
-                expiry: rtk_env::Clock::now(&rtk_env::SystemClock)
-                    .saturating_add(DurationMs::from_hours(2)),
-                rights: vec![],
-                gateway: None,
-                approval: None,
-                gateway_endpoint: None,
-                secret_intake: None,
-                join: None,
-                enroll: None,
-            })
-            .await,
-    )
-    .link;
+    let mut creation = LinkCreateRequest {
+        passphrase_transfer: None,
+        uses: None,
+        shortener: None,
+        space,
+        level: rtk_types::LinkLevel::L1,
+        verb: rtk_policy::LinkVerb::View,
+        mode: rtk_policy::RetrievalMode::Repeatable,
+        messages: vec![shared, second],
+        expiry: rtk_env::Clock::now(&rtk_env::SystemClock)
+            .saturating_add(DurationMs::from_hours(2)),
+        rights: vec![],
+        gateway: None,
+        approval: None,
+        gateway_endpoint: None,
+        secret_intake: None,
+        join: None,
+        enroll: None,
+    };
+    let link = completed(daemon.call::<ops::LinkCreate>(&creation).await).link;
+    // An inbound box in the same room exports none of its messages.
+    creation.messages.clear();
+    creation.verb = rtk_policy::LinkVerb::Post;
+    creation.uses = Some(3);
+    completed(daemon.call::<ops::LinkCreate>(&creation).await);
     let devices = completed(
         daemon
             .call::<ops::DeviceList>(&PrincipalPageRequest {
@@ -229,6 +231,11 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
     };
     assert_eq!(ledger.declared.len(), 1, "{ledger:?}");
     assert_eq!(ledger.declared[0].path, "link L1");
+    assert_eq!(
+        ledger.declared[0].object,
+        format!("message {}", shared.seq.0)
+    );
+    assert!(!disclosed.text().contains("source selection is unavailable"));
     assert!(disclosed.text().contains("Link holders who acquired"));
     assert!(
         disclosed
@@ -240,7 +247,7 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
             .text()
             .contains("backup retention after deletion: unknown")
     );
-    for (message, linked) in [(kept, false), (shared, true)] {
+    for (message, linked) in [(kept, false), (shared, true), (second, true)] {
         let id = serde_json::to_string(&message).unwrap();
         let (status, reply) = asked.daemon.cli(&["explain", "message", &id], None).await;
         assert!(status.success(), "{reply}");

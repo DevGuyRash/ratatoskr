@@ -736,11 +736,11 @@ fn claim_key(request: RequestId) -> rtk_proto::DedupKey {
 
 /// Written atomically with a holder's removal. A card signed again with the
 /// same admission key cannot reopen intake (§13.9).
-fn withdrawn_key() -> rtk_proto::DedupKey {
+pub(crate) fn withdrawn_key() -> rtk_proto::DedupKey {
     state_key("withdrawn-admission-key", &[])
 }
 
-fn suspended(policy: &SpacePolicy, withdrawn: Option<Vec<u8>>) -> BrokerResult<bool> {
+pub(crate) fn suspended(policy: &SpacePolicy, withdrawn: Option<Vec<u8>>) -> BrokerResult<bool> {
     let Some(bytes) = withdrawn else {
         return Ok(false);
     };

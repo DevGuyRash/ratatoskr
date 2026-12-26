@@ -613,7 +613,9 @@ pub(crate) fn check_disclosed(
     }
     Ok(())
 }
-pub(crate) fn disclosed_object(declaration: &Declaration) -> rtk_proto::DisclosedObject {
+/// The signed ledger's object. Multiple or zero sources require the declaration
+/// to resolve whether a particular message was included.
+pub fn disclosed_object(declaration: &Declaration) -> rtk_proto::DisclosedObject {
     if let ApprovalScope::Resolved(items) = &declaration.scope
         && let [(seq, header_digest)] = items.as_slice()
     {
