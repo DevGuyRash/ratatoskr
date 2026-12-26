@@ -1122,6 +1122,8 @@ pub(crate) enum Sequenced {
     /// A delivered item; a bundle import also says how fresh it is.
     Delivery {
         deliver: Box<Deliver>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        join: Option<Box<Signed<rtk_proto::WakeJoin>>>,
         freshness: Option<Outcome>,
         // A current bundle and the network both have no freshness refusal.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1480,6 +1482,7 @@ fn burned_ahead(
         }),
         freshness: None,
         bundled: false,
+        join: None,
     })))
 }
 
@@ -1727,6 +1730,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             deliver,
             freshness,
             bundled,
+            join,
         } => {
             let annotation = deliver.annotation.clone();
             let header = deliver.header.clone();
@@ -1804,8 +1808,8 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             }
             queue_report(ctx, &report)?;
             reports.push(report);
-            if live {
-                crate::activation::granted(ctx.tx, &statement)?;
+            if live && let Some(join) = join {
+                crate::activation::arrived(ctx, &header.statement, &statement, &join)?;
             }
             follow_chain(ctx, &annotation, &header, before)?;
             // What a signed header states holds for every member, whoever may read the body.
@@ -3251,13 +3255,14 @@ impl Endpoint {
     /// past a gap is held until the gap closes.
     pub async fn process_delivery(&self, deliver: Deliver) -> Result<Vec<DeliveryReport>> {
         let opening = self.prepare_opening(&deliver).await;
-        self.apply_delivery(deliver, opening).await
+        self.apply_delivery(deliver, opening, None).await
     }
 
     pub(crate) async fn apply_delivery(
         &self,
         deliver: Deliver,
         opening: Option<crate::opening::Opening>,
+        join: Option<Signed<rtk_proto::WakeJoin>>,
     ) -> Result<Vec<DeliveryReport>> {
         self.run_changed(move |ctx| {
             ctx.opening = opening;
@@ -3266,6 +3271,7 @@ impl Endpoint {
                     ctx,
                     Sequenced::Delivery {
                         deliver: Box::new(deliver),
+                        join: join.map(Box::new),
                         freshness: None,
                         bundled: false,
                     },

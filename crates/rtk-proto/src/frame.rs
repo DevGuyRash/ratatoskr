@@ -197,6 +197,15 @@ pub struct Deliver {
     pub mls: Vec<u8>,
 }
 
+/// A negotiated §11.5 delivery. Peers without wake.join receive an ordinary Deliver.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinedDelivery {
+    /// The usual delivery, with no independent wake grant.
+    pub delivery: Deliver,
+    /// Evidence of the broker decision, separate from the sender's header.
+    pub join: crate::Signed<crate::WakeJoin>,
+}
+
 impl From<Deliver> for UnvalidatedMessage {
     fn from(deliver: Deliver) -> Self {
         UnvalidatedMessage::new(deliver.annotation, deliver.header, deliver.mls)
@@ -317,6 +326,11 @@ macro_rules! frame_body {
 
 frame_body!(SendMessage, caps::SIGNATURE_BINDING, ops::SEND);
 frame_body!(SendAccepted, caps::SIGNATURE_BINDING, ops::SEND_ACCEPTED);
+frame_body!(
+    JoinedDelivery,
+    rtk_types::capabilities::WAKE_JOIN,
+    "deliver.joined"
+);
 frame_body!(Deliver, caps::SIGNATURE_BINDING, ops::DELIVER);
 frame_body!(Receipts, caps::SIGNATURE_BINDING, ops::RECEIPTS);
 frame_body!(Denial, caps::SIGNATURE_BINDING, ops::DENIAL);

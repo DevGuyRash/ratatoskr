@@ -16,7 +16,8 @@ use crate::{Result, contradiction};
 
 /// The last removal of this device that a member signed, by space.
 const REMOVAL: &str = "own-removal";
-/// The commit that last took another device out of a space, by space and device.
+/// Completed memberships by space, device and departure. Legacy departure-only keys
+/// sort before every interval and cannot establish membership.
 const DEPARTED: &str = "member-departed";
 
 /// Why this device is no member of a space any more, or may not be.
@@ -81,15 +82,40 @@ fn departed_key(space: SpaceId, device: DeviceId) -> Vec<u8> {
     [space.as_bytes().as_slice(), device.as_bytes()].concat()
 }
 
-/// The commit at `seq` takes `device` out of `space`.
-pub(crate) fn departed(tx: &Tx<'_>, space: SpaceId, device: DeviceId, seq: Seq) -> Result<()> {
-    tx.put(DEPARTED, &departed_key(space, device), &seq)
+/// A device already present at our admission can answer for messages sent since then.
+fn since(tx: &Tx<'_>, space: SpaceId, device: DeviceId) -> Result<Seq> {
+    match crate::acknowledgment::member_since(tx, space, device)? {
+        Some(start) => Ok(start),
+        None => Ok(crate::space::load(tx, space)?.joined_at),
+    }
 }
 
-/// Whether this device saw `device` leave `space` after the item at `seq`.
-pub(crate) fn left_after(tx: &Tx<'_>, space: SpaceId, device: DeviceId, seq: Seq) -> Result<bool> {
-    let left: Option<Seq> = tx.get(DEPARTED, &departed_key(space, device))?;
-    Ok(left.is_some_and(|left| seq < left))
+/// The commit at `seq` takes `device` out of `space`.
+pub(crate) fn departed(tx: &Tx<'_>, space: SpaceId, device: DeviceId, seq: Seq) -> Result<()> {
+    let since = since(tx, space, device)?;
+    let mut key = departed_key(space, device);
+    key.extend(seq.0.to_be_bytes());
+    tx.put(DEPARTED, &key, &since)
+}
+
+/// Only the first departure after the message could close a membership containing it.
+pub(crate) fn member_at(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    device: DeviceId,
+    seq: Seq,
+    current: bool,
+) -> Result<bool> {
+    if current && since(tx, space, device)? < seq {
+        return Ok(true);
+    }
+    let prefix = departed_key(space, device);
+    let mut after = prefix.clone();
+    after.extend(seq.0.to_be_bytes());
+    Ok(tx
+        .scan_after::<Seq>(DEPARTED, &prefix, Some(&after), 1)?
+        .first()
+        .is_some_and(|(_, since)| *since < seq))
 }
 
 pub(crate) fn of(tx: &Tx<'_>, record: &SpaceRecord) -> Result<Option<Removal>> {

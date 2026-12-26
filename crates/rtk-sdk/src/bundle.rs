@@ -448,6 +448,7 @@ fn apply_item(
             deliver: Box::new(deliver),
             freshness: freshness.cloned(),
             bundled: true,
+            join: None,
         },
     )? {
         receive::Taken::Applied(reports) => Ok(reports

@@ -201,6 +201,9 @@ pub(crate) fn broker_offer(
         .map(|def| def.capability_id())
         .chain(services)
         .collect();
+    if let Some(def) = rtk_types::capabilities::lookup(rtk_types::capabilities::WAKE_JOIN) {
+        ids.push(def.capability_id());
+    }
     if postgres && let Ok(id) = "store.postgres.fenced".parse() {
         ids.push(id);
     }
@@ -538,7 +541,10 @@ impl Sessions {
             expires,
             batch: AtomicU64::new(0),
             nonces: Mutex::new((BTreeSet::new(), HashSet::new())),
-            outbox: tokio::sync::Mutex::new(Outbox::new(tx.clone())),
+            outbox: tokio::sync::Mutex::new(Outbox::new(
+                tx.clone(),
+                &pending.challenge.statement.selection,
+            )),
             peer_slots: Default::default(),
             questions: tokio::sync::Semaphore::new(crate::identity_admission::QUESTIONS),
             live: tokio::sync::Mutex::new(rx),
@@ -681,12 +687,12 @@ impl Sessions {
             probationary: AtomicBool::new(caller.probationary),
             origin,
             session_key: statement.device_key,
-            selection,
+            selection: selection.clone(),
             expires: certified_until(&presented, &verified, now)
                 .min(now.saturating_add(DurationMs::from_millis(shared.limits.session_ttl_ms))),
             batch: AtomicU64::new(0),
             nonces: Mutex::new((BTreeSet::new(), HashSet::new())),
-            outbox: tokio::sync::Mutex::new(Outbox::new(tx.clone())),
+            outbox: tokio::sync::Mutex::new(Outbox::new(tx.clone(), &selection)),
             peer_slots: Default::default(),
             questions: tokio::sync::Semaphore::new(crate::identity_admission::QUESTIONS),
             live: tokio::sync::Mutex::new(rx),
@@ -1378,6 +1384,7 @@ struct Page {
 
 /// A session's delivery state.
 pub(crate) struct Outbox {
+    joins: bool,
     pub(crate) tx: mpsc::Sender<Live>,
     spaces: BTreeMap<SpaceId, Sub>,
     last_page: Option<SpaceId>,
@@ -1385,13 +1392,21 @@ pub(crate) struct Outbox {
     ready: VecDeque<Ready>,
 }
 
+fn wake_joins(selection: &CapabilitySelection) -> bool {
+    selection
+        .ids
+        .iter()
+        .any(|id| id.as_str() == rtk_types::capabilities::WAKE_JOIN)
+}
+
 impl Outbox {
     fn follows(&self, space: SpaceId) -> bool {
         self.spaces.get(&space).is_some_and(|sub| !sub.removed)
     }
 
-    fn new(tx: mpsc::Sender<Live>) -> Self {
+    fn new(tx: mpsc::Sender<Live>, selection: &CapabilitySelection) -> Self {
         Self {
+            joins: wake_joins(selection),
             tx,
             spaces: BTreeMap::new(),
             last_page: None,
@@ -1481,17 +1496,19 @@ impl Outbox {
                     }
                     return;
                 }
-                if item.seq != after(sub.delivered) {
-                    // A gap: read it from the store, live delivery resumes after.
+                let Some(Ok(frame)) = (item.seq == after(sub.delivered))
+                    .then(|| item.frame_for(sub.recipient, self.joins))
+                else {
+                    // A gap or unusable frame: read it from the store, live delivery resumes after.
                     sub.catch_up = CatchUp::Items {
                         from: after(sub.delivered),
                         noticed: sub.delivered,
                     };
                     return;
-                }
-                if let Some(frame) = item.frame_for(sub.recipient) {
+                };
+                if let Some(frame) = frame {
                     self.ready.push_back(Ready {
-                        frame: frame.clone(),
+                        frame,
                         item: Some((item.space, item.seq, item.burns)),
                     });
                 }
@@ -1620,6 +1637,7 @@ impl Outbox {
             let phase = sub.catch_up;
             let recipient = sub.recipient;
             let burns = sub.burns.count();
+            let joins = self.joins;
             let (mut tx, rx) = oneshot::channel();
             self.reading.push((space, rx));
             let owner = shared.clone();
@@ -1630,7 +1648,7 @@ impl Outbox {
                 tokio::select! {
                     () = tx.closed() => {}
                     () = owner.cancel.cancelled() => {}
-                    result = Self::read_page(&owner, space, phase, from, recipient, burns) => {
+                    result = Self::read_page(&owner, space, phase, from, recipient, burns, joins) => {
                         let _ = tx.send(result);
                         notify.send_replace(());
                     }
@@ -1646,6 +1664,7 @@ impl Outbox {
         from: Seq,
         recipient: Recipient,
         burns: u64,
+        joins: bool,
     ) -> BrokerResult<Page>
     where
         P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -1675,7 +1694,7 @@ impl Outbox {
                     CatchUp::Items { noticed, .. } => !(authority && seq <= noticed),
                     CatchUp::Tail | CatchUp::Live => true,
                 };
-                let class = classify(&record, seq, recipient);
+                let class = classify(&record, seq, recipient).negotiated(joins);
                 (take && class != ViewClass::Skip).then_some((seq, generation, record, class))
             })
             .collect();
@@ -2531,7 +2550,7 @@ where
                 .ids
                 .iter()
                 .any(|id| id.as_str() == rtk_types::capabilities::STORE_E1);
-            cursor_read(shared, &caller, read, selected, held.local_deadline).await
+            cursor_read(shared, &caller, read, selected, wake_joins(&session.selection), held.local_deadline).await
         }
         (caps::SIGNATURE_BINDING, core_ops::SESSION_RESUME) => {
             let resume: SessionResume = frame.open()?;
@@ -4285,6 +4304,7 @@ async fn cursor_read<P, J>(
     read: CursorRead,
     e1_selected: bool,
     deadline: tokio::time::Instant,
+    joins: bool,
 ) -> BrokerResult<Vec<Frame>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -4355,7 +4375,7 @@ where
         size = size.saturating_add(item.ciphertext.len());
         last_read = Some(item.seq);
         let record = LogRecord::decode(&item.ciphertext)?;
-        let class = classify(&record, item.seq, recipient);
+        let class = classify(&record, item.seq, recipient).negotiated(joins);
         if class != ViewClass::Skip {
             if recovery_burns
                 .as_ref()

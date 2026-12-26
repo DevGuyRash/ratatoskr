@@ -7,6 +7,9 @@ use super::CapabilityKind::{Optional, SpaceRequired};
 /// or never does.
 pub const SPACE_TRANSPARENT: &str = "space.transparent";
 
+/// Negotiated delivery of a recipient's signed wake coalescing decision (§11.5).
+pub const WAKE_JOIN: &str = "wake.join";
+
 /// A group locked to a bridge and its recorded parties (§6.11).
 pub const SPACE_BRIDGED_PAIR: &str = "space.bridged-pair";
 
@@ -19,6 +22,13 @@ pub(super) const ENTRIES: &[CapabilityDef] = &[
         id: SPACE_CONTROLS,
         kind: SpaceRequired,
         semantics: "Members agree on the first shared space and device control vocabulary and its application rules, with call controls conditional on call.sframe (§23.4).",
+        bounds: &[],
+        withdrawn: false,
+    },
+    CapabilityDef {
+        id: WAKE_JOIN,
+        kind: Optional,
+        semantics: "A joined delivery carries the broker's signed wake decision for this message and recipient (§11.5).",
         bounds: &[],
         withdrawn: false,
     },

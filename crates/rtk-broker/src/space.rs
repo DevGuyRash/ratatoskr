@@ -2501,7 +2501,7 @@ where
         }
         self.check_dispatch_consent(&mut txn, &caller, &header, now)
             .await?;
-        let (grants, wake, pending_wakes) = self
+        let (grants, joins, wake, pending_wakes) = self
             .grant_wakes(
                 &caller,
                 &header,
@@ -2550,6 +2550,7 @@ where
             accepted_at,
             epoch,
             grants,
+            joins,
             wake,
             post: None,
         });
@@ -3623,17 +3624,19 @@ where
         ceiling: WakeLevel,
     ) -> BrokerResult<(
         BTreeMap<PrincipalId, WakeLevel>,
+        BTreeMap<PrincipalId, WakeLevel>,
         Option<Outcome>,
         Option<PendingWakes>,
     )> {
         let request = WakeRequest::new(header.wake_requested, header.wake_targets.iter().copied())?;
         if request.wake_requested() == WakeLevel::None {
-            return Ok((BTreeMap::new(), None, None));
+            return Ok((BTreeMap::new(), BTreeMap::new(), None, None));
         }
         if caller.probationary && request.wake_targets().len() > 1 {
             // A probationary identity never multicasts (§13.3): waking several principals with
             // one message is refused for all of them, never silently trimmed.
             return Ok((
+                BTreeMap::new(),
                 BTreeMap::new(),
                 Some(Outcome::WakeDenied {
                     reason: Some(rtk_types::WakeReason::NoRight),
@@ -3653,6 +3656,7 @@ where
         let rights = wake_rights(role_rights, caller.probationary);
         let members = self.roster.principals();
         let mut grants = BTreeMap::new();
+        let mut joins = BTreeMap::new();
         // The reduction the sender reads is that of the target granted least.
         let mut outcome: Option<(WakeLevel, Outcome)> = None;
         let mut reduce = |granted: WakeLevel, reduced: Outcome| {
@@ -3718,6 +3722,16 @@ where
                     now,
                 ));
             }
+            if let Some(covering) = grant.coalesced_level {
+                // The covering grant may be higher than this sender or recipient allows.
+                joins.insert(
+                    *target,
+                    covering
+                        .min(rights.authorized_level(grant.requested, *target))
+                        .min(consent_ceiling)
+                        .min(quiet),
+                );
+            }
             if grant.granted != WakeLevel::None {
                 grants.insert(*target, grant.granted);
                 let _ = pending.cycles.record_edge(now, caller.principal, *target);
@@ -3726,7 +3740,7 @@ where
                 reduce(grant.granted, reduced);
             }
         }
-        Ok((grants, outcome.map(|(_, outcome)| outcome), Some(pending)))
+        Ok((grants, joins, outcome.map(|(_, outcome)| outcome), Some(pending)))
     }
 
     /// Write one pointer per recipient queue (§15.1); a recipient at its queue limit gets none
@@ -6687,7 +6701,7 @@ where
     let keys = shared.keys.clone();
     let job_record = record.clone();
     let (seq, generation, burns) = (committed.seq, committed.generation, committed.burns);
-    let frames = run_compute(shared, move || {
+    let (frames, joins) = run_compute(shared, move || {
         let signer = keys.signer();
         let mut frames = BTreeMap::new();
         for class in classes(&job_record) {
@@ -6695,10 +6709,25 @@ where
                 frames.insert(class, frame);
             }
         }
-        Ok(frames)
+        // Share the ciphertext even when every target has a different signed proof.
+        let mut joins = BTreeMap::new();
+        if let LogRecord::Message(m) = &*job_record
+            && !m.joins.is_empty()
+        {
+            let message = rtk_types::MessageRef {
+                space,
+                seq,
+                header_digest: m.header.digest()?,
+            };
+            for (&recipient, &level) in &m.joins {
+                joins.insert(recipient, signer.join(message, recipient, level)?);
+            }
+        }
+        Ok((frames, joins))
     })
     .await?;
     Ok(LiveItem {
+        joins,
         space,
         seq,
         burns,

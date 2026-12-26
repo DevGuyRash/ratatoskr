@@ -152,6 +152,8 @@ struct Inner<P, J> {
     retry_after: StdMutex<Option<DurationMs>>,
     trouble: StdMutex<Option<Outcome>>,
     ungranted_wakes: AtomicU64,
+    joined_wakes: AtomicU64,
+    offers_joins: AtomicBool,
     /// By operation.
     answers: StdMutex<BTreeMap<&'static str, Answer>>,
     /// What the next questions about a quorum wake are answered; met, once this is used up.
@@ -277,6 +279,8 @@ where
                 retry_after: StdMutex::default(),
                 trouble: StdMutex::new(None),
                 ungranted_wakes: AtomicU64::new(0),
+                joined_wakes: AtomicU64::new(0),
+                offers_joins: AtomicBool::new(false),
                 answers: StdMutex::default(),
                 quorum_answers: StdMutex::default(),
                 fence_next: AtomicU64::new(0),
@@ -723,8 +727,14 @@ where
         *self.inner.quorum_answers.lock().unwrap() = answers.into_iter().collect();
     }
 
-    /// Sequence the next `count` messages that ask for a wake without granting one, as a broker
-    /// does for a wake that joins an earlier one (§11.5) and for one it refuses.
+    pub fn offer_joins(&self) {
+        self.inner.offers_joins.store(true, Ordering::SeqCst);
+    }
+
+    pub fn join_wakes(&self, count: u64) {
+        self.inner.joined_wakes.store(count, Ordering::SeqCst);
+    }
+
     pub fn grant_no_wake(&self, count: u64) {
         self.inner.ungranted_wakes.store(count, Ordering::SeqCst);
     }
@@ -1294,7 +1304,13 @@ where
         let offer = CapabilityOffer::local(
             rtk_proto::mandatory().map(|d| d.capability_id()).chain(
                 ["space.direct", "locator", "register", "store.e1"]
-                    .iter()
+                    .into_iter()
+                    .chain(
+                        self.inner
+                            .offers_joins
+                            .load(Ordering::SeqCst)
+                            .then_some(rtk_types::capabilities::WAKE_JOIN),
+                    )
                     .filter_map(|id| id.parse().ok()),
             ),
         )
@@ -2357,6 +2373,12 @@ where
         // As the broker does: no item is dated before the one it follows.
         let now = now.max(log.last_at);
         log.last_at = now;
+        let joined = header.wake_requested != WakeLevel::None
+            && self
+                .inner
+                .joined_wakes
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok();
         let withheld = header.wake_requested != WakeLevel::None
             && self
                 .inner
@@ -2369,7 +2391,7 @@ where
                 seq: acceptance.seq,
                 generation: acceptance.generation,
                 delivered_at: now,
-                wake_granted: if withheld {
+                wake_granted: if withheld || joined {
                     WakeLevel::None
                 } else {
                     header.wake_requested
@@ -2449,7 +2471,27 @@ where
         for (number, handle) in &state.sessions {
             if Some(*number) != session && handle.spaces.contains(&header.space) {
                 let routed = routed(&deliver, handle.principal);
-                let _ = handle.outbound.try_send(Frame::wrap(0, &routed).unwrap());
+                let frame = if joined && header.wake_targets.contains(&handle.principal) {
+                    let join = Signed::sign(
+                        rtk_proto::WakeJoin {
+                            message: annotation.statement.message_ref(),
+                            recipient: handle.principal,
+                            level: header.wake_requested,
+                        },
+                        &self.inner.key,
+                    )
+                    .unwrap();
+                    Frame::wrap(
+                        0,
+                        &rtk_proto::JoinedDelivery {
+                            delivery: routed,
+                            join,
+                        },
+                    )
+                } else {
+                    Frame::wrap(0, &routed)
+                };
+                let _ = handle.outbound.try_send(frame.unwrap());
             }
         }
         let receipt = self.accepted_receipt(&deliver, now);

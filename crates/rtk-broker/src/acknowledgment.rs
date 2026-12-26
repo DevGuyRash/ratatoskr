@@ -74,7 +74,7 @@ pub(crate) fn audience(record: &LogRecord, seq: Seq, roster: &Roster) -> BTreeSe
                             until: None,
                         }
                     ),
-                    ViewClass::Message(_)
+                    ViewClass::Message(_) | ViewClass::Joined(_)
                 )
         })
         .map(|(device, _)| *device)
