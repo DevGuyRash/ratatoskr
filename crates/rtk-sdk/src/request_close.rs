@@ -21,6 +21,7 @@ use crate::store::Tx;
 
 const TIMELINE: &str = "request-timeline";
 const STATEMENT: &str = "request-close-statement";
+const REMAINING: &str = "request-remaining-workers";
 const PARTIES: &str = "request-parties";
 /// The messages that burn with a request, by request and position.
 const DEPENDENT: &str = "request-dependent";
@@ -55,16 +56,22 @@ pub(crate) fn record(
         )?;
         ctx.tx.put(CHANGED, &key, &())?;
     }
+    let policy = crate::space::load(ctx.tx, space)?.policy;
     let author = Author {
         device: statement.sender_device,
         principal: sender,
-        may_claim: crate::space::load(ctx.tx, space)?
-            .policy
-            .holds_at(sender, "claim", at),
+        may_claim: policy.holds_at(sender, "claim", at),
     };
     let parties = ctx.tx.get::<RequestParties>(PARTIES, &key)?;
     if statement.kind == Kind::Request && parties.is_none() {
         ctx.tx.put(PARTIES, &key, &RequestParties::new(author))?;
+        let members = crate::space::shown_roster(ctx, space)?;
+        let pool = rtk_delivery::ClaimCoordinator::pool(
+            &statement.audience,
+            members.into_iter().map(|m| (m.device, m.principal)),
+            |principal| policy.holds_at(principal, "claim", at),
+        );
+        ctx.tx.put(REMAINING, &key, &pool)?;
     }
     let (Some(change), Some(mut parties)) = (statement.claimed_state_change, parties) else {
         return Ok(());
@@ -85,7 +92,38 @@ pub(crate) fn record(
         .get::<RequestTimeline>(TIMELINE, &key)?
         .unwrap_or_default();
     let mut timeline = before;
-    timeline.record(change, annotated.header_digest, at);
+    if change == rtk_proto::StateChange::Decline {
+        // Header evidence survives erasure of the progress body and offline catch-up.
+        // An unsigned refusal before claiming is not a holder releasing a fence.
+        let Some(mut remaining) = ctx
+            .tx
+            .get::<std::collections::BTreeSet<DeviceId>>(REMAINING, &key)?
+        else {
+            return Ok(());
+        };
+        if !remaining.remove(&author.device) {
+            return Ok(());
+        }
+        ctx.tx.put(REMAINING, &key, &remaining)?;
+        if !remaining.is_empty() {
+            let roster = crate::space::shown_roster(ctx, space)?;
+            if roster.is_empty() {
+                return Ok(());
+            }
+            for member in roster {
+                if remaining.contains(&member.device)
+                    && policy.holds_at(member.principal, "claim", at)
+                    && still_eligible(ctx, &member, at)?
+                {
+                    return Ok(());
+                }
+            }
+        }
+        timeline.exhausted(annotated.header_digest, at);
+        crate::request::exhausted(ctx, statement, at)?;
+    } else {
+        timeline.record(change, annotated.header_digest, at);
+    }
     if timeline == before {
         return Ok(());
     }
@@ -96,6 +134,30 @@ pub(crate) fn record(
         &statement_key(space, request, annotated.header_digest),
         &annotated.seq,
     )
+}
+
+/// Judge the pool at the signed decline, even on later catch-up. Missing facts
+/// cannot establish that another worker lost eligibility.
+fn still_eligible(
+    ctx: &Ctx<'_>,
+    member: &rtk_proto::DeviceCertificate,
+    at: Timestamp,
+) -> Result<bool> {
+    let Some(facts) = crate::facts::load(ctx.tx, member.principal)? else {
+        return Ok(true);
+    };
+    let set = crate::receive::verdict(facts.device_set_naming(
+        ctx.tx,
+        at,
+        &ctx.inner.trust,
+        member,
+        None,
+    ))?;
+    Ok(set
+        .as_ref()
+        .ok()
+        .and_then(|set| set.device(member.device))
+        .is_none_or(|device| device.is_active()))
 }
 
 /// Whether the holder of a claim is still an active member device.

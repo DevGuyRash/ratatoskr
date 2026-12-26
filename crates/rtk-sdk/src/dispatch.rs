@@ -459,6 +459,11 @@ pub(crate) fn burn_entry(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<()> 
     crate::activation::clear_unread(ctx.tx, space, seq)?;
     crate::handling::activation_settled_at(ctx.tx, space, seq)?;
     if let Some(mut entry) = ctx.tx.get::<InboxEntry>(kind::INBOX, &key)? {
+        // A progress badge stands for live work only. Keep its signed history,
+        // not an empty placeholder in the coalesced inbox (§6.9).
+        if entry.kind == Kind::Progress {
+            return ctx.tx.delete(kind::INBOX, &key);
+        }
         if !matches!(entry.state, InboxState::Dispatched(_)) {
             entry.state = InboxState::BurnedBeforeDelivery;
         }

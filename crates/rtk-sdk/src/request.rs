@@ -295,6 +295,38 @@ pub(crate) fn apply_claim(
     store(tx, &held)
 }
 
+/// The last eligible holder declined (§6.6). This header can arrive after the broker
+/// erased the progress body, so release the fence here even on header-only catch-up.
+pub(crate) fn exhausted(
+    ctx: &crate::endpoint::Ctx<'_>,
+    header: &PublicHeader,
+    at: Timestamp,
+) -> Result<()> {
+    let (space, request) = (header.space, header.subject_request());
+    let Some(mut held) = load(ctx.tx, space, request)? else {
+        return Ok(());
+    };
+    let mut lifecycle = crate::request_lifecycle::load(ctx, &held)?;
+    if lifecycle.state() != RequestState::Submitted {
+        return Ok(());
+    }
+    lifecycle.apply(
+        LifecycleEvent::OperationalClose {
+            reason: CloseReason::Cancelled,
+            at: at.max(lifecycle.observed_at()),
+        },
+        Ok(()),
+    )?;
+    lifecycle.record_outcome(Outcome::NoWillingExecutor)?;
+    crate::request_lifecycle::store(ctx, space, &lifecycle)?;
+    let key = key(space, request);
+    ctx.tx
+        .put("released-generation", &key, &header.claim_generation)?;
+    ctx.tx.delete("claim-deadline", &key)?;
+    held.claim = None;
+    store(ctx.tx, &held)
+}
+
 /// Step 4 for a result (§6.7, §10.4): it names its request through `parent_request`, closes it
 /// with the `complete` transition at the current claim generation, and comes from the claim's
 /// device; the request must still be open (or closed by this very result, when it is checked

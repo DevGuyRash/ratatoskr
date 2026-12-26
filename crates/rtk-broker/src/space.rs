@@ -2043,7 +2043,7 @@ where
             self.check_request(&mut txn, &caller, &header, &role_rights, now, proven_parent)
                 .await?;
         }
-        let report = if let Some(change) = header.claimed_state_change
+        let exhaustion = if let Some(change) = header.claimed_state_change
             && !closing
         {
             self.apply_claim(&mut txn, &caller, &header, change, now)
@@ -2052,7 +2052,14 @@ where
             None
         };
         if self
-            .track_request(&mut txn, &caller, &header, digest, now)
+            .track_request(
+                &mut txn,
+                &caller,
+                &header,
+                digest,
+                now,
+                exhaustion.is_some(),
+            )
             .await?
         {
             retention_next = Some(now);
@@ -2100,21 +2107,14 @@ where
         }
         if header.kind == Kind::Request {
             // The audience is fixed when sequenced. A later joiner cannot take old work.
-            let eligible: BTreeSet<DeviceId> = self
-                .roster
-                .members
-                .iter()
-                .filter_map(|(device, member)| {
-                    let addressed = match &header.audience {
-                        rtk_proto::Audience::Principals(targets) => {
-                            targets.contains(&member.principal)
-                        }
-                        rtk_proto::Audience::ThreadSubscribers => true,
-                    };
-                    (addressed && self.authorize_claim(member.principal, now).is_ok())
-                        .then_some(*device)
-                })
-                .collect();
+            let eligible = ClaimCoordinator::pool(
+                &header.audience,
+                self.roster
+                    .members
+                    .iter()
+                    .map(|(device, member)| (*device, member.principal)),
+                |principal| self.authorize_claim(principal, now).is_ok(),
+            );
             let reference = MessageRef {
                 space: self.space,
                 seq: acceptance.seq,
@@ -2185,7 +2185,7 @@ where
             }
             return Err(error.into());
         }
-        if let Some((sender, denial)) = report {
+        if let Some((sender, denial)) = exhaustion {
             self.shared.hub.send(sender, &Frame::wrap(0, &denial)?);
         }
         self.retention_next = retention_next;
@@ -2609,6 +2609,7 @@ where
         header: &rtk_proto::PublicHeader,
         digest: HeaderDigest,
         now: Timestamp,
+        exhausted: bool,
     ) -> BrokerResult<bool> {
         let request = header.subject_request();
         let (timeline_key, dependents_key) = (
@@ -2630,6 +2631,7 @@ where
             .get(&requester)
             .is_some_and(|entry| entry.principal == caller.principal);
         let change = header.claimed_state_change.filter(|change| match change {
+            StateChange::Decline => exhausted,
             StateChange::Complete
             | StateChange::Cancel
             | StateChange::DeadLetter
@@ -2645,7 +2647,11 @@ where
             .map(|bytes| decode(&bytes))
             .transpose()?
             .unwrap_or_default();
-        timeline.record(change, digest, now);
+        if change == StateChange::Decline {
+            timeline.exhausted(digest, now);
+        } else {
+            timeline.record(change, digest, now);
+        }
         txn.put(StateTable::Registers, timeline_key, encode(&timeline)?)
             .await?;
         Ok(dependent

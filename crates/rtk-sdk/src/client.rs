@@ -2447,30 +2447,6 @@ async fn take_reports(endpoint: &Endpoint, receipts: Receipts, denials: Vec<Deni
                 {
                     continue;
                 }
-                if denial.outcome == Outcome::NoWillingExecutor
-                    && let Some(message) =
-                        crate::receive::message(ctx.tx, denial.message.space, denial.message.seq)?
-                    && message.reference() == denial.message
-                    && let Some(held) = crate::request::load(
-                        ctx.tx,
-                        denial.message.space,
-                        message.header.statement.request_id,
-                    )?
-                    && held.message() == denial.message
-                {
-                    let mut lifecycle = crate::request_lifecycle::load(ctx, &held)?;
-                    if lifecycle.state() == rtk_delivery::RequestState::Submitted {
-                        lifecycle.apply(
-                            rtk_delivery::LifecycleEvent::OperationalClose {
-                                reason: rtk_delivery::CloseReason::Cancelled,
-                                at: ctx.now.max(lifecycle.observed_at()),
-                            },
-                            Ok(()),
-                        )?;
-                        lifecycle.record_outcome(Outcome::NoWillingExecutor)?;
-                        crate::request_lifecycle::store(ctx, held.space, &lifecycle)?;
-                    }
-                }
                 ctx.tx.put(
                     kind::DENIAL,
                     &crate::store::seq_key(denial.message.space, denial.message.seq),

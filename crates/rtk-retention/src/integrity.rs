@@ -408,10 +408,18 @@ fn verify_authorization(
                         && m.annotation.statement.delivered_at <= closed_at,
                     "transition belongs to another request or future",
                 )?;
-                operational |= matches!(
-                    m.header.statement.claimed_state_change,
-                    Some(StateChange::Complete | StateChange::Cancel | StateChange::DeadLetter)
-                );
+                // The driver's independently derived timeline binds the final decline.
+                // A standalone decline never opens a deletion path.
+                operational |= match m.header.statement.claimed_state_change {
+                    Some(StateChange::Decline) => {
+                        transitions.first() == Some(digest)
+                            && m.annotation.statement.delivered_at == close.operational_closed_at
+                    }
+                    Some(StateChange::Complete | StateChange::Cancel | StateChange::DeadLetter) => {
+                        true
+                    }
+                    _ => false,
+                };
             }
             require(operational, "missing operational close")?;
             if dispute {

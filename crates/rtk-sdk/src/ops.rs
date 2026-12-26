@@ -2073,7 +2073,11 @@ impl Endpoint {
                     outcome = Some(Outcome::DeclinedByExecutor);
                 }
                 if record.requester == ctx.principal()? {
-                    outcome = crate::client::denial(ctx.tx, record.message())?.or(outcome);
+                    // An exhaustion report can arrive ahead of the signed declines.
+                    // Only the ordered history establishes closure and authorizes erasure.
+                    outcome = crate::client::denial(ctx.tx, record.message())?
+                        .filter(|o| *o != Outcome::NoWillingExecutor)
+                        .or(outcome);
                 }
             }
             Ok(Some(RequestSnapshot {
