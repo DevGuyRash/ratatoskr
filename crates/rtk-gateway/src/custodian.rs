@@ -51,6 +51,13 @@ impl CustodianClient {
         }))))
     }
 
+    pub(crate) fn identity(&self) -> Option<custodian::protocol::CustodianIdentity> {
+        match &self.0 {
+            Peer::Remote(remote) if remote.standing().is_some() => Some(remote.identity.clone()),
+            _ => None,
+        }
+    }
+
     /// The class the member inventory may state. A configured machine alone earns nothing.
     pub fn class(&self) -> CustodianClass {
         match &self.0 {
@@ -436,4 +443,13 @@ async fn parent_closed() {
     };
     let mut byte = [0u8; 1];
     let _ = pipe.read(&mut byte).await;
+}
+
+impl rtk_sdk::secret_driver::Gate for CustodianClient {
+    async fn ask(
+        &self,
+        call: custodian::protocol::GateCall,
+    ) -> rtk_sdk::Result<custodian::protocol::GateAnswer> {
+        self.call(&call).await.map_err(|error| error.outcome.into())
+    }
 }

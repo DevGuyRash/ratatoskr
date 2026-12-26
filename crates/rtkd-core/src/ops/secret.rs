@@ -2199,39 +2199,7 @@ pub(crate) fn pass_through_grantees(
         .collect()
 }
 
-/// A creator controller's grant whose separate-device ceremony this endpoint checked against the
-/// creator's identity (§25 D4).
-pub(crate) fn confirmed_grant(
-    grant: &rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>,
-    key: rtk_crypto::VerifyingKey,
-) -> rtk_custodian::protocol::GrantFacts {
-    grant_facts(grant, key, true, rtk_types::ControllerSeparation::Cc1)
-}
-
-/// The identity facts a controller grant earned, taken from what verified it. A grant inside
-/// the digest a separate, active device of this principal signed was decided by a human on a
-/// channel the agent cannot drive, in a completed ceremony (the CC-1 condition, §20.1). Any
-/// other grant has only this host's reported controller class, and rtk-secrets refuses a CC-3
-/// one as `ceremony-required`: a reachable controller key alone is not a separated decision.
-fn grant_facts(
-    grant: &rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>,
-    key: rtk_crypto::VerifyingKey,
-    separated: bool,
-    host: rtk_types::ControllerSeparation,
-) -> rtk_custodian::protocol::GrantFacts {
-    rtk_custodian::protocol::GrantFacts {
-        grant: grant.clone(),
-        key,
-        human: separated,
-        separation: if separated {
-            rtk_types::ControllerSeparation::Cc1
-        } else {
-            host
-        },
-        user_verified: separated,
-        ceremony_completed: separated,
-    }
-}
+use rtk_sdk::secret_driver::grant_facts;
 
 /// Revoke a secret this principal created, from any of its devices. This device stops first: from
 /// then on it performs no use of the handle, and nothing that waits for its activation can be

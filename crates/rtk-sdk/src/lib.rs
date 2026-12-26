@@ -264,6 +264,8 @@ mod transmission;
 pub use summary::{CONTROL as SUMMARY_CONTROL, SummaryContent};
 mod secret_carry;
 mod secret_consent;
+#[cfg(feature = "secret-driver")]
+pub mod secret_driver;
 pub mod secret_gate;
 mod secret_standing;
 mod secret_word;
