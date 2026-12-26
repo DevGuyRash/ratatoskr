@@ -2755,6 +2755,14 @@ where
         txn.put(StateTable::Registers, claim_key(request), encode(&record)?)
             .await?;
         let effect_class = request_record.effect_class.unwrap_or(EffectClass::E1);
+        // Journal appends take this same fence. A strictly later witnessed
+        // position proves the request was already closed. Without an observation
+        // leave it uncertain rather than making closure depend on journal uptime.
+        if closed && effect_class != EffectClass::E1
+            && let Ok(head) = self.shared.journals.evidence.head(Scope::Space(self.space)).await
+        {
+            txn.put(StateTable::Registers, rtk_store::closed_after_id(request), head.position.to_be_bytes().to_vec()).await?;
+        }
         let executor = record.claim.map_or(caller.device, |claim| claim.holder);
         let executor_key = self
             .roster

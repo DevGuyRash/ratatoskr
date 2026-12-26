@@ -37,7 +37,7 @@ use rtk_proto::{AuthorityEvent, EvidenceEvent, JournalEntry, RevocationTarget, S
 use rtk_store::{
     AppendOutcome, ApplyFuture, ApplyTxn, EvidenceGap, JournalApplier, JournalHealth, JournalKind,
     JournalStore, PrimaryStore, Qualification, RestoreDecision, RestoreFailure, SequencerLease,
-    StateTable, StoreError, decide_restore, evidence_gap_id, inspect_journal, mark_evidence_gaps,
+    StateTable, StoreError, decide_restore, evidence_gap_id, inspect_journal, mark_witnessed_gaps,
     replay_journal,
 };
 use rtk_types::{DeviceId, Outcome, PrincipalId, SpaceId, Timestamp};
@@ -1035,24 +1035,6 @@ where
         for kind in [JournalKind::Authority, JournalKind::Evidence] {
             let journal = self.journal(kind);
             let heads = witnessed.map(|w| w.verified(kind, now)).unwrap_or_default();
-            if kind == JournalKind::Evidence && let Some(bundle) = witnessed {
-                for anchor in &bundle.evidence {
-                    let head = anchor.journal_head;
-                    if bundle.policy.k == 0 || heads.get(&head.scope) != Some(&Some(head)) {
-                        continue;
-                    }
-                    // The verified quorum is a subset of these signatures. Taking the
-                    // earliest whole second can only widen the interval, even if the
-                    // note carries extra untrusted signatures. Never round up.
-                    for signature in anchor.checkpoint.signatures() {
-                        if let Ok(sig) = rtk_kt::Cosignature::from_note_signature(signature) {
-                            let at = Timestamp::from_millis(sig.timestamp.saturating_mul(1000));
-                            let start = boundaries.entry(head.scope).or_insert(at);
-                            *start = (*start).min(at);
-                        }
-                    }
-                }
-            }
             // A restored independent journal needs independently retained completeness
             // evidence. An explicitly supplied but incomplete anchor bundle cannot silently
             // downgrade to the local-only exception of §5.1.
@@ -1104,6 +1086,9 @@ where
                     failures.push((kind, scope, failure.clone()));
                 }
                 if kind == JournalKind::Evidence {
+                    if let Some(position) = health.verified_witness() {
+                        boundaries.insert(scope, position);
+                    }
                     evidence.insert(scope, health.complete());
                 }
                 healths.push((kind, health));
@@ -1254,7 +1239,7 @@ where
     async fn mark_gaps(
         &self,
         inspected: Option<&std::collections::BTreeMap<Scope, bool>>,
-        boundaries: &std::collections::BTreeMap<Scope, Timestamp>,
+        boundaries: &std::collections::BTreeMap<Scope, u64>,
     ) -> BrokerResult<Vec<(SpaceId, EvidenceGap)>> {
         let claims = self.primary.claims_since(Timestamp::UNIX_EPOCH).await?;
         let spaces: BTreeSet<_> = claims.into_iter().map(|(space, _)| space).collect();
@@ -1273,8 +1258,7 @@ where
             if complete {
                 continue;
             }
-            let since = boundaries.get(&scope).copied().unwrap_or(Timestamp::UNIX_EPOCH);
-            let marked = mark_evidence_gaps(&self.primary, space, since).await?;
+            let marked = mark_witnessed_gaps(&self.primary, space, boundaries.get(&scope).copied()).await?;
             gaps.extend(marked.into_iter().map(|gap| (space, gap)));
         }
         Ok(gaps)
