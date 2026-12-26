@@ -662,7 +662,14 @@ fn keep_in_force(ctx: &Ctx<'_>, principal: PrincipalId, changed: bool) -> Result
         return Ok(());
     }
     // A journal that cannot be evaluated now leaves the set it last put in force.
-    let Ok(state) = crate::receive::verdict(state_of(ctx, principal))? else {
+    // Controller sets and external role bindings come from the same
+    // journal. A member checking an external signature needs both.
+    let evaluated = if principal == ctx.principal()? {
+        state_of(ctx, principal)
+    } else {
+        settle_peer(ctx, principal)
+    };
+    let Ok(state) = crate::receive::verdict(evaluated)? else {
         return Ok(());
     };
     let Some(set) = state.controller_set else {

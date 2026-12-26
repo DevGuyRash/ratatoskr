@@ -500,6 +500,32 @@ async fn a_view_once_message_held_by_two_devices_of_a_principal_fails_closed() {
 }
 
 #[tokio::test]
+async fn humans_can_choose_their_own_notice_destination_without_an_operator_list() {
+    let pki = common::system_pki();
+    let member = Member::enroll_undecided(
+        &pki,
+        8752,
+        PrincipalKind::Human,
+        pki.feeds(1),
+        rtk_types::KeyCustody::PrincipalHeld,
+        false,
+    )
+    .await;
+    let space = member
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    for platform in ["email", "slack"] {
+        member
+            .endpoint
+            .check_notify_registration(space, platform.into())
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn a_space_can_forbid_notify_even_when_the_recipient_allows_its_posture() {
     use rtk_types::HasOutcome;
     let pki = common::system_pki();
