@@ -411,6 +411,7 @@ async fn accept(
         held_before: false,
     };
     let mut received = Received {
+        disclosure: Default::default(),
         gift,
         message,
         accepted: false,

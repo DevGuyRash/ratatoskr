@@ -276,11 +276,11 @@ impl Reveals<'_> {
         controller: &SigningKey,
         evidence: Option<KeyEvidence>,
     ) -> RevealCall {
-        let recipient = self.creator.principal;
+        let recipient = self.policy.recipients[0].principal;
         let grant = Signed::sign(
             ControllerGrant {
                 kind: ControllerGrantKind::Reveal,
-                creator: recipient,
+                creator: self.creator.principal,
                 handle: self.policy.handle,
                 generation: self.policy.generation,
                 recipient,
@@ -824,4 +824,73 @@ async fn import_to_another_principal_requires_its_devices_signed_consent() {
     }
     let payload = sealed(activate(Some(Signed::sign(consent, &desk.key).unwrap())).await);
     assert_eq!(payload.envelopes[0].device, desk.id);
+}
+
+#[tokio::test]
+async fn a_recipients_reveal_is_sealed_to_their_phone_and_recorded_for_the_giver() {
+    let env = Env::new();
+    let now = env.now();
+    let custodian = env.open().await;
+    let giver = Creator::new(1);
+    let recipient = Creator::new(AGENT);
+    let me = recipient.principal;
+    let own = custodian.identity().custodian_key;
+    let mut policy = own_policy(&giver, own, now);
+    policy.recipients[0].principal = me;
+    let value = token();
+    let payload = import_payload(&custodian, &giver, &policy, &value, now).await;
+    let laptop = Device::new(AGENT, Some(own));
+    let phone = Device::new(3, None);
+    let controller = key(KeyClass::Controller);
+    let shown = X25519Secret::generate(&mut OsRng);
+    let mut org = Org::new();
+    org.publish(me, &[&laptop, &phone], &controller, now);
+    custodian.pin_keys(org.pins());
+    let evidence = org.names(me, &phone, &[&controller, &org.second], now);
+    let mut call = Reveals {
+        creator: &giver,
+        policy: &policy,
+        payload: &payload,
+        to: shown.public_key(),
+        now,
+    }
+    .on(phone.id, &phone.key, &controller, Some(evidence));
+    call.accept.recipient_root = Some(recipient.root);
+    call.token = rtk_secrets::policy::PolicyCredential::mint_received(
+        policy.clone(),
+        me,
+        &recipient.issuer,
+        call.holder,
+        now,
+        policy
+            .expires
+            .min(now.saturating_add(DurationMs::from_mins(30))),
+        &mut OsRng,
+    )
+    .unwrap()
+    .token()
+    .to_bytes();
+    assert_eq!(
+        refused(&custodian, call.clone()).await,
+        Outcome::CeremonyRequired
+    );
+    let mut second = call.grants[0].clone();
+    second.key = org.second.verifying_key();
+    second.grant = Signed::sign(second.grant.statement, &org.second).unwrap();
+    call.grants.push(second);
+    let grants: Vec<_> = call.grants.iter().map(|g| g.grant.clone()).collect();
+    let mut confirmation = call.confirmation.statement;
+    confirmation.rendered =
+        rtk_custodian::reveal::reveal_digest(&policy, me, phone.id, &shown.public_key(), &grants);
+    call.confirmation = Signed::sign(confirmation, &phone.key).unwrap();
+    let (sealed, ledger) = custodian.reveal(call).await.unwrap();
+    assert_eq!(ledger.statement.readers, [me, giver.principal].into());
+    let opened = rtk_crypto::hpke_open(
+        &shown,
+        rtk_custodian::reveal::REVEAL_INFO,
+        &rtk_custodian::reveal::reveal_aad(&policy, me, phone.id),
+        &sealed.envelope,
+    )
+    .unwrap();
+    assert_eq!(opened.as_slice(), value.as_slice());
 }

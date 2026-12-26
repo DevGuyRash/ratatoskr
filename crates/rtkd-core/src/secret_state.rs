@@ -52,18 +52,7 @@ pub(crate) struct Record {
     pub activation: Option<Signed<CeremonyConfirmation>>,
     pub grants: Vec<GrantFacts>,
     #[serde(default)]
-    pub reveal: Option<Proposal>,
-    /// The value sealed to the confirming device's key once `reveal` was confirmed.
-    #[serde(default)]
-    pub revealed: Option<SecretEnvelope>,
-    /// The reveal's use-ledger record while its publication to the space is outstanding. Saved
-    /// with `revealed`, so a crash between the two leaves an obligation to resume, not a reveal
-    /// missing from the space's use ledger (§7.11 step 8).
-    #[serde(default)]
-    pub pending_ledger: Option<Signed<rtk_custodian::UseLedgerEntry>>,
-    /// Where the reveal's use-ledger record was sequenced in the space.
-    #[serde(default)]
-    pub revealed_at: Option<rtk_types::Seq>,
+    pub disclosure: Disclosure,
     /// Statement keys of the other recipients' custodians, which sign a sequenced budget's
     /// reservations beside this one's.
     #[serde(default)]
@@ -128,6 +117,24 @@ impl Record {
     }
 }
 
+/// Durable state of one reveal ceremony, for a creator or a recipient (§7.11).
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(crate) struct Disclosure {
+    #[serde(default)]
+    pub reveal: Option<Proposal>,
+    /// The value sealed to the confirming device's key once `reveal` was confirmed.
+    #[serde(default)]
+    pub revealed: Option<SecretEnvelope>,
+    /// The reveal's use-ledger record while its publication to the space is outstanding. Saved
+    /// with `revealed`, so a crash between the two leaves an obligation to resume, not a reveal
+    /// missing from the space's use ledger (§7.11 step 8).
+    #[serde(default)]
+    pub pending_ledger: Option<Signed<rtk_custodian::UseLedgerEntry>>,
+    /// Where the reveal's use-ledger record was sequenced in the space.
+    #[serde(default)]
+    pub revealed_at: Option<rtk_types::Seq>,
+}
+
 /// A custodian and the key it signs its statements with, from KT.
 pub(crate) type Signer = (rtk_crypto::X25519Public, rtk_crypto::VerifyingKey);
 
@@ -136,6 +143,8 @@ pub(crate) type Signer = (rtk_crypto::X25519Public, rtk_crypto::VerifyingKey);
 pub(crate) struct Received {
     /// The gift, by its creator's statement and the policy: what its standing is asked with.
     pub gift: rtk_sdk::SecretGift,
+    #[serde(default)]
+    pub disclosure: Disclosure,
     pub message: rtk_types::MessageRef,
     /// The custodian has it. Before that only the issuer is kept, which the custodian may have
     /// pinned already.
@@ -551,16 +560,6 @@ fn token_expiry(policy: &UsePolicy, now: Timestamp) -> Timestamp {
         .expires
         .min(now.saturating_add(rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME))
 }
-/// The fresh token one use, or one reveal, of an unexpired policy presents.
-pub(crate) fn credential(
-    keys: &FileKeyStore,
-    record: &Record,
-    holder: [u8; 32],
-    now: Timestamp,
-) -> Result<Vec<u8>> {
-    token(&record.policy, &issuer(keys, record)?, holder, now)
-}
-
 /// Refuse a use whose form is not `bound` where `who` is a bridge: a bridge uses its credentials
 /// "through the custodian's bound adapters" (§17.5, "Processes on an endpoint host"), and no
 /// confirmation of another use changes that. The form decides and not the class, since a bound use
@@ -584,6 +583,7 @@ pub(crate) fn require_bound(who: &crate::endpoint::EnrollAs, bound: bool) -> Res
 pub(crate) struct Usable {
     pub space: rtk_types::SpaceId,
     pub gift: rtk_sdk::SecretGift,
+    pub disclosure: Disclosure,
     pub policy: UsePolicy,
     /// The `secret` message sealed to this device's custodian; none before its activation.
     pub payload: Option<SecretPayload>,
@@ -612,6 +612,7 @@ impl Usable {
             return Ok(Self {
                 space: received.gift.space,
                 gift: received.gift,
+                disclosure: received.disclosure,
                 sources: vec![(received.gift.creator, Some(received.gift.device))],
                 policy: received.policy,
                 payload: Some(payload),
@@ -638,6 +639,7 @@ impl Usable {
         Ok(Self {
             space: record.space,
             gift: record.gift()?,
+            disclosure: record.disclosure,
             facts: AcceptFacts {
                 creator_root: record.creator.root,
                 space: record.space,
@@ -656,6 +658,23 @@ impl Usable {
             sources: Vec::new(),
             issuer: record.issuer,
         })
+    }
+
+    /// Called under the handle lock. Keep the sealed result and publication
+    /// obligation together in the record that granted this principal its use.
+    pub(crate) fn save_disclosure(&self, state: &Path) -> Result<()> {
+        let handle = self.policy.handle;
+        if self.facts.recipient_root.is_some() {
+            let mut received = load_received(state, handle)?.ok_or_else(over)?;
+            received.disclosure = self.disclosure.clone();
+            received.facts.held_before |= self.disclosure.revealed.is_some();
+            save_received(state, &received)
+        } else {
+            let mut record = load(state, handle)?;
+            record.disclosure = self.disclosure.clone();
+            record.held |= self.disclosure.revealed.is_some();
+            save(state, &record)
+        }
     }
 
     /// The token one use or relay presents to the custodian: minted under the policy's own
