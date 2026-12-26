@@ -1409,14 +1409,34 @@ impl Endpoint {
     /// admission to the introduction that made it. What a call would have done after its commit is
     /// not done here. What is left after [`FINISHING`] waits for the next time.
     pub async fn finish_native_changes(&self, client: &crate::BrokerClient) -> Result<()> {
+        self.finish_pending(client, None).await
+    }
+
+    /// Limit the daemon's concurrent retries, rotating only among actual pending
+    /// commits. Each settlement lets departure processing recheck the space.
+    pub(crate) async fn finish_pending(
+        &self,
+        client: &crate::BrokerClient,
+        news: Option<&tokio::sync::watch::Sender<()>>,
+    ) -> Result<()> {
+        let limited = news.is_some();
         let left = self
-            .run(|ctx| {
+            .run(move |ctx| {
                 let mut left = Vec::new();
                 for record in space::all(ctx.tx)? {
                     if let Some(id) = pending_native(ctx.tx, record.space)?
                         && !crate::contact::admits_with(ctx, record.space, id)?
                     {
                         left.push((record.space, id));
+                    }
+                }
+                if limited && left.len() > 8 {
+                    const LAST: &[u8] = b"native-retry-last";
+                    let after = ctx.tx.get::<SpaceId>(crate::store::kind::SINGLETON, LAST)?;
+                    left.sort_by_key(|(space, _)| (Some(*space) <= after, *space));
+                    left.truncate(8);
+                    if let Some((space, _)) = left.last() {
+                        ctx.tx.put(crate::store::kind::SINGLETON, LAST, space)?;
                     }
                 }
                 Ok(left)
@@ -1433,6 +1453,9 @@ impl Endpoint {
                 Err(error) => {
                     tracing::warn!(target: "rtk_service", %space, outcome = %rtk_types::HasOutcome::outcome(&error), "a change of a space that was cut off was refused or is not finished");
                 }
+            }
+            if let Some(news) = news {
+                news.send_replace(());
             }
         });
         let _ = tokio::time::timeout(FINISHING, futures::future::join_all(finished)).await;
