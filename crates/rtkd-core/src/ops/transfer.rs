@@ -53,10 +53,7 @@ async fn load_meta(context: &DispatchContext, id: TransferId) -> Result<Option<T
                 .saturating_add(rtk_types::DurationMs::from_days(1))
                 <= created_at()
             {
-                let (data, _) = paths(context, id)?;
-                if let Some(directory) = data.parent() {
-                    tokio::fs::remove_dir_all(directory).await?;
-                }
+                // A preview may read this metadata. Leave reclamation to sweep().
                 return Ok(None);
             }
             Ok(Some(value))

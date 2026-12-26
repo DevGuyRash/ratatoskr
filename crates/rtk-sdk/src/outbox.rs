@@ -637,7 +637,7 @@ fn carries_content(payload: &Payload) -> Result<bool> {
 }
 
 // Recheck at release too. A withdrawal can arrive while a message is queued.
-fn check_mechanisms(
+pub(crate) fn check_mechanisms(
     ctx: &mut Ctx<'_>,
     record: &space::SpaceRecord,
     payload: &Payload,

@@ -122,14 +122,28 @@ async fn preflight(
     input: rtk_api::dto::PreflightRequest,
     context: &DispatchContext,
 ) -> Result<Value> {
+    let mut others = Vec::new();
+    if let rtk_api::dto::PreflightAction::Notify(notify) = &input.action {
+        if super::notify::notify_platform(notify.platform).is_none() {
+            return crate::api::reported(
+                operation,
+                Outcome::CapabilityAbsent,
+                None,
+                Some("notify platform milestone absent (PRD §25 E3)"),
+            );
+        }
+        super::notify::validate_destinations(notify)?;
+        others.extend(notify.destinations.iter().skip(1).map(|d| d.space));
+    }
     if !input.cached_only
         && let Some(space) = preflight_space(&input.action)
     {
         let runtime = context.endpoint()?;
         match runtime.sequencer().await {
             Ok(client) => match client
-                .preview_current(
+                .preview_current_spaces(
                     space,
+                    &others,
                     std::time::Duration::from_secs(10),
                     evaluate_preflight(operation, input.clone(), context),
                 )
@@ -157,9 +171,8 @@ async fn evaluate_preflight(
     input: rtk_api::dto::PreflightRequest,
     context: &DispatchContext,
 ) -> Result<Value> {
-    let endpoint = context.endpoint()?;
     if matches!(input.action, rtk_api::dto::PreflightAction::Send(_)) {
-        preflight_endpoint(operation, input, endpoint.endpoint()).await
+        preflight_endpoint(operation, input, context).await
     } else {
         preflight_other(operation, input, context).await
     }
@@ -169,7 +182,7 @@ async fn evaluate_preflight(
 async fn preflight_endpoint(
     operation: OperationId,
     input: rtk_api::dto::PreflightRequest,
-    endpoint: &rtk_sdk::Endpoint,
+    context: &DispatchContext,
 ) -> Result<Value> {
     if operation != OperationId::Preflight {
         return Err(Error::malformed("preflight operation"));
@@ -178,33 +191,38 @@ async fn preflight_endpoint(
     let rtk_api::dto::PreflightAction::Send(send) = input.action else {
         return unavailable(operation, "preflight action mismatch");
     };
-    let (preview, evaluated) = endpoint
-        .preview_message(
-            rtk_sdk::SendPreviewInput {
-                attachment_deadlines: send
-                    .attachments
-                    .iter()
-                    .filter_map(|a| a.expires_at)
-                    .collect(),
-                space: send.space,
-                thread: send.thread,
-                wake: send.wake,
-                wake_targets: send.wake_targets.into_iter().collect(),
-                burn: send.burn.map(|burn| rtk_proto::HeaderBurnClass {
-                    triggers: rtk_types::BurnClass::new(burn.triggers),
-                    hide_until_floor: burn.hide_until_floor,
-                }),
-                reply_to: send.reply_to,
-                quote: send.quote.map(super::message::quote).transpose()?,
-            },
-            send.text,
-            super::message::mentions(send.mentions, send.role_mentions),
-            send.automatic,
-            send.retention,
+    let runtime = context.endpoint()?;
+    let draft = super::message::draft(context, &runtime, send, true).await?;
+    let copying = !draft.copies.is_empty();
+    let Some((preview, evaluated)) = runtime
+        .endpoint()
+        .preview_submission(
+            draft.compose,
+            draft.copies,
+            super::message::MAX_ATTACHMENT_BYTES,
+            draft.deadlines,
+            draft.idempotency_key,
+            draft.intent,
         )
         .await
-        .map_err(domain)?;
+        .map_err(domain)?
+    else {
+        return crate::api::reported(
+            operation,
+            Outcome::Unknown,
+            None,
+            Some("this retry reuses an existing submission whose final delivery is unknown"),
+        );
+    };
     let mut result = evaluated_preflight(&evaluated.report)?;
+    if draft.has_attachments {
+        result.unknown.push("attachment transfer".into());
+    }
+    if copying {
+        result
+            .unknown
+            .push("stored attachment remote view authorization".into());
+    }
     result.ceremony_required |= preview.ceremony_required;
     result.burn_conflicts = preview.burn_conflicts;
     result.destinations.extend(preview.destinations);
@@ -1946,23 +1964,6 @@ async fn preflight_other(
             )
         }
         PreflightAction::Notify(notify) => {
-            if !super::notify::notify_milestone_present(notify.platform) {
-                return crate::api::reported(
-                    operation,
-                    Outcome::CapabilityAbsent,
-                    None,
-                    Some("notify platform milestone absent (PRD §25 E3)"),
-                );
-            }
-            for destination in &notify.destinations {
-                endpoint
-                    .check_notify_registration(
-                        destination.space,
-                        format!("{:?}", notify.platform).to_lowercase(),
-                    )
-                    .await
-                    .map_err(domain)?;
-            }
             registration = Some(RegistrationPrediction { level: None, kind: Some(RegistrationKind::Notify), mode: Some(RegistrationMode::Notify(notify.cadence.clone())), readers: vec![me],
                 disclosure: "recipient-owned fixed schema activity notices; mention and reply opt-ins derive events from sealed content".into(), withheld_authors: vec![], forbidding_rule: None });
             (
@@ -2251,12 +2252,35 @@ async fn preflight_other(
     } else {
         (kind, None)
     };
-    let evaluated = endpoint
-        .preview_operation(space, action, kind, capability, request_facts)
-        .await
-        .map_err(domain)?;
+    let evaluated = if let PreflightAction::Notify(notify) = &input.action {
+        let platform = super::notify::notify_platform(notify.platform).ok_or_else(|| {
+            Error::refused(Outcome::CapabilityAbsent, "notify platform milestone")
+        })?;
+        endpoint
+            .preview_notify(
+                notify.destinations.iter().map(|d| d.space).collect(),
+                platform.into(),
+                action,
+                kind,
+            )
+            .await
+    } else {
+        endpoint
+            .preview_operation(space, action, kind, capability, request_facts)
+            .await
+    }
+    .map_err(domain)?;
     let report = evaluated.report;
     let mut result = evaluated_preflight(&report)?;
+    if result.cached_only
+        && let PreflightAction::Notify(notify) = &input.action
+    {
+        for destination in &notify.destinations {
+            result
+                .unknown
+                .push(format!("notify policy refresh for {:?}", destination.space));
+        }
+    }
     result.andons = super::governance::andon_views(evaluated.andons);
     if let PreflightAction::Request(request) = &input.action {
         if request.capability_ref.is_none() {

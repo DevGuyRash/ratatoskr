@@ -288,7 +288,10 @@ pub use andon::{Andon, AndonScope};
 pub use archive::{
     ArchiveConsent, ArchiveId, ArchivePackage, ArchivePlan, ArchiveSystem, ArchivedCiphertext,
 };
-pub use attachment::{AttachmentInfo, BlobTransport, PreparedAttachment};
+pub use attachment::{
+    AttachmentInfo, BlobTransport, PreparedAttachment,
+    validate_metadata as validate_attachment_metadata,
+};
 pub use authority::{
     AuthorityAction, AuthorityRules, AuthoritySnapshot, AuthorityView, ExportGrant,
 };

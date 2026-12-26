@@ -703,38 +703,54 @@ impl BrokerClient {
         timeout: Duration,
         reads: F,
     ) -> Result<F::Output> {
-        let head = self.preview_head(space, timeout).await?;
+        self.preview_current_spaces(space, &[], timeout, reads)
+            .await
+    }
+
+    /// Wait for every destination under a single time budget. Cursors advance
+    /// monotonically. Only after all catch up may the evaluation claim a refresh.
+    pub async fn preview_current_spaces<F: std::future::Future>(
+        &self,
+        primary: SpaceId,
+        others: &[SpaceId],
+        timeout: Duration,
+        reads: F,
+    ) -> Result<F::Output> {
+        let head = tokio::time::timeout(timeout, async {
+            for &space in others {
+                self.preview_head(space, timeout).await?;
+            }
+            self.preview_head(primary, timeout).await
+        })
+        .await
+        .map_err(|_| SdkError::Outcome(Outcome::TimedOut))??;
         Ok(Endpoint::preview_at(head, reads).await)
     }
 
     async fn preview_head(&self, space: SpaceId, timeout: Duration) -> Result<CursorEnd> {
         Endpoint::preview_reads(async {
-            tokio::time::timeout(timeout, async {
-                let mut changes = self.endpoint.changes();
-                let after = self.endpoint.space_position(space).await?.cursor;
-                let end: CursorEnd = self
-                    .request(
-                        &CursorRead {
-                            space,
-                            after,
-                            max: 0,
-                        },
-                        timeout,
-                    )
-                    .await?;
-                if end.space != space || end.through < after {
-                    return Err(Outcome::PolicyInputStale.into());
-                }
-                while self.endpoint.space_position(space).await?.cursor < end.through {
-                    changes
-                        .changed()
-                        .await
-                        .map_err(|_| SdkError::Outcome(Outcome::TargetUnavailable))?;
-                }
-                Ok(end)
-            })
-            .await
-            .unwrap_or(Err(SdkError::Outcome(Outcome::TimedOut)))
+            let mut changes = self.endpoint.changes();
+            let after = self.endpoint.space_position(space).await?.cursor;
+            let end: CursorEnd = self
+                .request(
+                    &CursorRead {
+                        space,
+                        after,
+                        max: 0,
+                    },
+                    timeout,
+                )
+                .await?;
+            if end.space != space || end.through < after {
+                return Err(Outcome::PolicyInputStale.into());
+            }
+            while self.endpoint.space_position(space).await?.cursor < end.through {
+                changes
+                    .changed()
+                    .await
+                    .map_err(|_| SdkError::Outcome(Outcome::TargetUnavailable))?;
+            }
+            Ok(end)
         })
         .await
     }

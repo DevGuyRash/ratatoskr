@@ -77,7 +77,47 @@ async fn production_blob_transport_seals_uploads_and_the_router_reads_authentica
             ..
         }
     ));
+    let mut copy = send(
+        space,
+        93,
+        "copy",
+        vec![AttachmentInput {
+            expires_at: None,
+            name: "copy.bin".into(),
+            media_type: "application/octet-stream".into(),
+            source: AttachmentSource::Stored { message, index: 0 },
+        }],
+    );
+    let preview = |send: &MessageSendRequest| PreflightRequest {
+        action: PreflightAction::Send(send.clone()),
+        cached_only: true,
+    };
+    copy.attachments[0].name.push('\n');
+    assert!(matches!(
+        api.call::<ops::Preflight>(&preview(&copy)).await.reply,
+        Reply::Reported {
+            outcome: rtk_types::Outcome::Malformed,
+            ..
+        }
+    ));
+    copy.attachments[0].name.pop();
+    copy.attachments.resize(65, copy.attachments[0].clone());
+    assert!(matches!(
+        api.call::<ops::Preflight>(&preview(&copy)).await.reply,
+        Reply::Reported {
+            outcome: rtk_types::Outcome::Malformed,
+            ..
+        }
+    ));
+    copy.attachments.truncate(1);
     runtime.endpoint().burn_local(message).await.unwrap();
+    assert!(matches!(
+        api.call::<ops::Preflight>(&preview(&copy)).await.reply,
+        Reply::Reported {
+            outcome: rtk_types::Outcome::TargetBurned,
+            ..
+        }
+    ));
     assert!(matches!(
         api.call::<ops::AttachmentRead>(&AttachmentReadRequest {
             message,
