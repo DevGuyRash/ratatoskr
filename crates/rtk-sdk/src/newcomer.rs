@@ -595,6 +595,12 @@ pub(crate) fn handoff(
         welcome.commit.statement.delivered_at,
         room,
     )?;
+    #[cfg(feature = "test-support")]
+    if let Some(lie) = ctx.tx.get::<FalseState>(FALSIFIED, space.as_bytes())?
+        && lie.without_gaps
+    {
+        (handoff.missed, handoff.hole) = (missed::Missed::default(), None);
+    }
     let signed = Signed::sign(handoff, ctx.inner.keys().signing())?;
     // The key is used once: it is bound to this epoch, commit and newcomer.
     let (key, aad) = handoff_key(ctx, space, commit, newcomer)?;
@@ -1136,6 +1142,8 @@ pub struct FalseState {
     pub roles: BTreeMap<String, Signed<crate::RoleEdit>>,
     /// Whether the stops in force are left out.
     pub without_stops: bool,
+    /// Whether it does not say what it went on without.
+    pub without_gaps: bool,
     /// A speaking policy put in place of the held one.
     #[cfg(feature = "calls")]
     pub speaking: Option<crate::calls::SpeakingPolicy>,

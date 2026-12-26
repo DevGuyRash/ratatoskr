@@ -3394,7 +3394,8 @@ async fn a_control_that_opens_for_nobody_stops_no_vouching() {
         t.confirmed(member).await;
         assert_eq!(t.state(member).await, SpaceState::Active);
     }
-    clock.advance(DurationMs::from_mins(60));
+    // What nobody can hand over is not asked for without end.
+    clock.advance(DurationMs::from_days(8));
     for (member, _) in clients {
         let again = member.endpoint.request_state_confirmations().await;
         assert!(again.unwrap().is_empty());
@@ -4486,13 +4487,21 @@ impl Team {
     /// `member` is behind and wants to be let in again by `by`. Meanwhile it goes on, with its agents
     /// held.
     async fn asks_to_return(&self, member: &Member, by: &Member) {
+        self.may_return(member, by).await;
+        assert!(self.held(member).await);
+    }
+    /// The same without a word about its agents.
+    async fn may_return(&self, member: &Member, by: &Member) {
         eventually(&member.endpoint, || async {
             let asked = member.endpoint.rejoin_request(self.space, by.principal);
             asked.await.is_ok()
         })
         .await;
         assert_eq!(self.state(member).await, SpaceState::Active);
-        assert!(self.held(member).await);
+    }
+    /// The state `member` holds now, as it would state it, whatever it lacks.
+    async fn digest(&self, member: &Member) -> Vec<u8> {
+        member.endpoint.false_anchor(self.space).await.unwrap()
     }
     async fn held(&self, member: &Member) -> bool {
         let info = member.endpoint.space_info(self.space).await.unwrap();
@@ -5204,4 +5213,588 @@ async fn a_stop_that_whoever_let_it_in_left_out_still_holds_an_agents_links() {
     t.released(&agent).await;
     assert_eq!(prepare().await, Ok(()));
     t.close(vec![c]).await;
+}
+
+/// `member` changes the space's state and takes nothing from anybody by it. Returns where that was
+/// sequenced.
+async fn harmless(t: &Team, member: &Member) -> Seq {
+    common::confirm_growth(member, t.space).await;
+    let from = t.info_cursor(member).await;
+    let (op, valid) = ("send".to_owned(), DurationMs::from_mins(30));
+    let capability = member.endpoint.request_capability(t.space, op, valid);
+    capability.await.unwrap();
+    eventually(&member.endpoint, || async {
+        t.info_cursor(member).await > from
+    })
+    .await;
+    t.info_cursor(member).await
+}
+
+/// Everybody is honest. The host kept from Alice the control with which Bob certified his issuing key,
+/// which takes nothing from anybody. She asks for it all the same, because its header does not say that
+/// it belongs to the state. Whoever she lets in after that holds what Bob does. Where a commit came
+/// first, she is let in again for it: only once a copy showed that it matters, and with her agents
+/// going on all the while.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_harmless_gap_of_the_state_is_closed_and_stops_no_newcomer() {
+    for (seed, overtaken) in [(11_001, false), (11_011, true)] {
+        let clock = clock_at(-3 * 60 * 60 * 1000);
+        let mut t = team_on(Pki::new(clock.clone()), seed).await;
+        let hire = write("hire", 0, &["invite"], &[t.bob.principal]);
+        t.role(RoleMutation::Create, hire, &[&t.alice, &t.bob])
+            .await;
+        let (erin, e) = person(&t, seed + 2, &[&t.alice, &t.bob]).await;
+        t.admit(&erin).await;
+        t.confirmed(&erin).await;
+        t.caught_up(&[&t.alice, &t.bob, &erin]).await;
+        let spare = t.alice_away(seed + 6).await;
+        let missing = harmless(&t, &t.bob).await;
+        deliver_altered(&t, &t.alice, &[missing], withhold).await;
+        t.alice_back(spare).await;
+        if overtaken {
+            let removal = t.alice.endpoint.remove_device(t.space, erin.device).await;
+            t.a.wait_accepted(removal.unwrap(), WAIT).await.unwrap();
+            t.caught_up(&[&t.alice, &t.bob]).await;
+            let early = t.alice.endpoint.rejoin_request(t.space, t.bob.principal);
+            early.await.map(drop).unwrap_err();
+        }
+        t.ask(&[(&t.alice, &t.a)]).await;
+        if overtaken {
+            t.may_return(&t.alice, &t.bob).await;
+            assert!(!t.held(&t.alice).await);
+            let b = t.b.as_ref().unwrap();
+            let welcome = returning(&t, &t.alice, (&t.bob, b)).await;
+            t.alice.endpoint.accept_welcome(welcome).await.unwrap();
+            assert!(!t.held(&t.alice).await);
+        }
+        t.confirmed(&t.alice).await;
+        eventually(&t.alice.endpoint, || async {
+            t.digest(&t.alice).await == t.digest(&t.bob).await
+        })
+        .await;
+        let (carol, c) = carol_of(&t, seed + 3).await;
+        t.admit(&carol).await;
+        t.confirmed(&carol).await;
+        assert!(!t.held(&carol).await);
+        t.caught_up(&[&t.alice, &t.bob, &carol]).await;
+        for member in [&t.alice, &t.bob, &carol] {
+            assert_eq!(t.state(member).await, SpaceState::Active);
+        }
+        t.close(vec![c, e]).await;
+    }
+}
+
+/// Alice and Bob lack one control of Mallory's, which opened for nobody or came damaged, and Mallory is
+/// gone. Alice lies to Carol. Bob lacks exactly what she says that she lacks, so nothing explains why
+/// he holds something else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_unreadable_message_hides_no_later_lie() {
+    for (seed, damaged) in [(11_021, true), (11_031, false)] {
+        let mut t = team(seed).await;
+        let (mallory, m) = person(&t, seed + 2, &[&t.alice, &t.bob]).await;
+        t.admit(&mallory).await;
+        t.confirmed(&mallory).await;
+        let (carol, c) = person(&t, seed + 3, &[&t.alice, &t.bob, &mallory]).await;
+        let before = t.tightened_caller(&carol).await;
+        t.caught_up(&[&t.alice, &t.bob, &mallory]).await;
+        let spare = t.alice_away(seed + 6).await;
+        t.away().await;
+        let garbage = aside(&t, &mallory).await;
+        let alter: fn(&mut Vec<u8>) = if damaged { damage } else { withhold };
+        for member in [&t.alice, &t.bob] {
+            deliver_altered(&t, member, &[garbage], alter).await;
+        }
+        t.alice_back(spare).await;
+        m.close().await;
+        let lie = false_roles(BTreeMap::from([("caller".to_owned(), before)]));
+        t.alice.endpoint.falsify_state(t.space, lie).await.unwrap();
+        t.admit(&carol).await;
+        assert_eq!(t.decision(&carol, "call:start").await.unwrap(), None);
+        t.back().await;
+        t.contradicted(&carol).await;
+        let reasons = carol.endpoint.contradictions(t.space).await.unwrap();
+        assert_eq!(reasons, ["newcomer-state"]);
+        t.close(vec![c]).await;
+    }
+}
+
+/// Two members that say they lack the same are held to one state. So those who are honest must hold
+/// one, however each came to lack it: Alice missed Mallory's control live, and so did Bob, whose
+/// program started again since. Carol missed a role as well and read a copy of it late. Dave was let in
+/// by Alice. Erin missed the role for good and was let in again by Alice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_lacks_the_same_holds_the_same_state_however_it_came_to_that() {
+    let clock = clock_at(-3 * 60 * 60 * 1000);
+    let mut t = team_on(Pki::new(clock.clone()), 11_101).await;
+    let (mallory, m) = person(&t, 11_103, &[&t.alice, &t.bob]).await;
+    t.admit(&mallory).await;
+    t.confirmed(&mallory).await;
+    let (carol, c) = person(&t, 11_104, &[&t.alice, &t.bob, &mallory]).await;
+    t.admit(&carol).await;
+    t.confirmed(&carol).await;
+    let known = [&t.alice, &t.bob, &mallory, &carol];
+    let (erin, e) = person(&t, 11_105, &known).await;
+    t.admit(&erin).await;
+    t.confirmed(&erin).await;
+    t.caught_up(&[&t.alice, &t.bob, &mallory, &carol, &erin])
+        .await;
+
+    let spare = t.alice_away(11_108).await;
+    t.away().await;
+    c.close().await;
+    e.close().await;
+    let unread = harmless(&t, &mallory).await;
+    let truth = t.digest(&mallory).await;
+    m.close().await;
+    for member in [&t.alice, &t.bob] {
+        deliver_altered(&t, member, &[unread], withhold).await;
+    }
+    t.alice_back(spare).await;
+    let role = write("later", 0, &["send"], &[t.bob.principal]);
+    t.role(RoleMutation::Create, role, &[&t.alice]).await;
+    let role = t.info_cursor(&t.alice).await;
+    deliver_altered(&t, &carol, &[unread, role], withhold).await;
+    deliver_altered(&t, &erin, &[unread, role], withhold).await;
+    let c = t.connect(&carol).await;
+    common::confirm_growth(&carol, t.space).await;
+    t.ask(&[(&carol, &c)]).await;
+    t.released(&carol).await;
+
+    let known = [&t.alice, &t.bob, &mallory, &carol, &erin];
+    let (dave, d) = person(&t, 11_106, &known).await;
+    t.admit(&dave).await;
+    let e = t.connect(&erin).await;
+    t.asks_to_return(&erin, &t.alice).await;
+    let welcome = returning(&t, &erin, (&t.alice, &t.a)).await;
+    erin.endpoint.accept_welcome(welcome).await.unwrap();
+    t.back().await;
+    t.caught_up(&[&t.bob]).await;
+    t.away().await;
+    t.bob.reopen(&t.pki).await;
+    t.back().await;
+
+    for member in [&dave, &erin] {
+        t.confirmed(member).await;
+    }
+    let all = [&t.alice, &t.bob, &carol, &dave, &erin];
+    t.caught_up(&all).await;
+    let expected = t.digest(&t.alice).await;
+    assert_ne!(expected, truth, "what they lack makes a difference");
+    for member in all {
+        assert_eq!(t.digest(member).await, expected);
+        assert_eq!(t.state(member).await, SpaceState::Active);
+    }
+    // Whoever comes next hears it from several of them.
+    let known = [&t.alice, &t.bob, &mallory, &carol, &dave, &erin];
+    let (frank, f) = person(&t, 11_107, &known).await;
+    t.admit(&frank).await;
+    t.confirmed(&frank).await;
+    t.caught_up(&all).await;
+    for member in all.into_iter().chain([&frank]) {
+        assert_eq!(t.digest(member).await, t.digest(&t.alice).await);
+        assert_eq!(t.state(member).await, SpaceState::Active);
+    }
+    t.close(vec![c, d, e, f]).await;
+}
+
+/// The host damaged a control of Erin's for Bob and Dave alone, and she is gone. Alice, who read it, lets
+/// Carol in and hands over the truth. They hold something else than Carol does, and name what they lack:
+/// nobody is accused and nobody stops. They are let in again, and once Erin is back all are sure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_honest_admitter_is_not_accused_by_those_who_lack_a_control() {
+    let clock = clock_at(-3 * 60 * 60 * 1000);
+    let mut t = team_on(Pki::new(clock.clone()), 11_121).await;
+    let (dave, d) = person(&t, 11_123, &[&t.alice, &t.bob]).await;
+    t.admit(&dave).await;
+    t.confirmed(&dave).await;
+    let (erin, e) = person(&t, 11_125, &[&t.alice, &t.bob, &dave]).await;
+    t.admit(&erin).await;
+    t.confirmed(&erin).await;
+    t.caught_up(&[&t.alice, &t.bob, &dave, &erin]).await;
+    t.away().await;
+    d.close().await;
+    let damaged = harmless(&t, &erin).await;
+    t.caught_up(&[&t.alice]).await;
+    e.close().await;
+    for member in [&t.bob, &dave] {
+        deliver_altered(&t, member, &[damaged], damage).await;
+    }
+    let (carol, c) = person(&t, 11_124, &[&t.alice, &t.bob, &dave, &erin]).await;
+    t.admit(&carol).await;
+    t.back().await;
+    let d = t.connect(&dave).await;
+    let all = [&t.alice, &t.bob, &carol, &dave];
+    t.caught_up(&all).await;
+    assert!(!t.is_confirmed(&carol).await);
+    for member in all {
+        assert_eq!(t.state(member).await, SpaceState::Active);
+    }
+
+    clock.advance(DurationMs::from_mins(30));
+    t.sees_what_is_current(&[&t.alice, &t.bob, &dave, &carol])
+        .await;
+    for member in [&t.bob, &dave] {
+        member.endpoint.request_state_confirmations().await.unwrap();
+        t.may_return(member, &t.alice).await;
+        let welcome = returning(&t, member, (&t.alice, &t.a)).await;
+        member.endpoint.accept_welcome(welcome).await.unwrap();
+    }
+    let e = t.connect(&erin).await;
+    t.works_it_out(&clock, &all, async || {
+        let mut sure = true;
+        for member in all {
+            sure &= t.is_confirmed(member).await && !t.held(member).await;
+        }
+        sure
+    })
+    .await;
+    for member in all {
+        assert_eq!(t.state(member).await, SpaceState::Active);
+        assert_eq!(t.digest(member).await, t.digest(&t.alice).await);
+    }
+    t.close(vec![c, d, e]).await;
+}
+
+/// Zoe says something that Alice, Bob and Dave never read, and is gone. Alice lets Carol in and keeps
+/// to herself that she lacks it. Bob and Dave name it. That they hold what Carol was handed shows her
+/// only that they lack it too: she is not sure of anything, and her agents wait. Then Zoe, who lacks
+/// nothing, holds the same as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agreement_of_those_who_lack_what_the_admitter_hid_settles_nothing() {
+    let clock = clock_at(-3 * 60 * 60 * 1000);
+    let mut t = team_on(Pki::new(clock.clone()), 11_141).await;
+    let (dave, d) = person(&t, 11_143, &[&t.alice, &t.bob]).await;
+    t.admit(&dave).await;
+    t.confirmed(&dave).await;
+    let (zoe, z) = person(&t, 11_144, &[&t.alice, &t.bob, &dave]).await;
+    t.admit(&zoe).await;
+    t.confirmed(&zoe).await;
+    t.caught_up(&[&t.alice, &t.bob, &dave, &zoe]).await;
+    let spare = t.alice_away(11_148).await;
+    t.away().await;
+    d.close().await;
+    let hidden = aside(&t, &zoe).await;
+    z.close().await;
+    for member in [&t.alice, &t.bob, &dave] {
+        deliver_altered(&t, member, &[hidden], withhold).await;
+    }
+    t.alice_back(spare).await;
+    let lie = FalseState {
+        without_gaps: true,
+        ..Default::default()
+    };
+    t.alice.endpoint.falsify_state(t.space, lie).await.unwrap();
+    let (carol, c) = person(&t, 11_145, &[&t.alice, &t.bob, &dave, &zoe]).await;
+    t.admit(&carol).await;
+    assert!(!t.held(&carol).await);
+    t.back().await;
+    let d = t.connect(&dave).await;
+    for _ in 0..3 {
+        t.caught_up(&[&t.bob, &dave, &carol]).await;
+        for member in [&t.bob, &dave, &carol] {
+            member.endpoint.request_state_confirmations().await.unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        clock.advance(DurationMs::from_mins(6));
+    }
+    t.caught_up(&[&t.bob, &dave, &carol]).await;
+    assert!(!t.is_confirmed(&carol).await);
+    assert!(t.held(&carol).await);
+    assert_eq!(t.state(&carol).await, SpaceState::Active);
+    assert_eq!(t.digest(&carol).await, t.digest(&t.bob).await);
+
+    let z = t.connect(&zoe).await;
+    let settled = async || t.is_confirmed(&carol).await && !t.held(&carol).await;
+    t.works_it_out(&clock, &[&t.bob, &dave, &carol, &zoe], settled)
+        .await;
+    assert_eq!(t.state(&carol).await, SpaceState::Active);
+    t.close(vec![c, d, z]).await;
+}
+
+/// The same, and Alice also hands over a role that Bob and Dave know to have been tightened. They name
+/// what they lack, which could explain the difference as well. Until Zoe is back Carol can tell no
+/// more than that something is wrong, and her agents wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lie_that_only_those_who_lack_something_notice_holds_the_newcomers_agents() {
+    let mut t = team(11_161).await;
+    let (dave, d) = person(&t, 11_163, &[&t.alice, &t.bob]).await;
+    t.admit(&dave).await;
+    t.confirmed(&dave).await;
+    let (zoe, z) = person(&t, 11_164, &[&t.alice, &t.bob, &dave]).await;
+    t.admit(&zoe).await;
+    t.confirmed(&zoe).await;
+    let (carol, c) = person(&t, 11_165, &[&t.alice, &t.bob, &dave, &zoe]).await;
+    let before = t.tightened_caller(&carol).await;
+    t.caught_up(&[&t.alice, &t.bob, &dave, &zoe]).await;
+    let spare = t.alice_away(11_168).await;
+    t.away().await;
+    d.close().await;
+    let hidden = aside(&t, &zoe).await;
+    z.close().await;
+    for member in [&t.alice, &t.bob, &dave] {
+        deliver_altered(&t, member, &[hidden], withhold).await;
+    }
+    t.alice_back(spare).await;
+    let lie = FalseState {
+        without_gaps: true,
+        ..false_roles(BTreeMap::from([("caller".to_owned(), before)]))
+    };
+    t.alice.endpoint.falsify_state(t.space, lie).await.unwrap();
+    t.admit(&carol).await;
+    t.back().await;
+    let d = t.connect(&dave).await;
+    eventually(&carol.endpoint, || async { t.held(&carol).await }).await;
+    assert!(!t.is_confirmed(&carol).await);
+    assert_eq!(t.state(&carol).await, SpaceState::Active);
+
+    let z = t.connect(&zoe).await;
+    t.contradicted(&carol).await;
+    t.close(vec![c, d, z]).await;
+}
+
+/// Mallory may only send. Ten times it sends something that opens for nobody, somebody starts a new
+/// epoch, and it swears that it lacks nothing and holds another state. Bob cannot tell, and asks to be
+/// let in again, rarer each time. He goes on meanwhile, and so do his agents.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ten_claims_of_another_state_do_not_cause_ten_returns() {
+    // MLS judges a KeyPackage's lifetime by the machine's clock, so this one may not run ahead.
+    let clock = clock_at(-9 * 60 * 60 * 1000);
+    let mut t = team_on(Pki::new(clock.clone()), 11_181).await;
+    let (mallory, m) = person(&t, 11_183, &[&t.alice, &t.bob]).await;
+    t.admit(&mallory).await;
+    t.confirmed(&mallory).await;
+    let extra = write("extra", 0, &["send"], &[mallory.principal]);
+    t.role(RoleMutation::Create, extra, &[&t.alice, &t.bob, &mallory])
+        .await;
+    let policy = t.bob.endpoint.managed_policy(t.space).await.unwrap();
+    let forged = policy.roles["extra"].clone();
+    let lie = false_roles(BTreeMap::from([("forged".to_owned(), forged)]));
+    mallory.endpoint.falsify_state(t.space, lie).await.unwrap();
+    let all = [&t.alice, &t.bob, &mallory];
+    t.caught_up(&all).await;
+    let mut returns = Vec::new();
+    for round in 0..10 {
+        let spare = t.alice_away(11_190 + round).await;
+        t.away().await;
+        let garbage = aside(&t, &mallory).await;
+        for member in [&t.alice, &t.bob] {
+            deliver_altered(&t, member, &[garbage], damage).await;
+        }
+        t.alice_back(spare).await;
+        t.back().await;
+        let epoch = t.alice.endpoint.space_info(t.space).await.unwrap().epoch;
+        let said = t.alice.endpoint.space_info(t.space).await.unwrap();
+        for member in [&t.alice, &t.bob, &mallory] {
+            common::confirm_growth(member, t.space).await;
+        }
+        let said = t
+            .alice
+            .endpoint
+            .send_text(t.space, said.main_thread, "soon gone".into())
+            .await
+            .unwrap();
+        t.a.wait_accepted(said, WAIT).await.unwrap();
+        let said = t.alice.endpoint.sent_ref(said).await.unwrap();
+        t.alice.endpoint.burn_local(said).await.unwrap();
+        eventually(&t.alice.endpoint, || async {
+            t.alice.endpoint.space_info(t.space).await.unwrap().epoch > epoch
+        })
+        .await;
+        t.caught_up(&[&t.alice, &t.bob, &mallory]).await;
+        let sworn = t.digest(&mallory).await;
+        let sworn = t.send_raw(&mallory, ANCHOR, sworn).await;
+        m.wait_accepted(sworn, WAIT).await.unwrap();
+        t.caught_up(&[&t.alice, &t.bob]).await;
+        t.sees_what_is_current(&[&t.alice, &t.bob, &mallory]).await;
+        let asked = t.bob.endpoint.rejoin_request(t.space, t.alice.principal);
+        match asked.await {
+            Ok(_) => {
+                let welcome = returning(&t, &t.bob, (&t.alice, &t.a)).await;
+                t.bob.endpoint.accept_welcome(welcome).await.unwrap();
+                returns.push(round);
+            }
+            Err(refused) => assert_eq!(refused.outcome(), Outcome::PolicyDenied),
+        }
+        for member in [&t.alice, &t.bob] {
+            assert!(!t.held(member).await);
+            assert_eq!(t.state(member).await, SpaceState::Active);
+        }
+        clock.advance(DurationMs::from_mins(30));
+    }
+    // At once, then after an hour, after two more, and next after four.
+    assert_eq!(returns, [0, 2, 6]);
+    t.close(vec![m]).await;
+}
+
+/// Mallory lacks nothing, asks for forty roles of Alice's, and asks again at once. A few members answer beside
+/// her, and each hands out so many copies within an
+/// hour and no more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_question_is_answered_by_few_and_within_bounds() {
+    let t = team(11_041).await;
+    let mut others = Vec::new();
+    let mut clients = Vec::new();
+    for n in 0..5 {
+        let known: Vec<_> = [&t.alice, &t.bob].into_iter().chain(&others).collect();
+        let (other, client) = person(&t, 11_043 + n, &known).await;
+        t.admit(&other).await;
+        t.confirmed(&other).await;
+        others.push(other);
+        clients.push(client);
+    }
+    let (mallory, m) = (&others[0], &clients[0]);
+    let all: Vec<_> = [&t.alice, &t.bob].into_iter().chain(&others).collect();
+    t.caught_up(&all).await;
+    let from = t.info_cursor(&t.alice).await;
+    for n in 0..40 {
+        let role = write(&format!("role{n}"), 0, &["send"], &[]);
+        t.role(RoleMutation::Create, role, &[&t.alice]).await;
+    }
+    t.caught_up(&all).await;
+    for member in &all {
+        common::confirm_growth(member, t.space).await;
+    }
+    #[derive(serde::Serialize)]
+    struct Question {
+        lacks: BTreeSet<Seq>,
+    }
+    let before = t.broker.log(t.space).await.len();
+    for _ in 0..4 {
+        let question = Question {
+            lacks: (from.0 + 1..=from.0 + 40).map(Seq).collect(),
+        };
+        let body = rtk_codec::to_vec(&question).unwrap();
+        let id = t.send_raw(mallory, "rtk-sdk.missed-controls/1", body).await;
+        m.wait_accepted(id, WAIT).await.unwrap();
+    }
+    // Until nobody says anything more.
+    let mut last = 0;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        let now = t.broker.log(t.space).await.len();
+        if now == last {
+            break;
+        }
+        last = now;
+    }
+    let mut answers = BTreeMap::new();
+    let copy = rtk_proto::Audience::Principals([mallory.principal].into());
+    for item in t.broker.log(t.space).await.iter().skip(before) {
+        let header = &item.header.statement;
+        if header.audience == copy {
+            *answers.entry(header.sender_device).or_insert(0u32) += 1;
+        }
+    }
+    assert_eq!(answers.get(&t.alice.device), Some(&32), "she sent them");
+    assert!((3..=4).contains(&answers.len()), "{answers:?}");
+    assert!(answers.values().all(|copies| *copies <= 32), "{answers:?}");
+    t.close(clients).await;
+}
+
+/// The host kept forty roles from Bob, more than Alice hands anybody within an hour. He gets them all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_lacks_more_than_one_hour_brings_gets_it_all_in_the_end() {
+    let clock = clock_at(-5 * 60 * 60 * 1000);
+    let mut t = team_on(Pki::new(clock.clone()), 11_061).await;
+    t.away().await;
+    let from = t.info_cursor(&t.bob).await;
+    for n in 0..40 {
+        let role = write(&format!("role{n}"), 0, &["send"], &[]);
+        t.role(RoleMutation::Create, role, &[&t.alice]).await;
+    }
+    let to = t.info_cursor(&t.alice).await;
+    let missing: Vec<_> = (from.0 + 1..=to.0).map(Seq).collect();
+    deliver_altered(&t, &t.bob, &missing, withhold).await;
+    t.back().await;
+    assert!(t.held(&t.bob).await);
+    let handed = async || {
+        let log = t.broker.log(t.space).await;
+        let later = log.iter().filter(|i| i.annotation.statement.seq > to);
+        let hers = |i: &&rtk_proto::Deliver| i.header.statement.sender_device == t.alice.device;
+        later.filter(hers).count()
+    };
+    let whole = async || !t.held(&t.bob).await;
+    for _ in 0..20 {
+        t.bob.endpoint.request_state_confirmations().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        t.caught_up(&[&t.alice, &t.bob]).await;
+    }
+    assert!(!whole().await);
+    assert_eq!(handed().await, 32);
+    clock.advance(DurationMs::from_mins(60));
+    t.works_it_out(&clock, &[&t.bob], whole).await;
+    t.agree(&[&t.alice, &t.bob]).await;
+    t.close(vec![]).await;
+}
+
+/// A host sequences a header that nobody signed. Nobody can tell whose word is missing there, and no
+/// later word ends that. Members go on quoting each other. What would leave the space waits. Where a
+/// member did sign the header, its words are not quoted either
+/// ([`what_an_ordinary_member_took_back_holds_what_it_gave_before`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forged_header_holds_back_what_leaves_the_space_and_no_quote() {
+    let t = team(11_071).await;
+    let both = [&t.alice, &t.bob];
+    let alice = &t.alice.endpoint;
+    for member in both {
+        common::confirm_growth(member, t.space).await;
+    }
+    let within = alice.publish_derivative_consent(t.space, rtk_proto::DerivativeValue::WithinSpace);
+    t.a.wait_accepted(within.await.unwrap(), WAIT)
+        .await
+        .unwrap();
+    let widening = alice.derivative_widening(t.space, rtk_proto::DerivativeValue::Allow);
+    let statement = rtk_proto::ControllerStatement {
+        principal: t.alice.principal,
+        body: widening.await.unwrap(),
+        signed_at: alice.now(),
+    };
+    let keys = common::controller_keys(t.alice.principal);
+    let keys: Vec<_> = keys.iter().collect();
+    let decision = rtk_proto::SignedControllerStatement::sign_ed25519(statement, &keys);
+    let widened = alice.widen_derivative_consent(decision.unwrap()).await;
+    t.a.wait_accepted(widened.unwrap(), WAIT).await.unwrap();
+    let thread = alice.space_info(t.space).await.unwrap().main_thread;
+    let words = |text: &str| {
+        Payload::Text(rtk_proto::TextPayload {
+            text: text.into(),
+            supersedes: None,
+        })
+    };
+    let mut open = Compose::new(t.space, thread, words("said by Alice"));
+    open.derivative_policy.snapshot = rtk_proto::DerivativeValue::Allow;
+    let said = alice.send(open).await.unwrap();
+    t.a.wait_accepted(said, WAIT).await.unwrap();
+    let said = alice.sent_ref(said).await.unwrap();
+    t.caught_up(&both).await;
+    let quotes = async || {
+        let excerpt = rtk_proto::Excerpt::Text("said".into());
+        let mut compose = Compose::new(t.space, thread, words("as you said"));
+        compose.reply_to = Some(said);
+        compose.quote = Some(rtk_proto::Quote {
+            excerpt_digest: rtk_sdk::excerpt_digest(&excerpt).unwrap(),
+            excerpt,
+        });
+        t.bob.endpoint.send(compose).await.map(drop)
+    };
+    let leaves = async || {
+        let link = rtk_policy::LinkRequest::default();
+        let looked = t
+            .bob
+            .endpoint
+            .preflight_link_inputs(t.space, vec![said], link);
+        looked.await.unwrap().author_allows
+    };
+    quotes().await.unwrap();
+    assert!(leaves().await);
+
+    let mut header = t.broker.log(t.space).await[0].header.clone();
+    header.statement.kind = rtk_types::Kind::Control;
+    header.statement.request_id = rtk_types::RequestId::from_bytes([9; 16]);
+    t.broker.sequence_header(t.space, header).await;
+    t.caught_up(&both).await;
+    assert!(t.held(&t.bob).await, "it may have been a stop");
+    quotes().await.unwrap();
+    assert!(!leaves().await);
+    t.close(vec![]).await;
 }

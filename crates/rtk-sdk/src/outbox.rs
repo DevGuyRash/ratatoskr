@@ -1166,8 +1166,9 @@ fn admission_carrier(ctx: &mut Ctx<'_>, space: SpaceId, payload: &Payload) -> Re
             ))?
             .is_ok()
         } else {
-            // An anchor or a request for one says nothing a member of the group could not compute, and
-            // leaving or still serving a call is no content.
+            // An anchor, a request for one or a question for copies says nothing a member of the group
+            // could not compute, or no more than what this device lacks. Leaving or still serving a call
+            // is no content.
             #[cfg(feature = "calls")]
             if crate::calls::without_content(name, body) {
                 return Ok(true);
@@ -1175,6 +1176,7 @@ fn admission_carrier(ctx: &mut Ctx<'_>, space: SpaceId, payload: &Payload) -> Re
             [
                 crate::newcomer::ANCHOR_CONTROL,
                 crate::newcomer::REQUEST_CONTROL,
+                crate::missed::QUESTION_CONTROL,
                 crate::space_close::CONTROL,
             ]
             .contains(&name.as_str())
