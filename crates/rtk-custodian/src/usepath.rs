@@ -49,6 +49,7 @@ const PARAM_LIMITS: rtk_codec::Limits = rtk_codec::Limits {
 
 /// The adapter work a use was admitted for.
 pub(crate) struct Prepared {
+    scope: crate::LedgerScope,
     #[cfg(feature = "egress-proxy")]
     contained: Option<crate::sidecar::ContainedPlan>,
     model_reservation: Option<crate::model::ModelReservation>,
@@ -92,6 +93,7 @@ enum Admitted {
 pub(crate) struct Bound {
     key: [u8; 32],
     attempt: AttemptId,
+    refused: bool,
 }
 
 fn bound(request: &UseRequest) -> Option<Bound> {
@@ -103,8 +105,46 @@ fn bound(request: &UseRequest) -> Option<Bound> {
         } => Some(Bound {
             key: ext_key.0,
             attempt: attempt_id,
+            refused: false,
         }),
         UseEffect::Internal => None,
+    }
+}
+
+// The binding survives a fresh passport. An internal use has no such retry.
+fn debit_key(request: &UseRequest) -> Result<[u8; 32]> {
+    match bound(request) {
+        Some(effect) => Ok(rtk_crypto::sha256(&effect.key)),
+        None => Ok(rtk_proto::tagged_digest(
+            "ratatoskr.secret.internal-debit/1",
+            &(&request.cell_key, &request.nonce),
+        )?),
+    }
+}
+
+impl Txn<'_> {
+    fn finalize_debit(
+        &mut self,
+        custodian: &Custodian,
+        key: [u8; 32],
+        outcome: Option<Outcome>,
+        echo: bool,
+    ) -> Result<Signed<UseLedgerEntry>> {
+        let mut entry = self
+            .open_use(&key)
+            .cloned()
+            .ok_or_else(|| Error::denied("missing use debit"))?;
+        entry.outcome = outcome;
+        entry.echo_detected = echo;
+        let signed = self.record(&custodian.inner.keys, entry)?;
+        // Failed verification probes are reported in aggregate by the gate.
+        if !signed.statement.use_name.ends_with(":verify")
+            && let Some(scope) = signed.statement.scope
+        {
+            self.put_unposted(signed.statement.seq, scope.principal);
+        }
+        self.remove_open_use(key);
+        Ok(signed)
     }
 }
 
@@ -148,6 +188,49 @@ fn request_digest(
 }
 
 impl Custodian {
+    /// Recover spent uses before accepting requests. A journaled but unsent call
+    /// can still resume. An interrupted E3 call must never be sent again.
+    pub(crate) async fn settle_open_uses(&self) -> Result<()> {
+        self.transact(|txn, durable| {
+            if durable.state.open_uses.is_empty() {
+                return Ok(());
+            }
+            let mut unfinished: std::collections::BTreeSet<_> =
+                durable.state.open_uses.keys().copied().collect();
+            for (key, binding) in &durable.state.attempts {
+                let debit = rtk_crypto::sha256(key);
+                if !unfinished.contains(&debit) {
+                    continue;
+                }
+                if binding.release.is_none()
+                    && (matches!(
+                        binding.stage,
+                        AttemptStage::Journaled | AttemptStage::RetryReady
+                    ) || (binding.class == ExternalClass::E2
+                        && matches!(binding.stage, AttemptStage::Calling)))
+                {
+                    unfinished.remove(&debit);
+                    continue;
+                }
+                if matches!(binding.stage, AttemptStage::Calling)
+                    && let Some(current) = txn.attempt_mut(key)
+                {
+                    current.stage = AttemptStage::OutcomeUnknown;
+                }
+            }
+            for key in unfinished {
+                txn.finalize_debit(
+                    self,
+                    key,
+                    Some(Outcome::OutcomeUnknown { reason: None }),
+                    false,
+                )?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
     /// `secret.use`. Every refusal is a typed answer; nothing here returns the value.
     pub async fn use_secret(&self, call: UseCall) -> UseAnswer {
         let (send, receive) = tokio::sync::oneshot::channel();
@@ -198,19 +281,21 @@ impl Custodian {
             return Ok(None);
         }
         self.transact(|txn, durable| {
-            if !durable
+            let Some(cell) = durable
                 .state
                 .cells
                 .values()
-                .any(|cell| cell.key == request.cell_key && !cell.destroyed)
-            {
+                .find(|cell| cell.key == request.cell_key && !cell.destroyed)
+            else {
                 return Ok(None);
-            }
+            };
             let Some(record) = txn.handle(&request.handle) else {
                 return Ok(None);
             };
             let clause = record.bundle.policy.clause(&request.use_name).ok();
             let entry = UseLedgerEntry {
+                readers: crate::state::ledger_readers(&record.bundle.policy),
+                scope: Some(record.scope(cell.principal)),
                 seq: 0,
                 use_class: clause.map(|clause| clause.class),
                 handle: request.handle,
@@ -269,24 +354,24 @@ impl Custodian {
         };
         let now = self.now();
         let content = call.content.as_ref().map(|c| c.as_slice());
-        let (record, cell_id) = self
+        let (record, cell_id, principal) = self
             .read(|state, _| {
                 let record = state
                     .handles
                     .get(&request.handle)
                     .cloned()
                     .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
-                let cell_id = state
+                let (cell_id, principal) = state
                     .cells
                     .iter()
                     .find(|(_, c)| c.key == request.cell_key)
-                    .map(|(id, _)| *id)
+                    .map(|(id, cell)| (*id, cell.principal))
                     .ok_or_else(|| Error::denied("passport cell is not attested here"))?;
-                Ok((record, cell_id))
+                Ok((record, cell_id, principal))
             })
             .await?;
         let prepared = self
-            .prepare_use(&record, &request, content, &call.facts, now)
+            .prepare_use(&record, principal, &request, content, &call.facts, now)
             .await?;
         // One cell has one ordered release channel. Queue its charged uses before
         // admission so a live release barrier is never reported as a policy refusal.
@@ -369,20 +454,41 @@ impl Custodian {
                 .map_err(|error| Error::unknown(error.reason)),
             Admitted::Use(admitted, attempt) => {
                 let calling = prepared.calling.clone();
-                self.perform_use(
-                    &record, &request, prepared, cell_id, *admitted, attempt, now,
-                )
-                .await
-                .map(Some)
-                // What fails here is this custodian's own record of the use, such as a store that
-                // another holder took over. It says nothing of what the destination did.
-                .map_err(|error| {
-                    if calling.load(std::sync::atomic::Ordering::Acquire) {
-                        Error::unknown(error.reason)
-                    } else {
-                        error
+                let result = self
+                    .perform_use(
+                        &record, &request, prepared, cell_id, *admitted, attempt, now,
+                    )
+                    .await
+                    .map(Some)
+                    // What fails here is this custodian's own record of the use, such as a store that
+                    // another holder took over. It says nothing of what the destination did.
+                    .map_err(|error| {
+                        if calling.load(std::sync::atomic::Ordering::Acquire) {
+                            Error::unknown(error.reason)
+                        } else {
+                            error
+                        }
+                    });
+                match result {
+                    Ok(answer) => Ok(answer),
+                    Err(error) => {
+                        // Only the admitted owner can close this debit. A failed
+                        // authentication of a retry must never consume it.
+                        let signed = self
+                            .transact(|txn, _| {
+                                txn.finalize_debit(
+                                    self,
+                                    debit_key(&request)?,
+                                    Some(error.outcome.clone()),
+                                    false,
+                                )
+                            })
+                            .await;
+                        // Fencing may prevent even the record of this failure.
+                        // Preserve the original uncertainty for the caller.
+                        Ok(Some(refused(error.outcome, signed.ok())))
                     }
-                })
+                }
             }
         }
     }
@@ -393,6 +499,7 @@ impl Custodian {
     async fn prepare_use(
         &self,
         record: &HandleRecord,
+        principal: rtk_types::PrincipalId,
         request: &UseRequest,
         content: Option<&[u8]>,
         facts: &crate::protocol::GateFacts,
@@ -405,6 +512,7 @@ impl Custodian {
             rtk_codec::from_slice_with_limits(&request.parameters, PARAM_LIMITS)
                 .map_err(|_| outside())?;
         let mut prepared = Prepared {
+            scope: record.scope(principal),
             #[cfg(feature = "egress-proxy")]
             contained: None,
             model_reservation: facts.model_reservation.clone(),
@@ -660,6 +768,9 @@ impl Custodian {
                 .cell(&cell_id)
                 .cloned()
                 .ok_or_else(|| Error::denied("passport cell no longer exists"))?;
+            if prepared.scope != record.scope(cell.principal) {
+                return Err(Outcome::EpochStale.into());
+            }
             let attestation = attestation(&cell, now);
             let custody = if cell.isolated
                 && !withheld
@@ -861,6 +972,8 @@ impl Custodian {
                     let signed = txn.record(
                         keys,
                         UseLedgerEntry {
+                            readers: crate::state::ledger_readers(&record.bundle.policy),
+                            scope: Some(prepared.scope),
                             seq: 0,
                             use_class: Some(prepared.clause.class),
                             handle: request.handle,
@@ -928,10 +1041,11 @@ impl Custodian {
                         reserve: None,
                         before_call: false,
                     }),
-                    AttemptStage::FailedDefinite { outcome } => {
-                        Some(refused(outcome.clone(), None))
-                    }
-                    AttemptStage::OutcomeUnknown => {
+                    AttemptStage::FailedDefinite { outcome }
+                    | AttemptStage::UseRefused { outcome } => Some(refused(outcome.clone(), None)),
+                    AttemptStage::ExchangeRetired
+                    | AttemptStage::ExchangeRevoked
+                    | AttemptStage::OutcomeUnknown => {
                         Some(refused(Outcome::OutcomeUnknown { reason: None }, None))
                     }
                     AttemptStage::Calling if binding.class == ExternalClass::E3 => {
@@ -1050,9 +1164,30 @@ impl Custodian {
                                 stamp: admitted.count(),
                                 stage: AttemptStage::Journaled,
                                 settlement_url: None,
+                                settlement_client: None,
                             },
                         );
                     }
+                    txn.put_open_use(
+                        debit_key(request)?,
+                        UseLedgerEntry {
+                            readers: crate::state::ledger_readers(&record.bundle.policy),
+                            scope: Some(prepared.scope),
+                            seq: 0,
+                            use_class: Some(prepared.clause.class),
+                            handle: request.handle,
+                            event: LedgerEvent::Use,
+                            use_name: request.use_name.clone(),
+                            destination: destination_label(&prepared.clause.destination),
+                            stamp: Some(admitted.count()),
+                            at: now,
+                            outcome: None,
+                            reveal_equivalent: admitted.reveal_equivalent(),
+                            echo_detected: false,
+                            attempt: bound.map(|a| a.attempt),
+                            on_behalf_of: request.on_behalf_of,
+                        },
+                    );
                     Ok(Admitted::Use(Box::new(admitted), bound))
                 }
                 Err(e)
@@ -1083,6 +1218,8 @@ impl Custodian {
                 }
                 Err(e) => {
                     let entry = UseLedgerEntry {
+                        readers: crate::state::ledger_readers(&record.bundle.policy),
+                        scope: Some(prepared.scope),
                         seq: 0,
                         use_class: Some(prepared.clause.class),
                         handle: request.handle,
@@ -1121,7 +1258,7 @@ impl Custodian {
         mut prepared: Prepared,
         cell_id: CellId,
         admitted: AdmittedUse,
-        attempt: Option<Bound>,
+        mut attempt: Option<Bound>,
         now: Timestamp,
     ) -> Result<UseAnswer> {
         rtk_env::failpoint!("custodian.use.after_admit")?;
@@ -1163,11 +1300,9 @@ impl Custodian {
                 .finish_use(
                     record,
                     request,
-                    &prepared,
                     &admitted,
                     attempt,
                     Release::Ready(observable.to_vec(), false),
-                    now,
                 )
                 .await;
         }
@@ -1196,7 +1331,7 @@ impl Custodian {
                     Ok(()) => release,
                     Err(error) => release.refused(Error::unknown(error.reason)),
                 };
-                self.finish_use(record, request, &prepared, &admitted, attempt, release, now)
+                self.finish_use(record, request, &admitted, attempt, release)
                     .await
                     .map_err(|error| Error::unknown(error.reason))
             }
@@ -1205,7 +1340,7 @@ impl Custodian {
                 Ok(answer) => Ok(answer),
                 Err(error) => {
                     let unknown = matches!(error.outcome, Outcome::OutcomeUnknown { .. });
-                    self.fail_use(request, &prepared, &admitted, attempt, error, now)
+                    self.fail_use(request, attempt, error)
                         .await
                         .map_err(|error| {
                             if unknown {
@@ -1268,11 +1403,9 @@ impl Custodian {
                 .finish_use(
                     record,
                     request,
-                    &prepared,
                     &admitted,
                     attempt,
                     Release::Ready(observable.to_vec(), false),
-                    now,
                 )
                 .await;
         }
@@ -1312,11 +1445,9 @@ impl Custodian {
                 .finish_use(
                     record,
                     request,
-                    &prepared,
                     &admitted,
                     attempt,
                     Release::Ready(observable.to_vec(), false),
-                    now,
                 )
                 .await;
         }
@@ -1358,11 +1489,9 @@ impl Custodian {
                 .finish_use(
                     record,
                     request,
-                    &prepared,
                     &admitted,
                     attempt,
                     Release::Ready(observable.to_vec(), false),
-                    now,
                 )
                 .await;
         }
@@ -1379,14 +1508,7 @@ impl Custodian {
             )?;
             if check == Check::Whole && !scrubber.comparable() {
                 return self
-                    .fail_use(
-                        request,
-                        &prepared,
-                        &admitted,
-                        attempt,
-                        crate::scrub::incomparable(),
-                        now,
-                    )
+                    .fail_use(request, attempt, crate::scrub::incomparable())
                     .await;
             }
             self.mark_calling(attempt.as_ref(), &prepared).await?;
@@ -1406,6 +1528,9 @@ impl Custodian {
                     &received,
                 )
                 .await;
+            if let Some(bound) = &mut attempt {
+                bound.refused = received.refused();
+            }
             let mut delivered = Ok(());
             let output = match projection {
                 Ok(projection) => {
@@ -1440,13 +1565,10 @@ impl Custodian {
         };
         match result {
             Ok(release) => {
-                self.finish_use(record, request, &prepared, &admitted, attempt, release, now)
+                self.finish_use(record, request, &admitted, attempt, release)
                     .await
             }
-            Err(e) => {
-                self.fail_use(request, &prepared, &admitted, attempt, e, now)
-                    .await
-            }
+            Err(e) => self.fail_use(request, attempt, e).await,
         }
     }
 
@@ -1659,19 +1781,15 @@ impl Custodian {
         ))
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn finish_use(
         &self,
         record: &HandleRecord,
         request: &UseRequest,
-        prepared: &Prepared,
         admitted: &AdmittedUse,
         attempt: Option<Bound>,
         release: Release,
-        now: Timestamp,
     ) -> Result<UseAnswer> {
         rtk_env::failpoint!("custodian.use.after_call")?;
-        let keys = &self.inner.keys;
         let stamp = admitted.count();
         let (signed, output, echo) = self
             .transact(|txn, _| {
@@ -1679,30 +1797,27 @@ impl Custodian {
                 if let Some(attempt) = attempt
                     && let Some(binding) = txn.attempt_mut(&attempt.key)
                 {
-                    binding.stage = stage(&output, echo);
+                    binding.stage = stage(&output, echo, attempt);
                 }
                 if echo && let Some(r) = txn.handle_mut(&record.bundle.policy.handle) {
                     r.state.record_echo();
                     r.echoes += 1;
                 }
-                let signed = txn.record(
-                    keys,
-                    UseLedgerEntry {
-                        seq: 0,
-                        use_class: Some(prepared.clause.class),
-                        handle: request.handle,
-                        event: LedgerEvent::Use,
-                        use_name: request.use_name.clone(),
-                        destination: destination_label(&prepared.clause.destination),
-                        stamp: Some(stamp),
-                        at: now,
-                        outcome: output.as_ref().err().map(|error| error.outcome.clone()),
-                        reveal_equivalent: admitted.reveal_equivalent(),
-                        echo_detected: echo,
-                        attempt: attempt.map(|a| a.attempt),
-                        on_behalf_of: request.on_behalf_of,
-                    },
+                let signed = txn.finalize_debit(
+                    self,
+                    debit_key(request)?,
+                    output.as_ref().err().map(|e| e.outcome.clone()),
+                    echo,
                 )?;
+                if signed.statement.use_name.ends_with(":verify")
+                    && output.as_ref().is_ok_and(|bytes| {
+                        serde_json::from_slice::<serde_json::Value>(bytes)
+                            .is_ok_and(|v| v["valid"] == true)
+                    })
+                    && let Some(scope) = signed.statement.scope
+                {
+                    txn.put_unposted(signed.statement.seq, scope.principal);
+                }
                 Ok((signed, output, echo))
             })
             .await?;
@@ -1721,44 +1836,21 @@ impl Custodian {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn fail_use(
         &self,
         request: &UseRequest,
-        prepared: &Prepared,
-        admitted: &AdmittedUse,
         attempt: Option<Bound>,
         error: Error,
-        now: Timestamp,
     ) -> Result<UseAnswer> {
-        let keys = &self.inner.keys;
         let outcome = error.outcome.clone();
         let signed = self
             .transact(|txn, _| {
                 if let Some(attempt) = attempt
                     && let Some(binding) = txn.attempt_mut(&attempt.key)
                 {
-                    binding.stage =
-                        AttemptStage::after(crate::net::external_result(&error), outcome.clone());
+                    binding.stage = attempt.failed(&error);
                 }
-                txn.record(
-                    keys,
-                    UseLedgerEntry {
-                        seq: 0,
-                        use_class: Some(prepared.clause.class),
-                        handle: request.handle,
-                        event: LedgerEvent::Use,
-                        use_name: request.use_name.clone(),
-                        destination: destination_label(&prepared.clause.destination),
-                        stamp: Some(admitted.count()),
-                        at: now,
-                        outcome: Some(outcome.clone()),
-                        reveal_equivalent: admitted.reveal_equivalent(),
-                        echo_detected: false,
-                        attempt: attempt.map(|a| a.attempt),
-                        on_behalf_of: request.on_behalf_of,
-                    },
-                )
+                txn.finalize_debit(self, debit_key(request)?, Some(outcome.clone()), false)
             })
             .await?;
         Ok(refused(outcome, Some(signed)))
@@ -1773,7 +1865,7 @@ impl Custodian {
         request: &UseRequest,
         prepared: Prepared,
         cell: CellId,
-        bound: Bound,
+        mut bound: Bound,
         binding: AttemptBinding,
         now: Timestamp,
     ) -> Result<UseAnswer> {
@@ -1829,6 +1921,7 @@ impl Custodian {
                 )
                 .await
                 .map(|projection| projection.release(|_| true));
+            bound.refused = received.refused();
             released_projection(scrubber, output, received, request)
         };
         let release = match run.await {
@@ -1858,31 +1951,46 @@ impl Custodian {
                     Err(error) => (Err(error.clone()), false),
                 };
                 if let Some(b) = txn.attempt_mut(&bound.key) {
-                    b.stage = stage(&output, echo);
+                    b.stage = stage(&output, echo, bound);
                 }
                 if echo && let Some(r) = txn.handle_mut(&request.handle) {
                     r.state.record_echo();
                     r.echoes += 1;
                 }
-                let signed = txn.record(
-                    keys,
-                    UseLedgerEntry {
-                        seq: 0,
-                        use_class: Some(prepared.clause.class),
-                        handle: request.handle,
-                        event: LedgerEvent::Use,
-                        use_name: request.use_name.clone(),
-                        destination: destination_label(&prepared.clause.destination),
-                        stamp: Some(binding.stamp),
-                        at: now,
-                        outcome: output.as_ref().err().map(|error| error.outcome.clone()),
-                        reveal_equivalent: prepared.clause.class
-                            == UseClass::Mediated(MraClass::Mra4),
-                        echo_detected: echo,
-                        attempt: Some(bound.attempt),
-                        on_behalf_of: request.on_behalf_of,
-                    },
-                )?;
+                let key = debit_key(request)?;
+                let signed = if txn.open_use(&key).is_some() {
+                    txn.finalize_debit(
+                        self,
+                        key,
+                        output.as_ref().err().map(|e| e.outcome.clone()),
+                        echo,
+                    )?
+                } else {
+                    // Retrying an already recorded failure never debits again.
+                    let retry = txn.record(
+                        keys,
+                        UseLedgerEntry {
+                            readers: crate::state::ledger_readers(&record.bundle.policy),
+                            scope: Some(prepared.scope),
+                            seq: 0,
+                            use_class: Some(prepared.clause.class),
+                            handle: request.handle,
+                            event: LedgerEvent::Use,
+                            use_name: request.use_name.clone(),
+                            destination: destination_label(&prepared.clause.destination),
+                            stamp: None,
+                            at: now,
+                            outcome: output.as_ref().err().map(|error| error.outcome.clone()),
+                            reveal_equivalent: prepared.clause.class
+                                == UseClass::Mediated(MraClass::Mra4),
+                            echo_detected: echo,
+                            attempt: Some(bound.attempt),
+                            on_behalf_of: request.on_behalf_of,
+                        },
+                    )?;
+                    txn.put_unposted(retry.statement.seq, prepared.scope.principal);
+                    retry
+                };
                 Ok((signed, output, echo))
             })
             .await?;
@@ -2011,15 +2119,26 @@ impl Release {
 
 /// The attempt stage a decided release leaves: done with what it released, or after the
 /// failure that refused it.
-fn stage(output: &Result<Vec<u8>>, echo: bool) -> AttemptStage {
+impl Bound {
+    fn failed(self, error: &Error) -> AttemptStage {
+        let result = crate::net::external_result(error);
+        if self.refused && matches!(result, rtk_delivery::ExternalResult::FailedDefinite) {
+            AttemptStage::UseRefused {
+                outcome: error.outcome.clone(),
+            }
+        } else {
+            AttemptStage::after(result, error.outcome.clone())
+        }
+    }
+}
+
+fn stage(output: &Result<Vec<u8>>, echo: bool, bound: Bound) -> AttemptStage {
     match output {
         Ok(output) => AttemptStage::Done {
             output: output.clone(),
             echo_detected: echo,
         },
-        Err(error) => {
-            AttemptStage::after(crate::net::external_result(error), error.outcome.clone())
-        }
+        Err(error) => bound.failed(error),
     }
 }
 
@@ -2050,6 +2169,7 @@ pub(crate) struct Received {
     echo: std::sync::atomic::AtomicBool,
     /// A request was sent that may have taken effect: nothing received since proves otherwise.
     taken: std::sync::atomic::AtomicBool,
+    refused: std::sync::atomic::AtomicBool,
 }
 
 impl Received {
@@ -2061,6 +2181,7 @@ impl Received {
             kept: Default::default(),
             echo: std::sync::atomic::AtomicBool::new(false),
             taken: std::sync::atomic::AtomicBool::new(false),
+            refused: Default::default(),
         }
     }
 
@@ -2072,7 +2193,20 @@ impl Received {
     /// A request is about to leave, and may take effect from now on. Returns what
     /// [`Self::taken`] said before it, for [`Self::untaken`].
     pub(crate) fn sending(&self) -> bool {
+        self.refused
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         self.taken.swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Only an explicit refusal with no earlier unresolved write proves non-delivery.
+    pub(crate) fn refusal(&self, earlier: bool) {
+        self.untaken(earlier);
+        self.refused
+            .store(!earlier, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn refused(&self) -> bool {
+        self.refused.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The last request provably did nothing: it never left, or the destination refused it. What

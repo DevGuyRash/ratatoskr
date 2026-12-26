@@ -91,6 +91,9 @@ pub(crate) struct Record {
     /// to have created none (§10.6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exchanging: Option<Exchanging>,
+    /// Installed exchanges whose sealed recovery copies still need acknowledgement.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retire_exchanges: Vec<rtk_types::RequestId>,
 }
 
 /// An activated exchange: its journaled request, and what the person confirmed, which finishes the
@@ -107,8 +110,10 @@ pub(crate) struct Activation {
     pub confirmation: Signed<CeremonyConfirmation>,
     /// The controllers' grants it was confirmed with.
     pub signed: Vec<Signed<rtk_secrets::policy::ControllerGrant>>,
-    /// Those to this principal, with their evidence.
-    pub own: Vec<GrantFacts>,
+    /// One verified controller statement per recipient and clause. Older
+    /// pending exchanges kept only the grants to this principal here.
+    #[serde(rename = "own")]
+    pub verified: Vec<GrantFacts>,
 }
 
 impl Record {
@@ -264,7 +269,7 @@ pub(crate) fn save_rotation(state: &Path, record: &Record) -> Result<()> {
 pub(crate) async fn remove_unactivated(state: &Path, handle: SecretHandleId) -> Result<()> {
     let _write = lock(handle).await;
     match load(state, handle) {
-        Ok(record) if record.activation.is_none() => {}
+        Ok(record) if record.activation.is_none() && record.exchanging.is_none() => {}
         Ok(_) => return Ok(()),
         Err(error) if error.outcome() == Outcome::NotFound => return Ok(()),
         Err(error) => return Err(error),
@@ -276,8 +281,17 @@ pub(crate) async fn remove_unactivated(state: &Path, handle: SecretHandleId) -> 
         Err(error) => Err(error.into()),
     }
 }
-/// Drop a rotation once its generation is the active record.
+/// An end forbids activation but cannot discard the only route back to the
+/// issuer. Every cleanup of an ended handle observes the same rule.
 pub(crate) fn remove_rotation(state: &Path, handle: SecretHandleId) -> Result<()> {
+    if load_rotation(state, handle)?.is_some_and(|rotation| rotation.exchanging.is_some()) {
+        return Ok(());
+    }
+    finish_rotation(state, handle)
+}
+
+/// The activated generation is durable, or the exchange has been settled.
+pub(crate) fn finish_rotation(state: &Path, handle: SecretHandleId) -> Result<()> {
     let directory = state.join(ROTATIONS);
     match std::fs::remove_file(directory.join(format!("{}.rce", handle.to_bare_string()))) {
         Ok(()) => Ok(rtk_crypto::private_fs::sync_directory(directory)?),
@@ -340,10 +354,11 @@ pub(crate) fn load_exchanging(
 ) -> Result<Option<Record>> {
     for directory in [RECORDS, ROTATIONS] {
         if let Some(record) = load_from::<Record>(state, directory, handle)?
-            && record
-                .exchanging
-                .as_ref()
-                .is_some_and(|exchanging| exchanging.request == request)
+            && (record.retire_exchanges.contains(&request)
+                || record
+                    .exchanging
+                    .as_ref()
+                    .is_some_and(|exchanging| exchanging.request == request))
         {
             return Ok(Some(record));
         }

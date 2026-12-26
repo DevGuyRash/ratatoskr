@@ -25,16 +25,14 @@ fn mra2_clause(policy: &UsePolicy) -> Option<&UseClause> {
 }
 
 /// Apply the creator's signed ceiling to the anchored lineage before allocating releases.
-/// Existing slices must be reconciled explicitly after a reduction; only a new, unsliced
-/// lineage can resume immediately. No policy can raise an existing lineage's ceiling.
-pub(crate) fn apply_policy_cap(
-    ledger: &mut LeakageLedger,
-    policy: &UsePolicy,
-    new_lineage: bool,
-) -> Result<()> {
+/// A registration can survive a missing activation. Only reconcile a pause caused
+/// here on a ledger that has never allocated a slice. Existing pauses and allocations stand.
+pub(crate) fn apply_policy_cap(ledger: &mut LeakageLedger, policy: &UsePolicy) -> Result<()> {
     if let Some(cap) = policy.q_l {
+        let unsliced =
+            ledger.status() == rtk_secrets::ledger::LedgerStatus::Active && !ledger.has_slices();
         ledger.lower_cap(cap)?;
-        if new_lineage && ledger.status() == rtk_secrets::ledger::LedgerStatus::Paused {
+        if unsliced && ledger.status() == rtk_secrets::ledger::LedgerStatus::Paused {
             ledger.reconcile_slices(&std::collections::BTreeMap::new())?;
         }
     }
@@ -451,7 +449,6 @@ impl Custodian {
                         inventory.clone(),
                         now,
                     )?;
-                    let minted_before = txn.registry().ledgers().contains_key(&policy.lineage);
                     let existing = txn.handle(&policy.handle).cloned();
                     // The register says which lineage a value is of, and the policy only proposes
                     // one (CI-3′): a value held here before stays one secret, with one budget.
@@ -526,7 +523,6 @@ impl Custodian {
                         txn.verifier = Some(verifier);
                         lineage = registered?;
                     }
-                    let new_lineage = !minted_before;
                     let slice = leak_slice(lineage, keys.ledger_owner());
                     // The lineage's ledger: joined if this custodian already holds it.
                     let ledgers = txn.registry_mut().ledgers_mut();
@@ -547,7 +543,7 @@ impl Custodian {
                     // first accepted: delivering it again changes nothing.
                     if !held_generation {
                         if lineage == policy.lineage {
-                            apply_policy_cap(ledger, &policy, new_lineage)?;
+                            apply_policy_cap(ledger, &policy)?;
                         } else {
                             join_policy_cap(ledger, &policy, slice)?;
                         }
@@ -615,6 +611,8 @@ impl Custodian {
                             txn.record(
                                 keys,
                                 UseLedgerEntry {
+                                    readers: Default::default(),
+                                    scope: None,
                                     seq: 0,
                                     use_class: None,
                                     handle: policy.handle,

@@ -1141,7 +1141,7 @@ fn a_caller_uses_a_bound_secret_through_the_local_api() {
 async fn local_use() {
     let _serial = SERIAL.lock().await;
     let r = Running::start("", None).await;
-    r.grant(&["secret:use"]).await;
+    r.grant(&["secret:use", "reconcile"]).await;
     let origin = r.url.strip_suffix("/hook").unwrap().to_owned();
     let custody = Custody::claiming(
         rtk_types::CustodianClass::Sc1,
@@ -1286,7 +1286,7 @@ async fn local_use() {
     assert_eq!(again.output, first.output);
     // What it returned is the caller's. Bob, another member, is outside the audience of the call, so
     // its request and its result are not for him (§6.3). He reads that each attempt ended, the refused
-    // one's too, with nothing of an answer, and in the secret's use ledger how this one did (§7.11).
+    // one's too, but the secret's use ledger is only for its creator and recipients (§7.11).
     let told = async || {
         let bob = &r.base.bob.endpoint;
         let (mut details, mut results, mut uses) = (Vec::new(), 0, Vec::new());
@@ -1331,7 +1331,23 @@ async fn local_use() {
     assert_eq!(Some(*made), first.attempt);
     assert_eq!((of_refused, of_made), (&nothing, &nothing));
     assert_eq!(results, 0, "the result is not for another member");
-    assert_eq!(uses, [(handle, None)], "the use was made, once");
+    assert!(uses.is_empty(), "another member must not read this use");
+    let alice = &r.base.alice.endpoint;
+    let mut own = Vec::new();
+    for row in alice.history(r.base.space).await.unwrap() {
+        if let Ok(envelope) = alice.body(row.message).await
+            && let rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) =
+                envelope.payload
+            && name == "rtk.secret.use-ledger/1"
+        {
+            let entry: rtk_proto::Signed<rtk_custodian::UseLedgerEntry> =
+                rtk_codec::from_slice(&body).unwrap();
+            if entry.statement.attempt == first.attempt {
+                own.push((entry.statement.handle, entry.statement.outcome));
+            }
+        }
+    }
+    assert_eq!(own, [(handle, None)], "the creator sees the use once");
     // Its deadline cannot make it a use that did not happen.
     let late = within(
         rtk_types::Timestamp::from_millis(1),
@@ -1476,6 +1492,39 @@ async fn local_use() {
         "the custodian's own record says the same"
     );
 
+    // Lose the endpoint's last write after each reply. Only the 404 proves non-delivery.
+    for (id, status) in [(9, 404), (10, 500)] {
+        r.sink.queue_reply(Answer::Fail(status));
+        rtk_env::failpoints::set("executor.pb3", rtk_env::failpoints::Action::Error);
+        let lost = cancel(id, id).await;
+        rtk_env::failpoints::remove("executor.pb3");
+        assert_eq!(lost, unknown);
+    }
+    context.close_joins().await;
+    context.resume_joins().await;
+    let runner = rtk_sdk::EffectRunner::new(r.base.alice.endpoint.clone());
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    while runner
+        .standing(r.base.space, rtk_types::RequestId::from_bytes([9; 16]))
+        .await
+        .unwrap()
+        != rtk_sdk::EffectStanding::NotDone
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "lost refusal was not settled"
+        );
+        tokio::time::sleep(ROUND).await;
+    }
+    assert!(matches!(
+        runner
+            .standing(r.base.space, rtk_types::RequestId::from_bytes([10; 16]))
+            .await
+            .unwrap(),
+        rtk_sdk::EffectStanding::Started | rtk_sdk::EffectStanding::AwaitsReconciler
+    ));
+    context.close_joins().await;
+
     // The secrets end. What began before that is still answered by its record, and nothing else is.
     for handle in [handle, forge] {
         rtkd_core::ops::dispatch(
@@ -1505,7 +1554,7 @@ async fn local_use() {
     tokio::time::sleep(ROUND).await;
     assert_eq!(
         r.sink.deliveries().len(),
-        4,
+        6,
         "one delivery for each request"
     );
     assert!(!holds(&context.state_dir, shared_secret(&raw).as_bytes()));
@@ -3824,6 +3873,77 @@ async fn provider_call() {
     assert_eq!(amounts().await, held, "its reservation is released");
 
     assert!(!holds(&context.state_dir, key.as_bytes()));
+    drop(context);
+    r.close().await;
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn a_signed_webhook_lost_after_the_sink_replied_is_settled_only_by_its_status() {
+    world::on_large_stack(lost_sink_answers);
+}
+
+#[cfg(feature = "test-support")]
+async fn lost_sink_answers() {
+    let _serial = SERIAL.lock().await;
+    let r = Running::start_as(rtk_proto::PrincipalKind::Agent, "", None).await;
+    r.grant(&["webhook:register:egress", "secret:use", "reconcile"])
+        .await;
+    let origin = r.url.strip_suffix("/hook").unwrap();
+    let handle = r
+        .custody
+        .secret(
+            &r.alice.context.state_dir,
+            &r.base.alice,
+            r.base.space,
+            rtk_types::SecretKind::MacKey,
+            shared_secret(&random()).as_bytes(),
+            vec![deliveries(origin, "/hook")],
+        )
+        .await;
+    let view = approved(
+        &r,
+        &WebhookRegisterRequest {
+            stance: WebhookStance::E3AtMostOnce,
+            signing: WebhookSigning::CompatHmac,
+            signing_handle: Some(handle),
+            selector: Some("kind:text".into()),
+            ..r.request(WebhookKind::Egress)
+        },
+    )
+    .await;
+    let id = r.prove(&view).await.registration;
+    let lose = async |text: &'static str| {
+        rtk_env::failpoints::set("executor.pb3", rtk_env::failpoints::Action::Error);
+        let message = r.says(text, |_| {}).await;
+        r.becomes(id, message, WebhookUndeliveredState::OutcomeUnknown)
+            .await;
+        rtk_env::failpoints::remove("executor.pb3");
+        message
+    };
+    let delivered = lose("accepted").await;
+    r.sink.queue_reply(Answer::Fail(404));
+    let rejected = lose("declined").await;
+    r.sink.queue_reply(Answer::Fail(500));
+    let ambiguous = lose("unknown").await;
+    r.stop_worker().await;
+    let mut context = (*r.alice.context).clone();
+    context.custodian = Some(rtkd_core::custody::CustodianPeer::Remote(Arc::new(
+        r.custody.remote(&context.state_dir, true).await,
+    )));
+    context.close_joins().await;
+    context.resume_joins().await;
+    r.start_worker();
+    awaited("the acknowledged delivery to leave the queue", || async {
+        r.undelivered(id, delivered).await.is_none()
+    })
+    .await;
+    r.becomes(id, rejected, WebhookUndeliveredState::Rejected)
+        .await;
+    r.becomes(id, ambiguous, WebhookUndeliveredState::OutcomeUnknown)
+        .await;
+    context.close_joins().await;
+    assert_eq!(r.sink.deliveries().len(), 3);
     drop(context);
     r.close().await;
 }

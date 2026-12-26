@@ -706,7 +706,10 @@ async fn prepare_put(
             OperationId::SecretPut,
             Outcome::CeremonyRequired,
             Some(proposal.id),
-            Some("confirm the secret's activation; the custodian then generates its value"),
+            Some(&format!(
+                "Confirm activation to generate the secret. It expires by {} including the space's retention limit.",
+                policy.expires.rfc3339()
+            )),
         );
     }
     drop(_write);
@@ -886,15 +889,28 @@ async fn plan_record(
     {
         tracing::warn!(target: "rtk_service", %reason, "refused a secret with a veiled use");
     }
+    // The message burns at the retention ceiling (§8.5). Its sequencing time
+    // is not known yet, so sign the conservative deadline from proposal time.
+    let ceiling = endpoint
+        .endpoint()
+        .managed_policy(metadata.space)
+        .await
+        .map_err(domain)?
+        .retention_ceiling;
+    let created_at = endpoint.endpoint().now();
     let mut policy = policy_from_input(
         metadata,
         principal,
         recipients,
-        endpoint.endpoint().now(),
+        created_at,
         slot,
         // Whether another host builds the cell is for its custodian to say at the use.
         !local || !matches!(info.t_cell, rtk_custodian::TCellStatus::Unavailable { .. }),
     )?;
+    if let Some(limit) = ceiling {
+        policy.expires = policy.expires.min(created_at.saturating_add(limit));
+        policy.validate(created_at).map_err(domain)?;
+    }
     endpoint
         .endpoint()
         .secret_burn(metadata.space, policy.expires)
@@ -1004,10 +1020,10 @@ async fn plan_record(
         class: rtk_proto::CeremonyClass::SecretActivation,
         principal,
         decision,
-        created_at: endpoint.endpoint().now(),
+        created_at,
         expiry: policy
             .expires
-            .min(endpoint.endpoint().now().saturating_add(proposal_lifetime)),
+            .min(created_at.saturating_add(proposal_lifetime)),
     };
     let record = crate::secret_state::Record {
         space: request.space,
@@ -1039,6 +1055,7 @@ async fn plan_record(
         outbox: None,
         held: false,
         exchanging: None,
+        retire_exchanges: Vec::new(),
     };
     Ok((record, request))
 }
@@ -1324,9 +1341,15 @@ fn policy_from_input(
                         .ok_or_else(|| {
                             Error::refused(Outcome::NotAdmitted, "slice recipient custodian")
                         })?;
+                    // Fresh counts restart at one. Carried counts instead retain the
+                    // signed slice ID and basis (CountBudget::carry_into).
+                    let digest = rtk_proto::tagged_digest(
+                        "ratatoskr.secret.fresh-slice/1",
+                        &(handle, slot.generation, index as u64),
+                    )
+                    .map_err(domain)?;
                     let mut id = [0u8; 16];
-                    id[..8].copy_from_slice(&(index as u64).to_be_bytes());
-                    id[8..].copy_from_slice(&handle.as_bytes()[..8]);
+                    id.copy_from_slice(&digest[..16]);
                     Ok(SliceGrant {
                         id: SliceId(id),
                         custodian,
@@ -1826,7 +1849,7 @@ pub fn render_activation(
         ));
     }
     text.push_str("If it is for another of your devices, compare the key with what `rtk custodian get` shows there.\n");
-    text.push_str("The uses below need no further confirmation until then. Revoking the secret ends them sooner.\n");
+    text.push_str("This deadline includes the space's retention ceiling at creation. A burn, revocation or shorter retention policy can end use sooner.\n");
     use std::fmt::Write;
     if shared(&policy) {
         let _ = writeln!(
@@ -2135,14 +2158,12 @@ async fn ceremony_inner(
         .secret_burn(record.space, record.policy.expires)
         .await
         .map_err(domain)?;
-    let me = endpoint.principal();
     let activation = Activation {
         confirmation: confirmation.clone(),
         signed: grants.clone(),
-        own: grants_by_use
-            .into_iter()
-            .filter(|((_, recipient), _)| *recipient == me)
-            .map(|(_, (grant, _))| grant)
+        verified: grants_by_use
+            .into_values()
+            .map(|(grant, _)| grant)
             .collect(),
     };
     let answer = match creation::activation_decision(&record.proposal.decision)?.1 {
@@ -2203,20 +2224,46 @@ async fn install(
         }
         _ => return Err(Error::malformed("secret activation reply")),
     };
+    creation::prepare_receipts(&context.state_dir, &mut record)?;
     record.exchanging = None;
     record.grants = Vec::new();
+    let publishes_grants = activation.as_ref().is_some_and(|a| !a.verified.is_empty());
     if let Some(Activation {
         confirmation,
         signed,
-        own,
+        verified,
     }) = activation
     {
-        record.grants = own;
+        record.grants = verified
+            .iter()
+            .filter(|facts| facts.grant.statement.recipient == endpoint.principal())
+            .cloned()
+            .collect();
         // Every recipient's custodian checks the same confirmation, over the same grants.
         let mut bundle = rtk_custodian::PolicyBundle::decode(&payload.policy).map_err(domain)?;
         bundle.activation = Some(confirmation.clone());
         bundle.grants = signed;
         payload.policy = bundle.encode().map_err(domain)?;
+        if !verified.is_empty() {
+            use rtk_custodian::protocol::{GateAnswer, GateCall};
+            // The creator records the activation even for a generation it
+            // gives away entirely. No cell or recipient use is required.
+            match peer(context)?
+                .gate(GateCall::ActivatedGrants {
+                    space: record.space,
+                    policy: Box::new(record.policy.clone()),
+                    grants: verified,
+                })
+                .await?
+            {
+                GateAnswer::Done => {}
+                GateAnswer::Refused(outcome) => {
+                    return Err(Error::refused(outcome, "activation ledger"));
+                }
+                _ => return Err(Error::malformed("activation ledger")),
+            }
+            payload.handle = bundle.with_grant_labels(payload.handle);
+        }
         record.activation = Some(confirmation);
     }
     // Every member reads from it whose secret and which generation this is.
@@ -2226,7 +2273,21 @@ async fn install(
         .map_err(|_| Error::refused(Outcome::Failed, "secret installation"))?;
     // An activated rotation becomes the active record (§7.11 "rotate").
     crate::secret_state::save(&context.state_dir, &record)?;
-    crate::secret_state::remove_rotation(&context.state_dir, record.policy.handle)?;
+    crate::secret_state::finish_rotation(&context.state_dir, record.policy.handle)?;
+    if !record.retire_exchanges.is_empty() {
+        // The installed record owns the envelopes now. A lost acknowledgement
+        // leaves its request there for the reconciler.
+        if let Err(error) = creation::retire_installed(context, endpoint, &mut record).await {
+            tracing::debug!(outcome = %error.outcome(), "exchange receipt deferred");
+        }
+    }
+    if publishes_grants {
+        // Ordered before the secret's send in the same outbox. The regular
+        // reception loop also drains this duty on restart and reconnect.
+        if let Err(error) = crate::secret_reception::drain_uses(endpoint, peer(context)?).await {
+            tracing::warn!(outcome = %error.outcome(), "activation ledger waits");
+        }
+    }
     let message = crate::secret_ends::deliver(context, endpoint, &mut record).await?;
     Ok((record, message))
 }
@@ -2327,6 +2388,13 @@ async fn revoke(handle: SecretHandleId, context: Arc<DispatchContext>) -> Result
         Err(error) => return Err(error),
     };
     let ending = crate::secret_ends::end(&context, space, handle, false).await?;
+    let pending = match crate::secret_state::load_rotation(&context.state_dir, handle)? {
+        Some(rotation) => rotation.exchanging,
+        None if made_elsewhere.is_none() => {
+            crate::secret_state::load(&context.state_dir, handle)?.exchanging
+        }
+        None => None,
+    };
     // What follows waits for another device, and holds up nobody.
     drop(write);
     if let Err(error) = &ending.stopped {
@@ -2336,6 +2404,13 @@ async fn revoke(handle: SecretHandleId, context: Arc<DispatchContext>) -> Result
         "It is stopped on this device."
     } else {
         "This daemon uses it no more, but its custodian could not be told yet."
+    };
+    let here = match &pending {
+        Some(exchange) => format!(
+            "{here} Exchange {} is still open. The daemon asks the issuer to close it where supported. Check the credential at the issuer and revoke it there if needed. Once none remains, settle any outstanding request as abandoned with rtk reconcile.",
+            exchange.request
+        ),
+        None => here.to_owned(),
     };
     // The device that made it vouches for it until it hears of this.
     let unconfirmed = match made_elsewhere {
@@ -2352,7 +2427,9 @@ async fn revoke(handle: SecretHandleId, context: Arc<DispatchContext>) -> Result
         Err(error) => error.outcome() == Outcome::NotFound,
     };
     let (outcome, elsewhere) = match ending.published {
-        Ok(crate::secret_state::Published::At(position)) if ending.stopped.is_ok() => {
+        Ok(crate::secret_state::Published::At(position))
+            if ending.stopped.is_ok() && pending.is_none() =>
+        {
             if let Some(unconfirmed) = unconfirmed {
                 return crate::api::reported(
                     OperationId::SecretRevoke,
@@ -2870,46 +2947,71 @@ pub(crate) async fn queue_ledger(
     space: rtk_types::SpaceId,
     ledger: &rtk_proto::Signed<rtk_custodian::UseLedgerEntry>,
 ) -> Result<rtk_sdk::OutboxId> {
+    if ledger.statement.event == rtk_custodian::LedgerEvent::Use {
+        rtk_env::failpoint!("secret.use.before_queue")
+            .map_err(|_| Error::refused(Outcome::Failed, "use ledger queue"))?;
+    }
     let body = rtk_codec::to_vec(ledger).map_err(domain)?;
-    queue_record(endpoint, space, "rtk.secret.use-ledger/1", body).await
+    if ledger
+        .statement
+        .scope
+        .is_some_and(|scope| scope.space != space)
+    {
+        return Err(Error::refused(Outcome::PolicyDenied, "use ledger space"));
+    }
+    queue_record(
+        endpoint,
+        space,
+        &ledger.statement.readers,
+        "rtk.secret.use-ledger/1",
+        body,
+    )
+    .await
 }
 /// The same for a summary of uses that judged a signature and refused it.
 #[cfg(all(any(unix, windows), feature = "notify"))]
 pub(crate) async fn queue_rejections(
     endpoint: &rtk_sdk::Endpoint,
     space: rtk_types::SpaceId,
+    readers: &std::collections::BTreeSet<rtk_types::PrincipalId>,
     uses: &impl serde::Serialize,
 ) -> Result<rtk_sdk::OutboxId> {
     let body = rtk_codec::to_vec(uses).map_err(domain)?;
-    queue_record(endpoint, space, "rtk.secret.uses-rejected/1", body).await
+    queue_record(endpoint, space, readers, "rtk.secret.uses-rejected/1", body).await
 }
 async fn queue_record(
     endpoint: &rtk_sdk::Endpoint,
     space: rtk_types::SpaceId,
+    readers: &std::collections::BTreeSet<rtk_types::PrincipalId>,
     name: &str,
     body: Vec<u8>,
 ) -> Result<rtk_sdk::OutboxId> {
+    if readers.is_empty() {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "missing use ledger audience",
+        ));
+    }
     let position = endpoint.space_position(space).await.map_err(domain)?;
-    let intent = rtk_proto::tagged_digest("ratatoskr.secret.use-ledger-post", &(space, &body))
-        .map_err(domain)?;
+    let intent =
+        rtk_proto::tagged_digest("ratatoskr.secret.use-ledger-post", &(space, readers, &body))
+            .map_err(domain)?;
     let key = rtk_types::RequestId::from_bytes(
         intent[..16]
             .try_into()
             .map_err(|_| Error::malformed("use-ledger post key"))?,
     );
+    let mut compose = rtk_sdk::Compose::new(
+        space,
+        position.main_thread,
+        rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+            name: name.into(),
+            body,
+        }),
+    );
+    compose.audience = rtk_proto::Audience::Principals(readers.clone());
     endpoint
-        .send_idempotent(
-            rtk_sdk::Compose::new(
-                space,
-                position.main_thread,
-                rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
-                    name: name.into(),
-                    body,
-                }),
-            ),
-            key,
-            intent,
-        )
+        .send_idempotent(compose, key, intent)
         .await
         .map_err(domain)
 }

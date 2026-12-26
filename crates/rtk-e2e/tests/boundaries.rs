@@ -603,9 +603,186 @@ async fn an_expired_activation_proposal_activates_nothing_postgres() {
     expired_activation(common::Backend::Postgres).await;
 }
 
+/// D4: a confirmed grant is already visible before any use. Two first
+/// mounts and a restart do not create new grants. A rotation does.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pass_through_grants_follow_activation_and_rotation() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    let (handle, proposal) = fixture.import(&canary).await;
+    completed(
+        fixture
+            .daemon
+            .call::<ops::Confirm>(&fixture.confirm(&proposal).await)
+            .await,
+    );
+    let view = completed(
+        fixture
+            .daemon
+            .call::<ops::SecretGet>(&SecretRequest { handle })
+            .await,
+    );
+    let label = format!("revealed by equivalence to {}", fixture.up.principal);
+    assert!(view.handle.decode().unwrap().labels().contains(&label));
+    let grants = fixture.ledger(handle).await;
+    assert_eq!(grants.len(), 1);
+    let grant = &grants[0];
+    assert_eq!(grant.event, rtk_custodian::LedgerEvent::Grant);
+    assert!(grant.reveal_equivalent && grant.stamp.is_none());
+    assert_eq!(grant.use_name, "contained-0");
+    assert_eq!(grant.destination, fixture.api.origin());
+    let scope = grant.scope.unwrap();
+    assert_eq!(scope.generation.0, 1);
+    assert_eq!(scope.grantee, Some(fixture.up.principal));
+    fixture.restart(None).await;
+    let mount = format!("CREDENTIAL={handle}@{}", fixture.api.origin());
+    let pinned = fixture.api.origin();
+    let tool = r#"curl --silent --fail -H "Authorization: Bearer $CREDENTIAL" "$1/resource""#;
+    let args = [
+        "run",
+        "--secret",
+        &mount,
+        "--",
+        "/usr/bin/sh",
+        "-c",
+        tool,
+        "tool",
+        &pinned,
+    ];
+    let (a, b) = tokio::join!(
+        fixture.daemon.cli(&args, None),
+        fixture.daemon.cli(&args, None)
+    );
+    assert!(a.0.success() && b.0.success());
+    assert_eq!(fixture.api.authorized(), 2);
+    fixture.restart(None).await;
+    let (_, proposal) = fixture
+        .generate(
+            serde_json::json!({"kind":"token","bytes":32}),
+            Some(handle),
+            |_| {},
+        )
+        .await;
+    let proposal = proposal.expect_err("a new grant");
+    completed(
+        fixture
+            .daemon
+            .call::<ops::Confirm>(&fixture.confirm(&proposal).await)
+            .await,
+    );
+    let grants: Vec<_> = fixture
+        .ledger(handle)
+        .await
+        .into_iter()
+        .filter(|e| e.event == rtk_custodian::LedgerEvent::Grant)
+        .collect();
+    assert_eq!(grants.len(), 2);
+    assert_eq!(grants[0], *grant);
+    assert_eq!(grants[1].scope.unwrap().generation.0, 2);
+    assert_eq!(grants[1].use_name, "contained-0");
+    assert_ne!(grants[1].scope.unwrap().grant_digest, scope.grant_digest);
+    fixture.stop().await;
+}
+
 /// SEC-7.11-REVOKE-BURN: revoking a secret stops its later uses. The creator's custodian stops
 /// first; the broker, as every deployment runs it, commits the revocation to the authority journal
 /// of the space.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_use_reply_is_published_once_even_after_revocation() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    let (handle, proposal) = fixture.import(&canary).await;
+    completed(
+        fixture
+            .daemon
+            .call::<ops::Confirm>(&fixture.confirm(&proposal).await)
+            .await,
+    );
+    fixture
+        .restart(Some(
+            "secret.use.after_answer=crash,secret.use.before_queue=error",
+        ))
+        .await;
+    let mount = format!("CREDENTIAL={handle}@{}", fixture.api.origin());
+    let pinned = fixture.api.origin();
+    let tool = r#"curl --silent -H "Authorization: Bearer $CREDENTIAL" "$1/resource""#;
+    let _ = fixture
+        .daemon
+        .run_cli(
+            true,
+            &[
+                "run",
+                "--secret",
+                &mount,
+                "--",
+                "/usr/bin/sh",
+                "-c",
+                tool,
+                "tool",
+                &pinned,
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(fixture.api.authorized(), 1);
+    assert!(
+        String::from_utf8_lossy(&fixture.daemon.process.as_ref().unwrap().stderr())
+            .contains("rtk failpoint secret.use.after_answer: crash")
+    );
+    fixture.restart(Some("secret.use.before_queue=error")).await;
+    let view = completed(
+        fixture
+            .daemon
+            .call::<ops::SecretGet>(&SecretRequest { handle })
+            .await,
+    );
+    assert_eq!(view.handle.decode().unwrap().budget_remaining(), Some(1));
+    completed(
+        fixture
+            .daemon
+            .call::<ops::SecretRevoke>(&SecretRequest { handle })
+            .await,
+    );
+    assert!(
+        !fixture
+            .ledger(handle)
+            .await
+            .iter()
+            .any(|entry| entry.stamp.is_some())
+    );
+    for _ in 0..2 {
+        fixture.restart(None).await;
+        let spends = tokio::time::timeout(support::WAIT, async {
+            loop {
+                let entries = fixture.ledger(handle).await;
+                let spends: Vec<_> = entries
+                    .into_iter()
+                    .filter(|entry| entry.stamp.is_some())
+                    .collect();
+                if !spends.is_empty() {
+                    break spends;
+                }
+                fixture.restart(None).await;
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        })
+        .await
+        .expect("the space received the signed debit");
+        assert_eq!(spends.len(), 1);
+        assert_eq!(spends[0].scope.unwrap().space, fixture.up.solo.space);
+        assert!(matches!(
+            spends[0].stamp,
+            Some(rtk_secrets::budget::SpendStamp::Partitioned { ordinal: 1, .. })
+        ));
+        assert!(spends[0].attempt.is_some());
+        assert!(spends[0].outcome.is_none());
+        assert_eq!(fixture.api.authorized(), 1);
+    }
+    fixture.stop().await;
+}
+
 #[cfg(target_os = "linux")]
 async fn revoke_then_run(backend: common::Backend, used_first: bool) {
     let canary = Canary::generate(&mut rand_core::OsRng);
@@ -2141,6 +2318,27 @@ async fn rotated_key(backend: common::Backend, interrupt: bool) {
         );
         assert_eq!(public_key(&fixture, handle).await, second);
     }
+    let mut audit = rtk_secrets::budget::SpendAudit::default();
+    let mut spends = Vec::new();
+    for entry in fixture.ledger(handle).await {
+        if let Some(stamp @ rtk_secrets::budget::SpendStamp::Partitioned { ordinal, .. }) =
+            entry.stamp
+        {
+            let scope = entry.scope.unwrap();
+            assert_eq!(scope.space, fixture.up.solo.space);
+            assert_eq!(scope.principal, fixture.up.principal);
+            audit
+                .observe(stamp)
+                .expect("fresh counts never repeat a spend");
+            spends.push((scope.generation.0, ordinal, stamp));
+        }
+    }
+    assert_eq!(
+        spends.iter().map(|&(g, n, _)| (g, n)).collect::<Vec<_>>(),
+        [(1, 1), (1, 2), (2, 1)]
+    );
+    assert!(audit.observe(spends[2].2).is_err());
+    assert!(audit.contradicted());
     fixture.stop().await;
 }
 #[cfg(target_os = "linux")]
@@ -2355,6 +2553,10 @@ async fn an_exchange_whose_answer_was_lost_is_finished_from_custody_after_a_rest
         crashed.map(|response| response.reply)
     );
     assert_eq!(fixture.api.redeemed(), 1);
+    fixture.restart(Some("secret.exchange.recover=error")).await;
+    let open = unknown_effects(&fixture.daemon).await;
+    assert_eq!(open.len(), 1);
+    let (space, request) = (open[0].space, open[0].request);
     fixture.restart(None).await;
     settled(&fixture.daemon).await;
     // Installing follows the settlement in the same pass.
@@ -2371,6 +2573,22 @@ async fn an_exchange_whose_answer_was_lost_is_finished_from_custody_after_a_rest
     .expect("the secret works without another activation");
     assert!(ran(&response));
     assert_eq!(fixture.api.redeemed(), 1, "and nothing was redeemed again");
+    let (runtime, client) = fixture.offline().await;
+    let runner = rtk_sdk::EffectRunner::new(runtime.endpoint().clone());
+    assert_eq!(
+        runner.standing(space, request).await.unwrap(),
+        rtk_sdk::EffectStanding::Done
+    );
+    assert!(
+        runner
+            .done_response(space, request)
+            .await
+            .unwrap()
+            .is_none_or(|r| r.body.is_empty())
+    );
+    drop(runner);
+    fixture.online(runtime, client).await;
+    assert!(ran(&use_once(&fixture, handle).await));
     fixture.stop().await;
 }
 
@@ -2413,6 +2631,100 @@ async fn an_orphaned_credential_is_revoked_at_its_issuer() {
     assert_eq!(fixture.api.revoked(), 1);
     assert_eq!(fixture.api.redeemed(), 1);
     fixture.stop().await;
+}
+
+/// §10.6. End an exchange before recovery can install it. In one case only the issuer
+/// has the answer, in the other the custodian already sealed it before the endpoint died.
+#[cfg(target_os = "linux")]
+async fn end_during_exchange(rotation: bool) {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    let previous = if rotation {
+        let (handle, first) = fixture
+            .generate(
+                serde_json::json!({"kind": "token", "bytes": 32}),
+                None,
+                |_| {},
+            )
+            .await;
+        let first = first.expect_err("activation is required");
+        completed(
+            fixture
+                .daemon
+                .call::<ops::Confirm>(&fixture.confirm(&first).await)
+                .await,
+        );
+        fixture.api.lose_tokens();
+        fixture.restart(Some("secret.exchange.recover=error")).await;
+        Some(handle)
+    } else {
+        fixture.restart(Some("executor.pb3=crash")).await;
+        None
+    };
+    let settlement_url = format!("{}/oauth/settle", fixture.api.origin());
+    let (handle, proposal) = fixture
+        .exchange_with(
+            rtk_testkit::credential_api::AUTHORIZATION_CODE.as_bytes(),
+            |request| {
+                if let Some(previous) = previous {
+                    request["rotates"] = serde_json::json!(previous);
+                }
+                request["exchange"]["settlement_url"] = settlement_url.into();
+            },
+        )
+        .await;
+    let confirmation = fixture.confirm(&proposal).await;
+    let reply = fixture
+        .daemon
+        .client
+        .call::<ops::Confirm>(&confirmation, support::WAIT)
+        .await;
+    if rotation {
+        assert_eq!(Some(handle), previous);
+        assert!(matches!(
+            reply.unwrap().reply,
+            Reply::Reported {
+                outcome: rtk_types::Outcome::OutcomeUnknown { .. },
+                ..
+            }
+        ));
+    } else {
+        assert!(reply.is_err());
+        fixture.restart(Some("secret.exchange.recover=error")).await;
+    }
+    assert_eq!(fixture.api.redeemed(), 1);
+    let end = fixture
+        .daemon
+        .call::<ops::SecretRevoke>(&SecretRequest { handle })
+        .await;
+    assert!(matches!(
+        end.reply,
+        Reply::Reported {
+            outcome: rtk_types::Outcome::DurablyQueued,
+            ..
+        }
+    ));
+    assert_eq!(fixture.api.revoked(), 0);
+    for _ in 0..2 {
+        fixture.restart(None).await;
+        settled(&fixture.daemon).await;
+        assert_eq!(fixture.api.revoked(), 1);
+        assert_eq!(fixture.api.redeemed(), 1);
+        assert!(!ran(&use_once(&fixture, handle).await));
+    }
+    fixture.stop().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ending_an_unknown_rotation_keeps_the_duty_to_close_the_issuers_key() {
+    end_during_exchange(true).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ending_a_sealed_but_uninstalled_exchange_revokes_instead_of_installing() {
+    end_during_exchange(false).await;
 }
 
 /// §10.6, §7.11 "rotate": a rotation by an exchange whose end nobody knows is not replaced by another
@@ -2580,6 +2892,120 @@ async fn a_secret_use_whose_answer_was_lost_is_settled_from_custody() {
     fixture.stop().await;
 }
 
+/// §7.11 step 4. PB2 follows the journal acknowledgment, before the
+/// runner forwards anything to the custodian. Each fixture makes one request.
+#[cfg(target_os = "linux")]
+async fn check_journaled_use(
+    fixture: &mut secret::Fixture,
+    handle: rtk_types::SecretHandleId,
+    clause: &str,
+    scanner: &CanaryScanner,
+    raw: &[u8],
+) {
+    assert!(
+        String::from_utf8_lossy(&fixture.daemon.process.as_ref().unwrap().stderr())
+            .contains("rtk failpoint executor.pb2: crash")
+    );
+    let (runtime, client) = fixture.offline().await;
+    let sdk = runtime.endpoint();
+    let mut found = 0;
+    for message in sdk.history(fixture.up.solo.space).await.unwrap() {
+        if message.kind != rtk_types::Kind::Request {
+            continue;
+        }
+        let rtk_proto::Payload::Request(req) = sdk.body(message.message).await.unwrap().payload
+        else {
+            continue;
+        };
+        if req.op != "secret.use" {
+            continue;
+        }
+        found += 1;
+        let Some(MessageContent::Request {
+            request: Some(request),
+            ..
+        }) = sdk.message_view(message.message).await.unwrap().content
+        else {
+            panic!("the journal's request");
+        };
+        let attempt = rtk_sdk::EffectRunner::new(sdk.clone())
+            .journaled_attempt(message.message.space, request)
+            .await
+            .unwrap()
+            .expect("acknowledged before custody");
+        assert_eq!(attempt.statement.request_id, request);
+        assert!(scanner.scan(&req.args).is_empty());
+        assert!(!req.args.windows(raw.len()).any(|bytes| bytes == raw));
+        let (id, name, params, digest): (
+            rtk_types::SecretHandleId,
+            String,
+            Option<rtk_custodian::adapter::ParamMap>,
+            Option<[u8; 32]>,
+        ) = rtk_codec::from_slice(&req.args).unwrap();
+        assert_eq!(id, handle);
+        assert_eq!(name, clause);
+        assert_eq!(params.is_some(), clause == "bound:openai:generate");
+        assert!(digest.is_some());
+    }
+    assert_eq!(found, 1);
+    client.stop().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn both_confined_request_forms_name_the_handle_before_custody() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    let (handle, proposal) = fixture.import(&canary).await;
+    completed(
+        fixture
+            .daemon
+            .call::<ops::Confirm>(&fixture.confirm(&proposal).await)
+            .await,
+    );
+    fixture.restart(Some("executor.pb2=crash")).await;
+    let mount = format!("CREDENTIAL={handle}@{}", fixture.api.origin());
+    let pinned = fixture.api.origin();
+    let tool = r#"curl --silent -H "Authorization: Bearer $CREDENTIAL" "$1/resource""#;
+    let _ = fixture
+        .daemon
+        .run_cli(
+            true,
+            &[
+                "run",
+                "--secret",
+                &mount,
+                "--",
+                "/usr/bin/sh",
+                "-c",
+                tool,
+                "tool",
+                &pinned,
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(fixture.api.authorized(), 0);
+    let scanner = CanaryScanner::new([canary]).unwrap();
+    check_journaled_use(&mut fixture, handle, "contained-0", &scanner, b"/resource").await;
+    fixture.stop().await;
+    let mut provider = Provider::start(common::Backend::Sqlite).await;
+    provider.fixture.restart(Some("executor.pb2=crash")).await;
+    let arguments = provider.arguments(true);
+    let args: Vec<_> = arguments.iter().map(String::as_str).collect();
+    let _ = provider.fixture.daemon.run_cli(true, &args, None).await;
+    assert!(provider.fixture.api.completions().is_empty());
+    check_journaled_use(
+        &mut provider.fixture,
+        provider.handle,
+        "bound:openai:generate",
+        &provider.scanner,
+        b"say hello",
+    )
+    .await;
+    provider.fixture.stop().await;
+}
+
 /// The adapters the typed-use tests mount: one build serves them all.
 #[cfg(target_os = "linux")]
 const TYPED_FEATURES: &[&str] = &["adapter-crypto", "adapter-reference", "adapter-llm"];
@@ -2590,6 +3016,7 @@ const TYPED_FEATURES: &[&str] = &["adapter-crypto", "adapter-reference", "adapte
 struct Provider {
     fixture: secret::Fixture,
     ledger: rtk_delivery::BudgetId,
+    handle: rtk_types::SecretHandleId,
     mount: String,
     body: String,
     scanner: CanaryScanner,
@@ -2690,6 +3117,7 @@ impl Provider {
         Self {
             fixture,
             ledger,
+            handle,
             mount: format!("LLM={handle}@openai"),
             body,
             scanner,
@@ -4249,5 +4677,65 @@ async fn a_swarm_keeps_secrets_from_unconfined_agents_until_its_creator_allows_t
     assert_eq!(run.exit, Some(0), "tool output: {}", run.output);
     assert!(run.output.contains("{\"authorized\":true}"));
     assert_eq!((fixture.api.authorized(), fixture.api.refused()), (1, 0));
+    fixture.stop().await;
+}
+
+/// §§7.11, 8.5, 20.1. The put, the other device and the installed handle agree
+/// even when the requested lifetime exceeds the space's ceiling.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn secret_put_and_confirmation_show_the_spaces_earlier_deadline() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    let space = fixture.up.solo.space;
+    let (runtime, client) = fixture.offline().await;
+    let ceiling = rtk_types::DurationMs::from_days(7);
+    client.refresh_authority().await.unwrap();
+    let base = runtime
+        .endpoint()
+        .space_info(space)
+        .await
+        .unwrap()
+        .policy_generation;
+    let (outbox, _) = runtime
+        .endpoint()
+        .change_space_policy(
+            space,
+            base,
+            rtk_sdk::space_management::PolicyChange {
+                retention: Some(
+                    rtk_types::RetentionClass::new(rtk_types::DurationMs::ZERO, Some(ceiling))
+                        .unwrap(),
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    client.wait_accepted(outbox, support::WAIT).await.unwrap();
+    fixture.online(runtime, client).await;
+
+    let (_, response) = fixture.submit(canary.value(), |_| {}).await;
+    let (handle, proposal) = fixture.proposal(&response).await;
+    let deadline = proposal.created_at.saturating_add(ceiling);
+    let (policy, _) = rtkd_core::ops::secret::activation_decision(&proposal.decision).unwrap();
+    assert_eq!(policy.expires, deadline);
+    let (rendered, _) = rtkd_core::ops::secret::render_activation(&proposal, &[]).unwrap();
+    for shown in [
+        response["reply"]["reason"].as_str().unwrap(),
+        rendered.as_str(),
+    ] {
+        assert!(shown.contains(&deadline.rfc3339()));
+        assert!(shown.contains("retention"));
+    }
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    let view = completed(
+        fixture
+            .daemon
+            .call::<ops::SecretGet>(&SecretRequest { handle })
+            .await,
+    );
+    assert_eq!(view.handle.decode().unwrap().expiry(), deadline);
     fixture.stop().await;
 }

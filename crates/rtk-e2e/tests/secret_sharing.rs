@@ -331,8 +331,42 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
         "nothing is handed onward in this version"
     );
 
-    // ---- What another member posts, revokes and burns changes nothing for whoever holds it ----
+    // The creator and both recipients see the grants. The fourth member sees
+    // the later secret message and has therefore caught up through those controls.
+    let grants = async |party: &Party| {
+        let mut seen = Vec::new();
+        for row in party.endpoint().history(space).await.unwrap() {
+            if let Ok(envelope) = party.endpoint().body(row.message).await
+                && let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) =
+                    envelope.payload
+                && name == "rtk.secret.use-ledger/1"
+            {
+                let entry: rtk_proto::Signed<rtk_custodian::UseLedgerEntry> =
+                    rtk_codec::from_slice(&body).unwrap();
+                if entry.statement.handle == handle
+                    && entry.statement.event == rtk_custodian::LedgerEvent::Grant
+                {
+                    let scope = entry.statement.scope.unwrap();
+                    seen.push((scope.generation.0, scope.grantee.unwrap()));
+                }
+            }
+        }
+        seen.sort();
+        seen
+    };
+    let mut expected = vec![(1, who(&b)), (1, who(&c))];
+    expected.sort();
+    for party in [&person, &b, &c] {
+        assert_eq!(grants(party).await, expected);
+    }
     let first = message_of(&c, space, handle).await;
+    eventually("the fourth member to see the following message", || async {
+        d.endpoint().sealed_secret(first).await.is_ok()
+    })
+    .await;
+    assert!(grants(&d).await.is_empty());
+
+    // ---- What another member posts, revokes and burns changes nothing for whoever holds it ----
     let copy = d
         .endpoint()
         .send(Compose::new(
@@ -391,6 +425,20 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
         !c_custodian.explain(handle).await.unwrap().revoked,
         "a later generation may still come"
     );
+
+    let next = message_of(&b, space, handle).await;
+    eventually("the old recipient to see the rotation", || async {
+        c.endpoint().sealed_secret(next).await.is_ok()
+    })
+    .await;
+    assert_eq!(
+        grants(&c).await,
+        expected,
+        "the new grant is for the new audience"
+    );
+    expected.push((2, who(&b)));
+    assert_eq!(grants(&b).await, expected);
+    assert_eq!(grants(&person).await, expected);
 
     // ---- The person's burn and revocation end it everywhere (§7.11 "Revoke and burn") ----
     burn_by_daemon(&person, message_of(&person, space, handle).await).await;

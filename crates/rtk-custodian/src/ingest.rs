@@ -254,6 +254,10 @@ impl Custodian {
                         stamp: rtk_secrets::budget::SpendStamp::Uncounted,
                         stage: crate::state::AttemptStage::Calling,
                         settlement_url: spec.settlement_url.clone(),
+                        settlement_client: spec
+                            .settlement_url
+                            .as_ref()
+                            .map(|_| rtk_crypto::sha256(spec.client_id.as_bytes())),
                     },
                 );
                 Ok(None)
@@ -793,16 +797,6 @@ impl Custodian {
         if let Err(error) = self.check_creation(creator, &request, &bundle, &value) {
             return Ok(IngestAnswer::Refused(error.outcome));
         }
-        // A value too weak for the ceiling its box declares stays so (§7.11 "Q_L"). Judged by the
-        // value alone: what the register holds of others is no verdict a depositor may learn.
-        let entropy =
-            rtk_secrets::ledger::import_entropy(request.declared_entropy_bits, Some(estimated));
-        let margin = rtk_types::defaults::RESIDUAL_SECURITY_MARGIN_BITS;
-        if let Some(cap) = bundle.policy.q_l
-            && let Err(outcome) = rtk_types::defaults::check_q_l(cap, None, entropy, margin)
-        {
-            return Ok(IngestAnswer::Refused(outcome));
-        }
         self.create_from(
             creator,
             depositor,
@@ -916,6 +910,27 @@ impl Custodian {
                 }
             }
         }
+        // Check the value before staging even when only the receiving device will
+        // register it. This reveals nothing about any existing lineage (§7.11).
+        if matches!(
+            request.origin,
+            IngestOrigin::Import | IngestOrigin::ImportFromDevice
+        ) && let Some(cap) = policy.q_l
+        {
+            let bound = if request.origin == IngestOrigin::ImportFromDevice {
+                entropy.min(crate::entropy::estimate_kind(value.expose(), request.kind))
+            } else {
+                entropy
+            };
+            if let Err(outcome) = rtk_types::defaults::check_q_l(
+                cap,
+                None,
+                bound,
+                rtk_types::defaults::RESIDUAL_SECURITY_MARGIN_BITS,
+            ) {
+                return Ok(IngestAnswer::Refused(outcome));
+            }
+        }
         let version = version_id(policy.handle, policy.generation);
         let pending = |staged| PendingImport {
             version,
@@ -991,7 +1006,6 @@ impl Custodian {
                 },
                 |txn, durable, grants| {
                     let fp = Fingerprint::from_hmac(fingerprint);
-                    let new_lineage = !txn.registry().ledgers().contains_key(&policy.lineage);
                     let mut verifier = txn
                         .verifier
                         .take()
@@ -1017,7 +1031,7 @@ impl Custodian {
                         && let Some(ledger) =
                             txn.registry_mut().ledgers_mut().get_mut(&policy.lineage)
                     {
-                        crate::accept::apply_policy_cap(ledger, policy, new_lineage)?;
+                        crate::accept::apply_policy_cap(ledger, policy)?;
                     }
                     if let (RegistrationResult::ImportedPendingActivation, Some(staged)) =
                         (&result, &staged)

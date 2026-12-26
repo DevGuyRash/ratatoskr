@@ -1245,7 +1245,32 @@ async fn proxy_terminates_tls_and_substitutes_only_at_the_pin_for_a_long_lived_s
         env.now(),
     );
     granting.facts.grant = Some(facts.clone());
-    let granted = custodian.record_controller_grant(granting).await.unwrap();
+    let mut again = cell.call(
+        &creator,
+        &p,
+        &clause.name,
+        &params(&[]),
+        UseEffect::Internal,
+        None,
+        env.now(),
+    );
+    again.facts.grant = Some(facts.clone());
+    let (first, second) = tokio::join!(
+        custodian.record_controller_grant(granting),
+        custodian.record_controller_grant(again)
+    );
+    let granted = first.unwrap();
+    assert_eq!(granted, second.unwrap());
+    assert_eq!(
+        custodian
+            .ledger(p.handle, 0)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|e| e.statement.event == rtk_custodian::LedgerEvent::Grant)
+            .count(),
+        1
+    );
     assert!(granted.statement.reveal_equivalent);
     let explanation = custodian.explain(p.handle).await.unwrap();
     assert!(
@@ -5995,6 +6020,18 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
                 "a restored pending child must not regain its original count slice"
             );
             assert_eq!(resource.seen().len(), 1);
+            // The restored pending artifact is quarantined while its issuer-side
+            // authority can still be live, even though it cannot be accepted.
+            assert!(possibly_live(restored.clone()).await);
+            assert_eq!(restored.discard_closed_issuance().await.unwrap(), 0);
+            env.clock.advance(rtk_types::DurationMs::from_secs(3601));
+            assert_eq!(restored.discard_closed_issuance().await.unwrap(), 1);
+            assert!(!possibly_live(restored.clone()).await);
+            drop(restored);
+            let reopened = Custodian::open(env.config()).await.unwrap();
+            assert_eq!(reopened.discard_closed_issuance().await.unwrap(), 0);
+            assert!(reopened.explain(child.handle).await.is_err());
+            assert_eq!(issuer.seen().len(), 1);
         }
     }
 }

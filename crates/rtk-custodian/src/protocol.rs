@@ -184,7 +184,14 @@ pub enum AttemptReport {
         /// For an `exchange`, what it created. Of a use, nothing that it returned.
         created: Option<Box<IngestAnswer>>,
     },
-    /// The issuer of an `exchange` refused it: nothing was issued.
+    /// An issued credential has since been revoked at its issuer.
+    ExchangeRevoked,
+    /// The webhook adapter returned the sink's HTTP status. An answer alone is not delivery.
+    Webhook {
+        /// Only the status, never the sink's response body.
+        status: u16,
+    },
+    /// The destination refused a use or exchange and nothing took effect.
     Refused(Outcome),
     /// This custodian does not know, or knows no such call.
     Unknown,
@@ -639,6 +646,13 @@ pub enum GateCall {
     Use(Box<UseCall>),
     /// Record D3/D4 controller evidence at grant time, without performing or spending a use.
     RecordGrant(Box<UseCall>),
+    /// The creator's gate checked the activation and controller threshold.
+    /// Record the grants even when no recipient ever uses the secret.
+    ActivatedGrants {
+        space: rtk_types::SpaceId,
+        policy: Box<UsePolicy>,
+        grants: Vec<GrantFacts>,
+    },
     /// `secret.relay`.
     Relay(Box<RelayCall>),
     /// A sequenced secret's relay before its transfer (§7.11: "first reserves the transferred
@@ -691,6 +705,15 @@ pub enum GateCall {
     },
     /// Read the installed, reviewed adapter classes without planning or invoking a use.
     AdapterClasses { operations: Vec<(String, String)> },
+    /// Metadata with a page starting at this inclusive sequence.
+    ExplainPage { handle: SecretHandleId, after: u64 },
+    /// Signed uses still awaiting durable enqueue by this principal.
+    Unposted { principal: PrincipalId, after: u64 },
+    /// The endpoint has durably queued these ledger sequence numbers.
+    Queued {
+        principal: PrincipalId,
+        sequences: Vec<u64>,
+    },
     /// The use ledger of a secret from a sequence number on.
     Ledger {
         /// The secret.
@@ -700,6 +723,16 @@ pub enum GateCall {
     },
     /// The custodian's signed conformance statement (§25 F2).
     Conformance,
+    /// The endpoint has installed the credential or ended the handle. Drop the recovery
+    /// envelopes, retaining the attempt and its binding (§10.6).
+    RetireExchange {
+        /// The principal that requested the exchange.
+        principal: PrincipalId,
+        /// The original secret.
+        handle: SecretHandleId,
+        /// The key of the exchange.
+        ext_key: rtk_proto::ExtKey,
+    },
     /// How the call a principal made under this external key ended (§10.2). It calls nobody.
     Attempted {
         /// Who made the call.
@@ -717,10 +750,14 @@ impl GateCall {
             self,
             Self::Inventory { .. }
                 | Self::Explain { .. }
+                | Self::ExplainPage { .. }
                 | Self::Ledger { .. }
+                | Self::Unposted { .. }
+                | Self::Queued { .. }
                 | Self::AdapterClasses { .. }
                 | Self::Conformance
                 | Self::Attempted { .. }
+                | Self::RetireExchange { .. }
                 | Self::ReserveStatus { .. }
                 | Self::Revoke { .. }
                 | Self::Burn { .. }
