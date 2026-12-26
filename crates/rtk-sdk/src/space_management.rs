@@ -897,67 +897,74 @@ impl Endpoint {
         client: &crate::BrokerClient,
         space: SpaceId,
     ) -> Result<()> {
-        self.publish_revision(client, space, None).await
+        let budget = std::time::Duration::from_secs(15);
+        tokio::time::timeout(budget, async {
+            match self.publish_revision(client, space, budget).await {
+                // Another publisher may win between reading and writing. Compare
+                // again at the new fence before reporting an uncertain result.
+                Err(SdkError::Outcome(Outcome::PolicyInputStale)) => {
+                    self.publish_revision(client, space, budget).await
+                }
+                result => result,
+            }
+        })
+        .await
+        .map_err(|_| SdkError::Outcome(Outcome::TimedOut))?
     }
 
     async fn publish_revision(
         &self,
         client: &crate::BrokerClient,
         space: SpaceId,
-        current: Option<rtk_broker::retention_policy::Current>,
+        budget: std::time::Duration,
     ) -> Result<()> {
+        let snapshot: rtk_broker::retention_policy::Current = client
+            .request(&rtk_broker::retention_policy::Read { space }, budget)
+            .await?;
+        if snapshot.space != space {
+            return Err(Outcome::PolicyInputStale.into());
+        }
+        snapshot
+            .policy
+            .validate(space)
+            .map_err(|_| SdkError::from(Outcome::Malformed))?;
+        self.await_policy_notice(space, snapshot.policy.generation)
+            .await?;
         let prepared = self
             .run(move |ctx| {
                 crate::contradiction::require_whole(ctx.tx, space)?;
                 let record = space::load(ctx.tx, space)?;
                 let revision = record.policy_statement.statement.generation;
-                let mut stored = ctx
-                    .tx
-                    .get::<rtk_broker::SpacePolicy>(crate::join::BROKER_POLICY, space.as_bytes())?;
-                let retention = record.policy.envelope()?.retention;
-                let mut retention_matches = false;
-                if let Some(snapshot) = current {
-                    // A readmission can supply the fence without its policy notice.
-                    // Never jump ahead of the local cursor or replace an authenticated
-                    // policy with a different one at the same generation.
-                    if snapshot.space != space
-                        || snapshot.policy.generation != space::header_generation(ctx.tx, &record)?
-                        || stored.as_ref().is_some_and(|old| {
-                            old.generation == snapshot.policy.generation && old != &snapshot.policy
-                        })
-                    {
-                        return Err(Outcome::PolicyInputStale.into());
-                    }
-                    snapshot
-                        .policy
-                        .validate(space)
-                        .map_err(|_| SdkError::from(Outcome::Malformed))?;
-                    retention_matches = snapshot.retention == Some(retention);
-                    stored = Some(snapshot.policy);
+                let stored = snapshot.policy;
+                // A readmission can supply the fence without its policy notice.
+                // Never replace an authenticated policy at the same generation.
+                if stored.generation != space::header_generation(ctx.tx, &record)?
+                    || ctx
+                        .tx
+                        .get::<rtk_broker::SpacePolicy>(
+                            crate::join::BROKER_POLICY,
+                            space.as_bytes(),
+                        )?
+                        .is_some_and(|old| old.generation == stored.generation && old != stored)
+                {
+                    return Err(Outcome::PolicyInputStale.into());
                 }
+                let retention = record.policy.envelope()?.retention;
                 // A listing change must preserve the broker's role assignments and budget slices.
-                let mut policy = match &stored {
-                    Some(previous) => previous.clone(),
-                    None => crate::local_broker::initial_policy(ctx, &record)?,
-                };
+                let mut policy = stored.clone();
                 policy.visibility = record.policy.policy.discoverability;
                 policy.confidentiality = record.policy.policy.confidentiality;
                 policy.webhooks = record.policy.policy.webhooks_allowed;
                 let departures = crate::local_broker::departures(ctx, &record)?;
                 let mut policy = policy.with_departures(&departures);
-                crate::join::apply_listing(ctx, &record, stored.as_ref(), &mut policy)?;
-                if retention_matches && stored.as_ref() == Some(&policy) {
+                crate::join::apply_listing(ctx, &record, Some(&stored), &mut policy)?;
+                if snapshot.retention == Some(retention) && stored == policy {
                     ctx.tx.put(SETTLED, space.as_bytes(), &revision)?;
                     return Ok(None);
                 }
                 // The broker fences on its own generation, which a listing or floor change
                 // advances without a sealed policy revision: publish its successor.
-                if let Some(stored) = &stored {
-                    policy.generation = stored
-                        .generation
-                        .next()
-                        .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
-                }
+                policy.generation = stored.generation.next().ok_or(Outcome::PolicyDenied)?;
                 Ok(Some((policy, retention, revision)))
             })
             .await?;
@@ -965,43 +972,41 @@ impl Endpoint {
             return Ok(());
         };
         let generation = policy.generation;
+        let frame = client
+            .domain_request(
+                rtk_proto::caps::SIGNATURE_BINDING
+                    .parse()
+                    .map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
+                "retention.policy".into(),
+                rtk_broker::retention_policy::Change {
+                    policy: rtk_broker::wire::PolicyChange { space, policy },
+                    retention,
+                },
+            )
+            .await?;
+        let _: rtk_broker::wire::AuthorityAck = frame.open()?;
+        self.settle_publication(space, change).await?;
+        self.await_policy_notice(space, generation).await
+    }
+
+    // A broker read or acknowledgment alone cannot advance the local write fence.
+    async fn await_policy_notice(&self, space: SpaceId, generation: Generation) -> Result<()> {
         let mut changes = self.changes();
-        let budget = std::time::Duration::from_secs(15);
-        tokio::time::timeout(budget, async {
-            let frame = client
-                .domain_request(
-                    rtk_proto::caps::SIGNATURE_BINDING
-                        .parse()
-                        .map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
-                    "retention.policy".into(),
-                    rtk_broker::retention_policy::Change {
-                        policy: rtk_broker::wire::PolicyChange { space, policy },
-                        retention,
-                    },
-                )
+        loop {
+            let observed = self
+                .run(move |ctx| {
+                    let record = space::load(ctx.tx, space)?;
+                    space::header_generation(ctx.tx, &record)
+                })
                 .await?;
-            let _: rtk_broker::wire::AuthorityAck = frame.open()?;
-            self.settle_publication(space, change).await?;
-            // Wait for the policy notice to install the acknowledged broker fence before
-            // allowing subsequent writes to use it.
-            loop {
-                let observed = self
-                    .run(move |ctx| {
-                        let record = space::load(ctx.tx, space)?;
-                        space::header_generation(ctx.tx, &record)
-                    })
-                    .await?;
-                if observed >= generation {
-                    return Ok(());
-                }
-                changes
-                    .changed()
-                    .await
-                    .map_err(|_| SdkError::Outcome(Outcome::TargetUnavailable))?;
+            if observed >= generation {
+                return Ok(());
             }
-        })
-        .await
-        .map_err(|_| SdkError::Outcome(Outcome::TimedOut))?
+            changes
+                .changed()
+                .await
+                .map_err(|_| SdkError::Outcome(Outcome::TargetUnavailable))?;
+        }
     }
     /// Publish applied revisions (§6.1, §8.3) even when another device wrote
     /// them. Wait until caught up, so a later decision takes precedence. A
@@ -1036,17 +1041,7 @@ impl Endpoint {
         changes.retain(|(space, _)| self.read_to_end().contains(space));
         let mut left = made - changes.len();
         for (space, change) in changes {
-            let result = async {
-                let current = client
-                    .request(
-                        &rtk_broker::retention_policy::Read { space },
-                        std::time::Duration::from_secs(15),
-                    )
-                    .await?;
-                self.publish_revision(client, space, Some(current)).await
-            }
-            .await;
-            let Err(error) = result else {
+            let Err(error) = self.publish_managed_policy(client, space).await else {
                 continue;
             };
             let outcome = rtk_types::HasOutcome::outcome(&error);
