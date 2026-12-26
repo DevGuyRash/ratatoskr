@@ -128,6 +128,23 @@ impl JsonLinesSink {
         Ok(Self::from_file(file))
     }
 
+    /// Each traced restart gets a separate stream. The caller creates each file
+    /// exclusively with the platform's private-file permissions.
+    pub fn create_run(path: &Path, create: impl Fn(&Path) -> io::Result<File>) -> io::Result<Self> {
+        let mut candidate = path.to_owned();
+        let mut index = 0u64;
+        loop {
+            match create(&candidate) {
+                Ok(file) => return Ok(Self::from_file(file)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    index = index.checked_add(1).ok_or(error)?;
+                    candidate = path.with_extension(format!("{index}.jsonl"));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     /// A new private file or a file already positioned for append.
     pub fn from_file(file: File) -> Self {
         Self {
