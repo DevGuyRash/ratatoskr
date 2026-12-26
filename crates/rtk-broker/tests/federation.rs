@@ -953,10 +953,8 @@ async fn silent_beside_another(env: Env) {
                 ..read(space)
             })
             .await;
-        assert_eq!(
-            answer.open::<rtk_proto::CursorEnd>().unwrap(),
-            rtk_proto::CursorEnd { space, through }
-        );
+        let end = answer.open::<rtk_proto::CursorEnd>().unwrap();
+        assert_eq!((end.space, end.through), (space, through));
         assert!(began.elapsed() < PROMPT, "{:?}", began.elapsed());
     };
     tokio::select! {
@@ -1853,10 +1851,8 @@ async fn two_routes(env: Env) {
         peer.send(&forwarded(id.into(), path, space, session, &bob, frame))
             .await;
         let frames = response(peer, id.into()).await;
-        assert_eq!(
-            frames[0].open::<rtk_proto::CursorEnd>().unwrap(),
-            rtk_proto::CursorEnd { space, through }
-        );
+        let end = frames[0].open::<rtk_proto::CursorEnd>().unwrap();
+        assert_eq!((end.space, end.through), (space, through));
         if id == 3 {
             h.send(&PeerMessage::Ended { device, session }).await;
         }

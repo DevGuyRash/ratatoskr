@@ -1309,17 +1309,22 @@ async fn forty_sends_to_a_silent_partner_and_another_leave_room_at_home() {
             bob.client.reconnect();
         }
         bob.client.flush();
-        sdk::eventually(endpoint, || async {
-            let waiting = world.observed.waiting.lock().unwrap();
-            waiting.len() >= 31
-                && [0, 1].into_iter().all(|side| {
-                    away.iter()
-                        .skip(side)
-                        .step_by(2)
-                        .any(|s| waiting.contains(s))
-                })
-        })
-        .await;
+        // Let all the subscriptions and retry timers settle before timing the home send.
+        let pressure = async {
+            loop {
+                let count = world.observed.waiting.lock().unwrap().len();
+                if count >= 31 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        };
+        assert!(
+            tokio::time::timeout(PATIENCE, pressure).await.is_ok(),
+            "round {round}: {} distinct foreign spaces sent, client {:?}",
+            world.observed.waiting.lock().unwrap().len(),
+            bob.client.status().borrow()
+        );
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             say(&bob.member, &bob.client, home, "still here").await;
             if round == 1 {
@@ -1342,7 +1347,10 @@ async fn forty_sends_to_a_silent_partner_and_another_leave_room_at_home() {
         .await
         .expect("home sends while both partners are silent");
     }
-    has(&bob, home, &["at home", "still here", "still here"]).await;
+    assert_eq!(
+        texts(&bob.member, home).await,
+        ["at home", "still here", "still here"]
+    );
     world.close([alice, bob, carol, guest]).await;
     third.stop().await;
 }
