@@ -740,14 +740,14 @@ pub(crate) fn record_link_declaration(
         .tx
         .get::<StandingPath>("standing-plaintext-path", &storage)?
     {
-        return if old == path {
-            Ok(())
-        } else {
-            Err(Outcome::PolicyDenied.into())
-        };
+        if old != path {
+            return Err(Outcome::PolicyDenied.into());
+        }
+    } else {
+        ctx.tx.put("standing-plaintext-path", &storage, &path)?;
     }
-    crate::links::note_declared(ctx, &declaration)?;
-    ctx.tx.put("standing-plaintext-path", &storage, &path)
+    // Equal paths can carry different source selections for the same disclosure.
+    crate::links::note_declared(ctx, &declaration)
 }
 
 /// The link no longer serves: its join path and destination stop counting (§13.8).
