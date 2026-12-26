@@ -703,7 +703,9 @@ where
             .await?
             .ok_or_else(BrokerError::not_found)?,
     )?;
-    if policy.visibility == rtk_types::Discoverability::Private {
+    if policy.visibility == rtk_types::Discoverability::Private
+        || crate::space::admission_suspended(&shared.journals.primary, space, &policy).await?
+    {
         return Ok(None);
     }
     Ok(policy.card.and_then(|card| card.statement.admission_key))

@@ -593,14 +593,15 @@ fn proven(ctx: &Ctx<'_>, redemption: &Redemption, claim: &[u8]) -> Result<bool> 
             if card.principal() != redemption.principal {
                 return Err(Outcome::NotAdmitted.into());
             }
-            card.learn(ctx)
+            card.begun(ctx.now)?;
+            card.learn(ctx)?;
+            crate::links::certificate_of(ctx, redemption.principal, redemption.device)
         });
-    if crate::receive::verdict(presented)?.is_err() {
-        return Ok(false);
+    match crate::receive::verdict(presented)? {
+        Ok(certificate) => Ok(certificate.device_key == redemption.public_key),
+        Err(Outcome::PolicyInputStale) => Err(Outcome::PolicyInputStale.into()),
+        Err(_) => Ok(false),
     }
-    let certified = crate::links::certificate_of(ctx, redemption.principal, redemption.device);
-    Ok(crate::receive::verdict(certified)?
-        .is_ok_and(|certificate| certificate.device_key == redemption.public_key))
 }
 
 /// Take up one reservation of a link this device created. A device that proves who it is and may not
