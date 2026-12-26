@@ -146,6 +146,7 @@ pub(crate) async fn record<P, J>(
     caller: &Caller,
     message: MessageRef,
     request: ReadClaimRequest,
+    version: (rtk_types::Generation, Option<u64>),
 ) -> BrokerResult<ReadClaimGrant>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -204,7 +205,16 @@ where
                 {
                     return Err(StoreError::Refused(Outcome::TargetBurned));
                 }
-                if tx.get_sequenced(StateTable::Registers, key).await? != prior {
+                let state = tx
+                    .get_sequenced(StateTable::Registers, crate::journal::space_state_key())
+                    .await?
+                    .as_deref()
+                    .map(rtk_codec::from_slice::<crate::journal::SpaceState>)
+                    .transpose()
+                    .map_err(crate::journal::store_invalid)?;
+                if state.map(|state| state.retention_version()) != Some(version)
+                    || tx.get_sequenced(StateTable::Registers, key).await? != prior
+                {
                     return Err(StoreError::Refused(Outcome::CasConflict));
                 }
                 Ok(())
