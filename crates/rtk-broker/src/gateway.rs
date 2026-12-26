@@ -333,7 +333,8 @@ where
 {
     fn handle(&self, request: ServiceRequest) -> crate::Pending<'_, Vec<Frame>> {
         Box::pin(async move {
-            let operation = self.process(&request);
+            // On the heap, as the link handler does: this future alone fills a worker's stack.
+            let operation = Box::pin(self.process(&request));
             let result = match request.frame.op.as_str() {
                 READ | INSPECT => crate::links::lookup_frame(operation, Outcome::NotFound).await,
                 POST | STANDING => {
