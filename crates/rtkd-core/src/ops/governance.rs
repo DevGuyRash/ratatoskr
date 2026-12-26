@@ -1304,6 +1304,10 @@ async fn accept_invitation(
         .find(|item| item.proposal == proposal)
         .ok_or_else(|| Error::refused(Outcome::NotFound, "airlock"))?
         .space;
+    let channel = match confirmation.statement.channel {
+        rtk_proto::CeremonyChannel::SharedShell => format!(" {}", crate::ceremony::SHARED_LABEL),
+        _ => String::new(),
+    };
     if confirmation.statement.decision == rtk_proto::CeremonyDecision::Decline {
         sdk.decline_invitation(space, proposal)
             .await
@@ -1319,9 +1323,9 @@ async fn accept_invitation(
             operation,
             Outcome::DurablyQueued,
             None,
-            Some(
-                "accepted. The space opens here in a moment, once their device admitted yours: `rtk inbox` then shows what they write",
-            ),
+            Some(&format!(
+                "accepted{channel}. The space opens here in a moment, once their device admitted yours: `rtk inbox` then shows what they write",
+            )),
         ),
         _ => Err(Error::refused(
             Outcome::DeclinedByRecipientPolicy,

@@ -1268,38 +1268,18 @@ impl crate::ops::DispatchContext {
                     ),
                 }
             }
-            Step::Widen { space, value, code } => {
-                let operation = rtk_api::OperationId::ConsentLoosen;
-                match crate::consent::widen(&runtime, space, value, code.as_deref()).await? {
-                    Some((decision, text)) => {
-                        let outcome = Outcome::CeremonyRequired;
-                        reported(operation, outcome, Some(decision), Some(&text))
-                    }
-                    None => reported(
-                        operation,
-                        Outcome::DurablyQueued,
-                        None,
-                        Some(crate::consent::WIDENED),
-                    ),
-                }
-            }
+            Step::Widen { space, value, code } => shell_consent(
+                crate::consent::widen(&runtime, space, value, code.as_deref()).await?,
+                crate::consent::WIDENED,
+            ),
             Step::AllowPull {
                 space,
                 sender,
                 code,
-            } => {
-                let operation = rtk_api::OperationId::ConsentLoosen;
-                match crate::consent::allow_pull(&runtime, space, sender, code.as_deref()).await? {
-                    Some((decision, text)) => {
-                        let outcome = Outcome::CeremonyRequired;
-                        reported(operation, outcome, Some(decision), Some(&text))
-                    }
-                    None => {
-                        let said = Some(crate::consent::PULLED);
-                        reported(operation, Outcome::DurablyQueued, None, said)
-                    }
-                }
-            }
+            } => shell_consent(
+                crate::consent::allow_pull(&runtime, space, sender, code.as_deref()).await?,
+                crate::consent::PULLED,
+            ),
             Step::Block { principal } => {
                 let holds = crate::consent::block(&runtime, principal).await?;
                 let operation = rtk_api::OperationId::ConsentNarrow;
@@ -1892,6 +1872,23 @@ async fn from_shell<E: ApiExecutor, T: serde::de::DeserializeOwned>(
         .map(|input| (caller, input))
         .map_err(|_| StatusCode::BAD_REQUEST)
 }
+/// Only these local consent steps sign with keys accessible to the whole account.
+fn shell_consent(shown: Option<(rtk_types::ProposalId, String)>, effect: &str) -> Result<Value> {
+    let operation = rtk_api::OperationId::ConsentLoosen;
+    match shown {
+        Some((decision, text)) => reported(
+            operation,
+            Outcome::CeremonyRequired,
+            Some(decision),
+            Some(&text),
+        ),
+        None => {
+            let said = format!("{effect} ({})", crate::ceremony::SHARED_LABEL);
+            reported(operation, Outcome::DurablyQueued, None, Some(&said))
+        }
+    }
+}
+
 /// A shell route answers with the envelope of the operation it stands for, refusals included.
 fn shell_response(
     operation: rtk_api::OperationId,
