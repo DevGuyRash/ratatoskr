@@ -229,7 +229,7 @@ fn carried(step: &[&str], code: &str, request: &Value) -> (String, String) {
 
 async fn host(org: &Org) -> Daemon {
     use rtk_api::dto::{DaemonRole, Empty, Reply};
-    let daemon = Daemon::start(org.state.path()).await;
+    let daemon = Daemon::start_shared(org.state.path()).await;
     let client = daemon.client();
     let wait = std::time::Duration::from_secs(5);
     tokio::time::timeout(std::time::Duration::from_secs(90), async {
@@ -614,7 +614,7 @@ async fn a_root_rotates_with_its_signers_and_a_stolen_one_is_given_up_and_pinned
 /// §4.6: where the org runs its own authority, a member who lost every device comes back with one
 /// command on the new one. The authority is away when it is first asked; asked again it admits the
 /// device once, and the code is spent. The fixture enrolls the member and names its recovery
-/// signer, because no shipped client enrolls a human there yet.
+/// signer separately to exercise the direct authority API.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_comes_back_with_a_recovery_code_through_the_orgs_own_authority() {
     let mut org = Org::new();
@@ -722,16 +722,6 @@ async fn the_orgs_own_authority_knows_a_second_device_and_a_changed_code() {
     let up = home.up(&provision);
     assert_eq!(up["status"], "completed", "{up}");
 
-    let phrase = |member: &Member, text: &str| {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(member.workspace.path().join("words"))
-            .unwrap();
-        writeln!(file, "{text}").unwrap();
-    };
     let words = "lantern orbit canyon velvet harbor meadow";
     phrase(&home, words);
     let saved = home.done(&[
@@ -943,7 +933,112 @@ async fn the_authoritys_certificate_is_renewed_under_the_same_root() {
     running.stop().await;
 }
 
-/// The first-device page talks to a test authenticator just as in two_machines.
+fn phrase(member: &Member, text: &str) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(member.workspace.path().join("words"))
+        .unwrap();
+    writeln!(file, "{text}").unwrap();
+}
+
+impl Offline {
+    fn operator(&self, org: &Org, action: &str, args: &[&str]) -> Value {
+        let key = self.path("operator");
+        let common = [
+            action,
+            "--state-dir",
+            org.state.path().to_str().unwrap(),
+            "--key-dir",
+            key.to_str().unwrap(),
+        ];
+        step(&[common.as_slice(), args].concat(), "")
+            .unwrap()
+            .remove(0)
+    }
+
+    fn invite(&self, org: &Org, member: &Member) -> (Value, String) {
+        let path = member.workspace.path().join("invitation");
+        let principal =
+            self.operator(org, "invite", &["--out", path.to_str().unwrap()])["principal"].clone();
+        let mut command = Command::new(support::binary());
+        command
+            .env_clear()
+            .args(["device", "enroll", "--state-dir"])
+            .arg(member.state.path())
+            .arg("--invitation")
+            .arg(path);
+        // The simulated browser uses a blocking HTTP client outside the Tokio runtime.
+        let code = std::thread::spawn(move || {
+            let page = std::fs::File::create(
+                Path::new(env!("CARGO_TARGET_TMPDIR")).join("first-device-page.lock"),
+            )
+            .unwrap();
+            page.lock().unwrap();
+            let mut enrolling = first_device::Enrolling::start(command);
+            enrolling.confirm();
+            enrolling.finish()
+        })
+        .join()
+        .unwrap();
+        assert!(!code.is_empty());
+        (principal, code)
+    }
+}
+
+/// §4.11, §7.9. A separately provisioned authority keeps the backup across
+/// shutdown. Neither the first device nor its workspace exists for the second fetch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_invited_person_fetches_the_backup_before_and_after_the_authority_restarts() {
+    let mut org = Org::new();
+    let (offline, provision, kt, _) = certified(&mut org);
+    let running = host(&org).await;
+    let home = Member::new(&provision, &kt);
+    let (principal, code) = offline.invite(&org, &home);
+    assert_eq!(home.up(&provision)["result"]["principal"], principal);
+    let words = "stream forest valley ocean winter tide";
+    phrase(&home, words);
+    let saved = home.done(&[
+        "backup",
+        "create",
+        "--at-authority",
+        "--passphrase-file",
+        "words",
+        "--output-dir",
+        "local",
+    ]);
+    assert!(!saved["spaces"].as_array().unwrap().is_empty());
+    std::fs::remove_dir_all(home.workspace.path().join("local")).unwrap();
+    let fetch = |member: &Member| {
+        let restored = member.done(&[
+            "backup",
+            "restore",
+            "--at-authority",
+            "--passphrase-file",
+            "words",
+        ]);
+        assert_eq!(restored["expires"], saved["expires"]);
+        assert_eq!(restored["spaces"], saved["spaces"]);
+    };
+    fetch(&home);
+    home.stop();
+    drop(home);
+    running.stop().await;
+
+    let restarted = host(&org).await;
+    let new = Member::new(&provision, &kt);
+    let request = new.done(&["enroll", "--recover", principal.as_str().unwrap()]);
+    let (proof, _) = recovered_with(&code, &request);
+    new.done(&["enroll", "--recovery-proof", &proof]);
+    assert_eq!(new.up(&provision)["result"]["principal"], principal);
+    phrase(&new, words);
+    fetch(&new);
+    new.stop();
+    restarted.stop().await;
+}
+
 /// Only the host setup supplies the pins. Every invitation, approval and
 /// revocation goes through a shipped command.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -957,50 +1052,19 @@ async fn invited_people_meet_and_a_service_revocation_removes_only_the_named_dev
     let mut org = Org::new();
     let (offline, provision, kt, _) = certified(&mut org);
     let host = host(&org).await;
-    let operator = |action: &str, args: &[&str]| {
-        let key = offline.path("operator");
-        let common = [
-            action,
-            "--state-dir",
-            org.state.path().to_str().unwrap(),
-            "--key-dir",
-            key.to_str().unwrap(),
-        ];
-        step(&[common.as_slice(), args].concat(), "")
-            .unwrap()
-            .remove(0)
-    };
-    let enroll = |member: &Member| {
-        let path = member.workspace.path().join("invitation");
-        let principal = operator("invite", &["--out", path.to_str().unwrap()])["principal"].clone();
-        let page = std::fs::File::create(
-            Path::new(env!("CARGO_TARGET_TMPDIR")).join("first-device-page.lock"),
-        )
-        .unwrap();
-        page.lock().unwrap();
-        let mut command = Command::new(support::binary());
-        command
-            .env_clear()
-            .args(["device", "enroll", "--state-dir"])
-            .arg(member.state.path())
-            .arg("--invitation")
-            .arg(path);
-        let mut enrolling = first_device::Enrolling::start(command);
-        enrolling.confirm();
-        assert!(!enrolling.finish().is_empty());
-        principal
-    };
+    let operator = |action: &str, args: &[&str]| offline.operator(&org, action, args);
     let owner = Member::new(&provision, &kt);
     let guest = Member::new(&provision, &kt);
-    let (owner_id, guest_id) = tokio::task::block_in_place(|| (enroll(&owner), enroll(&guest)));
+    let (owner_id, _) = offline.invite(&org, &owner);
+    let (guest_id, _) = offline.invite(&org, &guest);
     let directory = operator("members", &[]);
     let members = directory["members"].as_array().unwrap();
     assert_eq!(members.len(), 2);
     assert_eq!(members[0]["principal"], owner_id);
     assert_eq!(members[1]["principal"], guest_id);
     let guest_device = members[1]["devices"][0].as_str().unwrap();
-    let owner_daemon = Daemon::start(owner.state.path()).await;
-    let guest_daemon = Daemon::start(guest.state.path()).await;
+    let owner_daemon = Daemon::start_shared(owner.state.path()).await;
+    let guest_daemon = Daemon::start_shared(guest.state.path()).await;
     assert_eq!(owner.up(&provision)["result"]["principal"], owner_id);
     assert_eq!(guest.up(&provision)["result"]["principal"], guest_id);
     let until = |member: &Member, args: &[&str], ready: &dyn Fn(&Value) -> bool| {

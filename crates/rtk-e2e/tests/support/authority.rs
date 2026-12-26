@@ -179,7 +179,14 @@ impl Daemon {
         Self::start_with(state, &binary()).await
     }
     pub async fn start_with(state: &Path, binary: &Path) -> Self {
-        let mut daemon = Self::spawn(state, binary).await;
+        Self::ready(Self::spawn(state, binary).await).await
+    }
+    /// Also let the shipped commands use this test daemon's local API.
+    #[allow(dead_code)] // Only the org_root journeys also start CLI clients.
+    pub async fn start_shared(state: &Path) -> Self {
+        Self::ready(Self::launch(state, &binary(), true).await).await
+    }
+    async fn ready(mut daemon: Self) -> Self {
         let mut client = rtk_api::LocalClient::new(&daemon.socket, nix::unistd::geteuid().as_raw());
         client.set_token(clone_token(&daemon.token));
         tokio::time::timeout(Duration::from_secs(120), async {
@@ -220,6 +227,9 @@ impl Daemon {
     }
     /// Start without waiting for readiness, for configurations the daemon must refuse.
     pub async fn spawn(state: &Path, binary: &Path) -> Self {
+        Self::launch(state, binary, false).await
+    }
+    async fn launch(state: &Path, binary: &Path, shared: bool) -> Self {
         use tokio::io::AsyncWriteExt;
         let seed = zeroize::Zeroizing::new([33; 32]);
         let (_, token) = rtkd_core::api::bootstrap_token(seed.clone()).unwrap();
@@ -227,7 +237,8 @@ impl Daemon {
         let mut child = tokio::process::Command::new(binary)
             .args(["run", "--state-dir"])
             .arg(state)
-            .args(["--token-stdin", "--share-token"])
+            .arg("--token-stdin")
+            .args(shared.then_some("--share-token"))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(errors.try_clone().unwrap())
