@@ -638,6 +638,41 @@ async fn quotes_keep_the_current_source_deadline_across_an_offline_outbox_wait()
         .unwrap();
     client.wait_accepted(change, WAIT).await.unwrap();
     client.close().await;
+    // With no receiver running, the source copy must stay byte-for-byte unchanged.
+    // Time spent before composing the reply also counts against the source ceiling.
+    clock.advance(DurationMs::from_secs(2));
+    let excerpt = rtk_proto::Excerpt::Text("source words".into());
+    let digest = rtk_sdk::excerpt_digest(&excerpt).unwrap();
+    let preview = |excerpt_digest| rtk_sdk::SendPreviewInput {
+        attachment_deadlines: vec![],
+        space,
+        thread: Some(thread),
+        wake: rtk_types::WakeLevel::None,
+        wake_targets: Default::default(),
+        burn: None,
+        reply_to: Some(source),
+        quote: Some(rtk_proto::Quote {
+            excerpt: excerpt.clone(),
+            excerpt_digest,
+        }),
+    };
+    let before = alice.snapshot();
+    let mut altered = digest;
+    altered[0] ^= 1;
+    let refused = alice
+        .endpoint
+        .preflight_send(preview(altered))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(refused.outcome(), Outcome::QuoteNotInTarget);
+    let predicted = alice
+        .endpoint
+        .preflight_send(preview(digest))
+        .await
+        .unwrap();
+    assert!(predicted.burn_conflicts.is_empty());
+    assert!(alice.snapshot() == before);
     let reply = alice
         .endpoint
         .reply(
@@ -648,7 +683,7 @@ async fn quotes_keep_the_current_source_deadline_across_an_offline_outbox_wait()
         )
         .await
         .unwrap();
-    clock.advance(DurationMs::from_secs(5));
+    clock.advance(DurationMs::from_secs(3));
     let client = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     client.connected(WAIT).await.unwrap();
     client.wait_accepted(reply, WAIT).await.unwrap();
@@ -1543,6 +1578,27 @@ async fn automatic_replies_stop_at_the_depth_cap() {
         .await
         .unwrap_err();
     assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    assert_eq!(p.alice.endpoint.reply_review().await.unwrap(), Some(target));
+    p.alice
+        .endpoint
+        .preview_message(
+            rtk_sdk::SendPreviewInput {
+                attachment_deadlines: Vec::new(),
+                space: p.space,
+                thread: Some(p.thread),
+                wake: rtk_types::WakeLevel::None,
+                wake_targets: Default::default(),
+                burn: None,
+                reply_to: Some(target),
+                quote: None,
+            },
+            "enough".into(),
+            Vec::new(),
+            Some(false),
+            None,
+        )
+        .await
+        .unwrap();
     assert_eq!(p.alice.endpoint.reply_review().await.unwrap(), Some(target));
     // A human reply is still possible.
     p.alice

@@ -26,15 +26,7 @@ pub(super) async fn dispatch(
             );
             compose.reply_to = input.reply_to;
             compose.automatic = input.automatic;
-            compose.quote = input
-                .quote
-                .map(|quote| {
-                    Ok::<_, Error>(rtk_proto::Quote {
-                        excerpt_digest: rtk_sdk::excerpt_digest(&quote.excerpt).map_err(domain)?,
-                        excerpt: quote.excerpt,
-                    })
-                })
-                .transpose()?;
+            compose.quote = input.quote.map(quote).transpose()?;
             compose.retention = input.retention;
             if input.attachments.len() > MAX_ATTACHMENTS {
                 return Err(Error::malformed("attachments"));
@@ -1108,4 +1100,11 @@ pub(super) fn mentions(
         }
     }));
     mentions
+}
+
+pub(super) fn quote(input: rtk_api::dto::QuoteInput) -> Result<rtk_proto::Quote> {
+    Ok(rtk_proto::Quote {
+        excerpt_digest: rtk_sdk::excerpt_digest(&input.excerpt).map_err(domain)?,
+        excerpt: input.excerpt,
+    })
 }

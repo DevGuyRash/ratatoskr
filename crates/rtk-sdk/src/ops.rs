@@ -1482,6 +1482,9 @@ fn replies_automatically(ctx: &mut Ctx<'_>, author: PrincipalId) -> Result<bool>
 pub(crate) const REPLY_REVIEW: &[u8] = b"controller-reply-review";
 
 fn directed(ctx: &Ctx<'_>, target: MessageRef) -> Result<()> {
+    if ctx.preview.is_some() {
+        return Ok(());
+    }
     if ctx.tx.get::<MessageRef>(kind::SINGLETON, REPLY_REVIEW)? == Some(target) {
         ctx.tx.delete(kind::SINGLETON, REPLY_REVIEW)?;
     }

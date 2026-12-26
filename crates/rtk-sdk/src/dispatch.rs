@@ -684,12 +684,17 @@ fn evaluate_copy(
     let facts = event.map_or_else(TriggerFacts::default, |(trigger, at)| {
         TriggerFacts::sequenced(message, trigger, at, envelope.generation)
     });
-    let trace = ctx.inner.trace.get().map(|sink| {
-        (
-            sink,
-            rtk_codec::to_vec(&(&*copy, message, envelope, class, event, deliver)),
-        )
-    });
+    let trace = ctx
+        .inner
+        .trace
+        .get()
+        .filter(|_| ctx.preview.is_none())
+        .map(|sink| {
+            (
+                sink,
+                rtk_codec::to_vec(&(&*copy, message, envelope, class, event, deliver)),
+            )
+        });
     let decision = if deliver {
         copy.deliver(envelope, class, ctx.now, facts)?
     } else {
@@ -778,7 +783,9 @@ fn check_retention(
         _ => {}
     }
     if facts::burn_notice(ctx.tx, message.space, message.seq)?.is_some() {
-        receive::burn_copy(ctx, message.space, message.seq)?;
+        if ctx.preview.is_none() {
+            receive::burn_copy(ctx, message.space, message.seq)?;
+        }
         return Ok(Err(Outcome::TargetBurned));
     }
     if crate::burn_sync::hidden(ctx, message.space, message.seq)? {
@@ -828,12 +835,17 @@ fn check_retention(
         &effective_burn,
         false,
     )?;
-    ctx.tx.put(kind::COPY, &key, &copy)?;
+    // A quote preview evaluates a temporary copy. Only a real boundary advances it.
+    if ctx.preview.is_none() {
+        ctx.tx.put(kind::COPY, &key, &copy)?;
+    }
     match decision.burn {
         rtk_retention::policy::BurnDecision::Keep => Ok(Ok(())),
         rtk_retention::policy::BurnDecision::Hide { .. } => Ok(Err(Outcome::NotVisible)),
         rtk_retention::policy::BurnDecision::Delete(_) => {
-            receive::burn_copy(ctx, message.space, message.seq)?;
+            if ctx.preview.is_none() {
+                receive::burn_copy(ctx, message.space, message.seq)?;
+            }
             Ok(Err(Outcome::TargetBurned))
         }
     }

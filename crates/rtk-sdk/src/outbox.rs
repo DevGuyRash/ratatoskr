@@ -694,12 +694,21 @@ pub(crate) fn check_wake_targets(
     }
 }
 
-/// Before lineage can impose additional restrictions, check the sender's choice (§8.2).
-pub(crate) fn chosen_burn(
-    ctx: &Ctx<'_>,
+/// The class that will be queued after applying the sender's choice and the
+/// restrictions inherited from managed quotes and other sources (§8.8).
+pub(crate) fn inherited_burn(
+    ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
     compose: &Compose,
-) -> Result<HeaderBurnClass> {
+) -> Result<(HeaderBurnClass, rtk_proto::MessageLineage)> {
+    let mut burn_class = chosen_burn(ctx, record, compose)?;
+    let lineage = crate::lineage::compose(ctx, record, compose, &mut burn_class)?;
+    burn_class = crate::request_close::applicable(&compose.payload.kind(), burn_class);
+    Ok((burn_class, lineage))
+}
+
+/// Before lineage can impose additional restrictions, check the sender's choice (§8.2).
+fn chosen_burn(ctx: &Ctx<'_>, record: &SpaceRecord, compose: &Compose) -> Result<HeaderBurnClass> {
     // The burn class must fit the space's retention envelope: a trigger that could fire
     // before the floor is refused before anything is sealed (§8.3).
     //
@@ -796,9 +805,7 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     if record.policy.is_guest(ctx.principal()?) {
         crate::join_link::guest_says(&compose.payload)?;
     }
-    let mut burn_class = chosen_burn(ctx, &record, &compose)?;
-    let lineage = crate::lineage::compose(ctx, &record, &compose, &mut burn_class)?;
-    burn_class = crate::request_close::applicable(&compose.payload.kind(), burn_class);
+    let (burn_class, lineage) = inherited_burn(ctx, &record, &compose)?;
     let mut envelope = send_envelope(ctx, &record, compose.thread, compose.retention)?;
     // Request triggers need a finite ceiling even in a space with no default (§8.3).
     if matches!(compose.payload, Payload::Progress(_))
