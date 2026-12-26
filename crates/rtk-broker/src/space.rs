@@ -1479,6 +1479,10 @@ where
             }
             Command::JoinCard { reply } => {
                 let result = if self.policy.visibility != Discoverability::Private
+                    && !self
+                        .shared
+                        .directory
+                        .suppresses(rtk_proto::CardSubject::Space(self.space))
                     && self.closure.is_none()
                 {
                     self.policy
@@ -2456,7 +2460,12 @@ where
             .ok_or_else(BrokerError::not_found)?;
         Ok(crate::posts::Reading {
             listed,
-            card: self.policy.card.clone(),
+            card: self.policy.card.clone().filter(|_| {
+                !self
+                    .shared
+                    .directory
+                    .suppresses(rtk_proto::CardSubject::Space(self.space))
+            }),
             member: member.map(|entry| entry.principal),
             since,
             next: self.state.next_seq,

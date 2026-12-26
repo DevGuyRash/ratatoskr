@@ -42,6 +42,10 @@ impl Directory {
         }
     }
 
+    pub(crate) fn suppresses(&self, subject: CardSubject) -> bool {
+        self.suppressed.contains(&order(subject))
+    }
+
     /// §13.9. Project a persisted card into the public directory only while listed.
     pub fn project(
         &self,
@@ -62,7 +66,7 @@ impl Directory {
     pub fn set(&self, subject: CardSubject, card: Option<Signed<Card>>) {
         // Apply the same operator policy to journal replay and live publication. The
         // owner's signed state stays intact and can be projected again after reinstatement.
-        if self.suppressed.contains(&order(subject)) {
+        if self.suppresses(subject) {
             return;
         }
         let mut cards = self.cards.write().unwrap_or_else(|e| e.into_inner());

@@ -372,7 +372,11 @@ async fn directory(env: Env) {
 async fn moderation(env: Env) {
     let id = env.org.identity();
     let other = env.org.identity();
-    let suppressed_cards = vec![CardSubject::Principal(id.principal)];
+    let space = SpaceId::from_bytes(random16());
+    let suppressed_cards = vec![
+        CardSubject::Principal(id.principal),
+        CardSubject::Space(space),
+    ];
     for version in 1..=2 {
         let broker = env
             .start(Start {
@@ -384,6 +388,27 @@ async fn moderation(env: Env) {
         assert!(search(&https, "hidden").await.is_empty());
         for (identity, name) in [(&id, "hidden"), (&other, "visible")] {
             let mut client = Client::connect(broker.addr, &env.ca, identity).await;
+            if identity.principal == id.principal {
+                if version == 1 {
+                    let mut policy = SpacePolicy::new_private(id.principal);
+                    policy.visibility = Discoverability::Listed;
+                    policy.confidentiality = rtk_types::Confidentiality::Transparent;
+                    policy.join_mode = JoinMode::RequestToJoin;
+                    policy.card = Some(space_card(&id, space, "hidden space", "hidden"));
+                    open_or_refusal::<rtk_broker::wire::SpaceCreated>(
+                        &client
+                            .call(&SpaceCreate {
+                                space,
+                                epoch: 0,
+                                policy,
+                            })
+                            .await,
+                    )
+                    .unwrap();
+                }
+                let reply = client.call(&rtk_broker::wire::JoinCardRead { space }).await;
+                assert_eq!(refused(&reply), Outcome::NotFound);
+            }
             open_or_refusal::<CardAck>(
                 &client
                     .call(&CardPublish {
@@ -394,6 +419,12 @@ async fn moderation(env: Env) {
             .unwrap();
             client.close().await;
         }
+        let hex = data_encoding::HEXLOWER.encode(space.as_bytes());
+        let feed = https
+            .request("GET", &format!("/v1/feeds/{hex}.json"), Vec::new(), &[])
+            .await;
+        assert_eq!(feed.status, 200);
+        assert!(!std::str::from_utf8(&feed.body).unwrap().contains("hidden"));
         assert_eq!(
             names(&search(&https, "").await),
             BTreeSet::from(["visible".to_owned()])
@@ -402,8 +433,16 @@ async fn moderation(env: Env) {
     }
     let broker = env.start(Start::default()).await;
     let restored = search(&Https::new(broker.addr, &env.ca), "hidden").await;
-    assert_eq!(restored.len(), 1);
-    assert_eq!(restored[0].statement.version, 2);
+    assert_eq!(restored.len(), 2);
+    assert_eq!(
+        restored
+            .iter()
+            .find(|c| c.statement.subject == CardSubject::Principal(id.principal))
+            .unwrap()
+            .statement
+            .version,
+        2
+    );
     broker.stop().await;
 }
 
