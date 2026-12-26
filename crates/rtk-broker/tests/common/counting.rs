@@ -72,6 +72,7 @@ pub struct Counting<S> {
     register_stall: Arc<Mutex<Option<RegisterStall>>>,
     apply_stall: Arc<Mutex<Option<ApplyStall>>>,
     register_failure: Arc<Mutex<Option<SpaceId>>>,
+    refused_fences: Arc<Mutex<Vec<SpaceId>>>,
 }
 
 impl<S> Counting<S> {
@@ -92,7 +93,12 @@ impl<S> Counting<S> {
             register_stall: Arc::default(),
             apply_stall: Arc::default(),
             register_failure: Arc::default(),
+            refused_fences: Arc::default(),
         }
+    }
+
+    pub fn refuse_fences(&self, spaces: &[SpaceId]) {
+        *self.refused_fences.lock().unwrap() = spaces.to_vec();
     }
 
     pub fn refuse_standing(&self, scope: Scope) {
@@ -261,6 +267,49 @@ pub async fn start(
     start_with(env, options, None).await
 }
 
+/// Use the real PostgreSQL stores with an explicitly sized primary pool.
+#[cfg(feature = "postgres")]
+pub async fn start_pg(
+    env: &Env,
+    options: Start,
+    size: usize,
+) -> (
+    TestBroker,
+    Counting<rtk_store_pg::PostgresPrimaryStore>,
+    Counting<rtk_store_pg::PostgresJournalStore>,
+) {
+    use rtk_store_pg::{PostgresJournalStore, PostgresPrimaryStore};
+    let pg = env.pg.as_ref().unwrap();
+    let primary = PostgresPrimaryStore::from_pool(pg.pool(&pg.primary, size))
+        .await
+        .unwrap();
+    let authority = Counting::new(
+        PostgresJournalStore::from_pool(pg.pool(&pg.authority, 8), &primary)
+            .await
+            .unwrap(),
+    );
+    let evidence = Counting::new(
+        PostgresJournalStore::from_pool(pg.pool(&pg.evidence, 8), &primary)
+            .await
+            .unwrap(),
+    );
+    let primary = Counting::new(primary);
+    let broker = env
+        .run(
+            primary.clone(),
+            authority.clone(),
+            evidence,
+            options,
+            true,
+            env.seed,
+            "state",
+            None,
+        )
+        .await
+        .unwrap();
+    (broker, primary, authority)
+}
+
 /// [`start`], for a broker that has partners.
 pub async fn start_with(
     env: &Env,
@@ -353,7 +402,8 @@ impl<S: PrimaryStore> PrimaryStore for Counting<S> {
         let page = self.inner.read_space_from(space, from, max).await?;
         let actor = *self.generation_task.lock().unwrap();
         let stall = self.page_stall.lock().unwrap().take_if(|s| {
-            !s.before && s.space == space
+            !s.before
+                && s.space == space
                 && s.from == from
                 && actor.is_none_or(|id| Some(id) == tokio::task::try_id())
         });
@@ -392,12 +442,12 @@ impl<S: PrimaryStore> PrimaryStore for Counting<S> {
         self.inner.read_cursor(space, recipient).await
     }
 
-    fn sequenced(
-        &self,
-        space: SpaceId,
-        lease: SequencerLease,
-    ) -> impl Future<Output = StoreResult<Self::Txn>> + Send {
-        self.inner.sequenced(space, lease)
+    async fn sequenced(&self, space: SpaceId, lease: SequencerLease) -> StoreResult<Self::Txn> {
+        if self.refused_fences.lock().unwrap().contains(&space) {
+            rtk_env::failpoints::rendezvous("test.fence_unavailable").await;
+            return Err(StoreError::Refused(Outcome::JournalUnavailable));
+        }
+        self.inner.sequenced(space, lease).await
     }
 }
 
@@ -543,7 +593,7 @@ impl<S: JournalStore> JournalStore for Counting<S> {
         self.inner.advance_generation(scope, generation, holder)
     }
 
-    fn append_cas(
+    async fn append_cas(
         &self,
         scope: Scope,
         position: u64,
@@ -551,9 +601,14 @@ impl<S: JournalStore> JournalStore for Counting<S> {
         prev_hash: EntryHash,
         dedup_key: DedupKey,
         body: Vec<u8>,
-    ) -> impl Future<Output = StoreResult<AppendOutcome>> + Send {
+    ) -> StoreResult<AppendOutcome> {
+        if matches!(scope, Scope::Space(_)) {
+            // The caller already owns the apply fence, including the PG row lock.
+            rtk_env::failpoints::rendezvous("broker.space_journal_append").await;
+        }
         self.inner
             .append_cas(scope, position, lease, prev_hash, dedup_key, body)
+            .await
     }
 
     fn qualification(&self) -> Qualification {

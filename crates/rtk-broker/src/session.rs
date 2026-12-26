@@ -279,8 +279,6 @@ pub(crate) struct Session {
     pub(crate) http_lanes: std::sync::OnceLock<crate::lanes::HttpLanes>,
     /// One coalesced notification slot: new catch-up work wakes every delivery consumer.
     pub(crate) delivery_changed: tokio::sync::watch::Sender<()>,
-    /// The spaces subscribed, for unsubscribing when the session ends.
-    subscribed: Mutex<BTreeSet<SpaceId>>,
     pub(crate) closer: Arc<Closer>,
     pub(crate) liveness: Arc<Liveness>,
 }
@@ -550,7 +548,6 @@ impl Sessions {
             live: tokio::sync::Mutex::new(rx),
             http_lanes: Default::default(),
             delivery_changed: tokio::sync::watch::channel(()).0,
-            subscribed: Mutex::new(BTreeSet::new()),
             closer: closer.clone(),
             liveness: liveness.clone(),
         });
@@ -569,7 +566,6 @@ impl Sessions {
             .await
             .map_err(BrokerError::refused)?;
         let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
-        live.retain(|_, s| s.expires > now && s.closer.reason().is_none());
         live.insert(session.id, session.clone());
         tracing::info!(device = %caller.device, "session established");
         Ok(session)
@@ -698,7 +694,6 @@ impl Sessions {
             live: tokio::sync::Mutex::new(rx),
             http_lanes: Default::default(),
             delivery_changed: tokio::sync::watch::channel(()).0,
-            subscribed: Mutex::new(BTreeSet::new()),
             closer: closer.clone(),
             liveness: liveness.clone(),
         });
@@ -735,6 +730,19 @@ impl Sessions {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
+        // Explicit close, expiry and the WSS registration guard can race.
+        // Fence queued commands first. Only the owner of the registration
+        // releases the device claim and tells partners that it ended.
+        session.closer.close(Outcome::Failed);
+        if self
+            .live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&session.id)
+            .is_none()
+        {
+            return;
+        }
         if session.cluster_managed {
             let shared_task = shared.clone();
             let device = session.caller.device;
@@ -758,26 +766,11 @@ impl Sessions {
                 }
             });
         }
-        self.live
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&session.id);
         shared.hub.unregister(session.caller.device, session.id);
         if session.origin.is_none()
             && let Some(federation) = &shared.federation
         {
             federation.session_ended(session.caller.device, session.id);
-        }
-        let spaces =
-            std::mem::take(&mut *session.subscribed.lock().unwrap_or_else(|e| e.into_inner()));
-        for space in spaces {
-            let handle = handle(shared, space);
-            let id = session.id;
-            shared.tracker.spawn(async move {
-                handle
-                    .submit_wait(Command::Unsubscribe { session: id })
-                    .await;
-            });
         }
     }
 
@@ -1193,6 +1186,83 @@ impl Session {
         ended(&self.closer, self.expires, now)
     }
 
+    /// Subscribe to `space` after `after`, starting in catch-up.
+    pub(crate) async fn subscribe<P, J>(
+        &self,
+        shared: &Arc<Shared<P, J>>,
+        cursor: Cursor,
+    ) -> BrokerResult<()>
+    where
+        P: PrimaryStore + JournalApplier + Clone + 'static,
+        J: JournalStore + Clone + 'static,
+    {
+        // A device that was removed and added again subscribes anew.
+        let mut outbox = self.outbox.lock().await;
+        if outbox.follows(cursor.space) {
+            return Ok(());
+        }
+        // Refused before anything is subscribed, so a refusal leaves nothing to undo.
+        check_cursor(cursor.after)?;
+        // This future owns the subscription until the outbox takes it.
+        // Cancellation at any await drops it, including before the reply.
+        let subscriber = Arc::new(Subscriber {
+            closer: self.closer.clone(),
+            session: self.id,
+            tx: outbox.tx.clone(),
+            lagged: AtomicBool::new(true),
+        });
+        outbox
+            .subscribing
+            .retain(|_, pending| pending.strong_count() > 0);
+        // Do not replace the old recipient and replay cursor underneath
+        // a removal still awaiting handoff, including a deferred check.
+        if outbox.subscribing.contains_key(&cursor.space)
+            || outbox
+                .spaces
+                .get(&cursor.space)
+                .is_some_and(|sub| sub.pending() || outbox.in_flight(cursor.space))
+        {
+            return Err(crate::lanes::overloaded(&shared.limits));
+        }
+        outbox
+            .subscribing
+            .insert(cursor.space, Arc::downgrade(&subscriber));
+        drop(outbox);
+        let (reply, response) = oneshot::channel();
+        handle(shared, cursor.space).submit(
+            Command::Subscribe {
+                caller: self.caller.clone(),
+                after: cursor.after,
+                subscriber: Arc::downgrade(&subscriber),
+                reply,
+            },
+            DurationMs::from_millis(shared.limits.retry_after_ms),
+        )?;
+        let subscribed = response
+            .await
+            .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))??;
+        let start = Seq(subscribed.recipient.joined_at.0.saturating_sub(1)).max(cursor.after);
+        let mut outbox = self.outbox.lock().await;
+        outbox.subscribing.remove(&cursor.space);
+        outbox.spaces.insert(
+            cursor.space,
+            Sub {
+                recipient: subscribed.recipient,
+                delivered: start,
+                queued: CatchUp::Live,
+                retry: None,
+                subscriber: Some(subscriber),
+                catch_up: CatchUp::Notices {
+                    from: after(start),
+                    through: None,
+                },
+                burns: subscribed.burns,
+            },
+        );
+        self.delivery_changed.send_replace(());
+        Ok(())
+    }
+
     /// Up to `max` frames ready to send, taking at most one completed catch-up page.
     /// A pending store read never owns either delivery lock.
     pub(crate) async fn ready_frames<P, J>(
@@ -1204,8 +1274,17 @@ impl Session {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
+        // Going idle after a handoff does not require a second standing read.
+        if self.live.lock().await.is_empty() && !self.delivery_pending().await {
+            return Ok(Vec::new());
+        }
         let recovery = shared.journals.mode() == crate::journal::ServingMode::FailClosed;
-        if let Err(error) = self.current(shared, recovery).await {
+        let standing = if rtk_env::failpoint!("broker.delivery_standing").is_err() {
+            Err(BrokerError::refused(Outcome::JournalUnavailable))
+        } else {
+            self.current(shared, recovery).await
+        };
+        if let Err(error) = standing {
             if matches!(
                 error.outcome(),
                 Outcome::JournalUnavailable | Outcome::Overloaded
@@ -1217,24 +1296,47 @@ impl Session {
             }
             return Err(error);
         }
-        let mut live = self.live.lock().await;
-        let mut outbox = self.outbox.lock().await;
-        outbox
-            .fill(shared, &mut live, max, &self.delivery_changed)
+        let mut changed = self.delivery_changed.subscribe();
+        {
+            let mut live = self.live.lock().await;
+            let mut outbox = self.outbox.lock().await;
+            let frames = outbox.fill(shared, &mut live, max, &self.delivery_changed)?;
+            if !frames.is_empty() || outbox.checking.is_empty() {
+                return Ok(frames);
+            }
+        }
+        // Usually the actor answers within this pump pass. Neither lock
+        // travels across the wait, and a slow decision gets only one tick.
+        let _ = tokio::time::timeout(DELIVERY_RETRY, changed.changed()).await;
+        self.outbox
+            .lock()
             .await
+            .collect_check(shared.limits.retry_after_ms)
     }
 
     /// Whether something is still to be sent: catch-up work, or live frames that a page's byte
     /// limit or unavailable standing left buffered.
     pub(crate) async fn delivery_pending(&self) -> bool {
         let outbox = self.outbox.lock().await;
-        !outbox.ready.is_empty() || outbox.catching_up()
+        outbox.pending()
     }
 
     /// Wait for the next live item (cancellation-safe: nothing is taken from the channel unless
     /// it is returned).
     pub(crate) async fn next_live(&self) -> Option<Live> {
-        self.live.lock().await.recv().await
+        let mut live = self.live.lock().await;
+        // Another poll could have made work ready while we waited for the
+        // receiver. Recheck before freeing another bounded channel slot.
+        let outbox = self.outbox.lock().await;
+        if outbox.pending() {
+            return Some(Live::CatchUp);
+        }
+        let follows = !outbox.spaces.is_empty();
+        drop(outbox);
+        if follows {
+            rtk_env::failpoints::rendezvous("broker.subscriber_idle").await;
+        }
+        live.recv().await
     }
 
     /// Take in a live item [`Session::next_live`] returned.
@@ -1342,7 +1444,7 @@ enum CatchUp {
     /// Live: deliver items from the fan-out.
     Live,
     /// First pass: authority notices in the range, from `from`.
-    Notices { from: Seq },
+    Notices { from: Seq, through: Option<Seq> },
     /// Second pass: everything else in the range, from `from`; notices up to `noticed` were sent
     /// in the first pass.
     Items { from: Seq, noticed: Seq },
@@ -1353,15 +1455,29 @@ enum CatchUp {
 struct Sub {
     recipient: Recipient,
     delivered: Seq,
-    lagged: Arc<AtomicBool>,
+    subscriber: Option<Arc<Subscriber>>,
     catch_up: CatchUp,
-    removed: bool,
+    // A queued page can outlive its cursor advance, even across several
+    // byte-limited handoffs. Remember which pass produced its frames.
+    queued: CatchUp,
+    retry: Option<(tokio::time::Instant, std::time::Duration)>,
     burns: Arc<crate::hub::Burns>,
 }
 
 impl Sub {
+    fn wait(&mut self, delay_ms: u64) {
+        self.retry = Some((
+            tokio::time::Instant::now(),
+            std::time::Duration::from_millis(delay_ms).max(DELIVERY_RETRY),
+        ));
+    }
+
     fn pending(&self) -> bool {
-        !self.removed && (self.catch_up != CatchUp::Live || self.lagged.load(Ordering::Acquire))
+        self.retry.is_some()
+            || self
+                .subscriber
+                .as_ref()
+                .is_some_and(|s| self.catch_up != CatchUp::Live || s.lagged.load(Ordering::Acquire))
     }
 }
 
@@ -1377,9 +1493,26 @@ struct Ready {
 const PAGE_READS: usize = 2;
 
 struct Page {
+    through: Seq,
     frames: Vec<Ready>,
     last: Option<Seq>,
     removed_at: Option<Seq>,
+}
+
+/// One bounded handoff per space. Only a completed check can release
+/// its frames. Deferral discards them and starts again from the log.
+struct Checking {
+    started: tokio::time::Instant,
+    space: SpaceId,
+    frames: Vec<Ready>,
+    burns: Arc<crate::hub::Burns>,
+    result: oneshot::Receiver<BrokerResult<(u64, Vec<Release>)>>,
+}
+
+enum Release {
+    Keep,
+    Header,
+    Skip,
 }
 
 /// A session's delivery state.
@@ -1387,6 +1520,8 @@ pub(crate) struct Outbox {
     joins: bool,
     pub(crate) tx: mpsc::Sender<Live>,
     spaces: BTreeMap<SpaceId, Sub>,
+    subscribing: BTreeMap<SpaceId, std::sync::Weak<Subscriber>>,
+    checking: Vec<Checking>,
     last_page: Option<SpaceId>,
     reading: Vec<(SpaceId, oneshot::Receiver<BrokerResult<Page>>)>,
     ready: VecDeque<Ready>,
@@ -1401,7 +1536,18 @@ fn wake_joins(selection: &CapabilitySelection) -> bool {
 
 impl Outbox {
     fn follows(&self, space: SpaceId) -> bool {
-        self.spaces.get(&space).is_some_and(|sub| !sub.removed)
+        self.spaces
+            .get(&space)
+            .is_some_and(|sub| sub.subscriber.is_some())
+    }
+
+    fn in_flight(&self, space: SpaceId) -> bool {
+        self.reading.iter().any(|(id, _)| *id == space)
+            || self.checking.iter().any(|batch| batch.space == space)
+            || self
+                .ready
+                .iter()
+                .any(|entry| entry.item.is_some_and(|(id, ..)| id == space))
     }
 
     fn new(tx: mpsc::Sender<Live>, selection: &CapabilitySelection) -> Self {
@@ -1409,71 +1555,19 @@ impl Outbox {
             joins: wake_joins(selection),
             tx,
             spaces: BTreeMap::new(),
+            subscribing: BTreeMap::new(),
+            checking: Vec::new(),
             last_page: None,
             reading: Vec::new(),
             ready: VecDeque::new(),
         }
     }
 
-    /// Subscribe to `space` after `after`, starting in catch-up.
-    pub(crate) async fn subscribe<P, J>(
-        &mut self,
-        shared: &Arc<Shared<P, J>>,
-        session: &Session,
-        cursor: Cursor,
-    ) -> BrokerResult<()>
-    where
-        P: PrimaryStore + JournalApplier + Clone + 'static,
-        J: JournalStore + Clone + 'static,
-    {
-        // A device that was removed and added again subscribes anew.
-        if self.follows(cursor.space) {
-            return Ok(());
-        }
-        // Refused before anything is subscribed, so a refusal leaves nothing to undo.
-        check_cursor(cursor.after)?;
-        let lagged = Arc::new(AtomicBool::new(true));
-        let (reply, response) = oneshot::channel();
-        handle(shared, cursor.space).submit(
-            Command::Subscribe {
-                caller: session.caller.clone(),
-                after: cursor.after,
-                subscriber: Subscriber {
-                    session: session.id,
-                    tx: self.tx.clone(),
-                    lagged: lagged.clone(),
-                },
-                reply,
-            },
-            DurationMs::from_millis(shared.limits.retry_after_ms),
-        )?;
-        let subscribed = response
-            .await
-            .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))??;
-        session
-            .subscribed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(cursor.space);
-        let start = Seq(subscribed.recipient.joined_at.0.saturating_sub(1)).max(cursor.after);
-        self.spaces.insert(
-            cursor.space,
-            Sub {
-                recipient: subscribed.recipient,
-                delivered: start,
-                lagged,
-                catch_up: CatchUp::Notices { from: after(start) },
-                removed: false,
-                burns: subscribed.burns,
-            },
-        );
-        session.delivery_changed.send_replace(());
-        Ok(())
-    }
-
-    /// Whether any subscription still has catch-up work.
-    fn catching_up(&self) -> bool {
-        self.spaces.values().any(Sub::pending)
+    /// Buffered work must stay within the outbox budget even during standing failures.
+    fn pending(&self) -> bool {
+        !self.ready.is_empty()
+            || !self.checking.is_empty()
+            || self.spaces.values().any(Sub::pending)
     }
 
     /// Take in one live item or frame.
@@ -1485,14 +1579,21 @@ impl Outbox {
                 let Some(sub) = self.spaces.get_mut(&item.space) else {
                     return;
                 };
-                if sub.removed || item.seq <= sub.delivered {
+                let Some(subscriber) = &sub.subscriber else {
+                    return;
+                };
+                if item.seq <= sub.delivered {
+                    return;
+                }
+                if self.checking.iter().any(|batch| batch.space == item.space) {
+                    subscriber.lagged.store(true, Ordering::Release);
                     return;
                 }
                 if sub.catch_up != CatchUp::Live {
                     // Fan-out is already armed during Tail. Its snapshot
                     // may predate this item, so read again before going live.
                     if sub.catch_up == CatchUp::Tail {
-                        sub.lagged.store(true, Ordering::Release);
+                        subscriber.lagged.store(true, Ordering::Release);
                     }
                     return;
                 }
@@ -1500,13 +1601,14 @@ impl Outbox {
                     .then(|| item.frame_for(sub.recipient, self.joins))
                 else {
                     // A gap or unusable frame: read it from the store, live delivery resumes after.
-                    sub.catch_up = CatchUp::Items {
+                    sub.catch_up = CatchUp::Notices {
                         from: after(sub.delivered),
-                        noticed: sub.delivered,
+                        through: None,
                     };
                     return;
                 };
                 if let Some(frame) = frame {
+                    sub.queued = CatchUp::Live;
                     self.ready.push_back(Ready {
                         frame,
                         item: Some((item.space, item.seq, item.burns)),
@@ -1514,14 +1616,14 @@ impl Outbox {
                 }
                 sub.delivered = item.seq;
                 if removes(&item.record, sub.recipient.device) {
-                    sub.removed = true;
+                    sub.subscriber = None;
                 }
             }
         }
     }
 
     /// Drain live items and accept at most one completed catch-up page before handoff.
-    async fn fill<P, J>(
+    fn fill<P, J>(
         &mut self,
         shared: &Arc<Shared<P, J>>,
         live: &mut mpsc::Receiver<Live>,
@@ -1537,9 +1639,21 @@ impl Outbox {
         if shared.journals.mode() == crate::journal::ServingMode::FailClosed {
             while live.try_recv().is_ok() {}
         }
-        let room = self.ready.len() < max;
+        // A byte-limited batch can leave part of a blocked space's page
+        // queued. Do not charge those frames against the other space's page.
+        let held = self
+            .ready
+            .iter()
+            .filter(|entry| {
+                entry
+                    .item
+                    .is_some_and(|(space, ..)| self.checking.iter().any(|b| b.space == space))
+            })
+            .count();
+        let limit = max.saturating_add(held);
+        let room = self.ready.len() < limit;
         while shared.journals.mode() != crate::journal::ServingMode::FailClosed
-            && self.ready.len() < max
+            && self.ready.len() < limit
         {
             match live.try_recv() {
                 Ok(live) => self.absorb(live),
@@ -1549,63 +1663,240 @@ impl Outbox {
         // Alternate even under a continuous stream of live items. At most
         // one extra page can enter the ready queue before it drains.
         if room {
-            self.collect_page()?;
+            self.collect_page(shared.limits.retry_after_ms)?;
             self.start_pages(shared, changed);
         }
-        // At most `max` frames and, past the first, a response body's worth of bytes; never a
-        // frame of an item burned since its content was produced.
-        let budget = shared.limits.max_body_bytes;
-        let mut size = 0usize;
-        let mut count = 0;
-        let mut checks: BTreeMap<SpaceId, Vec<(usize, Seq)>> = BTreeMap::new();
-        let mut allowed = Vec::new();
-        for ready in self.ready.iter().take(max) {
-            if count > 0 && size.saturating_add(ready.frame.body.len()) > budget {
-                break;
-            }
-            allowed.push(true);
-            if let Some((space, seq, then)) = ready.item
-                && let Some(sub) = self.spaces.get(&space)
-            {
-                if sub.burns.since(then, seq) == crate::hub::Burned::Yes {
-                    allowed[count] = false;
-                } else {
-                    checks.entry(space).or_default().push((count, seq));
-                }
-            }
-            size = size.saturating_add(ready.frame.body.len());
-            count += 1;
+        let checked = self.collect_check(shared.limits.retry_after_ms)?;
+        if !checked.is_empty() {
+            return Ok(checked);
         }
-        for (space, checks) in checks {
-            if shared.journals.mode() == crate::journal::ServingMode::FailClosed {
-                let requested = checks.iter().map(|(_, seq)| *seq).collect();
-                let burns = shared.journals.journaled_burns(space, &requested).await?;
-                for (index, seq) in checks {
-                    allowed[index] = !burns.contains(&seq);
+        // Keep room for a second space even with a one-frame page limit.
+        // A slow space cannot accumulate a second batch behind the first.
+        let budget = shared.limits.max_body_bytes;
+        while let Some(first) = self.ready.iter().position(|entry| {
+            entry
+                .item
+                .is_none_or(|(space, ..)| !self.checking.iter().any(|b| b.space == space))
+        }) {
+            // Already authorized replies need no free decision slot.
+            let full = self.checking.len() == PAGE_READS;
+            let first = if full {
+                self.ready
+                    .iter()
+                    .position(|entry| entry.item.is_none())
+                    .unwrap_or(first)
+            } else {
+                first
+            };
+            let Some((space, ..)) = self.ready[first].item else {
+                return Ok(self
+                    .ready
+                    .remove(first)
+                    .into_iter()
+                    .map(|ready| ready.frame)
+                    .collect());
+            };
+            if full {
+                // A silent actor may not even return a retryable error.
+                // Only yield under contention, after a full retry interval.
+                let interval = std::time::Duration::from_millis(shared.limits.retry_after_ms);
+                if self.checking[0].started.elapsed() < interval.max(DELIVERY_RETRY) {
+                    break;
                 }
-            } else if let Some(sub) = self.spaces.get(&space) {
-                let seqs = checks.iter().map(|(_, seq)| *seq).collect();
-                let decisions = delivery_allowed(shared, space, seqs, sub.recipient).await?;
-                for ((index, _), decision) in checks.into_iter().zip(decisions) {
-                    allowed[index] = decision != ViewClass::Skip;
-                    if decision == ViewClass::Header {
-                        // A frame may already be queued when its trigger fires under a hold.
-                        // Keep the authenticated position, never the held ciphertext.
-                        let ready = &mut self.ready[index];
-                        let mut delivery = ready.frame.open::<rtk_proto::Deliver>()?;
-                        delivery.mls.clear();
-                        ready.frame = Frame::wrap(ready.frame.corr, &delivery)?;
+                let stalled = self.checking.remove(0);
+                self.defer(stalled, shared.limits.retry_after_ms)?;
+                // Discarding that space's queued suffix can change indices.
+                continue;
+            }
+            let sub = self
+                .spaces
+                .get(&space)
+                .ok_or(BrokerError::Failed("missing subscription"))?;
+            let mut size = 0usize;
+            let mut frames = Vec::new();
+            let mut seqs = Vec::new();
+            while frames.len() < max
+                && let Some(entry) = self.ready.get(first)
+                && let Some((id, seq, then)) = entry.item
+                && id == space
+            {
+                size = size.saturating_add(entry.frame.body.len());
+                if !frames.is_empty() && size > budget {
+                    break;
+                }
+                let Some(frame) = self.ready.remove(first) else {
+                    break;
+                };
+                if sub.burns.since(then, seq) != crate::hub::Burned::Yes {
+                    seqs.push(seq);
+                    frames.push(frame);
+                }
+            }
+            if frames.is_empty() {
+                continue;
+            }
+            let burns = sub.burns.clone();
+            let recipient = sub.recipient;
+            let (mut tx, result) = oneshot::channel();
+            self.checking.push(Checking {
+                started: tokio::time::Instant::now(),
+                space,
+                frames,
+                burns: burns.clone(),
+                result,
+            });
+            let owner = shared.clone();
+            let notify = changed.clone();
+            shared.tracker.spawn(async move {
+                tokio::select! {
+                    () = tx.closed() => {}
+                    () = owner.cancel.cancelled() => {}
+                    result = Self::decide(&owner, space, seqs, recipient, &burns) => {
+                        let _ = tx.send(result);
+                        notify.send_replace(());
+                    }
+                }
+            });
+        }
+        Ok(Vec::new())
+    }
+
+    async fn decide<P, J>(
+        shared: &Arc<Shared<P, J>>,
+        space: SpaceId,
+        seqs: Vec<Seq>,
+        recipient: Recipient,
+        burns: &crate::hub::Burns,
+    ) -> BrokerResult<(u64, Vec<Release>)>
+    where
+        P: PrimaryStore + JournalApplier + Clone + 'static,
+        J: JournalStore + Clone + 'static,
+    {
+        let version = burns.count();
+        let result = if shared.journals.mode() == crate::journal::ServingMode::FailClosed {
+            let requested = seqs.iter().copied().collect();
+            shared
+                .journals
+                .journaled_burns(space, &requested)
+                .await
+                .map(|hidden| {
+                    seqs.iter()
+                        .map(|seq| {
+                            if hidden.contains(seq) {
+                                Release::Skip
+                            } else {
+                                Release::Keep
+                            }
+                        })
+                        .collect()
+                })
+        } else {
+            delivery_allowed(shared, space, seqs, recipient)
+                .await
+                .map(|classes| {
+                    classes
+                        .into_iter()
+                        .map(|class| match class {
+                            ViewClass::Skip => Release::Skip,
+                            ViewClass::Header => Release::Header,
+                            _ => Release::Keep,
+                        })
+                        .collect()
+                })
+        };
+        result.map(|decisions| (version, decisions))
+    }
+
+    // Give back both the check slot and all frame storage. Re-read only
+    // the unsent suffix, in the same pass, after the requested delay.
+    fn defer(&mut self, batch: Checking, delay_ms: u64) -> BrokerResult<()> {
+        let space = batch.space;
+        let Some((_, from, _)) = batch.frames.first().and_then(|frame| frame.item) else {
+            return Err(BrokerError::Failed("empty delivery check"));
+        };
+        let sub = self
+            .spaces
+            .get_mut(&space)
+            .ok_or(BrokerError::Failed("missing subscription"))?;
+        self.ready
+            .retain(|entry| entry.item.is_none_or(|(id, ..)| id != space));
+        sub.catch_up = match sub.queued {
+            CatchUp::Notices { through, .. } => CatchUp::Notices { from, through },
+            CatchUp::Items { noticed, .. } => CatchUp::Items { from, noticed },
+            CatchUp::Live | CatchUp::Tail => {
+                sub.delivered = Seq(from.0.saturating_sub(1));
+                CatchUp::Notices {
+                    from,
+                    through: None,
+                }
+            }
+        };
+        if let Some(subscriber) = &sub.subscriber {
+            subscriber.lagged.store(true, Ordering::Release);
+        }
+        sub.wait(delay_ms);
+        Ok(())
+    }
+
+    fn collect_check(&mut self, retry_ms: u64) -> BrokerResult<Vec<Frame>> {
+        use oneshot::error::TryRecvError;
+        for i in 0..self.checking.len() {
+            let result = match self.checking[i].result.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => continue,
+                Err(TryRecvError::Closed) => return Err(BrokerError::Failed("delivery task")),
+            };
+            let batch = self.checking.remove(i);
+            let (version, mut decisions) = match result {
+                Ok(result) => result,
+                Err(error) if passes(&error) => {
+                    self.defer(batch, retry_delay(error, retry_ms))?;
+                    return Ok(Vec::new());
+                }
+                Err(error) => {
+                    for frame in batch.frames.into_iter().rev() {
+                        self.ready.push_front(frame);
+                    }
+                    return Err(error);
+                }
+            };
+            // A completed decision may wait behind another poll. Recheck
+            // intervening burns, preserving the prefix on a history miss.
+            let mut stale = false;
+            for (frame, decision) in batch.frames.iter().zip(&mut decisions) {
+                if let Some((_, seq, _)) = frame.item {
+                    match batch.burns.since(version, seq) {
+                        crate::hub::Burned::No => {}
+                        crate::hub::Burned::Yes => *decision = Release::Skip,
+                        crate::hub::Burned::Unknown => stale = true,
                     }
                 }
             }
+            if stale {
+                for frame in batch.frames.into_iter().rev() {
+                    self.ready.push_front(frame);
+                }
+                return Ok(Vec::new());
+            }
+            let mut frames = Vec::new();
+            for (ready, decision) in batch.frames.into_iter().zip(decisions) {
+                match decision {
+                    Release::Skip => {}
+                    Release::Keep => frames.push(ready.frame),
+                    Release::Header => {
+                        let mut delivery = if ready.frame.is::<rtk_proto::JoinedDelivery>() {
+                            ready.frame.open::<rtk_proto::JoinedDelivery>()?.delivery
+                        } else {
+                            ready.frame.open::<rtk_proto::Deliver>()?
+                        };
+                        delivery.mls.clear();
+                        frames.push(Frame::wrap(ready.frame.corr, &delivery)?);
+                    }
+                }
+            }
+            return Ok(frames);
         }
-        // Keep the entire page queued if any decision failed; no frame is lost on retry.
-        Ok(self
-            .ready
-            .drain(..count)
-            .zip(allowed)
-            .filter_map(|(ready, allowed)| allowed.then_some(ready.frame))
-            .collect())
+        Ok(Vec::new())
     }
 
     fn start_pages<P, J>(
@@ -1625,7 +1916,11 @@ impl Outbox {
                 .chain(self.spaces.iter())
                 .take(self.spaces.len())
                 .find(|(space, sub)| {
-                    sub.pending() && !self.reading.iter().any(|(id, _)| id == *space)
+                    sub.pending()
+                        && sub
+                            .retry
+                            .is_none_or(|(start, delay)| start.elapsed() >= delay)
+                        && !self.in_flight(**space)
                 })
                 .map(|(&space, _)| space);
             let Some(space) = next else { break };
@@ -1636,10 +1931,13 @@ impl Outbox {
             let from = match sub.catch_up {
                 CatchUp::Live => {
                     let from = after(sub.delivered);
-                    sub.catch_up = CatchUp::Notices { from };
+                    sub.catch_up = CatchUp::Notices {
+                        from,
+                        through: None,
+                    };
                     from
                 }
-                CatchUp::Notices { from } | CatchUp::Items { from, .. } => from,
+                CatchUp::Notices { from, .. } | CatchUp::Items { from, .. } => from,
                 CatchUp::Tail => after(sub.delivered),
             };
             let phase = sub.catch_up;
@@ -1679,11 +1977,25 @@ impl Outbox {
         J: JournalStore + Clone + 'static,
     {
         let page = shared.limits.catch_up_page;
-        let items = shared
+        // Both passes cover the same finite prefix. A busy writer cannot
+        // keep advancing the goal of the notice sweep (§15.2).
+        let through = match phase {
+            CatchUp::Notices { through: None, .. } => {
+                log_head(&shared.journals.primary, space).await?
+            }
+            CatchUp::Notices {
+                through: Some(end), ..
+            }
+            | CatchUp::Items { noticed: end, .. } => end,
+            CatchUp::Tail | CatchUp::Live => Seq(u64::MAX),
+        };
+        rtk_env::failpoints::rendezvous("broker.before_catch_up_page").await;
+        let mut items = shared
             .journals
             .primary
             .read_space_from(space, from, page)
             .await?;
+        items.retain(|item| item.seq <= through);
         let mut records = Vec::with_capacity(items.len());
         for item in &items {
             records.push((
@@ -1699,8 +2011,9 @@ impl Outbox {
                 let authority = matches!(&record, LogRecord::Notice(n) if n.notice.is_authority());
                 let take = match phase {
                     CatchUp::Notices { .. } => authority,
-                    CatchUp::Items { noticed, .. } => !(authority && seq <= noticed),
-                    CatchUp::Tail | CatchUp::Live => true,
+                    CatchUp::Items { .. } => !authority,
+                    // A nonempty tail starts another two-pass interval.
+                    CatchUp::Tail | CatchUp::Live => false,
                 };
                 let class = classify(&record, seq, recipient).negotiated(joins);
                 (take && class != ViewClass::Skip).then_some((seq, generation, record, class))
@@ -1734,14 +2047,18 @@ impl Outbox {
             })
             .await?
         };
+        if !frames.is_empty() {
+            rtk_env::failpoints::rendezvous("broker.content_snapshot").await;
+        }
         Ok(Page {
+            through,
             frames,
             last,
             removed_at,
         })
     }
 
-    fn collect_page(&mut self) -> BrokerResult<()> {
+    fn collect_page(&mut self, retry_ms: u64) -> BrokerResult<()> {
         use oneshot::error::TryRecvError;
         // Oldest completed read first, so a busy space never wins just
         // because its identifier sorts before the other subscriptions.
@@ -1761,40 +2078,72 @@ impl Outbox {
             return Ok(());
         };
         let (space, _) = self.reading.remove(i);
-        let Page {
-            frames,
-            last,
-            removed_at,
-        } = result?;
         let Some(sub) = self.spaces.get_mut(&space) else {
             return Ok(());
         };
+        let Page {
+            through,
+            frames,
+            last,
+            removed_at,
+        } = match result {
+            Err(error) if passes(&error) => {
+                sub.wait(retry_delay(error, retry_ms));
+                return Ok(());
+            }
+            other => other?,
+        };
+        if !frames.is_empty() {
+            sub.queued = match sub.catch_up {
+                CatchUp::Notices { from, .. } => CatchUp::Notices {
+                    from,
+                    through: Some(through),
+                },
+                phase => phase,
+            };
+        }
+        // A removal may already have detached the subscriber before
+        // its handoff failed. Keep replaying up to that same removal.
+        if sub.subscriber.is_some() || removed_at.is_some() {
+            sub.retry = None;
+        }
         self.ready.extend(frames);
         match (sub.catch_up, last) {
-            (CatchUp::Notices { .. }, Some(last)) => {
-                sub.catch_up = CatchUp::Notices { from: after(last) };
-            }
-            (CatchUp::Notices { from }, None) => {
-                sub.catch_up = CatchUp::Items {
-                    from: after(sub.delivered),
-                    noticed: Seq(from.0.saturating_sub(1)),
+            (CatchUp::Notices { .. }, Some(last)) if last < through => {
+                sub.catch_up = CatchUp::Notices {
+                    from: after(last),
+                    through: Some(through),
                 };
             }
-            (CatchUp::Items { noticed, .. }, Some(last)) => {
+            (CatchUp::Notices { .. }, _) => {
+                sub.catch_up = CatchUp::Items {
+                    from: after(sub.delivered),
+                    noticed: through,
+                };
+            }
+            (CatchUp::Items { .. }, Some(last)) if last < through => {
                 sub.delivered = sub.delivered.max(last);
                 sub.catch_up = CatchUp::Items {
                     from: after(last),
-                    noticed,
+                    noticed: through,
                 };
             }
-            (CatchUp::Items { .. }, None) => {
-                // Caught up: re-arm the live fan-out, then read once more to the head so an item
-                // committed before re-arming is not missed.
-                sub.lagged.store(false, Ordering::Release);
+            (CatchUp::Items { .. }, _) => {
+                sub.delivered = sub.delivered.max(through);
+                // Re-arm before looking for commits beyond this interval.
+                if let Some(subscriber) = &sub.subscriber {
+                    subscriber.lagged.store(false, Ordering::Release);
+                }
                 sub.catch_up = CatchUp::Tail;
             }
-            (CatchUp::Tail, Some(last)) => {
-                sub.delivered = sub.delivered.max(last);
+            (CatchUp::Tail, Some(_)) => {
+                if let Some(subscriber) = &sub.subscriber {
+                    subscriber.lagged.store(true, Ordering::Release);
+                }
+                sub.catch_up = CatchUp::Notices {
+                    from: after(sub.delivered),
+                    through: None,
+                };
             }
             (CatchUp::Tail, None) | (CatchUp::Live, _) => {
                 sub.catch_up = CatchUp::Live;
@@ -1803,7 +2152,7 @@ impl Outbox {
         if let Some(seq) = removed_at
             && seq <= sub.delivered
         {
-            sub.removed = true;
+            sub.subscriber = None;
         }
         Ok(())
     }
@@ -2126,12 +2475,13 @@ where
 {
     let (reply, response) = oneshot::channel();
     let handle = handle(shared, space);
-    // Each session owns at most one bounded delivery page at a time. Internal fan-out waits for
-    // the bounded mailbox instead of closing an otherwise healthy sender under pressure.
+    // One bounded batch per space. Internal fan-out waits for the bounded
+    // mailbox instead of closing an otherwise healthy sender under pressure.
     tokio::select! {
         () = shared.cancel.cancelled() => Err(BrokerError::refused(Outcome::TargetUnavailable)),
         result = async {
             handle.submit_wait(Command::Deliver { seqs, recipient, reply }).await;
+            rtk_env::failpoints::rendezvous("broker.delivery_queued").await;
             response.await.map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
         } => result,
     }
@@ -2504,10 +2854,8 @@ where
             held.batches = taken.len().div_ceil(RESUMES).max(1) as u32;
             let mut taken = futures::stream::iter(taken).buffered(RESUMES);
             while let Some(result) = taken.next().await {
-                if let Err(error) = result
-                    && refused.as_ref().is_none_or(|refused| !passes(refused))
-                {
-                    refused = Some(error);
+                if let Err(error) = result {
+                    group_failure(&mut refused, error, |prior| !passes(prior));
                 }
             }
             if let Some(error) = refused {
@@ -2593,21 +2941,9 @@ where
                         // A retry delay takes precedence over other failures.
                         // Never let a later miss erase a transient failure.
                         held.refused |= refusal_floor(&error, NOT_FOUND_FLOOR).is_some();
-                        // The group must honor every partner's minimum (§15.2).
-                        if let (
-                            Some(BrokerError::Overloaded { retry_after }),
-                            BrokerError::Overloaded { retry_after: other },
-                        ) = (&mut failure, &error)
-                        {
-                            *retry_after = (*retry_after).max(*other);
-                        } else if matches!(error, BrokerError::Overloaded { .. })
-                            || matches!(
-                                failure,
-                                None | Some(BrokerError::Refused(Outcome::NotFound))
-                            )
-                        {
-                            failure = Some(error);
-                        }
+                        group_failure(&mut failure, error, |prior| {
+                            matches!(prior, BrokerError::Refused(Outcome::NotFound))
+                        });
                     }
                 }
             }
@@ -2630,7 +2966,6 @@ where
         }
         (caps::SIGNATURE_BINDING, core_ops::SESSION_CLOSE) => {
             sessions.end(shared, session);
-            session.closer.close(Outcome::Failed);
             Ok(Vec::new())
         }
         (caps::SIGNATURE_BINDING, crate::retention_policy::READ) => {
@@ -3615,12 +3950,57 @@ where
     Ok(frames)
 }
 
+/// Honor the longest partner delay (§15.2) ahead of either operation's other refusals.
+fn group_failure(
+    failure: &mut Option<BrokerError>,
+    error: BrokerError,
+    replace: impl FnOnce(&BrokerError) -> bool,
+) {
+    if let (
+        Some(BrokerError::Overloaded { retry_after }),
+        BrokerError::Overloaded { retry_after: other },
+    ) = (&mut *failure, &error)
+    {
+        *retry_after = (*retry_after).max(*other);
+    } else if matches!(error, BrokerError::Overloaded { .. })
+        || failure.as_ref().is_none_or(replace)
+    {
+        *failure = Some(error);
+    }
+}
+
+fn retry_delay(error: BrokerError, fallback_ms: u64) -> u64 {
+    match error {
+        BrokerError::Overloaded { retry_after } => retry_after.as_millis(),
+        _ => fallback_ms,
+    }
+}
+
 /// Whether what `error` refused may be taken later.
 fn passes(error: &BrokerError) -> bool {
     matches!(
         error.outcome(),
         Outcome::Overloaded | Outcome::TargetUnavailable | Outcome::JournalUnavailable
     )
+}
+
+/// A receipt group or subscription needs one unambiguous answer from its sequencer.
+fn confirmation(answers: &[Frame], corr: u64) -> BrokerResult<()> {
+    let [answer] = answers else {
+        return Err(BrokerError::refused(Outcome::TargetUnavailable));
+    };
+    if answer.corr == corr {
+        if answer.open::<wire::Accepted>().is_ok() {
+            return Ok(());
+        }
+        if let Ok(Overloaded { retry_after }) = answer.open() {
+            return Err(BrokerError::Overloaded { retry_after });
+        }
+        if let Ok(Refused { outcome }) = answer.open() {
+            return Err(BrokerError::refused(outcome));
+        }
+    }
+    Err(BrokerError::refused(Outcome::TargetUnavailable))
 }
 
 /// Take the receipts for `space`, here or through the peer toward its sequencer.
@@ -3640,15 +4020,7 @@ where
     if let Reach::Peer(peer) = reach {
         let frame = Frame::wrap(corr, &Receipts { receipts })?;
         let answers = forward(shared, peer, space, session, frame, caller.probationary).await?;
-        for answer in &answers {
-            if let Ok(Overloaded { retry_after }) = answer.open() {
-                return Err(BrokerError::Overloaded { retry_after });
-            }
-            if let Ok(Refused { outcome }) = answer.open() {
-                return Err(BrokerError::refused(outcome));
-            }
-        }
-        return Ok(());
+        return confirmation(&answers, corr);
     }
     let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
     let result = ask_session(session, retry, handle(shared, space), |reply| {
@@ -3691,22 +4063,7 @@ where
         let cursors = vec![cursor];
         let frame = Frame::wrap(corr, &SessionResume { cursors })?;
         let answers = forward(shared, peer, space, session, frame, caller.probationary).await?;
-        // A missing or unrelated peer reply cannot attest to a subscription.
-        let [answer] = answers.as_slice() else {
-            return Err(BrokerError::refused(Outcome::TargetUnavailable));
-        };
-        if answer.corr == corr {
-            if answer.open::<wire::Accepted>().is_ok() {
-                return Ok(());
-            }
-            if let Ok(Overloaded { retry_after }) = answer.open() {
-                return Err(BrokerError::Overloaded { retry_after });
-            }
-            if let Ok(Refused { outcome }) = answer.open() {
-                return Err(BrokerError::refused(outcome));
-            }
-        }
-        return Err(BrokerError::refused(Outcome::TargetUnavailable));
+        return confirmation(&answers, corr);
     }
     // Decide a miss before submitting the subscription, which may outlive
     // its waiter. Subscribe itself checks again under actor serialization.
@@ -3724,14 +4081,7 @@ where
         )
         .await
         {
-            Ok(_) => {
-                session
-                    .outbox
-                    .lock()
-                    .await
-                    .subscribe(shared, session, cursor)
-                    .await
-            }
+            Ok(_) => session.subscribe(shared, cursor).await,
             Err(error) => Err(error),
         }
     };
@@ -4343,6 +4693,15 @@ where
     })
 }
 
+async fn log_head(primary: &impl PrimaryStore, space: SpaceId) -> BrokerResult<Seq> {
+    let state = primary
+        .read_register(space, crate::journal::space_state_key())
+        .await?
+        .ok_or_else(BrokerError::not_found)?;
+    let state: crate::journal::SpaceState = wire::decode(&state)?;
+    Ok(Seq(state.next_seq.0.saturating_sub(1)))
+}
+
 /// Read a space by cursor (§5): allowed even when the broker is fail-closed (§19).
 async fn cursor_read<P, J>(
     shared: &Arc<Shared<P, J>>,
@@ -4366,14 +4725,7 @@ where
     // can then advance the answer only if this page actually read it.
     // Burned rows can be absent, and a restored broker must still be
     // able to report a head behind the reader's cursor (§4.6, §19).
-    let state = shared
-        .journals
-        .primary
-        .read_register(read.space, crate::journal::space_state_key())
-        .await?
-        .ok_or_else(BrokerError::not_found)?;
-    let state: crate::journal::SpaceState = wire::decode(&state)?;
-    let end = Seq(state.next_seq.0.saturating_sub(1));
+    let end = log_head(&shared.journals.primary, read.space).await?;
     // A zero-item read asks only for the authorized high-water mark (§21.5).
     // It must never send a delivery into the caller's ordinary receive loop.
     let items = if read.max == 0 {
@@ -4452,6 +4804,7 @@ where
             .into_iter()
             .zip(allowed)
             .filter_map(|((seq, generation, record, _), class)| {
+                let class = class.negotiated(joins);
                 (class != ViewClass::Skip).then_some((seq, generation, record, class))
             })
             .collect();

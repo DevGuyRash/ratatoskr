@@ -23,7 +23,7 @@ use rtk_types::{HasOutcome, Outcome};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Once, RwLock};
+use std::sync::{Arc, Mutex, Once, RwLock, mpsc};
 use std::time::Duration;
 
 /// The environment variable holding the failpoint configuration.
@@ -96,6 +96,65 @@ macro_rules! failpoint {
 static ENV_LOADED: Once = Once::new();
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static TABLE: RwLock<BTreeMap<String, Action>> = RwLock::new(BTreeMap::new());
+
+/// A one-shot pause for a real runtime test. Drop it to release the thread
+/// stopped at the named persistence boundary, including on test failure.
+pub struct Pause {
+    name: &'static str,
+    entered: Arc<AtomicBool>,
+    release: mpsc::Sender<()>,
+}
+
+struct Stop {
+    entered: Arc<AtomicBool>,
+    wait: mpsc::Receiver<()>,
+}
+
+static PAUSES: Mutex<BTreeMap<&'static str, Stop>> = Mutex::new(BTreeMap::new());
+
+/// Pause the next visit to this name before evaluating any configured action.
+pub fn pause(name: &'static str) -> Pause {
+    let (release, wait) = mpsc::channel();
+    let entered = Arc::new(AtomicBool::new(false));
+    PAUSES.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        name,
+        Stop {
+            entered: entered.clone(),
+            wait,
+        },
+    );
+    ACTIVE.store(true, Ordering::Release);
+    Pause {
+        name,
+        entered,
+        release,
+    }
+}
+
+impl Pause {
+    /// Release just this invocation with an injected error. Concurrent visits
+    /// to the same name continue normally.
+    pub fn fail(self) {
+        let _ = self.release.send(());
+    }
+
+    /// Whether the calling thread reached this pause.
+    pub fn entered(&self) -> bool {
+        self.entered.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for Pause {
+    fn drop(&mut self) {
+        let mut pauses = PAUSES.lock().unwrap_or_else(|e| e.into_inner());
+        if pauses
+            .get(self.name)
+            .is_some_and(|p| Arc::ptr_eq(&p.entered, &self.entered))
+        {
+            pauses.remove(self.name);
+        }
+    }
+}
 
 /// Parses a configuration string into `(name, action)` entries. An empty string is an empty
 /// configuration.
@@ -194,6 +253,18 @@ pub fn eval(name: &str) -> Result<(), FailpointError> {
     if !ACTIVE.load(Ordering::Acquire) {
         return Ok(());
     }
+    let stop = PAUSES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(name);
+    if let Some(stop) = stop {
+        stop.entered.store(true, Ordering::Release);
+        if stop.wait.recv().is_ok() {
+            return Err(FailpointError {
+                name: name.to_owned(),
+            });
+        }
+    }
     let action = {
         let table = TABLE
             .read()
@@ -215,5 +286,33 @@ pub fn eval(name: &str) -> Result<(), FailpointError> {
             let _ = stderr.flush();
             std::process::abort()
         }
+    }
+}
+
+type AsyncPause = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+static ASYNC_PAUSES: std::sync::OnceLock<std::sync::Mutex<BTreeMap<&'static str, AsyncPause>>> =
+    std::sync::OnceLock::new();
+
+/// Arrange one in-process rendezvous at a named async boundary (§15.4).
+/// Tests can signal entry and await release without blocking an executor thread.
+pub fn pause_once(name: &'static str, pause: impl Future<Output = ()> + Send + 'static) {
+    ASYNC_PAUSES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(name, Box::pin(pause));
+}
+
+/// Take the configured pause before polling it, so other callers keep moving.
+pub async fn rendezvous(name: &'static str) {
+    let Some(pauses) = ASYNC_PAUSES.get() else {
+        return;
+    };
+    let pause = pauses
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(name);
+    if let Some(pause) = pause {
+        pause.await;
     }
 }

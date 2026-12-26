@@ -134,11 +134,12 @@ pub(crate) enum Live {
 }
 
 /// A session's subscription to one space, as the fan-out sees it.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct Subscriber {
+    pub(crate) closer: Arc<Closer>,
     pub(crate) session: SessionId,
     pub(crate) tx: mpsc::Sender<Live>,
-    pub(crate) lagged: Arc<AtomicBool>,
+    pub(crate) lagged: AtomicBool,
 }
 
 impl Subscriber {
@@ -158,10 +159,7 @@ impl Subscriber {
         }
         match self.tx.try_send(Live::Item(item.clone())) {
             Ok(()) => true,
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                self.lagged.store(true, Ordering::Release);
-                true
-            }
+            Err(mpsc::error::TrySendError::Full(_)) => self.cursor(),
             Err(mpsc::error::TrySendError::Closed(_)) => false,
         }
     }

@@ -170,11 +170,8 @@ pub(crate) enum Command {
         caller: Caller,
         /// The last position the device has.
         after: Seq,
-        subscriber: Subscriber,
+        subscriber: std::sync::Weak<Subscriber>,
         reply: oneshot::Sender<BrokerResult<Subscribed>>,
-    },
-    Unsubscribe {
-        session: SessionId,
     },
     /// Whether, and what, the caller may read of the space after `after`.
     Member {
@@ -292,6 +289,7 @@ pub(crate) struct Subscribed {
 #[derive(Clone)]
 pub(crate) struct SpaceHandle {
     tx: mpsc::Sender<Command>,
+    lease_lost: Arc<tokio::sync::Notify>,
     /// At most one evaluation through acceptance per covered space.
     pub(crate) evaluation: Arc<tokio::sync::Mutex<()>>,
 }
@@ -307,7 +305,12 @@ impl SpaceHandle {
         })
     }
 
-    /// Hand a command that must not be dropped (unsubscriptions, lease loss), waiting for room.
+    /// One retained permit suffices. The actor checks current ownership when it wakes.
+    pub(crate) fn signal_lease_loss(&self) {
+        self.lease_lost.notify_one();
+    }
+
+    /// Hand a command that must not be dropped, waiting for room.
     pub(crate) async fn submit_wait(&self, command: Command) {
         let _ = self.tx.send(command).await;
     }
@@ -447,8 +450,10 @@ where
         return handle.clone();
     }
     let (tx, rx) = mpsc::channel(shared.limits.space_mailbox);
+    let lease_lost = Arc::new(tokio::sync::Notify::new());
     let handle = SpaceHandle {
         tx,
+        lease_lost: lease_lost.clone(),
         evaluation: Default::default(),
     };
     spaces.insert(space, handle.clone());
@@ -456,7 +461,7 @@ where
     shared.tracker.spawn(async move {
         let cancel = shared_task.cancel.clone();
         tokio::select! {
-            () = run(shared_task.clone(), space, rx) => {}
+            () = run(shared_task.clone(), space, rx, lease_lost) => {}
             () = cancel.cancelled() => {}
         }
         let mut spaces = shared_task.spaces.lock().unwrap_or_else(|e| e.into_inner());
@@ -473,8 +478,12 @@ const IDLE: std::time::Duration = std::time::Duration::from_secs(300);
 /// alive (§13.9).
 const PHANTOM_IDLE: std::time::Duration = std::time::Duration::from_secs(1);
 
-async fn run<P, J>(shared: Arc<Shared<P, J>>, space: SpaceId, mut rx: mpsc::Receiver<Command>)
-where
+async fn run<P, J>(
+    shared: Arc<Shared<P, J>>,
+    space: SpaceId,
+    mut rx: mpsc::Receiver<Command>,
+    lease_lost: Arc<tokio::sync::Notify>,
+) where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
@@ -509,10 +518,15 @@ where
     retention.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_request = tokio::time::Instant::now();
     loop {
-        let idle = if actor.exists() { IDLE } else { PHANTOM_IDLE };
+        let idle = if actor.exists() && rtk_env::failpoint!("broker.short_idle").is_ok() {
+            IDLE
+        } else {
+            PHANTOM_IDLE
+        };
         let command = match pending.take() {
             Some(command) => Some(command),
             None => tokio::select! {
+                () = lease_lost.notified() => Some(Command::LeaseLost),
                 command = rx.recv() => command,
                 _ = retention.tick(), if actor.exists() => Some(Command::RetentionTick),
                 () = tokio::time::sleep_until(last_request + idle), if actor.idle() => None,
@@ -530,6 +544,11 @@ where
             reply,
         } = command
         {
+            // A waiting session can yield a contended slot and replay
+            // from its cursor. Skip abandoned work before admission.
+            if reply.is_closed() {
+                continue;
+            }
             let mut requests: Vec<_> = seqs.into_iter().map(|seq| (recipient, seq)).collect();
             let mut replies = vec![(requests.len(), reply)];
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(2);
@@ -550,8 +569,10 @@ where
                         seqs,
                         reply,
                     }) => {
-                        replies.push((seqs.len(), reply));
-                        requests.extend(seqs.into_iter().map(|seq| (recipient, seq)));
+                        if !reply.is_closed() {
+                            replies.push((seqs.len(), reply));
+                            requests.extend(seqs.into_iter().map(|seq| (recipient, seq)));
+                        }
                     }
                     Some(command) => {
                         pending = Some(command);
@@ -600,6 +621,7 @@ where
     }
     rx.close();
     let deposed = actor.deposed;
+    rtk_env::failpoints::rendezvous("broker.actor_retiring").await;
     actor.stop().await;
     let mut leftovers: Vec<_> = pending.into_iter().collect();
     while let Some(command) = rx.recv().await {
@@ -659,7 +681,7 @@ fn refuse(command: Command, error: BrokerError) {
         Command::BridgeHandoff { reply, .. } => drop(reply.send(Err(error))),
         Command::BridgeHandoffs { reply, .. } => drop(reply.send(Err(error))),
         Command::Evidence { reply, .. } => drop(reply.send(Err(error))),
-        Command::Unsubscribe { .. } | Command::LeaseLost => {}
+        Command::LeaseLost => {}
     }
 }
 
@@ -990,7 +1012,7 @@ struct Actor<P, J> {
     command_session: Option<(Arc<crate::hub::Closer>, Timestamp)>,
     shared: Arc<Shared<P, J>>,
     space: SpaceId,
-    lease: Option<SequencerLease>,
+    lease: Option<SpaceLease<P, J>>,
     state: SpaceState,
     roster: Roster,
     policy: SpacePolicy,
@@ -999,7 +1021,7 @@ struct Actor<P, J> {
     drained: Arc<AtomicUsize>,
     consumed: usize,
     fanout: mpsc::Sender<Fanout>,
-    subscribers: usize,
+    subscribers: BTreeMap<SessionId, std::sync::Weak<Subscriber>>,
     budgets: WakeBudgetLedger,
     coalescer: WakeCoalescer,
     cycles: WakeCycleDetector,
@@ -1128,7 +1150,7 @@ where
             drained,
             consumed: 0,
             fanout,
-            subscribers: 0,
+            subscribers: BTreeMap::new(),
             budgets,
             coalescer,
             cycles,
@@ -1259,11 +1281,20 @@ where
     }
 
     fn idle(&self) -> bool {
-        self.subscribers == 0
+        !self.subscribers.values().any(|s| s.strong_count() != 0)
     }
 
     async fn stop(&mut self) {
         if self.deposed {
+            // The successor has a different fan-out. A session cannot keep
+            // claiming to follow this space after its sequencer is gone.
+            for subscriber in self
+                .subscribers
+                .values()
+                .filter_map(std::sync::Weak::upgrade)
+            {
+                subscriber.closer.close(Outcome::Fenced);
+            }
             self.shared
                 .retention_deadlines
                 .lock()
@@ -1300,9 +1331,7 @@ where
             drop(retries);
             self.shared.retention_changed.notify_one();
         }
-        if let Some(_lease) = self.lease.take() {
-            self.shared.leases.release(Scope::Space(self.space));
-        }
+        self.lease = None;
     }
 
     fn now(&self) -> Timestamp {
@@ -1329,7 +1358,7 @@ where
 
     /// The lease, acquiring it (and advancing every store's fence) on first write.
     async fn writable(&mut self) -> BrokerResult<SequencerLease> {
-        if let Some(lease) = self.lease {
+        if let Some(lease) = self.lease.as_ref().map(|owned| owned.lease) {
             self.shared
                 .journals
                 .repair_evidence(self.space, false)
@@ -1339,7 +1368,8 @@ where
             }
             return Ok(lease);
         }
-        let lease = acquire_space_lease(&self.shared, self.space).await?;
+        let owned = acquire_space_lease(&self.shared, self.space).await?;
+        let lease = owned.lease;
         self.shared
             .journals
             .repair_evidence(self.space, true)
@@ -1347,7 +1377,7 @@ where
         if self.shared.leases.held(Scope::Space(self.space)) != Some(lease) {
             return Err(BrokerError::refused(Outcome::Fenced));
         }
-        self.lease = Some(lease);
+        self.lease = Some(owned);
         Ok(lease)
     }
 
@@ -1392,7 +1422,7 @@ where
     /// generation) leaves the sequencer in place, so the fence is probed before deposing.
     async fn fenced<T>(&mut self, result: BrokerResult<T>) -> BrokerResult<T> {
         if let Err(BrokerError::Refused(Outcome::Fenced)) = &result
-            && let Some(lease) = self.lease
+            && let Some(lease) = self.lease.as_ref().map(|owned| owned.lease)
             && let Err(rtk_store::StoreError::Fenced) = self
                 .shared
                 .journals
@@ -1465,7 +1495,6 @@ where
             command,
             Command::Member { .. }
                 | Command::Subscribe { .. }
-                | Command::Unsubscribe { .. }
                 | Command::Exists { .. }
                 | Command::LeaseLost
         );
@@ -1664,12 +1693,7 @@ where
                 reply,
             } => {
                 let result = self.subscribe(caller, after, subscriber).await;
-                let _ = reply.send(result);
-            }
-            Command::Unsubscribe { session } => {
-                if self.fanout.send(Fanout::Unsubscribe(session)).await.is_ok() {
-                    self.subscribers = self.subscribers.saturating_sub(1);
-                }
+                let _ = reply.send(self.fenced(result).await);
             }
             Command::Member {
                 caller,
@@ -2363,9 +2387,11 @@ where
         let mut retry = false;
         let (txn, state, prior, now) = loop {
             let session = self.command_session.clone();
+            tracing::trace!(name: "broker.send_fence", space = %self.space);
             let mut tx = self.begin(lease).await?;
             let state = self.sync(&mut tx).await?;
             let now = self.now();
+            tracing::trace!(name: "broker.checking_send_session", space = %self.space);
             if let Some((closer, expires)) = &session
                 && let Some(reason) = crate::session::ended(closer, *expires, now)
             {
@@ -2574,6 +2600,7 @@ where
             // the guest. The commit pass repeats all checks under the fence.
             return Ok(None);
         };
+        tracing::trace!(name: "broker.send_admitted", space = %self.space);
         // All checks, leases, wake decisions and the signed annotation use this cut.
         let before_send = state;
         let now = state.stamp(now);
@@ -4287,6 +4314,37 @@ where
         Ok(crate::wire::IdentityMembershipAccepted { receipt })
     }
 
+    /// A lost commit response can leave the actor behind its own durable log.
+    /// Wait out an in-flight commit at the sequencer fence before waking readers.
+    /// If the probe fails, keep the scan due and let cursor recovery retry.
+    async fn recover_publication(&mut self, lease: SequencerLease) {
+        self.retention_next = Some(Timestamp::UNIX_EPOCH);
+        let refresh: BrokerResult<()> = async {
+            let mut tx = self
+                .shared
+                .journals
+                .primary
+                .sequenced(self.space, lease)
+                .await?;
+            self.sync(&mut tx).await?;
+            if let Some(bytes) = tx
+                .get(
+                    StateTable::Registers,
+                    crate::retention_policy::deadline_key(),
+                )
+                .await?
+            {
+                self.retention_next = decode(&bytes)?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = refresh {
+            retention::retry(&self.shared, self.space, &error);
+        }
+        let _ = self.fanout.send(Fanout::CatchUp).await;
+    }
+
     /// Sequence an MLS commit with its roster delta (one commit per epoch, §7, APX-A-MLS-DS).
     async fn commit(
         &mut self,
@@ -4678,7 +4736,17 @@ where
         }
         rtk_env::failpoint!("broker.before_membership_commit")
             .map_err(|_| BrokerError::refused(Outcome::Failed))?;
-        txn.commit().await?;
+        if let Err(error) = txn.commit().await {
+            if matches!(error, rtk_store::StoreError::CommitUnknown) {
+                self.recover_publication(lease).await;
+                for device in removed {
+                    if !self.roster.members.contains_key(&device) {
+                        let _ = self.fanout.send(Fanout::Remove(device)).await;
+                    }
+                }
+            }
+            return Err(error.into());
+        }
         if !removed.is_empty() {
             self.retention_next = Some(now);
         }
@@ -4701,14 +4769,26 @@ where
         &mut self,
         caller: Caller,
         after: Seq,
-        subscriber: Subscriber,
+        subscriber: std::sync::Weak<Subscriber>,
     ) -> BrokerResult<Subscribed> {
         let recipient = self.reader(&caller, after).await?;
+        // Stored recovery pages are available without a writer. Only the
+        // current sequencer can promise notifications for later commits.
+        if self.shared.journals.mode() != crate::journal::ServingMode::FailClosed {
+            let lease = self.writable().await?;
+            drop(self.begin(lease).await?);
+        }
+        let id = subscriber
+            .upgrade()
+            .ok_or_else(|| BrokerError::refused(Outcome::TargetUnavailable))?
+            .session;
         self.fanout
-            .send(Fanout::Subscribe(recipient, subscriber))
+            .send(Fanout::Subscribe(id, recipient, subscriber.clone()))
             .await
             .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
-        self.subscribers += 1;
+        self.subscribers.retain(|_, s| s.strong_count() != 0);
+        self.subscribers.insert(id, subscriber);
+        rtk_env::failpoints::rendezvous("broker.before_subscribe_reply").await;
         Ok(Subscribed {
             recipient,
             burns: self.burns.clone(),
@@ -6847,7 +6927,14 @@ where
         }
         txn.put(StateTable::Registers, space_state_key(), encode(&state)?)
             .await?;
-        txn.commit().await?;
+        if let Err(error) = txn.commit().await {
+            if matches!(error, rtk_store::StoreError::CommitUnknown) {
+                // A maintenance retry can find noticed_through already advanced
+                // and no new item to fan out. Wake readers of the committed log now.
+                self.recover_publication(lease).await;
+            }
+            return Err(error.into());
+        }
         self.state = state;
         let seqs = sequenced.iter().map(|(seq, _, _)| *seq).collect();
         for (seq, generation, record) in sequenced {
@@ -6900,11 +6987,27 @@ fn ack(outcome: &rtk_store::AppendOutcome) -> AuthorityAck {
     }
 }
 
-/// Acquire `space`'s sequencer lease and advance every store's fence to it (§18.3, §19).
-pub(crate) async fn acquire_space_lease<P, J>(
-    shared: &Shared<P, J>,
+/// Renewal ownership starts at acquisition, before the first fallible store
+/// operation, and moves to the actor only after initial evidence replay.
+struct SpaceLease<P, J> {
+    shared: Arc<Shared<P, J>>,
     space: SpaceId,
-) -> BrokerResult<SequencerLease>
+    lease: SequencerLease,
+}
+
+impl<P, J> Drop for SpaceLease<P, J> {
+    fn drop(&mut self) {
+        self.shared
+            .leases
+            .release_if_held(Scope::Space(self.space), self.lease);
+    }
+}
+
+/// Acquire `space`'s sequencer lease and advance every store's fence to it (§18.3, §19).
+async fn acquire_space_lease<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    space: SpaceId,
+) -> BrokerResult<SpaceLease<P, J>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -6918,6 +7021,11 @@ where
         .generation
         .max(journals.evidence.head(scope).await?.generation);
     let lease = shared.leases.acquire(scope, fenced).await?;
+    let owned = SpaceLease {
+        shared: shared.clone(),
+        space,
+        lease,
+    };
     journals.primary.ensure_space(space).await?;
     journals
         .primary
@@ -6931,15 +7039,14 @@ where
         .evidence
         .advance_generation(scope, lease.generation, lease.holder)
         .await?;
-    Ok(lease)
+    Ok(owned)
 }
 
 /// What the actor hands the fan-out.
 pub(crate) enum Fanout {
     CatchUp,
     Item(Box<Committed>),
-    Subscribe(Recipient, Subscriber),
-    Unsubscribe(SessionId),
+    Subscribe(SessionId, Recipient, std::sync::Weak<Subscriber>),
     Remove(DeviceId),
 }
 
@@ -6965,17 +7072,17 @@ async fn fanout_task<P, J>(
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let mut subscribers: BTreeMap<SessionId, (Recipient, Subscriber)> = BTreeMap::new();
+    let mut subscribers: BTreeMap<SessionId, (Recipient, std::sync::Weak<Subscriber>)> =
+        BTreeMap::new();
     while let Some(command) = rx.recv().await {
         match command {
             Fanout::CatchUp => {
-                subscribers.retain(|_, (_, subscriber)| subscriber.cursor());
+                subscribers
+                    .retain(|_, (_, subscriber)| subscriber.upgrade().is_some_and(|s| s.cursor()));
             }
-            Fanout::Subscribe(recipient, subscriber) => {
-                subscribers.insert(subscriber.session, (recipient, subscriber));
-            }
-            Fanout::Unsubscribe(session) => {
-                subscribers.remove(&session);
+            Fanout::Subscribe(id, recipient, subscriber) => {
+                subscribers.retain(|_, (_, s)| s.strong_count() != 0);
+                subscribers.insert(id, (recipient, subscriber));
             }
             Fanout::Remove(device) => {
                 subscribers.retain(|_, (recipient, _)| recipient.device != device);
@@ -6984,28 +7091,37 @@ async fn fanout_task<P, J>(
                 // A slow fan-out (tests slow it here) backs accepted messages up against the
                 // space's queue limit, past which senders get `overloaded` (§15.2).
                 let _ = rtk_env::failpoint!("broker.before_fanout");
+                rtk_env::failpoints::rendezvous("broker.before_fanout").await;
+                // Only accepted sends and membership commits enter the backlog.
+                let scheduled = !matches!(committed.record, LogRecord::Notice(_));
                 let cursor_unwoken = committed.cursor_unwoken;
-                let item = match sign_item(&shared, space, *committed).await {
-                    Ok(item) => Arc::new(item),
+                match sign_item(&shared, space, *committed).await {
+                    Ok(item) => {
+                        let item = Arc::new(item);
+                        subscribers.retain(|_, (recipient, subscriber)| {
+                            let Some(subscriber) = subscriber.upgrade() else {
+                                return false;
+                            };
+                            let unwoken = matches!(item.record.as_ref(), LogRecord::Message(m)
+                                if !m.grants.contains_key(&recipient.principal));
+                            if cursor_unwoken && unwoken {
+                                subscriber.cursor()
+                            } else {
+                                subscriber.offer(&item)
+                            }
+                        });
+                    }
                     Err(error) => {
                         tracing::warn!(%space, %error, "fan-out signing failed; subscribers catch up");
-                        for (_, subscriber) in subscribers.values() {
-                            subscriber
-                                .lagged
-                                .store(true, std::sync::atomic::Ordering::Release);
-                        }
-                        drained.fetch_add(1, Ordering::AcqRel);
-                        continue;
+                        rtk_env::failpoints::rendezvous("broker.sign_failed").await;
+                        subscribers.retain(|_, (_, subscriber)| {
+                            subscriber.upgrade().is_some_and(|s| s.cursor())
+                        });
                     }
-                };
-                subscribers.retain(|_, (recipient, subscriber)| {
-                    if cursor_unwoken && matches!(item.record.as_ref(), LogRecord::Message(m) if !m.grants.contains_key(&recipient.principal)) {
-                        subscriber.cursor()
-                    } else {
-                        subscriber.offer(&item)
-                    }
-                });
-                drained.fetch_add(1, Ordering::AcqRel);
+                }
+                if scheduled {
+                    drained.fetch_add(1, Ordering::AcqRel);
+                }
             }
         }
     }
@@ -7021,6 +7137,7 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    rtk_env::failpoint!("broker.sign_item").map_err(|_| BrokerError::Failed("fan-out signing"))?;
     let record = Arc::new(committed.record);
     let keys = shared.keys.clone();
     let job_record = record.clone();
