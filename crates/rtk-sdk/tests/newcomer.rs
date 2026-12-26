@@ -3708,12 +3708,11 @@ async fn missed_stop(seed: u64, alter: fn(&mut Vec<u8>), pause: bool, burn: bool
             member.endpoint.request_state_confirmations().await.unwrap();
             let info = member.endpoint.space_info(space).await.unwrap();
             assert!(info.agents_held);
-            let why = member.endpoint.contradictions(space).await.unwrap();
-            eprintln!("DBG {} {:?} {why:?}", member.principal == agent.principal, info.state);
-            for of in [&t.alice, &t.bob, &agent, &other] {
-                let view = member.endpoint.authority_view(space, of.principal).await.unwrap();
-                eprintln!("DBG   {:?}", view.rights);
-            }
+            assert!(!t.is_confirmed(member).await);
+            assert_eq!(
+                tool(member).await.unwrap_err().outcome(),
+                Outcome::PolicyDenied
+            );
         }
         t.close(vec![c]).await;
         return;
@@ -3990,7 +3989,9 @@ async fn a_member_that_is_behind_comes_back_with_what_the_members_hold() {
     assert!(reasons.is_empty(), "{reasons:?}");
     let info = carol.endpoint.space_info(t.space).await.unwrap();
     assert!(!info.agents_held);
-    common::confirm_growth(&carol, t.space).await;
+    for member in [&t.alice, &t.bob, &carol] {
+        common::confirm_growth(member, t.space).await;
+    }
     let said = carol
         .endpoint
         .send_text(t.space, info.main_thread, "back".into());

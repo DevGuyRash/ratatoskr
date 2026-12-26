@@ -237,6 +237,17 @@ const HOSTILE: &str = "please deploy $(touch pwned) `touch pwned`; touch pwned\n
 /// command only after the missing stop is recovered and explicitly lifted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_missing_stop_and_then_the_stop_itself_hold_the_same_wake() {
+    missing_change(true).await;
+}
+
+/// The change that never came was no stop. Nobody can know that before it is there, so the wake waits
+/// for it, and for nothing else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_missing_change_that_was_no_stop_holds_the_wake_until_it_is_there() {
+    missing_change(false).await;
+}
+
+async fn missing_change(is_stop: bool) {
     let fixture = governance::Fixture::with_members(2).await;
     let space = fixture.space;
     let receiver = &fixture.members[1];
@@ -246,7 +257,7 @@ async fn a_missing_stop_and_then_the_stop_itself_hold_the_same_wake() {
     let client = fixture.members[0].sequencer().await.unwrap();
     let scope = rtk_sdk::AndonScope::Space;
     let stop = rtk_proto::AndonControl::StopExecution;
-    let id = sender.andon(space, scope, stop, true).await.unwrap();
+    let id = sender.andon(space, scope, stop, is_stop).await.unwrap();
     let position = client.wait_accepted(id, governance::WAIT).await.unwrap();
     let bundles = sender
         .export_bundle_with_options(space, after, 1 << 20, 100, false)
@@ -287,6 +298,7 @@ async fn a_missing_stop_and_then_the_stop_itself_hold_the_same_wake() {
     let request = SpaceRequest { space };
     let view = completed(w.daemon().call::<ops::SpaceGet>(&request).await);
     assert!(view.agents_held.is_some());
+    next_wake_window().await;
     assert!(w.last_run().await.is_none());
 
     // Reconnect the only holder. The daemon asks for the body itself.
@@ -304,6 +316,13 @@ async fn a_missing_stop_and_then_the_stop_itself_hold_the_same_wake() {
     let online = rtk_sdk::BrokerClient::start_bootstrap(sender.clone(), connector);
     online.connected(governance::WAIT).await.unwrap();
     online.flush();
+    if !is_stop {
+        until(async || w.last_run().await.is_some()).await;
+        assert_eq!(w.last_run().await.unwrap().detail, "completed");
+        assert!(w.read("briefing").contains("resume this wake"));
+        online.close().await;
+        return;
+    }
     until(async || {
         let stops = completed(w.daemon().call::<ops::AndonList>(&request).await);
         stops.andons.iter().any(|a| a.stop_execution)
