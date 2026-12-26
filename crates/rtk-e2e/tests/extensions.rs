@@ -1822,6 +1822,17 @@ impl Endpoint {
         tag: u8,
         request: RequestId,
     ) -> Vec<RequestId> {
+        self.grants_for("test.net.pinned", installation, origin, tag, request)
+            .await
+    }
+    async fn grants_for(
+        &self,
+        operation: &str,
+        installation: &ExtensionInstallation,
+        origin: &str,
+        tag: u8,
+        request: RequestId,
+    ) -> Vec<RequestId> {
         let mut grants = Vec::new();
         for (offset, capability) in [
             (
@@ -1834,7 +1845,7 @@ impl Endpoint {
         ] {
             grants.push(
                 self.grant(self.grant_request_for(
-                    "test.net.pinned",
+                    operation,
                     installation,
                     tag + offset,
                     capability,
@@ -3456,3 +3467,10 @@ async fn broker_swaps_live_and_keeps_only_a_healthy_candidate() {
         Outcome::PolicyDenied
     );
 }
+
+#[path = "../../rtk-broker/tests/common/mod.rs"]
+mod common;
+#[path = "support/provisioned.rs"]
+mod provisioned;
+#[path = "support/whole_journey.rs"]
+mod whole_journey;

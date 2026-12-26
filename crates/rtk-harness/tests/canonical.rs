@@ -126,7 +126,11 @@ fn canonical_whole_path_matrix_drives_real_store_and_all_crashes() {
             .collect::<Vec<_>>()
     );
     assert_eq!(sqlite.evidence, EvidenceStatus::ImplementedUnproven);
-    assert!(sqlite.cases.iter().all(|c| !c.missing.is_empty()));
+    assert!(sqlite.cases.iter().all(|c| {
+        c.missing
+            .iter()
+            .any(|gap| gap.contains("W5") && gap.contains("bound-use") && gap.contains("relay"))
+    }));
     assert_eq!(sqlite.cases.len(), 56);
     for case in &sqlite.cases {
         assert_eq!(case.e1_commits, 1);

@@ -55,6 +55,32 @@ cargo run --locked -p rtk-e2e --example release-records -- sign DESK VERSION tar
 
 Each proof covers only those exact bytes. With `RTK_GUEST_SHORT_RTKD=1` the guest gets `rtkd` without its symbols, which is much faster to read for a debug build; such a proof is of that other file, and `release-records` and `rtkd release sign-conformance` refuse it for yours. A release build needs its own run, with `--release` and `target/release/rtkd`. The guest is one kernel and one systemd version with no security module, desktop session or package manager; a run on a real host must still confirm the installation there.
 
+### Native crash, takeover and restore cases
+
+Run `cargo test --locked -p rtk-e2e --test extensions whole_journey::sqlite_pb3 -- --exact --nocapture` on Linux x86-64. Substitute one of the exact suffixes below. Build time is separate from the 90 second journey deadline. Each case uses the two real daemons and their CLI, a standalone broker, external witnesses and the testkit HTTPS and S3 services. The object store is independent of the disposable primary but runs on the same machine. The explicit claim expires after 12 seconds. Each row adds the named E3 cut to an E2 cut at PB3 and broker cuts before and after the revocation append. Five cases per store are the minimum for five different E3 cuts with one E3 request apiece.
+
+| SQLite | PostgreSQL | E3 and restore |
+|---|---|---|
+| `sqlite_pb1` | `postgres_pb1` | No attempt. B makes the first call. |
+| `sqlite_pb2` | `postgres_pb2` | Attempt without a call. Reconcile as not done. E2 provider ignores keys. |
+| `sqlite_pb3` | `postgres_pb3` | Call without outcome. Restore intact and reconcile as done. |
+| `sqlite_pb4` | `postgres_pb4` | Recorded outcome. Restore with the later evidence missing. Require fail-closed and the named gap before recovering the missing objects and seeking a confirmed decision. |
+| `sqlite_pb5` | `postgres_pb5` | At least once, first response lost. Count duplicate and restore intact after result queueing. |
+
+| PRD lines | Native observation or gap |
+|---|---|
+| 4029, 4031 | All ten exchange work and withdraw a device right. E2 uses a keyed extension. Bound-use custody remains open. |
+| 4032–4036 | PB1 through PB5 respectively. Require the named executor crash and the provider count. PB5 is after durable queueing, before waiting for acceptance. It cannot prove the first byte left the process. |
+| 4038, 4048 | All ten check access before commitment, no primary application at either crash, replay, deduplication and denial on restart and after any restore. |
+| 4040 | All ten check B's second generation for the same request. Custodian relay and slice transfer remain open. |
+| 4042 | PB3–5 on both stores. Copy the stopped primary after the claim, before E3 and revocation. Require later witnessed heads. PB4 rolls back the evidence objects alone. |
+| 4044–4047 | All ten compare one E1 message reference across agents and after restart. PB2 forces an E2 duplicate, the others require one keyed effect. PB1–4 cover at most once. PB5 requires counted retries. |
+| 4049 | Open in every row. No secret passes through the extension. The model's capture checks cannot establish native budget conservation or non-disclosure. |
+| 4050–4052 | All ten check delivery, claims, results or explicit uncertainty and CLI explanations. The attempt check excludes the argument marker. PB2, PB3 and PB5 also compare commitments across effects. This does not establish resistance to enumeration. |
+| 4054 | Both stores and the combinations above. Other §21.2 combinations remain open. |
+
+CI reports the individual workspace test observations in `w5.json`. W5 stays open even if every row passes.
+
 ## Capacity workloads
 
 Run one workload at a time on a dedicated Linux host. Put `TMPDIR` on the NVMe volume under test and allow enough file descriptors for the fleet. Use the [PRD §15.3](../../context/PRD.md) hardware profile, 8 vCPUs and 16 GiB RAM with durable group commit, and record the commit, binary hashes, CPU allocation, storage, journal topology and competing load. Keep the release profile for subprocesses. RAM-backed trials diagnose behavior only.

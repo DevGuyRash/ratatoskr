@@ -289,7 +289,7 @@ async fn deployment(
     moderator: Option<usize>,
     enrollment: &(EnrollAs, bool),
 ) -> (Vec<Daemon>, Process, String) {
-    deployment_with_faults(env, configs, introduced, moderator, enrollment, None).await
+    deployment_with_faults(env, configs, introduced, moderator, enrollment, None, None).await
 }
 
 pub async fn restricted_team(
@@ -304,6 +304,22 @@ pub async fn restricted_team(
         None,
         &(EnrollAs::Agent, true),
         Some(faults),
+        None,
+    )
+    .await
+}
+
+/// PRD §21.3: the same two agents with an independent journal and a second trusted
+/// organization whose operator can revoke a device while both agents are off.
+pub async fn journal_team(env: &Env, journal: &str) -> (Vec<Daemon>, Process, String) {
+    deployment_with_faults(
+        env,
+        &["", ""],
+        true,
+        None,
+        &(EnrollAs::Agent, true),
+        None,
+        Some(journal),
     )
     .await
 }
@@ -315,6 +331,7 @@ async fn deployment_with_faults(
     moderator: Option<usize>,
     (who, separated): &(EnrollAs, bool),
     faults: Option<&str>,
+    journal: Option<&str>,
 ) -> (Vec<Daemon>, Process, String) {
     let mut states: Vec<tempfile::TempDir> = Vec::new();
     let mut identities = Vec::new();
@@ -363,7 +380,17 @@ async fn deployment_with_faults(
     let broker_key = rtk_broker::BrokerKeys::load_or_create(&broker_state, "rtk.broker.kt")
         .unwrap()
         .verifying_key();
-    let broker_config = write_config_for(env, &broker_state, &Stores::main(env), &[&anchor], "");
+    let mut anchors = vec![&anchor];
+    if journal.is_some() {
+        anchors.push(&env.org.anchor);
+    }
+    let broker_config = write_config_for(env, &broker_state, &Stores::main(env), &anchors, "");
+    if let Some(journal) = journal {
+        let text = std::fs::read_to_string(&broker_config).unwrap();
+        let (before, rest) = text.split_once("[journal.authority]").unwrap();
+        let (_, after) = rest.split_once("[trust]").unwrap();
+        std::fs::write(&broker_config, format!("{before}{journal}\n[trust]{after}")).unwrap();
+    }
     if let Some(index) = moderator {
         let who = identities[index].credential.statement.principal_id;
         let named = format!("[operator]\nmoderators = [\"{who}\"]\n");
