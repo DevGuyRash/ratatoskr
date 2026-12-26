@@ -171,8 +171,10 @@ async fn an_agent_that_was_away_comes_in_after_its_inviters_right_ran_out() {
         .align_broker_rights(&world.client, space)
         .await
         .unwrap();
+    // The server's notice of it follows the role. What Bob signs before he read it is refused, and
+    // the commit behind it with it.
     eventually(&bob.endpoint, || async {
-        bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+        bob.endpoint.space_info(space).await.unwrap().cursor > seq
     })
     .await;
     let invitation = bob.endpoint.invite(space, carol.principal).await.unwrap();
