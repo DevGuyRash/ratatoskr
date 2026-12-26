@@ -15,6 +15,7 @@ use rtk_types::{
 use std::sync::Arc;
 
 on_both! {
+    a_restore_cannot_skip_a_lost_predecessor_to_close => lost_before_close;
     idle_feed_time_and_claims_survive_clock_rollback => idle_feed;
     editors_cannot_extend_a_projected_right => editor;
     publication_rechecks_an_already_closed_request => resume_request;
@@ -315,6 +316,15 @@ async fn space_close(env: Env) {
     let broker = env
         .start_with(&restored, env.seed, Start::default(), None)
         .await;
+    let mut offline = Client::connect(broker.addr, &env.ca, &guest).await;
+    resume(&mut offline, space, sequenced(&kept).0.seq.0).await;
+    let replayed = items_through(&mut offline, sequenced(&closed).0.seq.0, WAIT).await;
+    assert!(replayed.iter().any(|item| {
+        item.annotation()
+            .statement
+            .same_item(&closed.annotation.statement)
+    }));
+    offline.close().await;
     let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
     for spec in [Spec::text(), close_statement()] {
         assert_eq!(
@@ -881,4 +891,56 @@ async fn idle_feed(env: Env) {
         second >= first,
         "a confirmed head would contradict the space"
     );
+}
+
+async fn lost_before_close(env: Env) {
+    let id = env.org.identity();
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    send_text(&mut owner, space, 0, b"before backup").await;
+    owner.close().await;
+    broker.stop().await;
+    let restored = older_primary(&env).await;
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let lost = send_text(&mut owner, space, 0, b"ordinary message").await;
+    let closed = post(&mut owner, space, 0, &close_statement(), |_| {})
+        .await
+        .unwrap();
+    assert_eq!(sequenced(&closed).0.seq.0, sequenced(&lost).0.seq.0 + 1);
+    owner.close().await;
+    broker.stop().await;
+    let broker = env
+        .start_with(
+            &restored,
+            env.seed,
+            Start {
+                restored: true,
+                ..Start::default()
+            },
+            None,
+        )
+        .await;
+    assert_eq!(broker.mode, rtk_broker::ServingMode::FailClosed);
+    // Local-only restore alone also fails closed. Require the specific gap.
+    assert!(broker.report.failures.contains(&(
+        rtk_store::JournalKind::Authority,
+        rtk_proto::Scope::Space(space),
+        rtk_store::RestoreFailure::HashChainGap
+    )));
+    assert_eq!(
+        env.query_count_in(
+            &restored,
+            Db::Primary,
+            "SELECT count(*) FROM space_log WHERE space_id=$1 AND seq>=$2",
+            &[
+                SqlParam::Bytes(space.as_bytes().to_vec()),
+                SqlParam::Int(sequenced(&lost).0.seq.0.try_into().unwrap())
+            ]
+        )
+        .await,
+        0
+    );
+    broker.stop().await;
 }

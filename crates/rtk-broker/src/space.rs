@@ -767,6 +767,15 @@ async fn advance_sender(
             stored = tx.get(StateTable::Registers, key).await?;
         }
     }
+    tx.put(StateTable::Registers, key, next_sender(stored, header)?)
+        .await?;
+    Ok(())
+}
+
+pub(crate) fn next_sender(
+    stored: Option<Vec<u8>>,
+    header: &rtk_proto::SignedHeader,
+) -> BrokerResult<Vec<u8>> {
     let (position, link) = match stored {
         Some(bytes) => decode::<(u64, rtk_proto::ChainLink)>(&bytes)?,
         None => (0, rtk_proto::ChainLink::GENESIS),
@@ -778,9 +787,7 @@ async fn advance_sender(
         .checked_add(1)
         .ok_or(BrokerError::Failed("sender position overflow"))?;
     let link = link.next(position, header)?;
-    tx.put(StateTable::Registers, key, encode(&(position, link))?)
-        .await?;
-    Ok(())
+    encode(&(position, link))
 }
 
 /// One bridge attachment's admission handoff, kept until it lapses (PRD §17.6, §4.3).
