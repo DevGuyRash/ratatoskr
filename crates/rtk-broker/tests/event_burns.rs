@@ -319,12 +319,20 @@ async fn space_close(env: Env) {
         .await;
     let mut offline = Client::connect(broker.addr, &env.ca, &guest).await;
     resume(&mut offline, space, sequenced(&kept).0.seq.0).await;
-    let replayed = items_through(&mut offline, sequenced(&closed).0.seq.0, WAIT).await;
-    assert!(replayed.iter().any(|item| {
-        item.annotation()
+    // Catch-up applies the burn feed first (PRD §8.5), so the later burn arrives before the close.
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let frame = offline.next(left).await.expect("the replayed close");
+        let item = Item::from_frame(&frame).unwrap();
+        if item
+            .annotation()
             .statement
             .same_item(&closed.annotation.statement)
-    }));
+        {
+            break;
+        }
+    }
     offline.close().await;
     let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
     for spec in [Spec::text(), close_statement()] {
