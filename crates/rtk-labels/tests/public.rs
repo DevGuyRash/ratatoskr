@@ -2013,6 +2013,13 @@ fn link_retention_uses_the_earliest_expiry_or_revocation() {
 fn normative_catalogs_and_status_registries_are_complete() {
     assert_eq!(rtk_labels::catalog::EXPOSURE_PATHS.len(), 26);
     assert_eq!(rtk_labels::guarantees::GUARANTEES.len(), 28);
+    assert!(
+        rtk_labels::HOST_VISIBLE_METADATA
+            .iter()
+            .any(|entry| entry.contains("timed uploads")
+                && entry.contains("same message")
+                && entry.contains("deadline"))
+    );
     assert!(!rtk_labels::HOST_INVISIBLE.is_empty());
     assert!(!rtk_labels::HOST_CAPABILITIES.is_empty());
     assert!(
