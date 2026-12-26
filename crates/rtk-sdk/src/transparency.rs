@@ -402,6 +402,18 @@ impl Endpoint {
         broker: &str,
         release: Option<(rtk_kt::ReleaseTrust, String)>,
     ) -> Result<TransparencyStatus> {
+        self.refresh_transparency_with_channel(network, broker, release, None)
+            .await
+    }
+
+    /// As in [`Self::refresh_transparency`], following changes recorded by the local installer.
+    pub async fn refresh_transparency_with_channel(
+        &self,
+        network: &rtk_net::Network,
+        broker: &str,
+        release: Option<(rtk_kt::ReleaseTrust, String)>,
+        channel: Option<std::path::PathBuf>,
+    ) -> Result<TransparencyStatus> {
         let result: Result<TransparencyStatus> = async {
             let (trust, expected, old) = self.monitoring_inputs().await?;
             let checkpoint = CheckpointNote::from_note(
@@ -501,7 +513,8 @@ impl Endpoint {
                 .await?;
             let consistency = match previous {
                 Some(previous)
-                    if previous.inclusion.checkpoint.head() != inclusion.checkpoint.head() =>
+                    if previous.trust.origin == inclusion.checkpoint.head().origin
+                        && previous.inclusion.checkpoint.head() != inclusion.checkpoint.head() =>
                 {
                     fetch(
                         network,
@@ -517,13 +530,16 @@ impl Endpoint {
                 }
                 _ => Vec::new(),
             };
-            self.monitor_operator(OperatorObservation {
-                statement,
-                inclusion,
-                consistency,
-                trust,
-                reference: format!("{broker}/v1/operator-statement"),
-            })
+            self.monitor_operator_with_channel(
+                OperatorObservation {
+                    statement,
+                    inclusion,
+                    consistency,
+                    trust,
+                    reference: format!("{broker}/v1/operator-statement"),
+                },
+                channel,
+            )
             .await?;
         }
         Ok(status)
@@ -956,20 +972,43 @@ impl Endpoint {
     }
 
     pub async fn monitor_operator(&self, observation: OperatorObservation) -> Result<()> {
+        self.monitor_operator_with_channel(observation, None).await
+    }
+
+    /// The observation supplies the provisioned trust. Only the installation's own channel
+    /// may move it, never a broker response or a replacement configuration by itself.
+    pub async fn monitor_operator_with_channel(
+        &self,
+        mut observation: OperatorObservation,
+        channel: Option<std::path::PathBuf>,
+    ) -> Result<()> {
         self.run_changed(move |ctx| {
             let key = ctx.inner.trust.broker;
             let id = key.to_bytes();
             let old: Option<OperatorObservation> = ctx.tx.get(OPERATORS, &id)?;
-            if old.as_ref().is_some_and(|old| {
-                old.trust != observation.trust || old.reference != observation.reference
-            }) {
+            if let Some(path) = channel {
+                observation.trust = rtk_kt::ReleaseChannel::monitored_trust(
+                    &path,
+                    &observation.trust,
+                    old.as_ref().map(|o| &o.trust),
+                )?;
+            } else if old.as_ref().is_some_and(|o| o.trust != observation.trust) {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            if observation.inclusion.origin != observation.trust.origin
+                || old
+                    .as_ref()
+                    .is_some_and(|o| o.reference != observation.reference)
+            {
                 return Err(Outcome::PolicyDenied.into());
             }
             let trust = &observation.trust;
             trust.witnesses.validate()?;
             let freshness = rtk_kt::evaluate_freshness(
                 &observation.inclusion.checkpoint,
-                old.as_ref().map(|o| &o.inclusion.checkpoint),
+                old.as_ref()
+                    .filter(|o| o.trust.origin == trust.origin)
+                    .map(|o| &o.inclusion.checkpoint),
                 &observation.consistency,
                 &trust.witnesses,
                 ctx.now,

@@ -99,6 +99,45 @@ impl ReleaseChannel {
         Ok(stored(&connection, "trust")?.map(|trust| Self { connection, trust }))
     }
 
+    /// Resolve a monitor's provisioned pin through this installation's accepted changes.
+    /// A separate release line is irrelevant. Read both the active and replaced trusts in
+    /// one snapshot so a concurrent update cannot make a successor look like a predecessor.
+    pub fn monitored_trust(
+        path: &std::path::Path,
+        pin: &ReleaseTrust,
+        previous: Option<&ReleaseTrust>,
+    ) -> Result<ReleaseTrust, KtError> {
+        let unchanged = || {
+            if previous.is_some_and(|old| old != pin) {
+                Err(KtError::ReleaseSignatureInvalid)
+            } else {
+                Ok(pin.clone())
+            }
+        };
+        if !path
+            .try_exists()
+            .map_err(|_| KtError::ReleaseSignatureInvalid)?
+        {
+            return unchanged();
+        }
+        let connection =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        connection.execute_batch("BEGIN")?;
+        let Some(trust) = stored(&connection, "trust")? else {
+            return unchanged();
+        };
+        let channel = Self { connection, trust };
+        if !channel.has_trusted(pin)? {
+            return unchanged();
+        }
+        if let Some(old) = previous
+            && !channel.has_trusted(old)?
+        {
+            return Err(KtError::ReleaseSignatureInvalid);
+        }
+        Ok(channel.trust)
+    }
+
     /// The trust in force.
     pub fn trust(&self) -> &ReleaseTrust {
         &self.trust

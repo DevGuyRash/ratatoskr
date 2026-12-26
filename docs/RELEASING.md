@@ -92,6 +92,7 @@ Nothing but its next update, whichever channel file it has:
 | System install (`rtk install --system`) | the next `rtk install --system --executable RTKD --release release.rce`. `--release-trust` can be left out, or name the new one. The installer says that the log changed. The services keep their keys and secrets |
 
 A new channel file or `--release-trust` alone moves no installation to another trust. If the signers' change is missing, the update is refused.
+An operator-statement monitor configured in `monitoring.rce` follows the changes accepted in the same state directory’s `release.db` when its pin belongs to that line. Keep the consistency endpoint available at its configured address. A change of witnesses alone still requires consistency with the last observed head.
 
 ### Too few signers or witnesses are left
 
