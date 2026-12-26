@@ -121,3 +121,22 @@ async fn restart_charges_the_full_open_reservation_despite_neighboring_ledger_da
         }
     }
 }
+
+#[tokio::test]
+async fn agent_cannot_sign_a_generation_stop_even_through_the_sdk() {
+    use rtk_types::{HasOutcome, Outcome, RequestId};
+    let pki = system_pki();
+    let member = Member::enroll(&pki, 897, PrincipalKind::Agent).await;
+    assert_eq!(
+        member
+            .endpoint
+            .monetary_budget(BudgetCommand::ConfirmGenerationEnded {
+                ledger: BudgetId([97; 16]),
+                request: RequestId::from_bytes([1; 16]),
+            })
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+}

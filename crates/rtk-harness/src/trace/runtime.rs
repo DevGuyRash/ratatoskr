@@ -191,6 +191,19 @@ fn replay(record: &TraceRecord, wakes: &mut BTreeMap<SpaceId, Wakes>) -> Result<
             effect,
             maximum,
         } => encode(&ledger.reserve(attempt, effect, maximum, Ok(()), at))?,
+        Input::ReserveTree {
+            mut ledger,
+            attempt,
+            effect,
+            maximum,
+            path,
+        } => encode(&ledger.reserve(
+            attempt,
+            effect,
+            maximum,
+            rtk_delivery::BudgetSlot::admit(&path),
+            at,
+        ))?,
         Input::Register(writes) => {
             let mut register = Register::new("");
             for (seq, burned) in writes {

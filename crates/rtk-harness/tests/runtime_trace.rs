@@ -122,14 +122,24 @@ async fn accepted_request_claim_and_strict_reservation_including_refusal() {
     w.client.wait_accepted(id, WAIT).await.unwrap();
     let local = Arc::new(MemorySink::new());
     assert!(endpoint.trace_decisions(local.clone()));
-    for ceiling in [31, 32] {
+    let parent = BudgetId([30; 16]);
+    endpoint
+        .monetary_budget(BudgetCommand::Create {
+            ledger: parent,
+            mode: BudgetMode::Strict,
+            control: CredentialControl::Controlled,
+            ceiling: 100,
+            concurrency: 1,
+        })
+        .await
+        .unwrap();
+    for ceiling in [31, 32, 33] {
         let ledger = BudgetId([ceiling; 16]);
         endpoint
-            .monetary_budget(BudgetCommand::Create {
-                ledger,
-                mode: BudgetMode::Strict,
-                control: CredentialControl::Controlled,
-                ceiling: u64::from(ceiling),
+            .monetary_budget(BudgetCommand::Delegate {
+                parent,
+                child: ledger,
+                amount: u64::from(ceiling),
                 concurrency: 1,
             })
             .await
@@ -159,22 +169,34 @@ async fn accepted_request_claim_and_strict_reservation_including_refusal() {
             })
             .await;
         // 2 × 5 + 3 × 7 + 1 = 32.
-        if ceiling == 31 {
+        // 31 lacks money. 33 has money but 32 holds the only parent slot.
+        if ceiling != 32 {
             assert_eq!(result.unwrap_err().outcome(), Outcome::BudgetDenied);
         } else {
             assert_eq!(result.unwrap().reserved, 32);
         }
     }
-    check_runtime_trace(
-        &local.take(),
-        &[
-            "runtime.burn",
-            "runtime.reserve",
-            "runtime.burn",
-            "runtime.reserve",
-        ],
-    )
-    .unwrap();
+    let mut records = local.take();
+    let expected = [
+        "runtime.burn",
+        "runtime.reserve",
+        "runtime.burn",
+        "runtime.reserve",
+        "runtime.burn",
+        "runtime.reserve",
+    ];
+    check_runtime_trace(&records, &expected).unwrap();
+    assert_eq!(records[5].decision, records[1].decision);
+    assert_ne!(records[5].decision, records[3].decision);
+    // Replacing the parent refusal with the successful local decision must fail replay.
+    records[5].decision = records[3].decision.clone();
+    assert!(matches!(
+        check_runtime_trace(&records, &expected),
+        Err(Error::Trace {
+            index: 5,
+            kind: TraceFailure::Decision
+        })
+    ));
     let broker = Arc::new(MemorySink::new());
     assert!(w.broker.trace_decisions(broker.clone()));
     rtk_sdk::EffectRunner::new(endpoint.clone())

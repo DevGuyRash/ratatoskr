@@ -1206,6 +1206,17 @@ async fn provider_slots_cover_the_subtree_until_proven_finished() {
             .await
             .unwrap();
     }
+    assert_eq!(
+        endpoint
+            .monetary_budget(Budget::ConfirmGenerationEnded {
+                ledger: leaf,
+                request: first
+            })
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
     endpoint.begin_provider_usage(leaf, first).await.unwrap();
     assert_eq!(
         endpoint
@@ -1249,6 +1260,59 @@ async fn provider_slots_cover_the_subtree_until_proven_finished() {
             .outcome(),
         Outcome::BudgetDenied
     );
+    let confirm = Budget::ConfirmGenerationEnded {
+        ledger: leaf,
+        request: first,
+    };
+    let ended = endpoint.monetary_budget(confirm.clone()).await.unwrap();
+    assert_eq!(
+        (ended.settled, ended.disputed, ended.headroom),
+        (10, 10, 15)
+    );
+    let receipt = ended.generation_ended.unwrap();
+    let statement = receipt.verify(&endpoint.device_key()).unwrap();
+    assert_eq!(
+        (statement.ledger, statement.request, statement.space),
+        (leaf, first, team.space)
+    );
+    assert_eq!(
+        (
+            statement.operator,
+            statement.device,
+            statement.disputed_maximum
+        ),
+        (team.alice.principal, team.alice.device, 10)
+    );
+    // Rebuilding the missing root counter must exclude a confirmed stop.
+    rusqlite::Connection::open(&team.alice.db)
+        .unwrap()
+        .execute(
+            "DELETE FROM sdk_records WHERE kind='monetary-subtree-in-flight' AND key=?1",
+            [root.0.as_slice()],
+        )
+        .unwrap();
+    endpoint
+        .monetary_budget(reserve(right, second))
+        .await
+        .unwrap();
+    assert_eq!(
+        endpoint
+            .monetary_budget(confirm.clone())
+            .await
+            .unwrap()
+            .generation_ended
+            .as_ref(),
+        Some(&receipt)
+    );
+    assert_eq!(
+        endpoint
+            .monetary_budget(reserve(root, third))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::BudgetDenied
+    );
+    // Late usage may adjust money but must not free the sibling's slot.
     endpoint
         .settle_provider_usage(leaf, first, 3, 1)
         .await
@@ -1261,11 +1325,14 @@ async fn provider_slots_cover_the_subtree_until_proven_finished() {
         .await
         .unwrap();
     assert_eq!((view.settled, view.disputed, view.headroom), (5, 0, 20));
-
-    endpoint
-        .monetary_budget(reserve(right, second))
-        .await
-        .unwrap();
+    assert_eq!(
+        endpoint
+            .monetary_budget(confirm)
+            .await
+            .unwrap()
+            .generation_ended,
+        Some(receipt)
+    );
     assert_eq!(
         endpoint
             .monetary_budget(reserve(root, third))

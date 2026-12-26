@@ -26,7 +26,7 @@ mod error;
 mod federation;
 mod handling;
 mod monetary;
-pub use monetary::{BudgetCommand, BudgetView, ModelCostBinding};
+pub use monetary::{BudgetCommand, BudgetView, GenerationEnded, ModelCostBinding};
 mod outbound;
 mod patterns;
 mod register;
@@ -42,8 +42,8 @@ pub use approval::{
     ReactionSemantics, progress, progress_burn, reaction_semantics,
 };
 pub use budget::{
-    BudgetId, BudgetLedger, BudgetMode, CostInput, CredentialControl, DefensibleCost, PriceTable,
-    Reservation, ReservationState, defensible_maximum,
+    BudgetId, BudgetLedger, BudgetMode, BudgetSlot, CostInput, CredentialControl, DefensibleCost,
+    PriceTable, Reservation, ReservationState, defensible_maximum,
 };
 pub use claim::{Claim, ClaimCoordinator, ClaimState, QuorumStatus};
 pub use control::{
