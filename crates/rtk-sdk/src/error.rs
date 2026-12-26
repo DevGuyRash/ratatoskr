@@ -7,6 +7,11 @@ use rtk_types::{HasOutcome, Outcome, Timestamp};
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum SdkError {
+    /// The installation predates the current endpoint layout.
+    #[error(
+        "This installation comes from an incompatible development build. Set it up anew in a new state directory."
+    )]
+    IncompatibleInstallation,
     /// Key-transparency verification failed.
     #[error("key transparency: {0}")]
     Kt(#[from] rtk_kt::KtError),
@@ -207,6 +212,7 @@ impl HasOutcome for SdkError {
             SdkError::Wake(error) => error.outcome(),
             SdkError::ReplyStopped(_) => Outcome::PolicyDenied,
             SdkError::Codec(error) => error.outcome(),
+            SdkError::IncompatibleInstallation => Outcome::CapabilityAbsent,
             SdkError::Failpoint(_) => Outcome::Failed,
             SdkError::Invalid(_) => Outcome::Malformed,
             SdkError::CeremonyRequired(_) => Outcome::CeremonyRequired,
@@ -230,7 +236,7 @@ impl HasOutcome for SdkError {
 
     fn explanation(&self) -> Option<String> {
         match self {
-            SdkError::HandlingBegun | SdkError::OrganizationTemplateUnavailable => Some(self.to_string()),
+            SdkError::IncompatibleInstallation | SdkError::HandlingBegun | SdkError::OrganizationTemplateUnavailable => Some(self.to_string()),
             SdkError::ReplyStopped(_) => Some("Check reply_review in rtk daemon status with your controller. Return a result without reply_to if only the work needs closing.".into()),
             SdkError::Withheld(why) => Some(why.to_string()),
             SdkError::MayBeBehind => Some(MAY_BE_BEHIND.to_owned()),

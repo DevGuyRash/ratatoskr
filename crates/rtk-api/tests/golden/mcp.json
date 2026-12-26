@@ -30068,6 +30068,13 @@
                 }
               ]
             },
+            "cursor": {
+              "description": "For QR only. Release the previous parts and pass its next_cursor unchanged. Start again on bundle-stale.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "include_outbox": {
               "type": "boolean"
             },
@@ -30075,14 +30082,6 @@
               "default": false,
               "description": "Stage encoded QR parts instead of bundle files. Each part retains its sequence metadata.",
               "type": "boolean"
-            },
-            "qr_sequence": {
-              "default": 0,
-              "description": "Zero-based QR sequence. Release its parts before requesting the next. An empty page ends the export.",
-              "format": "uint32",
-              "maximum": 4294967295,
-              "minimum": 0,
-              "type": "integer"
             },
             "spaces": {
               "items": {
@@ -30108,7 +30107,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.bundle.export/5:request",
+      "$id": "urn:ratatoskr:cli.json.bundle.export/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Export bundles as caller-owned staged bytes; callers write files or render QR parts.",
@@ -30123,6 +30122,13 @@
             }
           ]
         },
+        "cursor": {
+          "description": "For QR only. Release the previous parts and pass its next_cursor unchanged. Start again on bundle-stale.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "include_outbox": {
           "type": "boolean"
         },
@@ -30130,14 +30136,6 @@
           "default": false,
           "description": "Stage encoded QR parts instead of bundle files. Each part retains its sequence metadata.",
           "type": "boolean"
-        },
-        "qr_sequence": {
-          "default": 0,
-          "description": "Zero-based QR sequence. Release its parts before requesting the next. An empty page ends the export.",
-          "format": "uint32",
-          "maximum": 4294967295,
-          "minimum": 0,
-          "type": "integer"
         },
         "spaces": {
           "items": {

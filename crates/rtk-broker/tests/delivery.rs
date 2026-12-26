@@ -129,8 +129,9 @@ async fn a_catch_up_page_does_not_block_the_socket() {
     let archive = create_space(&mut owner).await;
     let stored = send_text(&mut owner, archive, 0, b"another backlog").await;
     let first = send_text(&mut owner, slow, 0, b"catch up").await;
-    let (entered, release) = primary.hold_page(slow, Seq(1));
-    resume(&mut owner, slow, 0).await;
+    let after = first.annotation.statement.seq.0 - 1;
+    let (entered, release) = primary.hold_page(slow, first.annotation.statement.seq);
+    resume(&mut owner, slow, after).await;
     tokio::time::timeout(WAIT, entered).await.unwrap().unwrap();
     let sent = send_text(&mut owner, fast, 1, b"while reading").await;
     assert_eq!(sent.annotation.statement.seq, Seq(added + 1));
@@ -143,7 +144,7 @@ async fn a_catch_up_page_does_not_block_the_socket() {
     );
     assert_eq!(live[1].body().unwrap(), b"from another device");
     // Subscribing and reading another backlog must also progress.
-    resume(&mut owner, archive, 0).await;
+    resume(&mut owner, archive, stored.annotation.statement.seq.0 - 1).await;
     let page = items(&mut owner, 1, WAIT).await;
     assert_eq!(
         page[0].annotation().statement.message_ref(),
@@ -201,6 +202,111 @@ async fn a_live_item_racing_the_last_catch_up_read_arrives_once() {
     broker.stop().await;
 }
 
+// Pipelined POSTs have to sign the second header before the first acknowledgment.
+fn second_message(
+    id: &Identity,
+    first: &rtk_proto::SendMessage,
+    body: &[u8],
+) -> rtk_proto::SendMessage {
+    let space = first.header.statement.space;
+    let link = rtk_proto::ChainLink::GENESIS
+        .next(1, &first.header)
+        .unwrap();
+    let header = altered_header(id, space, &Spec::text(), body, |h| h.prev_link = link);
+    message_with(header, space, 0, body)
+}
+
+/// A synchronous POST cannot overtake an earlier live request on the
+/// same session. Each acknowledgment must take the requested return path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn switching_post_mode_preserves_space_order() {
+    use rtk_broker::wire::SpaceCreate;
+    use rtk_proto::CursorRead;
+    use rtk_types::SpaceId;
+    use std::time::Duration;
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (broker, primary, _) = counting::start(&env, Start::default()).await;
+    let id = env.org.identity();
+    let mut client = Https::new(broker.addr, &env.ca);
+    client.establish(&id).await.unwrap();
+    let space = SpaceId::from_bytes(random16());
+    let create = SpaceCreate {
+        space,
+        epoch: 0,
+        policy: rtk_broker::SpacePolicy::new_private(id.principal),
+    };
+    let made = client.frames(vec![Frame::wrap(1, &create).unwrap()]).await;
+    open_or_refusal::<rtk_broker::wire::SpaceCreated>(&made[0]).unwrap();
+    let live = |frame: Frame| {
+        client.authed(
+            "POST",
+            "/v1/frames?live=1",
+            rtk_codec::to_vec(&vec![frame]).unwrap(),
+        )
+    };
+    let (entered, release) = primary.hold_page(space, Seq(1));
+    let read = Frame::wrap(
+        2,
+        &CursorRead {
+            space,
+            after: Seq(0),
+            max: 1,
+        },
+    )
+    .unwrap();
+    let sent = message(&id, space, 0, &Spec::text(), b"first");
+    let first = Frame::wrap(3, &sent).unwrap();
+    let second = Frame::wrap(4, &second_message(&id, &sent, b"second")).unwrap();
+    for frame in [read, first] {
+        let reply = live(frame).await;
+        assert_eq!(reply.status, 200);
+        assert!(
+            rtk_codec::from_slice::<Vec<Frame>>(&reply.body)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    tokio::time::timeout(WAIT, entered).await.unwrap().unwrap();
+    let later = client.frames(vec![second]);
+    tokio::pin!(later);
+    let early = tokio::time::timeout(Duration::from_secs(2), &mut later).await;
+    release.send(()).unwrap();
+    let response = match early {
+        Ok(response) => response,
+        Err(_) => tokio::time::timeout(WAIT, later).await.unwrap(),
+    };
+    assert_eq!(response.len(), 1);
+    assert_eq!(response[0].corr, 4);
+    let second = open_or_refusal::<SendAccepted>(&response[0]).unwrap();
+    let replies = tokio::time::timeout(WAIT, async {
+        let mut replies = Vec::new();
+        loop {
+            let batch = client.poll(500).await;
+            let done = batch.iter().any(|frame| frame.corr == 3);
+            replies.extend(batch);
+            if done {
+                return replies;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let (first, read) = replies.split_last().unwrap();
+    assert!(read.iter().all(|frame| frame.corr == 2));
+    read.last().unwrap().open::<rtk_proto::CursorEnd>().unwrap();
+    assert_eq!(first.corr, 3);
+    let first = open_or_refusal::<SendAccepted>(first).unwrap();
+    assert!(
+        client.poll(100).await.is_empty(),
+        "POST reply leaked onto the live stream"
+    );
+    broker.stop().await;
+    assert_eq!(
+        second.annotation.statement.seq.0,
+        first.annotation.statement.seq.0 + 1
+    );
+}
+
 /// A plain server supports the same live opt-in as a federating one.
 /// Hold the actor at its authority append, with both sends in the same POST.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -217,18 +323,19 @@ async fn a_local_actor_does_not_block_a_live_https_batch() {
         policy: rtk_broker::SpacePolicy::new_private(id.principal),
     };
     let send = |space, body: &[u8]| message(&id, space, 0, &Spec::text(), body);
+    let before = send(slow, b"before");
     let setup = client
         .frames(vec![
             Frame::wrap(1, &create(slow)).unwrap(),
             Frame::wrap(2, &create(fast)).unwrap(),
-            Frame::wrap(3, &send(slow, b"before")).unwrap(),
+            Frame::wrap(3, &before).unwrap(),
         ])
         .await;
     let first: SendAccepted = setup[2].open().unwrap();
     let (entered, release) = primary.hold_next_authority_append(slow);
     let requests = vec![
         Frame::wrap(4, &burn_of(&id, slow, &first)).unwrap(),
-        Frame::wrap(5, &send(slow, b"later")).unwrap(),
+        Frame::wrap(5, &second_message(&id, &before, b"later")).unwrap(),
         Frame::wrap(6, &send(fast, b"independent")).unwrap(),
     ];
     let body = rtk_codec::to_vec(&requests).unwrap();
@@ -346,6 +453,39 @@ async fn sender_position(env: Env) {
             .seq,
         Seq(first + 2)
     );
+    alice.close().await;
+    broker.stop().await;
+}
+/// An authorization captured before the storage read cannot grant
+/// access to the next stay's rows, even to their high-water mark.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removal_during_a_cursor_read_limits_the_page_and_its_head() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (broker, primary, _) = counting::start(&env, Start::default()).await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let bob_id = env.org.identity();
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (space, added) = space_with(&mut alice, &mut [&mut bob]).await;
+    bob.close().await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (entered, release) = primary.hold_before_page(space, Seq(added + 1));
+    let read = bob.frame(&rtk_proto::CursorRead {
+        space,
+        after: Seq(added),
+        max: 16,
+    });
+    let corr = bob.send_frames(vec![read]).await[0];
+    tokio::time::timeout(WAIT, entered).await.unwrap().unwrap();
+    let remove = commit(&alice.id, space, 1, Generation(1), &[], &[bob_id.device]);
+    let removed: SendAccepted = open_or_refusal(&alice.call(&remove).await).unwrap();
+    let until = removed.annotation.statement.seq;
+    send_text(&mut alice, space, 2, b"after the removal").await;
+    release.send(()).unwrap();
+    let item = bob.response(corr).await.unwrap();
+    assert_eq!(Item::from_frame(&item).unwrap().seq(), until.0);
+    let end: rtk_proto::CursorEnd = bob.response(corr).await.unwrap().open().unwrap();
+    assert_eq!(end.through, until);
+    bob.close().await;
     alice.close().await;
     broker.stop().await;
 }

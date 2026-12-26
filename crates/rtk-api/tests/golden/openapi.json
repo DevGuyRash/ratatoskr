@@ -2631,6 +2631,13 @@
               }
             ]
           },
+          "cursor": {
+            "description": "For QR only. Release the previous parts and pass its next_cursor unchanged. Start again on bundle-stale.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "include_outbox": {
             "type": "boolean"
           },
@@ -2638,14 +2645,6 @@
             "default": false,
             "description": "Stage encoded QR parts instead of bundle files. Each part retains its sequence metadata.",
             "type": "boolean"
-          },
-          "qr_sequence": {
-            "default": 0,
-            "description": "Zero-based QR sequence. Release its parts before requesting the next. An empty page ends the export.",
-            "format": "uint32",
-            "maximum": 4294967295,
-            "minimum": 0,
-            "type": "integer"
           },
           "spaces": {
             "items": {
@@ -5531,6 +5530,12 @@
               }
             ],
             "description": "What the endpoint's broker client stopped at because it could not handle it. Absent while\nnothing is held."
+          },
+          "mirror_waits": {
+            "items": {
+              "$ref": "#/components/schemas/MirrorWait"
+            },
+            "type": "array"
           },
           "org_roots": {
             "description": "Organizations whose root is another at the server than here (PRD §18.6). Absent while they\nagree.",
@@ -13149,6 +13154,26 @@
         ],
         "type": "object"
       },
+      "MirrorWait": {
+        "description": "The last mirror pass for an attached bridge stopped (§8.5, §17.6).",
+        "properties": {
+          "outcome": {
+            "$ref": "#/components/schemas/Outcome"
+          },
+          "registration": {
+            "$ref": "#/components/schemas/RegistrationId"
+          },
+          "since": {
+            "$ref": "#/components/schemas/Timestamp"
+          }
+        },
+        "required": [
+          "registration",
+          "since",
+          "outcome"
+        ],
+        "type": "object"
+      },
       "NarrowDecision": {
         "enum": [
           "ask",
@@ -13807,6 +13832,26 @@
           "items": {
             "items": {
               "$ref": "#/components/schemas/CardResult"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "Page_CompletedTransfer": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/CompletedTransfer"
             },
             "type": "array"
           },
@@ -17071,81 +17116,6 @@
               "result": {
                 "items": {
                   "$ref": "#/components/schemas/AvailabilityView"
-                },
-                "type": [
-                  "array",
-                  "null"
-                ]
-              },
-              "retry_after": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/DurationMs"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "status": {
-                "const": "reported",
-                "type": "string"
-              }
-            },
-            "required": [
-              "status",
-              "outcome"
-            ],
-            "type": "object"
-          }
-        ]
-      },
-      "Reply_Array_of_CompletedTransfer": {
-        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
-        "oneOf": [
-          {
-            "properties": {
-              "result": {
-                "items": {
-                  "$ref": "#/components/schemas/CompletedTransfer"
-                },
-                "type": "array"
-              },
-              "status": {
-                "const": "completed",
-                "type": "string"
-              }
-            },
-            "required": [
-              "status",
-              "result"
-            ],
-            "type": "object"
-          },
-          {
-            "properties": {
-              "outcome": {
-                "$ref": "#/components/schemas/Outcome"
-              },
-              "proposal_id": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/ProposalId"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "reason": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "result": {
-                "items": {
-                  "$ref": "#/components/schemas/CompletedTransfer"
                 },
                 "type": [
                   "array",
@@ -22118,6 +22088,79 @@
                 "anyOf": [
                   {
                     "$ref": "#/components/schemas/Page_CardResult"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Reply_Page_CompletedTransfer": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/Page_CompletedTransfer"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Page_CompletedTransfer"
                   },
                   {
                     "type": "null"
@@ -27156,26 +27199,6 @@
         ],
         "type": "object"
       },
-      "Response_Array_of_CompletedTransfer": {
-        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
-        "properties": {
-          "operation": {
-            "type": "string"
-          },
-          "reply": {
-            "$ref": "#/components/schemas/Reply_Array_of_CompletedTransfer"
-          },
-          "schema": {
-            "$ref": "#/components/schemas/CapabilityId"
-          }
-        },
-        "required": [
-          "operation",
-          "schema",
-          "reply"
-        ],
-        "type": "object"
-      },
       "Response_Array_of_MentionReport": {
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
@@ -28524,6 +28547,26 @@
           },
           "reply": {
             "$ref": "#/components/schemas/Reply_Page_CardResult"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
+      "Response_Page_CompletedTransfer": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_Page_CompletedTransfer"
           },
           "schema": {
             "$ref": "#/components/schemas/CapabilityId"
@@ -41189,7 +41232,7 @@
                 "schema": {
                   "allOf": [
                     {
-                      "$ref": "#/components/schemas/Response_Array_of_CompletedTransfer"
+                      "$ref": "#/components/schemas/Response_Page_CompletedTransfer"
                     },
                     {
                       "properties": {
@@ -41261,7 +41304,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.bundle.export/5"
+                          "const": "cli.json.bundle.export/6"
                         }
                       }
                     }
@@ -41286,7 +41329,7 @@
         },
         "summary": "Export signed bundles in bundle-number order, or encoded QR parts in sequence/part order, as caller-owned transfers.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.bundle.export/5",
+        "x-rtk-json-capability": "cli.json.bundle.export/6",
         "x-rtk-outcome-families": [
           "bound-violated",
           "bundle-stale",

@@ -131,8 +131,8 @@ pub(crate) struct Inner {
     pub regressed: std::sync::atomic::AtomicBool,
     /// Last measured offset from the home broker in milliseconds, for diagnostics only.
     clock_ahead: std::sync::atomic::AtomicI64,
-    /// The spaces that the session under way has read to where they stood when it resumed them.
-    pub read_to_end: std::sync::Mutex<BTreeSet<SpaceId>>,
+    /// Completed source reads belong to live sessions and one membership.
+    pub read_to_end: crate::client::AppliedReads,
     duplicate: std::sync::atomic::AtomicBool,
     pub retirement_overdue: std::sync::atomic::AtomicBool,
     pub verified_egress: Mutex<VerifiedEgressCache>,

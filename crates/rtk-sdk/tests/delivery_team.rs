@@ -15,6 +15,171 @@ use rtk_types::{
 };
 use std::sync::Arc;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retention_floor_still_allows_work_to_be_claimed() {
+    let team = Team::new(9180).await;
+    let floor = DurationMs::from_secs(60);
+    let space = team
+        .alice
+        .endpoint
+        .create_named_space(
+            team.pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
+            rtk_sdk::space_management::CreationOptions {
+                name: "Retained work".into(),
+                policy: None,
+                confidentiality: rtk_types::Confidentiality::Sealed,
+                discoverability: rtk_types::Discoverability::Private,
+                retention: Some(rtk_types::RetentionClass::new(floor, None).unwrap()),
+                group: Default::default(),
+                witness_k: None,
+                kt_max_staleness: None,
+                verified_within: None,
+            },
+        )
+        .await
+        .unwrap();
+    join(&team.pki, &team.alice, &team.a, &team.bob, space).await;
+    common::confirm_growth(&team.alice, space).await;
+    let (seq, request) = ask(
+        &team.pki,
+        space,
+        &team.alice,
+        &team.alice,
+        &team.a,
+        team.bob.principal,
+    )
+    .await;
+    through(&team.bob, space, seq).await;
+    let worker = &team.bob.endpoint;
+    assert_eq!(
+        worker.managed_policy(space).await.unwrap().retention_floor,
+        floor
+    );
+    assert!(
+        worker
+            .request_snapshot(space, request)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    EffectRunner::new(worker.clone())
+        .claim(&team.b, space, request, Generation(1))
+        .await
+        .expect("a worker can claim without asking for early erasure");
+    let thread = worker.space_info(space).await.unwrap().main_thread;
+    let report = worker
+        .progress_for_request(space, request, "working".into())
+        .await
+        .unwrap();
+    team.b.wait_accepted(report, WAIT).await.unwrap();
+    // Explicitly requesting the same early erasure must still fail.
+    let mut explicit = rtk_sdk::Compose::new(
+        space,
+        thread,
+        rtk_proto::Payload::Progress(rtk_proto::ProgressPayload {
+            request,
+            note: "explicit".into(),
+        }),
+    );
+    explicit.request = Some(rtk_sdk::RequestHeader {
+        request_id: request,
+        parent: None,
+        op_class: rtk_types::OpClass::Inform,
+        effect_class: None,
+        capability: None,
+        effect_key: None,
+    });
+    explicit.state_change = Some((rtk_proto::StateChange::Renew, Generation(1)));
+    explicit.burn = Some(rtk_proto::HeaderBurnClass {
+        triggers: rtk_types::BurnClass::new([rtk_types::BurnTrigger::OnOperationalClose]),
+        hide_until_floor: false,
+    });
+    assert_eq!(
+        worker.send(explicit).await.unwrap_err().outcome(),
+        Outcome::BurnConflictsRetentionFloor
+    );
+
+    let release = worker
+        .release_claim(space, thread, request, Generation(1))
+        .await
+        .unwrap();
+    through(
+        &team.alice,
+        space,
+        team.b.wait_accepted(release, WAIT).await.unwrap(),
+    )
+    .await;
+    let state = team
+        .alice
+        .endpoint
+        .request_snapshot(space, request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(state.claim.is_none());
+    assert_eq!(state.last_generation, Generation(1));
+    let log = team.broker.log(space).await;
+    let reports: Vec<_> = log
+        .iter()
+        .map(|item| &item.header.statement)
+        .filter(|header| header.kind == rtk_types::Kind::Progress)
+        .collect();
+    assert_eq!(reports.len(), 3);
+    for header in reports {
+        assert_eq!(header.retention_class.floor(), floor);
+        assert_eq!(header.retention_class.ceiling(), None);
+        assert_eq!(header.burn_class, rtk_proto::HeaderBurnClass::default());
+    }
+
+    team.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn progress_respects_an_allowlist_without_operational_close() {
+    use rtk_sdk::space_management::{PolicyChange, RetentionOptions, TriggerKind};
+    let team = Team::new(9185).await;
+    let owner = &team.alice.endpoint;
+    let base = owner.managed_policy(team.space).await.unwrap().generation;
+    let default = rtk_proto::HeaderBurnClass {
+        triggers: rtk_types::BurnClass::new([rtk_types::BurnTrigger::AfterDuration {
+            after: DurationMs::from_hours(1),
+        }]),
+        hide_until_floor: false,
+    };
+    let (id, _) = owner
+        .change_space_policy(
+            team.space,
+            base,
+            PolicyChange {
+                retention_options: Some(RetentionOptions {
+                    allowed_triggers: [TriggerKind::AfterDuration].into(),
+                    compact_tombstones: false,
+                    force_mls_update: true,
+                    reporting: false,
+                }),
+                default_burn: Some(default.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
+        .await;
+    let request = team.submit().await;
+    EffectRunner::new(team.bob.endpoint.clone())
+        .claim(&team.b, team.space, request, Generation(1))
+        .await
+        .unwrap();
+    let log = team.broker.log(team.space).await;
+    let claim = log
+        .iter()
+        .find(|item| item.header.statement.kind == rtk_types::Kind::Progress)
+        .unwrap();
+    assert_eq!(claim.header.statement.burn_class, default);
+    team.close().await;
+}
+
 struct Team {
     pki: Pki,
     clock: rtk_env::ManualClock,

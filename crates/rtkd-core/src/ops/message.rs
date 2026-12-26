@@ -2,6 +2,156 @@ use super::*;
 use rtk_proto::{Payload, TextPayload};
 use rtk_sdk::{Compose, HistoryEntry};
 
+pub(super) struct Draft {
+    pub compose: Compose,
+    pub idempotency_key: rtk_types::RequestId,
+    pub intent: [u8; 32],
+    pub deadlines: Vec<rtk_types::Timestamp>,
+    pub copies: Vec<(rtk_types::MessageRef, usize)>,
+    pub has_attachments: bool,
+}
+
+/// Convert every send field here. Only a real submission can acquire an upload transport.
+pub(super) async fn draft(
+    context: &DispatchContext,
+    runtime: &EndpointRuntime,
+    input: rtk_api::dto::MessageSendRequest,
+    preview: bool,
+) -> Result<Draft> {
+    let intent = intent_digest(OperationId::MessageSend, &input)?;
+    let rtk_api::dto::MessageSendRequest {
+        space,
+        thread,
+        text,
+        idempotency_key,
+        reply_to,
+        automatic,
+        quote: excerpt,
+        mentions: direct,
+        role_mentions,
+        refs,
+        attachments,
+        wake,
+        wake_targets,
+        retention,
+        burn,
+        derivative_policy,
+    } = input;
+    let endpoint = runtime.endpoint();
+    let info = endpoint.space_position(space).await.map_err(domain)?;
+    let mut compose = Compose::new(
+        space,
+        thread.unwrap_or(info.main_thread),
+        Payload::Text(TextPayload {
+            text,
+            supersedes: None,
+        }),
+    );
+    compose.reply_to = reply_to;
+    compose.automatic = automatic;
+    compose.quote = excerpt.map(quote).transpose()?;
+    compose.retention = retention;
+    if attachments.len() > MAX_ATTACHMENTS {
+        return Err(Error::malformed("attachments"));
+    }
+    compose.mentions = mentions(direct, role_mentions);
+    compose.refs = refs
+        .into_iter()
+        .map(|reference| reference.decode().map_err(|_| Error::malformed("locator")))
+        .collect::<Result<Vec<_>>>()?;
+    compose.wake = wake;
+    compose.wake_targets = wake_targets.into_iter().collect();
+    compose.derivative_policy = match derivative_policy {
+        Some(stated) => stated,
+        None => endpoint
+            .default_derivative_policy(space)
+            .await
+            .map_err(domain)?,
+    };
+    if burn.as_ref().is_some_and(|burn| {
+        burn.triggers.iter().any(|trigger| {
+            matches!(
+                trigger,
+                rtk_types::BurnTrigger::OnOperationalClose | rtk_types::BurnTrigger::OnDisputeClose
+            )
+        })
+    }) {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "this message belongs to no request whose close could burn it",
+        ));
+    }
+    compose.burn = burn.map(|burn| rtk_proto::HeaderBurnClass {
+        triggers: rtk_types::BurnClass::new(burn.triggers),
+        hide_until_floor: burn.hide_until_floor,
+    });
+
+    let has_attachments = !attachments.is_empty();
+    let blobs = if !preview && has_attachments {
+        Some(runtime.sequencer().await?)
+    } else {
+        None
+    };
+    let mut deadlines = Vec::new();
+    let mut copies = Vec::new();
+    for attachment in attachments {
+        rtk_sdk::validate_attachment_metadata(&attachment.name, &attachment.media_type)
+            .map_err(domain)?;
+        deadlines.extend(attachment.expires_at);
+        let prepared = match attachment.source {
+            source @ (rtk_api::dto::AttachmentSource::Inline { .. }
+            | rtk_api::dto::AttachmentSource::Staged { .. }) => {
+                let reader = super::transfer::reader(context, source, MAX_ATTACHMENT_BYTES).await?;
+                let Some(blobs) = blobs.as_deref() else {
+                    continue;
+                };
+                endpoint
+                    .prepare_attachment(
+                        space,
+                        reader,
+                        attachment.name,
+                        attachment.media_type,
+                        MAX_ATTACHMENT_BYTES,
+                        blobs,
+                    )
+                    .await
+            }
+            rtk_api::dto::AttachmentSource::Stored { message, index } => {
+                let Some(blobs) = blobs.as_deref() else {
+                    copies.push((message, index as usize));
+                    continue;
+                };
+                endpoint
+                    .copy_stored_attachment(
+                        message,
+                        index as usize,
+                        space,
+                        attachment.name,
+                        attachment.media_type,
+                        MAX_ATTACHMENT_BYTES,
+                        blobs,
+                    )
+                    .await
+            }
+        };
+        let prepared = prepared.map_err(domain)?;
+        compose
+            .attachments
+            .push(match (attachment.expires_at, blobs.as_deref()) {
+                (Some(at), Some(blobs)) => prepared.expire_at(at, blobs).await.map_err(domain)?,
+                _ => prepared,
+            });
+    }
+    Ok(Draft {
+        compose,
+        intent,
+        idempotency_key,
+        deadlines,
+        copies,
+        has_attachments,
+    })
+}
+
 pub(super) async fn dispatch(
     operation: OperationId,
     request: Request,
@@ -10,114 +160,21 @@ pub(super) async fn dispatch(
     let endpoint = context.endpoint()?;
     match (operation, request) {
         (OperationId::MessageSend, Request::MessageSend(input)) => {
-            let intent = intent_digest(operation, &input)?;
-            let info = endpoint
-                .endpoint()
-                .space_info(input.space)
-                .await
-                .map_err(domain)?;
-            let mut compose = Compose::new(
-                input.space,
-                input.thread.unwrap_or(info.main_thread),
-                Payload::Text(TextPayload {
-                    text: input.text,
-                    supersedes: None,
-                }),
-            );
-            compose.reply_to = input.reply_to;
-            compose.automatic = input.automatic;
-            compose.quote = input.quote.map(quote).transpose()?;
-            compose.retention = input.retention;
-            if input.attachments.len() > MAX_ATTACHMENTS {
-                return Err(Error::malformed("attachments"));
-            }
-            if !input.attachments.is_empty() {
-                let blobs = endpoint.sequencer().await?;
-                for attachment in input.attachments {
-                    let prepared = match attachment.source {
-                        source @ (rtk_api::dto::AttachmentSource::Inline { .. }
-                        | rtk_api::dto::AttachmentSource::Staged { .. }) => {
-                            let reader =
-                                super::transfer::reader(&context, source, MAX_ATTACHMENT_BYTES)
-                                    .await?;
-                            endpoint
-                                .endpoint()
-                                .prepare_attachment(
-                                    input.space,
-                                    reader,
-                                    attachment.name,
-                                    attachment.media_type,
-                                    MAX_ATTACHMENT_BYTES,
-                                    blobs.as_ref(),
-                                )
-                                .await
-                        }
-                        rtk_api::dto::AttachmentSource::Stored { message, index } => {
-                            endpoint
-                                .endpoint()
-                                .copy_stored_attachment(
-                                    message,
-                                    index as usize,
-                                    input.space,
-                                    attachment.name,
-                                    attachment.media_type,
-                                    MAX_ATTACHMENT_BYTES,
-                                    blobs.as_ref(),
-                                )
-                                .await
-                        }
-                    };
-                    let prepared = prepared.map_err(domain)?;
-                    compose.attachments.push(match attachment.expires_at {
-                        Some(at) => prepared
-                            .expire_at(at, blobs.as_ref())
-                            .await
-                            .map_err(domain)?,
-                        None => prepared,
-                    });
-                }
-            }
-            compose.mentions = mentions(input.mentions, input.role_mentions);
-            compose.refs = input
-                .refs
-                .into_iter()
-                .map(|reference| reference.decode().map_err(|_| Error::malformed("locator")))
-                .collect::<Result<Vec<_>>>()?;
-            compose.wake = input.wake;
-            compose.wake_targets = input.wake_targets.into_iter().collect();
-            compose.derivative_policy = match input.derivative_policy {
-                Some(stated) => stated,
-                None => endpoint
-                    .endpoint()
-                    .default_derivative_policy(input.space)
-                    .await
-                    .map_err(domain)?,
-            };
-            if input.burn.as_ref().is_some_and(|burn| {
-                burn.triggers.iter().any(|trigger| {
-                    matches!(
-                        trigger,
-                        rtk_types::BurnTrigger::OnOperationalClose
-                            | rtk_types::BurnTrigger::OnDisputeClose
-                    )
-                })
-            }) {
-                return Err(Error::refused(
-                    Outcome::PolicyDenied,
-                    "this message belongs to no request whose close could burn it",
-                ));
-            }
-            compose.burn = input.burn.map(|burn| rtk_proto::HeaderBurnClass {
-                triggers: rtk_types::BurnClass::new(burn.triggers),
-                hide_until_floor: burn.hide_until_floor,
-            });
+            let Draft {
+                compose,
+                idempotency_key,
+                intent,
+                ..
+            } = draft(&context, &endpoint, input, false).await?;
+            let space = compose.space;
+            let wake = compose.wake;
             let queued_send = endpoint
                 .endpoint()
-                .send_idempotent(compose, input.idempotency_key, intent)
+                .send_idempotent(compose, idempotency_key, intent)
                 .await;
             if let Err(error) = &queued_send
                 && error.outcome() == Outcome::PolicyDenied
-                && let Some(reason) = stopped(&endpoint, input.space).await
+                && let Some(reason) = stopped(&endpoint, space).await
             {
                 return Err(Error::refused(Outcome::PolicyDenied, reason));
             }
@@ -127,7 +184,7 @@ pub(super) async fn dispatch(
             // did (§11.2). A remote one that is reached answers any other message at once, and only
             // what it did not answer is reported as still to go out. One that is known to be away
             // is not waited for.
-            let must_hear = context.embedded_broker || input.wake != rtk_types::WakeLevel::None;
+            let must_hear = context.embedded_broker || wake != rtk_types::WakeLevel::None;
             let patience = match must_hear {
                 true => std::time::Duration::from_secs(10),
                 false => std::time::Duration::from_secs(2),
@@ -150,9 +207,9 @@ pub(super) async fn dispatch(
                         return crate::api::completed(
                             operation,
                             rtk_api::dto::SendResult {
-                                idempotency_key: Some(input.idempotency_key),
+                                idempotency_key: Some(idempotency_key),
                                 message,
-                                requested: input.wake,
+                                requested: wake,
                                 granted,
                                 wake_outcome,
                             },
@@ -554,7 +611,7 @@ pub(super) async fn dispatch(
 /// The most attachments one message carries.
 const MAX_ATTACHMENTS: usize = 64;
 /// The largest attachment a local API send encrypts.
-const MAX_ATTACHMENT_BYTES: u64 = 64 * 1024 * 1024;
+pub(super) const MAX_ATTACHMENT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Open an attachment range only through the SDK's current read and burn gates.
 async fn attachment_read(

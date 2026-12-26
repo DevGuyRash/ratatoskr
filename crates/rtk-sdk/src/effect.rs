@@ -3404,7 +3404,7 @@ impl<S: ExternalSystem> Run<'_, S> {
         let posted = self.posted_response(&receipt);
         let id = self
             .runner
-            .queue_completion(log, status.clone(), posted.body)
+            .queue_completion(log.claim_generation, log, status.clone(), posted.body)
             .await?;
         rtk_env::failpoint!("executor.pb5")?;
         self.client.wait_accepted(id, WAIT).await?;

@@ -1296,7 +1296,9 @@ async fn cli_bundle_export_and_import_preserve_files_and_replay_progress() {
         }
         let (code, result) = daemon.cli(&args, None).await;
         assert!(code.success(), "{result}");
-        let transfers: Vec<CompletedTransfer> = completed(serde_json::from_value(result).unwrap());
+        let page: Page<CompletedTransfer> = completed(serde_json::from_value(result).unwrap());
+        assert!(page.next_cursor.is_none());
+        let transfers = page.items;
         assert!(!transfers.is_empty());
         let mut paths: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()

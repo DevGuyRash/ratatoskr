@@ -465,21 +465,24 @@
   "bundle.export": {
     "operation": "bundle.export",
     "reply": {
-      "result": [
-        {
-          "complete": true,
-          "size": 3,
-          "upload": "01010101010101010101010101010101"
-        },
-        {
-          "complete": true,
-          "size": 3,
-          "upload": "02020202020202020202020202020202"
-        }
-      ],
+      "result": {
+        "items": [
+          {
+            "complete": true,
+            "size": 3,
+            "upload": "01010101010101010101010101010101"
+          },
+          {
+            "complete": true,
+            "size": 3,
+            "upload": "02020202020202020202020202020202"
+          }
+        ],
+        "next_cursor": null
+      },
       "status": "completed"
     },
-    "schema": "cli.json.bundle.export/5"
+    "schema": "cli.json.bundle.export/6"
   },
   "bundle.import": {
     "operation": "bundle.import",

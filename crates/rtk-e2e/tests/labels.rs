@@ -351,13 +351,13 @@ async fn operational_bundle_settings_change_real_daemon_exports_after_restart() 
                 spaces: vec![up.solo.space],
                 after: None,
                 include_outbox: false,
-                qr_sequence: 0,
+                cursor: None,
                 qr: false,
             })
             .await,
     );
     assert!(
-        exports.len() >= 3,
+        exports.items.len() >= 3,
         "one-item setting must split the actual export"
     );
     evidence.passed();

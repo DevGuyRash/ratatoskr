@@ -1875,17 +1875,20 @@ where
             ),
         refused: false,
         batches: 1,
-        local_deadline: started + NOT_FOUND_FLOOR,
+        local_deadline: started + LOOKUP_ROUND,
     };
     // No timer may abandon a write or a subscription. Cursor reads bound the
     // local membership lookup separately so a large authorized page can finish.
     let lookup = only_asks(frame.cap.as_str(), &frame.op) && spaces_of(&frame).is_some();
     let cursor = frame.is::<CursorRead>();
-    let budget = if partners {
-        PEER_FLOOR
+    // A cold actor may need to replay its journal before it can answer.
+    // Give local reads a full lookup round and hold misses for that same window.
+    let local_window = if lookup || frame.is::<SessionResume>() {
+        LOOKUP_ROUND
     } else {
         NOT_FOUND_FLOOR
     };
+    let budget = if partners { PEER_FLOOR } else { local_window };
     let result = if let Err(error) = current {
         Err(error)
     } else if shared.journals.mode() == crate::journal::ServingMode::FailClosed && !read {
@@ -1924,23 +1927,21 @@ where
         return closed(outcome.clone());
     }
     // The request shape fixes the release before any verdict. A mixed
-    // resume's acceptance must hide its refused cursors too.
+    // resume's retry response must hide its refused cursors too.
     let window = if partners && held.abroad {
         PEER_FLOOR
     } else {
-        NOT_FOUND_FLOOR
+        local_window
     } * held.batches;
-    let hidden = match &result {
-        Err(error) => refusal_floor(error, window).is_some(),
-        Ok(frames) => {
-            held.refused
-                || frames.iter().any(|frame| {
-                    frame.open::<Refused>().is_ok_and(|answer| {
-                        refusal_floor(&BrokerError::refused(answer.outcome), window).is_some()
-                    })
+    let hidden = held.refused
+        || match &result {
+            Err(error) => refusal_floor(error, window).is_some(),
+            Ok(frames) => frames.iter().any(|frame| {
+                frame.open::<Refused>().is_ok_and(|answer| {
+                    refusal_floor(&BrokerError::refused(answer.outcome), window).is_some()
                 })
-        }
-    };
+            }),
+        };
     // Refuse missing and private spaces alike while a peer is saturated.
     let saturated = partners && held.abroad && session.peer_slots.full();
     if hidden || (saturated && matches!(&result, Err(BrokerError::Overloaded { .. }))) {
@@ -1970,7 +1971,7 @@ pub(crate) const NOT_FOUND_FLOOR: std::time::Duration = std::time::Duration::fro
 
 /// One round each for location, a read and confirmation of a miss. Use
 /// the same budget for a cache hit, a local space and a peer that stays silent.
-const PEER_ROUND: std::time::Duration = std::time::Duration::from_millis(250);
+const LOOKUP_ROUND: std::time::Duration = std::time::Duration::from_millis(250);
 const PEER_FLOOR: std::time::Duration = std::time::Duration::from_millis(800);
 
 /// Spaces one resume asks for at once.
@@ -2089,6 +2090,10 @@ where
     let query = matches!(
         inner,
         Command::Member { .. }
+            | Command::MemberTransport {
+                operation: crate::member_hook::Operation::Cursor(_),
+                ..
+            }
             | Command::Rights { .. }
             | Command::Reading { .. }
             | Command::Readmitters { .. }
@@ -2219,7 +2224,7 @@ where
 
 /// The answer to a request that may have taken effect without anybody hearing of it (§10.1, §19). It is
 /// no refusal: a device sends the same message or commit again and gets the first answer.
-fn unanswered() -> BrokerError {
+pub(crate) fn unanswered() -> BrokerError {
     BrokerError::refused(Outcome::OutcomeUnknown { reason: None })
 }
 
@@ -2550,7 +2555,15 @@ where
                 .ids
                 .iter()
                 .any(|id| id.as_str() == rtk_types::capabilities::STORE_E1);
-            cursor_read(shared, &caller, read, selected, held.local_deadline, wake_joins(&session.selection)).await
+            cursor_read(
+                shared,
+                &caller,
+                read,
+                selected,
+                held.local_deadline,
+                wake_joins(&session.selection),
+            )
+            .await
         }
         (caps::SIGNATURE_BINDING, core_ops::SESSION_RESUME) => {
             let resume: SessionResume = frame.open()?;
@@ -2562,28 +2575,42 @@ where
             if spaces.len() != resume.cursors.len() {
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
-            // A space that can't be resumed does not keep the session from the others: one whose
-            // sequencer is away, and one this broker does not know the caller in, as after a restore
-            // from before it joined. A read of that space is what tells the caller. They are asked for
-            // side by side, so that the time does not add up what each one takes (§13.9).
+            // Drain every subscription, even after a refusal. Successes
+            // remain live and are idempotent when retried individually.
             let corr = frame.corr;
             let resumes = resume
                 .cursors
                 .into_iter()
                 .map(|cursor| resume_space(shared, session, &caller, corr, cursor));
             let mut resumes = futures::stream::iter(resumes.collect::<Vec<_>>()).buffered(RESUMES);
-            let (mut refused, mut resumed) = (None, false);
+            let mut failure = None;
+            let mut resumed = false;
             while let Some(result) = resumes.next().await {
-                match result? {
-                    Resumed::Yes => resumed = true,
-                    Resumed::No(answer) => refused = Some(answer),
+                match result {
+                    Ok(()) => resumed = true,
+                    Err(error) => {
+                        // A retry delay takes precedence over other failures.
+                        // Never let a later miss erase a transient failure.
+                        held.refused |= refusal_floor(&error, NOT_FOUND_FLOOR).is_some();
+                        if matches!(error, BrokerError::Overloaded { .. })
+                            || matches!(
+                                failure,
+                                None | Some(BrokerError::Refused(Outcome::NotFound))
+                            )
+                        {
+                            failure = Some(error);
+                        }
+                    }
                 }
             }
-            held.refused |= refused.is_some();
-            if let Some(refused) = refused
-                && !resumed
-            {
-                return refused;
+            if let Some(error) = failure {
+                // A single not-found is final for the SDK. A mixed group
+                // instead needs a separate answer for each space (§18.1).
+                return Err(if resumed && error.outcome() == Outcome::NotFound {
+                    BrokerError::refused(Outcome::TargetUnavailable)
+                } else {
+                    error
+                });
             }
             Ok(vec![Frame::wrap(
                 0,
@@ -3515,7 +3542,7 @@ where
     let frames = if resume {
         // The peer owns any subscription it already accepted, for this session
         // only. A retry on the same session is idempotent.
-        tokio::time::timeout(PEER_ROUND, query)
+        tokio::time::timeout(LOOKUP_ROUND, query)
             .await
             .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))??
     } else {
@@ -3554,7 +3581,7 @@ where
         // as evidence that a write failed.
         let (visible, available) = tokio::join!(
             tokio::time::timeout(
-                PEER_ROUND,
+                LOOKUP_ROUND,
                 federation.forward(peer, space, session, check, probationary, authorities)
             ),
             all_peers_answer(shared)
@@ -3574,13 +3601,6 @@ where
         all_peers_answer(shared).await?;
     }
     Ok(frames)
-}
-
-/// What became of one space of a resume.
-enum Resumed {
-    Yes,
-    /// The answer, should no other space be resumed.
-    No(BrokerResult<Vec<Frame>>),
 }
 
 /// Whether what `error` refused may be taken later.
@@ -3633,50 +3653,48 @@ where
     }
 }
 
-/// Resume the space of `cursor`, at this broker or toward its sequencer. An error ends the whole resume.
+/// Resume one cursor here or at its sequencer. Only a confirmed subscription succeeds.
 async fn resume_space<P, J>(
     shared: &Arc<Shared<P, J>>,
     session: &Session,
     caller: &Caller,
     corr: u64,
     cursor: Cursor,
-) -> BrokerResult<Resumed>
+) -> BrokerResult<()>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     let space = cursor.space;
-    let reach = match tokio::time::timeout(
-        PEER_ROUND + NOT_FOUND_FLOOR,
+    let reach = tokio::time::timeout(
+        LOOKUP_ROUND + NOT_FOUND_FLOOR,
         remote_space(shared, session, space),
     )
     .await
-    {
-        Ok(Ok(reach)) => reach,
-        Ok(Err(error)) => return Ok(Resumed::No(Err(error))),
-        Err(_) => {
-            return Ok(Resumed::No(Err(BrokerError::refused(
-                Outcome::TargetUnavailable,
-            ))));
-        }
-    };
+    .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))??;
     if let Reach::Peer(peer) = reach {
         // A remote resume opens a live stream. During recovery use explicit cursor
         // reads; only local resumes can limit catch-up to stored data.
         shared.journals.require_not_fail_closed()?;
         let cursors = vec![cursor];
         let frame = Frame::wrap(corr, &SessionResume { cursors })?;
-        let answers = forward(shared, peer, space, session, frame, caller.probationary).await;
-        return Ok(match answers {
-            Ok(answers) => {
-                let unlike = |answer: &Frame| answer.open::<wire::Accepted>().is_err();
-                match answers.into_iter().find(unlike) {
-                    Some(answer) => Resumed::No(Ok(vec![answer])),
-                    None => Resumed::Yes,
-                }
+        let answers = forward(shared, peer, space, session, frame, caller.probationary).await?;
+        // A missing or unrelated peer reply cannot attest to a subscription.
+        let [answer] = answers.as_slice() else {
+            return Err(BrokerError::refused(Outcome::TargetUnavailable));
+        };
+        if answer.corr == corr {
+            if answer.open::<wire::Accepted>().is_ok() {
+                return Ok(());
             }
-            Err(error) => Resumed::No(Err(error)),
-        });
+            if let Ok(Overloaded { retry_after }) = answer.open() {
+                return Err(BrokerError::Overloaded { retry_after });
+            }
+            if let Ok(Refused { outcome }) = answer.open() {
+                return Err(BrokerError::refused(outcome));
+            }
+        }
+        return Err(BrokerError::refused(Outcome::TargetUnavailable));
     }
     // Decide a miss before submitting the subscription, which may outlive
     // its waiter. Subscribe itself checks again under actor serialization.
@@ -3690,7 +3708,7 @@ where
             caller,
             space,
             cursor.after,
-            tokio::time::Instant::now() + NOT_FOUND_FLOOR,
+            tokio::time::Instant::now() + LOOKUP_ROUND,
         )
         .await
         {
@@ -3708,13 +3726,7 @@ where
     if matches!(reach, Reach::Here) {
         result = unless_elsewhere(shared, session, caller, space, result).await;
     }
-    match result {
-        Ok(()) => Ok(Resumed::Yes),
-        Err(error) => match error.outcome() {
-            Outcome::NotFound | Outcome::TargetUnavailable => Ok(Resumed::No(Err(error))),
-            _ => Err(error),
-        },
-    }
+    result
 }
 
 /// Where a request about a space is answered (§18.1).
@@ -3801,7 +3813,7 @@ async fn locate(
     federation: &crate::federation::Federation,
     space: SpaceId,
 ) -> BrokerResult<Option<rtk_proto::BrokerId>> {
-    tokio::time::timeout(PEER_ROUND, federation.locate(space))
+    tokio::time::timeout(LOOKUP_ROUND, federation.locate(space))
         .await
         .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
 }
@@ -4285,16 +4297,30 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
-    let check = ask(retry, handle(shared, space), |reply| Command::Member {
-        caller: caller.clone(),
-        after,
-        reply,
-    });
+    let check = membership_at(shared, caller, space, after);
     match tokio::time::timeout_at(deadline, check).await {
         Err(_) | Ok(Err(BrokerError::Overloaded { .. })) => Err(BrokerError::not_found()),
         Ok(result) => result,
     }
+}
+
+fn membership_at<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    caller: &Caller,
+    space: SpaceId,
+    after: Seq,
+) -> impl Future<Output = BrokerResult<Recipient>> + use<P, J>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let caller = caller.clone();
+    let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
+    ask(retry, handle(shared, space), move |reply| Command::Member {
+        caller,
+        after,
+        reply,
+    })
 }
 
 /// Read a space by cursor (§5): allowed even when the broker is fail-closed (§19).
@@ -4328,7 +4354,6 @@ where
         .ok_or_else(BrokerError::not_found)?;
     let state: crate::journal::SpaceState = wire::decode(&state)?;
     let end = Seq(state.next_seq.0.saturating_sub(1));
-    let end = recipient.until.map_or(end, |until| until.min(end));
     // A zero-item read asks only for the authorized high-water mark (§21.5).
     // It must never send a delivery into the caller's ordinary receive loop.
     let items = if read.max == 0 {
@@ -4340,6 +4365,15 @@ where
             .read_space_from(read.space, from, max)
             .await?
     };
+    // Authorize the actual snapshot, including a head-only read. A
+    // removal can commit between the initial lookup and either query.
+    // A later removal can only follow every row now in hand.
+    let current = membership_at(shared, caller, read.space, read.after).await?;
+    if current.joined_at != recipient.joined_at {
+        return Err(BrokerError::refused(Outcome::TargetUnavailable));
+    }
+    let recipient = current;
+    let end = recipient.until.map_or(end, |until| until.min(end));
     // Fewer than it asked for: there is nothing more to read.
     let mut whole = items.len() < max;
     let recovery_burns = if shared.journals.mode() == crate::journal::ServingMode::FailClosed

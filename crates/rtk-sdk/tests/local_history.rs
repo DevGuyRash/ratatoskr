@@ -705,9 +705,15 @@ async fn observations_use_only_existing_direct_spaces_with_current_colleagues() 
         .unwrap();
     let released = observer.endpoint.outbox_batch(128).await.unwrap();
     assert!(!released.iter().any(|(queued, _)| *queued == id));
+    // sequence_raw already accepted the exported header. A local refusal
+    // must withhold it without declaring that sender position reusable.
     assert_eq!(
         observer.endpoint.outbox_status(id).await.unwrap(),
-        rtk_sdk::OutboxStatus::Failed(Outcome::PolicyDenied)
+        rtk_sdk::OutboxStatus::Queued
+    );
+    assert_eq!(
+        replay(pair).await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
     );
     for client in [a, c, d, e] {
         client.close().await;

@@ -224,15 +224,14 @@ async fn slot_pressure_leaves_a_request_pending_and_never_reports_quiet_mail() {
     })
     .await;
     assert_eq!(alice.activation_overload(quiet).await.unwrap(), None);
-    assert_eq!(
-        alice
-            .request_snapshot(t.space, request)
-            .await
-            .unwrap()
-            .unwrap()
-            .outcome,
-        None
-    );
+    let pending = alice
+        .request_snapshot(t.space, request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.outcome, Some(Outcome::DurablyQueued));
+    assert!(!pending.accepted);
+    assert_eq!(pending.result, None);
     assert_eq!(t.state(message).await, InboxState::Pending);
     let (run, wakes) = bob.prepare_activation(16).await.unwrap().unwrap();
     assert_eq!(messages(&wakes), vec![message]);
@@ -586,6 +585,35 @@ async fn a_wake_a_hook_took_and_never_delivered_is_due_again() {
     assert!(bob.dispatch_waiting().await.unwrap());
     let (_, wakes) = bob.prepare_activation(16).await.unwrap().unwrap();
     assert_eq!(messages(&wakes), [lost]);
+    t.close().await;
+}
+
+/// An explicit cursor read must apply the joined delivery and its signed wake (§11.5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn read_through_applies_a_joined_wake_before_the_page_end() {
+    let mut t = Pair::new(9185).await;
+    let bob = &t.bob.endpoint;
+    let first = t.wakes("first").await;
+    assert_eq!(messages(&bob.take_wakes(16).await.unwrap()), [first]);
+
+    // No live subscription or automatic resume can deliver the second message.
+    t.b.close().await;
+    t.b = BrokerClient::start_bootstrap(bob.clone(), t.broker.connector());
+    t.b.connected(WAIT).await.unwrap();
+    t.broker.join_wakes(1);
+    let id = t
+        .alice
+        .endpoint
+        .send(t.text("joined", WakeLevel::Normal))
+        .await
+        .unwrap();
+    t.a.wait_accepted(id, WAIT).await.unwrap();
+    let joined = t.alice.endpoint.sent_ref(id).await.unwrap();
+    assert!(bob.inbox_entry(joined).await.unwrap().is_none());
+
+    t.b.read_through(t.space, WAIT).await.unwrap();
+    assert!(bob.inbox_entry(joined).await.unwrap().is_some());
+    assert_eq!(messages(&bob.take_wakes(16).await.unwrap()), [joined]);
     t.close().await;
 }
 

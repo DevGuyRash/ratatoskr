@@ -1,6 +1,6 @@
 //! Bounded SDK QR transport for signed bundles (§5.1, C1). Rendering/scanning pixels belongs
 //! to the frontend; this receiver owns one reassembly and applies only a complete signed file.
-use crate::{BundleImport, Endpoint, Result};
+use crate::{BundleHandoff, BundleImport, Endpoint, Result};
 use rtk_proto::{QrPart, QrReassembly};
 use rtk_types::{Outcome, Param, Seq, SpaceId, Timestamp};
 
@@ -72,29 +72,43 @@ impl Endpoint {
         after: Seq,
         include_outbox: bool,
     ) -> Result<Vec<Vec<Vec<u8>>>> {
-        let files = self.qr_files(space, after, include_outbox).await?;
+        let (files, receipt) = self.qr_files(space, after, include_outbox).await?;
         let mut sequences = Vec::new();
         for bytes in files {
             sequences.push(self.encode_sequence(&bytes).await?);
         }
+        self.publish_bundles(vec![receipt]).await?;
         Ok(sequences)
     }
 
-    /// Return the number of sequences and only the requested sequence's parts.
-    /// A caller spanning spaces can skip a space without encoding its symbols.
-    pub async fn export_qr_sequence(
+    /// Export one sequence. Return the opaque continuation to the same request
+    /// until it is absent. A stale continuation requires a new export.
+    pub async fn export_qr_page(
         &self,
-        space: SpaceId,
+        spaces: Vec<SpaceId>,
         after: Seq,
         include_outbox: bool,
-        index: usize,
-    ) -> Result<(usize, Option<Vec<Vec<u8>>>)> {
-        let files = self.qr_files(space, after, include_outbox).await?;
-        let parts = match files.get(index) {
-            Some(bytes) => Some(self.encode_sequence(bytes).await?),
-            None => None,
-        };
-        Ok((files.len(), parts))
+        cursor: Option<String>,
+    ) -> Result<(Vec<Vec<u8>>, Option<String>)> {
+        let (parts, next, receipt) = self
+            .stage_qr_page(spaces, after, include_outbox, cursor)
+            .await?;
+        self.publish_bundles(vec![receipt]).await?;
+        Ok((parts, next))
+    }
+
+    /// As [`Self::stage_bundle_files`] for a single QR sequence.
+    pub async fn stage_qr_page(
+        &self,
+        spaces: Vec<SpaceId>,
+        after: Seq,
+        include_outbox: bool,
+        cursor: Option<String>,
+    ) -> Result<(Vec<Vec<u8>>, Option<String>, BundleHandoff)> {
+        let (bytes, next, receipt) = self
+            .run(move |ctx| crate::bundle::qr_page(ctx, &spaces, after, include_outbox, cursor))
+            .await?;
+        Ok((self.encode_sequence(&bytes).await?, next, receipt))
     }
 
     async fn qr_files(
@@ -102,15 +116,12 @@ impl Endpoint {
         space: SpaceId,
         after: Seq,
         include_outbox: bool,
-    ) -> Result<Vec<Vec<u8>>> {
+    ) -> Result<(Vec<Vec<u8>>, BundleHandoff)> {
         let settings = self.operational_defaults().await?;
-        let max_parts = usize::try_from(settings.bundle_max_qr_parts)
-            .unwrap_or(usize::MAX)
-            .min(rtk_proto::MAX_QR_PARTS);
-        self.export_bundle_with_options(
+        self.stage_bundle_files(
             space,
             after,
-            DATA_LEN * max_parts,
+            file_limit(settings.bundle_max_qr_parts),
             rtk_proto::MAX_BUNDLE_ITEMS,
             include_outbox,
         )
@@ -129,3 +140,10 @@ impl Endpoint {
 // A printable byte-mode symbol at error correction M fits 2,331 bytes.
 // Leave room for the RCE envelope, base64url and the scanner prefix.
 const DATA_LEN: usize = 1024;
+
+pub(crate) fn file_limit(parts: u64) -> usize {
+    DATA_LEN
+        * usize::try_from(parts)
+            .unwrap_or(usize::MAX)
+            .min(rtk_proto::MAX_QR_PARTS)
+}

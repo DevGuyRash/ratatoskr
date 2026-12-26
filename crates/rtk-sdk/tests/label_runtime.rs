@@ -1395,42 +1395,82 @@ async fn enabling_burns_uses_the_configured_ceiling() {
         })
         .await
         .unwrap();
-    let space = alice
-        .endpoint
-        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
-        .await
-        .unwrap();
+    use rtk_sdk::space_management::{PolicyChange, RetentionOptions, TriggerKind};
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     a.connected(WAIT).await.unwrap();
-    let (id, _) = alice
-        .endpoint
-        .change_space_policy(
-            space,
-            Generation(1),
-            rtk_sdk::space_management::PolicyChange {
-                retention: Some(rtk_types::RetentionClass::new(DurationMs::ZERO, None).unwrap()),
-                retention_options: Some(rtk_sdk::space_management::RetentionOptions {
-                    allowed_triggers: BTreeSet::from([
-                        rtk_sdk::space_management::TriggerKind::ViewOnce,
-                    ]),
-                    compact_tombstones: false,
-                    force_mls_update: false,
-                    reporting: false,
-                }),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    a.wait_accepted(id, WAIT).await.unwrap();
-    assert_eq!(
-        alice
+    for trigger in [
+        TriggerKind::ViewOnce,
+        TriggerKind::AfterAck,
+        TriggerKind::OnOperationalClose,
+        TriggerKind::OnDisputeClose,
+    ] {
+        let space = alice
             .endpoint
-            .managed_policy(space)
+            .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
             .await
-            .unwrap()
-            .retention_ceiling,
-        Some(DurationMs::from_days(12))
-    );
+            .unwrap();
+        let (id, generation) = alice
+            .endpoint
+            .change_space_policy(
+                space,
+                Generation(1),
+                PolicyChange {
+                    retention: Some(
+                        rtk_types::RetentionClass::new(DurationMs::ZERO, None).unwrap(),
+                    ),
+                    retention_options: Some(RetentionOptions {
+                        allowed_triggers: BTreeSet::from([trigger]),
+                        compact_tombstones: false,
+                        force_mls_update: false,
+                        reporting: false,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        let policy = alice.endpoint.managed_policy(space).await.unwrap();
+        assert_eq!(
+            policy.retention_ceiling,
+            Some(DurationMs::from_days(12)),
+            "{trigger:?}"
+        );
+        assert_eq!(
+            policy.retention_options.unwrap().allowed_triggers,
+            BTreeSet::from([trigger])
+        );
+
+        // A floor above the configured ceiling leaves only ViewOnce eligible without one.
+        let floor = DurationMs::from_days(13);
+        let change = |ceiling| PolicyChange {
+            retention: Some(rtk_types::RetentionClass::new(floor, ceiling).unwrap()),
+            ..Default::default()
+        };
+        let raised = alice
+            .endpoint
+            .change_space_policy(space, generation, change(None))
+            .await;
+        let (id, expected) = if trigger == TriggerKind::ViewOnce {
+            (raised.unwrap().0, None)
+        } else {
+            assert_eq!(
+                raised.unwrap_err().outcome().to_string(),
+                "prohibited-combination:PC-11",
+                "{trigger:?}"
+            );
+            let explicit = Some(DurationMs::from_days(14));
+            let (id, _) = alice
+                .endpoint
+                .change_space_policy(space, generation, change(explicit))
+                .await
+                .unwrap();
+            (id, explicit)
+        };
+        a.wait_accepted(id, WAIT).await.unwrap();
+        let policy = alice.endpoint.managed_policy(space).await.unwrap();
+        assert_eq!(policy.retention_floor, floor);
+        assert_eq!(policy.retention_ceiling, expected, "{trigger:?}");
+    }
     a.close().await;
 }

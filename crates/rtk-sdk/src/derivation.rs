@@ -506,7 +506,7 @@ impl Endpoint {
                 *client.status().borrow(),
                 crate::ClientStatus::Connected { .. }
             );
-            if !connected || !self.read_to_end().contains(&space) {
+            if !connected || !self.inner.read_to_end.contains(&space, None) {
                 continue;
             }
             if self.run(move |ctx| due(ctx, space)).await?.is_none() {
@@ -1508,23 +1508,41 @@ pub(crate) fn track_draft(ctx: &Ctx<'_>, id: OutboxId, source: MessageRef) -> Re
     ctx.tx.put(SOURCE, &key, &id)
 }
 
+/// Transparent copies omit other spaces from their public lineage.
+/// Keep the private dependencies local to the sender (§8.8).
+pub(crate) fn source_spaces(ctx: &Ctx<'_>, body: &SealedBody) -> Result<BTreeSet<SpaceId>> {
+    let mut spaces: BTreeSet<_> = body
+        .lineage
+        .derived_from
+        .iter()
+        .map(|source| source.space)
+        .collect();
+    if let Some(copy) = unnamed(body)? {
+        let full = full_statement(ctx, &copy)?;
+        spaces.extend(
+            full.statement
+                .selection
+                .sources
+                .iter()
+                .map(|source| source.space),
+        );
+    }
+    Ok(spaces)
+}
+
 /// Whether a queued entry carries content that comes from one of `spaces`.
 pub(crate) fn copied_from(
-    tx: &crate::store::Tx<'_>,
+    ctx: &Ctx<'_>,
     entry: &crate::outbox::OutboxEntry,
     spaces: &BTreeSet<SpaceId>,
 ) -> Result<bool> {
     if spaces.is_empty() {
         return Ok(false);
     }
-    let Some(bytes) = crate::outbox::body(tx, entry)? else {
+    let Some(bytes) = crate::outbox::body(ctx.tx, entry)? else {
         return Ok(false);
     };
-    Ok(crate::store::stored_body(&bytes)?
-        .lineage
-        .derived_from
-        .iter()
-        .any(|source| spaces.contains(&source.space)))
+    Ok(!source_spaces(ctx, &crate::store::stored_body(&bytes)?)?.is_disjoint(spaces))
 }
 
 /// Find a verified re-share supplying the current title for this exact announcement (§6.12).

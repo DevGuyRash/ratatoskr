@@ -5166,6 +5166,10 @@ async fn extension_handover(end: End) {
     finisher.reopen(&t.pki).await;
     let c = BrokerClient::start(finisher.endpoint.clone(), t.broker.connector());
     c.connected(WAIT).await.unwrap();
+    // Restart invalidates replay completeness. Restore it before the result
+    // worker looks for settled attempts, as the daemon does after connecting.
+    c.synchronize_evidence(space).await.unwrap();
+    finisher.endpoint.complete_resync().await.unwrap();
     let replacement = EffectRunner::new(finisher.endpoint.clone());
     if returning {
         eventually(&finisher.endpoint, || async {
@@ -5199,8 +5203,7 @@ async fn extension_handover(end: End) {
         finisher.endpoint.apply_feeds(t.pki.feeds(4)).await.unwrap();
     }
     if end != End::Interrupted {
-        // The restart discards replay completeness. Rediscovery refreshes it
-        // without asking the external system for the same response again.
+        // Rediscovery must not ask the external system for the response again.
         if !finisher
             .endpoint
             .extension_questions()

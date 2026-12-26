@@ -41,31 +41,38 @@ struct ContactProjection {
     policy: Option<rtk_policy::AgentConsentPolicy>,
 }
 
+pub(crate) fn check_notify(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    platform: String,
+) -> Result<()> {
+    if !record.policy.policy.notify_allowed {
+        return Err(SdkError::NotifyRefused(NotifyRefused::Space));
+    }
+    if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
+        return Err(SdkError::NotifyRefused(NotifyRefused::Unreadable));
+    }
+    let mut world = world(ctx, record, ctx.principal()?, None)?;
+    let accepted = evaluate(ctx, ConsentAction::SpacePosture, &world)?.is_allow();
+    world.destination = Some(platform.clone());
+    if !evaluate(ctx, ConsentAction::SpacePosture, &world)?.is_allow() {
+        let agent = ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Agent;
+        return Err(SdkError::NotifyRefused(match (accepted, agent) {
+            (false, _) => NotifyRefused::Posture,
+            (true, true) => NotifyRefused::AgentDestination(platform),
+            (true, false) => NotifyRefused::Destination(platform),
+        }));
+    }
+    Ok(())
+}
+
 impl crate::Endpoint {
     /// Evaluate the recipient's cached read authority and space-posture consent. The daemon
     /// completes the authority check against its live authenticated sequencer before publication.
     pub async fn check_notify_registration(&self, space: SpaceId, platform: String) -> Result<()> {
         self.run(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
-            if !record.policy.policy.notify_allowed {
-                return Err(SdkError::NotifyRefused(NotifyRefused::Space));
-            }
-            if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
-                return Err(SdkError::NotifyRefused(NotifyRefused::Unreadable));
-            }
-            let mut world = world(ctx, &record, ctx.principal()?, None)?;
-            let accepted = evaluate(ctx, ConsentAction::SpacePosture, &world)?.is_allow();
-            world.destination = Some(platform.clone());
-            if !evaluate(ctx, ConsentAction::SpacePosture, &world)?.is_allow() {
-                let agent =
-                    ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Agent;
-                return Err(SdkError::NotifyRefused(match (accepted, agent) {
-                    (false, _) => NotifyRefused::Posture,
-                    (true, true) => NotifyRefused::AgentDestination(platform),
-                    (true, false) => NotifyRefused::Destination(platform),
-                }));
-            }
-            Ok(())
+            check_notify(ctx, &record, platform)
         })
         .await
     }

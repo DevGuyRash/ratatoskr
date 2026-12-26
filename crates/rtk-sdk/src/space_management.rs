@@ -679,17 +679,21 @@ impl Endpoint {
                 let rights = space::expected_rights(&next, principal);
                 next.rights.insert(principal, rights);
             }
-            policy_shape(ctx, &next, &group)?;
-            check_floor_change(&record.policy, &next)?;
-            crate::auto_admit::choose(ctx, &record, &next, stated)?;
+            // Validate allowed triggers against the ceiling this policy will carry (§8.3).
             if next.retention_ceiling.is_none()
                 && next
                     .retention_options
                     .as_ref()
                     .is_some_and(|options| !options.allowed_triggers.is_empty())
             {
-                next.retention_ceiling = Some(ctx.operational()?.burn_ceiling);
+                next.retention_ceiling = rtk_retention::policy::default_ceiling(
+                    next.retention_floor,
+                    ctx.operational()?.burn_ceiling,
+                );
             }
+            policy_shape(ctx, &next, &group)?;
+            check_floor_change(&record.policy, &next)?;
+            crate::auto_admit::choose(ctx, &record, &next, stated)?;
             next.envelope()?
                 .validate_default(&next.default_burn, ctx.now)?;
             if next.retention_options.as_ref().is_some_and(|options| {
@@ -1040,7 +1044,7 @@ impl Endpoint {
             })
             .await?;
         let made = changes.len();
-        changes.retain(|(space, _)| self.read_to_end().contains(space));
+        changes.retain(|(space, _)| self.inner.read_to_end.contains(space, None));
         let mut left = made - changes.len();
         for (space, change) in changes {
             let Err(error) = self.publish_managed_policy(client, space).await else {
