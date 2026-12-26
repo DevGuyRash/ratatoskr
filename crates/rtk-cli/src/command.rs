@@ -4152,35 +4152,21 @@ fn expected_arguments(operation: OperationId) -> String {
 }
 
 async fn await_with_daemon_shutdown<T>(
+    stop: &mut Option<crate::Stop>,
     lease: &mut Option<DaemonLease>,
     future: impl std::future::Future<Output = T>,
 ) -> Result<T, ()> {
-    #[cfg(unix)]
-    if lease.is_some() {
-        let mut interrupt =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-                .map_err(|_| ())?;
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .map_err(|_| ())?;
-        tokio::select! {
-            result = future => Ok(result),
-            _ = interrupt.recv() => {
-                if let Some(lease) = lease.take() { lease.shutdown().await; }
-                Err(())
+    let Some(stop) = stop else {
+        return Ok(future.await);
+    };
+    tokio::select! {
+        result = future => Ok(result),
+        () = stop.asked() => {
+            if let Some(lease) = lease.take() {
+                lease.shutdown().await;
             }
-            _ = terminate.recv() => {
-                if let Some(lease) = lease.take() { lease.shutdown().await; }
-                Err(())
-            }
+            Err(())
         }
-    } else {
-        Ok(future.await)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = lease;
-        Ok(future.await)
     }
 }
 
@@ -4941,6 +4927,7 @@ where
     };
     let service_socket = socket.clone();
     let mut lease = None;
+    let mut stop = None;
     let client = if let Some(client) = configured {
         if cli.agent.is_some() {
             let error = SurfaceError::TwoAgents;
@@ -4966,6 +4953,17 @@ where
                 share: false,
                 person,
             });
+        // Startup installs process-wide handlers even when we end up joining another
+        // daemon. Listen across the handover so a signal there also ends the watch.
+        if start.is_some() {
+            let Ok(listener) = crate::Stop::listen() else {
+                let error = SurfaceError::Startup;
+                let value = reported(operation, error.outcome(), Some(&error.to_string()));
+                emit_line(render(&value, cli.json));
+                return response_exit_code(&value);
+            };
+            stop = Some(listener);
+        }
         let connected =
             match daemon_state_for_socket(&socket, cli.state_dir.as_deref(), explicit_socket) {
                 Ok(state) => crate::session::connect(&state, agent, start).await,
@@ -5021,6 +5019,7 @@ where
         let mut exit_code = 0;
         let mut stdout = tokio::io::stdout();
         let result = match await_with_daemon_shutdown(
+            &mut stop,
             &mut lease,
             client.call_stream_to(
                 operation.spec(),
@@ -5113,7 +5112,7 @@ where
                 _ => call.await,
             }
         };
-        let result = match await_with_daemon_shutdown(&mut lease, call).await {
+        let result = match await_with_daemon_shutdown(&mut stop, &mut lease, call).await {
             Ok(result) => result,
             Err(()) => return 130,
         };
