@@ -88,6 +88,7 @@ struct State {
 #[derive(Default)]
 struct Told {
     silent_reads: bool,
+    read_probe: Option<OverloadProbe<rtk_proto::CursorRead>>,
     omit_next_read: bool,
     readers: BTreeSet<u64>,
     departed: Option<(DeviceId, Seq)>,
@@ -130,9 +131,31 @@ fn delivery_frame(
 
 type BlobChunkKey = (SpaceId, [u8; 32], u32);
 
-struct ResumeProbe {
+struct OverloadProbe<T> {
     retry_after: Option<DurationMs>,
-    attempts: mpsc::Sender<(std::time::Instant, SessionResume)>,
+    attempts: mpsc::Sender<(std::time::Instant, T)>,
+}
+
+impl<T> OverloadProbe<T> {
+    fn new(delay: DurationMs) -> (Self, mpsc::Receiver<(std::time::Instant, T)>) {
+        let (attempts, rx) = mpsc::channel(SESSION_QUEUE);
+        (
+            Self {
+                retry_after: Some(delay),
+                attempts,
+            },
+            rx,
+        )
+    }
+
+    fn observe(&mut self, request: T) -> Option<Overloaded> {
+        self.attempts
+            .try_send((std::time::Instant::now(), request))
+            .unwrap();
+        self.retry_after
+            .take()
+            .map(|retry_after| Overloaded { retry_after })
+    }
 }
 
 struct Inner<P, J> {
@@ -191,7 +214,7 @@ struct Inner<P, J> {
     unreadable: StdMutex<BTreeMap<SpaceId, u64>>,
     /// How many more resumes of a space are refused, with everything else they name.
     busy: StdMutex<BTreeMap<SpaceId, u64>>,
-    resume_probe: StdMutex<Option<ResumeProbe>>,
+    resume_probe: StdMutex<Option<OverloadProbe<SessionResume>>>,
     /// Reports to refuse, by the space they are about.
     unreported: StdMutex<BTreeMap<SpaceId, (u64, Outcome)>>,
     denial_refusals: StdMutex<BTreeMap<MessageRef, u64>>,
@@ -859,11 +882,25 @@ where
         &self,
         delay: DurationMs,
     ) -> mpsc::Receiver<(std::time::Instant, SessionResume)> {
-        let (attempts, rx) = mpsc::channel(SESSION_QUEUE);
-        *self.inner.resume_probe.lock().unwrap() = Some(ResumeProbe {
-            retry_after: Some(delay),
-            attempts,
-        });
+        let (probe, rx) = OverloadProbe::new(delay);
+        *self.inner.resume_probe.lock().unwrap() = Some(probe);
+        rx
+    }
+
+    /// Overload one space's first cursor read and observe its retries.
+    pub fn overload_read(
+        &self,
+        space: SpaceId,
+        delay: DurationMs,
+    ) -> mpsc::Receiver<(std::time::Instant, rtk_proto::CursorRead)> {
+        let (probe, rx) = OverloadProbe::new(delay);
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(space)
+            .or_default()
+            .read_probe = Some(probe);
         rx
     }
 
@@ -1620,14 +1657,17 @@ where
                 handle.cursor_reads.insert(read.space);
                 (handle.principal, handle.selected_e1)
             };
-            self.inner
-                .told
-                .lock()
-                .unwrap()
-                .entry(read.space)
-                .or_default()
-                .readers
-                .insert(session);
+            {
+                let mut told = self.inner.told.lock().unwrap();
+                let info = told.entry(read.space).or_default();
+                info.readers.insert(session);
+                if let Some(overload) = info.read_probe.as_mut().and_then(|p| p.observe(read)) {
+                    return Some(vec![Frame::wrap(frame.corr, &overload).ok()?]);
+                }
+                if info.silent_reads {
+                    return Some(Vec::new());
+                }
+            }
             if self
                 .inner
                 .told
@@ -1729,16 +1769,9 @@ where
             let resume: SessionResume = frame.open().ok()?;
             if !resume.cursors.is_empty()
                 && let Some(probe) = self.inner.resume_probe.lock().unwrap().as_mut()
+                && let Some(overload) = probe.observe(resume.clone())
             {
-                probe
-                    .attempts
-                    .try_send((std::time::Instant::now(), resume.clone()))
-                    .unwrap();
-                if let Some(retry_after) = probe.retry_after.take() {
-                    return Some(vec![
-                        Frame::wrap(frame.corr, &Overloaded { retry_after }).ok()?,
-                    ]);
-                }
+                return Some(vec![Frame::wrap(frame.corr, &overload).ok()?]);
             }
             let refused = resume.cursors.iter().any(|cursor| {
                 let mut busy = self.inner.busy.lock().unwrap();
