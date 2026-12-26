@@ -701,7 +701,7 @@ pub async fn run_maintenance(
     // cursors and pending commits belong to the endpoint and survive restart.
     tokio::select! {
         () = stop.cancelled() => {}
-        () = publication => {}
+        _ = publication => {}
         () = member_rounds(&runtime, &agents) => {}
     }
 }
@@ -718,25 +718,43 @@ async fn member_rounds(runtime: &Arc<EndpointRuntime>, agents: &crate::api::Agen
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut running = std::collections::BTreeSet::new();
     let mut rounds = FuturesUnordered::new();
+    let mut agents_due = false;
     loop {
-        tokio::select! {
-            Some(device) = rounds.next(), if !rounds.is_empty() => { running.remove(&device); }
-            _ = tick.tick() => {
-                let mut endpoints = agents.endpoints().await;
-                endpoints.push(runtime.clone());
-                for endpoint in endpoints {
-                    let device = endpoint.device();
-                    if !running.insert(device) { continue }
-                    rounds.push(async move {
-                        let result = async {
-                            let client = endpoint.sequencer().await?;
-                            endpoint.endpoint().maintain_members(&client).await.map_err(domain)
-                        }.await;
-                        unfinished(&endpoint, result);
-                        device
-                    });
-                }
+        // Never wait for the directory lock inside a branch: an agent
+        // being provisioned must not stop polling the existing readers.
+        let endpoints = tokio::select! {
+            Some(key) = rounds.next(), if !rounds.is_empty() => {
+                running.remove(&key);
+                continue;
             }
+            _ = tick.tick() => {
+                agents_due = true;
+                vec![runtime.clone()]
+            }
+            endpoints = agents.endpoints(), if agents_due => {
+                agents_due = false;
+                endpoints
+            }
+        };
+        for endpoint in endpoints {
+            let key = (endpoint.principal(), endpoint.device());
+            if !running.insert(key) {
+                continue;
+            }
+            rounds.push(async move {
+                let result = async {
+                    let client = endpoint.sequencer().await?;
+                    let mut status = client.status();
+                    tokio::select! {
+                        // A detached session has no work left here. The
+                        // next tick picks up the replacement, if any.
+                        _ = status.wait_for(|s| matches!(s, rtk_sdk::ClientStatus::Closed)) => Ok(()),
+                        result = endpoint.endpoint().maintain_members(&client) => result.map_err(domain),
+                    }
+                }.await;
+                unfinished(&endpoint, result);
+                key
+            });
         }
     }
 }
