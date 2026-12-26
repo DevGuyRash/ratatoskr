@@ -378,6 +378,9 @@ async fn scenario(mut env: Env) {
     let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
     let sender = sdk::Member::enroll(&pki, 816, PrincipalKind::Human).await;
     let second = sdk::Member::enroll(&pki, 817, PrincipalKind::Human).await;
+    let third = sdk::Member::enroll(&pki, 818, PrincipalKind::Human).await;
+    sdk::introduce(&sender, &third).await;
+    sdk::introduce(&second, &third).await;
     sdk::introduce(&sender, &second).await;
     let enroll_author = async |author: &sdk::Member| {
         let identity = author.endpoint.identity().await.unwrap();
@@ -407,6 +410,7 @@ async fn scenario(mut env: Env) {
         connection.wait_accepted(consent, WAIT).await.unwrap();
         connection
     };
+    let third_client = enroll_author(&third).await;
     let second_client = enroll_author(&second).await;
     let sender_client = enroll_author(&sender).await;
     let mut hidden = Compose::new(
@@ -815,9 +819,10 @@ async fn scenario(mut env: Env) {
         registration: config.delegates[0].registration.clone(),
         token_file: path("no-claim.token"),
     });
+    let bearer_principal = rtk_types::PrincipalId::from_bytes([84; 16]);
     config.delegates.push(DelegateFile {
         registration: DelegateRegistration {
-            principal: rtk_types::PrincipalId::from_bytes([84; 16]),
+            principal: bearer_principal,
             holder: member.endpoint.device_key(),
             signature_key: None,
             space,
@@ -1039,10 +1044,10 @@ async fn scenario(mut env: Env) {
         );
     }
     drop(gateway_endpoint);
-    // The sender's daemon has slept: the `allow` that the gateway holds of them is two hours old.
-    {
+    // Both authors' permissions are initially stale at the gateway.
+    for principal in [sender.principal, second.principal] {
         let database = rusqlite::Connection::open(state.path().join("endpoint.db")).unwrap();
-        let author = rtk_codec::to_vec(&(space, sender.principal)).unwrap();
+        let author = rtk_codec::to_vec(&(space, principal)).unwrap();
         let held: Vec<u8> = database
             .query_row(
                 "SELECT value FROM sdk_records WHERE kind='derivative-consent' AND key=?1",
@@ -1085,6 +1090,96 @@ async fn scenario(mut env: Env) {
         assert_eq!(answer["reply"]["status"], "completed", "{answer}");
         answer["reply"]["result"].take()
     };
+    // Start immediately before the last 128 weekend notes. The 129th wait
+    // is Monday. Check that each renewal actually reached the gateway.
+    let generation = |principal: rtk_types::PrincipalId| {
+        let database = rusqlite::Connection::open(state.path().join("endpoint.db")).unwrap();
+        let bytes: Vec<u8> = database
+            .query_row(
+                "SELECT value FROM sdk_records WHERE kind='derivative-consent' AND key=?1",
+                [rtk_codec::to_vec(&(space, principal)).unwrap()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        rtk_codec::from_slice::<rtk_policy::ConsentProjection>(&bytes)
+            .unwrap()
+            .cg
+    };
+    let renew = async |author: &sdk::Member, connection: &BrokerClient| {
+        let previous = generation(author.principal);
+        let id = author
+            .endpoint
+            .publish_derivative_consent(space, DerivativeValue::Allow)
+            .await
+            .unwrap();
+        connection.wait_accepted(id, WAIT).await.unwrap();
+        tokio::time::timeout(WAIT, async {
+            while generation(author.principal) == previous {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    let mut tail = serde_json::json!(withheld[withheld.len() - 129].seq.0.to_string());
+    for _ in 0..2 {
+        let page = inbox_from(false, tail, 0, 128).await;
+        assert_eq!(page["messages"], serde_json::json!([]));
+        tail = page["next_cursor"].clone();
+    }
+    renew(&second, &second_client).await;
+    for poll in 0..3 {
+        renew(&third, &third_client).await;
+        let page = inbox_from(false, tail, 0, 128).await;
+        let messages = page["messages"].as_array().unwrap();
+        if poll == 1 {
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0]["message"], serde_json::json!(monday));
+        } else {
+            assert!(messages.is_empty(), "{page}");
+        }
+        tail = page["next_cursor"].clone();
+    }
+    // Fork from 65 old scan positions. The oldest checkpoint must expire
+    // explicitly and the newest must still advance without losing its wait.
+    let mut forks = Vec::new();
+    for note in &withheld[2..67] {
+        let start = serde_json::json!((note.seq.0 - 1).to_string());
+        let page = inbox_from(false, start, 0, 1).await;
+        assert!(
+            page["next_cursor"]
+                .as_str()
+                .unwrap()
+                .starts_with("withheld.")
+        );
+        forks.push(page["next_cursor"].clone());
+    }
+    let expired = http(&network,format!("{origin}/v1/operations/inbox"),
+        Some(serde_json::json!({"page":{"space":space,"cursor":forks[0],"limit":1},"wait":0,"mentioned":false,"replied_to":false})),
+        Some(&bearer_header),None).await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&expired.body).unwrap()["reply"]["outcome"],
+        "not-found"
+    );
+    let latest = inbox_from(false, forks.pop().unwrap(), 0, 1).await;
+    assert!(
+        latest["next_cursor"]
+            .as_str()
+            .unwrap()
+            .starts_with("withheld.")
+    );
+    // Verify the displaced snapshots were actually reclaimed.
+    {
+        let database = rusqlite::Connection::open(state.path().join("gateway.db")).unwrap();
+        let retained: usize = database
+            .query_row(
+                "SELECT count(*) FROM inbox_checkpoints WHERE principal=?1",
+                [bearer_principal.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(retained, 64);
+    }
     let mut cursors = Vec::new();
     for watch in [false, true] {
         let mut cursor = serde_json::Value::Null;
@@ -2008,6 +2103,7 @@ async fn scenario(mut env: Env) {
         let mut host = host;
         host.kill().await.unwrap();
     }
+    third_client.close().await;
     second_client.close().await;
     sender_client.close().await;
     broker.stop().await;

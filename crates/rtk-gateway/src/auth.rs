@@ -210,40 +210,85 @@ fn credential_key(bytes: &[u8]) -> Vec<u8> {
     ]
     .concat()
 }
-// Renewing a credential preserves the reader's place. Revoking the delegate
-// removes every checkpoint, including those made through older credentials.
-fn cursor_prefix(registration: &DelegateRegistration) -> Vec<u8> {
-    [
-        b"inbox/".as_slice(),
-        registration.principal.as_bytes(),
-        registration.space.as_bytes(),
-    ]
-    .concat()
+// One budget per delegate, shared by all credentials, spaces and filter combinations.
+// Keep at least two full-size checkpoints so an interrupted page can be retried.
+const CHECKPOINTS: usize = 64;
+const CHECKPOINT_BYTES: usize = 16 * 1024 * 1024;
+
+fn checkpoints(tx: &rusqlite::Transaction<'_>) -> std::result::Result<(), StoreError> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS inbox_checkpoints (
+        position INTEGER PRIMARY KEY, principal BLOB NOT NULL, space BLOB NOT NULL,
+        scope BLOB NOT NULL, id TEXT NOT NULL, digest BLOB NOT NULL, snapshot BLOB NOT NULL,
+        UNIQUE(principal,space,scope,digest), UNIQUE(principal,space,scope,id)
+    )",
+    )
+    .map_err(store_error)
 }
 
 fn forget_cursors(
     tx: &rusqlite::Transaction<'_>,
     registration: &DelegateRegistration,
 ) -> std::result::Result<(), StoreError> {
-    let prefix = cursor_prefix(registration);
-    let end = [prefix.as_slice(), &[2]].concat();
+    checkpoints(tx)?;
     tx.execute(
-        "DELETE FROM endpoint_kv WHERE key>=?1 AND key<?2",
-        rusqlite::params![prefix, end],
+        "DELETE FROM inbox_checkpoints WHERE principal=?1 AND space=?2",
+        rusqlite::params![
+            registration.principal.as_bytes(),
+            registration.space.as_bytes()
+        ],
     )
     .map_err(store_error)?;
     Ok(())
 }
 
-fn cursor_scope(auth: &Authenticated, args: &rtk_sdk::services::api::dto::InboxRequest) -> Vec<u8> {
-    let registration = &auth.registration;
-    let mut prefix = cursor_prefix(registration);
-    prefix.extend([u8::from(args.mentioned), u8::from(args.replied_to)]);
-    prefix.push(registration.threads.len() as u8);
-    for thread in &registration.threads {
-        prefix.extend(thread.as_bytes());
+fn cursor_scope(
+    auth: &Authenticated,
+    args: &rtk_sdk::services::api::dto::InboxRequest,
+) -> [u8; 32] {
+    let mut scope = vec![u8::from(args.mentioned), u8::from(args.replied_to)];
+    for thread in &auth.registration.threads {
+        scope.extend(thread.as_bytes());
     }
-    prefix
+    rtk_sdk::services::crypto::sha256(&scope)
+}
+
+fn save_checkpoint(
+    tx: &rusqlite::Transaction<'_>,
+    principal: PrincipalId,
+    space: SpaceId,
+    scope: [u8; 32],
+    encoded: &[u8],
+) -> std::result::Result<RequestId, StoreError> {
+    if encoded.len() > CHECKPOINT_BYTES / 2 {
+        return Err(StoreError::Refused(Outcome::Overloaded));
+    }
+    checkpoints(tx)?;
+    let digest = rtk_sdk::services::crypto::sha256(encoded);
+    let principal = principal.as_bytes();
+    let space = space.as_bytes();
+    // The digest stays private. Identical outputs reuse the same random handle.
+    let id: String = tx.query_row(
+        "INSERT INTO inbox_checkpoints(principal,space,scope,id,digest,snapshot)
+         VALUES(?1,?2,?3,?4,?5,?6)
+         ON CONFLICT(principal,space,scope,digest) DO UPDATE SET position=(SELECT max(position)+1 FROM inbox_checkpoints)
+         RETURNING id",
+        rusqlite::params![principal,space,scope,crate::server::random_request().to_string(),digest,encoded],
+        |row| row.get(0)).map_err(store_error)?;
+    tx.execute(
+        "DELETE FROM inbox_checkpoints WHERE position IN (
+        SELECT position FROM (
+            SELECT position, row_number() OVER recent AS rank,
+                sum(length(snapshot)) OVER recent AS bytes
+            FROM inbox_checkpoints WHERE principal=?1
+            WINDOW recent AS (ORDER BY position DESC)
+        ) WHERE rank>?2 OR bytes>?3
+    )",
+        rusqlite::params![principal, CHECKPOINTS, CHECKPOINT_BYTES],
+    )
+    .map_err(store_error)?;
+    id.parse()
+        .map_err(|_| StoreError::Refused(Outcome::JournalUnavailable))
 }
 
 impl AuthStore {
@@ -256,13 +301,23 @@ impl AuthStore {
             Continuation::After(after) => return Ok(InboxCursor::start(after)),
             Continuation::Waiting(id) => id,
         };
-        let mut key = cursor_scope(auth, args);
-        key.extend(id.as_bytes());
+        let scope = cursor_scope(auth, args);
+        let principal = auth.registration.principal;
+        let space = auth.registration.space;
         let private = self.private.clone();
         Ok(self
             .compute
             .submit(move || {
-                private.with_txn(|tx| get(tx, &key)?.ok_or(StoreError::Refused(Outcome::NotFound)))
+                private.with_txn(|tx| {
+                    checkpoints(tx)?;
+                    let bytes: Vec<u8> = tx.query_row(
+                        "UPDATE inbox_checkpoints SET position=(SELECT max(position)+1 FROM inbox_checkpoints)
+                         WHERE principal=?1 AND space=?2 AND scope=?3 AND id=?4 RETURNING snapshot",
+                        rusqlite::params![principal.as_bytes(),space.as_bytes(),scope,id.to_string()],
+                        |row| row.get(0)).optional().map_err(store_error)?
+                        .ok_or(StoreError::Refused(Outcome::NotFound))?;
+                    codec::from_slice(&bytes).map_err(|e| StoreError::unreadable("inbox checkpoint", &e))
+                })
             })?
             .await??)
     }
@@ -274,38 +329,29 @@ impl AuthStore {
         cursor: InboxCursor,
     ) -> Result<String> {
         let credential = credential_key(&auth.token.to_bytes());
-        let mut key = cursor_scope(auth, args);
+        let scope = cursor_scope(auth, args);
         let private = self.private.clone();
         let clock = self.endpoint.clock();
         Ok(self
             .compute
             .submit(move || {
                 private.with_txn(|tx| {
-                    active_record(tx, &credential, clock.now())?;
+                    let registration = active_record(tx, &credential, clock.now())?.registration;
                     if !cursor.pending() {
                         return Ok(Continuation::After(cursor.after.0).encode());
                     }
-                    // Deduplicate identical checkpoints (in particular, repeated empty polls).
-                    // Never expose a digest that could be used to guess the waiting positions.
                     let encoded = codec::to_vec(&cursor)
                         .map_err(|_| StoreError::Refused(Outcome::Overloaded))?;
-                    if encoded.len() > codec::Limits::DEFAULT.max_size
-                        || cursor.block_count() > codec::Limits::DEFAULT.max_seq_len
-                    {
+                    if cursor.block_count() > codec::Limits::DEFAULT.max_seq_len {
                         return Err(StoreError::Refused(Outcome::Overloaded));
                     }
-                    let mut index = key.clone();
-                    index.extend(rtk_sdk::services::crypto::sha256(&encoded));
-                    let id = match get::<RequestId>(tx, &index)? {
-                        Some(id) => id,
-                        None => {
-                            let id = crate::server::random_request();
-                            key.extend(id.as_bytes());
-                            put(tx, &key, &cursor)?;
-                            put(tx, &index, &id)?;
-                            id
-                        }
-                    };
+                    let id = save_checkpoint(
+                        tx,
+                        registration.principal,
+                        registration.space,
+                        scope,
+                        &encoded,
+                    )?;
                     Ok(Continuation::Waiting(id).encode())
                 })
             })?
