@@ -219,6 +219,24 @@ impl Custody {
             ],
             custodian_key: hex(&identity.custodian_key.to_bytes()),
             statement_key: hex(&identity.statement_key.to_bytes()),
+            ownership: Some(
+                rtk_custodian::Ownership::sign(
+                    rtk_custodian::Placement::at(
+                        SpkiPin::from_certificate(&client.chain()[0]).unwrap().0,
+                        identity.statement_key,
+                        |id| rtk_identity::HostMark::new(id, Some(b"another"), None),
+                    )
+                    .unwrap(),
+                    ["fixture-a".into(), "fixture-b".into()],
+                    &rtk_crypto::SigningKey::generate(
+                        &mut rtk_crypto::OsRng,
+                        rtk_crypto::KeyClass::OrgRoot,
+                    ),
+                )
+                .unwrap()
+                .encode()
+                .unwrap(),
+            ),
             client_certificate: file("custodian-client.der", client.chain()[0].as_ref()),
             client_key: file("custodian-client.key", client.key_der().secret_der()),
         };

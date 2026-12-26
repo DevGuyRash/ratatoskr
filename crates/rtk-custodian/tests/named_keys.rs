@@ -351,7 +351,9 @@ async fn refused(custodian: &Custodian, call: RevealCall) -> Outcome {
 #[tokio::test]
 async fn a_reveal_goes_only_to_the_device_its_person_decides_with() {
     let env = Env::new();
-    let custodian = env.open().await;
+    let mut config = env.config();
+    config.conformance.constructions = vec![rtk_custodian::REMOTE.into()];
+    let custodian = Custodian::open(config).await.unwrap();
     let creator = Creator::new(1);
     let me = creator.principal;
     let now = env.now();
@@ -484,7 +486,9 @@ async fn a_reveal_goes_only_to_the_device_its_person_decides_with() {
     );
     drop(custodian);
     env.closed().await;
-    let custodian = env.open().await;
+    let mut config = env.config();
+    config.conformance.constructions = vec![rtk_custodian::REMOTE.into()];
+    let custodian = Custodian::open(config).await.unwrap();
     custodian.pin_keys(org.pins());
     assert_eq!(
         refused(&custodian, on_phone(Some(good))).await,
@@ -776,7 +780,7 @@ async fn remote_reveal(
             let _ = done.await;
         },
     ));
-    let client = RemoteClient::new(
+    let mut client = RemoteClient::new(
         network(&ca, &[&url], env.clock.clone()),
         &url,
         &TlsIdentity::from_pkcs8(
@@ -793,6 +797,7 @@ async fn remote_reveal(
         |name| rtk_identity::HostMark::new(name, Some(b"endpoint"), None),
     )
     .unwrap();
+    pin_fixture(&mut client, &gate.chain()[0], custodian, b"custody");
     let published = Some(custodian.statement().unwrap().statement.digest().unwrap());
     let mut missing = call.clone();
     missing.evidence = None;

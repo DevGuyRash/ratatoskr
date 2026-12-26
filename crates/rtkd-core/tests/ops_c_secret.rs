@@ -1877,9 +1877,22 @@ async fn a_configured_remote_custodian_serves_the_daemon_over_its_use_api() {
     )
     .unwrap();
     let identity = custodian.identity();
+    let ownership = rtk_custodian::Ownership::sign(
+        rtk_custodian::Placement::at(
+            SpkiPin::from_certificate(&client.chain()[0]).unwrap().0,
+            identity.statement_key,
+            |id| rtk_identity::HostMark::new(id, Some(b"another"), None),
+        )
+        .unwrap(),
+        ["fixture-a".into(), "fixture-b".into()],
+        &rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::OrgRoot),
+    )
+    .unwrap()
+    .encode()
+    .unwrap();
     let configure = |port: u16, pin: [u8; 32]| {
         let toml = format!(
-            "[custodian]\nendpoint = \"https://127.0.0.1:{port}\"\naddresses = [\"127.0.0.1\"]\nca = \"{ca}\"\nspki = [\"{pin}\", \"{backup}\"]\ncustodian_key = \"{key}\"\nstatement_key = \"{statement}\"\nclient_certificate = \"{certificate}\"\nclient_key = \"{client_key}\"\n",
+            "[custodian]\nownership = \"{ownership}\"\nendpoint = \"https://127.0.0.1:{port}\"\naddresses = [\"127.0.0.1\"]\nca = \"{ca}\"\nspki = [\"{pin}\", \"{backup}\"]\ncustodian_key = \"{key}\"\nstatement_key = \"{statement}\"\nclient_certificate = \"{certificate}\"\nclient_key = \"{client_key}\"\n",
             ca = files.path().join("ca.der").display(),
             pin = data_encoding::HEXLOWER.encode(&pin),
             backup = "17".repeat(32),

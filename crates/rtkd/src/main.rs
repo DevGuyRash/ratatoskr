@@ -403,11 +403,32 @@ enum RemoteStep {
         #[arg(long)]
         code: String,
     },
+    /// At the infrastructure authority, sign a verified placement proposal.
+    Endorse {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        code: String,
+        #[arg(long)]
+        daemon_controller: String,
+        #[arg(long)]
+        custodian_controller: String,
+    },
+    /// Install the signed declaration and print the answer to carry to the daemon.
+    Place {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        owner: String,
+    },
     /// On the agent's machine: use the custodian whose answer is on the input, from the daemon's
     /// next start.
     Connect {
         #[arg(long)]
         state_dir: PathBuf,
+        /// Independent authority public key. Without it an unsigned pairing stays SC-3.
+        #[arg(long)]
+        owner: Option<String>,
         /// The code the answer was printed with.
         #[arg(long)]
         code: String,
@@ -1885,7 +1906,20 @@ async fn remote_custodian(step: RemoteStep) -> Result<()> {
         RemoteStep::Status { state_dir } => remote_host::status(&state_dir),
         RemoteStep::Request { state_dir } => remote_host::request(&state_dir),
         RemoteStep::Admit { state_dir, code } => remote_host::admit(&state_dir, &code).await,
-        RemoteStep::Connect { state_dir, code } => remote_host::connect(&state_dir, &code).await,
+        RemoteStep::Endorse {
+            state_dir,
+            code,
+            daemon_controller,
+            custodian_controller,
+        } => {
+            remote_host::endorse(&state_dir, &code, [daemon_controller, custodian_controller]).await
+        }
+        RemoteStep::Place { state_dir, owner } => remote_host::place(&state_dir, &owner).await,
+        RemoteStep::Connect {
+            state_dir,
+            code,
+            owner,
+        } => remote_host::connect(&state_dir, &code, owner.as_deref()).await,
         RemoteStep::Trust {
             state_dir,
             connection,

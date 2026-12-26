@@ -1143,3 +1143,24 @@ pub fn reserve_message(
         },
     }
 }
+
+#[cfg(feature = "remote-custodian")]
+pub fn pin_fixture(
+    client: &mut rtk_custodian::remote::RemoteClient,
+    cert: &[u8],
+    custodian: &Custodian,
+    machine: &[u8],
+) {
+    let key = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::OrgRoot);
+    let pair = rtk_custodian::Placement::at(
+        rtk_net::tls::SpkiPin::from_certificate(cert).unwrap().0,
+        custodian.identity().statement_key,
+        |id| rtk_identity::HostMark::new(id, Some(machine), None),
+    )
+    .unwrap();
+    assert!(
+        rtk_custodian::Ownership::sign(pair.clone(), ["same".into(), "same".into()], &key).is_err()
+    );
+    let proof = rtk_custodian::Ownership::sign(pair, ["a".into(), "b".into()], &key).unwrap();
+    client.pin_ownership(&proof, &key.verifying_key()).unwrap();
+}

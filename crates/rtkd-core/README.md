@@ -297,10 +297,16 @@ rtkd remote-custodian init --state-dir /srv/custodian --url https://custodian.ex
 rtkd remote-custodian request --state-dir STATE
 # On the custodian's machine, with the request's text on standard input and its code
 rtkd remote-custodian admit --state-dir /srv/custodian --code CODE < request.txt
+# At the independent infrastructure authority, after checking both physical hosts
+rtkd remote-custodian endorse --state-dir DESK --code CODE --daemon-controller ops-a --custodian-controller ops-b < proposal.txt
+# Back on the custodian machine with that authority's independently compared public key
+rtkd remote-custodian place --state-dir /srv/custodian --owner PUBLIC_KEY < endorsement.txt
 rtkd remote-custodian serve --state-dir /srv/custodian
 # On the daemon's machine, with the answer's text and its code; then restart the daemon
-rtkd remote-custodian connect --state-dir STATE --code CODE < answer.txt
+rtkd remote-custodian connect --state-dir STATE --owner PUBLIC_KEY --code CODE < answer.txt
 ```
+
+For each input copy the preceding step’s `handover` text. The infrastructure authority keeps its signing key in its own protected directory and gives both operators its public key through a separate trusted channel. Use canonical lowercase physical controller identifiers, including any parent hypervisor or container host. Never sign for a guest under the daemon’s control. Re-admit and repeat the check on a change of machine, owner or client key. Stop service before a transfer. The signature, distinct declared controllers, custodian installation and paired keys are checked. Actual ownership is declared and requires independent operational review.
 
 `connect` writes the `[custodian]` table of `daemon.toml` and says whether it reached the custodian. From its next start the daemon runs no custodian of its own, and secrets that its own custodian held are not moved. `serve` runs in the foreground: let that machine's service manager keep it running, under an account of its own. Nothing makes a copy of this custodian, so keep what you need to replace each secret somewhere else.
 
@@ -309,7 +315,7 @@ After every update of `rtkd` on the custodian's machine, give it the record of t
 `rtk daemon status` reports SC-1 while all of these hold, and SC-3 with the reason otherwise:
 
 - The release signers' [conformance record](../../docs/RELEASING.md#release-a-version) covers the custodian's build. If you build it yourself, [you sign the record](../rtk-e2e/README.md#proofs-in-a-guest) after your own proof.
-- Both sides find that they run on different machines. A virtual machine or container host that the daemon's machine controls passes this check and separates nothing, so do not use one.
+- Both sides see different machine marks and have the signed physical control declaration for this deployment. Machine marks alone cannot distinguish a guest from independent infrastructure.
 - The daemon has read the digest of the custodian's statement in its principal's KT entry, which takes a minute or two after the start.
 
 Keep the clocks of both machines right. The custodian counts what the daemon knows of revocations for five minutes by its own clock, and refuses it when it is dated more than a minute ahead. If the clocks are further apart than that, a use can answer `policy-input-stale`, and its reason then names the clocks.

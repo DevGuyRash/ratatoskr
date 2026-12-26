@@ -2416,7 +2416,7 @@ async fn open_endpoint(
     })
 }
 
-fn signing_key(store: &dyn KeyStore, name: &str, class: KeyClass) -> Result<SigningKey> {
+pub(crate) fn signing_key(store: &dyn KeyStore, name: &str, class: KeyClass) -> Result<SigningKey> {
     if let Some(key) = store.signing_key(name).map_err(opening(KEY_STORE))? {
         return Ok(key);
     }

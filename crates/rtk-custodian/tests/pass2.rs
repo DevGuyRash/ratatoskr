@@ -3608,7 +3608,10 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
         )
         .unwrap()
     };
-    let client = from(b"the agent's");
+    let mut client = from(b"the agent's");
+    let (_, unsigned) = client.call(GateCall::Conformance, None).await.unwrap();
+    assert!(unsigned.accepted_digest().is_err());
+    pin_fixture(&mut client, &client_cert, &custodian, b"the custodian's");
     let (_, seen) = client.call(GateCall::Conformance, None).await.unwrap();
     assert!(seen.separate);
     assert_eq!(

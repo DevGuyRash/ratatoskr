@@ -38,6 +38,7 @@ struct Hello {
 }
 #[derive(Serialize, Deserialize)]
 struct Greeting {
+    placement: Option<crate::Placement>,
     checks_keys: bool,
     statement: Signed<crate::ConformanceStatement>,
     host: HostMark,
@@ -53,6 +54,7 @@ struct Call {
 /// What an exchange showed about the custodian, whatever it answered.
 #[derive(Clone, Debug)]
 pub struct Seen {
+    ownership_checked: bool,
     /// Whether the service has independent pins to check a named recipient.
     pub checks_keys: bool,
     pub statement: Signed<crate::ConformanceStatement>,
@@ -72,6 +74,9 @@ impl Seen {
             return Err(
                 "the custodian runs on this machine, or the two cannot be told apart: that separates nothing from an agent here",
             );
+        }
+        if !self.ownership_checked {
+            return Err("no matching signed declaration of independent physical control");
         }
         if statement.claimed != CustodianClass::Sc1
             || statement.earned_once_published != CustodianClass::Sc1
@@ -98,6 +103,7 @@ pub struct RemoteClient {
     network: Network,
     endpoint: Destination,
     expected: CustodianIdentity,
+    pub(crate) ownership: Option<crate::Placement>,
     name: PrincipalId,
     host: HostMark,
     clock: Arc<dyn Clock>,
@@ -130,10 +136,21 @@ impl RemoteClient {
             network: Network::new(network.policy, network.dns, tls),
             endpoint,
             expected,
+            ownership: None,
             host: host(name),
             name,
             clock: network.clock,
         })
+    }
+    /// Pin a declaration verified under an independently selected infrastructure key.
+    pub fn pin_ownership(
+        &mut self,
+        proof: &crate::Ownership,
+        owner: &rtk_crypto::VerifyingKey,
+    ) -> Result<()> {
+        proof.check(owner, &proof.pair)?;
+        self.ownership = Some(proof.pair.clone());
+        Ok(())
     }
     /// One gate call. `published` is the digest of the custodian's statement in the principal's
     /// current KT entry, once it is there.
@@ -142,6 +159,7 @@ impl RemoteClient {
         call: GateCall,
         published: Option<[u8; 32]>,
     ) -> Result<(GateAnswer, Seen)> {
+        let call_needs_class = call.needs_class();
         let bytes = rtk_codec::to_vec(&Call { published, call })?;
         let hello = rtk_codec::to_vec(&Hello {
             name: self.name,
@@ -172,6 +190,7 @@ impl RemoteClient {
             rtk_ipc::write_frame(&mut connection, &hello, MAX_HELLO_BYTES).await?;
             let greeting = rtk_ipc::read_frame(&mut connection, MAX_CALL_BYTES).await?;
             let Greeting {
+                placement,
                 checks_keys,
                 statement,
                 host,
@@ -185,11 +204,16 @@ impl RemoteClient {
                 return Err(Outcome::SignatureInvalid.into());
             }
             let seen = Seen {
+                ownership_checked: placement.is_some() && placement == self.ownership,
                 checks_keys,
                 statement,
                 separate: self.host.same_machine(&host) == Some(false),
                 clocks_apart: apart(now, self.clock.now()),
             };
+            if call_needs_class && (published.is_none() || seen.accepted_digest().ok() != published)
+            {
+                return Ok((GateAnswer::Refused(Outcome::UnsupportedForRecipient), seen));
+            }
             rtk_ipc::write_frame(&mut connection, &bytes, MAX_CALL_BYTES).await?;
             let answer = rtk_ipc::read_frame(&mut connection, MAX_CALL_BYTES)
                 .await
@@ -240,17 +264,19 @@ pub async fn serve_remote(
                     let _ = tokio::time::timeout(DEADLINE, async {
                         let mut stream = acceptor.accept(stream).await.map_err(|_| Error::from(Outcome::PolicyDenied))?;
                         let cert = stream.get_ref().1.peer_certificates().and_then(|c| c.first()).ok_or_else(|| Error::from(Outcome::PolicyDenied))?;
-                        if !pins.contains(&SpkiPin::from_certificate(cert)?) { return Err(Error::from(Outcome::PolicyDenied)); }
+                        let gate = SpkiPin::from_certificate(cert)?;
+                        if !pins.contains(&gate) { return Err(Error::from(Outcome::PolicyDenied)); }
                         let frame = rtk_ipc::read_frame(&mut stream, MAX_HELLO_BYTES).await?;
                         let hello: Hello = rtk_codec::from_slice_with_limits(&frame, FRAME_LIMITS)?;
                         let own = host(hello.name);
+                        let placement = crate::Placement::at(gate.0, custodian.identity().statement_key, &host).ok();
                         let checks_keys = custodian.can_check_named_keys().is_ok();
                         let separate = own.same_machine(&hello.host) == Some(false);
-                        let greeting = rtk_codec::to_vec(&Greeting { checks_keys, statement, host: own, now: custodian.now() })?;
+                        let greeting = rtk_codec::to_vec(&Greeting { placement, checks_keys, statement, host: own, now: custodian.now() })?;
                         rtk_ipc::write_frame(&mut stream, &greeting, MAX_CALL_BYTES).await?;
                         let frame = rtk_ipc::read_frame(&mut stream, MAX_CALL_BYTES).await?;
                         let Call { published, call } = rtk_codec::from_slice_with_limits(&frame, FRAME_LIMITS)?;
-                        let established = separate && published == Some(digest);
+                        let established = separate && published == Some(digest) && custodian.statement()?.statement.earned_once_published == CustodianClass::Sc1;
                         if established { custodian.establish_conformance(true); }
                         let answer = if established || !call.needs_class() {
                             crate::serve::answer_gate(&custodian, call).await

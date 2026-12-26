@@ -46,6 +46,9 @@ pub struct RemoteConfig {
     /// This daemon's client certificate (DER file) and PKCS#8 key (DER file).
     pub client_certificate: PathBuf,
     pub client_key: PathBuf,
+    /// Independently pinned infrastructure declaration (canonical base64), absent at SC-3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ownership: Option<String>,
 }
 impl RemoteConfig {
     pub fn validate(&self) -> Result<()> {
@@ -123,8 +126,9 @@ impl RemoteConfig {
             roots: rtk_net::tls::TrustRoots::Private(vec![read(&config.ca)?.into()]),
             clock,
         };
+        let certificate = read(&config.client_certificate)?;
         let identity = rtk_net::tls::TlsIdentity::from_pkcs8(
-            vec![read(&config.client_certificate)?.into()],
+            vec![certificate.clone().into()],
             Zeroizing::new(read(&config.client_key)?),
         )?;
         let pin = |hex: &str| -> Result<rtk_net::tls::SpkiPin> {
@@ -144,7 +148,7 @@ impl RemoteConfig {
             backups.iter().map(|hex| pin(hex)).collect::<Result<_>>()?,
         )?;
         let expected = config.identity()?;
-        let client = crate::remote::RemoteClient::new(
+        let mut client = crate::remote::RemoteClient::new(
             network,
             &config.endpoint,
             &identity,
@@ -152,6 +156,106 @@ impl RemoteConfig {
             expected.clone(),
             host_mark,
         )?;
+        if let Some(encoded) = &self.ownership {
+            let bytes = data_encoding::BASE64
+                .decode(encoded.as_bytes())
+                .map_err(|_| Error::malformed("remote ownership"))?;
+            let proof: Ownership = rtk_codec::from_slice(&bytes)?;
+            let gate = rtk_net::tls::SpkiPin::from_certificate(&certificate)?.0;
+            let pair = Placement {
+                gate,
+                statement_key: expected.statement_key,
+                machine: proof.pair.machine,
+            };
+            proof.check(&proof.owner, &pair)?;
+            client.pin_ownership(&proof, &proof.owner)?;
+        }
         Ok((client, expected))
+    }
+}
+
+/// Operator evidence for §17.5. The signer is compared out of band at both installations.
+/// This binds the physical control declaration to this pair, not to the release in general.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Placement {
+    pub gate: [u8; 32],
+    pub statement_key: rtk_crypto::VerifyingKey,
+    pub machine: [u8; 32],
+}
+impl Placement {
+    pub fn here(gate: [u8; 32], statement_key: rtk_crypto::VerifyingKey) -> Result<Self> {
+        Self::at(gate, statement_key, host_mark)
+    }
+    pub fn at(
+        gate: [u8; 32],
+        statement_key: rtk_crypto::VerifyingKey,
+        mark: impl FnOnce(PrincipalId) -> HostMark,
+    ) -> Result<Self> {
+        let scope = rtk_proto::tagged_digest(
+            "ratatoskr.custodian.placement-host/1",
+            &(gate, statement_key),
+        )?;
+        let name = PrincipalId::from_bytes(
+            scope[..16]
+                .try_into()
+                .map_err(|_| Error::malformed("host scope"))?,
+        );
+        let machine = mark(name)
+            .machine
+            .ok_or_else(|| Error::denied("no installation identity"))?;
+        Ok(Self {
+            gate,
+            statement_key,
+            machine,
+        })
+    }
+}
+const CONTROL: rtk_crypto::StatementClass = rtk_crypto::StatementClass::new(
+    "ratatoskr.custodian.physical-control/1",
+    rtk_crypto::KeyClass::OrgRoot,
+);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Ownership {
+    pub pair: Placement,
+    pub controllers: [String; 2],
+    pub owner: rtk_crypto::VerifyingKey,
+    signature: rtk_crypto::Signature,
+}
+impl Ownership {
+    pub fn sign(
+        pair: Placement,
+        controllers: [String; 2],
+        key: &rtk_crypto::SigningKey,
+    ) -> Result<Self> {
+        let signature = key.sign(CONTROL, &(&pair, &controllers))?;
+        let proof = Self {
+            pair,
+            controllers,
+            owner: key.verifying_key(),
+            signature,
+        };
+        proof.check(&proof.owner, &proof.pair)?;
+        Ok(proof)
+    }
+    pub fn check(&self, owner: &rtk_crypto::VerifyingKey, pair: &Placement) -> Result<()> {
+        if *owner != self.owner
+            || *pair != self.pair
+            || self.controllers[0] == self.controllers[1]
+            || self.controllers.iter().any(|id| {
+                id.is_empty()
+                    || id.len() > 128
+                    || !id.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b".-_".contains(&b)
+                    })
+            })
+        {
+            return Err(Error::denied("independent physical controllers"));
+        }
+        owner.verify(CONTROL, &(pair, &self.controllers), &self.signature)?;
+        Ok(())
+    }
+    pub fn encode(&self) -> Result<String> {
+        Ok(data_encoding::BASE64.encode(&rtk_codec::to_vec(self)?))
     }
 }
