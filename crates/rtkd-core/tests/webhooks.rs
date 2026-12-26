@@ -204,6 +204,14 @@ impl Running {
         webhooks: &str,
         custody: Option<Custody>,
     ) -> Self {
+        Self::with_solo(kind, webhooks, custody, false).await
+    }
+    async fn with_solo(
+        kind: rtk_proto::PrincipalKind,
+        webhooks: &str,
+        custody: Option<Custody>,
+        named: bool,
+    ) -> Self {
         let clock = OffsetClock::default();
         let mut base = Base::build_as(Arc::new(clock.clone()), Platform::Slack, kind).await;
         // Alice's daemon reaches its broker over a road that can be cut.
@@ -284,6 +292,29 @@ impl Running {
         // As `rtkd run` does before it serves anything: her note-to-self space, where what her
         // endpoint does outside is journaled, is known to the broker.
         let runtime = alice.context.endpoint().unwrap();
+        if named {
+            runtime
+                .endpoint()
+                .create_named_space(
+                    runtime
+                        .release_template(rtk_policy::SpaceTemplate::Solo)
+                        .unwrap(),
+                    rtk_sdk::SpaceKind::Solo,
+                    rtk_sdk::space_management::CreationOptions {
+                        name: "private notes".into(),
+                        policy: None,
+                        confidentiality: rtk_types::Confidentiality::Sealed,
+                        discoverability: rtk_types::Discoverability::Private,
+                        retention: None,
+                        group: Default::default(),
+                        witness_k: None,
+                        kt_max_staleness: None,
+                        verified_within: None,
+                    },
+                )
+                .await
+                .unwrap();
+        }
         let (solo, _) = runtime.ensure_solo().await.unwrap();
         runtime.publish_space(solo).await.unwrap();
         let worker = WebhookWorker::start(alice.context.clone(), custody.gate());
@@ -2122,6 +2153,80 @@ async fn egress() {
     r.says("after the removal", |_| {}).await;
     tokio::time::sleep(ROUND).await;
     assert_eq!(r.sink.deliveries().len(), 5);
+    r.close().await;
+}
+
+#[test]
+fn changing_the_default_solo_does_not_repeat_an_unresolved_delivery() {
+    world::on_large_stack(changed_solo);
+}
+async fn changed_solo() {
+    let _serial = SERIAL.lock().await;
+    let r = Running::with_solo(rtk_proto::PrincipalKind::Human, "", None, true).await;
+    r.grant(&["webhook:register:egress"]).await;
+    let view = approved(
+        &r,
+        &WebhookRegisterRequest {
+            stance: WebhookStance::E3AtMostOnce,
+            ..r.request(WebhookKind::Egress)
+        },
+    )
+    .await;
+    let id = view.registration;
+    r.prove(&view).await;
+    let runtime = r.alice.context.endpoint().unwrap();
+    let (original, _) = runtime.ensure_solo().await.unwrap();
+    let message = r.unanswered(id, "one unresolved delivery").await;
+    let row = r
+        .becomes(id, message, WebhookUndeliveredState::OutcomeUnknown)
+        .await;
+    r.stop_worker().await;
+    let copy = runtime
+        .endpoint()
+        .request_message(original, row.request.unwrap())
+        .await
+        .unwrap();
+
+    // An unnamed solo outranks the named one regardless of the two random IDs. The old
+    // request has also expired, so looking in the new space would start a fresh attempt.
+    let preferred = runtime
+        .endpoint()
+        .create_space(
+            runtime
+                .release_template(rtk_policy::SpaceTemplate::Solo)
+                .unwrap(),
+            rtk_sdk::SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    runtime.publish_space(preferred).await.unwrap();
+    assert_eq!(runtime.ensure_solo().await.unwrap().0, preferred);
+    assert_ne!(original, preferred);
+    r.base.pass_time(&r.clock, DurationMs::from_mins(40)).await;
+    r.road.is(OPEN);
+    r.start_worker();
+    let next = r.says("a later event", |_| {}).await;
+    awaited("the later event to reach the sink", || async {
+        r.sink.deliveries().len() >= 2 && r.undelivered(id, next).await.is_none()
+    })
+    .await;
+    assert_eq!(
+        r.undelivered(id, message).await.unwrap().request,
+        row.request
+    );
+    r.reconciles(&row, rtk_proto::Resolution::ConfirmedDone)
+        .await;
+    awaited("the original copy to be retired", || async {
+        r.undelivered(id, message).await.is_none()
+            && runtime.endpoint().erasure(copy).await.unwrap() != rtk_sdk::Erasure::Held
+    })
+    .await;
+    let seen = r.sink.deliveries();
+    assert_eq!(seen.len(), 2);
+    assert_ne!(
+        header(&seen[0], "webhook-id"),
+        header(&seen[1], "webhook-id")
+    );
     r.close().await;
 }
 
