@@ -3456,3 +3456,59 @@ fn a_void_code_can_neither_remove_the_decider_nor_hand_over() {
     assert!(history.set.device(c.phone).unwrap().is_active());
     assert_eq!(history.set.recovery_key(), Some(c.codes[0].verifying_key()));
 }
+
+/// §4.6. A receipt predating its announcement starts neither admission nor
+/// the objection window. The later valid receipt starts the full 72 hours.
+#[test]
+fn a_premature_receipt_cannot_spend_a_code() {
+    use rtk_identity::history::{ChainEntry, History};
+    let p = Principal::new();
+    let new = Recovered::new(&p);
+    let event = new.announced(Some(new.named(&p, &p.recovery)));
+    let entries = [
+        JournaledIdentity {
+            position: 1,
+            sequenced_at: at(1),
+            event: event.clone(),
+        },
+        JournaledIdentity {
+            position: 2,
+            sequenced_at: at(90 * HOUR),
+            event,
+        },
+    ];
+    let DeviceSetEntryKind::Certificate(first) = &p.devices.entries()[0].kind else {
+        panic!()
+    };
+    let index = JournalIndex::of(&entries);
+    let initial = History::new(
+        p.devices.clone(),
+        ChainEntry {
+            certificate: first.clone(),
+            signer: p.device.verifying_key(),
+        },
+        at(91 * HOUR),
+        false,
+        &index,
+    );
+    let read = |n| {
+        initial
+            .follow(&entries[..n], &mut ContestedDevices::default(), None, None)
+            .unwrap()
+    };
+    assert!(read(1).set.device(new.device).is_none());
+    let full = read(2);
+    assert!(full.set.device(new.device).is_some());
+    assert!(full.applied.iter().all(|(position, _)| *position == 2));
+    let held = p.replay_with(
+        &full.set,
+        &p.set(2),
+        &[
+            (1, entries[0].event.clone()),
+            (90 * HOUR, entries[1].event.clone()),
+        ],
+        &[],
+        91 * HOUR,
+    );
+    assert_eq!(held.high_risk_withheld_until(), Some(at(162 * HOUR)));
+}

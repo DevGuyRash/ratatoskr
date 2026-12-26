@@ -125,10 +125,11 @@ fn journals(entry: &JournaledIdentity, kind: &DeviceSetEntryKind) -> bool {
         }
         // The announcement of a recovery admits its device and changes the code (§4.6).
         IdentityEvent::Record(IdentityRecord::Recovery {
+            announcement,
             certificate: Some(certificate),
             code: Some(code),
             ..
-        }) => match kind {
+        }) if announcement.statement.proposed_at <= entry.sequenced_at => match kind {
             DeviceSetEntryKind::Certificate(held) => held == certificate,
             DeviceSetEntryKind::RecoveryKeyRotation { recovery, .. } => *recovery == code.rotation,
             _ => false,

@@ -760,7 +760,11 @@ impl<'a> History<'a> {
             {
                 self.settle(settlement)
             }
-            Some(record @ IdentityRecord::Recovery { .. }) => self.recover(record),
+            Some(record @ IdentityRecord::Recovery { announcement, .. })
+                if announcement.statement.proposed_at <= entry.sequenced_at =>
+            {
+                self.recover(record)
+            }
             _ => Tried::Never,
         }
     }
