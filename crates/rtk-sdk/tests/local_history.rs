@@ -158,7 +158,11 @@ where
             .is_some_and(|answer| answer.statement.text == "Fixed in the next build.")
     })
     .await;
-    assert!(signals(&alice.endpoint).await[0].response.is_some());
+    // Alice's own device takes in what she sent only at the server's word, maybe after Bob's.
+    eventually(&alice.endpoint, || async {
+        signals(&alice.endpoint).await[0].response.is_some()
+    })
+    .await;
     bob.endpoint.burn_local(report).await.unwrap();
     assert!(signals(&bob.endpoint).await[0].evidence_unavailable);
     assert!(
