@@ -2,7 +2,7 @@
 //! from each event §13.3 names that it observes itself: a message it bounced, a defect report it
 //! filed, a message it quarantined, a report it verified. A signal cites the message it rests on,
 //! goes to its subject, which can answer it, and fades. There is no score and no ledger: nothing
-//! here grants or removes a right, and only the observer's own devices share its judgments.
+//! here grants or removes a right, and only the observer shares its own judgments in sealed solo and direct spaces.
 use crate::dispatch::content_gone;
 use crate::endpoint::{Ctx, Endpoint};
 use crate::receive::{self, verdict};
@@ -13,6 +13,7 @@ use rtk_types::{DeviceId, DurationMs, Kind, MessageRef, Outcome, PrincipalId, Sp
 use serde::{Deserialize, Serialize};
 
 const SIGNAL: &str = "reputation-signal";
+const ANSWERED: &str = "reputation-answered";
 const RESPONSE: &str = "reputation-response";
 const RESPONSE_REF: &str = "reputation-response-ref";
 /// The sealed control that shows a subject a signal about it.
@@ -82,11 +83,15 @@ impl Statement for ReputationSignal {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReputationView {
     pub signal: ReputationSignal,
+    /// Who made this observation. A view contains only the observations that reached it.
+    pub observer_principal: PrincipalId,
     /// Number of completed half-lives: the local policy weight is multiplied by 2^-n.
     pub half_lives: u64,
     /// Burned evidence is usable only as an attestation, never as verifiable evidence.
     pub evidence_unavailable: bool,
-    /// The subject's answer.
+    /// The observer reports an answer, or this endpoint holds the answer itself.
+    pub answered: bool,
+    /// The subject's answer, only for its original audience.
     pub response: Option<Signed<ReputationResponse>>,
 }
 
@@ -127,6 +132,7 @@ fn evidence_unavailable(ctx: &Ctx<'_>, evidence: MessageRef) -> Result<bool> {
         Some(held) if matches!(held.status, receive::MessageStatus::Denied(_)) => {
             content_gone(ctx.tx, evidence)?
         }
+        Some(held) if !held.has_content() => true,
         Some(_) => crate::dispatch::retention_gate(ctx, evidence)?.is_err(),
     })
 }
@@ -161,6 +167,7 @@ pub(crate) fn observe(
     {
         if faded(&old, ctx.now)? {
             ctx.tx.delete(SIGNAL, &at)?;
+            ctx.tx.delete(ANSWERED, &at)?;
             ctx.tx.delete(RESPONSE, &event_key(old.subject, old.id))?;
         } else if old.observer == ctx.inner.device
             && ctx.now.saturating_since(old.observed_at) < DurationMs::from_days(1)
@@ -356,6 +363,7 @@ fn keep(ctx: &Ctx<'_>, signal: &ReputationSignal) -> Result<()> {
     {
         if faded(&old, ctx.now)? {
             ctx.tx.delete(SIGNAL, &at)?;
+            ctx.tx.delete(ANSWERED, &at)?;
         } else if old.observer == signal.observer {
             shown += 1;
         }
@@ -439,19 +447,26 @@ fn save_answer(
     Ok(())
 }
 
-fn view(ctx: &Ctx<'_>, signal: ReputationSignal) -> Result<ReputationView> {
+fn view(
+    ctx: &Ctx<'_>,
+    signal: ReputationSignal,
+    observer_principal: PrincipalId,
+) -> Result<ReputationView> {
+    let response = ctx
+        .tx
+        .get(RESPONSE, &event_key(signal.subject, signal.id))?;
     Ok(ReputationView {
+        observer_principal,
         half_lives: half_lives(&signal, ctx.now)?,
         evidence_unavailable: evidence_unavailable(ctx, signal.evidence)?,
-        response: ctx
-            .tx
-            .get(RESPONSE, &event_key(signal.subject, signal.id))?,
+        answered: response.is_some() || ctx.tx.exists(ANSWERED, &key(&signal))?,
+        response,
         signal,
     })
 }
 
 impl Endpoint {
-    /// The signals this principal's devices derived, and those others derived about this principal, with
+    /// Local observations, those received from eligible colleagues, and signals about this principal, with
     /// the subject's answers. This is local evidence, never a global score or a roster.
     pub async fn reputation_observations(
         &self,
@@ -467,15 +482,22 @@ impl Endpoint {
                 {
                     continue;
                 }
-                if signal.subject != me
-                    && signal.observer != ctx.inner.device
-                    && !devices
-                        .device(signal.observer)
-                        .is_some_and(|device| device.is_active())
-                {
+                let Some(observer) = crate::facts::principal_of(ctx.tx, signal.observer)? else {
                     continue;
+                };
+                if signal.subject != me {
+                    if observer == me {
+                        if !devices
+                            .device(signal.observer)
+                            .is_some_and(|device| device.is_active())
+                        {
+                            continue;
+                        }
+                    } else if verdict(colleagues(ctx, observer, me, &signal))?.is_err() {
+                        continue;
+                    }
                 }
-                views.push(view(ctx, signal)?);
+                views.push(view(ctx, signal, observer)?);
             }
             views.sort_by_key(|view| (view.signal.observed_at, view.signal.id));
             Ok(views)
@@ -542,7 +564,7 @@ impl Endpoint {
     }
 }
 
-/// The same sealed note-to-self as blocks (§6.11). Only the observing device speaks,
+/// Sealed notes and existing direct spaces (§6.11). Only the observing device speaks,
 /// authenticated by MLS. A copy never becomes another device's observation.
 pub(crate) const SHARED_CONTROL: &str = "rtk-sdk.observation/1";
 
@@ -551,6 +573,9 @@ struct Observation {
     signal: ReputationSignal,
     header: rtk_proto::SignedHeader,
     annotation: rtk_proto::SignedAnnotation,
+    /// A colleague receives only the observer's word that the subject answered.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    answered: bool,
     answer: Option<(
         Signed<ReputationResponse>,
         rtk_proto::SignedHeader,
@@ -559,9 +584,27 @@ struct Observation {
 }
 
 fn tell(ctx: &mut Ctx<'_>, signal: &ReputationSignal) -> Result<()> {
-    for record in crate::space::all(ctx.tx)? {
+    let me = ctx.principal()?;
+    // Avoid loading and encoding the evidence for every unrelated direct space.
+    let members: std::collections::BTreeSet<_> =
+        crate::space::shown_roster(ctx, signal.evidence.space)?
+            .into_iter()
+            .map(|member| member.principal)
+            .collect();
+    let mut spaces = crate::space::all(ctx.tx)?;
+    spaces.sort_by_key(|record| (record.opened_at, record.space));
+    let mut reached = std::collections::BTreeSet::new();
+    for record in spaces.into_iter().rev() {
         if crate::blocks::is_shared(ctx, &record)? {
-            share(ctx, &record, signal)?;
+            share(ctx, &record, signal, None)?;
+        } else if record.is_operational()
+            && let Some(peer) = crate::space::direct_peer(&record, me)
+            && peer != signal.subject
+            && members.contains(&peer)
+            && !reached.contains(&peer)
+            && share(ctx, &record, signal, Some(peer))?
+        {
+            reached.insert(peer);
         }
     }
     Ok(())
@@ -573,7 +616,7 @@ pub(crate) fn pass_on(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     if crate::blocks::is_shared(ctx, &record)? {
         for (_, signal) in ctx.tx.scan::<ReputationSignal>(SIGNAL, &[])? {
             if signal.observer == ctx.inner.device && !faded(&signal, ctx.now)? {
-                share(ctx, &record, &signal)?;
+                share(ctx, &record, &signal, None)?;
             }
         }
     }
@@ -584,27 +627,36 @@ fn share(
     ctx: &mut Ctx<'_>,
     record: &crate::space::SpaceRecord,
     signal: &ReputationSignal,
-) -> Result<()> {
+    peer: Option<PrincipalId>,
+) -> Result<bool> {
     let evidence = signal.evidence;
     let Some(held) = receive::message(ctx.tx, evidence.space, evidence.seq)? else {
-        return Ok(());
+        return Ok(false);
     };
     let at = event_key(signal.subject, signal.id);
-    // Older stores indexed the answer's location only by evidence.
-    let location = match ctx.tx.get::<MessageRef>(RESPONSE_REF, &at)? {
-        Some(reference) => Some(reference),
-        None => ctx.tx.get(RESPONSE_REF, &rtk_codec::to_vec(&evidence)?)?,
-    };
-    let answer = match (ctx.tx.get(RESPONSE, &at)?, location) {
-        (Some(answer), Some(reference)) => receive::message(ctx.tx, evidence.space, reference.seq)?
-            .filter(|message| message.reference() == reference)
-            .map(|message| (answer, message.header, message.annotation)),
-        _ => None,
+    let answered = peer.is_some() && ctx.tx.exists(RESPONSE, &at)?;
+    let answer = if peer.is_some() {
+        None
+    } else {
+        // Older stores indexed the answer's location only by evidence.
+        let location = match ctx.tx.get::<MessageRef>(RESPONSE_REF, &at)? {
+            Some(reference) => Some(reference),
+            None => ctx.tx.get(RESPONSE_REF, &rtk_codec::to_vec(&evidence)?)?,
+        };
+        match (ctx.tx.get(RESPONSE, &at)?, location) {
+            (Some(answer), Some(reference)) => {
+                receive::message(ctx.tx, evidence.space, reference.seq)?
+                    .filter(|message| message.reference() == reference)
+                    .map(|message| (answer, message.header, message.annotation))
+            }
+            _ => None,
+        }
     };
     let observation = Observation {
         signal: signal.clone(),
         header: held.header,
         annotation: held.annotation,
+        answered,
         answer,
     };
     // A held or unavailable note must never prevent showing the signal to its subject.
@@ -613,11 +665,12 @@ fn share(
         record,
         SHARED_CONTROL,
         rtk_codec::to_vec(&observation)?,
-        Default::default(),
+        peer.into_iter().collect(),
     ))? {
         tracing::debug!(target: "rtk_sdk", %outcome, "observation not shared");
+        return Ok(false);
     }
-    Ok(())
+    Ok(true)
 }
 
 fn own_devices(ctx: &Ctx<'_>, me: PrincipalId) -> Result<rtk_identity::DeviceSet> {
@@ -625,46 +678,121 @@ fn own_devices(ctx: &Ctx<'_>, me: PrincipalId) -> Result<rtk_identity::DeviceSet
     facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)
 }
 
-/// Check again at release. A revoked device can still be an MLS member until removal.
-pub(crate) fn check_note(ctx: &mut Ctx<'_>, record: &crate::space::SpaceRecord) -> Result<()> {
-    let me = ctx.principal()?;
-    if record.policy.kind != crate::SpaceKind::Solo {
-        return Err(Outcome::PolicyDenied.into());
-    }
-    let devices = own_devices(ctx, me)?;
-    let roster = crate::space::roster(ctx, record.space)?;
-    if roster.is_empty()
-        || roster.iter().any(|member| {
-            member.principal != me
-                || !devices
-                    .device(member.device)
-                    .is_some_and(|device| device.is_active())
-        })
+/// Both endpoints judge the same pair from current credentials and the evidence
+/// space's own roster. A pending departure counts even before the MLS removal.
+fn colleagues(
+    ctx: &mut Ctx<'_>,
+    observer: PrincipalId,
+    recipient: PrincipalId,
+    signal: &ReputationSignal,
+) -> Result<()> {
+    let space = signal.evidence.space;
+    if observer == recipient
+        || recipient == signal.subject
+        || observer == signal.subject
+        || !crate::space::load(ctx.tx, space)?.is_operational()
     {
         return Err(Outcome::PolicyDenied.into());
+    }
+    crate::contradiction::require_whole(ctx.tx, space)?;
+    let roster = crate::space::shown_roster(ctx, space)?;
+    let leaving = crate::space_management::leaving(ctx.tx, space)?;
+    let org = ctx.identity()?.credential.statement.org;
+    for principal in [observer, recipient] {
+        let facts = crate::facts::load(ctx.tx, principal)?.ok_or(Outcome::NotAdmitted)?;
+        let credential =
+            crate::facts::standing_at(ctx.tx, &ctx.inner.trust, &facts, ctx.now, ctx.now)?;
+        if credential.org != org
+            || leaving.contains_key(&principal)
+            || crate::identity_journal::ended(ctx.tx, &ctx.inner.trust, ctx.now, principal)?
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let mut present = false;
+        for member in roster.iter().filter(|m| m.principal == principal) {
+            if (principal != observer || member.device == signal.observer)
+                && crate::facts::is_active(ctx, principal, member.device)?
+                && crate::departure::reason(ctx, space, member)?.is_none()
+            {
+                present = true;
+                break;
+            }
+        }
+        if !present {
+            return Err(Outcome::PolicyDenied.into());
+        }
+    }
+    Ok(())
+}
+
+/// Recheck at release. A revoked device can still hold the pair's epoch keys.
+pub(crate) fn check_share(
+    ctx: &mut Ctx<'_>,
+    record: &crate::space::SpaceRecord,
+    bytes: &[u8],
+) -> Result<()> {
+    let me = ctx.principal()?;
+    if record.group.is_transparent() {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let peer = crate::space::direct_peer(record, me);
+    if let Some(peer) = peer {
+        let copy: Observation = rtk_codec::from_slice(bytes)?;
+        if copy.answer.is_some()
+            || copy.signal.observer != ctx.inner.device
+            || !record.is_operational()
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        colleagues(ctx, me, peer, &copy.signal)?;
+    } else if record.policy.kind != crate::SpaceKind::Solo {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let roster = crate::space::roster(ctx, record.space)?;
+    if roster.is_empty() || peer.is_some_and(|peer| !roster.iter().any(|m| m.principal == peer)) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    for member in roster {
+        if (member.principal != me && Some(member.principal) != peer)
+            || !crate::facts::is_active(ctx, member.principal, member.device)?
+            || crate::departure::reason(ctx, record.space, &member)?.is_some()
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
     }
     Ok(())
 }
 
 pub(crate) fn receive_shared(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     record: &crate::space::SpaceRecord,
     sender: PrincipalId,
     device: DeviceId,
     bytes: &[u8],
 ) -> Result<()> {
-    if record.policy.kind != crate::SpaceKind::Solo
-        || sender != ctx.principal()?
-        || !crate::facts::is_active(ctx, sender, device)?
-    {
+    let me = ctx.principal()?;
+    if record.group.is_transparent() || !crate::facts::is_active(ctx, sender, device)? {
         return Err(Outcome::PolicyDenied.into());
     }
     let Observation {
+        answered,
         signal,
         header,
         annotation,
         answer,
     } = rtk_codec::from_slice(bytes)?;
+    if let Some(peer) = crate::space::direct_peer(record, me) {
+        // Other devices of the author learn their own observations in the solo space.
+        if sender == me {
+            return Ok(());
+        }
+        if answer.is_some() || sender != peer || !record.is_operational() {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        colleagues(ctx, sender, me, &signal)?;
+    } else if answered || record.policy.kind != crate::SpaceKind::Solo || sender != me {
+        return Err(Outcome::PolicyDenied.into());
+    }
     let evidence = signal.evidence;
     if signal.observer != device
         || signal.subject == sender
@@ -697,6 +825,9 @@ pub(crate) fn receive_shared(
         return Ok(());
     }
     keep(ctx, &signal)?;
+    if answered {
+        ctx.tx.put(ANSWERED, &key(&signal), &())?;
+    }
     if let Some((answer, control, receipt)) = answer {
         let value = &answer.statement;
         let reference = crate::sequencer::verify_item(ctx, &receipt)?.message_ref();

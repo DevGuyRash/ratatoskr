@@ -643,10 +643,10 @@ fn check_mechanisms(
     payload: &Payload,
     refs: &[Locator],
 ) -> Result<()> {
-    if let Payload::Control(rtk_proto::ControlPayload::Domain { name, .. }) = payload
+    if let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) = payload
         && name == crate::reputation::SHARED_CONTROL
     {
-        crate::reputation::check_note(ctx, record)?;
+        crate::reputation::check_share(ctx, record, body)?;
     }
     let tx = ctx.tx;
     if !record.group.required.is_empty() && carries_content(payload)? {
