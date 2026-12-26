@@ -567,6 +567,116 @@ async fn joins(alice: &Seat, bob: &Seat, space: SpaceId) {
     sdk::eventually(b, || async { b.create_space_locator(space).await.is_ok() }).await;
 }
 
+/// A ticket goes to the partner named by its origin over the guest's
+/// existing session. Exercise this below operator provisioning (§13.8, §18.7).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guest_ticket_reaches_the_partner_that_issued_it() {
+    use rtk_sdk::links::{JoinSpec, LinkCreate, LinkCredential};
+    let world = World::peered().await;
+    let (alice, bob) = seated(&world).await;
+    let (host, visitor) = (&alice.member.endpoint, &bob.member.endpoint);
+    let [a, b] = world.partners();
+    host.trust_partners(Some(a)).await.unwrap();
+    visitor.trust_partners(Some(b)).await.unwrap();
+    let space = opened(
+        &world,
+        &alice,
+        rtk_policy::SpaceTemplate::Team,
+        SpaceKind::Group,
+    )
+    .await;
+    alice.client.register_endpoint_state().await.unwrap();
+    let main = host.space_info(space).await.unwrap().main_thread;
+    let input = LinkCreate {
+        space,
+        level: rtk_types::LinkLevel::L1,
+        verb: rtk_links::LinkVerb::JoinGuest,
+        mode: rtk_links::RetrievalMode::Once,
+        messages: vec![],
+        expiry: host
+            .now()
+            .saturating_add(rtk_types::DurationMs::from_mins(30)),
+        rights: Default::default(),
+        paste: false,
+        drop: None,
+        shortener: None,
+        join: Some(JoinSpec {
+            threads: [main].into(),
+            approve_on_redeem: true,
+            uses: 1,
+            projection: None,
+        }),
+        enroll: None,
+    };
+    let port = world.alices().addr.port();
+    let origin = format!("https://127.0.0.1:{port}");
+    let prepared = host.prepare_link(input, origin, None).await.unwrap();
+    let created = alice.client.create_link(prepared.link).await.unwrap();
+    let link = created.summary.declaration.link;
+    let credential = LinkCredential::parse(&created.credential.unwrap()).unwrap();
+    let url = credential.share_url().unwrap().to_string();
+    let network = sdk::loopback_network(&world.env.ca, world.b_pki.clock.clone(), &[port]);
+    let ticket = visitor
+        .open_join_ticket(&url, None, &network)
+        .await
+        .unwrap();
+    let (_, seen) = visitor.redeem_join_ticket(ticket).await.unwrap();
+    let mut approved = false;
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    loop {
+        visitor.drive_pending_joins(&bob.client).await.unwrap();
+        host.drive_pending_joins(&alice.client).await.unwrap();
+        if !approved && let Some(waiting) = host.link_redeemers(link).await.unwrap().first() {
+            assert_eq!(waiting.device, bob.member.device);
+            assert_eq!(waiting.code, seen.code);
+            assert!(visitor.space_info(space).await.is_err());
+            let proposal = waiting.proposal.unwrap();
+            let answer = sdk::confirmed(&alice.member, proposal).await;
+            host.confirm_redemption(proposal, answer).await.unwrap();
+            approved = true;
+        }
+        if let Some(held) = visitor
+            .airlock()
+            .await
+            .unwrap()
+            .iter()
+            .find(|h| h.space == space)
+        {
+            let prompt = visitor.proposal(held.proposal).await.unwrap();
+            assert!(
+                prompt.text.contains("metadata for the entire space"),
+                "{}",
+                prompt.text
+            );
+            sdk::accept_from_airlock(&bob.member, space).await;
+        }
+        let progress = visitor.join_progress(seen.request).await.unwrap().unwrap();
+        if progress.status == rtk_sdk::JoinStatus::Admitted {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{:?}",
+            progress.status
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(approved);
+    assert_eq!(
+        host.link_guests(space, link).await.unwrap(),
+        [bob.member.principal]
+    );
+    bob.client.follow_partners().await.unwrap();
+    bob.client.flush();
+    sdk::eventually(visitor, || async {
+        visitor.create_space_locator(space).await.is_ok()
+    })
+    .await;
+    say(&bob.member, &bob.client, space, "from a guest").await;
+    has(&alice, space, &["from a guest"]).await;
+    world.close([alice, bob]).await;
+}
+
 /// A bridge operated in the partner organization answers only the
 /// admission handoff for its configured space (§17.6, §18.7). No platform
 /// transport or mirroring is needed to become a member.
