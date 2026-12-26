@@ -604,6 +604,12 @@ pub(crate) fn merge_e1_state(current: Option<Vec<u8>>, restored: Vec<u8>) -> Bro
     encode(&restored)
 }
 
+#[derive(Default)]
+struct ClaimChange {
+    exhaustion: Option<(DeviceId, rtk_proto::Denial)>,
+    closed_external: Option<RequestId>,
+}
+
 /// A request's claim state under the space's fence (§14.2).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct ClaimRecord {
@@ -2060,13 +2066,16 @@ where
             self.check_request(&mut txn, &caller, &header, &role_rights, now, proven_parent)
                 .await?;
         }
-        let exhaustion = if let Some(change) = header.claimed_state_change
+        let ClaimChange {
+            exhaustion,
+            closed_external,
+        } = if let Some(change) = header.claimed_state_change
             && !closing
         {
             self.apply_claim(&mut txn, &caller, &header, change, now)
                 .await?
         } else {
-            None
+            ClaimChange::default()
         };
         if self
             .track_request(
@@ -2208,6 +2217,11 @@ where
                 Err(error) => retention::retry(&shared, self.space, &error),
             }
             return Err(error.into());
+        }
+        if let Some(request) = closed_external {
+            // The closure is already durable. Failure here only makes restore more
+            // conservative, and cannot turn an accepted message into a refusal.
+            let _ = self.observe_closure(lease, request).await;
         }
         if let Some((sender, denial)) = exhaustion {
             self.shared.hub.send(sender, &Frame::wrap(0, &denial)?);
@@ -2733,7 +2747,7 @@ where
         header: &rtk_proto::PublicHeader,
         change: StateChange,
         now: Timestamp,
-    ) -> BrokerResult<Option<(DeviceId, rtk_proto::Denial)>> {
+    ) -> BrokerResult<ClaimChange> {
         let request = header.subject_request();
         let Some(request_record) = txn
             .get(StateTable::Registers, request_key(request))
@@ -2841,7 +2855,7 @@ where
                     ClaimState::Held(claim)
                         if claim.accepts(caller.device, header.claim_generation, now) =>
                     {
-                        Ok(None)
+                        Ok(ClaimChange::default())
                     }
                     _ => Err(BrokerError::refused(Outcome::Fenced)),
                 };
@@ -2858,7 +2872,7 @@ where
             | StateChange::Dispute
             | StateChange::ResolveDispute
             | StateChange::CloseSpace => {
-                return Ok(None);
+                return Ok(ClaimChange::default());
             }
         }
         record.last_generation = coordinator.next_generation();
@@ -2888,25 +2902,6 @@ where
         txn.put(StateTable::Registers, claim_key(request), encode(&record)?)
             .await?;
         let effect_class = request_record.effect_class.unwrap_or(EffectClass::E1);
-        // Journal appends take this same fence. A strictly later witnessed
-        // position proves the request was already closed. Without an observation
-        // leave it uncertain rather than making closure depend on journal uptime.
-        if closed
-            && effect_class != EffectClass::E1
-            && let Ok(head) = self
-                .shared
-                .journals
-                .evidence
-                .head(Scope::Space(self.space))
-                .await
-        {
-            txn.put(
-                StateTable::Registers,
-                rtk_store::closed_after_id(request),
-                head.position.to_be_bytes().to_vec(),
-            )
-            .await?;
-        }
         let executor = record.claim.map_or(caller.device, |claim| claim.holder);
         let executor_key = self
             .roster
@@ -2931,7 +2926,27 @@ where
             closed_at: record.closed_at,
         })
         .await?;
-        Ok(report)
+        Ok(ClaimChange {
+            exhaustion: report,
+            closed_external: (closed && effect_class != EffectClass::E1).then_some(request),
+        })
+    }
+
+    /// A strictly later witnessed position proves this request was already closed.
+    /// Observe *after* closure, outside the shard writer. An intervening append can
+    /// only move the boundary later. A crash before the marker leaves a possible gap.
+    async fn observe_closure(&self, lease: SequencerLease, request: RequestId) -> BrokerResult<()> {
+        let journals = &self.shared.journals;
+        let head = journals.evidence.head(Scope::Space(self.space)).await?;
+        let mut txn = journals.primary.sequenced(self.space, lease).await?;
+        txn.put(
+            StateTable::Registers,
+            rtk_store::closed_after_id(request),
+            head.position.to_be_bytes().to_vec(),
+        )
+        .await?;
+        txn.commit().await?;
+        Ok(())
     }
 
     /// A request addressed to principals that opted into a broker-enforced dispatch filter is
