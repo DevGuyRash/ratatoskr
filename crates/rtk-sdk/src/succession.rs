@@ -129,6 +129,7 @@ fn check(
         }
     }
     require_complete(ctx.tx, &record, statement.anchor.seq)?;
+    crate::evidence::check_appointment(ctx.tx, space, proposal.evidence)?;
     if crate::facts::sequencer_generation(ctx.tx, space)?
         .is_some_and(|g| g > proposal.authority.generation)
     {
@@ -244,6 +245,11 @@ impl Endpoint {
                     crate::contradiction::require_consistent_broker(ctx, space)?;
                     let record = space::load(ctx.tx, space)?;
                     require_complete(ctx.tx, &record, decision.anchor.seq)?;
+                    let approved = ctx
+                        .tx
+                        .get::<Proposal>(APPROVED, space.as_bytes())?
+                        .ok_or(Outcome::Fenced)?;
+                    crate::evidence::check_appointment(ctx.tx, space, approved.evidence)?;
                 }
             }
             Ok(vote)
@@ -399,6 +405,12 @@ impl Endpoint {
                 successor: proposal.successor,
                 installed,
             });
+            crate::evidence::install_appointment(
+                ctx.tx,
+                space,
+                proposal.evidence,
+                statement.generation,
+            )?;
             receive::observe_generation(ctx.tx, space, statement.generation)?;
             ctx.tx.put(MOVES, space.as_bytes(), &moves)?;
             // Reconnect under the new partition of spaces. A driver re-reads the

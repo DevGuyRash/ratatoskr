@@ -827,6 +827,43 @@ async fn postgres_journey(lose_quorum: bool) {
     .await;
 }
 
+// A genuine signature and a self-consistent chain are insufficient. A new
+// replay must extend both the endpoint's records and the quorum's checkpoint.
+async fn rejected_replay(
+    member: &sdk::Member,
+    pki: &sdk::Pki,
+    key: &SigningKey,
+    space: SpaceId,
+    generation: Generation,
+    entries: Vec<rtk_proto::JournalEntry>,
+) {
+    let endpoint = &member.endpoint;
+    let nonce = endpoint.begin_evidence_replay(space).await.unwrap();
+    let mut head = endpoint.replay_evidence(space, entries).await.unwrap();
+    head.generation = generation;
+    let proof = rtk_proto::Signed::sign(
+        rtk_sdk::EvidenceHead {
+            space,
+            nonce,
+            head,
+            at: pki.now(),
+            claims: Default::default(),
+        },
+        key,
+    )
+    .unwrap();
+    assert_eq!(
+        endpoint
+            .finish_evidence_replay(proof, None)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::OutcomeUnknown {
+            reason: Some(rtk_types::UnknownReason::EvidenceGap)
+        }
+    );
+}
+
 async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static>(
     world: World<P, J>,
     lose_quorum: bool,
@@ -949,6 +986,9 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
             .unwrap()
             .contains_key(&link)
     );
+    a.client.synchronize_evidence(space).await.unwrap();
+    let known = evidence.head(scope).await.unwrap();
+    assert_eq!(known.position, 1);
     let (other_creation, other, _) =
         live_links::make_box(evidence, space, &voter, first.broker_id(), false).await;
     a.client
@@ -961,6 +1001,9 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
         )
         .await
         .unwrap();
+    let entries = evidence.read_from(scope, 1, 128).await.unwrap();
+    assert_eq!(entries.len(), 2);
+    a.client.synchronize_evidence(space).await.unwrap();
     // Two authorized ends survive the restart. Neither is evidence of data loss.
     for expire in [true, false] {
         let attachment = owner
@@ -1183,6 +1226,20 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
         world.propose(space, [93; 32]).await.unwrap_err().outcome(),
         Outcome::PolicyDenied
     );
+    // Even with every message present, this would silently lose evidence.
+    for prefix in [true, false] {
+        let mut wrong = proposal.clone();
+        if prefix {
+            wrong.evidence.position = known.position;
+            wrong.evidence.hash = known.hash;
+        } else {
+            wrong.evidence.hash.0[0] ^= 1;
+        }
+        let error = owner.approve_succession(wrong, None).await.unwrap_err();
+        assert_eq!(error.outcome(), Outcome::Fenced);
+        assert!(error.explanation().unwrap().contains("execution evidence"));
+        assert!(owner.succession_vote(space).await.unwrap().is_none());
+    }
     // A shorter report, a local gap, and a disagreement inside the
     // overlap are distinct. Neither side can choose a convenient prefix.
     let mut short = proposal.clone();
@@ -1471,6 +1528,64 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
             rtk_sdk::SpaceState::Active
         );
     }
+    // The other endpoint had no independent replay of these attempts.
+    // Its very first replay still has to include the voted journal.
+    rejected_replay(
+        &b.member,
+        pki,
+        &signer(&SECOND),
+        space,
+        appointment.statement.generation,
+        vec![entries[0].clone()],
+    )
+    .await;
+    b.client.synchronize_evidence(space).await.unwrap();
+    // A longer, freshly signed replay also has to extend the appointment.
+    // Two real attempts presented in reverse order, then one more.
+    let mut previous = rtk_proto::JournalHead::genesis(scope);
+    let mut other_order = Vec::new();
+    for event in entries.iter().rev() {
+        let next = rtk_proto::JournalEntry::after(
+            &previous,
+            event.generation(),
+            event.dedup_key(),
+            event.body().to_vec(),
+        )
+        .unwrap();
+        previous = next.head();
+        other_order.push(next);
+    }
+    let extra = live_links::make(
+        evidence,
+        space,
+        &voter,
+        second.broker_id(),
+        rtk_links::LinkLevel::L1,
+        rtk_links::RetrievalMode::Repeatable,
+        false,
+    )
+    .await;
+    let extra = rtk_proto::EvidenceEvent::Attempt(Box::new(extra.creation.statement.attempt));
+    let generation = evidence.head(scope).await.unwrap().generation;
+    other_order.push(
+        rtk_proto::JournalEntry::after(
+            &previous,
+            generation,
+            extra.dedup_key().unwrap(),
+            extra.to_body().unwrap(),
+        )
+        .unwrap(),
+    );
+    rejected_replay(
+        &b.member,
+        pki,
+        &signer(&SECOND),
+        space,
+        generation,
+        other_order,
+    )
+    .await;
+    b.client.synchronize_evidence(space).await.unwrap();
     let former = rtk_kt::sign_operator_statement(
         rtk_broker::operator_statement(&common::operator()),
         &pki.broker,

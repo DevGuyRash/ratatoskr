@@ -65,6 +65,8 @@ Both distinct principals of a direct space sign. For a group use the configured 
 
 The statement names the new broker, the anchor position and hash, and exactly the next generation. The generation stamped on the last agreed item may be older than the lease that ordered the last work. Use the current predecessor fence, check both journal generations, reject regression or overflow and never lower an endpoint's high water. A still higher local storage fence cannot be substituted for the approved number. Once installed, an ordinary later acquisition by that broker can advance the lease again.
 
+The voter and the returning member also compare the execution journal with the last head verified locally. They reject a lower generation, a shorter journal or a different hash at the same position. A longer journal still has to prove its ancestry. When installing the decision the device cancels any unfinished replay under the old key and keeps the voted head and its earlier local head. During replay it checks those exact positions and the generation of the following entry before applying any evidence. An external action interrupted by the move keeps its original space, request and lookup key. A missing prefix leaves an evidence gap.
+
 ## Installation and return
 
 1. Recover both journals. Require their applied positions and hashes, the complete sequence through the checkpoint, and matching derived state. With the intact primary at the agreed tip the original transactions already hold deduplication, claims, balances, spend, approvals, retention and restrictions. No reconstruction from message headers is necessary. Reject missing material before altering a fence.

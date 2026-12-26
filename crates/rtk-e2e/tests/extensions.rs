@@ -3314,6 +3314,13 @@ async fn an_interrupted_extension_is_settled_only_once_after_succession() {
     let counts = k.fake.counts();
     assert!(counts.lookups > 0);
     assert_eq!((counts.requests, counts.performed), (1, 1));
+    let calls = k.fake.requests();
+    let original = effect_key(&calls);
+    assert!(
+        calls[1..].iter().all(|call| matches!(call,
+        rtk_testkit::ExternalRequest::Lookup(key) if key == original)),
+        "{calls:?}"
+    );
 }
 
 /// PB4 is after the outcome acknowledgement but before the result is queued.

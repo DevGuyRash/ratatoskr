@@ -62,6 +62,10 @@ pub enum HistoryGap {
         "This device has received later messages that it cannot yet put in order. Ask the operator for the missing signed history before voting. This version cannot discard messages waiting beyond a gap."
     )]
     Buffered,
+    #[error(
+        "The proposed execution evidence does not preserve this device’s verified journal through entry {position}. Ask the operator for the original journal and its verified continuation. Do not repeat outside work."
+    )]
+    Evidence { position: u64 },
 }
 
 impl rtk_types::HasOutcome for HistoryGap {
@@ -69,9 +73,11 @@ impl rtk_types::HasOutcome for HistoryGap {
         match self {
             Self::Different { .. } => Outcome::HeaderMismatch,
             Self::Unverified { .. } => Outcome::DependencyMissing,
-            Self::Behind { .. } | Self::Discard { .. } | Self::Conflict { .. } | Self::Buffered => {
-                Outcome::Fenced
-            }
+            Self::Behind { .. }
+            | Self::Discard { .. }
+            | Self::Conflict { .. }
+            | Self::Buffered
+            | Self::Evidence { .. } => Outcome::Fenced,
         }
     }
 
