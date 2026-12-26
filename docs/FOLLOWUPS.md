@@ -114,7 +114,7 @@ The PRD left these open, or a choice had to be made before the owner could be as
 
 What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md#what-was-only-shown-against-stand-ins), and what a real check needs is in [the owner's list](RELEASING.md#what-the-owner-has-to-supply).
 
-- **What a passed check means.** A state is merged into `main` only after the complete check (`cargo xtask ci`) passed on exactly that commit, on GitHub's Linux machines. So it passed for what you read on `main`. On another branch it may not have. Tests that are marked as ignored prove nothing, and neither does a rehearsal (`rtk rehearse`): it checks decisions in a model, and says nothing of isolation, delivery by a provider, faults of PostgreSQL or capacity.
+- **What a passed check means.** Before a commit reaches `main`, the complete check must pass on that commit. The [full GitHub workflow](../xtask/README.md#github-actions) runs the test suite on Linux (the KVM part needs a separate machine) and uses Clippy to check compilation and deny warnings across the workspace on macOS and Windows, including native test code. It does not run the tests on those two systems. Tests that are marked as ignored prove nothing, and neither does a rehearsal (`rtk rehearse`): it checks decisions in a model, and says nothing of isolation, delivery by a provider, faults of PostgreSQL or capacity.
 - **Journeys that have not been seen passing through the shipped programs:**
   - What is switched off: [spaces with members on two servers](#spaces-and-members).
 - **The new tests of the last days were mostly not shown to fail without their repair.** Do that first for those that guard a secret, a removal or a loss of data.

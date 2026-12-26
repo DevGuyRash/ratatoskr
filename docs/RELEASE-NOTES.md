@@ -131,7 +131,7 @@ Do not rely on these.
 
 AI models wrote this program and its tests, and other models read the changes. No independent person has reviewed it.
 
-A state is merged into `main` only after the complete check passed on exactly that commit, on GitHub's Linux machines. If you read this on `main`, it did. Tests that are marked as ignored are left out of it.
+Before a commit reaches `main`, the complete check must pass on that commit. The [full GitHub workflow](../xtask/README.md#github-actions) runs the test suite on Linux (the KVM part needs a separate machine) and uses Clippy to check compilation and deny warnings across the workspace on macOS and Windows, including native test code. It does not run the tests on those two systems. Tests that are marked as ignored are left out of it.
 
 Of the features that came in last, each was read by a fresh Claude model that had not written it. A GPT model also read links, the comparison code, consent, spaces across servers (switched off), the telephone, delegates and the clearing up after broken calls. The faults they found were repaired, or are named in the register.
 
