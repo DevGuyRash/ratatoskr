@@ -727,13 +727,39 @@ impl Member {
         custody: KeyCustody,
         org_managed: bool,
     ) -> Member {
+        let mut member =
+            Self::enroll_unpublished(pki, seed, kind, custody, org_managed, None).await;
+        let endpoint = &member.endpoint;
+        let certificate = endpoint.identity().await.unwrap().certificate.statement;
+        member.facts.kt.push(pki.kt(certificate));
+        endpoint
+            .record_principal(member.facts.clone())
+            .await
+            .unwrap();
+        pki.install_posture(endpoint).await;
+        endpoint.apply_feeds(feeds).await.unwrap();
+        member
+    }
+
+    /// Stop before publishing the first device, so a test with a running log can pin it
+    /// at creation and obtain the first proof from that log.
+    pub async fn enroll_unpublished(
+        pki: &Pki,
+        seed: u64,
+        kind: PrincipalKind,
+        custody: KeyCustody,
+        org_managed: bool,
+        kt: Option<rtk_sdk::KtTrust>,
+    ) -> Member {
         let dir = tempfile::tempdir().unwrap();
         let keystore = Arc::new(MemoryKeyStore::new());
         let db = dir.path().join("endpoint.db");
         let store = EndpointStore::open(&db).unwrap();
-        let endpoint = Endpoint::create(store, pki.config(keystore.clone(), seed))
-            .await
-            .unwrap();
+        let mut config = pki.config(keystore.clone(), seed);
+        if let Some(kt) = kt {
+            config.trust.kt = kt;
+        }
+        let endpoint = Endpoint::create(store, config).await.unwrap();
         let now = pki.now();
         let mut rng = SeededRng::from_u64(seed ^ 0xA5A5);
         let (mut ticket, token) = EnrollmentTicket::issue_default(
@@ -791,30 +817,14 @@ impl Member {
         .unwrap();
         endpoint
             .install_identity(Identity {
-                certificate: certificate.clone(),
+                certificate,
                 certificate_signer,
-                credential: credential.clone(),
+                credential,
                 authority: pki.authority_cert.clone(),
             })
             .await
             .unwrap();
-        let facts = PrincipalFacts {
-            credential,
-            authority: pki.authority_cert.clone(),
-            chain: vec![ChainEntry {
-                certificate,
-                signer: certificate_signer,
-            }],
-            recovery_key: None,
-            recovery_binding: None,
-            recovery_changes: Vec::new(),
-            kt: vec![pki.kt(endpoint.identity().await.unwrap().certificate.statement)],
-            removals: Vec::new(),
-            rotations: Vec::new(),
-        };
-        endpoint.record_principal(facts.clone()).await.unwrap();
-        pki.install_posture(&endpoint).await;
-        endpoint.apply_feeds(feeds).await.unwrap();
+        let facts = endpoint.identity_facts(principal).await.unwrap();
         let device = endpoint.device();
         Member {
             endpoint,

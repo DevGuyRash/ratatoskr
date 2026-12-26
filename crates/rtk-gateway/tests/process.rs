@@ -4,6 +4,8 @@ mod common;
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod sdk;
 use common::*;
+#[path = "support/broker_enrollment.rs"]
+mod broker_enrollment;
 #[path = "support/link_fixture.rs"]
 mod link_fixture;
 #[cfg(feature = "acme")]
@@ -14,8 +16,7 @@ use rtk_gateway::{
     DelegateRegistration,
     launch::{DelegateFile, GatewayConfig},
 };
-use rtk_proto::{DerivativeValue, Payload, PrincipalKind, TextPayload};
-use rtk_sdk::provision::{Connection, RemoteBrokerProvision};
+use rtk_proto::{DerivativeValue, Payload, TextPayload};
 use rtk_sdk::services::http_signatures;
 use rtk_sdk::{BrokerClient, Compose, SpaceKind};
 use rtk_types::{DurationMs, KeyCustody};
@@ -296,6 +297,7 @@ async fn scenario(mut env: Env) {
     pki.broker = SigningKey::generate(&mut SeededRng::from_seed(seed), KeyClass::Broker);
     let broker = env
         .start(Start {
+            member_operated_log: true,
             trust: Some(vec![rtk_broker::TrustAnchor {
                 org: pki.org,
                 root: pki.root.verifying_key(),
@@ -309,29 +311,11 @@ async fn scenario(mut env: Env) {
         })
         .await;
     let operator: rtk_types::OperatingParty = "gateway test operator".parse().unwrap();
-    let member = sdk::Member::enroll_with_custody(
-        &pki,
-        815,
-        PrincipalKind::Human,
-        pki.feeds(1),
-        KeyCustody::OperatedBy(operator.clone()),
-    )
-    .await;
-    let identity = member.endpoint.identity().await.unwrap();
-    broker
-        .running
-        .kt_append(
-            rtk_kt::LookupIdentifier::Principal(member.principal),
-            rtk_kt::KtEntry {
-                principal: member.principal,
-                devices: vec![identity.certificate.statement.clone()],
-                custodian_keys: Vec::new(),
-                credentials: vec![identity.credential.statement.clone()],
-                controller_set: identity.credential.statement.controller_set.clone(),
-                attributes: Vec::new(),
-            },
-        )
-        .await;
+    let connection = broker_enrollment::connection(&env, &broker, &pki);
+    let enroll = async |seed, custody| {
+        broker_enrollment::enroll(&broker, &pki, &connection, seed, custody).await
+    };
+    let member = enroll(815, KeyCustody::OperatedBy(operator.clone())).await;
     let mut template = pki.template(rtk_policy::SpaceTemplate::Team);
     // Delegate-owned fetch services below have unknown placement. This ordinary private
     // sealed group explicitly permits host exports; it does not claim host confidentiality.
@@ -376,28 +360,13 @@ async fn scenario(mut env: Env) {
         .unwrap();
     client.wait_accepted(export, WAIT).await.unwrap();
     let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
-    let sender = sdk::Member::enroll(&pki, 816, PrincipalKind::Human).await;
-    let second = sdk::Member::enroll(&pki, 817, PrincipalKind::Human).await;
-    let third = sdk::Member::enroll(&pki, 818, PrincipalKind::Human).await;
+    let sender = enroll(816, KeyCustody::PrincipalHeld).await;
+    let second = enroll(817, KeyCustody::PrincipalHeld).await;
+    let third = enroll(818, KeyCustody::PrincipalHeld).await;
     sdk::introduce(&sender, &third).await;
     sdk::introduce(&second, &third).await;
     sdk::introduce(&sender, &second).await;
     let enroll_author = async |author: &sdk::Member| {
-        let identity = author.endpoint.identity().await.unwrap();
-        broker
-            .running
-            .kt_append(
-                rtk_kt::LookupIdentifier::Principal(author.principal),
-                rtk_kt::KtEntry {
-                    principal: author.principal,
-                    devices: vec![identity.certificate.statement.clone()],
-                    custodian_keys: Vec::new(),
-                    credentials: vec![identity.credential.statement.clone()],
-                    controller_set: identity.credential.statement.controller_set.clone(),
-                    attributes: Vec::new(),
-                },
-            )
-            .await;
         sdk::introduce(&member, author).await;
         let connection = BrokerClient::start_gateway(author.endpoint.clone(), connector());
         connection.connected(WAIT).await.unwrap();
@@ -752,25 +721,6 @@ async fn scenario(mut env: Env) {
     )
     .unwrap();
     let path = |name: &str| state.path().join(name);
-    let connection = Connection {
-        broker: RemoteBrokerProvision {
-            endpoint: format!("wss://{}/v1/ws", broker.addr),
-            ca: env.ca.cert_der().to_vec(),
-            broker: pki.broker.verifying_key(),
-            anchor: rtk_broker::TrustAnchor {
-                org: pki.org,
-                root: pki.root.verifying_key(),
-                authorities: vec![pki.authority_cert.clone()],
-                namespace: None,
-                probationary: false,
-                generation: 0,
-                signers: Some(pki.signers()),
-            },
-            addresses: vec![broker.addr.ip()],
-        },
-        kt: pki.trust().kt,
-        witness_routes: Default::default(),
-    };
     std::fs::write(path("connection.toml"), connection.to_toml().unwrap()).unwrap();
     let cert = env.ca.issue_localhost();
     std::fs::write(path("server.crt"), cert.cert_pem()).unwrap();
