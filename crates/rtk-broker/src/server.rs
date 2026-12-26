@@ -2050,8 +2050,12 @@ where
     };
     drop(probes);
     let result = ws_serve(&server, &mut ws, &session, &mut probe_rx).await;
+    let reason = session.closer.reason();
+    // An actor may still own the session after its request lane has gone away.
+    session.closer.close(Outcome::Failed);
     server.sessions.end(&shared, &session);
-    if let Some(reason) = session.closer.reason()
+    tracing::trace!(name: "broker.wss_ended", "WSS session deregistered");
+    if let Some(reason) = reason
         && let Some(frame) = close_frame(reason)
     {
         let _ = ws_send(&mut ws, &frame, write_timeout).await;
