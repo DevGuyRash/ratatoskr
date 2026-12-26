@@ -2360,6 +2360,7 @@ pub(crate) async fn enroll_link(
             let ticket = ticket
                 .decode()
                 .map_err(|_| Error::malformed("enrollment ticket"))?;
+            let reissue = endpoint.reissued_by(ticket.id).await.map_err(domain)?;
             match endpoint
                 .cancel_enrollment_ticket(ticket.id)
                 .await
@@ -2368,7 +2369,12 @@ pub(crate) async fn enroll_link(
                 None => completed(
                     operation,
                     EnrollmentResult {
-                        note: Some("Nobody can enroll with this invitation any more.".into()),
+                        note: Some(match reissue {
+                            Some((previous, _)) => format!(
+                                "Nobody can enroll with this invitation any more. To finish the re-issue of {previous}, repeat the request with the same kind and a new recipient key. The original objection window and any veto still count."
+                            ),
+                            None => "Nobody can enroll with this invitation any more.".into(),
+                        }),
                         ..result(runtime)
                     },
                 ),
