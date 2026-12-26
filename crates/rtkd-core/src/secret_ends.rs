@@ -155,6 +155,18 @@ fn closing(handle: SecretHandleId, burned: bool) -> GateCall {
     }
 }
 
+/// Release a staged import without affecting the active generation under the same handle.
+pub(crate) async fn finish_import(custodian: &CustodianPeer, record: &Record) -> Result<()> {
+    tell(
+        custodian,
+        GateCall::FinishImport {
+            handle: record.policy.handle,
+            generation: record.policy.generation,
+        },
+    )
+    .await
+}
+
 /// Tell the custodian of an end; one that holds nothing of it has nothing to do.
 pub(crate) async fn tell(custodian: &CustodianPeer, call: GateCall) -> Result<()> {
     match custodian.gate(call).await? {

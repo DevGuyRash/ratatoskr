@@ -364,6 +364,10 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
             .burn(handle)
             .await
             .map_or_else(refused, |()| GateAnswer::Done),
+        GateCall::FinishImport { handle, generation } => custodian
+            .finish_import(handle, generation)
+            .await
+            .map_or_else(refused, |()| GateAnswer::Done),
         GateCall::Retire { handle, generation } => custodian
             .retire(handle, generation)
             .await

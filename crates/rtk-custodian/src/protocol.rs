@@ -677,6 +677,13 @@ pub enum GateCall {
         /// The generation that is over.
         generation: Generation,
     },
+    /// Discard staging for exactly one installed or abandoned import. Never retire a held value.
+    FinishImport {
+        /// The secret.
+        handle: SecretHandleId,
+        /// Only this version of the staged import.
+        generation: Generation,
+    },
     /// `rtk explain secret`.
     Explain {
         /// The secret.
@@ -718,6 +725,7 @@ impl GateCall {
                 | Self::Revoke { .. }
                 | Self::Burn { .. }
                 | Self::Retire { .. }
+                | Self::FinishImport { .. }
                 | Self::DestroyCell { .. }
         )
     }

@@ -1799,6 +1799,81 @@ async fn a_generated_key_signs_in_custody_and_exports_only_its_public_part_postg
     generated_key(common::Backend::Postgres).await;
 }
 
+#[cfg(target_os = "linux")]
+async fn use_import(fixture: &secret::Fixture, handle: rtk_types::SecretHandleId) {
+    let origin = fixture.api.origin();
+    let mount = format!("CREDENTIAL={handle}@{origin}");
+    let (status, response) = fixture.daemon.cli(&[
+        "run", "--secret", &mount, "--", "/usr/bin/sh", "-c",
+        r#"curl --fail --silent -H "Authorization: Bearer $CREDENTIAL" "$1/resource" >/dev/null"#,
+        "tool", &origin,
+    ], None).await;
+    assert!(status.success());
+    assert_eq!(response["reply"]["result"]["exit"], 0);
+    assert_eq!(fixture.api.authorized(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lapsed_local_upload_does_not_block_the_next_rotation() {
+    use rtk_env::{Clock, SystemClock};
+    let replacement = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &replacement).await;
+    let (handle, proposal) = fixture
+        .import(&Canary::generate(&mut rand_core::OsRng))
+        .await;
+    completed(
+        fixture
+            .daemon
+            .call::<ops::Confirm>(&fixture.confirm(&proposal).await)
+            .await,
+    );
+
+    for lapse in [true, false] {
+        let abandoned = Canary::generate(&mut rand_core::OsRng);
+        let value = if lapse {
+            abandoned.value()
+        } else {
+            replacement.value()
+        };
+        let metadata = fixture.metadata(value.len(), |metadata| {
+            if lapse {
+                metadata["policy"]["expiry"] = serde_json::json!(
+                    SystemClock
+                        .now()
+                        .saturating_add(rtk_types::DurationMs::from_secs(8))
+                );
+            }
+        });
+        let request = serde_json::json!({"metadata":metadata, "rotates":handle});
+        let (_, answer) = fixture
+            .daemon
+            .cli(
+                &["secret", "put", "--metadata", &request.to_string()],
+                Some(value),
+            )
+            .await;
+        assert_eq!(answer["reply"]["outcome"], "imported, pending-activation");
+        let (same, proposal) = fixture.proposal(&answer).await;
+        assert_eq!(same, handle);
+        if lapse {
+            let wait = proposal.expiry.saturating_since(SystemClock.now());
+            tokio::time::sleep(std::time::Duration::from_millis(wait.as_millis() + 1)).await;
+            fixture.restart(None).await;
+        } else {
+            let committed = completed(
+                fixture
+                    .daemon
+                    .call::<ops::Confirm>(&fixture.confirm(&proposal).await)
+                    .await,
+            );
+            assert_eq!(committed.generation, rtk_types::Generation(3));
+        }
+    }
+    use_import(&fixture, handle).await;
+    fixture.stop().await;
+}
+
 /// §7.11 "rotate": a new value under the same handle ID, with the next policy generation;
 /// custodians use the newest generation they hold. While the rotation waits for its activation
 /// the active generation keeps signing; once activated, the same handle signs with the new key,

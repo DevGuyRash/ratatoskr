@@ -552,7 +552,8 @@ async fn prepare_put(
             // One rotation at a time: a pending one is activated, or lapses with its proposal,
             // before another is prepared; it is never silently replaced. One whose exchange is over
             // was activated, and its code is spent.
-            if let Some(pending) = pending
+            if let Some(pending) = &pending
+                && pending.policy.generation > current.policy.generation
                 && pending.exchanging.is_none()
                 && pending.proposal.expiry > endpoint.endpoint().now()
             {
@@ -563,6 +564,16 @@ async fn prepare_put(
                     Some("a rotation of this secret awaits its activation"),
                 );
             }
+            // Both files are durable before any upload. An abandoned proposal may already
+            // have registered its version, even when the upload reply was lost.
+            let mut last = current.policy.generation;
+            if let Some(pending) = pending {
+                last = last.max(pending.policy.generation);
+                crate::secret_ends::finish_import(peer(&context)?, &pending).await?;
+            }
+            let next = last.0.checked_add(1).ok_or_else(|| {
+                Error::refused(Outcome::PolicyDenied, "secret generation exhausted")
+            })?;
             (
                 Slot {
                     nonce: current
@@ -571,7 +582,7 @@ async fn prepare_put(
                         .map(|authority| authority.statement.nonce)
                         .ok_or_else(|| Error::malformed("secret policy authority"))?,
                     handle,
-                    generation: Generation(current.policy.generation.0.saturating_add(1)),
+                    generation: Generation(next),
                     // Generated and issuer-minted values are independent (R-IND′).
                     lineage: match created {
                         None => current.policy.lineage,

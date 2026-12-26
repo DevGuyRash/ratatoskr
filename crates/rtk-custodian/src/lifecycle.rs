@@ -103,6 +103,24 @@ impl Custodian {
         self.lifecycle(handle, LedgerEvent::Burn).await
     }
 
+    /// The creator installed or abandoned this import. Its registration and spending stay.
+    pub async fn finish_import(
+        &self,
+        handle: SecretHandleId,
+        generation: Generation,
+    ) -> Result<()> {
+        self.transact(|txn, _| {
+            if txn
+                .pending(&handle)
+                .is_some_and(|pending| pending.bundle.policy.generation == generation)
+            {
+                txn.remove_pending(handle);
+            }
+            Ok(())
+        })
+        .await
+    }
+
     /// Retire: delete the envelope of `generation`, or of an older one, whose value is over for
     /// this holder alone (its creator rotated without it, or a stay in the space ended). Unlike a
     /// burn this leaves the handle open to a later generation. Another generation, or none held,
