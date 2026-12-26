@@ -162,6 +162,8 @@ impl Party {
             .verifying_key()
             .to_bytes();
         RelayCall {
+            after: rtk_types::Seq(1),
+            evidence: None,
             request: RelayRequest {
                 handle: policy.handle,
                 to: RelayTarget::Principal(to.principal),
@@ -250,6 +252,7 @@ fn child_of(parent: &UsePolicy, to: &Party, uses: u64) -> UsePolicy {
 fn authority(creator: &Creator, policy: &UsePolicy) -> Signed<SecretAuthority> {
     Signed::sign(
         SecretAuthority {
+            onward: None,
             creator: creator.principal,
             device: DeviceId::from_bytes([0xCD; 16]),
             nonce: [7; 32],
@@ -275,9 +278,25 @@ async fn seal(creator: &Creator, policy: &UsePolicy, recipients: &[&Party]) -> S
         home.env.now(),
     );
     request.recipients = recipients.iter().map(|party| party.target()).collect();
+    let phone = device_key();
+    let mut confirmed = creator
+        .confirm_with_grants(&phone, policy, &[], home.env.now())
+        .statement;
+    confirmed.class = rtk_proto::CeremonyClass::SecretActivation;
+    let approval = rtk_custodian::ingest::CreationApproval {
+        confirmation: Signed::sign(confirmed, &phone).unwrap(),
+        device_key: phone.verifying_key(),
+        grants: vec![],
+        delivery: Default::default(),
+    };
     match home
         .custodian
-        .generate(&creator.context(), request, GenerateSpec::Ed25519SigningKey)
+        .generate_confirmed(
+            &creator.context(),
+            request,
+            GenerateSpec::Ed25519SigningKey,
+            Some(&approval),
+        )
         .await
     {
         // The creator's daemon adds its statement before the message goes out.
@@ -558,6 +577,12 @@ async fn relays_move_uses_along_a_chain_and_stop_at_its_depth() {
             .event,
         LedgerEvent::Relay { transferred: 4, .. }
     ));
+    assert_eq!(
+        ledger.statement.readers,
+        [creator.principal, b.principal, c.principal].into()
+    );
+    assert_eq!(ledger.statement.destination, c.principal.to_string());
+    assert_eq!(ledger.statement.scope.unwrap().principal, b.principal);
     // Without the relayer's published statement key the chain proves nothing.
     assert!(
         c.custodian

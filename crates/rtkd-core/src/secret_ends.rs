@@ -269,10 +269,11 @@ pub(crate) async fn end_all_in(
 
 /// Whether any device but this one receives `record`'s secret.
 pub(crate) fn elsewhere(endpoint: &EndpointRuntime, record: &Record) -> bool {
-    record
-        .recipients
-        .iter()
-        .any(|recipient| recipient.device != endpoint.device())
+    record.policy.relay.is_some()
+        || record
+            .recipients
+            .iter()
+            .any(|recipient| recipient.device != endpoint.device())
 }
 
 /// Refuse to give `record`'s secret, or its next generation, once it ended, and where this device
@@ -669,13 +670,15 @@ async fn drop_envelopes(context: &DispatchContext, handle: SecretHandleId) -> Re
     let _write = secret_state::lock(handle).await;
     let rotation = secret_state::remove_rotation(state, handle);
     let now = context.endpoint()?.endpoint().now();
-    let received = secret_state::load_received(state, handle).and_then(|record| {
+    let received = async {
+        let record = secret_state::load_received(state, handle)?;
         let Some(mut record) = record else {
             return Ok(false);
         };
-        drop_received(context, &mut record)?;
-        Ok(record.policy.expires <= now)
-    });
+        drop_received(context, &mut record).await?;
+        Ok::<_, Error>(record.policy.expires <= now)
+    }
+    .await;
     let created = match secret_state::load(state, handle) {
         Ok(mut record) => drop_created(context, &mut record)
             .await
@@ -691,22 +694,36 @@ async fn drop_envelopes(context: &DispatchContext, handle: SecretHandleId) -> Re
 /// Delete all sealed copies of this generation before attempting any outstanding post.
 /// The signed obligation survives even a crash between erasure and durable enqueue.
 async fn drop_created(context: &DispatchContext, record: &mut Record) -> Result<()> {
-    if record.payload.is_some() || record.revealed.is_some() {
+    if record.payload.is_some() || record.disclosure.revealed.is_some() {
         record.payload = None;
-        record.revealed = None;
+        record.disclosure.revealed = None;
         secret_state::save(&context.state_dir, record)?;
     }
-    if let Some(ledger) = &record.pending_ledger {
+    if let Some(ledger) = &record.disclosure.pending_ledger {
         crate::ops::secret::queue_ledger(context.endpoint()?.endpoint(), record.space, ledger)
             .await?;
-        record.pending_ledger = None;
+        record.disclosure.pending_ledger = None;
         secret_state::save(&context.state_dir, record)?;
     }
     Ok(())
 }
 
-fn drop_received(context: &DispatchContext, received: &mut secret_state::Received) -> Result<()> {
-    if received.payload.take().is_some() {
+async fn drop_received(
+    context: &DispatchContext,
+    received: &mut secret_state::Received,
+) -> Result<()> {
+    if received.payload.take().is_some() || received.disclosure.revealed.is_some() {
+        received.disclosure.revealed = None;
+        secret_state::save_received(&context.state_dir, received)?;
+    }
+    if let Some(ledger) = &received.disclosure.pending_ledger {
+        crate::ops::secret::queue_ledger(
+            context.endpoint()?.endpoint(),
+            received.gift.space,
+            ledger,
+        )
+        .await?;
+        received.disclosure.pending_ledger = None;
         secret_state::save_received(&context.state_dir, received)?;
     }
     Ok(())
@@ -736,7 +753,7 @@ async fn settle_received(
     match standing {
         SecretStanding::Unknown => Ok(()),
         SecretStanding::Ended(end) => {
-            let dropped = drop_received(context, &mut received);
+            let dropped = drop_received(context, &mut received).await;
             match end {
                 SecretEnd::Revoked { burned } => close(custodian, handle, burned, told).await,
                 _ => retire(custodian, handle, generation, told).await,
@@ -774,7 +791,7 @@ async fn settle_received(
                 GateAnswer::Accepted(_) => Ok(()),
                 // It lost what was spent of the secret with its store, and gives nothing back.
                 GateAnswer::Refused(Outcome::SecretBudgetExhausted) => {
-                    drop_received(context, &mut received)
+                    drop_received(context, &mut received).await
                 }
                 GateAnswer::Refused(outcome) => {
                     Err(Error::refused(outcome, "this device's custodian"))

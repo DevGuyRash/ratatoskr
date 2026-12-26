@@ -611,15 +611,16 @@ enum Command {
         confirmation: rtk_proto::Signed<rtk_proto::CeremonyConfirmation>,
         device_key: rtk_crypto::VerifyingKey,
         grants: Vec<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        evidence: Vec<rtk_custodian::KeyEvidence>,
+        evidence: rtk_custodian::ingest::Delivery,
     },
     Generate {
+        approval: Option<rtk_custodian::ingest::CreationApproval>,
         creator: rtk_custodian::protocol::CreatorContext,
         request: rtk_proto::IngestRequest,
         spec: rtk_custodian::protocol::GenerateSpec,
     },
     Exchange {
+        approval: Option<rtk_custodian::ingest::CreationApproval>,
         creator: rtk_custodian::protocol::CreatorContext,
         request: rtk_proto::IngestRequest,
         target: ExchangeTarget,
@@ -819,17 +820,6 @@ impl CustodianPeer {
             Self::Remote(remote) => !remote.vouched,
         }
     }
-    /// Refuse what this custodian will: to let a value out to a key this daemon names without
-    /// evidence, by a relay or by sealing a value it makes to somebody else's custodian. It decides;
-    /// this says so before anybody is asked.
-    pub(crate) fn releases_to_named_keys(&self) -> Result<()> {
-        if self.stands_apart() {
-            return Err(Error::absent(
-                "a custodian apart from this daemon seals only an imported value to another custodian, once you confirm it on your other device; it makes none for one and passes none on",
-            ));
-        }
-        Ok(())
-    }
     /// Refuse what this custodian will even with evidence ([`rtk_custodian::KeyEvidence`]): one
     /// apart from this daemon for which root pinned no organization and log checks no key.
     pub(crate) fn checks_named_keys(&self) -> Result<()> {
@@ -881,7 +871,7 @@ impl CustodianPeer {
         confirmation: rtk_proto::Signed<rtk_proto::CeremonyConfirmation>,
         device_key: rtk_crypto::VerifyingKey,
         grants: Vec<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>>,
-        evidence: Vec<rtk_custodian::KeyEvidence>,
+        evidence: rtk_custodian::ingest::Delivery,
     ) -> Result<rtk_custodian::protocol::IngestAnswer> {
         match decode(
             &self
@@ -907,6 +897,7 @@ impl CustodianPeer {
         &self,
         creator: rtk_custodian::protocol::CreatorContext,
         request: rtk_proto::IngestRequest,
+        approval: Option<rtk_custodian::ingest::CreationApproval>,
         target: ExchangeTarget,
         attempt: rtk_types::AttemptId,
         ext_key: rtk_proto::ExtKey,
@@ -914,6 +905,7 @@ impl CustodianPeer {
         match decode(
             &self
                 .command(encode(&Command::Exchange {
+                    approval,
                     creator,
                     request,
                     target,
@@ -1012,10 +1004,12 @@ impl CustodianPeer {
         creator: rtk_custodian::protocol::CreatorContext,
         request: rtk_proto::IngestRequest,
         spec: rtk_custodian::protocol::GenerateSpec,
+        approval: Option<rtk_custodian::ingest::CreationApproval>,
     ) -> Result<rtk_custodian::protocol::IngestAnswer> {
         match decode(
             &self
                 .command(encode(&Command::Generate {
+                    approval,
                     creator,
                     request,
                     spec,
@@ -1896,7 +1890,7 @@ impl Calls {
                 evidence,
             }) => Answer::Ingest(Box::new(
                 self.custodian
-                    .activate_named(
+                    .activate_delivery(
                         &creator,
                         handle,
                         &confirmation,
@@ -1927,13 +1921,17 @@ impl Calls {
                 Err(error) => Answer::Refused(error.outcome),
             },
             Ok(Command::Generate {
+                approval,
                 creator,
                 request,
                 spec,
             }) => Answer::Ingest(Box::new(
-                self.custodian.generate(&creator, request, spec).await,
+                self.custodian
+                    .generate_confirmed(&creator, request, spec, approval.as_ref())
+                    .await,
             )),
             Ok(Command::Exchange {
+                approval,
                 creator,
                 request,
                 target,
@@ -1955,7 +1953,7 @@ impl Calls {
                 );
                 Answer::Ingest(Box::new(
                     self.custodian
-                        .exchange(
+                        .exchange_confirmed(
                             &creator,
                             request,
                             rtk_custodian::protocol::ExchangeSpec {
@@ -1969,6 +1967,7 @@ impl Calls {
                                 ext_key,
                                 settlement_url: target.settlement_url,
                             },
+                            approval.as_ref(),
                         )
                         .await,
                 ))

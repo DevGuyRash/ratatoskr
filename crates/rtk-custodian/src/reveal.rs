@@ -1,10 +1,10 @@
 //! `reveal` (§7.11, §12.9, §17.5): the one case where the custodian lets a value out, and only
 //! after a ceremony on a separate device of the recipient (§20.1). The creator's policy must
-//! permit it (`controller` with the creator controller's signed reveal grant, or
+//! permit it (`controller` with the recipient controller's signed reveal grant, or
 //! `human-recipient` for a human); rtk-secrets decides. The value is HPKE-sealed to the
 //! ephemeral key the confirming device generated for this reveal, so the endpoint that relays it
 //! holds only ciphertext. A custodian that stands apart from that endpoint checks itself whose key
-//! the confirming device's is ([`crate::KeyEvidence`]) and then reveals to the creator alone, on the
+//! the confirming device's is ([`crate::KeyEvidence`]) and then reveals to the named recipient, on the
 //! device that person decides with. The reveal makes the secret S3 (rotate at source) and is recorded in
 //! the use ledger.
 use crate::custodian::Custodian;
@@ -82,8 +82,9 @@ impl Custodian {
                     .controllers
                     .contains(&rtk_proto::KeyMaterial::Ed25519(facts.key))
             };
-            if call.recipient != policy.creator
-                || !call.grants.iter().all(held)
+            if !policy.recipients.iter().any(|r| {
+                r.principal == call.recipient && r.custodian == self.inner.keys.named_in(&policy)
+            }) || !call.grants.iter().all(held)
                 || policy.reveal == rtk_secrets::policy::Reveal::HumanRecipient
                     && named.kind != Some(rtk_proto::PrincipalKind::Human)
             {
@@ -133,7 +134,8 @@ impl Custodian {
             .confirmation
             .verify(&call.device_key)
             .map_err(|_| Error::new(Outcome::CeremonyRequired, "reveal confirmation signature"))?;
-        if statement.decision != CeremonyDecision::Confirm
+        if statement.class != rtk_proto::CeremonyClass::SecretReveal
+            || statement.decision != CeremonyDecision::Confirm
             || statement.channel != CeremonyChannel::SeparateDevice
             || statement.device != call.device
             || statement.rendered

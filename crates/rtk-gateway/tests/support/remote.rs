@@ -49,9 +49,11 @@ impl Remote {
             gate_minted_lifetime: custodian::CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
             reviewed_adapters: [custodian::adapter::review_identity("github-actions")].into(),
         };
-        let creator = custodian::Custodian::open(config("creator.db"))
-            .await
-            .unwrap();
+        // The sender uses a local creator. Only the recipient is the remote SC-1 service.
+        let mut local = config("creator.db");
+        local.conformance.facts.claimed = CustodianClass::Sc3;
+        local.conformance.constructions = vec!["local".into()];
+        let creator = custodian::Custodian::open(local).await.unwrap();
         let peer = custodian::Custodian::open(config("custody.db"))
             .await
             .unwrap();

@@ -3884,11 +3884,11 @@ async fn relay_stays_in_the_secrets_space(backend: common::Backend) {
         matches!(
             response.reply,
             Reply::Reported {
-                outcome: rtk_types::Outcome::CapabilityAbsent,
+                outcome: rtk_types::Outcome::NotAdmitted,
                 ..
             }
         ),
-        "this version relays to nobody: {:?}",
+        "target outside the space: {:?}",
         response.reply
     );
     fixture.stop().await;

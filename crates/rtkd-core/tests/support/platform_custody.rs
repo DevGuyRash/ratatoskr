@@ -565,6 +565,13 @@ fn record(
     recipients: Vec<CustodianRecipient>,
     statement: Signed<rtk_proto::SecretAuthority>,
 ) {
+    #[derive(Default, serde::Serialize)]
+    struct Disclosure {
+        reveal: Option<Proposal>,
+        revealed: Option<SecretEnvelope>,
+        pending_ledger: Option<Signed<rtk_custodian::UseLedgerEntry>>,
+        revealed_at: Option<rtk_types::Seq>,
+    }
     #[derive(serde::Serialize)]
     struct Record<'a> {
         space: SpaceId,
@@ -575,10 +582,7 @@ fn record(
         payload: Option<SecretPayload>,
         activation: Option<Signed<CeremonyConfirmation>>,
         grants: Vec<GrantFacts>,
-        reveal: Option<Proposal>,
-        revealed: Option<SecretEnvelope>,
-        pending_ledger: Option<Signed<rtk_custodian::UseLedgerEntry>>,
-        revealed_at: Option<rtk_types::Seq>,
+        disclosure: Disclosure,
         // A record is read only as it is written: with every field the first release had, the empty
         // ones too, and without an empty one that is newer.
         signers: Vec<()>,
@@ -633,10 +637,7 @@ fn record(
         payload: Some(payload),
         activation: Some(confirmation),
         grants,
-        reveal: None,
-        revealed: None,
-        pending_ledger: None,
-        revealed_at: None,
+        disclosure: Disclosure::default(),
         signers: Vec::new(),
         recipients,
         authority: Some(statement),

@@ -7,8 +7,9 @@
 //! verifies every signature those keys made and opens the envelope; no value reaches this
 //! process. The recipient's own token issuer is made here and pinned with the acceptance.
 //!
-//! Only the creator's own message brings a secret in, while nothing is handed onward
-//! ([`crate::secret_sharing`]). Whether it still stands is [`rtk_sdk::SecretStanding`]'s to say, here and at every use; how its end reaches the
+//! A delivery keeps the creator's message as its root. The relayer's
+//! signed transfer accounts for the child slice. [`rtk_sdk::SecretStanding`]
+//! decides whether it still stands here and at every use. How its end reaches the
 //! custodian is in [`crate::secret_ends`]. The same round keeps this device's word on what it gave
 //! itself ([`rtk_sdk::Endpoint::vouch_for_secrets`]).
 use crate::custody::CustodianPeer;
@@ -208,7 +209,14 @@ async fn receive(
                     return Ok(());
                 }
                 tracing::warn!(target: "rtk_service", %error, "a received secret was refused");
-                // An acceptance that was cut off may have left it in custody.
+                // A refused copy must never retire a handle already in use.
+                // Only clean up the exact interrupted handover.
+                if !secret_state::load_received(&context.state_dir, given.gift.handle)?
+                    .is_some_and(|r| !r.accepted && r.message == message)
+                {
+                    sdk.secret_handed_over(message).await.map_err(domain)?;
+                    continue;
+                }
                 let (handle, generation) = (given.gift.handle, given.gift.generation);
                 if let Err(error) =
                     crate::secret_ends::tell(custodian, GateCall::Retire { handle, generation })
@@ -236,6 +244,7 @@ async fn accept(
     given: SecretGift,
     message: MessageRef,
 ) -> Result<SecretHandleId> {
+    super::ops::secret::require_native(endpoint)?;
     let sdk = endpoint.endpoint();
     endpoint
         .sequencer()
@@ -251,6 +260,7 @@ async fn accept(
         payload,
         mut facts,
         grants,
+        sources,
     } = rtk_sdk::secret_driver::verify(sdk, identity, given, message, source.as_ref())
         .await
         .map_err(domain)?;
@@ -278,6 +288,8 @@ async fn accept(
     };
     facts.recipient_root = root;
     let mut received = Received {
+        sources,
+        disclosure: Default::default(),
         gift,
         message,
         accepted: false,

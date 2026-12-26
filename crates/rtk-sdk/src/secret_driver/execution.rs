@@ -335,7 +335,7 @@ impl<G: Gate + Send> Use<'_, G> {
         };
         let revoked = self
             .endpoint
-            .revoked_among(vec![(gift.creator, Some(gift.device))], Some(self.source))
+            .revoked_among(self.delivery.sources.clone(), Some(self.source))
             .await?;
         let state = self.endpoint.secret_use_state(gift).await?;
         let token = bound::received_token(

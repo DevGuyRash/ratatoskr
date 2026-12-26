@@ -4,12 +4,10 @@
 //! conformance statement and HPKE identity against the identity it was configured with before
 //! sending any call.
 //!
-//! SC-1 needs a different machine (§7.11). Both sides compare marks of the machines they run on at
-//! every exchange, made under a name the client draws at random, so that they tell nobody which
-//! machine it is. The custodian refuses a call that needs its class ([`GateCall::needs_class`])
-//! unless the marks prove two machines and the client has read this statement's digest in its
-//! principal's KT entry (§25 F2). It decides that for each call by itself, so that no other call
-//! changes the answer.
+//! Both peers compare machine marks for each exchange. Distinct marks alone do not establish
+//! independent custody. The shipped service checks a signed physical control declaration before
+//! claiming SC-1 and the client checks its pinned declaration against the live installation.
+//! Each class-dependent call also needs the exact statement published in KT (§25 F2).
 use crate::protocol::{CustodianIdentity, GateAnswer, GateCall, MAX_CALL_BYTES};
 use crate::{Custodian, Error, NetworkConfig, Result};
 use rtk_env::Clock;

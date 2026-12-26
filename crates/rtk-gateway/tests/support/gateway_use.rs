@@ -271,6 +271,25 @@ async fn give(
     .unwrap()
     .token()
     .to_bytes();
+    let deciding = SigningKey::generate(&mut OsRng, KeyClass::Device);
+    let approval = custodian::ingest::CreationApproval {
+        confirmation: rtk_proto::Signed::sign(
+            rtk_proto::CeremonyConfirmation {
+                proposal: rtk_types::ProposalId::from_bytes([id; 16]),
+                class: rtk_proto::CeremonyClass::SecretActivation,
+                decision: rtk_proto::CeremonyDecision::Confirm,
+                rendered: custodian::ingest::activation_grant_digest(&policy, &[]),
+                channel: rtk_proto::CeremonyChannel::SeparateDevice,
+                device: rtk_types::DeviceId::from_bytes([id; 16]),
+                confirmed_at: now,
+            },
+            &deciding,
+        )
+        .unwrap(),
+        device_key: deciding.verifying_key(),
+        grants: vec![],
+        delivery: Default::default(),
+    };
     let request = IngestRequest {
         space,
         display_name: "CI runner".into(),
@@ -297,7 +316,12 @@ async fn give(
     };
     let IngestAnswer::Sealed { mut payload, .. } = remote
         .creator
-        .generate(&context, request, GenerateSpec::Token { bytes: 32 })
+        .generate_confirmed(
+            &context,
+            request,
+            GenerateSpec::Token { bytes: 32 },
+            Some(&approval),
+        )
         .await
     else {
         panic!("member could not seal gift")

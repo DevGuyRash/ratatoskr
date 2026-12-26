@@ -335,9 +335,7 @@ pub struct DeviceActivation {
 
 /// Effective authority and other domain decisions the gate supplies with each use. For a use the
 /// gate can only lose availability by lying here: policy, budgets, ledgers and passports are the
-/// custodian's own checks (§7.11 zero-trust table, "breached gate"). A relay is different: whom
-/// the value is sealed to is the gate's word too ([`RelayCall`]), so a custodian that must hold
-/// against its gate makes none.
+/// custodian's own checks (§7.11 zero-trust table, "breached gate"). For a relay the recipient also supplies independent evidence.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GateFacts {
     /// §14.3: the durable rtk-delivery reservation for this provider call. The gate owns its
@@ -454,6 +452,9 @@ impl UseAnswer {
 /// gate relays nothing (`capability-absent`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayCall {
+    pub after: rtk_types::Seq,
+    /// The target device, KT entry and signed acceptance for a separate custodian.
+    pub evidence: Option<Box<crate::KeyEvidence>>,
     /// The relay request (`narrowing` is the RCE [`RelayNarrowing`]).
     pub request: RelayRequest,
     /// The relaying principal.

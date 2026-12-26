@@ -8,7 +8,9 @@
 //! 2. On the agent's machine, [`request`] makes the daemon's client key.
 //! 3. On the custodian's machine, [`admit`] admits that key and answers with the custodian's
 //!    address and keys. A custodian serves one daemon.
-//! 4. On the agent's machine, [`connect`] configures the daemon with them.
+//! 4. The infrastructure authority uses [`endorse`] after checking physical control.
+//! 5. The custodian operator uses [`place`] and [`trust`] to install the declaration and pins.
+//! 6. On the agent's machine, [`connect`] configures the daemon from the approved answer.
 //!
 //! [`serve`] then answers the use API and nothing else: a value reaches this custodian only
 //! sealed to its key, as an import from another device (§7.11). The class it states is SC-1. It

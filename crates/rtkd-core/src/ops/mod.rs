@@ -423,7 +423,7 @@ async fn dispatch_scoped(
             };
             if let Some(proposal) = proposal {
                 if let Some(record) = secret::find_proposal(&scoped.state_dir, proposal)? {
-                    if record.creator.principal != scoped.endpoint()?.principal() {
+                    if record.principal != scoped.endpoint()?.principal() {
                         return Err(Error::refused(
                             Outcome::NotVisible,
                             "secret activation principal",

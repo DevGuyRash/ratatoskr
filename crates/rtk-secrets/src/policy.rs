@@ -895,6 +895,8 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 /// signs this only after persisting `UseState::relay` and the lineage slice transfer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayCertificate {
+    /// The relaying principal's view of the creating space when it transferred the slice.
+    pub after: rtk_types::Seq,
     pub source: CustodianId,
     pub parent_digest: [u8; 32],
     pub child: UsePolicy,

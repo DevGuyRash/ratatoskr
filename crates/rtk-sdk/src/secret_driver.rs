@@ -13,6 +13,7 @@ fn domain(error: impl HasOutcome) -> SdkError {
 /// Authenticated policy and sealed envelope. Only the custodian can open the value.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Delivery {
+    pub sources: Vec<(PrincipalId, Option<rtk_types::DeviceId>)>,
     pub gift: SecretGift,
     pub policy: rtk_secrets::policy::UsePolicy,
     pub payload: rtk_proto::SecretPayload,
@@ -38,7 +39,9 @@ pub async fn verify(
             break;
         }
     }
-    let payload = found?.into_payload();
+    let verified = found?;
+    let sender = verified.sender();
+    let payload = verified.into_payload();
     let bundle = PolicyBundle::decode(&payload.policy).map_err(domain)?;
     let policy = bundle.policy.clone();
 
@@ -52,8 +55,8 @@ pub async fn verify(
     if gift.handle != policy.handle
         || gift.creator != policy.creator
         || gift.generation != policy.generation
-        || bundle.root.is_some()
-        || !bundle.relays.is_empty()
+        || bundle.root.is_some() == bundle.relays.is_empty()
+        || (!bundle.relays.is_empty() && (stated.onward.is_none() || message.space != gift.space))
         || gift
             != (SecretGift {
                 expires: policy.expires,
@@ -80,6 +83,18 @@ pub async fn verify(
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
     sdk.check_secret_authority(authority, source).await?;
+    if bundle.relays.is_empty()
+        && !sdk.original_secret_message(message).await?
+        && (!stated
+            .onward
+            .as_ref()
+            .is_some_and(|ids| ids.contains(&sdk.device()))
+            || !policy.relayable_to(&rtk_proto::RelayTarget::Principal(
+                sdk.identity().await?.certificate.statement.principal,
+            )))
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
     let uses = policy
         .uses
         .iter()
@@ -88,6 +103,44 @@ pub async fn verify(
     sdk.secret_consented(message, uses).await?;
     // Fellow recipients sign the reservations of a sequenced budget.
     let mut relay_signers = Vec::new();
+    let mut sources = vec![(gift.creator, Some(gift.device))];
+    if let Some(root) = &bundle.root {
+        let mut parent = root;
+        let mut after = gift.after;
+        for transfer in &bundle.relays {
+            let cert = &transfer.statement;
+            let invalid = || SdkError::Outcome(Outcome::SignatureInvalid);
+            let from = parent
+                .recipients
+                .iter()
+                .find(|r| r.custodian == cert.source)
+                .ok_or_else(invalid)?;
+            let device = from.device.ok_or_else(invalid)?;
+            if cert.after < after
+                || cert.after >= message.seq
+                || !sdk
+                    .secret_relayer_stayed(gift.space, device, cert.after)
+                    .await?
+            {
+                return Err(invalid());
+            }
+            let key = rtk_crypto::X25519Public::from_bytes(from.custodian.0);
+            let signer = sdk
+                .custodian_statement_key(from.principal, key, source)
+                .await?;
+            transfer.verify(&signer).map_err(|_| invalid())?;
+            relay_signers.push((key, signer));
+            sources.push((from.principal, Some(device)));
+            parent = &cert.child;
+            after = cert.after;
+        }
+        if parent != &policy || sources.last().and_then(|p| p.1) != Some(sender) {
+            return Err(SdkError::Outcome(Outcome::SignatureInvalid));
+        }
+        if !sdk.revoked_among(sources.clone(), source).await?.is_empty() {
+            return Err(SdkError::Outcome(Outcome::PolicyDenied));
+        }
+    }
     if policy.budget.mode == rtk_secrets::budget::BudgetMode::Sequenced {
         for named in &policy.recipients {
             let named_key = rtk_crypto::X25519Public::from_bytes(named.custodian.0);
@@ -113,6 +166,7 @@ pub async fn verify(
         held_before: false,
     };
     Ok(Delivery {
+        sources,
         gift,
         policy,
         payload,

@@ -55,6 +55,8 @@ async fn space_with(
 
 fn secret(creator: &Member, id: u8, generation: u64, class: MraClass) -> OfferedSecret {
     OfferedSecret {
+        authority: None,
+        custodians: Default::default(),
         creator: creator.principal,
         nonce: [id; 32],
         handle: rtk_proto::secret_handle_id(creator.principal, &[id; 32]).unwrap(),
@@ -343,6 +345,20 @@ async fn a_recipients_custodian_comes_from_its_fresh_key_transparency_entry() {
     })
     .await;
     assert_eq!(statement(key).await, Ok(agent.endpoint.device_key()));
+    let mut offer = secret(&creator, 11, 1, MraClass::Mra1);
+    offer.custodians.insert(agent.device, key);
+    let consent = ask(&creators, space, &agent, offer, WAIT)
+        .await
+        .unwrap()
+        .acceptance
+        .unwrap();
+    assert_eq!(
+        consent
+            .verify(&agent.endpoint.device_key())
+            .unwrap()
+            .custodian_key,
+        Some(key)
+    );
     let mut changed = entry.clone();
     let predecessor = rtk_crypto::X25519Public::from_bytes([7; 32]);
     for attribute in &mut changed.attributes {
