@@ -27,17 +27,6 @@ pub type ApplyFuture<'a> = Pin<Box<dyn Future<Output = StoreResult<()>> + Send +
 
 /// Cancelling an in-flight operation invalidates this transaction.
 pub trait ApplyTxn: Send {
-    /// Transfer the locked space at its agreed tip (§18.4, §19). Commit the pending
-    /// appointment in this same transaction. A competing write changes the tip and
-    /// invalidates the decision. A competing acquisition changes the expected lease.
-    fn transfer_space(
-        &mut self,
-        _previous: SequencerLease,
-        _holder: rtk_proto::BrokerId,
-        _next: rtk_types::Seq,
-    ) -> impl Future<Output = StoreResult<()>> + Send {
-        async { Err(StoreError::Refused(rtk_types::Outcome::CapabilityAbsent)) }
-    }
     /// Reads this space's recorded claims after acquiring its fence.
     fn claims(&mut self) -> impl Future<Output = StoreResult<Vec<crate::SeqClaim>>> + Send;
     /// Reads and writes the actual sequenced domain tables in the same apply transaction.

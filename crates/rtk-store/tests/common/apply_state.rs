@@ -423,39 +423,62 @@ async fn transfer_at_tip<P: JournalApplier>(primary: &P) {
         .await
         .unwrap();
     let key = DedupKey([81; 32]);
-    let begin = || primary.begin_apply(JournalKind::Authority, scope, Some(old));
-    let mut tx = begin().await.unwrap();
-    tx.put_sequenced(StateTable::Registers, key, vec![9])
-        .await
-        .unwrap();
-    tx.transfer_space(old, new.holder, Seq(1)).await.unwrap();
-    drop(tx);
-    assert!(primary.read_register(space, key).await.unwrap().is_none());
-    let mut writer = primary.sequenced(space, old).await.unwrap();
+    let begin = || primary.sequenced(space, old);
+    let mut writer = begin().await.unwrap();
     writer.append_ciphertext(key, vec![7]).await.unwrap();
     writer.commit().await.unwrap();
-    let mut tx = begin().await.unwrap();
+    let tx = begin().await.unwrap();
     assert!(matches!(
-        tx.transfer_space(old, new.holder, Seq(1)).await,
+        tx.transfer_space(new.holder, Seq(1), vec![9]).await,
         Err(StoreError::Fenced)
     ));
-    drop(tx);
-    let mut tx = begin().await.unwrap();
-    tx.put_sequenced(StateTable::Registers, key, vec![9])
+    assert!(
+        primary
+            .read_register(space, pending_transfer())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    begin()
+        .await
+        .unwrap()
+        .transfer_space(new.holder, Seq(2), vec![9])
         .await
         .unwrap();
-    tx.transfer_space(old, new.holder, Seq(2)).await.unwrap();
-    tx.commit().await.unwrap();
+    assert_eq!(
+        primary
+            .read_register(space, pending_transfer())
+            .await
+            .unwrap(),
+        Some(vec![9])
+    );
     assert!(matches!(begin().await, Err(StoreError::Fenced)));
     assert!(matches!(
-        primary.sequenced(space, old).await,
+        primary.sequenced(space, new).await,
+        Err(StoreError::Fenced)
+    ));
+    assert!(matches!(
+        primary
+            .advance_generation(space, Generation(7), new.holder)
+            .await,
+        Err(StoreError::Fenced)
+    ));
+    // Authority replay is the only path allowed to release the pending fence.
+    let mut tx = primary
+        .begin_apply(JournalKind::Authority, scope, Some(new))
+        .await
+        .unwrap();
+    tx.delete_sequenced(StateTable::Registers, pending_transfer())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(matches!(
+        primary
+            .advance_generation(space, Generation(7), old.holder)
+            .await,
         Err(StoreError::Fenced)
     ));
     let mut tx = primary.sequenced(space, new).await.unwrap();
-    assert_eq!(
-        tx.get(StateTable::Registers, key).await.unwrap(),
-        Some(vec![9])
-    );
     assert_eq!(
         tx.append_ciphertext(DedupKey([82; 32]), vec![8])
             .await
