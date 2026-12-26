@@ -135,6 +135,9 @@ where
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
     let org = statement.org;
+    if crate::identity_admission::Vouched::abroad(shared, org) {
+        return Err(BrokerError::refused(Outcome::NotAdmitted));
+    }
     let trust = crate::org_root::trust(shared, org).await?;
     let kt = shared.kt.clone();
     let access = access.clone();
@@ -1326,10 +1329,21 @@ where
 {
     let unavailable = || BrokerError::refused(Outcome::TargetUnavailable);
     let federation = shared.federation.clone().ok_or_else(unavailable)?;
-    let home = read
-        .org
-        .and_then(|org| federation.home_of(org))
-        .ok_or_else(unavailable)?;
+    let org = read.org.ok_or_else(unavailable)?;
+    let home = federation.route_to_home(org).map_err(|_| unavailable())?;
+    if evidence.is_empty() {
+        return Err(BrokerError::not_found());
+    }
+    // A routing hint never changes the audience of an admission receipt.
+    for receipt in &evidence {
+        let validation = &receipt.statement.validation.statement;
+        if validation.permission.statement.principal != read.principal
+            || validation.permission.statement.org != org
+        {
+            return Err(unavailable());
+        }
+        validation.check_home(org)?;
+    }
     federation
         .journal_read(home, read.principal, read.after, space, reader, evidence)
         .await
@@ -1554,10 +1568,16 @@ where
     if publication.issued_at.saturating_since(now).as_millis() > shared.limits.replay_window_ms {
         return Err(BrokerError::refused(Outcome::PolicyInputStale));
     }
+    // A partner cannot create a local KT entry that would shadow the real home.
+    if crate::identity_admission::Vouched::abroad(shared, publication.org) {
+        return Err(BrokerError::refused(Outcome::NotAdmitted));
+    }
     let entry = &publication.entry;
     if entry.credentials.is_empty()
         || entry.credentials.iter().any(|credential| {
-            credential.principal_id != entry.principal || credential.org != publication.org
+            credential.principal_id != entry.principal
+                || credential.org != publication.org
+                || (credential.home_nonce.is_some() && credential.require_home().is_err())
         })
         || entry
             .devices

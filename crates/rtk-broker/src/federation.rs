@@ -778,14 +778,30 @@ impl Federation {
             .map(|(id, _)| *id)
     }
 
+    /// A routed question needs one destination. Overlapping transit pins
+    /// are not a reason to choose the first broker as somebody's home.
+    pub(crate) fn route_to_home(&self, org: OrgId) -> BrokerResult<BrokerId> {
+        let mut routes = self
+            .peers
+            .iter()
+            .filter(|(_, peer)| peer.orgs.contains(&org));
+        let (id, _) = routes.next().ok_or_else(BrokerError::not_found)?;
+        if routes.next().is_some() {
+            return Err(BrokerError::refused(Outcome::TargetUnavailable));
+        }
+        Ok(*id)
+    }
+
     /// The peer hosting the KT of a handle's domain, if any.
     pub(crate) fn kt_home(&self, handle: &str) -> Option<BrokerId> {
         let (_, domain) = handle.rsplit_once('@')?;
         let domain = domain.to_ascii_lowercase();
-        self.peers
+        let mut routes = self
+            .peers
             .iter()
-            .find(|(_, peer)| peer.handle_domains.contains(&domain))
-            .map(|(id, _)| *id)
+            .filter(|(_, peer)| peer.handle_domains.contains(&domain));
+        let (id, _) = routes.next()?;
+        routes.next().is_none().then_some(*id)
     }
 
     pub(crate) fn peer_key(&self, peer: BrokerId) -> Option<VerifyingKey> {
@@ -1312,7 +1328,7 @@ impl Federation {
         certificate: rtk_proto::Signed<rtk_proto::DeviceCertificate>,
         permission: rtk_proto::Signed<crate::identity_admission::JournalPermission>,
     ) -> BrokerResult<rtk_proto::Signed<crate::identity_admission::ValidatedAdmission>> {
-        let peer = self.home_of(org).ok_or_else(BrokerError::not_found)?;
+        let peer = self.route_to_home(org)?;
         let unavailable = || BrokerError::refused(Outcome::TargetUnavailable);
         self.require_trust(peer).map_err(|_| unavailable())?;
         match self
@@ -1329,7 +1345,7 @@ impl Federation {
             }) if validation.statement.certificate == certificate
                 && validation.statement.permission == permission =>
             {
-                validation.verify(&self.peers[&peer].key)?;
+                validation.verify(&self.peers[&peer].key)?.check_home(org)?;
                 Ok(*validation)
             }
             Ok(_) => Err(BrokerError::not_found()),
@@ -2012,6 +2028,19 @@ where
                     break;
                 }
             }
+            match claimed.require_home() {
+                Ok(()) => {}
+                Err(Outcome::SignatureInvalid) => {
+                    tracing::warn!(?peer, principal = %claimed.principal_id, org = %claimed.org, "forged home on a peer revocation");
+                    continue;
+                }
+                Err(_) => {
+                    // Leave the replay cursor before the unproved batch.
+                    tracing::warn!(?peer, principal = %claimed.principal_id, "home not known for a peer revocation, requesting replay");
+                    worker_reset.cancel();
+                    break;
+                }
+            }
             let relayed = (credential.clone(), event.clone());
             let applied =
                 crate::authority::apply_foreign(&worker, &sessions, &credential, event).await;
@@ -2677,6 +2706,9 @@ where
     let device = origin.certificate.statement.device;
     if !federation.speaks_for(from, origin.credential.statement.org) {
         return refused(BrokerError::refused(Outcome::NotAdmitted));
+    }
+    if let Err(outcome) = origin.credential.statement.require_home() {
+        return refused(BrokerError::refused(outcome));
     }
     // The next broker, and each forwarding broker beyond it, must get a hop to spend.
     if route.hops_left <= 1 {

@@ -1006,6 +1006,7 @@ fn vouched(key: &SigningKey, question: PeerMessage) -> PeerMessage {
         panic!("asked about an addition, not {question:?}");
     };
     let validated = rtk_broker::identity_admission::ValidatedAdmission {
+        home_nonce: Some(*certificate.statement.device.as_bytes()),
         certificate: *certificate,
         permission: *permission,
     };
@@ -1068,11 +1069,36 @@ async fn judged_after_the_answer(env: Env) {
         assert_eq!(refused(&answer), expected);
     }
 
-    // One that was taken is answered the same again, also when the partner is gone.
-    let eve_id = f_org.identity();
+    // A trusted home can sign for a device under somebody else's principal,
+    // but cannot supply its opening. Neither a missing nor a mismatched opening
+    // consumes the commit. The same admission can still succeed after a retry.
+    let eve = f_org.identity();
     let space = create_space(&mut alice).await;
-    let mut adding = commit(&alice_id, space, 0, Generation(1), &[&eve_id], &[]);
-    permit(&mut adding, &[&eve_id], space, site.id());
+    let mut adding = commit(&alice_id, space, 0, Generation(1), &[&eve], &[]);
+    permit(&mut adding, &[&eve], space, site.id());
+    for (nonce, expected) in [
+        (None, Outcome::PolicyInputStale),
+        (Some(random16()), Outcome::SignatureInvalid),
+    ] {
+        let frame = alice.corr_frame(Frame::wrap(0, &adding).unwrap());
+        let sent = alice.send_frames(vec![frame]).await;
+        let question = asked_about_an_addition(&mut fake).await;
+        let mut response = vouched(&key, question);
+        let PeerMessage::AdmissionValidated {
+            validation: Some(answer),
+            ..
+        } = &mut response
+        else {
+            unreachable!()
+        };
+        let mut claim = answer.statement.clone();
+        claim.home_nonce = nonce;
+        **answer = Signed::sign(claim, &key).unwrap();
+        fake.send(&response).await;
+        assert_eq!(refused(&alice.response(sent[0]).await.unwrap()), expected);
+    }
+
+    // One that was taken is answered the same again, also when the partner is gone.
     let frame = alice.corr_frame(Frame::wrap(0, &adding).unwrap());
     let sent = alice.send_frames(vec![frame]).await;
     let question = asked_about_an_addition(&mut fake).await;
@@ -1200,14 +1226,24 @@ async fn receipts_beside_a_refusal(env: Env) {
 /// Journals that a partner's server does not send leave room to look for a space, too.
 async fn room_beside_journals(env: Env) {
     let f_org = Org::new(false);
-    let (_, a, mut fake) = with_fake_peer(&env, &f_org, None).await;
+    let (site, a, mut fake) = with_fake_peer(&env, &f_org, None).await;
     let mut alice = Client::connect(a.addr, &env.ca, &env.org.identity()).await;
     let readers: Vec<Identity> = (0..4).map(|_| env.org.identity()).collect();
     let read_about: Vec<Identity> = (0..64).map(|_| f_org.identity()).collect();
     let space = create_space(&mut alice).await;
     add_members(&mut alice, space, 0, &readers.iter().collect::<Vec<_>>()).await;
     for (epoch, some) in (1..).zip(read_about.chunks(16)) {
-        add_members(&mut alice, space, epoch, &some.iter().collect::<Vec<_>>()).await;
+        let people = some.iter().collect::<Vec<_>>();
+        let mut adding = commit(&alice.id, space, epoch, Generation(1), &people, &[]);
+        permit(&mut adding, &people, space, site.id());
+        let frame = alice.corr_frame(Frame::wrap(0, &adding).unwrap());
+        let sent = alice.send_frames(vec![frame]).await;
+        for _ in &people {
+            let question = asked_about_an_addition(&mut fake).await;
+            let answer = vouched(&fake.key, question);
+            fake.send(&answer).await;
+        }
+        open_or_refusal::<SendAccepted>(&alice.response(sent[0]).await.unwrap()).unwrap();
     }
     let missing = SpaceId::from_bytes(random16());
     let seen = tokio::sync::watch::Sender::new(0);
@@ -2911,7 +2947,7 @@ async fn priority_lane_full(env: Env) {
 async fn expired_credential(env: Env) {
     let f_org = Org::new(false);
     let (_a_site, a, mut fake) = with_fake_peer(&env, &f_org, None).await;
-    let principal = rtk_types::PrincipalId::from_bytes(random16());
+    let principal = f_org.identity().principal;
     let issued = now()
         .checked_sub(rtk_types::DurationMs::from_hours(48))
         .unwrap();
@@ -3461,6 +3497,11 @@ async fn member_journal_reads_across_three_brokers(env: Env) {
         wait_peered(broker, peer).await;
     }
 
+    // Naming the second partner cannot reroute the first partner's receipt.
+    assert_eq!(
+        refused(&bob.call(&through(&alice_id, space, Some(b_org.id))).await),
+        Outcome::TargetUnavailable
+    );
     let a_key = directory_key(&mut bob, &b.key, env.org.id).await;
     assert_eq!(a_key, a.key);
     let read: IdentityLog =
