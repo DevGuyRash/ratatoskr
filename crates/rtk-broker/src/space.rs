@@ -2029,7 +2029,7 @@ where
         // After dedup and before any effects. A retry keeps its original stamp.
         let accepted_at = state.stamp(now);
         if let Some(deadline) = header.retention_class.attachment_deadline() {
-            let envelope = crate::retention::retention_envelope(&header, self.retention_policy)?;
+            let envelope = retention::retention_envelope(&header, self.retention_policy)?;
             rtk_retention::policy::check_attachment_floor(
                 envelope.retention.with_attachment_deadline(Some(deadline)),
                 accepted_at,
