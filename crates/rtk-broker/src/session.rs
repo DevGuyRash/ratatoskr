@@ -2198,7 +2198,7 @@ where
 
 /// The answer to a request that may have taken effect without anybody hearing of it (§10.1, §19). It is
 /// no refusal: a device sends the same message or commit again and gets the first answer.
-fn unanswered() -> BrokerError {
+pub(crate) fn unanswered() -> BrokerError {
     BrokerError::refused(Outcome::OutcomeUnknown { reason: None })
 }
 

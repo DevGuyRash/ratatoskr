@@ -198,6 +198,96 @@ async fn a_live_item_racing_the_last_catch_up_read_arrives_once() {
     broker.stop().await;
 }
 
+/// A synchronous POST cannot overtake an earlier live request on the
+/// same session. Each acknowledgment must take the requested return path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn switching_post_mode_preserves_space_order() {
+    use rtk_broker::wire::SpaceCreate;
+    use rtk_proto::CursorRead;
+    use rtk_types::SpaceId;
+    use std::time::Duration;
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (broker, primary, _) = counting::start(&env, Start::default()).await;
+    let id = env.org.identity();
+    let mut client = Https::new(broker.addr, &env.ca);
+    client.establish(&id).await.unwrap();
+    let space = SpaceId::from_bytes(random16());
+    let create = SpaceCreate {
+        space,
+        epoch: 0,
+        policy: rtk_broker::SpacePolicy::new_private(id.principal),
+    };
+    let made = client.frames(vec![Frame::wrap(1, &create).unwrap()]).await;
+    open_or_refusal::<rtk_broker::wire::SpaceCreated>(&made[0]).unwrap();
+    let live = |frame: Frame| {
+        client.authed(
+            "POST",
+            "/v1/frames?live=1",
+            rtk_codec::to_vec(&vec![frame]).unwrap(),
+        )
+    };
+    let (entered, release) = primary.hold_page(space, Seq(1));
+    let read = Frame::wrap(
+        2,
+        &CursorRead {
+            space,
+            after: Seq(0),
+            max: 1,
+        },
+    )
+    .unwrap();
+    let first = Frame::wrap(3, &message(&id, space, 0, &Spec::text(), b"first")).unwrap();
+    let second = Frame::wrap(4, &message(&id, space, 0, &Spec::text(), b"second")).unwrap();
+    for frame in [read, first] {
+        let reply = live(frame).await;
+        assert_eq!(reply.status, 200);
+        assert!(
+            rtk_codec::from_slice::<Vec<Frame>>(&reply.body)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    tokio::time::timeout(WAIT, entered).await.unwrap().unwrap();
+    let later = client.frames(vec![second]);
+    tokio::pin!(later);
+    let early = tokio::time::timeout(Duration::from_secs(2), &mut later).await;
+    release.send(()).unwrap();
+    let response = match early {
+        Ok(response) => response,
+        Err(_) => tokio::time::timeout(WAIT, later).await.unwrap(),
+    };
+    assert_eq!(response.len(), 1);
+    assert_eq!(response[0].corr, 4);
+    let second = open_or_refusal::<SendAccepted>(&response[0]).unwrap();
+    let replies = tokio::time::timeout(WAIT, async {
+        let mut replies = Vec::new();
+        loop {
+            let batch = client.poll(500).await;
+            let done = batch.iter().any(|frame| frame.corr == 3);
+            replies.extend(batch);
+            if done {
+                return replies;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let (first, read) = replies.split_last().unwrap();
+    assert!(read.iter().all(|frame| frame.corr == 2));
+    read.last().unwrap().open::<rtk_proto::CursorEnd>().unwrap();
+    assert_eq!(first.corr, 3);
+    let first = open_or_refusal::<SendAccepted>(first).unwrap();
+    assert!(
+        client.poll(100).await.is_empty(),
+        "POST reply leaked onto the live stream"
+    );
+    broker.stop().await;
+    assert_eq!(
+        second.annotation.statement.seq.0,
+        first.annotation.statement.seq.0 + 1
+    );
+}
+
 /// A plain server supports the same live opt-in as a federating one.
 /// Hold the actor at its authority append, with both sends in the same POST.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
