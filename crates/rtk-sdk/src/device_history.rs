@@ -218,6 +218,7 @@ pub(crate) fn derive(
         }
     }
 
+    let lost = crate::identity_recovery::overtaken(ctx, principal, &journaled)?;
     let mut beside: Vec<Told> = Vec::new();
     let mut there: HashMap<_, Vec<usize>> = HashMap::new();
     for told in told_in(&held).into_iter().chain(told) {
@@ -226,6 +227,7 @@ pub(crate) fn derive(
         let same = there.entry(signature.to_bytes()).or_default();
         if !same.iter().any(|at| beside[*at] == told)
             && !entries.any(|record| says(record, &told.change))
+            && !lost.iter().any(|record| says(record, &told.change))
         {
             same.push(beside.len());
             beside.push(told);

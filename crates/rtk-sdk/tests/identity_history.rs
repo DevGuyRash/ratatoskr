@@ -3647,3 +3647,75 @@ async fn the_pages_of_a_journal_are_taken_on_together() {
         .collect();
     assert_eq!(entries, [1_002.0]);
 }
+
+/// §4.6. A grant can wait for publication. A different spend in the journal ends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pending_grant_yields_only_to_a_recorded_spend() {
+    let met = Met::new([10_010, 10_011]).await;
+    let (key, since) = met.first_device();
+    let first = other_code(10_012);
+    met.bind(&first, &key, since).await;
+    met.read_by(0).await;
+    let endpoint = &met.others[0].0.endpoint;
+    let principal = met.alice.principal;
+    let admit = async |device: Device, signer: &RecoveryCode| {
+        let certificate = device.recovered(principal, signer, met.pki.now());
+        let IdentityRecord::Recovery {
+            announcement,
+            code: Some(code),
+            ..
+        } = device.announcement(&certificate, signer)
+        else {
+            panic!("missing spend")
+        };
+        let admission = rtk_identity::RecoveryAdmission {
+            certificate,
+            rotation: code.rotation,
+            device_signature: code.device_signature,
+            announcement,
+            controllers: None,
+        };
+        endpoint
+            .admit_recovered_device(admission, met.pki.authority_cert.key)
+            .await
+            .unwrap();
+    };
+    admit(Device::new(60), &first).await;
+    met.read_by(0).await;
+    assert_eq!(
+        endpoint.unannounced_devices(principal).await.unwrap(),
+        [Device::new(60).id]
+    );
+    let next = other_code(10_013);
+    let rotation = RecoveryKeyRotation {
+        principal,
+        new_key: next.verifying_key(),
+        rotated_at: met.pki.now(),
+    };
+    let device_signature = key
+        .sign(DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation)
+        .unwrap();
+    met.submit(IdentityRecord::DeviceSet(
+        DeviceSetChange::RecoveryRotated {
+            rotation: signed(rotation, &first),
+            device_signature,
+            signer: key.verifying_key(),
+        },
+    ))
+    .await;
+    let held = met.read_by(0).await;
+    assert_eq!(devices(&held), [met.alice.device]);
+    assert_eq!(held.recovery_changes.len(), 1);
+    assert!(
+        endpoint
+            .unannounced_devices(principal)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    admit(Device::new(61), &next).await;
+    assert_eq!(
+        endpoint.unannounced_devices(principal).await.unwrap(),
+        [Device::new(61).id]
+    );
+}

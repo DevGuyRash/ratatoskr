@@ -30,6 +30,48 @@ use crate::{BrokerClient, Endpoint, Result, SdkError};
 /// by principal.
 const ADMITTED: &str = "recovery-admitted";
 
+/// A lost reply proves nothing. Retire a pending admission only when replay
+/// accepted another spend of its signer, including dependent grants made here.
+pub(crate) fn overtaken(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    read: &rtk_identity::history::History<'_>,
+) -> Result<Vec<IdentityRecord>> {
+    let Some(mut pending) = ctx
+        .tx
+        .get::<Vec<IdentityRecord>>(ADMITTED, principal.as_bytes())?
+    else {
+        return Ok(Vec::new());
+    };
+    let mut lost = Vec::new();
+    let mut ended = Vec::new();
+    pending.retain(|record| {
+        let IdentityRecord::Recovery {
+            code: Some(code), ..
+        } = record
+        else {
+            return true;
+        };
+        if read.has(record)
+            || !(ended.contains(&code.signer)
+                || read
+                    .facts
+                    .recovery_changes
+                    .iter()
+                    .any(|held| held.rotation.verify(&code.signer).is_ok()))
+        {
+            return true;
+        }
+        ended.push(code.rotation.statement.new_key);
+        lost.push(record.clone());
+        false
+    });
+    if !lost.is_empty() {
+        ctx.tx.put(ADMITTED, principal.as_bytes(), &pending)?;
+    }
+    Ok(lost)
+}
+
 /// The settlement this device signed and journals, by the device it removes.
 const SETTLING: &str = "recovery-settling";
 
