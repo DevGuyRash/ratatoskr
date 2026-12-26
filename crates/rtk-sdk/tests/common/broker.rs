@@ -136,7 +136,7 @@ struct Inner<P, J> {
     gaps: StdMutex<BTreeSet<rtk_types::RequestId>>,
     /// What it shows endpoints in place of its evidence journal.
     shown_journal: StdMutex<Option<Vec<rtk_proto::JournalEntry>>>,
-    after_attempt: StdMutex<Option<(rtk_env::ManualClock, DurationMs)>>,
+    after_attempt: StdMutex<Option<(super::OffClock, DurationMs)>>,
     /// A broker that does not fence results (hostile or faulty), so endpoints' own checks show.
     unfenced_results: AtomicBool,
     accepted: AtomicU64,
@@ -547,7 +547,7 @@ where
     }
 
     /// Advance decision time at the journal commit, before returning its acknowledgment.
-    pub fn advance_after_next_attempt(&self, clock: rtk_env::ManualClock, by: DurationMs) {
+    pub fn advance_after_next_attempt(&self, clock: super::OffClock, by: DurationMs) {
         *self.inner.after_attempt.lock().unwrap() = Some((clock, by));
     }
 

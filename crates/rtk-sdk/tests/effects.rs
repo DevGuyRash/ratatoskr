@@ -1962,7 +1962,7 @@ async fn reconcile(
 
 struct Team {
     broker: common::SqliteBroker,
-    clock: ManualClock,
+    clock: common::OffClock,
     pki: Pki,
     alice: Member,
     bob: Member,
@@ -1974,8 +1974,9 @@ struct Team {
 }
 
 async fn team(seed: u64, carol_kind: PrincipalKind) -> Team {
-    let start = SystemClock.now().as_millis() - DurationMs::from_mins(30).as_millis();
-    let clock = ManualClock::new(Timestamp::from_millis(start));
+    // It runs: the members change the space's epoch at the same time, and a send that this refuses
+    // goes again a moment later. A test can still pass time, and stay behind the system's.
+    let clock = common::OffClock::new(-1_800_000);
     let pki = Pki::new(Arc::new(clock.clone()));
     let broker = pki.sqlite_broker();
     let alice = Member::enroll(&pki, seed, PrincipalKind::Human).await;
@@ -4360,8 +4361,8 @@ async fn a_clock_set_back_hides_no_second_unknown() {
             .is_none()
     })
     .await;
-    t.clock
-        .set(Timestamp::from_millis(first.time.as_millis() - 1));
+    // A minute behind the first attempt, which is moments ago.
+    t.clock.set(-1_860_000);
     let second = attempt().await;
     assert!(second.time < first.time && second.attempt_id != first.attempt_id);
     // Carol has only sealed copies. She must see the second attempt even
