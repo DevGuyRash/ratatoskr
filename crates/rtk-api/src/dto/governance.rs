@@ -95,6 +95,10 @@ pub struct DaemonRequest {
 /// Observed role state, without process credentials.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DaemonStatus {
+    /// Controller, should this agent answer this message? Inspect it before directing a reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<MessageRef>>")]
+    pub reply_review: Option<MessageRef>,
     /// A detail-key retirement pass failed and awaits retry (PRD §7.10/C1).
     pub retirement_overdue: bool,
     pub running: Vec<DaemonRole>,
@@ -385,6 +389,9 @@ pub struct JoinLinkInput {
 /// Where a request to join or a redeemed join link stands.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct JoinView {
+    /// How to follow a pending admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
     #[schemars(with = "Via<RequestId>")]
@@ -403,6 +410,12 @@ pub struct JoinView {
     /// For a redeemed link: where it leads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest_of: Option<GuestOfView>,
+}
+
+impl JoinView {
+    pub fn next_step(state: &RequestStateView) -> Option<String> {
+        (*state == RequestStateView::Submitted).then(|| "Keep the daemon running. Save space and request for request_get (rtk request get --args). Check status.waiting, status.outcome and status.accepted. Use join_get for pending comparison details.".into())
+    }
 }
 
 /// The space a join link leads to. Whoever joins by it is a guest there: it reads every thread

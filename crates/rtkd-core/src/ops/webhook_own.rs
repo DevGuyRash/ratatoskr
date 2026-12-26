@@ -584,7 +584,10 @@ async fn register_egress(
             operation,
             Outcome::CeremonyRequired,
             Some(proposal),
-            Some(rtk_webhooks::registration::RETENTION_NOTICE),
+            Some(&format!(
+                "{} A different human with approval:sign must inspect rtk approval list and confirm on their own device. Repeat rtk webhook register with approval set to this proposal ID.",
+                rtk_webhooks::registration::RETENTION_NOTICE
+            )),
         );
     };
     let id = proposed(context, proposal)?;

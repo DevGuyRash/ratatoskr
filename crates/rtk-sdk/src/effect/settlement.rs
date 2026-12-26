@@ -288,7 +288,7 @@ impl EffectRunner {
         // The outbox entry and its identity in the log commit together, before
         // transport can prepare the result and sign its send generation (§4.6).
         self.endpoint.run_changed(move |ctx| {
-            let id = crate::ops::queue_result(ctx, log.space, log.thread, log.request, status, body, log.duplicates)?;
+            let id = crate::ops::queue_result(ctx, log.space, log.thread, rtk_proto::ResultPayload { request: log.request, status, output: body, possible_duplicates: log.duplicates }, Some(log.claim_generation), None)?;
             log.result = Some(id);
             persist_log(ctx, &mut log)?;
             Ok(id)

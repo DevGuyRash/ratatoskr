@@ -295,6 +295,10 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
     crate::api::completed(
         operation,
         rtk_api::dto::DaemonStatus {
+            reply_review: match &context.endpoint {
+                Some(endpoint) => endpoint.endpoint().reply_review().await.map_err(domain)?,
+                None => None,
+            },
             retirement_overdue: context
                 .endpoint
                 .as_ref()

@@ -139,6 +139,7 @@ async fn lifecycle_acceptance_and_dispute_are_durable_and_guarded() {
     let closed = completed(
         daemon
             .call::<ops::Result>(&ResultRequest {
+                reply_to: None,
                 space,
                 generation: Generation(1),
                 result: ResultInput {

@@ -2542,6 +2542,12 @@ async fn take_reports(endpoint: &Endpoint, receipts: Receipts, denials: Vec<Deni
     endpoint
         .run_changed(move |ctx| {
             for denial in denials {
+                // A late individual refusal cannot undo the broker's final pool decision.
+                if crate::client::denial(ctx.tx, denial.message)?
+                    == Some(Outcome::NoWillingExecutor)
+                {
+                    continue;
+                }
                 ctx.tx.put(
                     kind::DENIAL,
                     &crate::store::seq_key(denial.message.space, denial.message.seq),

@@ -44,6 +44,9 @@ pub struct Cli {
     /// Emit the stable capability-identified response envelope.
     #[arg(long, global = true)]
     pub json: bool,
+    /// Print the operation's full JSON argument schema and exit without contacting a daemon.
+    #[arg(long, global = true)]
+    pub schema: bool,
     /// Local API socket or Windows named-pipe marker.
     #[arg(long, global = true, env = "RTK_API_SOCKET")]
     pub socket: Option<PathBuf>,
@@ -94,7 +97,7 @@ pub enum Command {
     Send(SendArgs),
     /// Tell the sender that a message was received.
     Ack(JsonArgs),
-    /// Acquire, renew or release a claim for a request.
+    /// Take a request with space, request and lease in milliseconds. Omit generation on acquisition. Save it for renew, release and result.
     #[command(args_conflicts_with_subcommands = true)]
     Claim {
         #[command(flatten)]
@@ -102,7 +105,7 @@ pub enum Command {
         #[command(subcommand)]
         command: Option<ClaimCommand>,
     },
-    /// Read what others sent you.
+    /// Read prose replies by thread and reply_to. A populated page returns immediately. For typed work use request get.
     #[command(args_conflicts_with_subcommands = true)]
     Inbox {
         #[command(flatten)]
@@ -116,7 +119,7 @@ pub enum Command {
         command: AdapterCommand,
     },
     #[command(args_conflicts_with_subcommands = true)]
-    /// Ask to join a listed space with `--args`, or redeem a join link: `rtk join <URL>`.
+    /// Join a listed space with --args or redeem a link. Keep the daemon running and follow space and request with request get.
     Join {
         #[command(flatten)]
         link: JoinLinkArgs,
@@ -133,7 +136,7 @@ pub enum Command {
         #[command(subcommand)]
         command: Option<InterruptCommand>,
     },
-    /// Ask a member to run an operation, and follow, cancel or dispute it.
+    /// Use submit to ask a member for work, then get with space and request to read the result. Delegate create grants rights.
     Request {
         #[command(subcommand)]
         command: RequestCommand,
@@ -304,9 +307,9 @@ pub enum Command {
     Summarize(JsonArgs),
     /// Ask for, grant or give up the right to speak in a space that rotates it.
     Floor(JsonArgs),
-    /// Hold a message back until those it depends on have arrived.
+    /// Hold dependent dispatch. For answers use inbox or request get.
     WaitFor(JsonArgs),
-    /// Return the result of a request you claimed.
+    /// Return result.request, result.status and result.output with space and the generation from claim. Optional reply_to takes the whole message reference.
     Result(JsonArgs),
     /// Accept a result.
     Accept(JsonArgs),
@@ -523,7 +526,7 @@ pub struct ConfirmArgs {
 
 #[derive(Args, Debug)]
 pub struct JsonArgs {
-    /// JSON object containing the operation's typed arguments; `@FILE` reads caller-owned data.
+    /// JSON object or @FILE. For example, request get takes {"space":"SPACE","request":"REQUEST"}. See --schema for the full shape.
     #[arg(long = "args")]
     pub args: Option<String>,
 }
@@ -805,8 +808,10 @@ pub struct SendArgs {
     pub thread: Option<String>,
     #[arg(long)]
     pub text: Option<String>,
+    /// Save a request ID before sending. Reuse it with the same arguments. Generated keys print on stderr.
     #[arg(long)]
     pub idempotency_key: Option<String>,
+    /// Complete message reference as JSON, including space, seq and header_digest.
     #[arg(long)]
     pub reply_to: Option<String>,
     /// The reply is the agent's own, with no person behind it. Such replies stop at the depth
@@ -4148,6 +4153,14 @@ fn expected_arguments(operation: OperationId) -> String {
             text += &format!("; it may also have {}", list(optional));
         }
     }
+    text.push_str(match operation {
+        OperationId::RequestSubmit => ". deadline must be Unix milliseconds (integer), targets an array of principal IDs and args a JSON value for the registered operation",
+        OperationId::Result => ". result.request must be a request ID, result.status a result variant such as \"completed\", result.output JSON and generation the integer returned by claim",
+        OperationId::Claim | OperationId::ClaimRenew | OperationId::ClaimRelease => ". lease must be milliseconds (integer), generation an integer or null",
+        OperationId::Inbox | OperationId::InboxWatch => ". page.limit must be an integer from 1 to 256, wait milliseconds, mentioned and replied_to booleans",
+        _ => "",
+    });
+    text.push_str(". Run this command with --schema instead of --args to see types and variants.");
     text
 }
 
@@ -4540,6 +4553,15 @@ where
             return code;
         }
     };
+    if cli.schema {
+        emit_line(
+            operation_hint(&cli.command)
+                .spec()
+                .request_schema()
+                .to_string(),
+        );
+        return 0;
+    }
     if let Command::Completion(args) = cli.command {
         let mut stdout = io::stdout().lock();
         let _ = write!(stdout, "{}", completion(args.shell));

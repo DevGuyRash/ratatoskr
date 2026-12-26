@@ -738,10 +738,23 @@ impl Endpoint {
         let preview = PREVIEW.try_with(|head| *head).ok();
         self.pool
             .submit(move || {
-                inner.transaction(preview, |ctx| {
+                let result = inner.transaction(preview, |ctx| {
                     ctx.delegate = delegate;
                     apply(ctx)
-                })
+                });
+                // Save only the question after the refused send has rolled back (§6.7).
+                if preview.is_none()
+                    && let Err(crate::SdkError::ReplyStopped(target)) = &result
+                {
+                    inner.transaction(None, |ctx| {
+                        ctx.tx.put(
+                            crate::store::kind::SINGLETON,
+                            crate::ops::REPLY_REVIEW,
+                            target,
+                        )
+                    })?;
+                }
+                result
             })?
             .await?
     }
