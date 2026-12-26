@@ -1258,20 +1258,22 @@ async fn a_daemon_reads_a_mail_encryption_binding_fresh_from_witnessed_kt() {
     broker.stop().await;
 }
 
+on_both! {
+    partner_keeps_both_journals_through_the_witnessed_positions => partner_journals;
+}
+
 /// §19, AT-JNL-9. A late partner receives both chains, resumes after losing the link
 /// and can verify the sealed entries without the owner's recovery key.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn partner_keeps_both_journals_through_the_witnessed_positions() {
+async fn partner_journals(env: Env) {
     use common::peers::{PeerCa, Site, wait_peered};
     use rtk_types::{EffectClass, Generation};
     let binary = tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtkd", "rtkd"))
         .await
         .unwrap();
-    let env = Env::new(Backend::Sqlite).await.unwrap();
     let independent = tempfile::tempdir().unwrap();
     let ca = PeerCa::new();
     let other = Org::new(false);
-    let home = Site::main(&env, &ca, "owner.peers.test", env.org.id, "owner.example");
+    let mut home = Site::main(&env, &ca, "owner.peers.test", env.org.id, "owner.example");
     let remote = Site::other(&env, &ca, "holder.peers.test", other.id, "holder.example").await;
     let keys = rtk_broker::BrokerKeys::from_seed(&env.seed, "rtk.broker.kt").unwrap();
     let log = WitnessLogRegistration {
@@ -1373,6 +1375,7 @@ async fn partner_keeps_both_journals_through_the_witnessed_positions() {
     // ordinary federation session, and no source journal is used to populate the copy.
     use rtk_broker::mirror::Source;
     use rtk_store::JournalStore;
+    home.stores = Stores::named(&env, "restored").await;
     let config_path = home.config(
         &env,
         &ca,
@@ -1380,20 +1383,10 @@ async fn partner_keeps_both_journals_through_the_witnessed_positions() {
         &[&env.org.anchor, &other.anchor],
         "",
     );
-    let config_text = std::fs::read_to_string(&config_path)
-        .unwrap()
-        .replace(
-            "[journal.authority]",
-            "[journal]\nwitnessing = \"witnessing.rce\"\n[journal.authority]",
-        )
-        .replace(
-            env.path(&home.stores.authority).to_str().unwrap(),
-            "restored-authority.db",
-        )
-        .replace(
-            env.path(&home.stores.evidence).to_str().unwrap(),
-            "restored-evidence.db",
-        );
+    let config_text = std::fs::read_to_string(&config_path).unwrap().replace(
+        "[journal.authority]",
+        "[journal]\nwitnessing = \"witnessing.rce\"\n[journal.authority]",
+    );
     std::fs::write(&config_path, config_text).unwrap();
     let config = rtk_broker::BrokerConfig::load(&config_path).unwrap();
     std::fs::write(
@@ -1435,14 +1428,41 @@ async fn partner_keeps_both_journals_through_the_witnessed_positions() {
             .contains(&format!("authority={} evidence={previous}", counts[0]))
     );
 
-    for (heads, file) in [
-        (&anchor.authority, "restored-authority.db"),
-        (&anchor.evidence, "restored-evidence.db"),
-    ] {
-        let db = rtk_store::SqliteJournalStore::open(config.state.dir.join(file)).unwrap();
+    async fn verify(db: impl JournalStore, heads: &[rtk_kt::WitnessedJournalHead]) {
         for expected in heads {
             let end = expected.journal_head;
             assert_eq!(db.head(end.scope).await.unwrap(), end);
+            let entries = db
+                .read_from(end.scope, 1, end.position as usize + 1)
+                .await
+                .unwrap();
+            assert_eq!(entries.len() as u64, end.position);
+            let start = rtk_proto::JournalHead::genesis(end.scope);
+            assert_eq!(
+                rtk_proto::verify_chain(&start, &entries).unwrap().hash,
+                end.hash
+            );
+        }
+    }
+    for (heads, name) in [
+        (&anchor.authority, &home.stores.authority),
+        (&anchor.evidence, &home.stores.evidence),
+    ] {
+        if let Some(pg) = &env.pg {
+            let primary =
+                rtk_store_pg::PostgresPrimaryStore::from_pool(pg.pool(&home.stores.primary, 2))
+                    .await
+                    .unwrap();
+            let db = rtk_store_pg::PostgresJournalStore::from_pool(pg.pool(name, 2), &primary)
+                .await
+                .unwrap();
+            verify(db, heads).await;
+        } else {
+            verify(
+                rtk_store::SqliteJournalStore::open(env.path(name)).unwrap(),
+                heads,
+            )
+            .await;
         }
     }
     holder.stop().await;
