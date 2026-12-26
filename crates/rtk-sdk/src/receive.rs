@@ -1379,6 +1379,7 @@ fn buffer(
                     deliver: live,
                     bundled: false,
                     freshness: None,
+                    ..
                 },
             ) = (&existing, item)
                 && held.mls.is_empty()
