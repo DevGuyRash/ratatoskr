@@ -149,8 +149,8 @@ fn a_type_read_by_hand_is_checked_through_its_fields() {
         )
     };
     let released = source("", "");
-    let omitted = "#[serde(skip_serializing_if = \"is_zero\")] head: u64";
-    let defaulted = "#[serde(default)] head: Newer<u64>";
+    let omitted = "#[serde(skip_serializing_if = \"Option::is_none\")] head: Option<u64>";
+    let defaulted = "#[serde(default)] head: Newer<Option<u64>>";
     assert_eq!(changes(&released, &source(omitted, defaulted)), []);
     let at = |now: String| changes(&released, &now).remove(0).at;
     assert_eq!(at(source("head: u64", defaulted)), "rtk-example::Meta.head");
@@ -161,15 +161,47 @@ fn a_type_read_by_hand_is_checked_through_its_fields() {
 }
 
 #[test]
-fn an_accepted_change_needs_a_reason_and_a_change() {
-    let found = changes(RELEASED, &with("name: String", STATE));
-    let accept = |at: &str, reason: &str| {
-        let accepted = BTreeMap::from([(at.to_owned(), reason.to_owned())]);
-        layouts::judge(&found, &accepted)
+fn the_predicate_must_omit_the_default_and_both_must_stay_the_same() {
+    let record = |attributes: &str| {
+        with(
+            &format!("{RECORD} #[serde({attributes})] owner: Option<u64>"),
+            STATE,
+        )
     };
-    assert_eq!(accept("rtk-example::Record.at", "never stored").len(), 0);
-    assert_eq!(accept("rtk-example::Record.at", " ").len(), 1);
-    assert_eq!(accept("rtk-example::Record.name", "never stored").len(), 2);
+    let good = record(r#"default, skip_serializing_if = "Option::is_none""#);
+    for bad in [
+        r#"default, skip_serializing_if = "Option::is_some""#,
+        r#"default = "owner", skip_serializing_if = "Option::is_none""#,
+        r#"default, skip_serializing_if = "unknown""#,
+    ] {
+        for old in [RELEASED, &good] {
+            let found = changes(old, &record(bad));
+            assert_eq!(found.len(), 1, "{bad} against {old}");
+            assert_eq!(found[0].at, "rtk-example::Record.owner");
+        }
+    }
+}
+
+#[test]
+fn an_exception_is_for_one_change_only() {
+    let accepted = BTreeMap::from([(
+        "lib.rs rtk-example::Record.at: Timestamp -> u64".to_owned(),
+        "never stored".to_owned(),
+    )]);
+    let judge = |fields| layouts::judge(&changes(RELEASED, &with(fields, STATE)), &accepted);
+    assert!(judge("name: String, at: u64").is_empty());
+    assert!(!judge("name: String, at: u32").is_empty());
+    assert!(!judge("name: String").is_empty());
+    assert!(!judge(RECORD).is_empty());
+    let found = changes(RELEASED, &with("name: String, at: u64", STATE));
+    let location_only = BTreeMap::from([(
+        "rtk-example::Record.at".to_owned(),
+        "never stored".to_owned(),
+    )]);
+    assert!(!layouts::judge(&found, &location_only).is_empty());
+    let mut blank = accepted;
+    blank.values_mut().next().unwrap().clear();
+    assert!(!layouts::judge(&found, &blank).is_empty());
 }
 
 /// The gate itself: this tree reads what the last release wrote.
