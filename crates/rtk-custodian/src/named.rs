@@ -245,16 +245,14 @@ impl Custodian {
         policy: &rtk_secrets::policy::UsePolicy,
         space: rtk_types::SpaceId,
         evidence: &[KeyEvidence],
-    ) -> Result<()> {
+    ) -> Result<rtk_crypto::X25519Public> {
         let evidence = evidence
             .iter()
             .find(|evidence| {
                 let named = &evidence.named.statement;
                 named.principal == recipient.principal
                     && named.device == recipient.device
-                    && named.custodian.as_ref().is_some_and(|custodian| {
-                        custodian.statement.custodian_key == recipient.custodian_key
-                    })
+                    && named.custodian.is_some()
             })
             .ok_or_else(|| {
                 Error::new(
@@ -263,6 +261,17 @@ impl Custodian {
                 )
             })?;
         let named = self.named_device(recipient.principal, evidence).await?;
+        let current = named
+            .custodian
+            .as_ref()
+            .ok_or_else(|| Error::from(Outcome::PolicyInputStale))?
+            .statement
+            .custodian_key;
+        if current != recipient.custodian_key && !evidence.lookup.entry.attributes.iter().any(|attribute| {
+            matches!(attribute, rtk_kt::KtAttribute::CustodianConformance {custodian_key, earlier,..} if *custodian_key == current && earlier.contains(&recipient.custodian_key))
+        }) {
+            return Err(Outcome::PolicyInputStale.into());
+        }
         match named.kind {
             None => {
                 return Err(Error::new(
@@ -289,7 +298,8 @@ impl Custodian {
             if !proof.at.is_fresh(self.now(), defaults::CONSENT_FRESHNESS) {
                 return Err(missing());
             }
-            if proof.recipient != recipient.principal
+            if proof.custodian_key != Some(recipient.custodian_key)
+                || proof.recipient != recipient.principal
                 || proof.device != recipient.device
                 || proof.creator != policy.creator
                 || proof.handle != policy.handle
@@ -307,6 +317,6 @@ impl Custodian {
                 return Err(Outcome::DeclinedByRecipientPolicy.into());
             }
         }
-        Ok(())
+        Ok(current)
     }
 }

@@ -28,6 +28,14 @@ use rtk_types::HasOutcome;
 use rtk_types::{MraClass, Outcome, SecretHandle, SecretHandleId, Timestamp, UseClass};
 use zeroize::Zeroizing;
 
+/// Where to seal after confirmation (§4.5). A separated installation
+/// independently resolves the keys from the device and KT evidence.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct Delivery {
+    pub named: Vec<crate::KeyEvidence>,
+    pub local: Vec<CustodianRecipient>,
+}
+
 /// The exposure list `rtk secret put` prints for the path used (§7.11 "import").
 pub fn exposure(source: ValueSource, unconfined_same_user_agent: bool) -> Vec<String> {
     let mut out = vec!["the rtk process, which held the value in a zeroizing buffer".to_owned()];
@@ -527,7 +535,31 @@ impl Custodian {
         grants: &[Signed<ControllerGrant>],
         evidence: &[crate::KeyEvidence],
     ) -> IngestAnswer {
-        self.activate_inner(creator, handle, confirmation, device_key, grants, evidence)
+        self.activate_delivery(
+            creator,
+            handle,
+            confirmation,
+            device_key,
+            grants,
+            &Delivery {
+                named: evidence.to_vec(),
+                local: vec![],
+            },
+        )
+        .await
+    }
+
+    /// Activation with the current keys certified for the selected devices.
+    pub async fn activate_delivery(
+        &self,
+        creator: &CreatorContext,
+        handle: SecretHandleId,
+        confirmation: &Signed<CeremonyConfirmation>,
+        device_key: &rtk_crypto::VerifyingKey,
+        grants: &[Signed<ControllerGrant>],
+        delivery: &Delivery,
+    ) -> IngestAnswer {
+        self.activate_inner(creator, handle, confirmation, device_key, grants, delivery)
             .await
             .unwrap_or_else(|e| IngestAnswer::Refused(e.outcome))
     }
@@ -539,7 +571,7 @@ impl Custodian {
         confirmation: &Signed<CeremonyConfirmation>,
         device_key: &rtk_crypto::VerifyingKey,
         grants: &[Signed<ControllerGrant>],
-        evidence: &[crate::KeyEvidence],
+        delivery: &Delivery,
     ) -> Result<IngestAnswer> {
         let mut pending = self
             .read(|state, _| {
@@ -556,39 +588,18 @@ impl Custodian {
             .map_err(|_| Error::new(Outcome::CeremonyRequired, "confirmation signature"))?;
         let ceremony = activates(statement, &pending.bundle.policy, grants)
             && pending.principal == creator.principal;
-        if !self.takes_named_keys() && self.names_others(creator.principal, &pending.recipients) {
-            if !ceremony
-                || statement.channel != rtk_proto::CeremonyChannel::SeparateDevice
-                || statement.rendered != activation_grant_digest(&pending.bundle.policy, grants)
-            {
-                return Err(Error::new(
-                    Outcome::CeremonyRequired,
-                    "sealing to another custodian needs its confirmation by name",
-                ));
-            }
-            let confirming = evidence
-                .iter()
-                .find(|evidence| evidence.named.statement.device == statement.device);
-            self.deciding_device(creator.principal, statement.device, device_key, confirming)
-                .await?;
-            for recipient in &pending.recipients {
-                if !self.names_others(creator.principal, std::slice::from_ref(recipient)) {
-                    continue;
-                }
-                // The person confirmed the policy: whom it names, not whom the request did.
-                if !pending.bundle.policy.recipients.iter().any(|named| {
-                    named.principal == recipient.principal
-                        && named.device == Some(recipient.device)
-                        && named.custodian == recipient.custodian_key.into()
-                }) {
-                    return Err(Error::policy(
-                        "the confirmed policy names another recipient for this custodian",
-                    ));
-                }
-                self.named_recipient(recipient, &pending.bundle.policy, pending.space, evidence)
-                    .await?;
-            }
-        }
+        let targets = self
+            .delivery_targets(
+                creator,
+                &pending.bundle.policy,
+                pending.space,
+                &pending.recipients,
+                statement,
+                device_key,
+                grants,
+                delivery,
+            )
+            .await?;
         let activation = rtk_proto::tagged_digest(
             "ratatoskr.secret.import-confirmation",
             &(confirmation, device_key, grants),
@@ -663,7 +674,7 @@ impl Custodian {
         let payload = match pending.sealed.take() {
             Some(payload) => payload,
             None => {
-                let payload = self.seal_pending(&pending, importer).await?;
+                let payload = self.seal_pending(&pending, importer, &targets).await?;
                 self.transact(|txn, _| {
                     // A burn, rotation or another confirmation may have won while sealing.
                     if txn.pending(&handle) != Some(&pending) {
@@ -688,10 +699,72 @@ impl Custodian {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn delivery_targets(
+        &self,
+        creator: &CreatorContext,
+        policy: &rtk_secrets::policy::UsePolicy,
+        space: rtk_types::SpaceId,
+        recipients: &[CustodianRecipient],
+        statement: &CeremonyConfirmation,
+        device_key: &rtk_crypto::VerifyingKey,
+        grants: &[Signed<ControllerGrant>],
+        delivery: &Delivery,
+    ) -> Result<Vec<CustodianRecipient>> {
+        let evidence = &delivery.named;
+        let mut targets = recipients.to_vec();
+        if self.takes_named_keys() {
+            for target in &mut targets {
+                if let Some(current) = delivery
+                    .local
+                    .iter()
+                    .find(|r| r.principal == target.principal && r.device == target.device)
+                {
+                    target.custodian_key = current.custodian_key;
+                }
+            }
+        } else if self.names_others(creator.principal, recipients) {
+            if !activates(statement, policy, grants)
+                || statement.channel != rtk_proto::CeremonyChannel::SeparateDevice
+                || statement.rendered != activation_grant_digest(policy, grants)
+            {
+                return Err(Error::new(
+                    Outcome::CeremonyRequired,
+                    "sealing to another custodian needs its confirmation by name",
+                ));
+            }
+            let confirming = evidence
+                .iter()
+                .find(|evidence| evidence.named.statement.device == statement.device);
+            self.deciding_device(creator.principal, statement.device, device_key, confirming)
+                .await?;
+            for recipient in &mut targets {
+                if !self.names_others(creator.principal, std::slice::from_ref(recipient)) {
+                    continue;
+                }
+                // The person confirmed the policy: whom it names, not whom the request did.
+                if !policy.recipients.iter().any(|named| {
+                    named.principal == recipient.principal
+                        && named.device == Some(recipient.device)
+                        && named.custodian == recipient.custodian_key.into()
+                }) {
+                    return Err(Error::policy(
+                        "the confirmed policy names another recipient for this custodian",
+                    ));
+                }
+                recipient.custodian_key = self
+                    .named_recipient(recipient, policy, space, evidence)
+                    .await?;
+            }
+        }
+        Ok(targets)
+    }
+
     async fn seal_pending(
         &self,
         pending: &PendingImport,
         importer: rtk_types::PrincipalId,
+        targets: &[CustodianRecipient],
     ) -> Result<SecretPayload> {
         let staged = pending
             .staged
@@ -702,7 +775,7 @@ impl Custodian {
         self.seal_payload(
             &value,
             &pending.bundle,
-            &pending.recipients,
+            targets,
             &pending.display_name,
             pending.origin,
             importer,

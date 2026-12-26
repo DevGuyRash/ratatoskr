@@ -608,8 +608,7 @@ enum Command {
         confirmation: rtk_proto::Signed<rtk_proto::CeremonyConfirmation>,
         device_key: rtk_crypto::VerifyingKey,
         grants: Vec<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        evidence: Vec<rtk_custodian::KeyEvidence>,
+        evidence: rtk_custodian::ingest::Delivery,
     },
     Generate {
         creator: rtk_custodian::protocol::CreatorContext,
@@ -869,7 +868,7 @@ impl CustodianPeer {
         confirmation: rtk_proto::Signed<rtk_proto::CeremonyConfirmation>,
         device_key: rtk_crypto::VerifyingKey,
         grants: Vec<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>>,
-        evidence: Vec<rtk_custodian::KeyEvidence>,
+        evidence: rtk_custodian::ingest::Delivery,
     ) -> Result<rtk_custodian::protocol::IngestAnswer> {
         match decode(
             &self
@@ -1869,7 +1868,7 @@ impl Calls {
                 evidence,
             }) => Answer::Ingest(Box::new(
                 self.custodian
-                    .activate_named(
+                    .activate_delivery(
                         &creator,
                         handle,
                         &confirmation,

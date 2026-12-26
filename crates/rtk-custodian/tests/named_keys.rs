@@ -675,9 +675,40 @@ async fn an_import_is_sealed_to_another_custodian_only_by_name() {
         activate(&whole, &bridge).await,
         IngestAnswer::Refused(Outcome::UnsupportedForRecipient)
     );
-    let payload = sealed(activate(&whole, &both).await);
+    // The same device certifies a successor after the person saw the original key.
+    let successor = X25519Secret::generate(&mut OsRng).public_key();
+    let mut desktop = desktop;
+    desktop.custodian = Some(successor);
+    org.publish(me, &[&laptop, &desktop, &phone], &controller, now);
+    let current = || {
+        [
+            org.names(me, &phone, &[&controller], now),
+            org.names(me, &desktop, &[], now),
+        ]
+    };
+    assert_eq!(
+        activate(&whole, &current()).await,
+        IngestAnswer::Refused(Outcome::PolicyInputStale)
+    );
+    let mut changed = current()[1].lookup.entry.clone();
+    changed
+        .attributes
+        .push(rtk_kt::KtAttribute::CustodianConformance {
+            custodian_key: successor,
+            statement_key: desktop.key.verifying_key(),
+            earlier: vec![target],
+            digest: [7; 32],
+        });
+    org.log
+        .append(LookupIdentifier::Principal(me), changed, now)
+        .unwrap();
+    let after = [
+        org.names(me, &phone, &[&controller], now),
+        org.names(me, &desktop, &[], now),
+    ];
+    let payload = sealed(activate(&whole, &after).await);
     assert_eq!(payload.envelopes.len(), 1);
-    assert_eq!(payload.envelopes[0].custodian_key, target);
+    assert_eq!(payload.envelopes[0].custodian_key, successor);
     assert_eq!(payload.envelopes[0].device, desktop.id);
 }
 
@@ -770,6 +801,7 @@ async fn import_to_another_principal_requires_its_devices_signed_consent() {
         custodian_key: target,
     }];
     let consent = rtk_proto::SecretAcceptance {
+        custodian_key: Some(target),
         creator: creator.principal,
         recipient: other,
         device: desk.id,
@@ -811,10 +843,13 @@ async fn import_to_another_principal_requires_its_devices_signed_consent() {
         activate(None).await,
         IngestAnswer::Refused(Outcome::PolicyInputStale)
     );
+    let mut wrong_key = consent.clone();
+    wrong_key.custodian_key = Some(custodian.identity().custodian_key);
     let mut different = consent.clone();
     different.uses.clear();
     for proof in [
         Signed::sign(different, &desk.key).unwrap(),
+        Signed::sign(wrong_key, &desk.key).unwrap(),
         Signed::sign(consent.clone(), &phone.key).unwrap(),
     ] {
         assert_eq!(

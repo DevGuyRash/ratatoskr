@@ -46,6 +46,9 @@ type Uses = Vec<(String, UseClass)>;
 /// this whole, so it stands for no other secret and no wider one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OfferedSecret {
+    /// Device and key pairs in the proposed policy. Empty for a consent-only query.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub custodians: std::collections::BTreeMap<DeviceId, X25519Public>,
     pub handle: SecretHandleId,
     /// What the handle is made of, with its creator ([`rtk_proto::secret_handle_id`]).
     pub nonce: [u8; 32],
@@ -60,7 +63,8 @@ impl OfferedSecret {
     }
     /// Whether it names a bounded number of uses, and a handle its creator made.
     fn well_formed(&self) -> bool {
-        !self.uses.is_empty()
+        self.custodians.len() <= MAX_USES
+            && !self.uses.is_empty()
             && self.uses.len() <= MAX_USES
             && rtk_proto::secret_handle_id(self.creator, &self.nonce)
                 .is_ok_and(|handle| handle == self.handle)
@@ -243,7 +247,25 @@ pub(crate) fn answer(
         return Ok(());
     }
     // While nothing is relayed, only its creator offers a secret.
-    let refusal = if sender != creator {
+    let offered_key = offer.secret.custodians.get(&ctx.inner.device).copied();
+    if !offer.secret.custodians.is_empty() && offered_key.is_none() {
+        return Ok(());
+    }
+    let recognized = if let Some(key) = offered_key {
+        let (records, active) = crate::identity_journal::custody(ctx, ctx.principal()?)?;
+        active.contains(&ctx.inner.device)
+            && records
+                .custodians
+                .get(&ctx.inner.device)
+                .is_some_and(|own| {
+                    own.certificate.statement.custodian_key == key || own.earlier.contains(&key)
+                })
+    } else {
+        true
+    };
+    let refusal = if !recognized {
+        Some(Outcome::PolicyInputStale)
+    } else if sender != creator {
         Some(Outcome::PolicyDenied)
     } else {
         let uses = &offer.secret.uses;
@@ -257,6 +279,7 @@ pub(crate) fn answer(
     let acceptance = if refusal.is_none() {
         Some(Signed::sign(
             rtk_proto::SecretAcceptance {
+                custodian_key: offered_key,
                 creator,
                 recipient: ctx.principal()?,
                 device: ctx.inner.device,
@@ -345,7 +368,8 @@ fn standing(
         let Ok(proof) = signed.verify(&key) else {
             return Ok(None);
         };
-        if proof.device != device
+        if proof.custodian_key != offered.custodians.get(&device).copied()
+            || proof.device != device
             || proof.recipient != recipient
             || proof.creator != offered.creator
             || proof.space != space

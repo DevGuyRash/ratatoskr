@@ -22,6 +22,8 @@ use crate::sign::{Statement, classes, tagged_digest};
 /// space (§7.11, §12.9). Only an affirmative answer makes this statement.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretAcceptance {
+    /// The key offered, even if this device certified its successor before answering.
+    pub custodian_key: Option<X25519Public>,
     pub creator: PrincipalId,
     pub recipient: PrincipalId,
     pub device: DeviceId,
