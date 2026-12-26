@@ -81,6 +81,7 @@ on_both! {
     a_partner_in_doubt_says_so_of_a_listed_space => doubt_about_listed;
     a_late_request_of_an_earlier_session_ends_no_later_one => late_request;
     a_late_request_of_an_ended_session_shuts_no_later_one_out => late_after_the_end;
+    overlapping_links_end_only_the_old_sessions => overlap;
     two_routes_share_one_device_session => two_routes;
     two_routes_end_before_a_late_lookup_returns => late_lookup;
     a_broker_in_the_middle_passes_nothing_on_for_an_ended_session => ended_in_the_middle;
@@ -1782,7 +1783,10 @@ async fn late_after_the_end(env: Env) {
     a.stop().await;
 }
 
-async fn two_neighbors(env: &Env, same_org: bool) -> (TestBroker, Org, FakePeer, FakePeer) {
+async fn two_neighbors(
+    env: &Env,
+    same_org: bool,
+) -> (TestBroker, Org, FakePeer, FakePeer, Site, PeerCa) {
     let ca = PeerCa::new();
     let site = Site::main(env, &ca, "r.peers.test", env.org.id, "r.example");
     let (h_org, q_org) = (Org::new(false), Org::new(false));
@@ -1818,12 +1822,84 @@ async fn two_neighbors(env: &Env, same_org: bool) -> (TestBroker, Org, FakePeer,
     let q = FakePeer::connect(&site, &ca, &q_cert, q_key, None).await;
     wait_peered(&r, h.id).await;
     wait_peered(&r, q.id).await;
-    (r, h_org, h, q)
+    (r, h_org, h, q, site, ca)
+}
+
+/// The old link has a relay to Q. Its end must reach Q, without cancelling
+/// the subscription that the replacement link established at R.
+async fn overlap(env: Env) {
+    let (r, org, mut old, mut q, site, ca) = two_neighbors(&env, false).await;
+    let previous = org.identity();
+    let away = SpaceId::from_bytes(random16());
+    let home = SessionId::from_bytes(random16());
+    old.send(&forwarded(
+        1,
+        route(old.id, 1),
+        away,
+        home,
+        &previous,
+        Frame::wrap(7, &read(away)).unwrap(),
+    ))
+    .await;
+    loop {
+        match q.recv(WAIT).await.unwrap() {
+            PeerMessage::Locate { id, .. } => {
+                q.send(&PeerMessage::Located {
+                    id,
+                    relays: Some(0),
+                })
+                .await
+            }
+            PeerMessage::Request { session, .. } => {
+                assert_eq!(session, home);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let bob = org.identity();
+    let mut alice = Client::connect(r.addr, &env.ca, &env.org.identity()).await;
+    let space = create_space(&mut alice).await;
+    let after = Seq(add_members(&mut alice, space, 0, &[&bob]).await);
+    let mut new =
+        FakePeer::connect(&site, &ca, &ca.issue("h.peers.test"), old.key.clone(), None).await;
+    wait_peered(&r, new.id).await;
+    let session = SessionId::from_bytes(random16());
+    let resume = SessionResume {
+        cursors: vec![Cursor { space, after }],
+    };
+    new.send(&forwarded(
+        2,
+        route(new.id, 2),
+        space,
+        session,
+        &bob,
+        Frame::wrap(8, &resume).unwrap(),
+    ))
+    .await;
+    let answer = response(&mut new, 2).await;
+    assert!(!answer[0].is::<Refused>(), "{answer:?}");
+    drop(old);
+    loop {
+        if let PeerMessage::Ended { device, session } = q.recv(WAIT).await.expect("old relay ended")
+        {
+            assert_eq!((device, session), (previous.device, home));
+            break;
+        }
+    }
+    let sent = send_text(&mut alice, space, 1, b"after replacement").await;
+    assert!(
+        delivers(&mut new, &sent).await,
+        "replacement subscription survived"
+    );
+    alice.close().await;
+    drop((new, q));
+    r.stop().await;
 }
 
 /// The same authenticated home session arrives directly and via a forwarding peer.
 async fn two_routes(env: Env) {
-    let (r, org, mut h, mut q) = two_neighbors(&env, true).await;
+    let (r, org, mut h, mut q, ..) = two_neighbors(&env, true).await;
     let bob = org.identity();
     let mut alice = Client::connect(r.addr, &env.ca, &env.org.identity()).await;
     let space = create_space(&mut alice).await;
@@ -1866,7 +1942,7 @@ async fn two_routes(env: Env) {
 /// One request has reached Q and a second is looking for another space when H disconnects.
 /// Complete the lookup as soon as Q hears the end of the first relay.
 async fn late_lookup(env: Env) {
-    let (r, org, mut h, mut q) = two_neighbors(&env, false).await;
+    let (r, org, mut h, mut q, ..) = two_neighbors(&env, false).await;
     let bob = org.identity();
     let session = SessionId::from_bytes(random16());
     let device = bob.device;
@@ -1929,7 +2005,7 @@ async fn late_lookup(env: Env) {
 /// A broker in the middle looks for the space before it passes a request on. When the session of that
 /// request ends meanwhile, or a later one follows it, the sequencer hears of the later one alone.
 async fn ended_in_the_middle(env: Env) {
-    let (r, h_org, mut h, mut q) = two_neighbors(&env, false).await;
+    let (r, h_org, mut h, mut q, ..) = two_neighbors(&env, false).await;
     let mut id = 0;
     for ends in [true, false] {
         let bob = h_org.identity();

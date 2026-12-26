@@ -436,7 +436,6 @@ struct Link {
     ready: Arc<LinkReady>,
     priority: mpsc::Sender<PeerMessage>,
     normal: mpsc::Sender<PeerMessage>,
-    epoch: u64,
     /// Ends the link. A revocation that cannot be handed over, or that the peer's side could
     /// not apply for a passing reason, resets the link: when it comes up again, every
     /// revocation of a homed principal is sent again in full (§18.6), so none is lost while
@@ -561,7 +560,6 @@ pub(crate) struct Federation {
     pub(crate) sessions: Arc<Sessions>,
     pub(crate) router: Arc<Router>,
     links: Mutex<BTreeMap<BrokerId, Link>>,
-    link_epoch: AtomicU64,
     next_id: AtomicU64,
     /// The questions waiting for an answer, with the peer asked. An entry leaves when its
     /// answer arrives, when its asker stops waiting (whatever the reason), or when the link to
@@ -728,6 +726,8 @@ impl Federation {
         .map_err(|_| config("unusable TLS identity or peer CA"))?;
         let room = |peer: &BrokerId| {
             let room = Room {
+                serving: tokio::sync::Mutex::new(()),
+                latest: Mutex::new(CancellationToken::new()),
                 all: Semaphore::new(IN_FLIGHT),
                 others: Semaphore::new(OTHERS),
                 additions: Semaphore::new(ADDITIONS),
@@ -747,7 +747,6 @@ impl Federation {
             sessions,
             router,
             links: Mutex::new(BTreeMap::new()),
-            link_epoch: AtomicU64::new(0),
             next_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
             rooms,
@@ -897,6 +896,7 @@ impl Federation {
         build: impl FnOnce(u64) -> PeerMessage,
     ) -> Result<PeerMessage, Silence> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let link = self.link(peer).ok_or(Silence::NotAsked)?;
         let question = build(id);
         let until = tokio::time::Instant::now() + ANSWER_WAIT;
         let room = self.rooms.get(&peer).ok_or(Silence::NotAsked)?;
@@ -925,8 +925,8 @@ impl Federation {
             federation: self,
             id,
         };
-        match tokio::time::timeout_at(until, self.send(peer, question)).await {
-            Ok(true) => {}
+        match tokio::time::timeout_at(until, link.normal.send(question)).await {
+            Ok(Ok(())) => {}
             _ => return Err(Silence::NotAsked),
         }
         match tokio::time::timeout_at(until, answer).await {
@@ -1387,6 +1387,9 @@ impl Federation {
 /// What this broker may have open at one peer: as much as the peer works on at once, for past that it
 /// answers nothing. Further questions wait for room, so a silent peer holds up only its own.
 struct Room {
+    /// Only one link may use the peer's session tables, through the end of cleanup.
+    serving: tokio::sync::Mutex<()>,
+    latest: Mutex<CancellationToken>,
     all: Semaphore,
     /// All but [`PeerMessage::Locate`] ([`OTHERS`]).
     others: Semaphore,
@@ -1888,8 +1891,21 @@ where
     };
     let (priority, mut priority_rx) = mpsc::channel(LANE);
     let (normal, mut normal_rx) = mpsc::channel(LANE);
-    let epoch = federation.link_epoch.fetch_add(1, Ordering::Relaxed);
+    // Retire the previous owner before exposing a new link. A third arrival
+    // also cancels a replacement that is still waiting for the old cleanup.
+    let Some(room) = federation.rooms.get(&peer) else {
+        return;
+    };
     let reset = shared.cancel.child_token();
+    std::mem::replace(
+        &mut *room.latest.lock().unwrap_or_else(|e| e.into_inner()),
+        reset.clone(),
+    )
+    .cancel();
+    let _serving = room.serving.lock().await;
+    if reset.is_cancelled() {
+        return;
+    }
     let ready = Arc::new(LinkReady::default());
     federation
         .links
@@ -1901,7 +1917,6 @@ where
                 ready: ready.clone(),
                 priority: priority.clone(),
                 normal,
-                epoch,
                 reset: reset.clone(),
             },
         );
@@ -2085,21 +2100,17 @@ where
         }
     }
     reset.cancel();
-    // The link is gone: forget it (unless a newer one replaced it), end the proxied sessions it
-    // carried, and end the home sessions whose devices used it; those devices resume from their
-    // cursors.
-    {
-        let mut links = federation.links.lock().unwrap_or_else(|e| e.into_inner());
-        if links.get(&peer).is_some_and(|link| link.epoch == epoch) {
-            links.remove(&peer);
-            // No answer can come over a link that is gone: its askers stop waiting now.
-            federation
-                .pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|_, (asked, _)| *asked != peer);
-        }
-    }
+    // The next owner cannot publish a link until all these tables are drained.
+    federation
+        .links
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&peer);
+    federation
+        .pending
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|_, (asked, _)| *asked != peer);
     let homes = federation
         .homes
         .lock()
@@ -2113,13 +2124,17 @@ where
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .retain(|_, entry| entry.disconnect(peer));
-    let homed: Vec<(DeviceId, SessionId)> = federation
+    let mut homed = Vec::new();
+    federation
         .forwarded
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .filter_map(|(device, peers)| peers.get(&peer).map(|session| (*device, *session)))
-        .collect();
+        .retain(|device, peers| {
+            if let Some(session) = peers.remove(&peer) {
+                homed.push((*device, session));
+            }
+            !peers.is_empty()
+        });
     for (device, session) in homed {
         shared
             .hub
@@ -2370,6 +2385,9 @@ where
                 );
                 return true;
             };
+            let Some(reply) = federation.link(peer) else {
+                return false;
+            };
             let earlier = federation
                 .seen
                 .lock()
@@ -2421,8 +2439,9 @@ where
                         frames
                     }
                 };
-                federation
-                    .send(peer, PeerMessage::Response { id, frames })
+                let _ = reply
+                    .normal
+                    .send(PeerMessage::Response { id, frames })
                     .await;
                 drop(permit);
             });
