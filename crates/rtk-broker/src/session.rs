@@ -4452,6 +4452,7 @@ where
             .into_iter()
             .zip(allowed)
             .filter_map(|((seq, generation, record, _), class)| {
+                let class = class.negotiated(joins);
                 (class != ViewClass::Skip).then_some((seq, generation, record, class))
             })
             .collect();
