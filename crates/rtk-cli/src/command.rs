@@ -1711,6 +1711,7 @@ fn bundle_invocation(command: BundleCommand) -> Result<Invocation, SurfaceError>
                     spaces: space,
                     after: after.map(rtk_types::Seq),
                     include_outbox,
+                    qr_sequence: 0,
                     qr,
                 })
                 .map_err(|_| SurfaceError::Malformed)?,
@@ -5315,10 +5316,11 @@ where
         }
         let mut shown = false;
         let directory = invocation.bundle_output.as_deref();
-        let qr = operation == OperationId::BundleExport
-            && serde_json::from_slice::<BundleExportRequest>(&invocation.arguments)
-                .is_ok_and(|request| request.qr);
-        let print_qr = qr && directory.is_none() && !cli.json;
+        let qr = (operation == OperationId::BundleExport)
+            .then(|| serde_json::from_slice::<BundleExportRequest>(&invocation.arguments).ok())
+            .flatten()
+            .filter(|request| request.qr);
+        let print_qr = qr.is_some() && directory.is_none() && !cli.json;
         if (directory.is_some() || print_qr) && value["reply"]["status"] == "completed" {
             let result = &value["reply"]["result"];
             // What the backup holds and what it does not is read before the file is there.
@@ -5331,7 +5333,12 @@ where
                 result.clone()
             };
             match crate::transfer::export(&client, directory, &transfers, call_timeout, qr).await {
-                Ok(()) => shown = print_qr,
+                Ok(receipts) => {
+                    if operation == OperationId::BundleExport {
+                        value["reply"]["result"] = receipts;
+                    }
+                    shown = print_qr;
+                }
                 Err(outcome) => {
                     value = reported(
                         operation,

@@ -30062,6 +30062,14 @@
               "description": "Stage encoded QR parts instead of bundle files. Each part retains its sequence metadata.",
               "type": "boolean"
             },
+            "qr_sequence": {
+              "default": 0,
+              "description": "Zero-based QR sequence. Release its parts before requesting the next. An empty page ends the export.",
+              "format": "uint32",
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "integer"
+            },
             "spaces": {
               "items": {
                 "$ref": "#/$defs/SpaceId"
@@ -30086,7 +30094,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.bundle.export/4:request",
+      "$id": "urn:ratatoskr:cli.json.bundle.export/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Export bundles as caller-owned staged bytes; callers write files or render QR parts.",
@@ -30108,6 +30116,14 @@
           "default": false,
           "description": "Stage encoded QR parts instead of bundle files. Each part retains its sequence metadata.",
           "type": "boolean"
+        },
+        "qr_sequence": {
+          "default": 0,
+          "description": "Zero-based QR sequence. Release its parts before requesting the next. An empty page ends the export.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
         },
         "spaces": {
           "items": {

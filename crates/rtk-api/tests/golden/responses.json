@@ -479,7 +479,7 @@
       ],
       "status": "completed"
     },
-    "schema": "cli.json.bundle.export/4"
+    "schema": "cli.json.bundle.export/5"
   },
   "bundle.import": {
     "operation": "bundle.import",

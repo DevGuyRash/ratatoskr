@@ -351,6 +351,7 @@ async fn operational_bundle_settings_change_real_daemon_exports_after_restart() 
                 spaces: vec![up.solo.space],
                 after: None,
                 include_outbox: false,
+                qr_sequence: 0,
                 qr: false,
             })
             .await,

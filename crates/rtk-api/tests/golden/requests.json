@@ -234,7 +234,8 @@
     "after": null,
     "include_outbox": false,
     "spaces": [],
-    "qr": false
+    "qr": false,
+    "qr_sequence": 0
   },
   "bundle.import": {
     "uploads": [

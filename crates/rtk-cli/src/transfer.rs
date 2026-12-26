@@ -4,8 +4,8 @@ use qrcodegen::{QrCode, QrCodeEcc};
 use rtk_api::{
     OperationId,
     dto::{
-        AttachmentChunk, BlobReadRequest, BlobRequest, BlobWriteRequest, CompletedTransfer,
-        TransferId,
+        AttachmentChunk, BlobReadRequest, BlobRequest, BlobWriteRequest, BundleExportRequest,
+        CompletedTransfer, TransferId,
     },
 };
 use rtk_types::{HasOutcome, Outcome};
@@ -249,7 +249,7 @@ async fn qr_part(
     client: &SurfaceClient,
     transfer: &CompletedTransfer,
     timeout: Duration,
-    sequence: &mut usize,
+    sequence: u64,
 ) -> Result<PrintablePart, Outcome> {
     if transfer.size > rtk_proto::MAX_QR_PART_LEN as u64 {
         return Err(Outcome::Malformed);
@@ -257,14 +257,9 @@ async fn qr_part(
     let mut part = Vec::new();
     download(client, transfer.upload, transfer.size, timeout, &mut part).await?;
     let decoded = rtk_proto::QrPart::decode(&part).map_err(|err| err.outcome())?;
-    // The daemon returns complete sequences in export order. Only the part
-    // index restarts at zero when the next signed bundle begins.
-    if decoded.index() == 0 {
-        *sequence += 1;
-    }
     let name = format!(
         "sequence-{:06}-part-{:03}-of-{:03}",
-        *sequence,
+        sequence,
         decoded.index() + 1,
         decoded.total()
     );
@@ -287,88 +282,122 @@ pub async fn export(
     directory: Option<&Path>,
     result: &Value,
     timeout: Duration,
-    qr: bool,
-) -> Result<(), Outcome> {
-    let transfers: Vec<CompletedTransfer> =
+    mut qr: Option<BundleExportRequest>,
+) -> Result<Value, Outcome> {
+    let mut transfers: Vec<CompletedTransfer> =
         serde_json::from_value(result.clone()).map_err(|_| Outcome::Malformed)?;
     let mut written = Vec::new();
     let mut created = false;
-    let mut sequence = 0;
-    let saved = async {
-        let Some(directory) = directory else {
-            let mut stdout = tokio::io::stdout();
-            for transfer in &transfers {
-                let part = qr_part(client, transfer, timeout, &mut sequence).await?;
-                let page = format!("{}\n{}", part.name, terminal(&part.code));
-                stdout
-                    .write_all(page.as_bytes())
-                    .await
-                    .map_err(|_| Outcome::TargetUnavailable)?;
-            }
-            return stdout.flush().await.map_err(|_| Outcome::TargetUnavailable);
-        };
-        #[cfg(unix)]
-        tokio::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(directory)
-            .await
-            .map_err(|_| Outcome::TargetUnavailable)?;
-        #[cfg(windows)]
-        tokio::fs::create_dir(directory)
-            .await
-            .map_err(|_| Outcome::TargetUnavailable)?;
-        created = true;
-        #[cfg(windows)]
-        rtk_crypto::private_fs::restrict_empty_directory(directory)
-            .map_err(|_| Outcome::TargetUnavailable)?;
-        for (index, transfer) in transfers.iter().enumerate() {
-            let part = if qr {
-                Some(qr_part(client, transfer, timeout, &mut sequence).await?)
-            } else {
-                None
-            };
-            let name = part
-                .as_ref()
-                .map_or_else(|| format!("{:06}", index + 1), |part| part.name.clone());
-            let path = directory.join(format!("{name}.rtk"));
-            let mut options = tokio::fs::OpenOptions::new();
-            options.write(true).create_new(true);
+    let mut saved = Vec::new();
+    let result = async {
+        if let Some(directory) = directory {
             #[cfg(unix)]
-            options.mode(0o600);
-            let mut file = options
-                .open(&path)
+            tokio::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(directory)
                 .await
                 .map_err(|_| Outcome::TargetUnavailable)?;
-            written.push(path.clone());
-            if let Some(part) = part {
-                file.write_all(&part.bytes)
+            #[cfg(windows)]
+            tokio::fs::create_dir(directory)
+                .await
+                .map_err(|_| Outcome::TargetUnavailable)?;
+            created = true;
+            #[cfg(windows)]
+            rtk_crypto::private_fs::restrict_empty_directory(directory)
+                .map_err(|_| Outcome::TargetUnavailable)?;
+        }
+        let mut stdout = tokio::io::stdout();
+        while !transfers.is_empty() {
+            for (index, transfer) in transfers.iter().enumerate() {
+                let part = if let Some(request) = &qr {
+                    Some(
+                        qr_part(
+                            client,
+                            transfer,
+                            timeout,
+                            u64::from(request.qr_sequence) + 1,
+                        )
+                        .await?,
+                    )
+                } else {
+                    None
+                };
+                let Some(directory) = directory else {
+                    let part = part.ok_or(Outcome::Malformed)?;
+                    let page = format!("{}\n{}", part.name, terminal(&part.code));
+                    stdout
+                        .write_all(page.as_bytes())
+                        .await
+                        .map_err(|_| Outcome::TargetUnavailable)?;
+                    continue;
+                };
+                let name = part
+                    .as_ref()
+                    .map_or_else(|| format!("{:06}", index + 1), |part| part.name.clone());
+                let path = directory.join(format!("{name}.rtk"));
+                let mut options = tokio::fs::OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                options.mode(0o600);
+                let mut file = options
+                    .open(&path)
                     .await
                     .map_err(|_| Outcome::TargetUnavailable)?;
-                let vector = path.with_extension("svg");
-                let mut image = options
-                    .open(&vector)
+                written.push(path.clone());
+                if let Some(part) = part {
+                    file.write_all(&part.bytes)
+                        .await
+                        .map_err(|_| Outcome::TargetUnavailable)?;
+                    let vector = path.with_extension("svg");
+                    let mut image = options
+                        .open(&vector)
+                        .await
+                        .map_err(|_| Outcome::TargetUnavailable)?;
+                    written.push(vector);
+                    image
+                        .write_all(svg(&part.code).as_bytes())
+                        .await
+                        .map_err(|_| Outcome::TargetUnavailable)?;
+                    image
+                        .sync_all()
+                        .await
+                        .map_err(|_| Outcome::TargetUnavailable)?;
+                } else {
+                    download(client, transfer.upload, transfer.size, timeout, &mut file).await?;
+                }
+                file.sync_all()
                     .await
                     .map_err(|_| Outcome::TargetUnavailable)?;
-                written.push(vector);
-                image
-                    .write_all(svg(&part.code).as_bytes())
-                    .await
-                    .map_err(|_| Outcome::TargetUnavailable)?;
-                image
-                    .sync_all()
-                    .await
-                    .map_err(|_| Outcome::TargetUnavailable)?;
-            } else {
-                download(client, transfer.upload, transfer.size, timeout, &mut file).await?;
             }
-            file.sync_all()
+            // Keep the receipt for JSON output, but release every slot before
+            // asking the daemon for the next sequence (which can need all 256).
+            for transfer in transfers.drain(..) {
+                discard(client, transfer.upload, timeout).await;
+                saved.push(transfer);
+            }
+            let Some(request) = &mut qr else { break };
+            request.qr_sequence = request
+                .qr_sequence
+                .checked_add(1)
+                .ok_or(Outcome::Malformed)?;
+            let body = serde_json::to_vec(request).map_err(|_| Outcome::Malformed)?;
+            let reply = client
+                .call(OperationId::BundleExport.spec(), &body, timeout)
+                .await
+                .map_err(|err| err.outcome())?;
+            transfers =
+                serde_json::from_value(completed(&reply)?).map_err(|_| Outcome::Malformed)?;
+        }
+        if directory.is_none() {
+            stdout
+                .flush()
                 .await
                 .map_err(|_| Outcome::TargetUnavailable)?;
         }
-        Ok(())
+        serde_json::to_value(saved).map_err(|_| Outcome::Malformed)
     }
     .await;
-    if saved.is_err()
+    if result.is_err()
         && created
         && let Some(directory) = directory
     {
@@ -380,5 +409,5 @@ pub async fn export(
     for transfer in transfers {
         discard(client, transfer.upload, timeout).await;
     }
-    saved
+    result
 }

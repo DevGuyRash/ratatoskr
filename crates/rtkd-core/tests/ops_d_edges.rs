@@ -160,6 +160,7 @@ async fn bundle_import_reports_bad_and_incomplete_transfers_without_losing_other
                     spaces: vec![up.solo.space],
                     after: None,
                     include_outbox: false,
+                    qr_sequence: 0,
                     qr: false,
                 })
                 .await,

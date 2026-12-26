@@ -235,9 +235,9 @@
   },
   "bundle.export": {
     "outcomes": "5894bf9a0b2f78b7748f08b789440cb899a69bd35520d6080b49fe8e597d7537",
-    "request": "c1597fea96aa715c0e758d1d02d5a5c6dd36dcf7965c39d943ef7a49d00fa41a",
-    "response": "2279691aac2dff3bddc19fd2cf73b9fc02b0bcf351629bb730b2e34a6a9f6d78",
-    "schema": "cli.json.bundle.export/4"
+    "request": "bedd72cacc19f001c97adca5dc602dc1ae5ad856df16433810d1554eec7882b0",
+    "response": "c41efa5ea603a92a79af99d86b266dc1bc69bcc934b1548c27268685460a81f7",
+    "schema": "cli.json.bundle.export/5"
   },
   "bundle.import": {
     "outcomes": "5894bf9a0b2f78b7748f08b789440cb899a69bd35520d6080b49fe8e597d7537",
