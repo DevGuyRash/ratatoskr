@@ -1836,7 +1836,10 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             }
             queue_report(ctx, &report)?;
             reports.push(report);
-            if live && !retired_progress && let Some(join) = join {
+            if live
+                && !retired_progress
+                && let Some(join) = join
+            {
                 crate::activation::arrived(ctx, &header.statement, &statement, &join)?;
             }
             follow_chain(ctx, &annotation, &header, before)?;

@@ -9,7 +9,9 @@ pub(super) const FENCED: &str = "Stop work. Check the device, generation and exp
 const BROKER_WAIT: Duration = Duration::from_secs(30);
 
 /// A request names one audience. Only an explicit wake asks to activate its members (§6.3).
-pub(super) fn routing(input: &rtk_api::dto::RequestSubmitRequest) -> Result<(Audience, WakeRequest)> {
+pub(super) fn routing(
+    input: &rtk_api::dto::RequestSubmitRequest,
+) -> Result<(Audience, WakeRequest)> {
     let wake = if input.wake == WakeLevel::None {
         WakeRequest::none()
     } else {
