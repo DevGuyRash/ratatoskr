@@ -411,11 +411,18 @@ impl Connection {
     pub fn connector(&self, clock: Arc<dyn rtk_env::Clock>) -> Result<WssConnector> {
         let destination = rtk_net::Destination::parse(&self.broker.endpoint)?;
         let network = network(
-            &[(
-                destination.clone(),
-                self.broker.addresses.clone(),
-                self.broker.ca.clone(),
-            )],
+            &[
+                (
+                    WssConnector::https_destination(&destination)?,
+                    self.broker.addresses.clone(),
+                    self.broker.ca.clone(),
+                ),
+                (
+                    destination.clone(),
+                    self.broker.addresses.clone(),
+                    self.broker.ca.clone(),
+                ),
+            ],
             clock,
         )?;
         Ok(WssConnector::new(

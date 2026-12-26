@@ -31,7 +31,7 @@ use crate::wire::AuthorityAck;
 /// A boxed future the seams return.
 pub type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// The supervised org authority serves only pre-admission device-code frames (§4.2).
+/// The supervised org authority serves enrollment, membership and public KT reads (§4.2, §7.6).
 pub trait DeviceCodeService: Send + Sync {
     /// Check standing with the issuing authority, including after broker restarts.
     fn active(
@@ -51,12 +51,85 @@ pub trait DeviceCodeService: Send + Sync {
         address: std::net::IpAddr,
         body: Bytes,
     ) -> Pending<'_, BrokerResult<DeviceCodeReply>>;
+    /// Hand the authority a page of `principal`'s identity journal (§4.1, §4.6, §12.9): it holds
+    /// the principal's devices, codes and controllers to what that says. `None` for a principal it
+    /// did not enroll.
+    fn follow(
+        &self,
+        principal: rtk_types::PrincipalId,
+        page: JournalPage,
+    ) -> Pending<'_, BrokerResult<Option<Followed>>>;
+    /// Serve the very log members pinned. An unavailable service must never
+    /// switch a reader to the broker's independent local log.
+    fn transparency(
+        &self,
+        _query: TransparencyQuery,
+    ) -> Pending<'_, BrokerResult<Option<Vec<u8>>>> {
+        Box::pin(async {
+            Err(crate::BrokerError::refused(
+                rtk_types::Outcome::TargetUnavailable,
+            ))
+        })
+    }
+    /// Whom the authority revoked since `from`, a place in its own journal, and where to go on.
+    fn revoked(&self, from: u64) -> Pending<'_, BrokerResult<(u64, Vec<rtk_types::PrincipalId>)>>;
 }
+
+/// Public exact-match KT operations on the log of a separate authority (§7.6).
+#[derive(serde::Serialize, serde::Deserialize)]
+pub enum TransparencyQuery {
+    Lookup(rtk_kt::LookupIdentifier),
+    Checkpoint,
+    Consistency { size: u64, root: [u8; 32] },
+}
+
+/// A page of a principal's identity journal, for the authority beside the broker.
+#[derive(Clone, Debug, Default)]
+pub struct JournalPage {
+    /// The position the page follows, and the last one it covers.
+    pub after: u64,
+    pub through: u64,
+    /// The end of the journal. Nothing is judged from a part of it.
+    pub head: u64,
+    /// The identity events between, with their positions and this broker's times.
+    pub entries: Vec<(u64, rtk_types::Timestamp, rtk_proto::AuthorityEvent)>,
+}
+
+/// How far the authority has read a principal's identity journal.
+pub struct Followed {
+    pub through: u64,
+    /// What it says of the principal now, once it has read all of it and that was due.
+    pub news: Option<News>,
+}
+
+/// What the authority says of a principal whose journal it read.
+pub struct News {
+    /// The authority's present certificate.
+    pub authority: rtk_identity::IdentityAuthorityKeyCertificate,
+    /// What KT is to say of the principal.
+    pub entry: rtk_kt::KtEntry,
+    /// As in [`Listing::recoveries`].
+    pub recoveries: Vec<rtk_identity::IdentityRecord>,
+    /// Its declarations of the principal's devices (§12.1), for the principal's journal.
+    pub declarations: Vec<rtk_identity::IdentityRecord>,
+    /// For a principal it revoked: the credential that names its org, and the signed word on which
+    /// the members of its spaces remove it (§4.7).
+    pub expelled: Vec<Expelled>,
+}
+
+/// A revoked principal's credential and the record of its expulsion.
+pub type Expelled = (
+    rtk_proto::Signed<rtk_proto::PrincipalCredential>,
+    rtk_identity::IdentityRecord,
+);
 
 /// Only an approved poll or a declaration has a principal to list.
 pub struct DeviceCodeReply {
     pub body: zeroize::Zeroizing<Vec<u8>>,
     pub admission: Option<Listing>,
+    /// The answer rests on this principal's identity journal, and the authority has not read it to
+    /// its present end: hand it over ([`DeviceCodeService::follow`]) and ask again.
+    pub unread: Option<rtk_types::PrincipalId>,
 }
 
 /// A principal as the org's authority lists it, supplied independently of the device that asks.

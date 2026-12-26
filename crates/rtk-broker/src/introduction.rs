@@ -170,16 +170,44 @@ where
     let scope = Scope::Principal(caller.principal);
     let lock = shared.scope_lock(scope);
     let _guard = lock.lock().await;
-    let mut txn = shared
-        .journals
-        .primary
-        .begin_apply(JournalKind::Authority, scope, None)
-        .await?;
-    let mut devices: Vec<DeviceId> = read(&mut txn, cards_key()).await?.unwrap_or_default();
+    // Checking other devices can call the enrollment service or repair this
+    // very scope. Do that before taking its writer, then re-read the card list
+    // under the fence so a second broker cannot lose a concurrent publication.
+    let (mut txn, mut devices, removed) = loop {
+        let mut removed = std::collections::BTreeSet::new();
+        let head = shared
+            .journals
+            .primary
+            .applied_head(JournalKind::Authority, scope)
+            .await?;
+        let before: Vec<DeviceId> = shared
+            .journals
+            .authority_state(scope, cards_key())
+            .await?
+            .map(|bytes| decode(&bytes))
+            .transpose()?
+            .unwrap_or_default();
+        if !before.contains(&caller.device) {
+            for &device in &before {
+                if shared.is_revoked(caller.principal, device).await? {
+                    removed.insert(device);
+                }
+            }
+        }
+        let mut txn = shared
+            .journals
+            .primary
+            .begin_apply(JournalKind::Authority, scope, None)
+            .await?;
+        let devices: Vec<DeviceId> = read(&mut txn, cards_key()).await?.unwrap_or_default();
+        if devices == before && txn.head() == head && !shared.journals.needs_repair(scope) {
+            break (txn, devices, removed);
+        }
+    };
     if !devices.contains(&caller.device) {
         let mut kept = Vec::new();
         for device in devices {
-            if shared.is_revoked(caller.principal, device).await? {
+            if removed.contains(&device) {
                 txn.delete(card_key(device)).await?;
             } else {
                 kept.push(device);

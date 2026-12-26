@@ -1,7 +1,6 @@
-#[path = "common/retention.rs"]
-mod retention;
-#[tokio::test]
-async fn pre_retention_database_reopens_with_its_prior_results_preserved() {
+#[test]
+fn unmarked_primary_is_refused_without_modifying_the_database() {
+    use rtk_types::{HasOutcome, Outcome};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("primary.db");
     let connection = rusqlite::Connection::open(&path).unwrap();
@@ -19,20 +18,12 @@ async fn pre_retention_database_reopens_with_its_prior_results_preserved() {
             rusqlite::params![[1u8; 16], [1u8; 32], b"old-cipher"],
         )
         .unwrap();
-    let primary = rtk_store::SqlitePrimaryStore::open(&path).unwrap();
-    assert_eq!(
-        rtk_store::PrimaryStore::read_space_from(
-            &primary,
-            rtk_types::SpaceId::from_bytes([1; 16]),
-            rtk_types::Seq(0),
-            10
-        )
-        .await
-        .unwrap()[0]
-            .ciphertext,
-        b"old-cipher"
-    );
-    retention::conformance(&primary).await;
+    let before = std::fs::read(&path).unwrap();
+    let error = rtk_store::SqlitePrimaryStore::open(&path).err().unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(error.outcome(), Outcome::CapabilityAbsent);
+    assert!(error.to_string().contains("development build"));
+    assert!(error.to_string().contains("Set it up anew"));
     let prior: Vec<u8> = connection
         .query_row(
             "SELECT value FROM sequenced_dedup WHERE space_id=?1",

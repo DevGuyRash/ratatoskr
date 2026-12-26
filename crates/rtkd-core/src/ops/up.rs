@@ -20,6 +20,7 @@ pub(super) async fn dispatch(
         return Err(Error::denied("the installation chooses its broker"));
     }
     let host = owner.as_ref().unwrap_or(&endpoint);
+    let select = input.broker.is_some() && !host.is_installed();
     let broker = match input.broker {
         Some(broker) => Some(broker),
         None if owner.is_some() => host.installed_remote(&config).await?,
@@ -27,12 +28,23 @@ pub(super) async fn dispatch(
     };
     let embedded_broker = if let Some(broker) = broker {
         if let Err(error) = host.start_remote_broker(&broker).await {
-            return crate::api::reported(
-                operation,
+            let reason = error.reason().unwrap_or("remote broker attachment");
+            let with_clock;
+            let reason = if matches!(
                 error.outcome(),
-                None,
-                error.reason().or(Some("remote broker attachment")),
-            );
+                Outcome::TargetUnavailable | Outcome::PolicyInputStale
+            ) && host.endpoint().clock_difference().is_some()
+                && reason != rtk_sdk::CLOCKS_APART
+            {
+                with_clock = format!("{reason}. {}", super::CLOCK_HINT);
+                &with_clock
+            } else {
+                reason
+            };
+            return crate::api::reported(operation, error.outcome(), None, Some(reason));
+        }
+        if select && config.broker_endpoint() != Some(broker.as_str()) {
+            context.config.select_broker(broker).await?;
         }
         false
     } else {

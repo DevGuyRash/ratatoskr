@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use rtk_proto::{AuthorityEvent, CardSubject, RevocationTarget, Scope, VisibilityTarget};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore, SequencerLease};
-use rtk_types::{Discoverability, DurationMs, Outcome, Timestamp};
+use rtk_types::{Discoverability, DurationMs, Generation, Outcome, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::context::{Caller, Shared};
@@ -35,7 +35,29 @@ where
         return Ok(lease);
     }
     let fenced = shared.journals.authority.head(scope).await?.generation;
+    if scope == crate::kt::scope(&shared.keys)? {
+        crate::tenure::require_last(&shared.state_directory, fenced)?;
+    }
+    take(shared, scope, fenced).await
+}
+
+/// Acquire `scope` above `fenced` and fence the authority journal.
+pub(crate) async fn take<P, J>(
+    shared: &Shared<P, J>,
+    scope: Scope,
+    fenced: Generation,
+) -> BrokerResult<SequencerLease>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
     let lease = shared.leases.acquire(scope, fenced).await?;
+    if scope == crate::kt::scope(&shared.keys)?
+        && let Err(error) = crate::tenure::note(&shared.state_directory, lease.generation)
+    {
+        shared.leases.release(scope);
+        return Err(error);
+    }
     if let Err(error) = shared
         .journals
         .authority
@@ -77,6 +99,10 @@ where
 {
     shared.journals.require_not_fail_closed()?;
     let status = &submit.status.statement;
+    // A foreign principal's probation comes with its authenticated home session.
+    if crate::identity_admission::Vouched::abroad(shared, status.org) {
+        return Err(BrokerError::refused(Outcome::NotAdmitted));
+    }
     let now = shared.now();
     if status.version == 0 || status.issued_at > now {
         return Err(BrokerError::refused(Outcome::PolicyInputStale));
@@ -351,21 +377,98 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let RevocationTarget::Principal(principal) = submit.revocation.target else {
-        return Err(BrokerError::refused(Outcome::PolicyDenied));
-    };
+    let principal = submit.expulsion.statement.principal;
     crate::identity::authority_access(shared, &submit.access, principal).await?;
-    // As of its issuance: one that lapsed since still says whose it is.
-    let credential = &submit.credential;
-    let verified =
-        crate::session::verify_credential(shared, credential, credential.statement.issued_at)
-            .await?;
-    if verified.principal_id != principal {
+    if submit.expulsion.statement.device.is_some() {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
-    let lock = shared.scope_lock(Scope::Principal(principal));
+    let word = rtk_identity::IdentityRecord::Expulsion {
+        expulsion: submit.expulsion,
+        authority: submit.access.authority,
+    };
+    let org = submit.credential.statement.org;
+    let ack = expel(shared, sessions, principal, (submit.credential, word)).await?;
+    if let Some(mut entry) = crate::kt::held(shared, principal).await?
+        && (!entry.devices.is_empty() || !entry.custodian_keys.is_empty())
+    {
+        let previous = crate::wire::kt_entry_digest(&entry)?;
+        entry.devices.clear();
+        entry.custodian_keys.clear();
+        crate::kt::publish(
+            shared,
+            crate::kt::Replaces::Exactly(org, Some(previous)),
+            rtk_kt::LookupIdentifier::Principal(principal),
+            entry,
+            shared.now(),
+        )
+        .await?;
+    }
+    Ok(ack)
+}
+
+/// One journal entry is both the revocation and the signed decision that members read (§4.7).
+pub(crate) async fn expel<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    sessions: &Sessions,
+    principal: rtk_types::PrincipalId,
+    (credential, word): crate::router::Expelled,
+) -> BrokerResult<AuthorityAck>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let rtk_identity::IdentityRecord::Expulsion {
+        expulsion,
+        authority,
+    } = &word
+    else {
+        return Err(BrokerError::refused(Outcome::PolicyDenied));
+    };
+    let org = credential.statement.org;
+    let trust = crate::org_root::trust(shared, org).await?;
+    let (root, _) = trust.current()?;
+    rtk_identity::Expulsion::verify(expulsion, authority, root, shared.now())
+        .map_err(|_| BrokerError::refused(Outcome::SignatureInvalid))?;
+    let verified =
+        crate::session::verify_credential(shared, &credential, credential.statement.issued_at)
+            .await?;
+    if verified.principal_id != principal || expulsion.statement.principal != principal {
+        return Err(BrokerError::refused(Outcome::PolicyDenied));
+    }
+    let target = expulsion.statement.target();
+    let event = rtk_identity::IdentityEvent::Record(word)
+        .to_authority()
+        .map_err(|_| BrokerError::refused(Outcome::Malformed))?;
+    let scope = Scope::Principal(principal);
+    let lock = shared.scope_lock(scope);
     let _serial = lock.lock().await;
-    commit_revocation_locked(shared, sessions, credential, submit.revocation).await
+    let deduplicated = shared.journals.holds(scope, event.dedup_key()?).await?;
+    let receipt =
+        crate::identity::journal_locked(shared, principal, &event, Some(credential.clone()))
+            .await?;
+    // The same word may already be present as a plain identity submission. Deduplication then kept that entry without its revocation projection.
+    let (_, key) = crate::journal::revocation_state(&target);
+    if shared.journals.authority_state(scope, key).await?.is_none() {
+        let mut id = [0; 16];
+        id.copy_from_slice(&event.dedup_key()?.0[..16]);
+        return commit_revocation_locked(
+            shared,
+            sessions,
+            &credential,
+            RevokeSubmit {
+                id: rtk_proto::RevocationId::from_bytes(id),
+                target,
+                compromised_since: None,
+                requested_at: shared.now(),
+            },
+        )
+        .await;
+    }
+    enforce(shared, sessions, &target);
+    Ok(AuthorityAck {
+        position: receipt.receipt.statement.position,
+        deduplicated,
+    })
 }
 
 /// Commit and enforce a revocation, for a caller that holds the lock of its scope.
@@ -639,11 +742,10 @@ where
                     continue;
                 };
                 // A journaled removal that has the credential with it is itself the revocation.
-                let event = match crate::journal::removal_in(&event) {
-                    Some(removal) if data.credential.is_some() => {
-                        crate::journal::revocation_by(&removal)?
-                    }
-                    _ => event,
+                let event = if data.credential.is_some() {
+                    crate::journal::identity_revocation(&event)?.unwrap_or(event)
+                } else {
+                    event
                 };
                 let AuthorityEvent::Revocation { target, .. } = &event else {
                     continue;
@@ -963,18 +1065,8 @@ where
         if caller.probationary {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
-        if !retry
-            && !shared.limiter.allow_identity(
-                "card-creation",
-                caller,
-                shared.rates.card_creation,
-                &shared.rates,
-                now,
-            )
-        {
-            return Err(BrokerError::Overloaded {
-                retry_after: DurationMs::from_millis(shared.rates.card_creation.per_ms),
-            });
+        if !retry {
+            shared.charge_card(caller, now)?;
         }
     }
     let event = AuthorityEvent::VisibilityChange {

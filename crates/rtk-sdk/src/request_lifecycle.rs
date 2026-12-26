@@ -33,7 +33,34 @@ pub(crate) enum Change {
         reason: Outcome,
     },
 }
+
+fn cites_locator(evidence: &[AcceptanceEvidence]) -> bool {
+    evidence
+        .iter()
+        .any(|item| matches!(item, AcceptanceEvidence::Locator(_)))
+}
+
+// Both wire forms carry evidence inside the control, outside SealedBody::refs.
+// Check again when an offline draft is released (§23.4).
+pub(crate) fn control_cites_locator(name: &str, body: &[u8]) -> bool {
+    // Malformed controls cannot supply evidence and retain their usual validation outcome.
+    match name {
+        CONTROL => rtk_codec::from_slice::<Change>(body).is_ok_and(|change| change.cites_locator()),
+        crate::acceptance::CONTROL => rtk_codec::from_slice::<Signed<AcceptanceStatement>>(body)
+            .is_ok_and(|signed| cites_locator(&signed.statement.evidence)),
+        _ => false,
+    }
+}
+
 impl Change {
+    fn cites_locator(&self) -> bool {
+        match self {
+            Self::Accept(a) => cites_locator(&a.statement.evidence),
+            Self::DisputeEvidence { evidence, .. } => cites_locator(evidence),
+            Self::Redrive { .. } | Self::DeadLetter { .. } => false,
+        }
+    }
+
     fn request(&self) -> RequestId {
         match self {
             Self::Accept(a) => a.statement.request,
@@ -323,6 +350,9 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, space: SpaceId, change: Change) -> Result
     let held = crate::request::require(ctx.tx, space, change.request())?;
     let principal = ctx.principal()?;
     authorize(ctx, &held, principal, ctx.inner.device, &change, ctx.now)?;
+    if change.cites_locator() {
+        crate::withdrawal::require_named(ctx.tx, "locator")?;
+    }
     let mut lifecycle = load(ctx, &held)?;
     let preview_at = ctx.now.max(lifecycle.observed_at());
     match &change {

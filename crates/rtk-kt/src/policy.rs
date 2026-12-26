@@ -286,9 +286,10 @@ impl WitnessList {
         minimum: usize,
         pool: &crate::WitnessPool,
     ) -> Result<(), KtError> {
-        if self.k < 2 || self.witnesses.iter().any(|w| !pool.contains(w, now)) {
+        if self.k < 2 {
             return Err(KtError::WitnessListInvalid);
         }
+        pool.require_eligible(&self.witnesses, now)?;
         let statements = self
             .witnesses
             .iter()

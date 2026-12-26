@@ -93,6 +93,13 @@ async fn a_name_lists_nobody_and_a_controller_lists_edits_and_unlists() {
             "accepted_operations": ["review"],
             "accepts_introductions": true,
             "wake_tier": "D",
+            "declared_enforcement": "X1",
+            "declared_reach": "R3",
+            "declared_disclosure": {
+                "label": "transparent", "history": "transparent since creation",
+                "bridges": [{"platform":"chat", "mode":"mirror"}],
+                "webhooks": 2, "notify_registrations": 1
+            },
             "gateway": "https://gw.example",
         }}),
     )
@@ -104,6 +111,25 @@ async fn a_name_lists_nobody_and_a_controller_lists_edits_and_unlists() {
         vec![listed.card.unwrap().decode().unwrap()],
         "the controller sees the card exactly as the public does"
     );
+    let page: Page<CardResult> = rtk(
+        &daemon,
+        &["directory", "search"],
+        json!({
+            "query":"Reviews Rust", "direct_fetch_disclosed":true, "page":{"limit":10}
+        }),
+    )
+    .await;
+    assert_eq!(page.items.len(), 1);
+    let result = &page.items[0];
+    assert_eq!(result.name, "Ada Quill");
+    assert_eq!(result.principal, Some(public[0].owner));
+    assert_eq!(result.declared_wake_tier, Some(WakeTier::D));
+    assert_eq!(
+        result.declared_enforcement,
+        Some(rtk_types::EnforcementClass::X1)
+    );
+    assert_eq!(result.declared_reach, Some(rtk_types::ReachClass::R3));
+    assert_eq!(result.declared_disclosure.as_ref().unwrap().webhooks, 2);
     let card = &public[0];
     assert_eq!(
         card.name, "Ada Quill",
@@ -115,7 +141,12 @@ async fn a_name_lists_nobody_and_a_controller_lists_edits_and_unlists() {
     assert_eq!(card.gateway.as_deref(), Some("https://gw.example"));
     let availability = card.availability.unwrap();
     assert!(availability.accepts_introductions);
-    assert_eq!(availability.wake_tier, WakeTier::D);
+    assert_eq!(availability.wake_tier, Some(WakeTier::D));
+    assert_eq!(
+        availability.declared_enforcement,
+        Some(rtk_types::EnforcementClass::X1)
+    );
+    assert_eq!(availability.declared_reach, Some(rtk_types::ReachClass::R3));
 
     let edited: ListingView = rtk(
         &daemon,
@@ -127,6 +158,22 @@ async fn a_name_lists_nobody_and_a_controller_lists_edits_and_unlists() {
     let public = search(&daemon, "rust and go").await;
     assert_eq!(public.len(), 1);
     assert_eq!(public[0].gateway, None);
+    assert_eq!(public[0].availability, Some(availability));
+    assert_eq!(
+        public[0].label,
+        Some(rtk_types::ConfidentialityLabel::Transparent)
+    );
+    assert_eq!(public[0].label_history, "transparent since creation");
+    let summary = public[0].egress.as_ref().unwrap();
+    assert_eq!(summary.webhooks, 2);
+    assert_eq!(summary.notify_registrations, 1);
+    assert_eq!(
+        summary.bridges,
+        [rtk_proto::CardBridge {
+            platform: "chat".into(),
+            mode: rtk_proto::BridgeMode::Mirror
+        }]
+    );
     assert_eq!(
         public[0].name, "Ada Quill",
         "an edit keeps the other fields"
@@ -138,6 +185,30 @@ async fn a_name_lists_nobody_and_a_controller_lists_edits_and_unlists() {
         Outcome::Overloaded,
     )
     .await;
+
+    // A null class is a change, governed by the same hourly limit as a new value.
+    for field in ["wake_tier", "declared_reach", "declared_enforcement"] {
+        refused(
+            &daemon,
+            &["directory", "edit"],
+            json!({"card": {(field): null}}),
+            Outcome::Overloaded,
+        )
+        .await;
+    }
+
+    let cleared: ListingView = rtk(
+        &daemon,
+        &["directory", "edit"],
+        json!({"card":{"declared_disclosure":null}}),
+    )
+    .await;
+    assert_eq!(cleared.visibility, Discoverability::Listed);
+    let public = search(&daemon, "rust and go").await;
+    assert_eq!(public.len(), 1);
+    assert_eq!(public[0].availability, Some(availability));
+    assert!(public[0].label.is_none() && public[0].egress.is_none());
+    assert!(public[0].label_history.is_empty());
 
     let hidden: ListingView = rtk(&daemon, &["directory", "unlist"], json!({})).await;
     assert_eq!(hidden.visibility, Discoverability::Private);
@@ -151,7 +222,11 @@ async fn a_name_lists_nobody_and_a_controller_lists_edits_and_unlists() {
     );
     let again: ListingView = rtk(&daemon, &["directory", "list"], json!({})).await;
     assert_eq!(again.visibility, Discoverability::Listed);
-    assert_eq!(search(&daemon, "ada").await.len(), 1);
+    let public = search(&daemon, "ada").await;
+    assert_eq!(public.len(), 1);
+    assert_eq!(public[0].availability, Some(availability));
+    assert!(public[0].label.is_none() && public[0].egress.is_none());
+    assert!(public[0].label_history.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

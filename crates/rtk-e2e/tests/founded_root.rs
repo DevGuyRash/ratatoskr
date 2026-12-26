@@ -2,6 +2,8 @@
 //! (PRD §18.6, §4.1), with the shipped programs alone: `rtkd org-root` on the operator's stopped
 //! daemon, `rtk org-root` on the running one, and `rtkd org-root repin` at each member.
 #![cfg(unix)]
+#[path = "../../rtk-broker/tests/common/mod.rs"]
+mod common;
 mod support;
 
 use rtk_api::{dto::UpRequest, ops};
@@ -11,6 +13,10 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 use support::{Daemon, completed};
+
+#[path = "support/home.rs"]
+mod homes;
+use homes::home;
 
 /// One offline `rtkd org-root` step: `carried` on its input, if any, and then the code it shows
 /// typed back, unless the person walks away there. What it printed, or what it said on refusing.
@@ -155,6 +161,10 @@ impl Member {
         ] {
             std::fs::write(state.path().join(file), bytes.unwrap()).unwrap();
         }
+        Self::enroll_at(operator, state, endpoint).await
+    }
+
+    async fn enroll_at(operator: &Daemon, state: tempfile::TempDir, endpoint: String) -> Self {
         let mut daemon = Daemon::resume(state).await;
         let ticket = done(operator, &["enroll", "--issue-ticket"]).await;
         let presented = done(&daemon, &["enroll", "--ticket", text(&ticket["handoff"])]).await;
@@ -236,8 +246,11 @@ async fn a_team_whose_operators_keys_were_stolen_goes_on_under_another_root() {
     let mut operator = Daemon::start_person().await;
     let rtkd = operator.executable().to_owned();
     attach_own(&operator).await;
+    let founder_home = home(operator.state.path());
     let mut prompt = Member::enroll(&operator).await;
     let mut late = Member::enroll(&operator).await;
+    let prompt_home = home(prompt.daemon.state.path());
+    let late_home = home(late.daemon.state.path());
     // The thief reached the operator's daemon and had it enroll somebody.
     let mut intruder = Member::enroll(&operator).await;
     let first = prompt.root().await;
@@ -328,6 +341,7 @@ async fn a_team_whose_operators_keys_were_stolen_goes_on_under_another_root() {
     let second = done(&operator, &["org-root", "get"]).await;
     assert_ne!(second["root"], first["root"]);
     assert_eq!(second["generation"], 1);
+    assert_eq!(home(operator.state.path()), founder_home);
     assert!(second["compromised_since"].is_null());
     // Their agents go on under it, one from before and one added since, also after later starts.
     drop(operator.process.take());
@@ -349,6 +363,7 @@ async fn a_team_whose_operators_keys_were_stolen_goes_on_under_another_root() {
     let up = prompt.up().await;
     assert_eq!(up["status"], "completed", "{up}");
     assert_eq!(prompt.root().await["root"], second["root"]);
+    assert_eq!(home(prompt.daemon.state.path()), prompt_home);
     // Whoever was expelled before stays out under the new root, signed with its key.
     let view = done(&prompt.daemon, &get).await;
     let leaving = &view["leaving"];
@@ -374,6 +389,7 @@ async fn a_team_whose_operators_keys_were_stolen_goes_on_under_another_root() {
     let up = late.up().await;
     assert_eq!(up["status"], "completed", "{up}");
     assert_eq!(late.root().await["root"], second["root"]);
+    assert_eq!(home(late.daemon.state.path()), late_home);
 
     // Both pinned the new root: the space they shared goes on.
     hears(&prompt.daemon, &late.daemon, &space, "we are still a team").await;
@@ -411,4 +427,383 @@ async fn a_team_whose_operators_keys_were_stolen_goes_on_under_another_root() {
         assert!(members.contains(&member.principal.as_str()));
     }
     assert!(!members.contains(&intruder.principal.as_str()));
+}
+
+struct Signers {
+    keys: Vec<tempfile::TempDir>,
+}
+
+impl Signers {
+    fn certify(rtkd: &Path, state: &str) -> Self {
+        let keys: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let public: Vec<_> = keys
+            .iter()
+            .map(|dir| {
+                let made = step(
+                    rtkd,
+                    &[
+                        "create",
+                        "--signer",
+                        "--key-dir",
+                        dir.path().to_str().unwrap(),
+                    ],
+                    None,
+                    true,
+                    None,
+                )
+                .unwrap();
+                text(&made[0]["fingerprint"]).to_owned()
+            })
+            .collect();
+        let mut args = vec!["certify", "--state-dir", state, "--threshold", "2"];
+        for key in &public {
+            args.extend(["--signer", key]);
+        }
+        let pin = step(rtkd, &args, None, true, None).unwrap();
+        assert!(pin[0]["pin"].is_string());
+        // Once pinned, even the founder cannot reset the threshold this way.
+        assert!(step(rtkd, &args, None, true, None).is_err());
+        Self { keys }
+    }
+
+    fn rotate(&self, rtkd: &Path, state: &str) -> (Value, Value) {
+        let proposal = step(rtkd, &["rotate", "--state-dir", state], None, true, None).unwrap();
+        let mut rotation = proposal[0].clone();
+        assert_eq!(rotation["signatures_missing"], 2);
+        for (i, key) in self.keys.iter().take(2).enumerate() {
+            let signed = step(
+                rtkd,
+                &["sign", "--key-dir", key.path().to_str().unwrap()],
+                Some(&rotation.to_string()),
+                true,
+                None,
+            )
+            .unwrap();
+            rotation = signed[0].clone();
+            assert_eq!(rotation["signatures_missing"], 1 - i);
+            let installed = step(
+                rtkd,
+                &["install", "--state-dir", state],
+                Some(&rotation.to_string()),
+                true,
+                None,
+            );
+            if i == 0 {
+                assert!(installed.is_err());
+            } else {
+                let receipt = installed.unwrap();
+                return (signed[1].clone(), receipt[0].clone());
+            }
+        }
+        unreachable!()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_founder_needs_the_pinned_signers_to_rotate() {
+    let mut founder = Daemon::start_person().await;
+    attach_own(&founder).await;
+    let before = done(&founder, &["org-root", "get"]).await;
+    let rtkd = founder.executable().to_owned();
+    let state = founder.state.path().to_str().unwrap().to_owned();
+    drop(founder.process.take());
+    let signers = Signers::certify(&rtkd, &state);
+    signers.rotate(&rtkd, &state);
+    founder.restart().await;
+    attach_own(&founder).await;
+    let after = done(&founder, &["org-root", "get"]).await;
+    assert_eq!(after["generation"], 1);
+    assert_ne!(after["root"], before["root"]);
+    assert_eq!(after["signer_threshold"], 2);
+    drop(founder);
+}
+
+/// The shipped broker with independent primary and journal stores. Bootstrap
+/// the founder only once. Every restart has to read the same journals.
+struct Site {
+    config: std::path::PathBuf,
+    directory: std::path::PathBuf,
+    endpoint: String,
+}
+impl Site {
+    fn new(env: &common::Env, operator: &Daemon) -> Self {
+        let directory = env.path("broker");
+        let key = rtk_sdk::local_broker::key(&directory).unwrap();
+        let bootstrap = operator.public_bootstrap();
+        let identity = bootstrap.identity;
+        let entry = rtk_kt::KtEntry {
+            principal: identity.credential.statement.principal_id,
+            devices: vec![identity.certificate.statement],
+            custodian_keys: vec![],
+            controller_set: identity.credential.statement.controller_set.clone(),
+            credentials: vec![identity.credential.statement],
+            attributes: vec![],
+        };
+        std::fs::write(
+            directory.join("kt-bootstrap-founder.rce"),
+            rtk_codec::to_vec(&entry).unwrap(),
+        )
+        .unwrap();
+        let config = common::write_config_for(
+            env,
+            &directory,
+            &common::Stores::main(env),
+            &[&bootstrap.anchor],
+            "",
+        );
+        let address = format!("127.0.0.1:{}", rtk_testkit::free_port());
+        let endpoint = format!("wss://{address}/v1/ws");
+        let mut settings: toml::Table =
+            toml::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        settings["server"]["listen"] = address.into();
+        settings["state"]
+            .as_table_mut()
+            .unwrap()
+            .insert("member_operated_log".into(), true.into());
+        std::fs::write(&config, toml::to_string(&settings).unwrap()).unwrap();
+        operator.provision_remote(&rtkd_core::endpoint::RemoteBrokerProvision {
+            endpoint: endpoint.clone(),
+            broker: key,
+            anchor: bootstrap.anchor,
+            ca: env.ca.cert_der().to_vec(),
+            addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+        });
+        std::fs::write(
+            operator.state.path().join("kt-trust.rce"),
+            rtk_codec::to_vec(&rtk_sdk::local_broker::kt_trust(&directory).unwrap()).unwrap(),
+        )
+        .unwrap();
+        Self {
+            config,
+            directory,
+            endpoint,
+        }
+    }
+
+    async fn start(&self) -> support::Process {
+        let (process, _, mode) =
+            support::Process::broker(&self.config, &self.directory.join("captures"), None, false)
+                .await;
+        assert_eq!(mode, "Serving");
+        let mut settings: toml::Table =
+            toml::from_str(&std::fs::read_to_string(&self.config).unwrap()).unwrap();
+        settings["state"]
+            .as_table_mut()
+            .unwrap()
+            .remove("bootstrap_kt");
+        std::fs::write(&self.config, toml::to_string(&settings).unwrap()).unwrap();
+        process
+    }
+
+    async fn member(&self, operator: &Daemon) -> Member {
+        let state = tempfile::tempdir().unwrap();
+        for file in ["remote-broker.rce", "kt-trust.rce"] {
+            std::fs::copy(operator.state.path().join(file), state.path().join(file)).unwrap();
+        }
+        Member::enroll_at(operator, state, self.endpoint.clone()).await
+    }
+
+    async fn attach(&self, operator: &mut Daemon) {
+        operator.restart().await;
+        done(operator, &["up", "--broker", &self.endpoint]).await;
+    }
+}
+
+on_both! {
+    an_authority_objection_survives_an_interrupted_replacement => objection;
+    a_sleeping_member_checks_every_step_of_the_founders_rotation => late_member;
+    a_broker_pinned_ahead_keeps_the_steps_for_sleeping_members => ahead;
+}
+
+/// §12.9. The single controller proposes and the identity authority objects.
+/// Replaying after a change of both keys must still show no pending change.
+async fn objection(env: common::Env) {
+    use rtk_crypto::KeyStore;
+    use rtk_proto::{ControllerSetChange as Change, KeyMaterial};
+    let mut operator = Daemon::start_person().await;
+    let principal = operator
+        .public_bootstrap()
+        .identity
+        .credential
+        .statement
+        .principal_id;
+    let rtkd = operator.executable().to_owned();
+    let state = operator.state.path().to_str().unwrap().to_owned();
+    drop(operator.process.take());
+    // Sign the three CLI inputs with the two keys of this disposable test founder.
+    let [working, recovery] = {
+        let directory = operator.state.path().join("endpoint");
+        let machine = rtk_crypto::MachineId::detect().unwrap();
+        let unlock =
+            rtk_crypto::MachineKey::load_or_create(&directory.join("machine.key")).unwrap();
+        let keys = rtk_crypto::FileKeyStore::open(
+            &directory.join("keys.rce"),
+            rtk_crypto::Unlock::MachineKey(&unlock),
+            &machine,
+        )
+        .unwrap();
+        ["daemon-working-controller", "daemon-recovery-controller"]
+            .map(|name| keys.signing_key(name).unwrap().unwrap())
+    };
+    let site = Site::new(&env, &operator);
+    let broker = site.start().await;
+    site.attach(&mut operator).await;
+    let removed = KeyMaterial::Ed25519(recovery.verifying_key()).id().unwrap();
+    let other =
+        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Controller);
+    for (base_version, change) in [
+        (
+            1,
+            Change::SetThresholds {
+                use_threshold: 1,
+                change_threshold: 1,
+            },
+        ),
+        (2, Change::RemoveKey(removed)),
+        (
+            3,
+            Change::AddKey(KeyMaterial::Ed25519(other.verifying_key())),
+        ),
+    ] {
+        let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+        let keys = [&working, &recovery];
+        let signed = rtk_proto::SignedControllerStatement::sign_ed25519(
+            rtk_proto::ControllerStatement {
+                principal,
+                signed_at: now,
+                body: rtk_proto::ControllerStatementBody::ControllerChange {
+                    base_version,
+                    change,
+                    proposed_at: now,
+                },
+            },
+            &keys[..if base_version == 3 { 1 } else { 2 }],
+        )
+        .unwrap();
+        let args = json!({"statement":rtk_api::dto::Rce::new(&signed).unwrap()}).to_string();
+        let result = reply(&operator, &["controller", "change", "--args", &args]).await;
+        assert_eq!(result["outcome"], "durably-queued", "{result}");
+    }
+    let args = json!({"principal":principal}).to_string();
+    let get = ["controller", "get", "--args", &args];
+    let pending = done(&operator, &get).await;
+    assert_eq!(pending["pending"].as_array().unwrap().len(), 1);
+    let veto = json!({"new_device":false,"display_name":"","link":{
+        "step":"authority-veto","principal":principal,"proposal":pending["pending"][0]
+    }})
+    .to_string();
+    done(&operator, &["enroll", "--args", &veto]).await;
+    assert_eq!(done(&operator, &get).await["pending"], json!([]));
+    drop(operator.process.take());
+    drop(broker);
+    let args = ["replace", "--state-dir", &state];
+    let (printed, failed) = watched(
+        &rtkd,
+        &args,
+        None,
+        true,
+        Some("org-root.replace.after_commit=crash"),
+    );
+    assert!(failed.is_some());
+    assert_eq!(printed[0]["decisions"][0]["kind"], "authority-veto");
+    let resume = ["replace", "--state-dir", &state, "--resume"];
+    let pin = step(&rtkd, &resume, None, false, None).unwrap();
+    assert_eq!(step(&rtkd, &resume, None, false, None).unwrap(), pin);
+    step(
+        &rtkd,
+        &[
+            "install",
+            "--anchor",
+            site.directory.join("org.rce").to_str().unwrap(),
+        ],
+        Some(&pin[0].to_string()),
+        true,
+        None,
+    )
+    .unwrap();
+    let _broker = site.start().await;
+    site.attach(&mut operator).await;
+    let root = done(&operator, &["org-root", "get"]).await;
+    assert_eq!(root["generation"], 1);
+    let after = done(&operator, &get).await;
+    assert_eq!(after["pending"], json!([]));
+    assert_eq!(after["controller_set"], pending["controller_set"]);
+}
+
+async fn late_member(env: common::Env) {
+    catch_up(env, false).await;
+}
+
+async fn ahead(env: common::Env) {
+    catch_up(env, true).await;
+}
+
+/// A valid second rotation by itself does not authorize a jump from generation zero.
+/// Only a restarted broker remains to supply the two journal entries (§18.6, §19).
+async fn catch_up(env: common::Env, pinned_ahead: bool) {
+    let mut operator = Daemon::start_person().await;
+    let rtkd = operator.executable().to_owned();
+    let state = operator.state.path().to_str().unwrap().to_owned();
+    drop(operator.process.take());
+    let signers = Signers::certify(&rtkd, &state);
+    operator.restart().await;
+    drop(operator.process.take());
+    let site = Site::new(&env, &operator);
+    let broker = site.start().await;
+    site.attach(&mut operator).await;
+    let mut late = site.member(&operator).await;
+    let before_home = home(late.daemon.state.path());
+    let before = late.root().await;
+    assert_eq!(before["generation"], 0);
+    assert_eq!(before["signer_threshold"], 2);
+    drop(operator.process.take());
+    signers.rotate(&rtkd, &state);
+    let (second, install) = signers.rotate(&rtkd, &state);
+    let skipped = reply(
+        &late.daemon,
+        &["org-root", "apply", "--args", &second.to_string()],
+    )
+    .await;
+    assert_eq!(skipped["outcome"], "policy-denied", "{skipped}");
+    assert_eq!(late.root().await["root"], before["root"]);
+    drop(late.daemon.process.take());
+    let broker = if pinned_ahead {
+        drop(broker);
+        step(
+            &rtkd,
+            &[
+                "install",
+                "--anchor",
+                site.directory.join("org.rce").to_str().unwrap(),
+            ],
+            Some(&install.to_string()),
+            true,
+            None,
+        )
+        .unwrap();
+        site.start().await
+    } else {
+        broker
+    };
+    site.attach(&mut operator).await;
+    let after = done(&operator, &["org-root", "get"]).await;
+    assert_eq!(after["generation"], 2);
+    assert_ne!(after["root"], before["root"]);
+    drop(operator.process.take());
+    drop(broker);
+    let _restarted = site.start().await;
+    late.daemon.restart().await;
+    let up = late.up().await;
+    assert_eq!(up["status"], "completed", "{up}");
+    tokio::time::timeout(Duration::from_secs(150), async {
+        while late.root().await["generation"] != 2 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("the journal supplies both signed steps with the founder away");
+    assert_eq!(late.root().await["root"], after["root"]);
+    late.daemon.restart().await;
+    assert_eq!(late.root().await["root"], after["root"]);
+    assert_eq!(home(late.daemon.state.path()), before_home);
 }

@@ -16,6 +16,9 @@ use crate::error::{BrokerError, BrokerResult};
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BrokerConfig {
+    /// Directory subjects suppressed by this operator (§13.3), including later revisions.
+    #[serde(default)]
+    pub suppressed_cards: Vec<rtk_proto::CardSubject>,
     /// Network listener and TLS.
     pub server: ServerConfig,
     /// Where the broker keeps its key seed and local databases.
@@ -70,6 +73,15 @@ impl BrokerConfig {
 
     fn validate(&self) -> BrokerResult<()> {
         self.limits.validate()?;
+        if self
+            .operator
+            .backup_retention_days
+            .is_some_and(|days| days.checked_mul(86_400_000).is_none())
+        {
+            return Err(BrokerError::Config(
+                "operator.backup_retention_days does not fit in milliseconds".into(),
+            ));
+        }
         rtk_kt::validate_gateway_configs(&self.operator.gateway_configs)
             .map_err(|_| BrokerError::Config("invalid daily gateway configurations".into()))?;
         if self.oblivious_gateway.is_some()
@@ -343,6 +355,13 @@ pub struct ObjectStoreConfig {
     pub journal: rtk_store::StoreResources,
 }
 
+impl ObjectStoreConfig {
+    /// The longest backup retention the lock covers (§25 C3). Only the operator knows the actual policy.
+    pub fn backup_retention_days(&self) -> u64 {
+        self.retention_days.saturating_sub(7)
+    }
+}
+
 /// One journal store.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(tag = "backend", rename_all = "kebab-case", deny_unknown_fields)]
@@ -486,7 +505,7 @@ impl Default for Limits {
             long_poll_ms: 25_000,
             compute_threads: 0,
             compute_queue: 1_024,
-            wake_window_ms: 2_000,
+            wake_window_ms: rtk_proto::WAKE_WINDOW.as_millis(),
             wake_sender_budget: 120,
             wake_recipient_budget: 60,
             wake_budget_window_ms: 60_000,
@@ -669,6 +688,7 @@ pub struct OperatorConfig {
     /// Retention of call metadata.
     pub call_metadata_retention: String,
     /// Storage encryption at rest, as the operator declares it (§19).
+    #[serde(default)]
     pub at_rest_encryption: String,
     /// Backup retention *B*, in days (§19).
     pub backup_retention_days: Option<u64>,
@@ -794,6 +814,15 @@ transparency_report_cadence = "yearly"
     #[test]
     fn parses_the_operators_moderators() {
         let principal = rtk_types::PrincipalId::from_bytes([7; 16]);
+        let config = BrokerConfig::parse(&format!(
+            r#"suppressed_cards = [{{ principal = "{principal}" }}]
+{BASE}"#
+        ))
+        .unwrap();
+        assert_eq!(
+            config.suppressed_cards,
+            [rtk_proto::CardSubject::Principal(principal)]
+        );
         let named = format!("[operator]\nmoderators = [\"{principal}\"]");
         let config = BrokerConfig::parse(&BASE.replace("[operator]", &named)).unwrap();
         assert_eq!(config.operator.moderators, vec![principal]);

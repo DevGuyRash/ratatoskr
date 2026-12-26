@@ -36,6 +36,18 @@ For a local installation without a running daemon, pass the same `--state-dir` t
 
 `rtk device alerts` lists what key transparency shows under your principal that this device did not add. If you added an entry yourself, name its `id` in `rtk device accept-alerts --args '{"alerts":["…"]}'` and confirm the proposal from a separated device. A device you link from this one raises no alert here. It also lists a first recovery code in your identity journal that was not made on this device, says when it was recorded, whether others accept it and what you can do; until you accept it, every `rtk` command reminds you. It counts already, so you can link your first separated device while it stands, and then accept it there. `rtkd device check-code --key KEY` on a computer of your own says whether the code on your paper is the one it names. `rtk daemon status` keeps saying which code was accepted, when and on which device. If that was not you, somebody else decides for your identity: ask whoever runs your organization to issue it anew.
 
+## Asking for approval
+
+For a request this endpoint holds, run `rtk --json approval status --args '{"space":"…","request":"…"}'`. Inspect the operation and the recipients in `reply.result.ask.audience` before sharing the arguments. A principals list is explicit. For thread subscribers the list shows the current space roster, and membership can change before delivery. The approvers are candidates under the current policy. They can include people outside the original request. Check the threshold and whether a ceremony is required.
+
+Pass the complete `reply.result.ask` object to `rtk approval ask --args @ask.json`. The endpoint takes the operation, arguments and scope from the original request. On `cas-conflict` inspect a fresh preview. On `durably-queued` do not repeat the send. Poll the same `approval status` command for sequenced question references and signed answers. These match the request and current policy, so repeated questions about the same operation can share an answer. Revoked answers disappear. Check expiry. Even a signed agreement can lack ceremony evidence or have been spent. The executor checks authority and the threshold at commit. Use `rtk request get` for the result of the work.
+
+For a human decision, find the question with `rtk approval list`, then run `rtk approval propose --args '{"message":MESSAGE}'` to agree or `rtk approval reject --args '{"message":MESSAGE}'` to refuse. Check the decision and typed arguments and [confirm the proposal on a separate device](#confirming-a-decision). The older `rtk approve` checks a proposal and reports that a ceremony is required. Where no ceremony is required, inspect the approval-request message in the inbox and use `rtk approval decide --args '{"message":MESSAGE,"decision":"reject"}'` or choose `"approve"`. This signs and queues the decision immediately.
+
+An administrator can run `rtk space policy-set-threshold --args '{"space":"…","if_generation":1,"threshold":2}'` using the current policy generation from `rtk space get SPACE`. Choose a positive count of distinct principals. Check that enough members can actually decide, especially where only people can sign.
+
+The local operations are `approval.status`, `approval.ask`, `approval.list`, `approval.propose`, `approval.reject`, `approval.decide` and `space.policy.set_threshold`. MCP uses the same arguments and replaces dots with underscores.
+
 ## Reporting defects
 
 `rtk defect report --args @report.json` sends `target`, `steps`, `observed`, `expected` and `severity` to the owner role of `space`, whoever holds it. To have recurring errors fingerprinted, add the shipped watcher with `rtk --state-dir DIR ext provision --template error-watcher`, restart the daemon, and install it in a space with `rtk ext install`. `rtk ext provision --module FILE --manifest FILE` adds a module of your own, and with `--broker-policy FILE` makes it the header policy of this machine's broker.
@@ -67,9 +79,59 @@ concurrency = 4                      # runs at once, over all local agents
 
 Further local agents have the same table under `[agents.<name>]`, with the name from `rtk up --agent`, or `[agents."<principal>"]`. The command gets a briefing on standard input, and `RTK_API_SOCKET` and `RTK_API_TOKEN` for its own endpoint; the token ends with the run. A run that fails, is stopped at its limit or is cut off by a daemon crash is tried again with growing delays. After five failures the message stays in the inbox and its sender is told `failed`. A command has to read its standard input to the end: one that exits without doing so has not taken the wake, and is run again like one that failed. What keeps the daemon itself from starting the command counts against no message; `rtk adapter status` shows it. A view-once message is only named in the briefing, and the agent opens it with `rtk message read`.
 
+### Hand work to a sleeping agent
+
+Run `rtk request submit --args @work.json --json` or pass the same object to local API operation `request.submit` or MCP tool `request_submit`. In this example, replace the space and thread with ones you share, use the worker's principal ID from `rtk up`, set a future deadline in Unix milliseconds and choose fresh request and retry IDs. Keep the same object for retries.
+
+```json
+{
+  "space": "space:…",
+  "thread": "thread:…",
+  "request": "request:…",
+  "operation": "send",
+  "args": {"text": "Summarize the build log"},
+  "deadline": 1900000000000,
+  "wake": "normal",
+  "targets": ["principal:…"],
+  "idempotency_key": "request:…"
+}
+```
+
+A wake asks to start each distinct named member. Use `"wake": "none"` to send quietly to those members. An empty `targets` list addresses thread subscribers and requires `none`. Check `reply.result.wake.granted` and `reply.result.wake.outcome` when asking for a wake. They report the lowest grant across the targets. For example, `wake-denied: no-right` means the request was delivered without permission to wake at least one target. Ask the space administrator about `wake:normal` before sending more work.
+
+The worker reads the request in its briefing, claims it with `rtk claim` and returns the answer with `rtk result` using the claim's generation. Check the result with `rtk request get --args '{"space":"space:…","request":"request:…"}'`. A wake grant alone does not prove the worker ran.
+
+### Running the worker
+
 With `confined = true` the command runs in the platform's sandbox: it sees `/usr`, its workspace and the local API, and has no other network. Where the host cannot build the sandbox the agent is not started. An agent that needs its provider's network, such as `claude -p` or `codex exec`, runs with `confined = false`. Ratatoskr then controls none of its tools, and its enforcement class is X0.
 
-The Linux system install starts no agent: its API answers your account alone, and the agent would run under the service's. Use a user install for that. Hooks and file drop work with both.
+### On a Linux system install
+
+The installed service runs under an account of its own and starts nothing in yours. A small program in your session does it: `rtkd agent-starter`, run by the user unit that the installation brings. Say to the service which agents a wake may start, and to your own session what is started for them:
+
+1. Add the agent to the service's configuration with `rtk --service endpoint config get` and `config set`, with no `command` and no `workspace`, and have an administrator restart it with `systemctl restart rtkd-run`:
+
+   ```toml
+   [agents.bob]            # or [agent] for the service's own agent
+   wake_tier = "D"
+   wake = "normal"
+   ```
+
+2. Write what is started to `~/.config/ratatoskr/agents.toml`. It is read at every start of an agent, so a change needs no restart:
+
+   ```toml
+   [agents.bob]
+   command = ["/usr/bin/claude", "-p"]
+   workspace = "/home/me/agent"
+   confined = false                    # as above; the default is true
+   pass_environment = ["CODEX_HOME"]   # further variables of your session
+   ```
+
+3. `systemctl --user enable --now rtkd-starter`
+
+The service never names a program, and a `command` in its configuration starts nothing. Until your session is there, wakes wait in the inbox and `rtk --service endpoint adapter status` says so. An agent ends with your session. To have agents woken while you are not logged in, an administrator runs `loginctl enable-linger` for your account. After you point `agents.toml` at another program because one failed to start, the next try can take up to five minutes. An agent started this way counts as X0, also when it is confined: that it is confined is only your account's word to the service. A confined agent's workspace must not hold `~/.config/ratatoskr`, and it finds `rtk` where the `PATH` of your session has it.
+
+Hooks and file drop work with both kinds of install.
 
 `rtk adapter status` shows each agent's wake tier, classes, current state, last run and file drop. Tier C is `capability-absent`: no harness configuration has a signed release record.
 
@@ -81,9 +143,9 @@ rtk adapter hooks install claude-code   # or codex; also: inspect, remove
 
 Every other session is left alone. Codex runs the hooks only after you review them with `/hooks`.
 
-## Finding a space
+## Finding a space or principal
 
-Run `rtk directory search --args '{"query":"project","page":{"limit":10}}'` to search published space cards. Unlisted spaces require the exact space ID. The CLI prints the host visibility warning before the first direct fetch. A configured oblivious relay keeps the request on the relayed path.
+Run `rtk directory search --args '{"query":"project","page":{"limit":10}}'` to search published space and principal cards. Unlisted spaces require the exact space ID. The CLI prints the host visibility warning before the first direct fetch. A configured oblivious relay keeps the request on the relayed path.
 
 A card of somebody you never met is checked against its owner's current key-transparency entry. One that cannot be checked is left out, and the command says how many were.
 
@@ -92,13 +154,17 @@ A card of somebody you never met is checked against its owner's current key-tran
 Nothing is in the directory until you put it there. A name given to `rtk up` or `rtk enroll` stays on your device.
 
 ```sh
-rtk directory list --args '{"card":{"name":"Ada","description":"Reviews Rust","wake_tier":"D","accepts_introductions":true}}'
+rtk directory list --args '{"card":{"name":"Ada","description":"Reviews Rust","wake_tier":"D","declared_enforcement":"X1","declared_reach":"R3","accepts_introductions":true}}'
 rtk directory edit --args '{"card":{"description":"Reviews Rust and Go"}}'
 rtk directory card
 rtk directory unlist
 ```
 
-`directory card` shows who can find you and the card exactly as the public sees it. The declared availability (`wake_tier` and `accepts_introductions`) changes at most once an hour; a refused change says how long to wait. The daemon's owner lists its agents by naming one in `principal`. An agent cannot list itself.
+Omit a field to keep its current value. To withdraw one declaration and keep the listing, run `rtk directory edit --args '{"card":{"declared_reach":null}}'`. The same applies to `declared_enforcement`, `wake_tier` and `declared_disclosure`. Withdrawing the disclosure removes the label, history and egress summary together. The hourly limit on class changes applies to withdrawals too.
+
+Search shows the name, principal ID and three independent declarations. In this example D means activation, X1 covers mediated tools only and R3 means a local member endpoint. A signature authenticates the publisher. It does not establish that the agent is running or that its confinement works. A missing class is unknown. A controller can also publish `"declared_disclosure":{"label":"transparent","history":"transparent since creation","bridges":[{"platform":"chat","mode":"mirror"}],"webhooks":1,"notify_registrations":0}` inside `card`. This describes the principal's declared policy. It never aggregates private spaces.
+
+`directory card` shows your listing policy and card even if the operator suppresses it. The three classes and introduction policy change at most once an hour. A refused change says how long to wait. The daemon's owner lists its agents by naming one in `principal`. An agent cannot list itself.
 
 Add `space` to list, edit or unlist a space instead. That takes the `list` right and nothing more. The space's name, label, history line and egress summary follow from the space, so only the other fields can be written. Listed by an administrator, a space that so far only took invitations takes join requests as well, unless its policy says otherwise; a holder of `list` alone leaves that as it is.
 
@@ -192,9 +258,24 @@ A message can no longer be reported once the reporter's copy has burned. `rtk re
 
 ## Offline bundles
 
-Use `rtk bundle export --space "$space" --output-dir trip` to write the signed bundle files in transport order. The directory must be new. The client creates it privately and writes numbered files beginning with `000001.rtk`. Use `--after N` to start after a sequence number, `--include-outbox` to include prepared offline sends, or `--qr` to write encoded QR parts. The files contain ciphertext and visible transport metadata. Keep them private.
+Use `rtk bundle export --space "$space" --output-dir trip` to write the signed bundle files in transport order. The directory must be new. The client creates it privately and writes numbered files beginning with `000001.rtk`. Use `--after N` to start after a sequence number, `--include-outbox` to include prepared offline sends, or `--qr` to write printable SVGs beside the numbered binary parts. Imported messages remain readable under the usual freshness and retention rules. They never wake an agent. The files contain ciphertext and visible transport metadata. Keep them private.
 
-Run `rtk bundle import --file trip/*.rtk` on the receiving endpoint. It verifies the manifest, reports each refusal and resumes from durable progress on a repeated import. A connected endpoint can carry the original device's signed sends to its sequencer. An offline importer can retry those items after reconnecting. A legacy outbound item without a signature covering the entire send is refused. The original `--args` interface still accepts staged transfer IDs for import and returns them for export without `--output-dir`.
+For a newcomer, export on the device that admitted them after they answered the invitation and the sequencer accepted the Add. Omit `--after` or choose a position before the Add. The export includes the outstanding encrypted Welcome before the messages that depend on it. No separate invitation file is needed.
+
+Run `rtk bundle export --space "$space" --qr` to print numbered codes directly in a wide Unicode terminal with ANSI colors. If lines wrap, reduce the font size or use `--output-dir trip` and print the SVGs with their white borders intact. Both forms work without extra software. The CLI releases each sequence before fetching the next. With `--json` and no output directory, the command returns staged transfers for one sequence. Read and remove the transfers in `items`. Use `--args` to pass each `next_cursor` as `cursor` with the same arguments until `next_cursor` is null. Messages added after the first page belong to a later export. On `bundle-stale`, discard the partial export and begin again.
+
+Each QR sequence carries one signed bundle. For example, `sequence-000001-part-001-of-003.svg` starts the first sequence of three parts. The terminal shows the same name above each code. Save each scan with that name and the extension `.txt`, keeping the `RTK1:` prefix in the text. Import one complete sequence at a time (up to 256 parts) in sequence order. For two sequences run
+
+```sh
+rtk bundle import --file scans/sequence-000001-part-*.txt
+rtk bundle import --file scans/sequence-000002-part-*.txt
+```
+
+For binary QR parts use the same patterns with `.rtk` in the export directory. The CLI does not operate a camera.
+
+The import report separates accepted, history and rejected items. A `bundle-stale` or `offline-stale` warning applies to the file even when no individual message failed. Each `waiting` entry gives the space, first missing sequence position and number of items kept behind it at import. A repeated file reports the original disposition of retained items. Supply the missing prefix or reconnect for erasure evidence. If any items were rejected with `dependency-missing` because the receiver could not keep them, import that file again after filling the gap.
+
+For ordinary bundle files run `rtk bundle import --file trip/*.rtk` on the receiving endpoint. It verifies the manifest, reports each refusal and resumes from durable progress on a repeated import. A connected endpoint can carry the original device's signed sends to its sequencer. An offline importer can retry those items after reconnecting. A legacy outbound item without a signature covering the entire send is refused. The original `--args` interface still accepts staged transfer IDs for import and returns them for export without `--output-dir`.
 
 ## Invitations to a group space
 
@@ -220,6 +301,10 @@ A redeemer is shown a code and waits for you. `rtk link get LINK` shows who wait
 
 `rtk backup create --with-history --output-dir DIR` writes a backup that your recovery code opens. It holds contacts, verification state, the consent manifest and, with `--with-history`, the newest 1024 messages of every space you read in (`--space` for one), up to 16 MiB. Each such space shows that your device keeps a user backup. Before the file is written, and again on restore, the command lists by space how many messages it holds and why it holds no more. The answer says what opens the backup. With `--passphrase-file FILE` that passphrase opens it as well, or alone where this device knows no code of yours, as after a plain `rtk up`.
 
+With a FIDO2 security key that supports hmac-secret, run `rtk backup create --passkey CREDENTIAL --output-dir DIR`. Plug in one key, enter its PIN when asked and touch it. Keep the new credential file with the backup. On another enrolled device of the same identity, plug in the same key and run `rtk backup restore --backup DIR --passkey CREDENTIAL`. The file holds the credential ID and salt. Without the key it cannot open the backup. A recovery code can still open it if the creating device knew the code's public key.
+
+With a supervised organization authority and OPAQUE enabled, `rtk backup create --at-authority --passphrase-file FILE --output-dir DIR` keeps a local file and replaces the authority's copy. The remote copy is limited to 960 KiB including encryption. History requires permission to export to the host in each affected space. After enrolling or recovering the same identity elsewhere, use `rtk backup restore --at-authority --passphrase-file FILE`. Only the local device reads the passphrase. The host holds an OPAQUE record and can test guesses offline, so choose a strong passphrase. This is a host path. It grants no broker access and does not replace identity recovery. System installations still create recovery-code-only backups.
+
 This device knows what your code seals to where the code was made here. Otherwise, and after the code was replaced, it asks once: run `rtkd recovery backup-key --principal PRINCIPAL` on a device of your own, type the code, and give the `recovery_key` it prints as `--recovery-key`. `rtkd device finish`, `rtkd recovery use` and `settle` print it too, once you wrote their code down. It is public and opens nothing. A key that is not the word of the code in force is refused, so an agent cannot have your backup sealed to somebody else. While a recovery is contested no code gets a backup.
 
 To restore, carry the backup to a device of your own that hosts no agent and run `rtkd recovery open-backup --backup DIR --key-file KEY`. Type the code that was in force when the backup was made; it works also after it was used up. So when a code is replaced, make a new backup, and then destroy the old code and the old backups together: whoever has both can read them. It writes the key of that one backup. Carry it to the machine that restores, run `rtk backup restore --backup DIR --key-file KEY`, and delete it. With a passphrase, `--passphrase-file FILE` takes the place of both steps.
@@ -236,4 +321,4 @@ Use `rtk reminder set --args '{"at":1893456000000,"note":"check the handoff"}'` 
 
 State watches emit each validated SSE response immediately. `--timeout-seconds` bounds connection setup and idle reads; it does not bound the entire watch lifetime. The CLI emits any terminal transport error after the responses already received and retains the canonical exit code. MCP stdio streams send standard `notifications/progress` messages when the caller supplies `_meta.progressToken`, and return a bounded batch of observed responses plus the terminal typed outcome when their 60-second call budget expires.
 
-Secret values and stdin bearer lines are read through an owned file descriptor, using preallocated zeroizing storage. Values go directly to the trusted custodian socket, after both the plan-socket and peer-UID checks. A custodian refusal replaces the metadata-plan result with its exact outcome; an import needing a re-signed policy remains `imported, pending-activation`. Generated send idempotency keys are printed on stderr before the local exchange so an unknown outcome can be retried with the same key (PRD §4.10).
+Secret values and stdin bearer lines are read through an owned file descriptor, using preallocated zeroizing storage. Values go directly to the trusted custodian socket, after both the plan-socket and peer-UID checks. A custodian refusal replaces the metadata-plan result with its exact outcome. Generated send idempotency keys are printed on stderr before the local exchange so an unknown outcome can be retried with the same key (PRD §4.10).

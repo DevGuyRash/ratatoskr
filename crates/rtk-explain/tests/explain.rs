@@ -226,6 +226,7 @@ fn all_items() -> Vec<Item> {
             final_outcome: None,
         }),
         Item::Message(MessageReport {
+            disclosures: rtk_labels::ux::DisclosureAnswer::new(&[], vec![]),
             message: message(),
             kind: Kind::Text,
             burn: HeaderBurnClass {
@@ -693,6 +694,7 @@ fn key_reports_derive_status_freshness_from_verified_identity_bindings() {
     let owner = rtk_identity::Principal::from_verified(
         &Signed::sign(
             PrincipalCredential {
+                home_nonce: None,
                 principal_id: principal(1),
                 org,
                 kind: PrincipalKind::Human,
@@ -1168,6 +1170,7 @@ fn disclosure_inspection_never_grants_other_object_or_consent_access() {
 #[test]
 fn recipient_denials_hide_the_cause_unless_the_rule_allows_reveal() {
     let item = Item::Message(MessageReport {
+        disclosures: rtk_labels::ux::DisclosureAnswer::new(&[], vec![]),
         message: message(),
         kind: Kind::Text,
         burn: HeaderBurnClass {

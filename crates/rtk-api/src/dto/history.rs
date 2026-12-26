@@ -98,6 +98,12 @@ pub struct BackupCreateRequest {
     /// the recovery code opens none.
     #[serde(default)]
     pub passphrase: Option<TransferId>,
+    /// Private transfer holding the 32-byte passkey wrapping key.
+    #[serde(default)]
+    pub prf: Option<TransferId>,
+    /// Also replace the authority backup via OPAQUE. Requires a passphrase. The host can test guesses offline.
+    #[serde(default)]
+    pub at_authority: bool,
     /// When the backup, and every copy restored from it, stops being readable.
     #[schemars(with = "Via<Timestamp>")]
     pub expires: Timestamp,
@@ -152,8 +158,8 @@ pub enum BackupOmission {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BackupRestoreRequest {
-    /// A completed transfer holding the backup.
-    pub backup: TransferId,
+    /// A completed transfer holding the backup. Omit to retrieve it from the authority with a passphrase.
+    pub backup: Option<TransferId>,
     pub key: BackupKey,
 }
 /// What opens a backup.
@@ -165,6 +171,8 @@ pub enum BackupKey {
     Recovery { upload: TransferId },
     /// A completed transfer holding the passphrase.
     Passphrase { upload: TransferId },
+    /// Private transfer holding the 32-byte passkey wrapping key.
+    Passkey { upload: TransferId },
 }
 
 /// What this endpoint took from the backup. Its spaces are rejoined, never restored.
@@ -208,6 +216,10 @@ pub struct BackupHistoryView {
 pub struct AirlockView {
     pub held: Vec<AirlockItemView>,
     pub sent: Vec<SentIntroductionView>,
+    /// Missing requirements of incoming invitations during the airlock window, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<Via<Outcome>>")]
+    pub unsupported: Vec<Outcome>,
 }
 /// An invitation in the airlock. Everything its sender wrote is untrusted; nothing of it reaches
 /// a model.

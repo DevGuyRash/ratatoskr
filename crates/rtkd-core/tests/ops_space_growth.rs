@@ -57,6 +57,7 @@ async fn a_human_confirms_a_growth_somebody_else_made_and_sends_again() {
     assert_eq!(
         proposed(
             b.call::<ops::Interrupt>(&InterruptRequest {
+                target: alice.principal(),
                 space: f.space,
                 interrupt: rtk_proto::InterruptPayload {
                     request: None,

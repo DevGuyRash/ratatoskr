@@ -72,6 +72,9 @@ pub const EXPULSION: StatementClass =
 /// it is the word on which the members of a space remove the principal's devices from it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Expulsion {
+    /// When present only this device leaves. Absence preserves the signed principal decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<DeviceId>,
     /// Who is expelled.
     pub principal: PrincipalId,
     /// The org that expels them.
@@ -87,6 +90,17 @@ impl Statement for Expulsion {
 }
 
 impl Expulsion {
+    /// The exact scope of this signed decision (§4.7).
+    pub fn target(&self) -> rtk_proto::RevocationTarget {
+        match self.device {
+            Some(device) => rtk_proto::RevocationTarget::Device {
+                principal: self.principal,
+                device,
+            },
+            None => rtk_proto::RevocationTarget::Principal(self.principal),
+        }
+    }
+
     /// Verify that the key which `authority` names signed it, and that `root` certifies that key at
     /// `now`: a Remove cannot be taken back, so no key counts that the org gave up since.
     pub fn verify(

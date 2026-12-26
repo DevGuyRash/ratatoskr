@@ -24,7 +24,7 @@ use rtk_links::machine::Declaration;
 use rtk_links::ticket::{
     EnrollmentApproval, EnrollmentAuthorization, Redemption, TicketCredential,
 };
-use rtk_links::tickets::{ANSWER_KEPT, TicketAnswer, TicketReply, TicketSubmission, TicketTask};
+use rtk_links::tickets::{TicketAnswer, TicketReply, TicketSubmission, TicketTask};
 use rtk_links::{LinkVerb, urls::OpenUrl, urls::PublicLinkUrl};
 use rtk_proto::{CeremonyConfirmation, Signed};
 use rtk_types::*;
@@ -715,12 +715,9 @@ pub(crate) fn confirm(
 
 /// Let go the redeemers whose ceremony lapsed without an answer, or whose link expired.
 pub(crate) fn lapse_unanswered(ctx: &mut Ctx<'_>) -> Result<()> {
-    for (key, held) in ctx.tx.scan::<Waiting>(WAITING, &[])? {
-        if let Some(asked) = &held.use_asked {
-            // Past that nobody could fetch the answer any more.
-            if ctx.now >= asked.at.saturating_add(ANSWER_KEPT) {
-                ctx.tx.delete(WAITING, &key)?;
-            }
+    for (_, held) in ctx.tx.scan::<Waiting>(WAITING, &[])? {
+        // An unanswered consume may have committed. Retry it even after a long absence.
+        if held.use_asked.is_some() {
             continue;
         }
         let unanswered = match held.proposal {

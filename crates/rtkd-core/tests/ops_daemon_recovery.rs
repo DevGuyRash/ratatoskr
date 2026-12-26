@@ -8,8 +8,8 @@ mod daemon;
 mod governance;
 
 use rtk_api::{dto::*, ops};
-use rtk_types::{Outcome, RequestId};
-use std::{sync::Arc, time::Duration};
+use rtk_types::Outcome;
+use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -25,7 +25,7 @@ async fn first_attach_recovers_after_a_real_daemon_crashes_between_publication_a
                     broker: None,
                     display_name: None
                 },
-                Duration::from_secs(30)
+                std::time::Duration::from_secs(30)
             )
             .await
             .is_err()
@@ -48,7 +48,7 @@ async fn first_attach_recovers_after_a_real_daemon_crashes_between_publication_a
                 space: first,
                 thread: None,
                 text: text.into(),
-                idempotency_key: RequestId::from_bytes([17; 16]),
+                idempotency_key: rtk_types::RequestId::from_bytes([17; 16]),
                 reply_to: None,
                 automatic: None,
                 quote: None,

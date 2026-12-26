@@ -346,10 +346,12 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             _ => return Ok(PostResult::Refused),
         };
         if let Some(redeemed) = load_redeemed(&mut tx, id).await? {
+            crate::serving::begin_effect();
             return Ok(PostResult::Stands(id, redeemed.standing()));
         }
         let (mut queue, _) = self.queue(&mut tx).await?;
         if queue.contains_key(&id) {
+            crate::serving::begin_effect();
             return Ok(PostResult::Stands(id, Standing::Waiting));
         }
         if !depositor_stands || row.check(facts, now).is_err() {
@@ -400,6 +402,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         tx.put_sequenced(StateTable::Registers, content_key(id)?, encode(&task)?)
             .await?;
         save_queue(&mut tx, self.space, &queue).await?;
+        crate::serving::begin_effect();
         let committed =
             tx.commit().await.is_ok() && rtk_env::failpoint!("links.after_deposit_commit").is_ok();
         Ok(match committed {

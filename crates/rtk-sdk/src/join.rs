@@ -755,6 +755,9 @@ fn card_is_genuine(
             return Ok(false);
         }
         rtk_proto::CardSubject::Space(space) => {
+            if value.label.is_none() || value.egress.is_none() {
+                return Ok(false);
+            }
             if let Some(record) = crate::space::find(ctx.tx, space)? {
                 if (record.policy.creator != value.owner
                     && !record.policy.holds_at(value.owner, "list", ctx.now))
@@ -795,7 +798,10 @@ fn verify_card(ctx: &Ctx<'_>, card: &Signed<rtk_proto::Card>, listed: bool) -> R
     let value = &card.statement;
     let owner = crate::facts::load(ctx.tx, value.owner)?
         .ok_or(SdkError::Outcome(Outcome::TargetUnavailable))?;
-    if owner.credential.statement.expiry <= ctx.now {
+    let credential = &owner.credential.statement;
+    crate::partner::check_home(&ctx.inner.trust, credential)?;
+    crate::partner::log_of(ctx.tx, &ctx.inner.trust, credential.org)?;
+    if credential.expiry <= ctx.now {
         return Ok(false);
     }
     let devices = owner.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
@@ -825,22 +831,8 @@ fn verify_card_by_kt(
     log: &crate::partner::OrgLog,
     proof: &crate::KtProof,
 ) -> Result<bool> {
-    let trust = &log.kt;
-    let freshness = rtk_kt::evaluate_freshness(
-        &proof.checkpoint,
-        None,
-        &[],
-        &trust.witnesses,
-        ctx.now,
-        rtk_types::defaults::KT_MAX_STALENESS,
-        &trust.origin,
-        &trust.log_key,
-    )?;
-    if freshness.require_fresh(ctx.now)?.head() != &proof.lookup.head {
-        return Err(Outcome::PolicyInputStale.into());
-    }
-    let entry = rtk_kt::verify_lookup(&proof.lookup, trust.vrf)?;
     let owner = card.statement.owner;
+    let entry = log.principal_entry(ctx, owner, proof)?;
     // An entry may leave its credential to the authority's own feed; one it states has to live.
     let mut stated = entry
         .credentials
@@ -861,7 +853,7 @@ fn verify_card_by_kt(
 /// holds a name (§13.9).
 fn proven_handle(mut card: rtk_proto::Card, held: &[&str]) -> rtk_proto::Card {
     card.handle = card.handle.filter(|handle| held.contains(&handle.as_str()));
-    card
+    crate::directory::displayed(card)
 }
 
 impl Endpoint {
@@ -944,10 +936,10 @@ fn space_card(
         accepted_operations: card.accepted_operations,
         join_mode: Some(record.policy.policy.join_mode),
         admission_key: Some(key.public),
-        label,
+        label: Some(label),
         label_history: inventories.history.render(),
         owner: ctx.principal()?,
-        egress: crate::directory::egress_summary(&inventories),
+        egress: Some(crate::directory::egress_summary(&inventories)),
         availability: None,
         gateway: card.gateway,
         handle: None,

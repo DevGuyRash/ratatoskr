@@ -241,6 +241,7 @@ async fn a_role_mention_reports_an_unfollowed_thread_and_offers_it() {
     let thread = completed(
         p.alice
             .call::<ops::ThreadCreate>(&ThreadCreateRequest {
+                default_burn: None,
                 space: p.space,
                 title: "deploys".into(),
                 retention: None,
@@ -423,6 +424,7 @@ async fn only_the_named_writers_write_a_restricted_register() {
                 discoverability: None,
                 retention: None,
                 required_capabilities: None,
+                required_proven: Vec::new(),
                 policy: None,
                 profile: None,
                 history_policy: None,
@@ -631,6 +633,7 @@ async fn a_quorum_wake_fires_once_and_an_unmet_one_expires() {
     let acknowledge = AckRequest {
         message: first,
         acted_upon: false,
+        preserve_for_report: None,
     };
     assert_eq!(
         outcome(p.bob.call::<ops::Ack>(&acknowledge).await),

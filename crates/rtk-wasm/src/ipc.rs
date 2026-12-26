@@ -45,6 +45,10 @@ pub enum EffectAnswer {
 #[derive(Serialize, Deserialize)]
 pub enum Command {
     Install {
+        /// The daemon's active catalog, which may differ from a newer file
+        /// read by a freshly launched child (§16.7).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        runtime: Option<Runtime>,
         instance: RegistrationId,
         package: ExtensionPackage,
         pin: [u8; 32],
@@ -183,13 +187,16 @@ pub async fn run_host_loop(
                     Response::Stopped
                 }
                 Command::Install {
+                    runtime,
                     instance: id,
                     package,
                     pin,
                     budgets,
                     generation,
                 } => {
-                    if instance.is_some() {
+                    if runtime != Some(host.runtime()) {
+                        Response::Refused(Error::Refused(Outcome::PolicyInputStale))
+                    } else if instance.is_some() {
                         Response::Refused(Error::Refused(Outcome::PolicyDenied))
                     } else if budgets.invocation.output > rtk_ipc::MAX_FRAME_SIZE as u64 / 2 {
                         Response::Refused(Error::Invalid(Invalid::Limits))

@@ -84,7 +84,7 @@ pub fn operator_statement(config: &OperatorConfig) -> OperatorStatement {
         at_rest_encryption: config.at_rest_encryption.clone(),
         backup_retention_ms: config
             .backup_retention_days
-            .map(|days| days.saturating_mul(86_400_000)),
+            .and_then(|days| days.checked_mul(86_400_000)),
         legal_demand_policy: config.legal_demand_policy.clone(),
         transparency_report_cadence: config.transparency_report_cadence.clone(),
         gateway_configs: config.gateway_configs.clone(),
@@ -249,6 +249,7 @@ async fn launch_with(
     let created = std::fs::create_dir_all(directory);
     created.map_err(|e| BrokerError::Config(format!("cannot create the state directory: {e}")))?;
     let held = hold(directory).await?;
+    config.check_primary_layout().await?;
     let copied = standing(config, restored)?;
     let mut launched = launch_stores(config, copied.is_some(), enrollment, metadata).await?;
     if copied.is_some() && launched.mode() == ServingMode::Serving {
@@ -290,6 +291,34 @@ fn claim(directory: &std::path::Path) -> BrokerResult<()> {
         .canonicalize()
         .and_then(|path| place::claim(directory, &path))
         .map_err(unusable)
+}
+
+impl BrokerConfig {
+    /// Check every configured primary before claiming a directory, declaring
+    /// a restore, starting the operator or initializing any of the shards.
+    pub async fn check_primary_layout(&self) -> BrokerResult<()> {
+        match &self.store {
+            StoreConfig::Sqlite { path, spaces } => {
+                for file in
+                    std::iter::once(path).chain(spaces.iter().filter_map(|s| s.database.as_ref()))
+                {
+                    SqlitePrimaryStore::check_layout(&self.state_path(file))?;
+                }
+            }
+            #[cfg(feature = "postgres")]
+            StoreConfig::Postgres { conninfo, ca } => {
+                let pool = crate::pg::pool(conninfo, &self.state_path(ca), 1)?;
+                rtk_store_pg::PostgresPrimaryStore::check_layout(&pool).await?;
+            }
+            #[cfg(not(feature = "postgres"))]
+            StoreConfig::Postgres { .. } => {
+                return Err(BrokerError::Config(
+                    "PostgreSQL needs the `postgres` feature".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// What shows that the state of this broker is a copy, if anything does. A directory that never
@@ -496,14 +525,15 @@ async fn open_sqlite<T>(
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    // LockFileEx excludes SQLite's own second handle on Windows.
-    #[cfg(windows)]
+    // On Linux this lock and SQLite's own do not see each other. LockFileEx on Windows and flock on
+    // macOS exclude SQLite from a file that another handle of this very process has locked.
+    #[cfg(not(target_os = "linux"))]
     let lock_path = {
         let mut name = path.as_os_str().to_owned();
         name.push(".init-lock");
         std::path::PathBuf::from(name)
     };
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     let lock_path = &path;
     let lock = options
         .open(lock_path)
@@ -720,6 +750,7 @@ where
     .embedded(config.state.embedded)
     .postgres(postgres)
     .enrollment(enrollment)
+    .suppressed_cards(config.suppressed_cards.clone())
     .moderators(config.operator.moderators.iter().copied());
     let broker = match metadata {
         Some(extension) => broker.metadata_extension(extension),
@@ -807,7 +838,20 @@ where
         Some(path) => broker.journal_witnessing(witnessing(&config.state_path(path))?),
         None => broker,
     };
+    let trace = if rtk_env::JsonLinesSink::requested() {
+        let sink = rtk_env::JsonLinesSink::create_run(
+            &config.state.dir.join("broker-decisions.jsonl"),
+            |path| rtk_crypto::private_fs::create(path),
+        )
+        .map_err(|error| BrokerError::Config(format!("decision trace: {error}")))?;
+        Some(Arc::new(sink))
+    } else {
+        None
+    };
     let broker = broker.start().await?;
+    if let Some(trace) = trace {
+        broker.trace_decisions(trace);
+    }
     let bootstrap = async {
         if !entries.is_empty() && !broker.restore_report().kt_complete {
             // A fail-closed broker still serves cursor reads (§19 step 3).

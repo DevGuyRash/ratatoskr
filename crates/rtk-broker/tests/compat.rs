@@ -322,6 +322,7 @@ fn records_and_frames_written_before_a_field_decode_byte_for_byte() {
     .unwrap();
     let validation = Signed::sign(
         rtk_broker::identity_admission::ValidatedAdmission {
+            home_nonce: None,
             certificate: s.certificate.clone(),
             permission,
         },

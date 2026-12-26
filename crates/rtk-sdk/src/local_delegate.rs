@@ -162,12 +162,7 @@ fn check_scope(ctx: &Ctx<'_>, scope: &DelegateScope) -> Result<()> {
         }
     }
     for thread in &scope.threads {
-        if *thread != record.main_thread
-            && !ctx.tx.exists(
-                kind::THREAD,
-                &crate::space::thread_key(scope.space, *thread),
-            )?
-        {
+        if !crate::space::knows_thread(ctx.tx, &record, *thread)? {
             return Err(Outcome::NotFound.into());
         }
     }

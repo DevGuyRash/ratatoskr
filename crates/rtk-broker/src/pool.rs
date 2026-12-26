@@ -94,6 +94,16 @@ impl WorkerPool {
         sink: &[u8],
         job: impl Future<Output = T>,
     ) -> BrokerResult<T> {
+        self.run_before(sink, None, job).await
+    }
+
+    /// Bound the wait for a worker without cancelling a job already handed to it.
+    pub(crate) async fn run_before<T>(
+        &self,
+        sink: &[u8],
+        deadline: Option<tokio::time::Instant>,
+        job: impl Future<Output = T>,
+    ) -> BrokerResult<T> {
         let pool = &*self.0;
         let overloaded = || BrokerError::Overloaded {
             retry_after: pool.retry_after,
@@ -114,7 +124,14 @@ impl WorkerPool {
             }
             Waiting(pool)
         };
-        let _permit = pool.running.acquire().await.map_err(|_| overloaded())?;
+        let acquire = pool.running.acquire();
+        let _permit = match deadline {
+            Some(until) => tokio::time::timeout_at(until, acquire)
+                .await
+                .map_err(|_| overloaded())?,
+            None => acquire.await,
+        }
+        .map_err(|_| overloaded())?;
         drop(waiting);
         Ok(job.await)
     }

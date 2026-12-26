@@ -19,6 +19,7 @@ use rtk_types::{DurationMs, PrincipalId, SpaceId, ThreadId};
 use serde_json::{Value, json};
 use std::time::Duration;
 
+const URL_MARKER: &str = "misplaced-query-canary";
 const OPERATOR: &str = "Acme Gateways";
 const INFRASTRUCTURE: &str = "Acme hosting account";
 /// §3.9: how old a revocation or a burn may be before the gateway refuses to act at all.
@@ -118,6 +119,19 @@ async fn an_operator_brings_a_gateway_into_service_and_takes_it_out_again() {
     let principal = enroll(&organization, &gateway);
     let ready = gateway.start().await;
     assert_eq!(ready["principal"], json!(principal));
+
+    // R0 can learn how to upgrade without any delegate credential.
+    let mut bare = rtk_testkit::agents::NaiveAgent::new(rtk_testkit::agents::Reach::R0, &ca);
+    let root = bare.fetch(&gateway.origin).await.unwrap();
+    assert_eq!(root.status, 200);
+    let page = std::str::from_utf8(&root.body).unwrap();
+    assert!(page.contains("R0 receives no content"));
+    assert!(page.contains("Authorization: Bearer") && page.contains("/v1/operations/message.read"));
+    let instructions = |class: &str| page.lines().find(|line| line.starts_with(class)).unwrap();
+    let header_only = instructions("R1:");
+    assert!(header_only.contains("GET") && header_only.contains("POST"));
+    assert!(header_only.contains("plaintext") && !header_only.contains("age -d"));
+    assert!(instructions("R2:").contains("age -d"));
 
     // The approver sees what asks before it is admitted; every member sees it afterwards.
     let space = organization.space("gateway journey");
@@ -314,6 +328,11 @@ async fn an_operator_brings_a_gateway_into_service_and_takes_it_out_again() {
     join(&organization, &gateway, elsewhere).await;
     leave(&gateway, elsewhere).await;
     gateway.stop().await;
+    let log = std::fs::read(gateway.dir.path().join("gateway.stderr")).unwrap();
+    assert!(
+        !log.windows(URL_MARKER.len())
+            .any(|w| w == URL_MARKER.as_bytes())
+    );
 }
 
 /// §13.5, §17.4 (R1): somebody who can send a header and a body, and nothing else, leaves a message
@@ -361,12 +380,52 @@ async fn a_header_only_client_leaves_a_message_in_a_drop_box_of_the_gateway() {
     let url = created["share_url"].as_str().unwrap();
     let path = url.strip_prefix(gateway.origin.as_str()).unwrap();
     let authorization = created["authorization"].as_str().unwrap();
+    // Publish one message for both retrieval modes, using the same operator
+    // handoff as the drop box. The agent receives only each URL and header.
+    organization.operation(
+        "consent.publish-derivatives",
+        &json!({"space": space, "value": "allow"}),
+    );
+    let thread = organization.thread(space, "bulletins");
+    let source = organization.send(space, thread, "The archive opens tomorrow");
+    let mut views = Vec::new();
+    for mode in ["repeatable", "once"] {
+        let mut view = request.clone();
+        view["verb"] = json!("view");
+        view["mode"] = json!(mode);
+        view["uses"] = Value::Null;
+        view["messages"] = json!([source]);
+        let created = organization.operation("link.create", &view);
+        assert_eq!(created["mode"], mode);
+        views.push(created);
+    }
     gateway.stop().await;
+    for view in &views {
+        gateway.add_link(view);
+    }
     gateway.add_link(created);
     gateway.start().await;
 
-    // Without the credential, or with another, there is nothing here.
     let curl = Curl::new(&gateway, &ca);
+    for view in &views {
+        let url = view["share_url"].as_str().unwrap();
+        let path = url.strip_prefix(gateway.origin.as_str()).unwrap();
+        let header = view["authorization"].as_str().unwrap();
+        let once = view["mode"] == "once";
+        assert!(!curl.get(path).1.contains("The archive opens tomorrow"));
+        let fetch = || curl.run(path, Some(header), once.then_some(""));
+        let (status, body) = fetch();
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("The archive opens tomorrow"));
+        let again = fetch();
+        if once {
+            assert_eq!(again.0, 404);
+            assert!(!again.1.contains("The archive opens tomorrow"));
+        } else {
+            assert_eq!(again, (status, body));
+        }
+    }
+    // Without the credential, or with another, there is no drop box here.
     let wrong = format!("Bearer {}", "A".repeat(22));
     for bearer in [None, Some(wrong.as_str())] {
         assert_eq!(curl.deposit(path, bearer, "let me in", None).0, 404);
@@ -458,6 +517,25 @@ async fn exercise(
         "one thread, and only what its author opened: {inbox}"
     );
 
+    // The tool delivered only the beginning of a successful POST response.
+    // Keep the request key even though there is no usable receipt.
+    let post =
+        json!({"space":space,"thread":work,"text":"Starting now","idempotency_key":request_id()});
+    let (status, mut cut) = curl.post("/v1/operations/message.send", authorization, &post);
+    assert_eq!(status, 200);
+    cut.truncate(12);
+    assert!(serde_json::from_str::<Value>(&cut).is_err());
+    until("the first post arrived despite the lost receipt", || {
+        organization.said(space, work, "Starting now") == 1
+    })
+    .await;
+    let receipt = curl.operation("message.send", authorization, &post);
+    assert_eq!(receipt["status"], "completed", "{receipt}");
+    assert_eq!(
+        receipt["result"]["idempotency_key"],
+        post["idempotency_key"]
+    );
+
     // Reply, once however often it is sent; no other thread takes it.
     let reply = json!({"space": space, "thread": null, "text": "On it", "reply_to": task,
                        "idempotency_key": request_id()});
@@ -496,6 +574,14 @@ async fn exercise(
         claim["status"] == "completed"
     })
     .await;
+    // SC-3/X0 refuses before looking up a handle. This is a build limit,
+    // and cannot qualify as the successful R1 secret use in §17.4.
+    let refused = curl.operation("secret.use", authorization, &json!({
+        "space":space, "request":request, "handle":rtk_types::SecretHandleId::from_bytes(rand_id()),
+        "use_name":"bound:fixture:read", "args":{},
+        "deadline":rtk_env::Clock::now(&rtk_env::SystemClock).saturating_add(DurationMs::from_mins(1))
+    }));
+    assert_eq!(refused["outcome"], "unsupported-for-recipient", "{refused}");
     let result = curl.operation(
         "result",
         authorization,
@@ -516,9 +602,15 @@ async fn exercise(
     );
     assert_eq!(beyond["outcome"], "unsupported-for-reach-class");
 
-    // A credential in a URL is refused before anything looks at it.
-    let (status, _) = curl.get("/v1/operations/inbox?token=not-a-credential");
-    assert_ne!(status, 200);
+    assert_eq!(organization.said(space, work, "Starting now"), 1);
+    assert_eq!(organization.said(space, work, "On it"), 1);
+    // Check that the misplaced query value stays out of the reply and service log.
+    let (status, body) = curl.get(&format!("/v1/operations/inbox?token={URL_MARKER}"));
+    assert_eq!(status, 400);
+    assert!(!body.contains(URL_MARKER));
+    let denial: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(denial["outcome"], "policy-denied");
+    assert_eq!(denial["reason"], "credential-in-url");
 }
 
 /// Ask to join `space` and wait for the end of it; returns whether the gateway was admitted.

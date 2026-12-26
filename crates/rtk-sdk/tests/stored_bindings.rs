@@ -554,3 +554,92 @@ async fn a_renewals_own_attester_obeys_its_later_compromise() {
         "suspect self-attestation cannot extend the binding"
     );
 }
+
+/// §4.11, §12.9. A separate authority sees an external controller's
+/// signature only after the journal contains both directions of its grant.
+#[tokio::test]
+async fn the_authority_replays_the_evidence_before_counting_an_external_controller() {
+    use rtk_identity::{
+        DeviceSet, IdentityContext, IdentityEvent, IdentityRecord, JournaledIdentity,
+    };
+    let member = Member::enroll(&system_pki(), 9510, PrincipalKind::Human).await;
+    let principal = member.principal;
+    let first = &member.facts.chain[0];
+    let devices = DeviceSet::from_initial(
+        first.certificate.clone(),
+        &first.signer,
+        member.facts.recovery_key,
+    )
+    .unwrap();
+    let (one, two, external, added) = (key(11), key(12), key(13), key(14));
+    let native = [&one, &two];
+    let initial = set(&native, &[&external]);
+    let grant = record(
+        principal,
+        &external,
+        &initial,
+        &native,
+        &[],
+        &one,
+        point(0, 2),
+        200,
+    );
+    let now = point(1, 3).at;
+    let next = KeyMaterial::Ed25519(added.verifying_key());
+    let body = ControllerStatement {
+        principal,
+        signed_at: now,
+        body: ControllerStatementBody::ControllerChange {
+            base_version: initial.version(),
+            change: rtk_proto::ControllerSetChange::AddKey(next.clone()),
+            proposed_at: now,
+        },
+    };
+    let mut change = SignedControllerStatement::sign_ed25519(body.clone(), &[&one]).unwrap();
+    change.signatures.push((
+        material(&external).id().unwrap(),
+        ControllerSignature::Ed25519(external.sign(body.statement_class(), &body).unwrap()),
+    ));
+    let entries = [
+        JournaledIdentity {
+            position: 1,
+            sequenced_at: point(0, 1).at,
+            event: IdentityEvent::Record(IdentityRecord::BindingEvidence {
+                principal,
+                statement: grant.authorization.digest().unwrap(),
+                evidence: grant.evidence,
+            }),
+        },
+        JournaledIdentity {
+            position: 2,
+            sequenced_at: point(0, 2).at,
+            event: IdentityEvent::Statement(grant.authorization),
+        },
+        JournaledIdentity {
+            position: 3,
+            sequenced_at: now,
+            event: IdentityEvent::Statement(change),
+        },
+    ];
+    let context = IdentityContext {
+        owner: principal,
+        initial_set: &initial,
+        device_set: &devices,
+        root: None,
+        bindings: &[],
+        kt_head_at: now,
+        kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
+        window: rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
+        suspect: &[],
+        recorded: &[],
+        verifier: None,
+    };
+    let replay = |entries: &[JournaledIdentity]| {
+        rtk_sdk::replay_authority(entries, &context, now)
+            .unwrap()
+            .controller_set
+            .unwrap()
+    };
+    assert!(!replay(&entries[1..]).keys().contains(&next));
+    assert!(replay(&entries).keys().contains(&next));
+}

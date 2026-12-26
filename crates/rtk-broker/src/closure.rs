@@ -64,3 +64,141 @@ pub(crate) fn request_key(request: RequestId) -> rtk_proto::DedupKey {
 pub(crate) fn dependents_key(request: RequestId) -> rtk_proto::DedupKey {
     crate::wire::state_key("request-dependents", request.as_bytes())
 }
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Prepared {
+    pub closed: Closure,
+    pub item: rtk_store::SequencedItem,
+    pub recipients: Vec<rtk_types::DeviceId>,
+    pub acknowledgement: Vec<u8>,
+    pub next: crate::journal::SpaceState,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Record {
+    send: Prepared,
+    candidates: Vec<u8>,
+    audience: Vec<u8>,
+    rate: Option<(rtk_types::PrincipalId, Vec<u8>)>,
+}
+
+pub(crate) async fn prepare(
+    tx: &mut impl rtk_store::SequencedTxn,
+    send: Prepared,
+    limited: Option<rtk_types::PrincipalId>,
+) -> BrokerResult<rtk_proto::AuthorityEvent> {
+    use crate::delivery_outcome::{audience_key, candidates_key};
+    use rtk_store::StateTable::Registers;
+    let missing = || crate::BrokerError::Failed("missing staged closure state");
+    let seq = send.item.seq;
+    let record = Record {
+        candidates: tx
+            .get(Registers, candidates_key(seq))
+            .await?
+            .ok_or_else(missing)?,
+        audience: tx
+            .get(Registers, audience_key(seq))
+            .await?
+            .ok_or_else(missing)?,
+        rate: match limited {
+            None => None,
+            Some(sender) => Some((
+                sender,
+                tx.get(Registers, crate::metadata::rate_key(sender))
+                    .await?
+                    .ok_or_else(missing)?,
+            )),
+        },
+        send,
+    };
+    Ok(rtk_proto::AuthorityEvent::SpaceClosed {
+        space: record.send.item.space,
+        record: crate::wire::encode(&record)?,
+    })
+}
+
+pub(crate) async fn apply(
+    tx: &mut impl rtk_store::ApplyTxn,
+    space: SpaceId,
+    bytes: &[u8],
+) -> rtk_store::StoreResult<()> {
+    use crate::delivery_outcome::{audience_key, candidates_key};
+    use crate::journal::{space_state_key, store_encode, store_invalid};
+    use rtk_store::StateTable::Registers;
+    let Record {
+        send,
+        candidates,
+        audience,
+        rate,
+    } = rtk_codec::from_slice(bytes).map_err(store_invalid)?;
+    if send.item.space != space {
+        return Err(rtk_store::StoreError::Refused(
+            rtk_types::Outcome::Malformed,
+        ));
+    }
+    let seq = send.item.seq;
+    let current = tx.get_sequenced(Registers, space_state_key()).await?;
+    // An older primary can lack ordinary messages that no authority entry
+    // can reconstruct. Refuse this suffix through the §19 restore path before
+    // publishing a close that no reader can ever reach.
+    let before = current
+        .as_deref()
+        .map(rtk_codec::from_slice::<crate::journal::SpaceState>)
+        .transpose()
+        .map_err(store_invalid)?
+        .unwrap_or_default();
+    if before.next_seq != seq {
+        return Err(rtk_store::StoreError::EvidenceGap);
+    }
+    // The staging transaction was rolled back. Advance the same sender chain
+    // here for commits that remain legal after closure. Pre-upgrade stores
+    // without heads will rebuild from the restored log as usual.
+    if tx
+        .get_sequenced(Registers, crate::wire::state_key("sender-heads-ready", &[]))
+        .await?
+        .is_some()
+    {
+        let crate::wire::LogRecord::Message(message) =
+            crate::wire::LogRecord::decode(&send.item.ciphertext).map_err(store_invalid)?
+        else {
+            return Err(rtk_store::StoreError::Refused(
+                rtk_types::Outcome::Malformed,
+            ));
+        };
+        let head = crate::wire::state_key(
+            "sender-head",
+            message.header.statement.sender_device.as_bytes(),
+        );
+        let prior = tx.get_sequenced(Registers, head).await?;
+        let next = crate::space::next_sender(prior, &message.header).map_err(store_invalid)?;
+        tx.put_sequenced(Registers, head, next).await?;
+    }
+    tx.apply_sequenced(send.item, send.recipients, send.acknowledgement)
+        .await?;
+    let state =
+        crate::space::merge_e1_state(current, store_encode(&send.next)?).map_err(store_invalid)?;
+    tx.put_sequenced(Registers, space_state_key(), state)
+        .await?;
+    tx.put_sequenced(Registers, key(), store_encode(&send.closed)?)
+        .await?;
+    tx.put_sequenced(
+        Registers,
+        crate::space::grant_head_key(),
+        store_encode(&seq)?,
+    )
+    .await?;
+    tx.put_sequenced(Registers, candidates_key(seq), candidates)
+        .await?;
+    tx.put_sequenced(Registers, audience_key(seq), audience)
+        .await?;
+    if let Some((sender, debit)) = rate {
+        tx.put_sequenced(Registers, crate::metadata::rate_key(sender), debit)
+            .await?;
+    }
+    tx.put_sequenced(
+        Registers,
+        crate::retention_policy::deadline_key(),
+        store_encode(&Some(send.closed.at))?,
+    )
+    .await
+}

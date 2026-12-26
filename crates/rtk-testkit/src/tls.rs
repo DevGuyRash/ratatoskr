@@ -88,10 +88,12 @@ impl TestCa {
 
     /// A TLS 1.3-only client configuration that trusts this CA and nothing else.
     pub fn client_config(&self) -> rustls::ClientConfig {
+        Self::trusting(self.cert_der())
+    }
+
+    pub(crate) fn trusting(root: CertificateDer<'static>) -> rustls::ClientConfig {
         let mut roots = rustls::RootCertStore::empty();
-        roots
-            .add(self.cert_der())
-            .expect("CA certificate is a valid root");
+        roots.add(root).expect("CA certificate is a valid root");
         rustls::ClientConfig::builder_with_provider(provider())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .expect("TLS 1.3 is supported by the provider")

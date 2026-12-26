@@ -29,14 +29,14 @@ pub struct IdentityCard {
 }
 
 /// What is not carried at all, because of its size.
-const TOO_LARGE: Outcome = Outcome::CapabilityAbsent;
+pub(crate) const TOO_LARGE: Outcome = Outcome::CapabilityAbsent;
 /// The most the newcomer's card takes of its admission data.
 const MAX_CANDIDATE: usize = 64 * 1024;
 /// The most the members' cards take of a Welcome.
 const MAX_INLINE: usize = 256 * 1024;
 /// The most a Welcome takes: every exchange that carries one relays it in one frame, of 1 MiB
 /// unless the broker's operator chose more, beside its sender's own card.
-const MAX_WELCOME: usize = 768 * 1024;
+pub(crate) const MAX_WELCOME: usize = 768 * 1024;
 /// What the tree of a group takes in the MLS part of a Welcome, by member, before there is one.
 pub(crate) const TREE: usize = 1024;
 /// The most a newcomer takes in of cards left at the broker.
@@ -49,6 +49,7 @@ const EXCHANGE: DurationMs = DurationMs::from_days(14);
 const KEPT: DurationMs = DurationMs::from_days(28);
 const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// The cards left at the broker for the newcomers of a space.
+const SNAPSHOT: &str = "introduction-card-snapshot";
 const STORED: &str = "stored-introductions";
 /// The members a Welcome introduces, by its commit.
 const FOR_WELCOME: &str = "welcome-introductions";
@@ -143,6 +144,10 @@ impl IdentityCard {
         self.facts.principal()
     }
 
+    pub(crate) fn org(&self) -> rtk_types::OrgId {
+        self.facts.credential.statement.org
+    }
+
     /// Add what the log shows of the principal now. It is verified with the rest of the card.
     pub(crate) fn shown_by(&mut self, proof: facts::KtProof) {
         self.facts.kt.push(proof);
@@ -155,6 +160,7 @@ impl IdentityCard {
 
     /// Check the card and keep what it proves.
     pub(crate) fn learn(self, ctx: &Ctx<'_>) -> Result<()> {
+        crate::partner::check_home(&ctx.inner.trust, &self.facts.credential.statement)?;
         self.learn_at(ctx, ctx.now)
     }
 
@@ -186,6 +192,7 @@ impl IdentityCard {
     /// the group are, and a credential that has run out still says that. Whoever asks for more than
     /// that checks the credential itself (§4.3).
     pub(crate) fn take_member(self, ctx: &Ctx<'_>) -> Result<()> {
+        crate::partner::check_home(&ctx.inner.trust, &self.facts.credential.statement)?;
         let principal = self.principal();
         let learned = self.learn_with(ctx, |facts| {
             facts::record_signer(ctx.tx, &ctx.inner.trust, ctx.now, facts)
@@ -201,7 +208,7 @@ impl IdentityCard {
         let principal = self.principal();
         // What another org claimed of this person is no part of their history, and its log says
         // nothing about this one. Which of the two stands is for the record to decide.
-        let org = self.facts.credential.statement.org;
+        let org = self.org();
         let held =
             facts::load(ctx.tx, principal)?.filter(|held| held.credential.statement.org == org);
         if !self
@@ -238,6 +245,7 @@ impl IdentityCard {
 
     /// [`take`](Self::take) a card presented in an item sequenced at `at`.
     pub(crate) fn take_at(self, ctx: &Ctx<'_>, at: Timestamp) -> Result<()> {
+        crate::partner::check_home(&ctx.inner.trust, &self.facts.credential.statement)?;
         Self::taken(self.principal(), self.learn_at(ctx, at))
     }
 
@@ -366,7 +374,9 @@ pub(crate) fn introductions(
         .tx
         .get(STORED, space.as_bytes())?
         .ok_or(Outcome::CasConflict)?;
-    if stored.until < ctx.now.saturating_add(EXCHANGE) {
+    if stored.until < ctx.now.saturating_add(EXCHANGE)
+        || !ctx.tx.exists(SNAPSHOT, &stored.place.hash)?
+    {
         return Err(Outcome::CasConflict.into());
     }
     // A newcomer learns who the members are, and not who left.
@@ -390,6 +400,29 @@ pub(crate) fn introductions(
     })
 }
 
+/// For an offline recipient, include the same snapshot the online Welcome points at.
+/// Later arrivals are not disclosed and updated inline cards supersede the snapshot.
+pub(crate) fn portable(ctx: &Ctx<'_>, mut welcome: crate::Welcome) -> Result<crate::Welcome> {
+    if let Some(place) = welcome.stored.take() {
+        let bytes: serde_bytes::ByteBuf = ctx
+            .tx
+            .get(SNAPSHOT, &place.hash)?
+            .ok_or(Outcome::PolicyInputStale)?;
+        let cards: Vec<IdentityCard> = crate::store::decode(&bytes)?;
+        let inline: BTreeSet<_> = welcome
+            .introductions
+            .iter()
+            .map(IdentityCard::principal)
+            .collect();
+        welcome.introductions.extend(
+            cards
+                .into_iter()
+                .filter(|card| !inline.contains(&card.principal())),
+        );
+    }
+    Ok(welcome)
+}
+
 /// The members `welcome` introduces: in it, and at the broker as [`Endpoint::meet_members`] read them.
 pub(crate) fn introduced(ctx: &Ctx<'_>, welcome: &crate::Welcome) -> Result<BTreeSet<PrincipalId>> {
     let mut introduced: BTreeSet<_> = welcome
@@ -410,21 +443,21 @@ pub(crate) fn introduced(ctx: &Ctx<'_>, welcome: &crate::Welcome) -> Result<BTre
 pub(crate) fn require_carried(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
-    invitation: &Signed<crate::Invitation>,
+    offer: &crate::JoinOffer,
+    admission: &crate::space::AdmissionData,
     mls: usize,
     introductions: &Introductions,
 ) -> Result<()> {
-    // The checkpoint names the head of each device's chain.
-    const HEAD: usize = 128;
-    let size = [
-        mls,
-        crate::newcomer::state_size(ctx, space)?,
-        rtk_codec::to_vec(invitation)?.len(),
-        crate::space::roster(ctx, space)?.len() * HEAD,
-        rtk_codec::to_vec(introductions)?.len(),
-    ]
-    .into_iter()
-    .sum::<usize>();
+    // The checkpoint can also name former senders. Count the actual heads
+    // and reserve space for the committer's next head, the signed control
+    // header, annotation, checkpoint envelope and Welcome field framing.
+    const ENVELOPE: usize = 4096;
+    let size = mls
+        + crate::newcomer::projected_size(ctx, space, admission)?
+        + rtk_codec::to_vec(&offer.invitation)?.len()
+        + rtk_codec::to_vec(&crate::chain::heads(ctx.tx, space)?)?.len()
+        + rtk_codec::to_vec(introductions)?.len()
+        + ENVELOPE;
     if size > MAX_WELCOME {
         return Err(TOO_LARGE.into());
     }
@@ -436,11 +469,12 @@ pub(crate) fn hold(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     commit: crate::OutboxId,
-    invitation: &Signed<crate::Invitation>,
+    offer: &crate::JoinOffer,
+    admission: &crate::space::AdmissionData,
     mls: usize,
     introductions: &Introductions,
 ) -> Result<()> {
-    require_carried(ctx, space, invitation, mls, introductions)?;
+    require_carried(ctx, space, offer, admission, mls, introductions)?;
     ctx.tx.put(FOR_WELCOME, &commit.0, introductions)
 }
 
@@ -667,7 +701,7 @@ impl Endpoint {
         let blob = self
             .prepare_attachment(
                 space,
-                std::io::Cursor::new(cards),
+                std::io::Cursor::new(cards.clone()),
                 "introductions".into(),
                 "application/octet-stream".into(),
                 MAX_STORED,
@@ -693,6 +727,8 @@ impl Endpoint {
             tracing::debug!(outcome = %error.outcome(), "stored introductions have no expiry at the broker");
         }
         self.run(move |ctx| {
+            ctx.tx
+                .put(SNAPSHOT, &place.hash, serde_bytes::Bytes::new(&cards))?;
             if let Some(older) = ctx.tx.get::<Stored>(STORED, space.as_bytes())? {
                 // A Welcome that names it may still be on its way.
                 let replaced = [space.as_bytes().as_slice(), &older.place.hash].concat();
@@ -740,7 +776,18 @@ impl Endpoint {
                 failure.get_or_insert(error);
                 continue;
             }
-            self.run(move |ctx| ctx.tx.delete(STORED, &key)).await?;
+            self.run(move |ctx| {
+                ctx.tx.delete(SNAPSHOT, &hash)?;
+                if ctx
+                    .tx
+                    .get::<Stored>(STORED, &key)?
+                    .is_some_and(|current| current.place.hash == hash)
+                {
+                    ctx.tx.delete(STORED, &key)?;
+                }
+                Ok(())
+            })
+            .await?;
         }
         failure.map_or(Ok(()), Err)
     }

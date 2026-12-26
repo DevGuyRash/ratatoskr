@@ -23,14 +23,12 @@ const PROGRAMS: &[(&str, &str, bool, &[&str])] = &[
         &["status", "DIR/none.json"],
     ),
     ("rtk-broker", "rtk-broker", false, &["DIR/none.toml"]),
-    #[cfg(unix)]
     (
         "rtk-calls",
         "rtk-calls-media",
         false,
         &["--control", "DIR/none.sock", "0"],
     ),
-    #[cfg(unix)]
     (
         "rtk-calls",
         "rtk-forwarder",

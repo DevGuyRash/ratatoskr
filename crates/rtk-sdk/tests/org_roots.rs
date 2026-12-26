@@ -191,6 +191,21 @@ async fn a_space_goes_on_and_grows_after_its_members_pinned_another_root() {
     for member in [&mut alice, &mut bob] {
         // Under the new root nothing the old authority signed counts until it is signed again.
         member.reopen(&pki).await;
+        let original = member.endpoint.identity().await.unwrap();
+        let mut stripped = original.credential.statement.clone();
+        stripped.require_home().unwrap();
+        stripped.home_nonce = None;
+        let changed = Signed::sign(stripped, &pki.authority).unwrap();
+        assert_eq!(
+            member
+                .endpoint
+                .take_on_reissued(pki.authority_cert.clone(), vec![changed], vec![])
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyDenied
+        );
+        assert_eq!(member.endpoint.identity().await.unwrap(), original);
         for _ in 0..2 {
             member
                 .endpoint
@@ -198,10 +213,9 @@ async fn a_space_goes_on_and_grows_after_its_members_pinned_another_root() {
                 .await
                 .unwrap();
         }
-        assert_eq!(
-            member.endpoint.identity().await.unwrap().authority,
-            pki.authority_cert
-        );
+        let renewed = member.endpoint.identity().await.unwrap();
+        assert_eq!(renewed.authority, pki.authority_cert);
+        assert_eq!(renewed.credential.statement, original.credential.statement);
         broker.replay_evidence(&member.endpoint, space).await;
         member.endpoint.complete_resync().await.unwrap();
         // The new root's declaration follows the one the member holds from the old root.
@@ -292,6 +306,7 @@ async fn members_pin_a_replaced_root_after_credentials_under_it_ran_out() {
     ];
     let expelled = Signed::sign(
         rtk_identity::Expulsion {
+            device: None,
             principal: carol.principal,
             org: pki.org,
             at: pki.now(),
@@ -341,4 +356,136 @@ async fn members_pin_a_replaced_root_after_credentials_under_it_ran_out() {
     .unwrap();
     assert!(bob.endpoint.take_renewal(renewal).await.unwrap());
     assert!(bob.endpoint.credential_expiry().await.unwrap() > pki.now());
+}
+
+/// Re-signing an announcement must not start a second objection window or
+/// change the digest a surviving device used to object (§4.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replacing_both_keys_keeps_the_original_recovery_windows() {
+    use rtk_broker::wire::{AuthorityAccess, IdentityAuthorityAccess};
+    use rtk_identity::{
+        AnnouncementSigner, IdentityRecord, RecoveryAnnouncement, RecoveryEventKind as Kind,
+        RecoveryState,
+    };
+    for kind in [Kind::IdentityReissued, Kind::ControllerSetReestablished] {
+        let mut pki = common::system_pki();
+        let broker = pki.sqlite_broker();
+        let mut person = Member::enroll(&pki, 9361, PrincipalKind::Human).await;
+        let client = BrokerClient::start(person.endpoint.clone(), broker.connector());
+        client.connected(WAIT).await.unwrap();
+        let principal = person.principal;
+        let now = pki.now();
+        let mut rng = SeededRng::from_u64(9362);
+        let controller = SigningKey::generate(&mut rng, KeyClass::Controller);
+        let controller_set = (kind == Kind::ControllerSetReestablished).then(|| {
+            rtk_proto::ControllerSet::new(
+                2,
+                vec![rtk_proto::KeyMaterial::Ed25519(controller.verifying_key())],
+                1,
+                1,
+            )
+            .unwrap()
+        });
+        let record = IdentityRecord::Recovery {
+            authority: Some(pki.authority_cert.clone()),
+            certificate: None,
+            controllers: None,
+            code: None,
+            announcement: Signed::sign(
+                RecoveryAnnouncement {
+                    principal,
+                    kind,
+                    signer: AnnouncementSigner::Authority,
+                    device: None,
+                    approving_device: None,
+                    removed_device: None,
+                    org: Some(pki.org),
+                    controller_set,
+                    proposed_at: now,
+                },
+                &pki.authority,
+            )
+            .unwrap(),
+        };
+        let access = AuthorityAccess {
+            access: Signed::sign(
+                IdentityAuthorityAccess {
+                    org: pki.org,
+                    principal,
+                    issued_at: now,
+                },
+                &pki.authority,
+            )
+            .unwrap(),
+            authority: pki.authority_cert.clone(),
+        };
+        let receipt = person
+            .endpoint
+            .authority_submit(&client, access, record)
+            .await
+            .unwrap()
+            .receipt
+            .statement;
+        client.stop().await.unwrap();
+        let before = person
+            .endpoint
+            .identity_events(principal)
+            .await
+            .unwrap()
+            .recoveries
+            .pop()
+            .unwrap();
+        assert!(matches!(before.state, RecoveryState::WindowOpen { .. }));
+        let held = person
+            .endpoint
+            .issued_credentials(pki.authority.verifying_key())
+            .await
+            .unwrap();
+        assert_eq!(held.decisions.len(), 1);
+        pki.root = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
+        pki.authority = SigningKey::generate(&mut rng, KeyClass::IdentityAuthority);
+        pki.authority_cert = IdentityAuthorityKeyCertificate::sign(
+            pki.org,
+            pki.authority.verifying_key(),
+            pki.authority_cert.issued_at,
+            now.saturating_add(DurationMs::from_days(30)),
+            &pki.root,
+        )
+        .unwrap();
+        let decision = held.decisions[0]
+            .clone()
+            .reissue(&pki.authority, &pki.authority_cert)
+            .unwrap();
+        let own = Signed::sign(person.facts.credential.statement.clone(), &pki.authority).unwrap();
+        person.reopen(&pki).await;
+        person
+            .endpoint
+            .take_on_reissued_with_decisions(
+                pki.authority_cert.clone(),
+                vec![own],
+                vec![],
+                vec![decision],
+            )
+            .await
+            .unwrap();
+        let after = person
+            .endpoint
+            .identity_events(principal)
+            .await
+            .unwrap()
+            .recoveries
+            .pop()
+            .unwrap();
+        assert_eq!(after.position, receipt.position);
+        assert_eq!(after.sequenced_at, receipt.sequenced_at);
+        assert_eq!(after.state, before.state);
+        assert_eq!(
+            after.event.unwrap().digest().unwrap(),
+            before.event.unwrap().digest().unwrap()
+        );
+        after
+            .announcement
+            .verify(&pki.authority.verifying_key())
+            .unwrap();
+    }
 }

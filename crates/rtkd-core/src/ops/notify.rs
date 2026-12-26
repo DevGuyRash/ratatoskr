@@ -13,20 +13,39 @@ pub(super) fn bridge_milestone_present(platform: rtk_bridges::Platform) -> bool 
             .is_ok_and(|records| records.has(platform, rtk_bridges::platform::Stage::IngestMirror))
 }
 
-pub(super) fn notify_milestone_present(platform: rtk_api::dto::Platform) -> bool {
+pub(super) fn validate_destinations(input: &rtk_api::dto::NotifyAddRequest) -> Result<()> {
+    if input.destinations.is_empty()
+        || input.destinations.len() > 256
+        || input
+            .destinations
+            .iter()
+            .any(|destination| destination.space_alias.chars().count() > 32)
+        || input
+            .destinations
+            .iter()
+            .map(|destination| destination.space)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            != input.destinations.len()
+    {
+        return Err(Error::malformed("notify destinations"));
+    }
+    Ok(())
+}
+
+pub(super) fn notify_platform(platform: rtk_api::dto::Platform) -> Option<&'static str> {
     #[cfg(feature = "notify")]
     {
-        milestones().is_ok_and(|milestones| {
-            milestones.has(
-                enabled::platform(platform),
-                rtk_bridges::platform::Stage::NotifyEgress,
-            )
-        })
+        let platform = enabled::platform(platform);
+        milestones()
+            .ok()?
+            .has(platform, rtk_bridges::platform::Stage::NotifyEgress)
+            .then_some(platform.name())
     }
     #[cfg(not(feature = "notify"))]
     {
         let _ = platform;
-        false
+        None
     }
 }
 
@@ -114,7 +133,7 @@ pub(super) async fn diagnostic(
 pub(super) async fn delivery(
     context: &DispatchContext,
     view: &rtk_api::dto::NotifyView,
-) -> serde_json::Value {
+) -> (serde_json::Value, Vec<rtk_types::Timestamp>) {
     #[cfg(feature = "notify")]
     {
         enabled::delivery(context, view).await
@@ -122,7 +141,7 @@ pub(super) async fn delivery(
     #[cfg(not(feature = "notify"))]
     {
         let _ = (context, view);
-        serde_json::Value::Null
+        (serde_json::Value::Null, Vec::new())
     }
 }
 
@@ -169,9 +188,7 @@ pub(crate) mod enabled {
     }
     pub(crate) async fn records(state: &std::path::Path) -> Result<Vec<Record>> {
         match tokio::fs::read(state.join("notify/index.rce")).await {
-            Ok(bytes) => {
-                rtk_codec::from_slice(&bytes).map_err(|_| Error::malformed("notify index"))
-            }
+            Ok(bytes) => rtk_codec::from_slice(&bytes).map_err(Error::unreadable("notify index")),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(error) => Err(error.into()),
         }
@@ -219,17 +236,21 @@ pub(crate) mod enabled {
     pub(super) async fn delivery(
         context: &DispatchContext,
         view: &NotifyView,
-    ) -> serde_json::Value {
+    ) -> (serde_json::Value, Vec<rtk_types::Timestamp>) {
         let mut spaces = Vec::new();
+        let mut delivered = Vec::new();
         for destination in &view.destinations {
             let status = async {
                 let registration =
                     Registration::open(store(context, destination.space).ok()?, view.registration)
                         .await
                         .ok()?;
+                let history = registration.delivered_notices().await.ok()?;
+                delivered.extend_from_slice(&history);
                 let retry = registration.retry().await.ok()?;
                 Some(serde_json::json!({
                     "space": destination.space,
+                    "delivered": history,
                     "pending": registration.pending().await.ok()?.len(),
                     "in_flight": registration.flight().await.ok()?.is_some(),
                     "failures": retry.failures,
@@ -240,7 +261,8 @@ pub(crate) mod enabled {
             .await;
             spaces.push(status.unwrap_or(serde_json::Value::Null));
         }
-        serde_json::Value::Array(spaces)
+        delivered.sort_unstable();
+        (serde_json::Value::Array(spaces), delivered)
     }
     pub(super) async fn diagnostic(
         context: &DispatchContext,
@@ -353,8 +375,10 @@ pub(crate) mod enabled {
             .map_err(domain)?,
         );
         Ok(BridgeStore::new(
-            rtk_store::EndpointStore::open(directory.join(format!("{space}.db")))
-                .map_err(domain)?,
+            rtk_store::EndpointStore::open(
+                directory.join(format!("{}.db", space.to_bare_string())),
+            )
+            .map_err(domain)?,
             pool,
         ))
     }
@@ -466,22 +490,7 @@ pub(crate) mod enabled {
                 Some("notify platform milestone absent (PRD §25 E3)"),
             );
         }
-        if input.destinations.is_empty()
-            || input.destinations.len() > 256
-            || input
-                .destinations
-                .iter()
-                .any(|destination| destination.space_alias.chars().count() > 32)
-            || input
-                .destinations
-                .iter()
-                .map(|destination| destination.space)
-                .collect::<std::collections::BTreeSet<_>>()
-                .len()
-                != input.destinations.len()
-        {
-            return Err(Error::malformed("notify destinations"));
-        }
+        super::validate_destinations(&input)?;
         for destination in &input.destinations {
             endpoint
                 .check_notify_registration(destination.space, platform.name().into())

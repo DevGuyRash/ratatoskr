@@ -71,7 +71,8 @@ fn the_check_runs_in_parts_on_github_machines_without_rights_or_skips() {
     for (name, job) in workflow["jobs"].as_object().unwrap() {
         assert!(job.get("permissions").is_none(), "{name}");
         assert!(
-            ["ubuntu-24.04", "windows-2025"].contains(&job["runs-on"].as_str().unwrap()),
+            ["ubuntu-24.04", "windows-2025", "macos-15"]
+                .contains(&job["runs-on"].as_str().unwrap()),
             "{name} must name a standard GitHub machine"
         );
         let steps = job["steps"].as_array().unwrap();
@@ -92,6 +93,20 @@ fn the_check_runs_in_parts_on_github_machines_without_rights_or_skips() {
             }
         }
         scripts_parse(steps.iter().filter(|step| step["shell"] != "pwsh"));
+    }
+
+    // Chosen tests run the same way on both systems.
+    let script = xtask::workspace::root().join(".github/run-tests.sh");
+    let script = serde_json::json!({ "run": std::fs::read_to_string(script).unwrap() });
+    scripts_parse([&script]);
+    for job in ["chosen", "windows-tests"] {
+        let steps = workflow["jobs"][job]["steps"].as_array().unwrap();
+        assert!(
+            steps
+                .iter()
+                .any(|step| step["run"] == "\"$RUNNER_TEMP/ci-setup/.github/run-tests.sh\""),
+            "{job}"
+        );
     }
 
     let part = &workflow["jobs"]["part"];
@@ -127,7 +142,10 @@ fn the_check_runs_in_parts_on_github_machines_without_rights_or_skips() {
     assert_eq!(kept["with"]["path"], "target/xtask-results/**");
 
     let verdict = &workflow["jobs"]["verdict"];
-    assert_eq!(verdict["needs"], "part");
+    assert_eq!(
+        verdict["needs"],
+        serde_json::json!(["part", "macos", "windows"])
+    );
     assert!(
         verdict["if"].as_str().unwrap().contains("!cancelled()"),
         "also after a failed part"
@@ -139,6 +157,75 @@ fn the_check_runs_in_parts_on_github_machines_without_rights_or_skips() {
             .iter()
             .any(|step| step["run"] == "cargo xtask ci verdict target/parts")
     );
+}
+
+#[test]
+fn every_full_check_lints_the_native_workspace_including_tests() {
+    let workflow = workflow("ci.yml");
+    let jobs = &workflow["jobs"];
+    let full = &jobs["part"]["if"];
+    assert!(full.is_string());
+    for (system, runner) in [("macos", "macos-15"), ("windows", "windows-2025")] {
+        let job = &jobs[system];
+        assert_eq!(job["runs-on"], runner);
+        assert_eq!(job["if"], *full);
+        assert!(job.get("needs").is_none());
+        assert!(job.get("continue-on-error").is_none());
+        let steps = job["steps"].as_array().unwrap();
+        let lint = steps.last().unwrap();
+        assert!(lint.get("if").is_none());
+        assert!(lint.get("continue-on-error").is_none());
+        assert_eq!(
+            lint["run"],
+            "cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings"
+        );
+    }
+    let gate = jobs["verdict"]["steps"].as_array().unwrap().last().unwrap();
+    assert_eq!(
+        gate["if"],
+        "${{ !cancelled() && (needs.macos.result != 'success' || needs.windows.result != 'success') }}"
+    );
+    assert_eq!(gate["run"], "exit 1");
+}
+
+/// The proof of the system install on macOS or Windows makes accounts and services on the machine it
+/// runs on. Only one that GitHub throws away afterwards lets it, and nothing there may skip it.
+#[test]
+fn a_system_install_is_proved_only_on_a_machine_of_github() {
+    let workflow = workflow("ci.yml");
+    for (system, allows, machine, asked) in [
+        ("macos", "RTK_PROVE_ON_THIS_MAC", "macos-15", "macos"),
+        (
+            "windows",
+            "RTK_PROVE_ON_THIS_COMPUTER",
+            "windows-2025",
+            "windows_install",
+        ),
+    ] {
+        let mut proofs = 0;
+        for (name, job) in workflow["jobs"].as_object().unwrap() {
+            for step in job["steps"].as_array().unwrap() {
+                if !step.to_string().contains(allows) {
+                    continue;
+                }
+                proofs += 1;
+                assert_eq!(job["runs-on"], machine, "{name}");
+                assert_eq!(job["if"], format!("${{{{ inputs.{asked} }}}}"), "{name}");
+                assert_eq!(step["env"][allows], "1", "{name}");
+                assert_eq!(
+                    step["run"],
+                    format!("cargo test --locked -p rtk-e2e --test system_install_{system}")
+                );
+                let kept = job["steps"].as_array().unwrap().last().unwrap();
+                assert_eq!(
+                    kept["with"]["path"],
+                    format!("target/system-install-proof-{system}.json")
+                );
+                assert_eq!(kept["with"]["if-no-files-found"], "error");
+            }
+        }
+        assert_eq!(proofs, 1, "{system}");
+    }
 }
 
 fn scripts_parse<'a>(steps: impl IntoIterator<Item = &'a Value>) {

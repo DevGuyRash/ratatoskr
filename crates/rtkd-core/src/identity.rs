@@ -26,6 +26,17 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+/// Choose the public home number once, before approving the ID or issuing its first ticket.
+pub(crate) fn new_principal(org: rtk_types::OrgId) -> Result<(rtk_types::PrincipalId, [u8; 16])> {
+    let mut nonce = [0; 16];
+    rand_core::RngCore::try_fill_bytes(&mut rtk_crypto::OsRng, &mut nonce)
+        .map_err(|_| Error::refused(Outcome::Failed, "principal identity entropy"))?;
+    Ok((
+        rtk_proto::PrincipalCredential::id_for_home(org, nonce),
+        nonce,
+    ))
+}
+
 /// The daemon key that signs its local org's identity-authority statements.
 const AUTHORITY_KEY: &str = "daemon-identity-authority";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -40,7 +51,7 @@ const AFTER_DECISION: Duration = Duration::from_secs(20);
 /// §4.11): a human's first device enrolls only with a passkey assertion it verifies, made with
 /// user verification over the enrollment's challenge, and a passkey bound to a controller role
 /// signs only with assertions it verifies over the digest of each statement.
-struct PasskeyVerifier(rtk_crypto::WebAuthnRelyingParty);
+pub(crate) struct PasskeyVerifier(pub(crate) rtk_crypto::WebAuthnRelyingParty);
 
 impl rtk_identity::WebAuthnVerifier for PasskeyVerifier {
     fn verify(
@@ -92,12 +103,17 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
     let client = runtime.sequencer().await?;
     let before = runtime.endpoint().device_state().await.map_err(domain)?;
     // First, because everything below is checked under the org's root as it is now.
-    if let Err(error) = runtime.endpoint().sync_org_roots(&client).await {
+    if let Err(error) = runtime.sync_roots(&client).await {
         tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "the org's root was not read");
     }
     let authority = authority_key(runtime)?;
     // A custodian that cannot be described now keeps what KT says of it.
-    #[cfg(any(target_os = "linux", feature = "remote-custodian"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        windows,
+        feature = "remote-custodian"
+    ))]
     let custodian = match runtime.separated_custodian() {
         Some(custodian) => custodian
             .certify(runtime.endpoint())
@@ -119,6 +135,13 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
     if let Err(error) = resume_expulsions(runtime).await {
         tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "cut-off expulsions were not finished");
     }
+    // Before the authority goes through those it certified: whom it enrolled and forgot, because it
+    // was put back from a copy (§19), is one of them again.
+    if authority.is_some()
+        && let Err(error) = meet_logged(runtime, &client).await
+    {
+        tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "members enrolled after the copy was made were not looked for");
+    }
     let published = maintain_with(runtime.endpoint(), &client, authority.as_ref()).await;
     // Where a recovered device removed this one, the broker still says so, and until when this one
     // can object. `rtk daemon status` and every other command then tell the person.
@@ -135,7 +158,12 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
     }
     // The class waits for what KT holds, whoever publishes this principal's entry.
     let mut custodian_published = true;
-    #[cfg(any(target_os = "linux", feature = "remote-custodian"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        windows,
+        feature = "remote-custodian"
+    ))]
     if let Some(custodian) = custodian {
         let current: KtCurrent = client
             .request(
@@ -157,7 +185,8 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
         custodian.publication(carried);
         custodian_published = carried;
     }
-    // An organization's authority that enrolled this device reads no journal: it is told.
+    // An organization's authority that enrolled this device is asked for the declaration at once: it
+    // reads the journal in rounds of its own.
     let certified_by = runtime
         .endpoint()
         .identity()
@@ -176,6 +205,18 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
         register_recovery(runtime).await;
     }
     published
+}
+
+async fn meet_logged(runtime: &EndpointRuntime, client: &BrokerClient) -> Result<()> {
+    let missing = runtime
+        .endpoint()
+        .meet_logged(client, &runtime.kt_reader().await?)
+        .await
+        .map_err(domain)?;
+    if missing > 0 {
+        tracing::info!(target: "rtk_service", missing, "members enrolled after the copy was made did not show themselves yet");
+    }
+    Ok(())
 }
 
 /// Name this device's recovery signer to an authority that is not this daemon, if it has one to
@@ -718,8 +759,7 @@ pub(crate) async fn confirm(
     }
 }
 
-/// Finish the expulsions that were decided here and cut off (§4.7). One that is refused now stays
-/// open: the broker may have taken half of it before.
+/// Finish the expulsions that were decided here and cut off (§4.7). The broker may have committed the decision before a reply arrived.
 async fn resume_expulsions(runtime: &EndpointRuntime) -> Result<()> {
     // A command that is at one of them finishes it first.
     let _one = runtime.removals.lock().await;
@@ -732,7 +772,7 @@ async fn resume_expulsions(runtime: &EndpointRuntime) -> Result<()> {
     for principal in unfinished {
         let resumed = async {
             shut_out(runtime, &authority, principal).await?;
-            announce_expulsion(runtime, &authority, principal).await
+            finish_expulsion(runtime, principal).await
         };
         match resumed.await {
             Ok(()) => {
@@ -765,11 +805,10 @@ async fn expel(
         }
         return Err(error);
     }
-    announce_expulsion(runtime, authority, principal).await
+    finish_expulsion(runtime, principal).await
 }
 
-/// The first half of an expulsion: the broker ends the sessions of `principal` and takes nothing from
-/// it any more.
+/// Hand over the whole decision, including the proof the other members need.
 async fn shut_out(
     runtime: &EndpointRuntime,
     authority: &SigningKey,
@@ -777,63 +816,93 @@ async fn shut_out(
 ) -> Result<()> {
     let endpoint = runtime.endpoint();
     let client = runtime.sequencer().await?;
-    let facts = endpoint.identity_facts(principal).await.map_err(domain)?;
-    let mut id = [0; 16];
-    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut id);
-    let _: rtk_broker::wire::AuthorityAck = client
-        .request(
-            &rtk_broker::wire::MemberRevoke {
-                access: authority_access(endpoint, authority, principal).await?,
-                credential: facts.credential,
-                revocation: rtk_broker::wire::RevokeSubmit {
-                    id: rtk_proto::RevocationId::from_bytes(id),
-                    target: rtk_proto::RevocationTarget::Principal(principal),
-                    compromised_since: None,
-                    requested_at: endpoint.now(),
-                },
-            },
-            REQUEST_TIMEOUT,
-        )
-        .await
-        .map_err(domain)?;
-    rtk_env::failpoint!("member.expulsion.revoked").map_err(domain)
-}
-
-/// The second half: the signed word on which the members of its spaces remove `principal`, then the
-/// log.
-async fn announce_expulsion(
-    runtime: &EndpointRuntime,
-    authority: &SigningKey,
-    principal: rtk_types::PrincipalId,
-) -> Result<()> {
-    let endpoint = runtime.endpoint();
-    let client = runtime.sequencer().await?;
-    let identity = endpoint.identity().await.map_err(domain)?;
+    let access = authority_access(endpoint, authority, principal).await?;
+    let org = access.authority.org;
+    let credential = match endpoint.identity_facts(principal).await {
+        Ok(facts) => facts.credential,
+        Err(error) if error.outcome() == Outcome::NotFound => {
+            // The backup predates enrollment. Use the original signature, never
+            // issue a fresh credential on the broker's word.
+            let current: KtCurrent = client
+                .request(&KtRead { principal }, REQUEST_TIMEOUT)
+                .await
+                .map_err(domain)?;
+            let entry = current
+                .entry
+                .ok_or_else(|| Error::refused(Outcome::NotFound, "member"))?;
+            let [statement] = entry.credentials.as_slice() else {
+                return Err(Error::denied("member credential"));
+            };
+            let signature = entry
+                .attributes
+                .iter()
+                .find_map(|a| match a {
+                    rtk_kt::KtAttribute::CredentialSignature(signature) => Some(*signature),
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    Error::refused(Outcome::PolicyInputStale, "missing membership signature")
+                })?;
+            let credential = Signed {
+                statement: statement.clone(),
+                signature,
+            };
+            let verified = credential
+                .verify(&authority.verifying_key())
+                .map_err(domain)?;
+            if verified.org != org
+                || verified.principal_id != principal
+                || (verified.home_nonce.is_some() && verified.require_home().is_err())
+            {
+                return Err(Error::denied("member credential"));
+            }
+            credential
+        }
+        Err(error) => return Err(domain(error)),
+    };
     let expulsion = Signed::sign(
         rtk_identity::Expulsion {
+            device: None,
             principal,
-            org: identity.credential.statement.org,
+            org,
             at: endpoint.now(),
         },
         authority,
     )
     .map_err(domain)?;
-    endpoint
-        .authority_submit(
-            &client,
-            authority_access(endpoint, authority, principal).await?,
-            rtk_identity::IdentityRecord::Expulsion {
+    let _: rtk_broker::wire::AuthorityAck = client
+        .request(
+            &rtk_broker::wire::MemberRevoke {
+                access,
+                credential,
                 expulsion,
-                authority: identity.authority,
             },
+            REQUEST_TIMEOUT,
         )
         .await
         .map_err(domain)?;
-    endpoint.close_expulsion(principal).await.map_err(domain)?;
-    if let Err(error) = publish_principal(endpoint, &client, authority, principal, None).await {
-        tracing::warn!(target: "rtk_service", %principal, %error, "the log says of an expulsion in the next round");
+    rtk_env::failpoint!("member.expulsion.revoked").map_err(domain)?;
+    // Keep a local copy for a later root replacement. The other members
+    // already have everything they need in the broker journal.
+    if let Err(error) = endpoint
+        .authority_sync(
+            &client,
+            authority_access(endpoint, authority, principal).await?,
+        )
+        .await
+    {
+        tracing::warn!(%principal, outcome = %error.outcome(), "the operator will read the committed expulsion later");
     }
     Ok(())
+}
+
+/// The broker already holds the decision. Only local bookkeeping remains.
+async fn finish_expulsion(
+    runtime: &EndpointRuntime,
+    principal: rtk_types::PrincipalId,
+) -> Result<()> {
+    let endpoint = runtime.endpoint();
+    endpoint.close_expulsion(principal).await.map_err(domain)
 }
 
 pub(crate) fn result(runtime: &EndpointRuntime) -> EnrollmentResult {
@@ -1318,6 +1387,9 @@ fn artifact<T: serde::Serialize + serde::de::DeserializeOwned>(
     Rce::new(value).map_err(|_| Error::malformed(name))
 }
 
+/// TLS gave no authenticated server time. A wrong date is one possibility.
+pub const ENROLL_TLS: &str = "The secure connection to the enrollment server failed. Check this machine's date and clock and the server certificate before retrying.";
+
 /// Ask this device's org authority, before it has an identity to open a session with (§4.2, §4.6):
 /// the broker relays the request and its answer, which prove themselves.
 pub(crate) async fn ask_authority(runtime: &EndpointRuntime, step: &EnrollLink) -> Result<Value> {
@@ -1358,7 +1430,11 @@ pub(crate) async fn ask_authority(runtime: &EndpointRuntime, step: &EnrollLink) 
             rtk_net::SendProgress::default(),
         )
         .await
-        .map_err(|_| unavailable())?;
+        .map_err(|error| match error.kind {
+            rtk_net::ErrorKind::Tls => Error::refused(Outcome::TargetUnavailable, ENROLL_TLS),
+            rtk_net::ErrorKind::Deadline => Error::refused(Outcome::TimedOut, "The enrollment server did not answer in time. Repeat the same command on this machine."),
+            _ => unavailable(),
+        })?;
     if response.status != http::StatusCode::OK {
         return Err(unavailable());
     }
@@ -1727,7 +1803,6 @@ pub(crate) async fn enroll_link(
             )
         }
         EnrollLink::AskCodeChange => {
-            crate::recovery::require_changeable(runtime).await?;
             let client = runtime.sequencer().await?;
             endpoint.sync_identity(&client).await.map_err(domain)?;
             let request = endpoint.code_change_request().await.map_err(domain)?;
@@ -1745,7 +1820,6 @@ pub(crate) async fn enroll_link(
             let rotation = rotation
                 .decode()
                 .map_err(|_| Error::malformed("change of the recovery code"))?;
-            crate::recovery::require_changeable(runtime).await?;
             let client = runtime.sequencer().await?;
             endpoint.sync_identity(&client).await.map_err(domain)?;
             endpoint
@@ -2365,7 +2439,11 @@ async fn require_objector(runtime: &EndpointRuntime, proposal: ProposalId) -> Re
     if recovery {
         return Err(Error::refused(
             Outcome::SeparationRequired,
-            "root objects to a recovery on a system install: `sudo /opt/ratatoskr/rtkd device object --service NAME --proposal ID`; or your own device does, with `rtkd recovery object`",
+            crate::service::administrator!(
+                " objects to a recovery on a system install: ",
+                "device object --service NAME --proposal ID",
+                "; or your own device does, with `rtkd recovery object`"
+            ),
         ));
     }
     Ok(())

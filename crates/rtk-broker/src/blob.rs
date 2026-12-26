@@ -114,6 +114,7 @@ frame_body!(BlobExpire, ops::BLOB_EXPIRE);
 /// Chunk files under a directory.
 pub(crate) struct BlobStore {
     dir: PathBuf,
+    deadlines: tokio::sync::Mutex<()>,
 }
 
 const OWNER: &str = "owner";
@@ -193,7 +194,10 @@ where
 
 impl BlobStore {
     pub(crate) fn new(dir: PathBuf) -> Self {
-        Self { dir }
+        Self {
+            dir,
+            deadlines: tokio::sync::Mutex::new(()),
+        }
     }
 
     fn path(&self, space: SpaceId, blob: &BlobName) -> PathBuf {
@@ -312,11 +316,16 @@ impl BlobStore {
 
     /// Note when the blob of `device` ends.
     pub(crate) async fn expire(&self, device: DeviceId, expire: &BlobExpire) -> BrokerResult<()> {
+        // Concurrent retries may shorten a deadline, never extend one already acknowledged.
+        let _guard = self.deadlines.lock().await;
         if self.owner(expire.space, &expire.blob).await? != Some(device) {
             return Err(BrokerError::not_found());
         }
         let until = expire.until.as_millis().to_be_bytes();
         let blob = self.path(expire.space, &expire.blob);
+        if ended(&blob, expire.until).await? {
+            return Ok(());
+        }
         write_atomic(&blob.join(UNTIL), &until).await
     }
 

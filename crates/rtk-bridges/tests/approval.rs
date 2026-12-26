@@ -819,6 +819,7 @@ async fn device_removal(s: &Scenario) -> Vec<rtk_identity::IdentityRecord> {
 fn expulsion(s: &Scenario) -> rtk_identity::IdentityRecord {
     let pki = &s.world.pki;
     let expulsion = rtk_identity::Expulsion {
+        device: None,
         principal: s.alice.principal,
         org: pki.org,
         at: pki.now(),

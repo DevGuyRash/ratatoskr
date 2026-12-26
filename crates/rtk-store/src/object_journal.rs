@@ -947,7 +947,7 @@ fn retention_date(headers: &HeaderMap, name: &str) -> Option<time::OffsetDateTim
     })
 }
 fn decode<T: serde::de::DeserializeOwned + Serialize>(bytes: &[u8]) -> StoreResult<T> {
-    rtk_codec::from_slice(bytes).map_err(|e| StoreError::Invalid(e.to_string()))
+    rtk_codec::from_slice(bytes).map_err(|e| StoreError::unreadable("journal object", &e))
 }
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()

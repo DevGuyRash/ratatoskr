@@ -25,6 +25,7 @@ async fn named_spaces_threads_policy_envelopes_and_holds_cross_the_shipped_api()
     let thread = completed(
         daemon
             .call::<ops::ThreadCreate>(&ThreadCreateRequest {
+                default_burn: None,
                 space: space.space,
                 title: "retained discussion".into(),
                 retention: Some(

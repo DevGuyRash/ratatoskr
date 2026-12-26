@@ -40,7 +40,7 @@ use rtk_proto::{AuthorityEvent, ControllerStatementBody, Scope, Signed};
 use rtk_store::{
     AppendOutcome, ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore, StateTable,
 };
-use rtk_types::Outcome;
+use rtk_types::{HasOutcome as _, Outcome};
 
 use crate::context::{Caller, Shared};
 use crate::error::{BrokerError, BrokerResult};
@@ -135,6 +135,9 @@ where
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
     let org = statement.org;
+    if crate::identity_admission::Vouched::abroad(shared, org) {
+        return Err(BrokerError::refused(Outcome::NotAdmitted));
+    }
     let trust = crate::org_root::trust(shared, org).await?;
     let kt = shared.kt.clone();
     let access = access.clone();
@@ -1173,12 +1176,14 @@ where
             |_| Box::pin(async { Ok(()) }),
         )
         .await?;
-    if let Some(credential) = revokes
-        && let Some(removal) = crate::journal::removal_in(event)
-    {
-        crate::authority::end_device(shared, principal, removal.statement.device);
-        if let Some(federation) = &shared.federation {
-            federation.broadcast(&credential, &crate::journal::revocation_by(&removal)?);
+    if let Some(credential) = revokes {
+        if let Some(removal) = crate::journal::removal_in(event) {
+            crate::authority::end_device(shared, principal, removal.statement.device);
+        }
+        if let Some(federation) = &shared.federation
+            && let Some(revocation) = crate::journal::identity_revocation(event)?
+        {
+            federation.broadcast(&credential, &revocation);
         }
     }
     let (position, sequenced_at) = match outcome {
@@ -1326,10 +1331,21 @@ where
 {
     let unavailable = || BrokerError::refused(Outcome::TargetUnavailable);
     let federation = shared.federation.clone().ok_or_else(unavailable)?;
-    let home = read
-        .org
-        .and_then(|org| federation.home_of(org))
-        .ok_or_else(unavailable)?;
+    let org = read.org.ok_or_else(unavailable)?;
+    let home = federation.route_to_home(org).map_err(|_| unavailable())?;
+    if evidence.is_empty() {
+        return Err(BrokerError::not_found());
+    }
+    // A routing hint never changes the audience of an admission receipt.
+    for receipt in &evidence {
+        let validation = &receipt.statement.validation.statement;
+        if validation.permission.statement.principal != read.principal
+            || validation.permission.statement.org != org
+        {
+            return Err(unavailable());
+        }
+        validation.check_home(org)?;
+    }
     federation
         .journal_read(home, read.principal, read.after, space, reader, evidence)
         .await
@@ -1469,12 +1485,12 @@ where
     Ok(stated)
 }
 
-/// A page of `principal`'s identity journal after `after`, with this broker's receipts.
-async fn page<P, J>(
+/// A page of `principal`'s identity journal after `after`, as the journal holds it.
+async fn read_page<P, J>(
     shared: &Arc<Shared<P, J>>,
     principal: rtk_types::PrincipalId,
     after: u64,
-) -> BrokerResult<IdentityLog>
+) -> BrokerResult<crate::JournalPage>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -1515,12 +1531,39 @@ where
                 return Err(BrokerError::refused(Outcome::JournalUnavailable));
             };
             bytes += encode(&event)?.len();
-            entries.push(IdentityLogEntry {
-                receipt: receipt(shared, principal, entry.position(), &event, sequenced_at)?,
-                event,
-            });
+            entries.push((entry.position(), sequenced_at, event));
         }
     }
+    Ok(crate::JournalPage {
+        after,
+        through,
+        head: head.position,
+        entries,
+    })
+}
+
+/// A page of `principal`'s identity journal after `after`, with this broker's receipts.
+async fn page<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    principal: rtk_types::PrincipalId,
+    after: u64,
+) -> BrokerResult<IdentityLog>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let read = read_page(shared, principal, after).await?;
+    let through = read.through;
+    let entries = read
+        .entries
+        .into_iter()
+        .map(|(position, sequenced_at, event)| {
+            Ok(IdentityLogEntry {
+                receipt: receipt(shared, principal, position, &event, sequenced_at)?,
+                event,
+            })
+        })
+        .collect::<BrokerResult<Vec<_>>>()?;
     // What the page covers, signed with this broker's key: a broker that forwards it can move
     // no reader on through it, nor hold back an entry it covers.
     let progress = Signed::sign(
@@ -1539,6 +1582,68 @@ where
     })
 }
 
+/// Have the org's authority beside this broker read what `principal`'s identity journal holds that it
+/// has not read, and do what it says then: journal its declarations of the principal's devices, and
+/// list the devices that the journal admits (§4.1, §4.6, §12.9). Every member that reads the journal
+/// and a daemon that is its org's authority come to the same device set. The word on a principal the
+/// authority revoked is returned, for [`crate::authority::expel`].
+pub(crate) async fn follow<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    principal: rtk_types::PrincipalId,
+) -> BrokerResult<Vec<crate::router::Expelled>>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let Some(service) = &shared.enrollment else {
+        return Ok(Vec::new());
+    };
+    shared.journals.require_not_fail_closed()?;
+    // The authority says how far it has read: after a restart, that is nowhere.
+    let mut page = crate::JournalPage {
+        head: read_page(shared, principal, u64::MAX).await?.head,
+        ..Default::default()
+    };
+    let mut read = None;
+    loop {
+        let head = page.head;
+        let Some(followed) = service.follow(principal, page).await? else {
+            return Ok(Vec::new());
+        };
+        if let Some(news) = followed.news {
+            for declaration in news.declarations {
+                let event = rtk_identity::IdentityEvent::Record(declaration)
+                    .to_authority()
+                    .map_err(|_| BrokerError::refused(Outcome::Malformed))?;
+                journal(shared, principal, &event).await?;
+            }
+            crate::kt::list_principal(shared, news.authority, news.entry, news.recoveries).await?;
+            return Ok(news.expelled);
+        }
+        if followed.through >= head {
+            return Ok(Vec::new());
+        }
+        // Neither a page that leads nowhere nor one that is not taken is handed over for ever.
+        if read.is_some_and(|read| followed.through <= read) {
+            return Err(BrokerError::refused(Outcome::CasConflict));
+        }
+        read = Some(followed.through);
+        page = read_page(shared, principal, followed.through).await?;
+    }
+}
+
+/// [`follow`] after `principal`'s journal changed. The change itself stands, so what stops this now
+/// is left to the next round of [`crate::session::Sessions::watch_authority`].
+pub(crate) async fn followed<P, J>(shared: &Arc<Shared<P, J>>, principal: rtk_types::PrincipalId)
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    if let Err(error) = follow(shared, principal).await {
+        tracing::info!(%principal, outcome = %error.outcome(), "the organization's authority reads a journal in a later round");
+    }
+}
+
 /// Apply an identity-authority-signed KT publication.
 pub(crate) async fn publish_kt<P, J>(
     shared: &Arc<Shared<P, J>>,
@@ -1554,10 +1659,16 @@ where
     if publication.issued_at.saturating_since(now).as_millis() > shared.limits.replay_window_ms {
         return Err(BrokerError::refused(Outcome::PolicyInputStale));
     }
+    // A partner cannot create a local KT entry that would shadow the real home.
+    if crate::identity_admission::Vouched::abroad(shared, publication.org) {
+        return Err(BrokerError::refused(Outcome::NotAdmitted));
+    }
     let entry = &publication.entry;
     if entry.credentials.is_empty()
         || entry.credentials.iter().any(|credential| {
-            credential.principal_id != entry.principal || credential.org != publication.org
+            credential.principal_id != entry.principal
+                || credential.org != publication.org
+                || (credential.home_nonce.is_some() && credential.require_home().is_err())
         })
         || entry
             .devices

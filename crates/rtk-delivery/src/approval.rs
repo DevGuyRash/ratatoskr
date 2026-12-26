@@ -384,7 +384,12 @@ pub fn progress(
     if let Some(lease) = renew {
         claim.renew(sender, generation, now, lease)?;
     }
-    Ok(BurnClass::new([BurnTrigger::OnOperationalClose]))
+    Ok(progress_burn())
+}
+
+/// The default lifetime of a partial report, including a claim renewal (§6.9).
+pub fn progress_burn() -> BurnClass {
+    BurnClass::new([BurnTrigger::OnOperationalClose])
 }
 
 /// Coalesced progress is the latest report for a request, and never requests wake.

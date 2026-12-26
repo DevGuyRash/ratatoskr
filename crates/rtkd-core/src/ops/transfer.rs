@@ -53,10 +53,7 @@ async fn load_meta(context: &DispatchContext, id: TransferId) -> Result<Option<T
                 .saturating_add(rtk_types::DurationMs::from_days(1))
                 <= created_at()
             {
-                let (data, _) = paths(context, id)?;
-                if let Some(directory) = data.parent() {
-                    tokio::fs::remove_dir_all(directory).await?;
-                }
+                // A preview may read this metadata. Leave reclamation to sweep().
                 return Ok(None);
             }
             Ok(Some(value))
@@ -257,35 +254,42 @@ pub(super) async fn read_completed(
 pub(super) async fn stage_bytes(context: &DispatchContext, bytes: &[u8]) -> Result<TransferId> {
     let _operation = TRANSFERS.lock().await;
     prepare_namespace(context).await?;
+    quota(context, 1, bytes.len() as u64).await?;
+    stage(context, bytes).await
+}
+
+// Claim a fresh directory so rollback can never remove a caller's earlier transfer.
+async fn stage(context: &DispatchContext, bytes: &[u8]) -> Result<TransferId> {
     let mut id = [0_u8; 16];
     rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut id);
     let id = TransferId(id);
-    stage(context, id, bytes).await?;
-    Ok(id)
-}
-
-async fn stage(context: &DispatchContext, id: TransferId, bytes: &[u8]) -> Result<()> {
     let (data, _) = paths(context, id)?;
     let size = bytes.len() as u64;
-    let current = load_meta(context, id).await?;
-    quota(context, usize::from(current.is_none()), size).await?;
     let dir = data
         .parent()
         .ok_or_else(|| Error::malformed("transfer path"))?;
-    tokio::fs::create_dir_all(dir).await?;
-    let temp = data.with_extension("partial");
-    tokio::fs::write(&temp, bytes).await?;
-    tokio::fs::rename(temp, data).await?;
-    write_meta(
-        context,
-        id,
-        &TransferMeta {
-            size,
-            complete: true,
-            created_at: created_at(),
-        },
-    )
-    .await
+    tokio::fs::create_dir(dir).await?;
+    let result = async {
+        let temp = data.with_extension("partial");
+        tokio::fs::write(&temp, bytes).await?;
+        tokio::fs::rename(temp, &data).await?;
+        write_meta(
+            context,
+            id,
+            &TransferMeta {
+                size,
+                complete: true,
+                created_at: created_at(),
+            },
+        )
+        .await
+    }
+    .await;
+    if let Err(error) = result {
+        let _ = tokio::fs::remove_dir_all(dir).await;
+        return Err(error);
+    }
+    Ok(id)
 }
 
 pub(super) async fn dispatch(
@@ -464,59 +468,96 @@ async fn export(
         return Err(Error::malformed("bundle spaces"));
     }
     let endpoint = context.endpoint()?;
-    let mut completed = Vec::new();
-    for (space_index, space) in input.spaces.into_iter().enumerate() {
-        let files: Vec<Vec<u8>> = if input.qr {
-            endpoint
-                .endpoint()
-                .export_qr_with_options(
-                    space,
-                    input.after.unwrap_or(rtk_types::Seq(0)),
-                    input.include_outbox,
-                )
-                .await
-                .map_err(domain)?
-                .into_iter()
-                .flatten()
-                .collect()
+    let after = input.after.unwrap_or(rtk_types::Seq(0));
+    let export_error = |error: rtk_sdk::SdkError| {
+        if input.qr && error.outcome() == Outcome::BundleStale {
+            Error::Explained {
+                outcome: Outcome::BundleStale,
+                reason: BundleExportRequest::RESTART_QR.into(),
+            }
         } else {
-            endpoint
+            domain(error)
+        }
+    };
+    let mut receipts = Vec::new();
+    let (files, next_cursor) = if input.qr {
+        let (parts, next, receipt) = endpoint
+            .endpoint()
+            .stage_qr_page(input.spaces, after, input.include_outbox, input.cursor)
+            .await
+            .map_err(export_error)?;
+        check_export_quota(context, &parts).await?;
+        receipts.push(receipt);
+        (parts, next)
+    } else {
+        if input.cursor.is_some() {
+            return Err(Error::malformed("cursor without QR export"));
+        }
+        let mut files = Vec::new();
+        for space in input.spaces {
+            let (bundles, receipt) = endpoint
                 .endpoint()
-                .export_bundle_with_options(
+                .stage_bundle_files(
                     space,
-                    input.after.unwrap_or(rtk_types::Seq(0)),
+                    after,
                     rtk_proto::MAX_BUNDLE_LEN,
                     rtk_proto::MAX_BUNDLE_ITEMS,
                     input.include_outbox,
                 )
                 .await
-                .map_err(domain)?
-        };
-        for (file_index, bytes) in files.into_iter().enumerate() {
-            let digest = rtk_crypto::sha256(
-                &[
-                    b"rtkd.transfer".as_slice(),
-                    space.as_bytes(),
-                    &(space_index as u64).to_be_bytes(),
-                    &(file_index as u64).to_be_bytes(),
-                    &bytes,
-                ]
-                .concat(),
-            );
-            let id = TransferId(
-                digest[..16]
-                    .try_into()
-                    .map_err(|_| Error::malformed("transfer id"))?,
-            );
-            stage(context, id, &bytes).await?;
-            completed.push(CompletedTransfer {
-                upload: id,
+                .map_err(domain)?;
+            receipts.push(receipt);
+            files.extend(bundles);
+            check_export_quota(context, &files).await?;
+        }
+        (files, None)
+    };
+    let mut page = rtk_api::dto::Page {
+        items: Vec::new(),
+        next_cursor,
+    };
+    let result = async {
+        for bytes in files {
+            page.items.push(CompletedTransfer {
+                upload: stage(context, &bytes).await?,
                 size: bytes.len() as u64,
                 complete: true,
             });
         }
+        let response = crate::api::completed(operation, &page)?;
+        // The handles are still private. A failed handoff rolls back the
+        // entire page, including a send withdrawn while the files were written.
+        endpoint
+            .endpoint()
+            .publish_bundles(receipts)
+            .await
+            .map_err(export_error)?;
+        Ok(response)
     }
-    crate::api::completed(operation, completed)
+    .await;
+    if result.is_err() {
+        for part in page.items {
+            let _ = remove(
+                OperationId::BlobRemove,
+                BlobRequest {
+                    upload: part.upload,
+                },
+                context,
+            )
+            .await;
+        }
+    }
+    result
+}
+
+// Dispatch holds TRANSFERS through preflight, publication and any rollback.
+async fn check_export_quota(context: &DispatchContext, files: &[Vec<u8>]) -> Result<()> {
+    quota(
+        context,
+        files.len(),
+        files.iter().map(|file| file.len() as u64).sum(),
+    )
+    .await
 }
 
 async fn import(
@@ -532,9 +573,13 @@ async fn import(
         .map_err(domain)?;
     let mut qr = None;
     let mut qr_failed = false;
-    let mut qr_started = None;
-    let mut qr_uploads = Vec::new();
+    let mut qr_started = std::collections::BTreeMap::new();
+    let timeout = settings
+        .bundle_reassembly_timeout
+        .min(rtk_types::defaults::BUNDLE_REASSEMBLY_TIMEOUT);
+    let mut expired_uploads = Vec::new();
     let mut result = rtk_api::dto::BundleResult {
+        waiting: Vec::new(),
         accepted: 0,
         history: 0,
         rejected: 0,
@@ -542,10 +587,29 @@ async fn import(
     };
     let mut staged = Vec::new();
     for upload in input.uploads {
-        staged.push((upload, load_meta(context, upload).await?));
+        let meta = load_meta(context, upload).await?;
+        // Scan order can differ from part order. Establish every deadline
+        // before a complete sequence can reach the importer. An ordinary
+        // bundle in the same request contributes no QR receipt.
+        let small = if let Some(meta) = &meta
+            && meta.complete
+            && meta.size <= rtk_proto::MAX_QR_PART_LEN as u64
+        {
+            let (data, _) = paths(context, upload)?;
+            let bytes = tokio::fs::read(data).await?;
+            let decoded = rtk_proto::QrPart::decode(&bytes);
+            if let Ok(part) = &decoded {
+                let start = qr_started.entry(part.sequence()).or_insert(meta.created_at);
+                *start = (*start).min(meta.created_at);
+            }
+            Some((bytes, decoded))
+        } else {
+            None
+        };
+        staged.push((upload, meta, small));
     }
     let now = created_at();
-    for (upload, meta) in &staged {
+    for (upload, meta, small) in staged {
         let Some(meta) = meta else {
             result.rejected += 1;
             result.outcomes.push(Outcome::NotFound);
@@ -556,12 +620,20 @@ async fn import(
             result.outcomes.push(Outcome::PolicyDenied);
             continue;
         }
-        let (data, _) = paths(context, *upload)?;
-        let bytes = tokio::fs::read(data).await?;
-        match import_bytes(&endpoint, bytes.clone()).await {
+        let (bytes, decoded) = match small {
+            Some(pair) => pair,
+            None => {
+                let (data, _) = paths(context, upload)?;
+                let bytes = tokio::fs::read(data).await?;
+                // Above MAX_QR_PART_LEN this returns the size error without parsing.
+                let decoded = rtk_proto::QrPart::decode(&bytes);
+                (bytes, decoded)
+            }
+        };
+        match import_bytes(&endpoint, bytes).await {
             Ok(report) => merge_import(&mut result, report),
             Err(error) if error.outcome() == Outcome::Malformed => {
-                let part = match rtk_proto::QrPart::decode(&bytes) {
+                let part = match decoded {
                     Ok(part) => part,
                     Err(error) => {
                         result.rejected += 1;
@@ -569,14 +641,19 @@ async fn import(
                         continue;
                     }
                 };
-                qr_uploads.push(*upload);
+                let started = *qr_started
+                    .get(&part.sequence())
+                    .ok_or_else(|| Error::malformed("QR staging receipt"))?;
+                let expired = now.saturating_since(started) > timeout;
+                if expired {
+                    expired_uploads.push(upload);
+                }
                 if qr_failed {
                     continue;
                 }
-                let started = qr_started.get_or_insert(meta.created_at);
                 let violation = if u64::from(part.total()) > settings.bundle_max_qr_parts {
                     Some(rtk_types::Param::BundleMaxQrParts)
-                } else if now.saturating_since(*started) > settings.bundle_reassembly_timeout {
+                } else if expired {
                     Some(rtk_types::Param::BundleReassemblyTimeout)
                 } else {
                     None
@@ -589,7 +666,7 @@ async fn import(
                     continue;
                 }
                 let assembly =
-                    qr.get_or_insert_with(|| rtk_proto::QrReassembly::start(&part, *started));
+                    qr.get_or_insert_with(|| rtk_proto::QrReassembly::start(&part, started));
                 match assembly.add(&part, now) {
                     Ok(Some(bundle)) => {
                         qr = None;
@@ -616,27 +693,17 @@ async fn import(
             }
         }
     }
-    let qr_timed_out = qr_started
-        .is_some_and(|started| now.saturating_since(started) > settings.bundle_reassembly_timeout);
     if qr.is_some() {
         result.rejected += 1;
-        result.outcomes.push(if qr_timed_out {
-            Outcome::BoundViolated {
-                parameter: rtk_types::Param::BundleReassemblyTimeout,
-            }
-        } else {
-            Outcome::Malformed
-        });
+        result.outcomes.push(Outcome::Malformed);
     }
-    if qr_timed_out {
-        for upload in qr_uploads {
-            let (data, _) = paths(context, upload)?;
-            if let Some(directory) = data.parent() {
-                match tokio::fs::remove_dir_all(directory).await {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error.into()),
-                }
+    for upload in expired_uploads {
+        let (data, _) = paths(context, upload)?;
+        if let Some(directory) = data.parent() {
+            match tokio::fs::remove_dir_all(directory).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
             }
         }
     }
@@ -654,13 +721,28 @@ async fn import_bytes(
 }
 
 fn merge_import(result: &mut rtk_api::dto::BundleResult, report: rtk_sdk::BundleImport) {
+    if let Some(warning) = report.freshness {
+        result.outcomes.push(warning);
+    }
     for item in report.items {
-        match item.outcome {
-            None => result.accepted += 1,
-            Some(outcome @ (Outcome::BundleStale | Outcome::OfflineStale)) => {
-                result.history += 1;
-                result.outcomes.push(outcome);
+        if let Some((space, position)) = item.waiting_for {
+            if let Some(last) = result.waiting.last_mut()
+                && last.space == space
+                && last.position == position
+            {
+                last.count += 1;
+            } else {
+                result.waiting.push(rtk_api::dto::BundleWait {
+                    space,
+                    position,
+                    count: 1,
+                });
             }
+            continue;
+        }
+        match item.outcome {
+            None if item.history => result.history += 1,
+            None => result.accepted += 1,
             Some(outcome) => {
                 result.rejected += 1;
                 result.outcomes.push(outcome);

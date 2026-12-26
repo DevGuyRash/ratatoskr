@@ -39,7 +39,8 @@ struct Decision {
     version: u64,
     /// The first version that differs from it by nothing but the ends of its allowances.
     since: u64,
-    /// Whether that one is the release's reference manifest, which nobody decided here.
+    /// Whether that one is the release's reference manifest or holds nothing but blocks, so that
+    /// nobody decided here what this principal accepts.
     reference: bool,
 }
 
@@ -218,21 +219,28 @@ pub(crate) fn replacement(ctx: &Ctx<'_>, signed: &ConsentManifest) -> Result<Con
     Ok(next)
 }
 
-/// The denials this device added on its own authority, and that no controller has seen since.
+/// The denials this device added on its own authority, or heard of from another one of its
+/// principal, and that no controller has seen since.
 const DENIED_HERE: &[u8] = b"consent-denied-here";
 /// Marks a statement that was first submitted here, and so was made from the version in force here.
 const SUBMITTED_HERE: &str = "consent-submitted-here";
 
-/// Remember the denials that a narrowing or a restored backup adds here to `old`.
+pub(crate) fn denials(ctx: &Ctx<'_>) -> Result<Vec<ConsentRule>> {
+    Ok(ctx
+        .tx
+        .get(kind::SINGLETON, DENIED_HERE)?
+        .unwrap_or_default())
+}
+
+/// Remember the denials that a narrowing or a restored backup adds here to `old`, and return those
+/// that are new.
 pub(crate) fn denied_here(
     ctx: &Ctx<'_>,
     old: Option<&ConsentManifest>,
     new: &ConsentManifest,
-) -> Result<()> {
-    let mut denials: Vec<ConsentRule> = ctx
-        .tx
-        .get(kind::SINGLETON, DENIED_HERE)?
-        .unwrap_or_default();
+) -> Result<Vec<ConsentRule>> {
+    let mut denials = denials(ctx)?;
+    let known = denials.len();
     for rule in &new.rules {
         if rule.decision() == ConsentDecision::Deny
             && !old.is_some_and(|old| old.rules.contains(rule))
@@ -241,11 +249,82 @@ pub(crate) fn denied_here(
             denials.push(rule.clone());
         }
     }
-    ctx.tx.put(kind::SINGLETON, DENIED_HERE, &denials)
+    ctx.tx.put(kind::SINGLETON, DENIED_HERE, &denials)?;
+    Ok(denials.split_off(known))
 }
 
-pub(crate) fn submitted_here(ctx: &Ctx<'_>, digest: [u8; 32]) -> Result<()> {
-    ctx.tx.put(SUBMITTED_HERE, &digest, &())
+pub(crate) fn submitted_here(
+    ctx: &mut Ctx<'_>,
+    digest: [u8; 32],
+    body: &ControllerStatementBody,
+) -> Result<()> {
+    ctx.tx.put(SUBMITTED_HERE, &digest, &())?;
+    crate::blocks::lifts(ctx, digest, body)
+}
+
+/// Refuse what `standing` says from now on, and no longer what `lifted` says where this device
+/// refused it of its own accord: a controller that wrote the same rule since decides about it. The
+/// decision in force stays the one it was, so that what a controller signed against it still applies.
+pub(crate) fn take_blocks(
+    ctx: &Ctx<'_>,
+    standing: &[ConsentRule],
+    lifted: &[ConsentRule],
+) -> Result<()> {
+    let mut denials = denials(ctx)?;
+    let mut manifest = crate::ops::consent_config(ctx.tx)?.0;
+    let in_force = |rule: &ConsentRule| {
+        let rules = manifest.as_ref().map(|held| &held.rules);
+        rules.is_some_and(|rules| rules.contains(rule))
+    };
+    let mut added: Vec<_> = standing.to_vec();
+    added.retain(|rule| !denials.contains(rule) || !in_force(rule));
+    let mut ended: Vec<_> = lifted.to_vec();
+    ended.retain(|rule| denials.contains(rule));
+    if added.is_empty() && ended.is_empty() {
+        return Ok(());
+    }
+    denials.retain(|rule| !ended.contains(rule) && !added.contains(rule));
+    denials.extend(added.iter().cloned());
+    ctx.tx.put(kind::SINGLETON, DENIED_HERE, &denials)?;
+
+    if manifest.is_none()
+        && let Some(reference) = reference(ctx)?
+    {
+        issue(ctx, None, &reference)?;
+        manifest = Some(reference);
+    }
+    let held = manifest.clone().unwrap_or(ConsentManifest {
+        principal: ctx.principal()?,
+        version: 0,
+        base_version: None,
+        rules: Vec::new(),
+        issued_at: ctx.now,
+    });
+    let mut next = held.clone();
+    next.rules.retain(|rule| !ended.contains(rule));
+    added.retain(|rule| !next.rules.contains(rule));
+    next.rules.extend(added);
+    if next.rules == held.rules {
+        return Ok(());
+    }
+    next.base_version = Some(held.version);
+    next.version = held.version.saturating_add(1);
+    next.issued_at = ctx.now;
+    crate::identity_bindings::retain_manifest(ctx, &held)?;
+    let decision = match manifest {
+        Some(_) => Decision {
+            version: next.version,
+            ..decision(ctx, &held)?
+        },
+        // Nobody has decided anything but the blocks, as with the reference manifest.
+        None => Decision {
+            version: next.version,
+            since: next.version,
+            reference: true,
+        },
+    };
+    ctx.tx.put(kind::SINGLETON, DECISION, &decision)?;
+    ctx.tx.put(kind::SINGLETON, b"consent-manifest", &next)
 }
 
 /// `next`, which `statement` puts in force, with the denials this device added that its controller
@@ -257,12 +336,10 @@ pub(crate) fn keep_denials(
     statement: &SignedControllerStatement,
     mut next: ConsentManifest,
 ) -> Result<ConsentManifest> {
-    let mut denials: Vec<ConsentRule> = ctx
-        .tx
-        .get(kind::SINGLETON, DENIED_HERE)?
-        .unwrap_or_default();
+    let mut denials = denials(ctx)?;
     if ctx.tx.exists(SUBMITTED_HERE, &statement.digest()?)? {
-        denials.retain(|rule| next.rules.contains(rule));
+        // Which blocks it lifts is the same on every device ([`crate::blocks::settle`]).
+        denials.retain(|rule| next.rules.contains(rule) || crate::blocks::is_block(rule));
         ctx.tx.put(kind::SINGLETON, DENIED_HERE, &denials)?;
     }
     for rule in denials {
@@ -293,10 +370,7 @@ pub(crate) fn lift_withdrawals(
                 _ => false,
             }
     };
-    let mut denials: Vec<ConsentRule> = ctx
-        .tx
-        .get(kind::SINGLETON, DENIED_HERE)?
-        .unwrap_or_default();
+    let mut denials = denials(ctx)?;
     if ctx.tx.exists(SUBMITTED_HERE, &statement.digest()?)? {
         denials.retain(|rule| !answered(rule));
         ctx.tx.put(kind::SINGLETON, DENIED_HERE, &denials)?;
@@ -419,14 +493,15 @@ impl Endpoint {
             return Ok(Vec::new());
         };
         self.run(move |ctx| {
-            let denials: Vec<ConsentRule> = ctx
-                .tx
-                .get(kind::SINGLETON, DENIED_HERE)?
-                .unwrap_or_default();
-            Ok(denials
-                .into_iter()
-                .filter(|rule| !next.rules.contains(rule))
-                .collect())
+            let mut lifted = Vec::new();
+            for rule in denials(ctx)? {
+                if !next.rules.contains(&rule)
+                    && (!crate::blocks::is_block(&rule) || crate::blocks::seen(ctx, &next, &rule)?)
+                {
+                    lifted.push(rule);
+                }
+            }
+            Ok(lifted)
         })
         .await
     }

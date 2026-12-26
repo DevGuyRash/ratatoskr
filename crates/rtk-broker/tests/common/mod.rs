@@ -9,7 +9,7 @@ pub mod counting;
 pub mod fcm;
 pub mod peers;
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::io::Write;
 use std::net::SocketAddr;
@@ -94,6 +94,7 @@ pub struct Org {
     pub id: OrgId,
     pub root: SigningKey,
     authority: SigningKey,
+    openings: std::sync::Mutex<std::collections::BTreeMap<PrincipalId, [u8; 16]>>,
     pub anchor: TrustAnchor,
 }
 
@@ -201,13 +202,19 @@ impl Org {
             id,
             root,
             authority,
+            openings: Default::default(),
             anchor,
         }
     }
 
     /// A new principal with one self-admitted device.
     pub fn identity(&self) -> Identity {
-        self.device_of(PrincipalId::from_bytes(random16()))
+        // A scripted home answering a validation knows the first device ID,
+        // so use those random bytes as the public opening in this fixture.
+        let nonce = random16();
+        let principal = PrincipalCredential::id_for_home(self.id, nonce);
+        self.openings.lock().unwrap().insert(principal, nonce);
+        self.make_device(principal, DeviceId::from_bytes(nonce), ClientClass::Native)
     }
 
     /// Another device of `principal`.
@@ -226,7 +233,15 @@ impl Org {
     /// A new principal's device of `class`: an org-managed agent, whose device certificate the
     /// org's enrollment service signs (§4.2), so the broker authenticates it without a KT entry.
     pub fn device_of_class(&self, principal: PrincipalId, class: ClientClass) -> Identity {
-        let device = DeviceId::from_bytes(random16());
+        self.make_device(principal, DeviceId::from_bytes(random16()), class)
+    }
+
+    fn make_device(
+        &self,
+        principal: PrincipalId,
+        device: DeviceId,
+        class: ClientClass,
+    ) -> Identity {
         let key = SigningKey::generate(&mut OsRng, KeyClass::Device);
         Identity {
             principal,
@@ -246,6 +261,7 @@ impl Org {
     ) -> Signed<PrincipalCredential> {
         Signed::sign(
             PrincipalCredential {
+                home_nonce: self.openings.lock().unwrap().get(&principal).copied(),
                 principal_id: principal,
                 kind,
                 org: self.id,
@@ -268,6 +284,7 @@ impl Org {
     ) -> Signed<PrincipalCredential> {
         Signed::sign(
             PrincipalCredential {
+                home_nonce: self.openings.lock().unwrap().get(&principal).copied(),
                 principal_id: principal,
                 kind: PrincipalKind::Agent,
                 org: self.id,
@@ -488,6 +505,7 @@ pub fn extra_reader(path: &Path, enable: bool) {
 /// Options for one broker start.
 #[derive(Clone)]
 pub struct Start {
+    pub metadata: Option<Arc<dyn rtk_broker::MetadataExtension>>,
     pub member_network: Option<rtk_net::Network>,
     pub secret_revocations: Option<Arc<dyn rtk_broker::SecretRevocations>>,
     pub limits: Limits,
@@ -516,11 +534,13 @@ pub struct Start {
     pub inclusion: Option<rtk_broker::OperatorInclusion>,
     /// Who moderates transparent spaces for the operator.
     pub moderators: Vec<PrincipalId>,
+    pub suppressed_cards: Vec<rtk_proto::CardSubject>,
 }
 
 impl Default for Start {
     fn default() -> Self {
         Self {
+            metadata: None,
             member_network: None,
             secret_revocations: None,
             limits: Limits {
@@ -540,6 +560,7 @@ impl Default for Start {
             witnessing: None,
             inclusion: None,
             moderators: Vec::new(),
+            suppressed_cards: Vec::new(),
         }
     }
 }
@@ -577,6 +598,7 @@ pub trait Running: Send + Sync {
                 + '_,
         >,
     >;
+    fn webhook_breaker_open(&self, id: rtk_types::RegistrationId) -> bool;
     fn authority(&self) -> rtk_broker::Authority;
     fn delivery_outcome(
         &self,
@@ -597,6 +619,12 @@ pub trait Running: Send + Sync {
         identifier: rtk_kt::LookupIdentifier,
         entry: rtk_kt::KtEntry,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+    /// [`Self::kt_append`] of a broker that another one may have replaced.
+    fn try_kt_append(
+        &self,
+        identifier: rtk_kt::LookupIdentifier,
+        entry: rtk_kt::KtEntry,
+    ) -> Pin<Box<dyn Future<Output = Result<(), rtk_broker::BrokerError>> + Send + '_>>;
     fn attach_sink(
         &self,
         class: rtk_broker::PoolClass,
@@ -623,6 +651,9 @@ where
         Box::pin(Broker::checkpoint_journals(self))
     }
 
+    fn webhook_breaker_open(&self, id: rtk_types::RegistrationId) -> bool {
+        Broker::webhook_breaker_open(self, id)
+    }
     fn authority(&self) -> rtk_broker::Authority {
         Broker::authority(self)
     }
@@ -673,9 +704,19 @@ where
         entry: rtk_kt::KtEntry,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async move {
+            self.try_kt_append(identifier, entry).await.unwrap();
+        })
+    }
+
+    fn try_kt_append(
+        &self,
+        identifier: rtk_kt::LookupIdentifier,
+        entry: rtk_kt::KtEntry,
+    ) -> Pin<Box<dyn Future<Output = Result<(), rtk_broker::BrokerError>> + Send + '_>> {
+        Box::pin(async move {
             Broker::kt_append(self, identifier, entry, now())
                 .await
-                .unwrap();
+                .map(drop)
         })
     }
 
@@ -710,6 +751,22 @@ pub struct TestBroker {
 }
 
 impl TestBroker {
+    /// Verify each record from genesis before checking its metadata (§9.3).
+    pub async fn audited(
+        &self,
+        space: rtk_types::SpaceId,
+    ) -> Vec<rtk_retention::audit::AuditEvent> {
+        let scope = rtk_proto::Scope::Space(space);
+        let mut chain = rtk_retention::audit::AuditLog::new(scope);
+        self.running
+            .audit_records(scope)
+            .await
+            .unwrap()
+            .iter()
+            .map(|record| chain.apply(record, &self.key).unwrap())
+            .collect()
+    }
+
     /// Shut down and check every broker task ended.
     pub async fn stop(self) {
         self.running.stop().await;
@@ -776,6 +833,15 @@ impl Env {
         )
         .unwrap();
         rtk_net::tls::server_config(&identity, None, Arc::new(rtk_env::SystemClock)).unwrap()
+    }
+
+    /// With the unwitnessed broker stopped, model a crash before the first
+    /// collection. Keep both primary and journals, start with a legacy empty cursor.
+    pub fn before_first_audit(&self) {
+        rusqlite::Connection::open(self.path("state/audit.db")).unwrap().execute_batch(
+            "BEGIN; DELETE FROM audit_heads; DELETE FROM audit_records; DROP TABLE audit_collection;
+             CREATE TABLE audit_collection(scope BLOB PRIMARY KEY, authority INTEGER NOT NULL DEFAULT 1, messages INTEGER NOT NULL DEFAULT 1); COMMIT;"
+        ).unwrap();
     }
 
     /// Start a broker in this process over this world's stores.
@@ -905,6 +971,7 @@ impl Env {
         )
         .limits(options.limits)
         .rates(options.rates)
+        .suppressed_cards(options.suppressed_cards)
         .moderators(options.moderators)
         .trust(
             options
@@ -915,6 +982,10 @@ impl Env {
         .restored(options.restored)
         .embedded(options.embedded)
         .postgres(postgres);
+        let broker = match options.metadata {
+            Some(policy) => broker.metadata_extension(policy),
+            None => broker,
+        };
         let broker = match options.member_network {
             Some(network) => broker.member_network(network),
             None => broker,
@@ -1219,6 +1290,7 @@ impl Env {
     pub async fn append_after_last(
         &self,
         scope: rtk_proto::Scope,
+        holder: BrokerId,
         body: impl FnOnce(&[u8]) -> Vec<u8>,
     ) {
         match self.backend {
@@ -1227,10 +1299,10 @@ impl Env {
                     self.path(Self::sqlite_file(Db::Authority)),
                 )
                 .unwrap();
-                append_after_last(&journal, scope, body).await;
+                append_after_last(&journal, scope, holder, body).await;
             }
             Backend::Postgres => {
-                append_after_last(&self.pg_journal(Db::Authority).await, scope, body).await;
+                append_after_last(&self.pg_journal(Db::Authority).await, scope, holder, body).await;
             }
         }
     }
@@ -1239,18 +1311,12 @@ impl Env {
 async fn append_after_last<J: rtk_store::JournalStore>(
     journal: &J,
     scope: rtk_proto::Scope,
+    holder: BrokerId,
     body: impl FnOnce(&[u8]) -> Vec<u8>,
 ) {
     let head = journal.head(scope).await.unwrap();
     let last = journal.read_from(scope, head.position, 1).await.unwrap();
-    let lease = rtk_store::SequencerLease::new(
-        head.generation.next().unwrap(),
-        BrokerId::from_bytes([0xee; 32]),
-    );
-    journal
-        .advance_generation(scope, lease.generation, lease.holder)
-        .await
-        .unwrap();
+    let lease = rtk_store::SequencerLease::new(head.generation, holder);
     journal
         .append_cas(
             scope,
@@ -1481,6 +1547,7 @@ pub struct Client {
     incoming: tokio::sync::mpsc::Receiver<Frame>,
     reader: tokio::task::JoinHandle<()>,
     pub id: Identity,
+    pub offered: rtk_proto::CapabilityOffer,
     pub session: SessionId,
     /// When the session has to be established again.
     pub expires: Timestamp,
@@ -1637,6 +1704,7 @@ impl Client {
             incoming,
             reader,
             id: id.clone(),
+            offered: challenge.statement.offer,
             session: ready.session,
             expires: ready.expires,
             session_key,
@@ -1703,10 +1771,7 @@ impl Client {
 
     /// Send a prepared frame and wait for its response.
     pub async fn call_frame(&mut self, frame: Frame) -> Frame {
-        let corr = frame.corr;
-        let bytes = self.batch(vec![frame]);
-        self.send_raw(bytes).await;
-        self.response(corr)
+        self.exchange(frame)
             .await
             .expect("the connection ended before the response")
     }
@@ -1721,12 +1786,17 @@ impl Client {
     /// Send `body` and wait for its response; `None` if the connection ends first.
     pub async fn try_call<B: FrameBody>(&mut self, body: &B) -> Option<Frame> {
         let frame = self.frame(body);
-        let corr = frame.corr;
-        let bytes = self.batch(vec![frame]);
+        self.exchange(frame).await
+    }
+
+    async fn exchange(&mut self, frame: Frame) -> Option<Frame> {
+        let bytes = self.batch(vec![frame.clone()]);
         if !self.try_send_raw(bytes).await {
             return None;
         }
-        self.response(corr).await
+        let reply = self.response(frame.corr).await?;
+        accepted_header(&frame, &reply);
+        Some(reply)
     }
 
     /// Send several frames in one batch; their correlations, in order.
@@ -2147,6 +2217,33 @@ impl Spec {
     }
 }
 
+// Test identities can reconnect and use several transports. Remember only
+// acknowledged headers, keyed by the fresh space and device IDs of each test.
+type Heads = BTreeMap<(SpaceId, DeviceId), (u64, ChainLink)>;
+static HEADS: std::sync::Mutex<Heads> = std::sync::Mutex::new(BTreeMap::new());
+
+fn accepted_header(frame: &Frame, reply: &Frame) {
+    if reply.open::<SendAccepted>().is_err() {
+        return;
+    }
+    let header = if let Ok(message) = frame.open::<SendMessage>() {
+        message.header
+    } else if let Ok(commit) = frame.open::<MembershipCommit>() {
+        commit.header
+    } else {
+        return;
+    };
+    let h = &header.statement;
+    let mut heads = HEADS.lock().unwrap();
+    let (position, link) = heads
+        .entry((h.space, h.sender_device))
+        .or_insert((0, ChainLink::GENESIS));
+    if h.prev_link == *link {
+        *position += 1;
+        *link = link.next(*position, &header).unwrap();
+    }
+}
+
 /// A signed header for a message whose content is `body` (the commitment covers it).
 pub fn header(id: &Identity, space: SpaceId, spec: &Spec, body: &[u8]) -> SignedHeader {
     let (parent_request, ancestry_digest, hop_count) = match spec.parent {
@@ -2183,7 +2280,11 @@ pub fn header(id: &Identity, space: SpaceId, spec: &Spec, body: &[u8]) -> Signed
         content_commitment: ContentCommitment(rtk_crypto::sha256(body)),
         policy_generation: spec.policy_generation,
         capability_ref: None,
-        prev_link: ChainLink::GENESIS,
+        prev_link: HEADS
+            .lock()
+            .unwrap()
+            .get(&(space, id.device))
+            .map_or(ChainLink::GENESIS, |head| head.1),
     };
     Signed::sign(header, &id.key).unwrap()
 }
@@ -2461,10 +2562,10 @@ pub fn space_card(
             accepted_operations: vec!["ask".into()],
             join_mode: Some(rtk_proto::JoinMode::RequestToJoin),
             admission_key: Some(rtk_crypto::X25519Public::from_bytes([5; 32])),
-            label: rtk_types::ConfidentialityLabel::OpenSealed,
+            label: Some(rtk_types::ConfidentialityLabel::OpenSealed),
             label_history: "open-sealed since listing".into(),
             owner: id.principal,
-            egress: rtk_proto::EgressSummary::default(),
+            egress: Some(rtk_proto::EgressSummary::default()),
             availability: None,
             gateway: None,
             handle: None,
@@ -3110,13 +3211,15 @@ pub fn principal_card(
             accepted_operations: vec!["review".into()],
             join_mode: None,
             admission_key: None,
-            label: rtk_types::ConfidentialityLabel::Sealed,
+            label: Some(rtk_types::ConfidentialityLabel::Sealed),
             label_history: String::new(),
             owner: id.principal,
-            egress: rtk_proto::EgressSummary::default(),
+            egress: Some(rtk_proto::EgressSummary::default()),
             availability: Some(rtk_proto::CardAvailability {
                 accepts_introductions: true,
-                wake_tier: tier,
+                wake_tier: Some(tier),
+                declared_enforcement: None,
+                declared_reach: None,
             }),
             gateway: None,
             handle: None,
@@ -3149,4 +3252,28 @@ pub fn consent_filter(
     )
     .unwrap()
     .to_wire()
+}
+
+/// Snapshot just the stopped primary. Keep both journals live across rollback (§19).
+pub async fn older_primary(env: &Env) -> Stores {
+    let mut stores = Stores::main(env);
+    if let Some(pg) = &env.pg {
+        pg.execute(
+            "postgres",
+            &format!(
+                "CREATE DATABASE before_decision TEMPLATE \"{}\"",
+                stores.primary
+            ),
+        )
+        .await;
+        stores.primary = "before_decision".into();
+    } else {
+        let backup = "before-decision.db";
+        rusqlite::Connection::open(env.path(&stores.primary))
+            .unwrap()
+            .execute("VACUUM INTO ?1", [env.path(backup).to_str().unwrap()])
+            .unwrap();
+        stores.primary = backup.into();
+    }
+    stores
 }

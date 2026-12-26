@@ -1964,31 +1964,131 @@ async fn security_questions_about_a_shared_space_are_answered_from_its_state() {
         .await,
         Outcome::NotFound,
     );
+    // Guarantee answers must use the same artifact validation as the evidence API.
+    std::fs::write(f.dirs[0].path().join("evidence-manifest.json"), b"{}").unwrap();
+    reported(
+        a.call::<ops::SecurityAnswer>(&SecurityQuestion::Guarantee {
+            space,
+            guarantee: Some("authenticity".into()),
+        })
+        .await,
+        Outcome::Malformed,
+    );
     a.close().await;
 }
 
 async fn preflight_send(api: &api::Api, space: rtk_types::SpaceId) -> PreflightResult {
+    preflight_mention(api, space, None, true).await
+}
+
+fn proposed_send(
+    space: rtk_types::SpaceId,
+    mentioned: Option<rtk_types::PrincipalId>,
+) -> MessageSendRequest {
+    MessageSendRequest {
+        space,
+        thread: None,
+        text: "would you see this?".into(),
+        idempotency_key: rtk_types::RequestId::from_bytes([61; 16]),
+        reply_to: None,
+        automatic: None,
+        quote: None,
+        mentions: mentioned
+            .into_iter()
+            .map(|principal| rtk_proto::Mention {
+                target: rtk_proto::MentionTarget::Principal(principal),
+                start: 6,
+                end: 9,
+            })
+            .collect(),
+        role_mentions: Vec::new(),
+        refs: Vec::new(),
+        attachments: Vec::new(),
+        wake: rtk_types::WakeLevel::None,
+        wake_targets: Vec::new(),
+        retention: None,
+        burn: None,
+        derivative_policy: None,
+    }
+}
+
+/// A conflicting retry must not spend the recipient's single attachment view (§8.4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn changed_retry_leaves_a_stored_attachment_view_for_its_recipient() {
+    let f = Fixture::with_humans(2, &[1]).await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    let mut source = proposed_send(f.space, None);
+    source.burn = Some(BurnChoice {
+        triggers: vec![rtk_types::BurnTrigger::ViewOnce],
+        hide_until_floor: false,
+    });
+    source.derivative_policy = Some(Default::default());
+    source.attachments.push(AttachmentInput {
+        name: "one.txt".into(),
+        media_type: "text/plain".into(),
+        expires_at: None,
+        source: AttachmentSource::Inline {
+            data: b"once".to_vec(),
+        },
+    });
+    let message = api::completed(a.call::<ops::MessageSend>(&source).await).message;
+    until(async || {
+        f.members[1]
+            .endpoint()
+            .inbox_entry(message)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+
+    // The same key on the second device is independent. Bind it there to a plain send.
+    let mut retry = proposed_send(f.space, None);
+    let first = api::completed(b.call::<ops::MessageSend>(&retry).await);
+    retry.attachments.push(AttachmentInput {
+        name: "copy.txt".into(),
+        media_type: "text/plain".into(),
+        expires_at: None,
+        source: AttachmentSource::Stored { message, index: 0 },
+    });
+    reported(
+        b.call::<ops::MessageSend>(&retry).await,
+        Outcome::CasConflict,
+    );
+    let read = AttachmentReadRequest {
+        message,
+        index: 0,
+        offset: 0,
+        length: 4,
+    };
+    let chunk = api::completed(b.call::<ops::AttachmentRead>(&read).await);
+    assert_eq!(chunk.data, b"once");
+    assert!(chunk.complete);
+    assert!(matches!(
+        b.call::<ops::AttachmentRead>(&read).await.reply,
+        Reply::Reported { .. }
+    ));
+    retry.attachments.clear();
+    assert_eq!(
+        api::completed(b.call::<ops::MessageSend>(&retry).await),
+        first
+    );
+    a.close().await;
+    b.close().await;
+    f.close().await;
+}
+
+async fn preflight_mention(
+    api: &api::Api,
+    space: rtk_types::SpaceId,
+    mentioned: Option<rtk_types::PrincipalId>,
+    cached_only: bool,
+) -> PreflightResult {
     let reply = api
         .call::<ops::Preflight>(&PreflightRequest {
-            action: PreflightAction::Send(MessageSendRequest {
-                space,
-                thread: None,
-                text: "would you see this?".into(),
-                idempotency_key: rtk_types::RequestId::from_bytes([61; 16]),
-                reply_to: None,
-                automatic: None,
-                quote: None,
-                mentions: Vec::new(),
-                role_mentions: Vec::new(),
-                refs: Vec::new(),
-                attachments: Vec::new(),
-                wake: rtk_types::WakeLevel::None,
-                wake_targets: Vec::new(),
-                retention: None,
-                burn: None,
-                derivative_policy: None,
-            }),
-            cached_only: true,
+            action: PreflightAction::Send(proposed_send(space, mentioned)),
+            cached_only,
         })
         .await;
     match reply.reply {
@@ -2026,9 +2126,26 @@ async fn a_preflight_answers_from_the_consent_a_member_published() {
         b.call::<ops::ConsentPublish>(&SpaceRequest { space: f.space })
             .await,
     );
-    until(async || predicted().await.outcome != Some(Outcome::Unknown)).await;
-    let after = predicted().await;
-    assert_ne!(after.reached, Prediction::Unknown);
+    // No polling or explicit synchronization by the caller after the other member publishes.
+    let refreshed = preflight_mention(&a, f.space, None, false).await;
+    assert!(!refreshed.cached_only);
+    let after = refreshed
+        .recipients
+        .iter()
+        .find(|r| r.principal == bob)
+        .unwrap();
+    assert_eq!(after.reached, Prediction::Yes);
+    assert_eq!(after.flagged, Prediction::No);
+    let mention = preflight_mention(&a, f.space, Some(bob), true).await;
+    assert_eq!(
+        mention
+            .recipients
+            .iter()
+            .find(|r| r.principal == bob)
+            .unwrap()
+            .flagged,
+        Prediction::Yes
+    );
     // The publisher learns nothing about the other member from its own publication.
     let other = preflight_send(&b, f.space)
         .await
@@ -2192,41 +2309,84 @@ async fn a_signed_withdrawal_is_applied_spread_and_refused_through_the_api() {
         .unwrap()
         .1;
     let locator: rtk_types::CapabilityId = "locator".parse().unwrap();
-    let withdrawal = |key: &rtk_crypto::SigningKey| CapabilityWithdrawRequest {
-        statement: Rce::new(
-            &rtk_proto::Signed::sign(
-                rtk_policy::CapabilityWithdrawal {
-                    capability: locator.clone(),
-                    withdrawn_at: f.members[0].endpoint().now(),
-                    reason: "found broken".into(),
-                },
-                key,
+    let withdrawal = |key: &rtk_crypto::SigningKey, capability: &rtk_types::CapabilityId| {
+        CapabilityWithdrawRequest {
+            statement: Rce::new(
+                &rtk_proto::Signed::sign(
+                    rtk_policy::CapabilityWithdrawal {
+                        capability: capability.clone(),
+                        withdrawn_at: f.members[0].endpoint().now(),
+                        reason: "found broken".into(),
+                    },
+                    key,
+                )
+                .unwrap(),
             )
             .unwrap(),
-        )
-        .unwrap(),
+        }
     };
     let stranger = rtk_crypto::SigningKey::generate(
         &mut rtk_crypto::SeededRng::from_u64(8801),
         rtk_crypto::KeyClass::ReleaseSigner,
     );
     reported(
-        a.call::<ops::CapabilityWithdraw>(&withdrawal(&stranger))
+        a.call::<ops::CapabilityWithdraw>(&withdrawal(&stranger, &locator))
             .await,
         Outcome::PolicyDenied,
     );
+    // This space does not require locator. Only a message carrying one needs it.
+    let native = f.members[0]
+        .endpoint()
+        .create_space_locator(f.space)
+        .await
+        .unwrap();
+    let mut send = proposed_send(f.space, None);
+    send.refs
+        .push(Rce::new(&rtk_sdk::parse_locator(&native).unwrap()).unwrap());
+    let preview = |send: &MessageSendRequest| PreflightRequest {
+        action: PreflightAction::Send(send.clone()),
+        cached_only: true,
+    };
+    api::completed(a.call::<ops::Preflight>(&preview(&send)).await);
     let applied = api::completed(
-        a.call::<ops::CapabilityWithdraw>(&withdrawal(release))
+        a.call::<ops::CapabilityWithdraw>(&withdrawal(release, &locator))
             .await,
     );
     assert_eq!(applied.capability, locator);
     assert!(applied.newly_withdrawn);
     assert!(
         !api::completed(
-            a.call::<ops::CapabilityWithdraw>(&withdrawal(release))
+            a.call::<ops::CapabilityWithdraw>(&withdrawal(release, &locator))
                 .await
         )
         .newly_withdrawn
+    );
+    let withdrawn = Outcome::CapabilityWithdrawn {
+        id: locator.clone(),
+    };
+    reported(
+        a.call::<ops::Preflight>(&preview(&send)).await,
+        withdrawn.clone(),
+    );
+    reported(a.call::<ops::MessageSend>(&send).await, withdrawn);
+    send.refs.clear();
+    api::completed(a.call::<ops::Preflight>(&preview(&send)).await);
+    assert!(matches!(
+        a.call::<ops::MessageSend>(&send).await.reply,
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: Outcome::DurablyQueued,
+                ..
+            }
+    ));
+    send.text.push('!');
+    reported(
+        a.call::<ops::Preflight>(&preview(&send)).await,
+        Outcome::CasConflict,
+    );
+    reported(
+        a.call::<ops::MessageSend>(&send).await,
+        Outcome::CasConflict,
     );
     let requiring: SpaceCreateRequest = serde_json::from_value(serde_json::json!({
         "name": "requires a withdrawn mechanism",
@@ -2260,6 +2420,27 @@ async fn a_signed_withdrawal_is_applied_spread_and_refused_through_the_api() {
         )
     })
     .await;
+    let mut create = requiring;
+    create.required_capabilities.clear();
+    let team = create.template.clone();
+    api::completed(
+        a.call::<ops::CapabilityWithdraw>(&withdrawal(release, &team))
+            .await,
+    );
+    let before = f.members[0].endpoint().spaces().await.unwrap();
+    let refused = Outcome::CapabilityWithdrawn { id: team };
+    reported(a.call::<ops::SpaceCreate>(&create).await, refused.clone());
+    let apply = TemplateApplyRequest { create };
+    reported(a.call::<ops::TemplateApply>(&apply).await, refused.clone());
+    reported(
+        a.call::<ops::Preflight>(&PreflightRequest {
+            action: PreflightAction::Template(apply),
+            cached_only: true,
+        })
+        .await,
+        refused,
+    );
+    assert_eq!(f.members[0].endpoint().spaces().await.unwrap(), before);
     a.close().await;
     b.close().await;
     f.close().await;
@@ -2518,9 +2699,12 @@ async fn a_role_changes_the_wakes_the_sequencer_grants() {
                 .is_some()
         })
         .await;
-        f.members[0].endpoint().dispatch(sent).await.unwrap().level
+        (
+            f.members[0].endpoint().dispatch(sent).await.unwrap().level,
+            sent,
+        )
     };
-    assert_eq!(wakes_alice().await, WakeLevel::Normal);
+    assert_eq!(wakes_alice().await.0, WakeLevel::Normal);
     let on_call =
         |generation, constraints: Vec<rtk_policy::Constraint>, rights: &[&str]| RoleWriteRequest {
             role: "on-call".into(),
@@ -2553,7 +2737,8 @@ async fn a_role_changes_the_wakes_the_sequencer_grants() {
     );
     applied(1).await;
     // The daemon that wrote the role tells the sequencer before it answers.
-    assert_eq!(wakes_alice().await, WakeLevel::Urgent);
+    let (level, urgent) = wakes_alice().await;
+    assert_eq!(level, WakeLevel::Urgent);
     let capped = vec![rtk_policy::Constraint::WakeCeiling(WakeLevel::Normal)];
     reported(
         a.call::<ops::RoleEdit>(&on_call(1, capped.clone(), &["wake:urgent"]))
@@ -2563,20 +2748,34 @@ async fn a_role_changes_the_wakes_the_sequencer_grants() {
     applied(2).await;
     let shown = api::completed(b.call::<ops::RoleGet>(&read).await);
     assert_eq!(shown.constraints, capped);
-    assert_eq!(wakes_alice().await, WakeLevel::Normal);
+    assert_eq!(wakes_alice().await.0, WakeLevel::Normal);
     reported(
         a.call::<ops::RoleEdit>(&on_call(2, vec![], &["wake:urgent"]))
             .await,
         Outcome::DurablyQueued,
     );
     applied(3).await;
-    assert_eq!(wakes_alice().await, WakeLevel::Urgent);
+    assert_eq!(wakes_alice().await.0, WakeLevel::Urgent);
     reported(
         a.call::<ops::RoleEdit>(&on_call(3, vec![], &[])).await,
         Outcome::DurablyQueued,
     );
     applied(4).await;
-    assert_eq!(wakes_alice().await, WakeLevel::Normal);
+    assert_eq!(wakes_alice().await.0, WakeLevel::Normal);
+    // Both ends explain the original wake after three further edits.
+    for api in [&a, &b] {
+        let trace = api::completed(
+            api.call::<ops::Explain>(&ExplainRequest {
+                target: ExplainTarget::Wake(urgent),
+                diagram: false,
+            })
+            .await,
+        );
+        assert_eq!(trace.role_version, Some(Generation(1)));
+        let roles = &trace.detail.unwrap()["sender_roles"];
+        assert_eq!(roles[0]["name"], "on-call");
+        assert!(!roles[0]["binding_seq"].is_null());
+    }
     a.close().await;
     b.close().await;
     f.close().await;

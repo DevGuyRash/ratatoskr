@@ -67,6 +67,14 @@ pub(crate) async fn adopt(runtime: &EndpointRuntime) -> Result<()> {
     if state.join("remote-broker.rce").try_exists()? {
         return Ok(());
     }
+    // An installation's further agents are in the org of its first one, which alone holds the root.
+    let root = runtime
+        .identity_keys()?
+        .signing_key(crate::endpoint::ROOT_KEY)
+        .map_err(domain)?;
+    if root.is_none() {
+        return Ok(());
+    }
     open(runtime, &state).await.map(|_| ())
 }
 
@@ -329,7 +337,7 @@ async fn open_local(
             .collect::<Vec<_>>();
         authority
             .adopt_principal(command(
-                &authority,
+                authority.configuration().org,
                 operator()?,
                 PrincipalRecord {
                     authority_certificate: identity.authority,
@@ -362,8 +370,8 @@ async fn open_local(
     Ok((authority, controller))
 }
 
-fn command<T: serde::Serialize>(
-    authority: &LocalAuthority,
+pub(crate) fn command<T: serde::Serialize>(
+    org: rtk_types::OrgId,
     signer: &SigningKey,
     action: T,
     now: rtk_types::Timestamp,
@@ -372,7 +380,7 @@ fn command<T: serde::Serialize>(
     rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut nonce);
     Signed::sign(
         OperatorCommand {
-            org: authority.configuration().org,
+            org,
             signer: signer.verifying_key(),
             nonce,
             issued_at: now,

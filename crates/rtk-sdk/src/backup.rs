@@ -104,8 +104,34 @@ struct BackedUpMessage {
     until: Option<Timestamp>,
     /// Its author's statement that a delegate wrote it (§12.5).
     attribution: Option<Signed<DelegateAttribution>>,
+    redaction: Option<Signed<Redaction>>,
     body: Zeroizing<Vec<u8>>,
 }
+
+// The original opening was checked at receipt and destroyed on burn. Only a device
+// of the restoring principal can attest the remaining local copy (§8.5).
+#[derive(Serialize, Deserialize)]
+struct Redaction {
+    device: rtk_types::DeviceId,
+    source: MessageRef,
+    until: Option<Timestamp>,
+    digest: [u8; 32],
+}
+impl rtk_proto::Statement for Redaction {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.sdk.backup-redaction/1",
+            rtk_crypto::KeyClass::Device,
+        )
+    }
+}
+type RedactedCopy = (
+    SignedHeader,
+    SignedAnnotation,
+    Option<Timestamp>,
+    Option<Signed<DelegateAttribution>>,
+    Signed<Redaction>,
+);
 
 /// What a backup says of a message beside its body. A message that a delegate wrote carries its
 /// author's statement of that as a fourth element; any other keeps the three it always had.
@@ -203,19 +229,24 @@ fn decode(
         if public.is_empty() {
             continue;
         }
-        let (header, annotation, until, attribution) =
-            match rtk_codec::from_slice::<Described>(public) {
-                Ok((header, annotation, until, signed)) => {
-                    (header, annotation, until, Some(signed))
-                }
-                Err(_) => {
-                    let (header, annotation, until) = rtk_codec::from_slice(public)?;
-                    (header, annotation, until, None)
+        let (header, annotation, until, attribution, redaction) =
+            if let Ok((h, a, u, d, r)) = rtk_codec::from_slice::<RedactedCopy>(public) {
+                (h, a, u, d, Some(r))
+            } else {
+                match rtk_codec::from_slice::<Described>(public) {
+                    Ok((header, annotation, until, signed)) => {
+                        (header, annotation, until, Some(signed), None)
+                    }
+                    Err(_) => {
+                        let (header, annotation, until) = rtk_codec::from_slice(public)?;
+                        (header, annotation, until, None, None)
+                    }
                 }
             };
         let body = Zeroizing::new(rtk_codec::read_bytes(&mut rest)?.to_vec());
         let decoded = SealedBody::from_plaintext(&body)?;
-        if matches!(decoded.payload, Payload::Secret(_))
+        if decoded.has_timed_attachments()
+            || matches!(decoded.payload, Payload::Secret(_))
             || annotation.statement.message_ref() != *reference
             || header.digest()? != reference.header_digest
         {
@@ -227,6 +258,7 @@ fn decode(
             annotation,
             until,
             attribution,
+            redaction,
             body,
         });
     }
@@ -333,12 +365,27 @@ impl Endpoint {
         plan: BackupPlan,
         passphrase: Option<Passphrase>,
     ) -> Result<CreatedBackup> {
+        self.create_portable_backup(plan, passphrase, None, false)
+            .await
+    }
+
+    /// Add a PRF wrap when available and disclose any host retrieval path (§4.2, §4.11).
+    /// The caller must wait for the disclosures and publish the corresponding declarations
+    /// before uploading the encrypted file.
+    pub async fn create_portable_backup(
+        &self,
+        plan: BackupPlan,
+        passphrase: Option<Passphrase>,
+        prf: Option<AeadKey>,
+        at_authority: bool,
+    ) -> Result<CreatedBackup> {
         self.run_changed(move |ctx| {
             check(&plan, ctx.now)?;
-            if plan.recovery.is_none() && passphrase.is_none() {
+            if (at_authority || (plan.recovery.is_none() && prf.is_none())) && passphrase.is_none()
+            {
                 return Err(Outcome::Malformed.into());
             }
-            let (envelope, contents) = build(ctx, plan.clone(), passphrase.as_ref(), None)?;
+            let (envelope, contents) = build(ctx, plan.clone(), passphrase.as_ref(), prf.as_ref())?;
             let mut spaces = vec![plan.space];
             spaces.extend(
                 contents
@@ -348,13 +395,20 @@ impl Endpoint {
             );
             let mut disclosed = Vec::with_capacity(spaces.len());
             for space in spaces {
+                let host_operated = at_authority
+                    && contents
+                        .iter()
+                        .any(|held| held.space == space && held.messages > 0);
+                if host_operated {
+                    crate::space::host_export_gate(ctx, &crate::space::load(ctx.tx, space)?)?;
+                }
                 let outbox = crate::derivation::disclose_locally(
                     ctx,
                     crate::derivation::LocalDisclosure {
                         space,
                         path: DisclosurePath::Backup,
                         recipient_class: RecipientClass::NamedSink,
-                        host_operated: false,
+                        host_operated,
                         expiry: Some(plan.expires),
                         operation: BACKUP_OPERATION,
                     },
@@ -649,14 +703,46 @@ fn restore_consent(
     let restored = rtk_policy::restrictions_of(held.as_ref(), &manifest, kind, seen, ctx.now)?;
     if let Some(restored) = restored {
         crate::governance::publish_narrowing(ctx, held.as_ref(), &restored)?;
+        // No device decided these now: what the controllers lifted since stays lifted
+        // ([`crate::blocks`]).
         crate::consent_review::denied_here(ctx, held.as_ref(), &restored)?;
         ctx.tx.put(
             crate::store::kind::SINGLETON,
             b"consent-manifest",
             &restored,
         )?;
+        if let Err(outcome) = crate::receive::verdict(crate::identity_journal::settle(ctx))? {
+            tracing::warn!(target: "rtk_sdk", %outcome, "whether a restored block was lifted is decided later");
+        }
+        crate::blocks::tell(ctx, None)?;
     }
     Ok(true)
+}
+
+fn verify_history(ctx: &crate::endpoint::Ctx<'_>, held: &BackedUpMessage) -> Result<()> {
+    let Some(proof) = &held.redaction else {
+        return crate::archive::verify_copy(ctx, &held.header, &held.annotation, &held.body);
+    };
+    let own = crate::facts::load(ctx.tx, ctx.principal()?)?
+        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let key = crate::evidence::historical_signer_in(&own, proof.statement.device, proof)?;
+    let redacted = proof.verify(&key)?;
+    if redacted.source != held.source
+        || redacted.until != held.until
+        || redacted.digest != rtk_crypto::sha256(&held.body)
+    {
+        return Err(Outcome::Malformed.into());
+    }
+    let header = &held.header;
+    let signer = crate::evidence::historical_signer(ctx, header.statement.sender_device, header)?;
+    rtk_proto::UnvalidatedMessage::new(held.annotation.clone(), header.clone(), Vec::new())
+        .open_redacted(
+            &crate::sequencer::key(ctx, held.source.space)?,
+            &signer,
+            &header.aad()?,
+            &held.body,
+        )?;
+    Ok(())
 }
 
 fn restore_history(
@@ -685,14 +771,7 @@ fn restore_history(
         {
             continue;
         }
-        // The backup's own seal says nothing of who wrote what is in it: the author's signature
-        // and the broker's annotation over exactly this body do.
-        if let Err(outcome) = crate::receive::verdict(crate::archive::verify_copy(
-            ctx,
-            &held.header,
-            &held.annotation,
-            &held.body,
-        ))? {
+        if let Err(outcome) = crate::receive::verdict(verify_history(ctx, &held))? {
             tracing::warn!(target: "rtk_sdk", seq = source.seq.0, %outcome, "backed-up message refused");
             continue;
         }
@@ -804,6 +883,7 @@ fn build(
         .ok_or(SdkError::Outcome(Outcome::Overloaded))?;
     let mut entries = Zeroizing::new(Vec::with_capacity(16 * 1024 * 1024));
     let (mut carried, mut too_big) = (BTreeSet::new(), BTreeSet::new());
+    let mut timed = BTreeSet::new();
     for reference in &plan.history {
         let held = counted(ctx.tx, reference.space, reference.seq)?
             .filter(|m| m.reference() == *reference && never(m).is_none());
@@ -824,13 +904,32 @@ fn build(
                     &held.header.statement,
                 )?
                 .ceiling_at(sent)?;
-                let public = match crate::delegate::attribution_of(ctx, &held.header.statement)? {
-                    Some(signed) => {
-                        rtk_codec::to_vec(&(&held.header, &held.annotation, until, signed))?
+                let attribution = crate::delegate::attribution_of(ctx, &held.header.statement)?;
+                let public = if crate::burn::redacted(ctx.tx, *reference)? {
+                    let proof = Signed::sign(
+                        Redaction {
+                            device: ctx.inner.device,
+                            source: *reference,
+                            until,
+                            digest: rtk_crypto::sha256(&body),
+                        },
+                        ctx.inner.keys().signing(),
+                    )?;
+                    rtk_codec::to_vec(&(&held.header, &held.annotation, until, attribution, proof))?
+                } else {
+                    match attribution {
+                        Some(signed) => {
+                            rtk_codec::to_vec(&(&held.header, &held.annotation, until, signed))?
+                        }
+                        None => rtk_codec::to_vec(&(&held.header, &held.annotation, until))?,
                     }
-                    None => rtk_codec::to_vec(&(&held.header, &held.annotation, until))?,
                 };
-                Some((public, body))
+                if crate::store::stored_body(&body)?.has_timed_attachments() {
+                    timed.insert(*reference);
+                    None
+                } else {
+                    Some((public, body))
+                }
             }
             _ => None,
         };
@@ -866,6 +965,8 @@ fn build(
             }
             let why = never(&held).unwrap_or(if !allowed {
                 BackupOmission::NotMember
+            } else if timed.contains(&reference) {
+                BackupOmission::BurnClass
             } else if too_big.contains(&reference) {
                 BackupOmission::SizeLimit
             } else if chosen.contains(&reference) {

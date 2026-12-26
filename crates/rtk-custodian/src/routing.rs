@@ -74,7 +74,7 @@ impl Custodian {
                 let reviewed=self.inner.adapters.reviewed(adapter.manifest());
                 if !reviewed && clause.class!=UseClass::Mediated(MraClass::Mra4) {return Err(outside());}
                 let facts = crate::adapter::admission_metadata(adapter.manifest(), clause, reviewed, &state.reflection, state.twins.get(&handle));
-                let class = facts.effective_class(clause, policy.lineage, policy.creator);
+                let class = facts.effective_class(clause, record.lineage, policy.creator);
                 return Ok(CredentialRoute {use_name:clause.name.clone(),adapter:Some(id.into()),effect:clause.effect,class,evidence:if reviewed {EvidenceStatus::Reviewed}else{EvidenceStatus::Unreviewed},label:crate::adapter::registry::review_label(self.inner.adapters.review_state(adapter.manifest())).into()});
             }
             let clause=policy.uses.iter().find(|c|same_origin(&c.destination)&&matches!(c.form,UseForm::Contained {..})).ok_or_else(outside)?;

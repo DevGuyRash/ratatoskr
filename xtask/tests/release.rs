@@ -2,7 +2,7 @@
 //! that must never be in them.
 use std::path::Path;
 use xtask::{
-    inventory::{self, Metadata},
+    inventory::Metadata,
     notices,
     package::{self, program},
     workspace,
@@ -137,7 +137,7 @@ fn packages_carry_their_programs_notices_and_channel_and_repeat_exactly() {
             std::fs::write(channels.join(format!("{line}.rce")), line).unwrap();
         }
     }
-    let graph = inventory::metadata(&workspace::root()).unwrap();
+    let graph = xtask::inventory::metadata(&workspace::root()).unwrap();
     let build = |output: &str| {
         package::all(
             &workspace::root(),

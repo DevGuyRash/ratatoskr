@@ -69,11 +69,23 @@ pub struct SealedBody {
     pub franking_key: FrankingKey,
     /// The author's per-message derivative restriction (§12.9).
     pub derivative_policy: DerivativePolicy,
+    /// A named bridge is the only exception to the cross-post refusal (§12.9).
+    pub bridge_only: bool,
     /// For a request with an E2 or E3 operation: the random 256-bit `effect_key` (§10.3).
     pub effect_key: Option<EffectKey>,
 }
 
 impl SealedBody {
+    /// Whole-body copies cannot independently erase an embedded attachment key (§7.9).
+    pub fn has_timed_attachments(&self) -> bool {
+        self.attachment_deadline().is_some()
+    }
+
+    /// Only the earliest deadline is needed to check every attachment against the floor.
+    pub fn attachment_deadline(&self) -> Option<rtk_types::Timestamp> {
+        self.attachments.iter().filter_map(|a| a.expires_at).min()
+    }
+
     /// A body carrying `payload` and nothing else, with a fresh franking key the caller drew.
     pub fn new(payload: Payload, franking_key: FrankingKey) -> Self {
         SealedBody {
@@ -95,6 +107,7 @@ impl SealedBody {
             attachments: Vec::new(),
             franking_key,
             derivative_policy: DerivativePolicy::default(),
+            bridge_only: false,
             effect_key: None,
         }
     }
@@ -131,10 +144,9 @@ impl SealedBody {
         }
         match rtk_codec::from_slice::<WireBody>(encoded) {
             Ok(wire) => Ok(wire.into_body()),
-            Err(rtk_codec::Error::FieldCount {
-                expected: 11,
-                found: 10,
-            }) => Ok(rtk_codec::from_slice::<WireBodyV1>(encoded)?.into_body()),
+            Err(rtk_codec::Error::MissingField("lineage")) => {
+                Ok(rtk_codec::from_slice::<WireBodyV1>(encoded)?.into_body())
+            }
             Err(error) => Err(error.into()),
         }
     }
@@ -723,8 +735,17 @@ pub struct Locator {
     pub sealed: Vec<u8>,
 }
 
+impl Attachment {
+    /// Timed attachments retain their slot and metadata after local key erasure.
+    pub fn erased(&self) -> bool {
+        self.expires_at.is_some() && self.sealed.key.expose_secret() == &[0; 32]
+    }
+}
+
 /// An attachment (§7.9): its key and ciphertext hash, and the sealed metadata to show it.
 pub struct Attachment {
+    /// Optional earlier at-time burn (§8.2), covered by the body commitment.
+    pub expires_at: Option<rtk_types::Timestamp>,
     /// The per-attachment key and the SHA-256 of its ciphertext chunks.
     pub sealed: SealedAttachment,
     /// Plaintext size in bytes.
@@ -771,6 +792,8 @@ impl<'de> Deserialize<'de> for KeyBytes {
 
 #[derive(Serialize)]
 struct WireAttachmentRef<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_at: Option<rtk_types::Timestamp>,
     key: KeyRef<'a>,
     ciphertext_hash: &'a [u8; 32],
     size: u64,
@@ -780,6 +803,8 @@ struct WireAttachmentRef<'a> {
 
 #[derive(Serialize, Deserialize)]
 struct WireAttachment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_at: Option<rtk_types::Timestamp>,
     key: KeyBytes,
     ciphertext_hash: [u8; 32],
     size: u64,
@@ -799,14 +824,21 @@ struct WireBodyRef<'a> {
     attachments: Vec<WireAttachmentRef<'a>>,
     franking_key: KeyRef<'a>,
     derivative_policy: &'a DerivativePolicy,
+    bridge_only: bool,
     effect_key: Option<KeyRef<'a>>,
 }
 
 impl Serialize for WireBodyRef<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut fields =
-            serializer.serialize_struct("SealedBody", if self.legacy { 10 } else { 11 })?;
+        let mut fields = serializer.serialize_struct(
+            "SealedBody",
+            if self.legacy {
+                10
+            } else {
+                11 + usize::from(self.bridge_only)
+            },
+        )?;
         if !self.legacy {
             fields.serialize_field("lineage", self.lineage)?;
         }
@@ -819,6 +851,9 @@ impl Serialize for WireBodyRef<'_> {
         fields.serialize_field("attachments", &self.attachments)?;
         fields.serialize_field("franking_key", &self.franking_key)?;
         fields.serialize_field("derivative_policy", self.derivative_policy)?;
+        if self.bridge_only {
+            fields.serialize_field("bridge_only", &true)?;
+        }
         fields.serialize_field("effect_key", &self.effect_key)?;
         fields.end()
     }
@@ -828,6 +863,7 @@ impl<'a> WireBodyRef<'a> {
     fn of(body: &'a SealedBody) -> Self {
         WireBodyRef {
             legacy: body.legacy_encoding
+                && !body.bridge_only
                 && body.lineage.derived_from.is_empty()
                 && body.lineage.trust_floor
                     == if matches!(body.payload, Payload::External(_)) {
@@ -846,6 +882,7 @@ impl<'a> WireBodyRef<'a> {
                 .attachments
                 .iter()
                 .map(|a| WireAttachmentRef {
+                    expires_at: a.expires_at,
                     key: KeyRef(a.sealed.key.expose_secret()),
                     ciphertext_hash: &a.sealed.ciphertext_hash,
                     size: a.size,
@@ -855,6 +892,7 @@ impl<'a> WireBodyRef<'a> {
                 .collect(),
             franking_key: KeyRef(body.franking_key.expose_secret()),
             derivative_policy: &body.derivative_policy,
+            bridge_only: body.bridge_only,
             effect_key: body.effect_key.as_ref().map(|k| KeyRef(k.expose_secret())),
         }
     }
@@ -872,6 +910,8 @@ struct WireBody {
     attachments: Vec<WireAttachment>,
     franking_key: KeyBytes,
     derivative_policy: DerivativePolicy,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    bridge_only: bool,
     effect_key: Option<KeyBytes>,
 }
 
@@ -912,6 +952,7 @@ impl WireBodyV1 {
             attachments: self.attachments,
             franking_key: self.franking_key,
             derivative_policy: self.derivative_policy,
+            bridge_only: false,
             effect_key: self.effect_key,
         }
         .into_body();
@@ -935,6 +976,7 @@ impl WireBody {
                 .attachments
                 .into_iter()
                 .map(|a| Attachment {
+                    expires_at: a.expires_at,
                     sealed: SealedAttachment {
                         key: AttachmentKey::from_bytes(a.key.take()),
                         ciphertext_hash: a.ciphertext_hash,
@@ -946,6 +988,7 @@ impl WireBody {
                 .collect(),
             franking_key: FrankingKey::from_bytes(self.franking_key.take()),
             derivative_policy: self.derivative_policy,
+            bridge_only: self.bridge_only,
             effect_key: self.effect_key.map(|k| EffectKey::from_bytes(k.take())),
         }
     }

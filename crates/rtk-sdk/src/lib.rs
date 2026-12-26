@@ -23,7 +23,9 @@
 //! read/decide/write sequence runs as one `BEGIN IMMEDIATE` transaction on the bounded
 //! [`rtk_crypto::ComputePool`], never on the I/O executor; OpenMLS state lives in the same
 //! transaction ([`rtk_mls::MlsKv`] over it), so MLS state commits atomically with the outbox and
-//! history rows it belongs to and rolls back with them. Decisions come from the tier-1 crates:
+//! history rows it belongs to and rolls back with them. Application openings across spaces
+//! can be prepared on the pool before this transaction, which rechecks their inputs (§15.1).
+//! Decisions come from the tier-1 crates:
 //! admission from `rtk-identity`, authority and consent from `rtk-policy`, burn from
 //! `rtk-retention`, wake from `rtk-wake`, sequencing and effects from `rtk-delivery`.
 //!
@@ -31,7 +33,7 @@
 //! authenticates with a device-certified session key, resumes every space from its cursor,
 //! flushes the offline outbox with stable idempotency keys, feeds deliveries through the
 //! validation pipeline, and reconnects with bounded backoff. [`WssConnector`] dials the broker
-//! over WSS through `rtk-net`. The [`EffectRunner`] runs every E2/E3 effect journal-first
+//! over WSS with automatic HTTPS fallback through `rtk-net`. The [`EffectRunner`] runs every E2/E3 effect journal-first
 //! through the client, with failpoints `executor.pb1`–`executor.pb5` at its persistence
 //! boundaries; deliveries carry `endpoint.apply_delivery`, bundle import `import.after_item`.
 //!
@@ -50,7 +52,7 @@ pub mod calls;
 pub mod public_fetch;
 mod push;
 /// Canonical managed-quote digest from the retention implementation (PRD §6.7).
-pub use org_reissue::{IssuedCredential, OrgCredentials};
+pub use org_reissue::{CarriedDecision, IssuedCredential, OrgCredentials};
 pub use rtk_retention::derivatives::excerpt_digest;
 
 /// Public service contracts for the separately built gateway (PRD B2). These are the
@@ -101,6 +103,7 @@ mod availability;
 pub use availability::{Availability, MemberAvailability, QuietHoursShown};
 mod authority;
 mod backup;
+mod blocks;
 mod bridge_approval;
 mod bridge_support;
 mod budget;
@@ -108,10 +111,10 @@ mod bundle;
 mod burn;
 mod capability;
 pub use bridge_approval::{
-    ATTACHMENT as BRIDGE_ATTACHMENT_CONTROL, ApprovalAsk, BridgeAnnouncement, BridgeApproved,
-    BridgeAttachment, BridgeDeclaration, EgressWebhook, HeldAttachment, MIRROR_APPROVAL,
-    OP as BRIDGE_ATTACH_OP, RELAY_LABEL, StandingApproval, UNPROTECTED_FIELDS, attachment_of,
-    platform_display, platform_effect,
+    ATTACHMENT_CONTROL as BRIDGE_ATTACHMENT_CONTROL, ApprovalAsk, BridgeAnnouncement,
+    BridgeApproved, BridgeAttachment, BridgeDeclaration, EgressWebhook, HeldAttachment,
+    MIRROR_APPROVAL, OP as BRIDGE_ATTACH_OP, RELAY_LABEL, StandingApproval, UNPROTECTED_FIELDS,
+    attachment_of, platform_display, platform_effect,
 };
 pub use bridge_support::{BridgeCandidate, BridgeMessage, ControlRecord, MessageFacts};
 mod burn_sync;
@@ -134,9 +137,9 @@ mod derivation;
 mod device_rotation;
 pub use device_rotation::{DEVICE_ROTATION_CONTROL, DeviceRotationNotice};
 mod diagnostics;
-pub use diagnostics::MessageTrace;
+pub use diagnostics::{MessageTrace, RoleObservation};
 mod directory;
-pub use directory::{CardEdit, Listing, SpaceCard};
+pub use directory::{CardEdit, Listing, PrincipalDisclosure, SpaceCard};
 mod dispatch;
 mod effect;
 mod egress;
@@ -169,6 +172,7 @@ mod gateway_read;
 mod handling;
 mod handoff;
 mod identity_bindings;
+pub use identity_bindings::replay_authority;
 mod identity_card;
 mod identity_confirm;
 mod identity_journal;
@@ -228,22 +232,28 @@ mod permission;
 mod posts;
 mod posture;
 mod preflight;
-pub use preflight::{SendPreview, SendPreviewInput};
+pub use preflight::{EndpointPreview, SendPreview, SendPreviewInput};
+mod opening;
 mod qr;
 mod read_claim;
 mod receive;
 mod recovery_evidence;
 mod recovery_handoff;
-pub use identity_ticket::{FirstDeviceDecision, TicketBearer, TicketHandoff, TicketPresented};
+pub use identity_ticket::{
+    FirstDeviceDecision, TicketBearer, TicketHandoff, TicketPresented,
+    binding_of as presented_recovery_binding, presentation_rendering,
+};
 pub use recovery_handoff::{BackupRecipient, RECOVERY_CODE_CONTEXT, ReleasedCode};
 mod broker_consent;
 mod reinitialize;
 mod rejoin;
+mod removal;
 mod reporting;
 mod reputation;
 mod request;
 mod request_close;
 mod reshare;
+mod resumption;
 pub use reshare::Provenance;
 mod request_lifecycle;
 mod safety;
@@ -263,6 +273,7 @@ mod secret_standing;
 mod secret_word;
 mod space;
 mod space_close;
+pub use removal::{Removal, RemovalCause, SignedRemoval};
 pub use space_close::SpaceClosure;
 pub mod space_management;
 mod store;
@@ -271,6 +282,7 @@ mod verification;
 mod who;
 mod withdrawal;
 pub use broker_consent::BrokerConsentDisclosure;
+mod https;
 mod wss;
 
 pub use admission_key::{
@@ -280,7 +292,10 @@ pub use andon::{Andon, AndonScope};
 pub use archive::{
     ArchiveConsent, ArchiveId, ArchivePackage, ArchivePlan, ArchiveSystem, ArchivedCiphertext,
 };
-pub use attachment::{AttachmentInfo, BlobTransport, PreparedAttachment};
+pub use attachment::{
+    AttachmentInfo, BlobTransport, PreparedAttachment,
+    validate_metadata as validate_attachment_metadata,
+};
 pub use authority::{
     AuthorityAction, AuthorityRules, AuthoritySnapshot, AuthorityView, ExportGrant,
 };
@@ -290,7 +305,7 @@ pub use backup::{
     SpaceContents,
 };
 pub use budget::BudgetReservation;
-pub use bundle::{BundleImport, ImportedItem};
+pub use bundle::{BundleHandoff, BundleImport, ImportedItem};
 pub use capability::IssuerKey;
 pub use ceremony::{
     AddedDevice, AdmissionApproval, AirlockDecision, CeremonyLabel, ContradictionDecision,
@@ -355,7 +370,7 @@ pub use outbound::OutboundEvent;
 pub use outbox::{Compose, OutboxId, OutboxStatus, RequestHeader};
 pub use posts::{FoundPosts, Post};
 pub use posture::{ControllerLocation, MemberPosture};
-pub use push::{PushPlatform, PushStatus};
+pub use push::{PingDecision, PushPlatform, PushStatus};
 pub use qr::QrReceiver;
 pub use quiet_hours::{BrokerQuietHours, QuietHoursReach, QuietHoursView};
 pub use quorum::{QuorumProgress, QuorumRecord, QuorumWakeSpec};

@@ -11,8 +11,8 @@ use std::collections::BTreeSet;
 
 use rtk_crypto::{KeyClass, Signature, SigningKey, StatementClass, VerifyingKey};
 use rtk_types::{
-    MessageRef, OrgId, PrincipalId, ProposalId, RegistrationId, SecretHandleId, SpaceId, ThreadId,
-    Timestamp, WakeLevel,
+    DeviceId, MessageRef, OrgId, PrincipalId, ProposalId, RegistrationId, SecretHandleId, SpaceId,
+    ThreadId, Timestamp, WakeLevel,
 };
 use serde::{Deserialize, Serialize};
 
@@ -419,6 +419,21 @@ pub enum ControllerStatementBody {
         /// The wider decision.
         value: DerivativeValue,
     },
+    /// The `consent:loosen` that lets one member's mentions reach this principal in threads of a space
+    /// that it does not follow (§6.8).
+    MentionPull {
+        /// The space.
+        space: SpaceId,
+        /// Whose mentions.
+        sender: PrincipalId,
+        /// The device of this principal it holds at. Each device keeps these by itself, so one that
+        /// was stopped here is not good at another either.
+        device: DeviceId,
+        /// How often that device decided this before for that member: the decision this one replaces.
+        base: u64,
+        /// When it lapses.
+        expiry: Timestamp,
+    },
     /// An author's bridge opt-in.
     BridgeOptIn {
         /// The attachment or platform and operator.
@@ -467,6 +482,7 @@ impl Statement for ControllerStatement {
             ControllerStatementBody::DerivativeLoosen { .. } => {
                 classes::CONTROLLER_DERIVATIVE_LOOSEN
             }
+            ControllerStatementBody::MentionPull { .. } => classes::CONTROLLER_MENTION_PULL,
             ControllerStatementBody::BridgeOptIn { .. } => classes::CONTROLLER_BRIDGE_OPT_IN,
             ControllerStatementBody::AskAnswer { .. } => classes::CONTROLLER_ASK_ANSWER,
             ControllerStatementBody::Reveal { .. } => classes::CONTROLLER_REVEAL,

@@ -170,7 +170,7 @@ pub(crate) struct AttemptBinding {
     pub stamp: SpendStamp,
     pub stage: AttemptStage,
     /// Where the issuer of an `exchange` closes this key ([`crate::settle`]), if it does.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settlement_url: Option<String>,
 }
 

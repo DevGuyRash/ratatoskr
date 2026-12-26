@@ -75,6 +75,8 @@ rtk_result rtk_client_connect(rtk_handle client, rtk_handle connector);
  * One client operation at a time: concurrent operations return overloaded.
  * A send returns durably-queued, code 8, and its outbox ID; do not resend merely
  * because its code is nonzero. Inspect outbox-status/sent-ref instead.
+ * A view-once message is shown by take-view alone, which returns its content once:
+ * acknowledge it when it was shown. receive never spends a view (README.md).
  */
 rtk_result rtk_client_call(rtk_handle client, const uint8_t *data, size_t len);
 

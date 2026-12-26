@@ -24,6 +24,9 @@ use zeroize::Zeroizing;
 
 use crate::error::{Result, SdkError};
 
+// Includes files beside the database. Revision 3 uses bare IDs in filenames.
+// Revision 4 requires the signed retention-floor control in stored messages.
+const ENDPOINT_LAYOUT: u32 = 0x5254_4b04;
 pub(crate) const RECORD_VERSION_KEY: &[u8] = b"sdk-record-version";
 pub(crate) const LABEL_INPUT_CACHE: &str = "label-input-cache";
 
@@ -209,8 +212,14 @@ pub(crate) fn encode<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>> {
 }
 
 pub(crate) fn decode<T: Serialize + DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    Ok(from_store(bytes)?)
+}
+
+fn from_store<T: Serialize + DeserializeOwned>(
+    bytes: &[u8],
+) -> std::result::Result<T, rtk_codec::Error> {
     tracing::trace!(target: "rtk_sdk::decode", record_type = std::any::type_name::<T>(), "decode record");
-    Ok(rtk_codec::from_slice_with_limits(bytes, STORED)?)
+    rtk_codec::from_slice_with_limits(bytes, STORED)
 }
 
 /// A record this endpoint stored that does not decode. The endpoint wrote the bytes itself, so
@@ -271,7 +280,8 @@ pub(crate) fn exact<const N: usize>(bytes: &[u8], what: &str) -> Result<[u8; N]>
 
 /// Decode the stored record of `kind`.
 pub(crate) fn stored<T: Serialize + DeserializeOwned>(kind: &str, bytes: &[u8]) -> Result<T> {
-    decode(bytes).map_err(|_| undecodable(&format!("{kind} record")))
+    from_store(bytes)
+        .map_err(|error| StoreError::unreadable(&format!("{kind} record"), &error).into())
 }
 
 /// The body of a message this endpoint keeps, in its history or its outbox. It decoded when the
@@ -288,6 +298,43 @@ pub(crate) struct Db {
     gate: Arc<Mutex<()>>,
 }
 
+// Only a new, empty store may acquire the current marker (§4.2, §22.8).
+fn has_layout(db: &rusqlite::Connection) -> Result<bool> {
+    let marker: Option<Vec<u8>> = db
+        .query_row(
+            "SELECT value FROM sdk_records WHERE kind=?1 AND key=?2",
+            params![kind::SINGLETON, RECORD_VERSION_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(bytes) = marker {
+        if stored::<u32>(kind::SINGLETON, &bytes)? == ENDPOINT_LAYOUT {
+            return Ok(true);
+        }
+    } else if !db.query_row("SELECT EXISTS(SELECT 1 FROM sdk_records)", [], |row| {
+        row.get::<_, bool>(0)
+    })? {
+        return Ok(false);
+    }
+    Err(SdkError::IncompatibleInstallation)
+}
+
+impl crate::Endpoint {
+    /// Check an existing endpoint before starting services or changing adjacent files.
+    /// Opening the endpoint checks again in the initialization transaction.
+    pub fn check_layout(path: &std::path::Path) -> Result<()> {
+        let db = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        // An interrupted first setup can leave a database without SDK tables.
+        if db.table_exists(None, "sdk_records")? {
+            has_layout(&db)?;
+        }
+        Ok(())
+    }
+}
+
 impl Db {
     pub(crate) fn new(store: EndpointStore, device_key: [u8; 32]) -> Result<Self> {
         let db = Db {
@@ -296,23 +343,13 @@ impl Db {
         };
         db.txn(|tx| {
             tx.raw().execute_batch(SCHEMA)?;
+            if !has_layout(tx.raw())? {
+                tx.put(kind::SINGLETON, RECORD_VERSION_KEY, &ENDPOINT_LAYOUT)?;
+            }
             // Derived label inputs are disposable across builds; never migrate a cache layout.
             tx.delete_prefix(LABEL_INPUT_CACHE, &[])?;
             tx.delete_prefix(kind::DEVICE_PRINCIPAL, &[])?;
-            // PRD §4.2/§22.8: old signed/persisted layouts require an explicit migration.
-            // Refuse before loading MLS or partially opening a legacy space collection.
-            let version: Option<u32> = tx.get(kind::SINGLETON, RECORD_VERSION_KEY)?;
-            match version {
-                Some(rtk_codec::RECORD_VERSION) => {},
-                Some(_) => return Err(Outcome::CapabilityAbsent.into()),
-                None => {
-                    let legacy: bool = tx.raw().query_row(
-                        "SELECT EXISTS(SELECT 1 FROM sdk_records WHERE kind IN ('space','join','airlock','gateway-inventory','admission-data'))", [], |row| row.get(0))?;
-                    if legacy { return Err(Outcome::CapabilityAbsent.into()); }
-                    tx.put(kind::SINGLETON, RECORD_VERSION_KEY, &rtk_codec::RECORD_VERSION)?;
-                }
-            }
-            Ok(())
+            crate::burn::discard_timed_evidence(tx)
         })?;
         Ok(db)
     }
@@ -321,11 +358,19 @@ impl Db {
     /// state included. A storage `outcome-unknown` may have committed; checkpoint-pending proves
     /// it did. Callers reload durable state and retry only through their idempotency contract.
     pub(crate) fn txn<T>(&self, apply: impl FnOnce(&Tx<'_>) -> Result<T>) -> Result<T> {
+        self.transaction(false, apply)
+    }
+
+    pub(crate) fn transaction<T>(
+        &self,
+        preview: bool,
+        apply: impl FnOnce(&Tx<'_>) -> Result<T>,
+    ) -> Result<T> {
         // EndpointStore truncates the WAL after committing. SQLite serializes writes but
         // not that post-commit checkpoint against another independently opened handle.
         let _gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
         let mut failure = None;
-        let result = self.store.with_txn(|tx| {
+        let run = |tx: &Transaction<'_>| {
             let lookup = record_lookup(tx);
             match apply(&Tx {
                 tx,
@@ -337,7 +382,12 @@ impl Db {
                     Err(StoreError::Invalid("transaction rolled back".into()))
                 }
             }
-        });
+        };
+        let result = if preview {
+            self.store.inspect(run)
+        } else {
+            self.store.with_txn(run)
+        };
         match (result, failure) {
             (Ok(value), _) => Ok(value),
             (Err(_), Some(error)) => Err(error),
@@ -536,6 +586,8 @@ impl Tx<'_> {
                 | "label-admission"
                 | "label-member-host-parties"
                 | "label-current-devices"
+                | kind::PARTNER_ORG
+                | "label-operator-signer"
                 | "label-operator-effects"
                 | "label-operator-parties"
                 | "standing-plaintext-path"

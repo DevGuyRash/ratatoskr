@@ -11,10 +11,15 @@ use rtk_types::HasOutcome;
 use rtk_types::{Outcome, PrincipalId};
 use serde::{Deserialize, Serialize};
 mod approval;
+#[cfg(feature = "opaque")]
+pub(crate) mod backup;
 mod broker;
+mod journal;
 pub use approval::approve_device_code;
 pub use broker::enrollment_broker;
 pub(crate) use broker::relay;
+pub use journal::JournalNews;
+pub(super) use journal::{Journals, journal};
 
 /// Private IPC discriminator followed by the broker-derived quota identity and a native frame.
 /// Local API frames are restricted to discriminators 0 and 1.
@@ -23,6 +28,8 @@ pub(super) const BROKER: u8 = 2;
 pub(super) const STANDING: u8 = 3;
 
 pub(super) const LISTING: u8 = 4;
+
+pub(super) const JOURNAL: u8 = 5;
 
 pub(super) async fn standing<P: JournalApplier, J: JournalStore>(
     service: &Authority<P, J, FileKeyStore>,
@@ -68,8 +75,7 @@ fn announcements(record: &rtk_authority::PrincipalRecord) -> Vec<rtk_identity::I
         .collect()
 }
 
-/// What the broker's log is to say of the principal of a device it does not list yet. Enrollment
-/// itself never passes the broker, except by device code.
+/// What the broker's session checks should know of a principal it does not list yet.
 pub(super) async fn listing<P: JournalApplier, J: JournalStore>(
     service: &Authority<P, J, FileKeyStore>,
     query: &[u8],
@@ -89,10 +95,10 @@ pub(super) async fn listing<P: JournalApplier, J: JournalStore>(
     })
 }
 
-/// Only the two signed human operations, three headless steps, what an enrolled device sends of
-/// itself and a recovery have wire forms. Each proves itself; none is an operator's command.
+/// Public enrollment and device operations. Operator commands stay on the local API.
 #[derive(Serialize, Deserialize)]
 enum Step {
+    Human(Box<rtk_identity::TicketClaim>),
     Begin(PrincipalId),
     Prove(EnrollmentTicketId, Box<EnrollmentProof>),
     Poll(Signed<rtk_authority::DeviceCodePoll>),
@@ -127,17 +133,56 @@ impl FrameBody for Step {
 pub(super) async fn answer<P: JournalApplier, J: JournalStore>(
     service: &Authority<P, J, FileKeyStore>,
     sessions: &mut opaque::Sessions,
+    journals: &mut Journals,
     remote: &[u8],
 ) -> Result<(AuthorityResponse, Option<Secret>), AuthorityFailure> {
     let malformed = || AuthorityFailure::of(Outcome::Malformed);
     let (peer, bytes) = remote.split_first_chunk::<32>().ok_or_else(malformed)?;
     let (frame, secret) = protocol::unframe::<Frame>(bytes)?;
-    let step = frame.open::<Step>().map_err(|_| malformed())?;
     if service.is_fail_closed() {
         return Err(AuthorityFailure::of(Outcome::TargetUnavailable));
     }
+    if frame.is::<opaque::OpaqueOperation>() {
+        let op = frame
+            .open::<opaque::OpaqueOperation>()
+            .map_err(|_| malformed())?;
+        if !op.is_backup() {
+            return Err(AuthorityFailure::of(Outcome::PolicyDenied));
+        }
+        return Ok(sessions
+            .call(service, op, secret, RequesterKey::from_bytes(*peer))
+            .await?);
+    }
+    if bytes.len() > rtk_broker::ENROLLMENT_REQUEST_BYTES {
+        return Err(malformed());
+    }
+    let step = frame.open::<Step>().map_err(|_| malformed())?;
+    // Which code admits a device, and where the controllers are, only the journal says.
+    let rests_on = match &step {
+        Step::Recover(admission) => Some(admission.certificate.statement.principal),
+        Step::Declare(standing, _) => Some(standing.statement.principal),
+        _ => None,
+    };
+    if let Some(principal) = rests_on
+        && journals.read(principal).is_none()
+        && !service.principal(principal).await?.revoked
+    {
+        return Ok((AuthorityResponse::Unread(principal), None));
+    }
     let mut redeemed = None;
     let request = match step {
+        Step::Human(claim) => {
+            if secret.is_some() {
+                return Err(malformed());
+            }
+            let rendering = rtk_sdk::presentation_rendering(&claim.presentation)
+                .map_err(super::domain)?
+                .ok_or_else(malformed)?;
+            let result = service
+                .enroll_first_device(*claim, rendering, verifier()?)
+                .await?;
+            return admission(service, result).await;
+        }
         Step::Redeem(principal, proof) => {
             redeemed = Some((principal, proof.device, proof.device_key));
             AuthorityRequest::Enroll {
@@ -147,9 +192,14 @@ pub(super) async fn answer<P: JournalApplier, J: JournalStore>(
             }
         }
         Step::Declare(standing, custodian) => {
-            return declare(service, *standing, custodian.map(|custodian| *custodian))
-                .await
-                .map(|response| (response, None));
+            return declare(
+                service,
+                journals,
+                *standing,
+                custodian.map(|custodian| *custodian),
+            )
+            .await
+            .map(|response| (response, None));
         }
         Step::Credential(principal) => {
             return certified(service, principal)
@@ -157,11 +207,17 @@ pub(super) async fn answer<P: JournalApplier, J: JournalStore>(
                 .map(|response| (response, None));
         }
         Step::Recover(admission) => {
+            // What is said of the principal's devices rests on the recovery from now on.
+            journals.judge_again(admission.certificate.statement.principal);
             return recover(service, *admission)
                 .await
                 .map(|response| (response, None));
         }
-        Step::RecoverySigner(binding) => AuthorityRequest::BindRecoverySigner(*binding),
+        Step::RecoverySigner(binding) => {
+            // A change of the code in the journal counts from the first code on.
+            journals.judge_again(binding.statement.principal);
+            AuthorityRequest::BindRecoverySigner(*binding)
+        }
         Step::Begin(principal) => AuthorityRequest::BeginDeviceCode(principal),
         Step::Prove(ticket, proof) => AuthorityRequest::ProveDeviceCode {
             ticket,
@@ -209,6 +265,21 @@ pub(super) async fn answer<P: JournalApplier, J: JournalStore>(
         // Whoever approved a device code hears that it is done, and takes on no identity.
         response => return Ok((response, secret)),
     };
+    admission(service, *result).await
+}
+
+fn verifier() -> Result<crate::identity::PasskeyVerifier, AuthorityFailure> {
+    let (rp, origin) = crate::first_device::RELYING_PARTY;
+    Ok(crate::identity::PasskeyVerifier(
+        rtk_crypto::WebAuthnRelyingParty::new(rp, origin).map_err(super::domain)?,
+    ))
+}
+
+async fn admission<P: JournalApplier, J: JournalStore>(
+    service: &Authority<P, J, FileKeyStore>,
+    result: rtk_authority::EnrollmentResult,
+) -> Result<(AuthorityResponse, Option<Secret>), AuthorityFailure> {
+    let result = Box::new(result);
     // The archived approval survives restarts and can outlive the device's membership.
     let cert = &result.certificate.statement;
     let record = service.principal(cert.principal).await?;
@@ -269,6 +340,9 @@ async fn recover<P: JournalApplier, J: JournalStore>(
         return Err(denied());
     }
     let record = service.recover_device(admission).await?;
+    let history = service
+        .device_history(certificate.statement.principal)
+        .await?;
     let rtk_kt::LookupResult::Found(lookup) = service
         .kt_lookup(rtk_kt::LookupIdentifier::Principal(
             certificate.statement.principal,
@@ -282,14 +356,17 @@ async fn recover<P: JournalApplier, J: JournalStore>(
         return Err(AuthorityFailure::of(Outcome::CasConflict));
     }
     let mut chain: Vec<rtk_sdk::ChainEntry> = Vec::with_capacity(record.devices.len());
+    let mut spent = record.recoveries.iter();
     let mut recovery_changes = Vec::with_capacity(record.recoveries.len());
+    let (mut removals, mut rotations) = (Vec::new(), Vec::new());
+    let mut changes = history.changes.iter().peekable();
+    // The key each device signs with at this point of the history.
+    let mut keys = std::collections::BTreeMap::new();
     for held in &record.devices {
+        keys.insert(held.statement.device, held.statement.device_key);
         let signer = match held.statement.admitted_by {
             rtk_proto::Admitter::RecoverySigner(_) => {
-                let recovery = record
-                    .recoveries
-                    .get(recovery_changes.len())
-                    .ok_or_else(denied)?;
+                let recovery = spent.next().ok_or_else(denied)?;
                 recovery_changes.push(rtk_sdk::RecoveryChange {
                     after_certificates: chain.len() + 1,
                     signer: held.statement.device_key,
@@ -299,13 +376,8 @@ async fn recover<P: JournalApplier, J: JournalStore>(
                 recovery.signer
             }
             rtk_proto::Admitter::OrgEnrollment(_) => record.authority_certificate.key,
-            rtk_proto::Admitter::Device(admitter) => match chain
-                .iter()
-                .map(|entry| &entry.certificate.statement)
-                .chain(std::iter::once(&held.statement))
-                .find(|certificate| certificate.device == admitter)
-            {
-                Some(certificate) => certificate.device_key,
+            rtk_proto::Admitter::Device(admitter) => match keys.get(&admitter) {
+                Some(key) => *key,
                 None => {
                     lookup
                         .entry
@@ -320,6 +392,37 @@ async fn recover<P: JournalApplier, J: JournalStore>(
             certificate: held.clone(),
             signer,
         });
+        while let Some(placed) = changes.next_if(|placed| placed.after_certificates == chain.len())
+        {
+            use rtk_identity::DeviceSetChange as Change;
+            let after_certificates = placed.after_certificates;
+            match placed.change.clone() {
+                Change::Removed { removal, signer } => removals.push(rtk_sdk::DeviceRemoval {
+                    after_certificates,
+                    removal,
+                    signer,
+                }),
+                Change::KeyRotated { rotation, .. } => {
+                    keys.insert(rotation.device, rotation.new_key);
+                    rotations.push(rtk_sdk::KeyRotationRecord {
+                        after_certificates,
+                        rotation,
+                    });
+                }
+                Change::RecoveryRotated {
+                    rotation,
+                    device_signature,
+                    signer,
+                } => recovery_changes.push(rtk_sdk::RecoveryChange {
+                    after_certificates,
+                    signer,
+                    rotation,
+                    device_signature,
+                }),
+                // A certificate and the first recovery code are in the record.
+                Change::Admitted { .. } | Change::RecoveryBound { .. } => return Err(denied()),
+            }
+        }
     }
     let signer = chain
         .iter()
@@ -328,7 +431,7 @@ async fn recover<P: JournalApplier, J: JournalStore>(
         .ok_or_else(denied)?;
     let recoveries = announcements(&record);
     let entry = Box::new(lookup.entry.clone());
-    let recovery_key = record.first_recovery_key();
+    let recovery_key = history.first_code.or(record.first_recovery_key());
     let credential = record.enrollment.credential;
     let authority = record.authority_certificate;
     let facts = rtk_sdk::PrincipalFacts {
@@ -342,8 +445,8 @@ async fn recover<P: JournalApplier, J: JournalStore>(
             checkpoint,
             lookup: *lookup,
         }],
-        removals: Vec::new(),
-        rotations: Vec::new(),
+        removals,
+        rotations,
     };
     Ok(AuthorityResponse::Recovered {
         approval: Box::new(rtk_identity::LinkApproval {
@@ -382,35 +485,6 @@ pub(crate) async fn register_recovery(runtime: &EndpointRuntime) -> DaemonResult
         .recovery_binding_recorded(key)
         .await
         .map_err(super::domain)
-}
-
-/// Whether a separate authority service answers for this principal's recovery code. It reads no
-/// journal, so it would go on admitting devices by the code it was told of first.
-pub(crate) async fn separate_authority(runtime: &EndpointRuntime) -> DaemonResult<bool> {
-    let Ok(provision) = runtime.enrollment() else {
-        return Ok(false);
-    };
-    let facts = runtime
-        .endpoint()
-        .identity_facts(runtime.principal())
-        .await
-        .map_err(super::domain)?;
-    let Some(binding) = facts.recovery_binding else {
-        return Ok(false);
-    };
-    // Saying again what it was told changes nothing there.
-    match Client::new(provision)?
-        .call(Step::RecoverySigner(Box::new(binding)), None)
-        .await
-    {
-        // The broker has no such route: another daemon is the authority, and it reads the journal.
-        Err(failure) if failure.outcome == Outcome::NotFound => Ok(false),
-        Err(failure) if failure.outcome == Outcome::TargetUnavailable => Err(Error::refused(
-            failure.outcome,
-            "whether the organization runs its own authority service cannot be told now: try again once the server answers",
-        )),
-        _ => Ok(true),
-    }
 }
 
 /// Have the org's own authority admit this recovered device, where the broker reaches one. `None`
@@ -468,30 +542,57 @@ async fn certified<P: JournalApplier, J: JournalStore>(
     })
 }
 
+async fn sign_posture<P: JournalApplier, J: JournalStore>(
+    service: &Authority<P, J, FileKeyStore>,
+    mut posture: rtk_sdk::MemberPosture,
+    keys: rtk_sdk::DeviceKeys,
+) -> Result<Signed<rtk_sdk::MemberPosture>, AuthorityFailure> {
+    let name = posture.device_name(keys).map_err(super::domain)?;
+    let signed = service.sign_declaration(posture.principal, name).await?;
+    posture
+        .issued
+        .as_mut()
+        .ok_or_else(|| AuthorityFailure::of(Outcome::PolicyDenied))?
+        .named = Some(signed);
+    Ok(service.sign_declaration(posture.principal, posture).await?)
+}
+
 /// The org's declaration of a device it certified: where the keys of an org-managed set are, as
 /// this deployment set them up, and otherwise what the device itself states. Its custodian is
 /// published first, so that the declaration names the class KT carries.
 async fn declare<P: JournalApplier, J: JournalStore>(
     service: &Authority<P, J, FileKeyStore>,
+    journals: &Journals,
     standing: Signed<rtk_identity::DeviceStanding>,
     custodian: Option<Signed<rtk_identity::DeviceCustodian>>,
 ) -> Result<AuthorityResponse, AuthorityFailure> {
     let denied = || AuthorityFailure::of(Outcome::NotAdmitted);
     let (principal, device) = (standing.statement.principal, standing.statement.device);
     let record = service.principal(principal).await?;
-    let certificate = record
+    if !record
         .devices
         .iter()
-        .map(|certificate| &certificate.statement)
-        .find(|certificate| certificate.device == device)
-        .filter(|_| !record.revoked && !record.revoked_devices.contains(&device))
-        .ok_or_else(denied)?;
-    let standing =
-        rtk_identity::DeviceStanding::verify(&standing, principal, &certificate.device_key)
-            .map_err(|_| AuthorityFailure::of(Outcome::SignatureInvalid))?
-            .clone();
-    let mut records = rtk_identity::CustodyRecords::default();
-    records.state(standing);
+        .any(|certificate| certificate.statement.device == device)
+    {
+        return Err(denied());
+    }
+    let key = service.active_device(device).await?;
+    let standing = rtk_identity::DeviceStanding::verify(&standing, principal, &key)
+        .map_err(|_| AuthorityFailure::of(Outcome::SignatureInvalid))?
+        .clone();
+    // The journal says what the principal's other devices are and which controllers are in force.
+    let entries = journals.read(principal).ok_or_else(denied)?;
+    let (mut records, active, in_force) =
+        match journal::standing(service, principal, entries).await? {
+            Some(journaled) => (journaled.custody, journaled.active, journaled.controllers),
+            None => (Default::default(), [device].into(), None),
+        };
+    if !active.contains(&device) || service.active_device(device).await? != key {
+        return Err(denied());
+    }
+    if records.latest(device) != Some(&standing) {
+        records.state(standing);
+    }
     if let Some(custodian) = custodian {
         if custodian.statement.certificate.statement.device != device {
             return Err(denied());
@@ -505,29 +606,28 @@ async fn declare<P: JournalApplier, J: JournalStore>(
             records.org = Some(custody.custody.statement);
             set
         }
-        Err(error) if error.outcome() == Outcome::NotFound => record
-            .enrollment
-            .credential
-            .statement
-            .controller_set
-            .clone()
+        Err(error) if error.outcome() == Outcome::NotFound => in_force
+            .or_else(|| {
+                let credential = &record.enrollment.credential.statement;
+                credential.controller_set.clone()
+            })
             .ok_or_else(|| AuthorityFailure::of(Outcome::SeparationRequired))?,
         Err(error) => return Err(error.into()),
     };
+    let keys = rtk_sdk::DeviceKeys::from_standing(key, device, &set, &active, &records);
     let posture = rtk_sdk::MemberPosture::issue(
         principal,
         device,
         &service.configuration().authority,
         &set,
-        &[device].into(),
+        &active,
         &records,
-        // Only the principal's journal says which device holds a controller now.
-        None,
+        Some(&keys),
         None,
         rtk_env::Clock::now(&rtk_env::SystemClock),
     )
     .ok_or_else(denied)?;
-    let posture = service.sign_declaration(principal, posture).await?;
+    let posture = sign_posture(service, posture, keys).await?;
     let rtk_kt::LookupResult::Found(lookup) = service
         .kt_lookup(rtk_kt::LookupIdentifier::Principal(principal))
         .await?
@@ -571,7 +671,7 @@ impl Client {
 
     async fn call(
         &self,
-        step: Step,
+        step: impl FrameBody,
         private: Option<&[u8]>,
     ) -> Result<(AuthorityResponse, Option<Secret>), AuthorityFailure> {
         let frame = Frame::wrap(0, &step).map_err(super::domain)?;
@@ -589,7 +689,11 @@ impl Client {
             .send(
                 request,
                 rtk_net::Limits {
-                    request_bytes: 8192,
+                    request_bytes: if frame.is::<opaque::OpaqueOperation>() {
+                        protocol::MAX_FRAME - 33
+                    } else {
+                        rtk_broker::ENROLLMENT_REQUEST_BYTES
+                    },
                     response_bytes: protocol::MAX_FRAME,
                     ..Default::default()
                 },
@@ -855,6 +959,62 @@ pub(crate) async fn redeem_org_ticket(
         .map_err(super::domain)?;
     let identity = endpoint.identity().await.map_err(super::domain)?;
     runtime.save_bootstrap(identity).map_err(Into::into)
+}
+
+/// Redeem a first-device presentation through the broker beside the authority.
+pub(crate) async fn enroll_person(
+    runtime: &EndpointRuntime,
+    claim: rtk_identity::TicketClaim,
+) -> DaemonResult<rtk_identity::LinkApproval> {
+    let provision = runtime.enrollment()?;
+    let principal = claim.presentation.certificate.statement.principal;
+    let binding = rtk_sdk::presented_recovery_binding(principal, &claim.presentation)
+        .ok_or_else(|| Error::denied("first device recovery signer"))?;
+    let first = claim.presentation.certificate.clone();
+    let (
+        AuthorityResponse::DeviceCodeAdmission {
+            result,
+            authority,
+            proof,
+            ..
+        },
+        None,
+    ) = Client::new(provision)?
+        .call(Step::Human(Box::new(claim)), None)
+        .await
+        .map_err(super::domain)?
+    else {
+        return Err(Error::malformed("human enrollment reply"));
+    };
+    if result.certificate != first
+        || result.credential.statement.kind != rtk_proto::PrincipalKind::Human
+        || !provision.anchor.names(&authority)
+        || result.credential.statement.org != provision.anchor.org
+    {
+        return Err(Error::denied("human enrollment"));
+    }
+    let signer = first.statement.device_key;
+    let facts = rtk_sdk::PrincipalFacts {
+        credential: result.credential.clone(),
+        authority: *authority.clone(),
+        chain: vec![rtk_sdk::ChainEntry {
+            certificate: first.clone(),
+            signer,
+        }],
+        recovery_key: Some(binding.statement.key),
+        recovery_binding: Some(binding),
+        kt: vec![*proof],
+        recovery_changes: Vec::new(),
+        removals: Vec::new(),
+        rotations: Vec::new(),
+    };
+    Ok(rtk_identity::LinkApproval {
+        certificate: first,
+        certificate_signer: signer,
+        credential: result.credential,
+        authority: *authority,
+        facts: rtk_codec::to_vec(&facts).map_err(super::domain)?,
+    })
 }
 
 /// The token that the bearer secret of an org's ticket stands for.

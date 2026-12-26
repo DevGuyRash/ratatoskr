@@ -99,6 +99,7 @@ async fn a_later_member_reads_what_the_custodian_archived_until_it_burns() {
             confidentiality: rtk_types::Confidentiality::Sealed,
             discoverability: rtk_types::Discoverability::Private,
             required_capabilities: vec![],
+            required_proven: Vec::new(),
             retention: RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_days(7))),
             policy: None,
             profile: Default::default(),
@@ -168,6 +169,11 @@ async fn a_later_member_reads_what_the_custodian_archived_until_it_burns() {
     assert!(!view.custodian);
     assert_eq!(view.messages[0].author, alice.principal());
     assert_eq!(view.messages[0].message, kept);
+    assert_eq!(view.messages[0].on_behalf_of, None);
+    assert_eq!(
+        view.messages[0].copy_attribution,
+        Some(CopyAttribution::Unknown)
+    );
     let page = read(&c, space, None, 1).await;
     assert_eq!(page.next, Some(kept.seq));
     assert_eq!(texts(&read(&c, space, page.next, 16).await), eligible[1..]);

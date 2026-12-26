@@ -204,6 +204,14 @@ impl Running {
         webhooks: &str,
         custody: Option<Custody>,
     ) -> Self {
+        Self::with_solo(kind, webhooks, custody, false).await
+    }
+    async fn with_solo(
+        kind: rtk_proto::PrincipalKind,
+        webhooks: &str,
+        custody: Option<Custody>,
+        named: bool,
+    ) -> Self {
         let clock = OffsetClock::default();
         let mut base = Base::build_as(Arc::new(clock.clone()), Platform::Slack, kind).await;
         // Alice's daemon reaches its broker over a road that can be cut.
@@ -284,6 +292,29 @@ impl Running {
         // As `rtkd run` does before it serves anything: her note-to-self space, where what her
         // endpoint does outside is journaled, is known to the broker.
         let runtime = alice.context.endpoint().unwrap();
+        if named {
+            runtime
+                .endpoint()
+                .create_named_space(
+                    runtime
+                        .release_template(rtk_policy::SpaceTemplate::Solo)
+                        .unwrap(),
+                    rtk_sdk::SpaceKind::Solo,
+                    rtk_sdk::space_management::CreationOptions {
+                        name: "private notes".into(),
+                        policy: None,
+                        confidentiality: rtk_types::Confidentiality::Sealed,
+                        discoverability: rtk_types::Discoverability::Private,
+                        retention: None,
+                        group: Default::default(),
+                        witness_k: None,
+                        kt_max_staleness: None,
+                        verified_within: None,
+                    },
+                )
+                .await
+                .unwrap();
+        }
         let (solo, _) = runtime.ensure_solo().await.unwrap();
         runtime.publish_space(solo).await.unwrap();
         let worker = WebhookWorker::start(alice.context.clone(), custody.gate());
@@ -360,6 +391,18 @@ impl Running {
             age_recipient: None,
         }
     }
+    async fn explain(&self, registration: RegistrationId) -> rtk_api::dto::ExplainResult {
+        completed(
+            self.alice
+                .call::<ops::Explain>(&rtk_api::dto::ExplainRequest {
+                    target: rtk_api::dto::ExplainTarget::Webhook(registration),
+                    diagram: false,
+                })
+                .await
+                .reply,
+        )
+    }
+
     /// What Alice is shown. A session that a jump in time ended is opened again meanwhile.
     async fn view(&self, registration: RegistrationId) -> WebhookView {
         let deadline = tokio::time::Instant::now() + PATIENCE;
@@ -520,6 +563,11 @@ impl Running {
     }
     async fn close(self) {
         self.stop_worker().await;
+        let state = &self.alice.context.state_dir;
+        assert_eq!(
+            rtk_testkit::unportable_names(state).unwrap(),
+            Vec::<std::path::PathBuf>::new()
+        );
         self.alice.close().await;
         self.bob.close().await;
         self.custody.close().await;
@@ -861,6 +909,32 @@ async fn ping() {
         header(&seen[1], "webhook-id")
     );
     assert_eq!(seen[0].body, seen[1].body);
+    awaited("signed ping acceptance", || async {
+        r.view(view.registration).await.last_ping_delivery.is_some()
+    })
+    .await;
+    let claim = r
+        .view(view.registration)
+        .await
+        .last_ping_delivery
+        .unwrap()
+        .decode()
+        .unwrap();
+    let receipt = claim
+        .verify(&r.base.world.pki.broker.verifying_key())
+        .unwrap();
+    assert_eq!(receipt.kind(), rtk_proto::ReceiptKind::WebhookDelivered);
+    let trace = r.explain(view.registration).await.registration.unwrap();
+    assert_eq!(trace.notices.len(), 1);
+    assert_eq!(trace.notices[0].at, receipt.observed_at());
+    assert_eq!(trace.deliveries, trace.notices);
+    assert_eq!(
+        receipt.subject(),
+        &rtk_proto::ReceiptSubject::Ping {
+            registration: view.registration,
+            event: header(&seen[1], "webhook-id").to_owned()
+        }
+    );
     r.says("the launch code is swordfish", |_| {}).await;
     let seen = r.sink.wait_for(3, PATIENCE).await;
     for delivery in &seen {
@@ -1925,6 +1999,18 @@ async fn egress() {
     assert!(body.contains("the build is green") && body.contains("untrusted"));
     assert!(body.contains(&r.base.bob.principal.to_string()));
     assert!(!body.contains("said before there was a webhook"));
+    awaited("the confirmed egress delivery", || async {
+        r.explain(id).await.registration.unwrap().deliveries.len() == 1
+    })
+    .await;
+    assert!(
+        !r.explain(id)
+            .await
+            .detail
+            .unwrap()
+            .to_string()
+            .contains("the build is green")
+    );
     // The disclosure was in Alice's ledger before it left.
     let (solo, _) = r
         .alice
@@ -2095,6 +2181,80 @@ async fn egress() {
     r.says("after the removal", |_| {}).await;
     tokio::time::sleep(ROUND).await;
     assert_eq!(r.sink.deliveries().len(), 5);
+    r.close().await;
+}
+
+#[test]
+fn changing_the_default_solo_does_not_repeat_an_unresolved_delivery() {
+    world::on_large_stack(changed_solo);
+}
+async fn changed_solo() {
+    let _serial = SERIAL.lock().await;
+    let r = Running::with_solo(rtk_proto::PrincipalKind::Human, "", None, true).await;
+    r.grant(&["webhook:register:egress"]).await;
+    let view = approved(
+        &r,
+        &WebhookRegisterRequest {
+            stance: WebhookStance::E3AtMostOnce,
+            ..r.request(WebhookKind::Egress)
+        },
+    )
+    .await;
+    let id = view.registration;
+    r.prove(&view).await;
+    let runtime = r.alice.context.endpoint().unwrap();
+    let (original, _) = runtime.ensure_solo().await.unwrap();
+    let message = r.unanswered(id, "one unresolved delivery").await;
+    let row = r
+        .becomes(id, message, WebhookUndeliveredState::OutcomeUnknown)
+        .await;
+    r.stop_worker().await;
+    let copy = runtime
+        .endpoint()
+        .request_message(original, row.request.unwrap())
+        .await
+        .unwrap();
+
+    // An unnamed solo outranks the named one regardless of the two random IDs. The old
+    // request has also expired, so looking in the new space would start a fresh attempt.
+    let preferred = runtime
+        .endpoint()
+        .create_space(
+            runtime
+                .release_template(rtk_policy::SpaceTemplate::Solo)
+                .unwrap(),
+            rtk_sdk::SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    runtime.publish_space(preferred).await.unwrap();
+    assert_eq!(runtime.ensure_solo().await.unwrap().0, preferred);
+    assert_ne!(original, preferred);
+    r.base.pass_time(&r.clock, DurationMs::from_mins(40)).await;
+    r.road.is(OPEN);
+    r.start_worker();
+    let next = r.says("a later event", |_| {}).await;
+    awaited("the later event to reach the sink", || async {
+        r.sink.deliveries().len() >= 2 && r.undelivered(id, next).await.is_none()
+    })
+    .await;
+    assert_eq!(
+        r.undelivered(id, message).await.unwrap().request,
+        row.request
+    );
+    r.reconciles(&row, rtk_proto::Resolution::ConfirmedDone)
+        .await;
+    awaited("the original copy to be retired", || async {
+        r.undelivered(id, message).await.is_none()
+            && runtime.endpoint().erasure(copy).await.unwrap() != rtk_sdk::Erasure::Held
+    })
+    .await;
+    let seen = r.sink.deliveries();
+    assert_eq!(seen.len(), 2);
+    assert_ne!(
+        header(&seen[0], "webhook-id"),
+        header(&seen[1], "webhook-id")
+    );
     r.close().await;
 }
 
@@ -2291,6 +2451,95 @@ async fn stopped() {
         !r.keeps("fifth secret")
     })
     .await;
+    r.close().await;
+}
+
+#[test]
+fn a_provisional_burn_pauses_a_retry_without_replaying_finished_events() {
+    world::on_large_stack(paused_retry);
+}
+
+async fn paused_retry() {
+    let _serial = SERIAL.lock().await;
+    let (r, id) = repeatable().await;
+    r.road.is(CLOSED);
+    let waiting = r.says("held until checked", |_| {}).await;
+    awaited("a frozen event awaiting retry", || async {
+        r.keeps("held until checked")
+            && r.undelivered(id, waiting)
+                .await
+                .is_some_and(|row| row.reason.is_some())
+    })
+    .await;
+    r.stop_worker().await;
+    let event = r.undelivered(id, waiting).await.unwrap().event;
+
+    // Model the interval between the feed and the log in this endpoint's durable state.
+    // The SDK compaction test drives the signed proof itself, including contradiction.
+    #[derive(serde::Serialize)]
+    struct Waiting {
+        decided: rtk_types::Timestamp,
+        since: rtk_types::Timestamp,
+        authorized: bool,
+    }
+    let now = r.base.alice.endpoint.now();
+    let mut key = waiting.space.as_bytes().to_vec();
+    key.extend_from_slice(&waiting.seq.0.to_be_bytes());
+    let db = rusqlite::Connection::open(&r.base.alice.db).unwrap();
+    db.execute(
+        "INSERT INTO sdk_records(kind,key,value) VALUES ('burn-waiting',?1,?2)",
+        rusqlite::params![
+            &key,
+            rtk_codec::to_vec(&Waiting {
+                decided: now.saturating_add(DurationMs::from_hours(1)),
+                since: now,
+                authorized: false,
+            })
+            .unwrap()
+        ],
+    )
+    .unwrap();
+    r.road.is(OPEN);
+    r.base.pass_time(&r.clock, DurationMs::from_mins(2)).await;
+    r.start_worker();
+    awaited("a temporary burn deferral", || async {
+        r.undelivered(id, waiting).await.is_some_and(|row| {
+            row.state == WebhookUndeliveredState::Retrying
+                && row.reason == Some(Outcome::PolicyInputStale)
+        })
+    })
+    .await;
+    assert!(r.keeps("held until checked"));
+    let other = r.says("unaffected", |_| {}).await;
+    r.sink.wait_for(1, PATIENCE).await;
+    awaited("the unaffected delivery to finish", || async {
+        r.undelivered(id, other).await.is_none()
+    })
+    .await;
+    r.stop_worker().await;
+    let seen = r.sink.deliveries();
+    assert_eq!(seen.len(), 1);
+    assert_ne!(header(&seen[0], "webhook-id"), event);
+
+    // An eligible space with the hold lifted. A space still contradicted must not send.
+    assert_eq!(
+        db.execute(
+            "DELETE FROM sdk_records WHERE kind='burn-waiting' AND key=?1",
+            [&key]
+        )
+        .unwrap(),
+        1
+    );
+    r.base.pass_time(&r.clock, DurationMs::from_mins(1)).await;
+    r.start_worker();
+    let seen = r.sent_again(id, waiting, 2).await;
+    assert_eq!(header(&seen[1], "webhook-id"), event);
+    awaited("the retry to finish", || async {
+        r.undelivered(id, waiting).await.is_none()
+    })
+    .await;
+    assert!(!r.keeps("held until checked"));
+    assert_eq!(r.sink.deliveries().len(), 2);
     r.close().await;
 }
 
@@ -2541,6 +2790,18 @@ async fn ingest() {
     .await;
     let held = external().await;
     assert_eq!(held.len(), 2);
+    let history = r
+        .explain(view.registration)
+        .await
+        .registration
+        .unwrap()
+        .deliveries;
+    assert_eq!(history.len(), 2, "only distinct authenticated events");
+    assert!(
+        history
+            .iter()
+            .all(|step| step.stage == rtk_api::dto::TraceStage::Accepted)
+    );
     assert!(held[0].contains("the pump stopped") && held[1].contains("started again"));
     // Each says how it was verified and who could have made it up.
     assert!(held.iter().all(|body| body.contains("member-verified")
@@ -2755,6 +3016,16 @@ async fn ingest() {
     r.stop_worker().await;
     r.broker.is(OPEN);
     assert!(r.keeps("waiting when the right went"));
+    let directory = r.alice.context.state_dir.join("webhooks");
+    assert!(std::fs::read_dir(&directory).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .path()
+            .extension()
+            .is_some_and(|ext| ext == "inbound")
+    }));
+    let bad = rtk_testkit::unportable_names(&directory).unwrap();
+    assert!(bad.is_empty(), "{bad:?}");
     let ingest = rtk_policy::Right::new("webhook:register:ingest").unwrap();
     awaited("the broker to be back", || async {
         r.base.a.refresh_authority().await.is_ok()
@@ -3075,5 +3346,484 @@ async fn host_ingest() {
     );
     let late = standard_event(&second, "evt-7", now(), "too late");
     assert_eq!(late.deliver(ca, &url).await, 404);
+    r.close().await;
+}
+
+/// What a caller of the local API may do beside bound uses (PRD §7.11 "Using a secret"), with a
+/// custodian reached as one on another machine: send one request with the credential where the
+/// policy pins it, have a veiled program run and read its one symbol, and spend a budget that is
+/// shared through the sequencer. The value is in nothing the endpoint keeps, what is outside the
+/// policy reaches nobody, and a space that takes secrets only for X2 members refuses it, because
+/// this device declares X1 (§6.15, §12.6).
+#[cfg(all(feature = "test-support", feature = "egress-proxy"))]
+#[test]
+fn a_caller_makes_contained_veiled_and_counted_uses_through_the_local_api() {
+    world::on_large_stack(uses_of_every_form);
+}
+/// One `secret.use` of the local API, under the request ID that `id` stands for.
+#[cfg(all(
+    feature = "test-support",
+    any(feature = "egress-proxy", feature = "adapter-llm")
+))]
+async fn use_through_api(
+    context: &Arc<rtkd_core::ops::DispatchContext>,
+    space: SpaceId,
+    handle: rtk_types::SecretHandleId,
+    id: u8,
+    use_name: &str,
+    args: serde_json::Value,
+) -> Reply<rtk_api::dto::SecretUseResult> {
+    let endpoint = context.endpoint().unwrap();
+    let request = rtk_api::Request::SecretUse(rtk_api::dto::SecretUseRequest {
+        space,
+        request: rtk_types::RequestId::from_bytes([id; 16]),
+        handle,
+        use_name: use_name.into(),
+        args,
+        deadline: endpoint
+            .endpoint()
+            .now()
+            .saturating_add(DurationMs::from_mins(5)),
+    });
+    let answer =
+        rtkd_core::ops::dispatch(rtk_api::OperationId::SecretUse, request, context.clone())
+            .await
+            .unwrap();
+    serde_json::from_value::<rtk_api::dto::Response<rtk_api::dto::SecretUseResult>>(answer)
+        .unwrap()
+        .reply
+}
+#[cfg(all(feature = "test-support", feature = "egress-proxy"))]
+fn contained(origin: &str) -> UseClause {
+    UseClause {
+        name: "contained-0".into(),
+        form: UseForm::Contained {
+            form: rtk_secrets::policy::ContainedForm::HttpHeader,
+            position: "authorization".into(),
+            method: Some("POST".into()),
+            path_prefix: Some("/hook".into()),
+        },
+        ..bound("contained", "http", origin, &[], EffectClass::E3)
+    }
+}
+#[cfg(all(feature = "test-support", feature = "egress-proxy"))]
+async fn uses_of_every_form() {
+    use rtk_secrets::budget::{BudgetMode, BudgetPolicy};
+    let _serial = SERIAL.lock().await;
+    let r = Running::start_as(rtk_proto::PrincipalKind::Agent, "", None).await;
+    r.grant(&["secret:use"]).await;
+    let origin = r.url.strip_suffix("/hook").unwrap().to_owned();
+    let token = data_encoding::HEXLOWER.encode(&random());
+    // The stand-in for a cell answers 2 for this value under the policy's argument, 3 for others.
+    let program = [5; 32];
+    let expected = token.clone();
+    let run: rtk_custodian::cells::VeiledProgram = Arc::new(move |value, arguments| {
+        let same = value == expected.as_bytes() && arguments == ["check"];
+        if same { 2 } else { 3 }
+    });
+    let custody = Custody::with_cells(
+        rtk_types::CustodianClass::Sc1,
+        &r.base.world.ca,
+        std::slice::from_ref(&origin),
+        rtk_custodian::CellBackend::Test(Arc::new([(program, run)].into())),
+    )
+    .await;
+    let veiled = UseClause {
+        name: "veiled-0".into(),
+        form: UseForm::VeiledAt {
+            form: rtk_secrets::policy::ContainedForm::Stdin,
+            position: String::new(),
+        },
+        destination: Destination::Executable {
+            digest: program,
+            arguments: vec!["check".into()],
+        },
+        class: UseClass::Veiled,
+        parameters: Default::default(),
+        charged: true,
+        response_alphabet: rtk_secrets::ledger::Charge::bits(2).unwrap(),
+        rate: None,
+        ..bound("veiled", "run", &origin, &[], EffectClass::E1)
+    };
+    let mut context = (*r.alice.context).clone();
+    context.custodian = Some(rtkd_core::custody::CustodianPeer::Remote(Arc::new(
+        custody.remote(&context.state_dir, true).await,
+    )));
+    let context = Arc::new(context);
+    let made = async |space: SpaceId, clauses: Vec<UseClause>, counted: Option<u64>| {
+        let budget = BudgetPolicy {
+            carry: None,
+            mode: counted.map_or(BudgetMode::None, |_| BudgetMode::Sequenced),
+            count: counted,
+            slices: vec![],
+        };
+        custody
+            .budgeted(
+                &context.state_dir,
+                &r.base.alice,
+                space,
+                rtk_types::SecretKind::Token,
+                token.as_bytes(),
+                clauses,
+                budget,
+            )
+            .await
+    };
+    let call = async |space, handle, id, use_name: &str, args| {
+        use_through_api(&context, space, handle, id, use_name, args).await
+    };
+    let done = |reply: Reply<rtk_api::dto::SecretUseResult>| match reply {
+        Reply::Completed { result } => result,
+        reply => panic!("a use the policy allows: {reply:?}"),
+    };
+    // The secret's ID stands where the credential goes.
+    let post = |handle: rtk_types::SecretHandleId, path: &str, credential: bool| {
+        let id = handle.to_string();
+        let id = if credential {
+            id.strip_prefix("secret:").unwrap()
+        } else {
+            "nothing"
+        };
+        serde_json::json!({
+            "request": {
+                "method": "POST",
+                "path": path,
+                "headers": {"Authorization": format!("Bearer {id}"), "content-type": "text/plain"},
+            },
+            "content_base64": data_encoding::BASE64.encode(b"built"),
+        })
+    };
+    let space = r.base.space;
+    // All are made before the first use: from then on the daemon alone opens its record of secrets.
+    let handle = made(space, vec![contained(&origin), veiled], None).await;
+    let counted = made(space, vec![contained(&origin)], Some(2)).await;
+    // A `swarm` takes secrets for X2 members only, whoever named the use.
+    let alice = &r.base.alice;
+    let swarm = alice
+        .endpoint
+        .create_space(
+            r.base.world.pki.template(rtk_policy::SpaceTemplate::Swarm),
+            rtk_sdk::SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    alice
+        .endpoint
+        .publish_space(&r.base.a, swarm)
+        .await
+        .unwrap();
+    let view = alice.endpoint.authority_view(swarm, alice.principal).await;
+    let mut rights = view.unwrap().rights;
+    rights.insert(rtk_policy::Right::new("secret:use").unwrap());
+    let named = alice
+        .endpoint
+        .publish_authority(
+            swarm,
+            alice.principal,
+            rtk_sdk::AuthorityRules {
+                rights: Some(rights),
+                contained_secret_uses: ["contained-0".to_owned()].into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    r.base.a.wait_accepted(named, PATIENCE).await.unwrap();
+    let strict = made(swarm, vec![contained(&origin)], None).await;
+
+    // Contained: once, whoever asks again, and labeled for what it is.
+    let first = done(
+        call(
+            space,
+            handle,
+            1,
+            "contained-0",
+            post(handle, "/hook/a", true),
+        )
+        .await,
+    );
+    assert_eq!(first.output["status"], 200, "{:?}", first.output);
+    assert!(first.reveal_equivalent && first.attempt.is_some());
+    let sent = r.sink.wait_for(1, PATIENCE).await.remove(0);
+    assert_eq!(
+        (sent.path.as_str(), sent.body.as_ref()),
+        ("/hook/a", &b"built"[..])
+    );
+    assert_eq!(header(&sent, "authorization"), format!("Bearer {token}"));
+    let again = done(
+        call(
+            space,
+            handle,
+            1,
+            "contained-0",
+            post(handle, "/hook/a", true),
+        )
+        .await,
+    );
+    assert_eq!(again.output, first.output);
+    assert_eq!(
+        outcome(
+            call(
+                space,
+                handle,
+                1,
+                "contained-0",
+                post(handle, "/hook/b", true)
+            )
+            .await
+        ),
+        Outcome::CasConflict,
+        "another request under the same ID"
+    );
+    // Outside the policy's path, without a place for the credential, or in another use's shape.
+    for (id, args) in [
+        (2, post(handle, "/elsewhere", true)),
+        (3, post(handle, "/hook/c", false)),
+        (4, serde_json::json!({"parameters": {}})),
+    ] {
+        let refused = outcome(call(space, handle, id, "contained-0", args).await);
+        assert!(
+            matches!(refused, Outcome::SecretUseDenied { .. }),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(r.sink.deliveries().len(), 1);
+
+    // Veiled: the program and its arguments are the policy's, and one symbol comes back.
+    let answer = done(call(space, handle, 5, "veiled-0", serde_json::json!({})).await);
+    assert_eq!(answer.output, serde_json::json!({"symbol": 2}));
+    assert_eq!(answer.use_class, UseClass::Veiled);
+    assert!(!answer.reveal_equivalent && answer.attempt.is_none());
+    let args = serde_json::json!({"parameters": {"argument": "other"}});
+    assert!(matches!(
+        outcome(call(space, handle, 6, "veiled-0", args).await),
+        Outcome::SecretUseDenied { .. }
+    ));
+
+    // A budget shared through the sequencer: two uses, and never a third.
+    for id in [7, 8] {
+        done(
+            call(
+                space,
+                counted,
+                id,
+                "contained-0",
+                post(counted, "/hook/n", true),
+            )
+            .await,
+        );
+    }
+    assert_eq!(
+        outcome(
+            call(
+                space,
+                counted,
+                9,
+                "contained-0",
+                post(counted, "/hook/n", true)
+            )
+            .await
+        ),
+        Outcome::SecretBudgetExhausted
+    );
+    assert_eq!(r.sink.deliveries().len(), 3);
+
+    // The swarm refuses it, although its use is named there.
+    let refused = call(
+        swarm,
+        strict,
+        10,
+        "contained-0",
+        post(strict, "/hook/x", true),
+    )
+    .await;
+    let Reply::Reported {
+        outcome, reason, ..
+    } = refused
+    else {
+        panic!("a use of the class X1 in a swarm: {refused:?}")
+    };
+    assert_eq!(outcome, Outcome::UnsupportedForRecipient);
+    assert!(reason.is_some_and(|reason| reason.contains("agents are confined")));
+    assert_eq!(r.sink.deliveries().len(), 3);
+
+    assert!(!holds(&context.state_dir, token.as_bytes()));
+    drop(context);
+    r.close().await;
+}
+
+/// A call to a model's provider through the local API (PRD §14.3): it reserves its defensible
+/// maximum against the ledger the caller names, settles on the usage the provider reported, and
+/// costs nothing where the custodian refused it. One whose answer is lost holds the maximum, and
+/// asking again never calls the provider a second time.
+#[cfg(all(feature = "test-support", feature = "adapter-llm"))]
+#[test]
+fn a_provider_call_through_the_local_api_settles_its_reservation() {
+    world::on_large_stack(provider_call);
+}
+#[cfg(all(feature = "test-support", feature = "adapter-llm"))]
+async fn provider_call() {
+    use rtk_custodian::adapter::llm::{Conversation, Message, Role};
+    use rtk_delivery::{BudgetCommand, BudgetId};
+    use rtk_testkit::credential_api::{COMPLETION_TOKENS, CredentialApi, PROMPT_TOKENS};
+    let _serial = SERIAL.lock().await;
+    let r = Running::start_as(rtk_proto::PrincipalKind::Agent, "", None).await;
+    r.grant(&["secret:use"]).await;
+    let key = data_encoding::HEXLOWER.encode(&random());
+    let api = CredentialApi::start(&r.base.world.ca, key.as_bytes()).await;
+    let origin = api.origin();
+    let custody = Custody::claiming(
+        rtk_types::CustodianClass::Sc1,
+        &r.base.world.ca,
+        std::slice::from_ref(&origin),
+    )
+    .await;
+    let mut context = (*r.alice.context).clone();
+    context.custodian = Some(rtkd_core::custody::CustodianPeer::Remote(Arc::new(
+        custody.remote(&context.state_dir, true).await,
+    )));
+    let context = Arc::new(context);
+    let space = r.base.space;
+    let generate = |uses| {
+        let mut clause = bound(
+            "openai",
+            "generate",
+            &origin,
+            &[
+                (
+                    "model",
+                    ParameterRule::Enumeration(["gpt-test".to_owned()].into()),
+                ),
+                ("max_tokens", ParameterRule::Integer { min: 1, max: 4096 }),
+                ("reservation_sha256", ParameterRule::Text { max_bytes: 64 }),
+            ],
+            EffectClass::E3,
+        );
+        clause.form = UseForm::Bound {
+            adapter: "openai".into(),
+            operation: "generate".into(),
+            domain: "llm".into(),
+        };
+        clause.rate = Some(rtk_secrets::budget::Rate {
+            count: uses,
+            per: DurationMs::from_hours(1),
+        });
+        clause
+    };
+    let made = async |uses| {
+        custody
+            .secret(
+                &context.state_dir,
+                &r.base.alice,
+                space,
+                rtk_types::SecretKind::Token,
+                key.as_bytes(),
+                vec![generate(uses)],
+            )
+            .await
+    };
+    let handle = made(2).await;
+    let ledger = BudgetId([7; 16]);
+    let endpoint = &r.base.alice.endpoint;
+    for command in [
+        BudgetCommand::Create {
+            ledger,
+            mode: rtk_delivery::BudgetMode::Strict,
+            control: rtk_delivery::CredentialControl::Controlled,
+            ceiling: 10_000_000,
+            concurrency: 4,
+        },
+        BudgetCommand::Prices {
+            ledger,
+            prices: rtk_delivery::PriceTable {
+                version: rtk_types::Generation(1),
+                input_price: 1,
+                output_price: 10,
+            },
+        },
+    ] {
+        endpoint.monetary_budget(command).await.unwrap();
+    }
+    let conversation = rtk_codec::to_vec(&Conversation {
+        messages: vec![Message {
+            role: Role::User,
+            text: "say hello".into(),
+        }],
+    })
+    .unwrap();
+    let arguments = |budgeted: bool| {
+        let mut arguments = serde_json::json!({
+            "parameters": {"model": "gpt-test", "max_tokens": 64},
+            "content_base64": data_encoding::BASE64.encode(&conversation),
+        });
+        if budgeted {
+            arguments["budget"] = serde_json::to_value(Rce::new(&ledger).unwrap()).unwrap();
+        }
+        arguments
+    };
+    let call = async |id, budgeted| {
+        let arguments = arguments(budgeted);
+        use_through_api(
+            &context,
+            space,
+            handle,
+            id,
+            "bound:openai:generate",
+            arguments,
+        )
+        .await
+    };
+    let amounts = async || {
+        let view = endpoint.monetary_budget_view(ledger).await.unwrap();
+        (view.reserved, view.settled, view.disputed)
+    };
+
+    assert_eq!(outcome(call(1, false).await), Outcome::BudgetDenied);
+    assert!(api.completions().is_empty(), "no ledger, no call");
+
+    let usage = PROMPT_TOKENS + 10 * COMPLETION_TOKENS;
+    let answered = serde_json::json!({
+        "text": "hello",
+        "input_tokens": PROMPT_TOKENS,
+        "output_tokens": COMPLETION_TOKENS,
+    });
+    for _ in 0..2 {
+        assert_eq!(completed(call(2, true).await).output, answered);
+        assert_eq!(amounts().await, (0, usage, 0));
+        assert_eq!(api.completions(), [64], "called once, with its limit");
+    }
+
+    // The provider did the work, and its answer never comes.
+    api.hold_completion();
+    // openai.toml permits 262,144 input bytes at one unit each. The caller asks
+    // for 64 output tokens at ten units each, with no additional tool charge.
+    let maximum = 262_144 + 64 * 10;
+    let (lost, in_flight) = tokio::join!(call(3, true), async {
+        api.completion_accepted().await;
+        amounts().await
+    });
+    assert_eq!(in_flight, (maximum, usage, 0));
+    assert!(matches!(outcome(lost), Outcome::OutcomeUnknown { .. }));
+    let held = (0, usage + maximum, maximum);
+    assert_eq!(amounts().await, held);
+    api.release_completion();
+    assert!(matches!(
+        outcome(call(3, true).await),
+        Outcome::OutcomeUnknown { .. }
+    ));
+    assert_eq!(api.completions(), [64, 64]);
+    assert_eq!(amounts().await, held);
+
+    // The third use within the hour is refused by the custodian, before anything is sent.
+    let refused = outcome(call(4, true).await);
+    assert!(
+        !matches!(refused, Outcome::OutcomeUnknown { .. }),
+        "{refused:?}"
+    );
+    assert_eq!(api.completions(), [64, 64]);
+    assert_eq!(amounts().await, held, "its reservation is released");
+
+    assert!(!holds(&context.state_dir, key.as_bytes()));
+    drop(context);
     r.close().await;
 }

@@ -24,6 +24,19 @@ fn endpoint_clock_behind_sequencer_does_not_refuse_live_delivery() {
 fn envelope_defaults_prohibited_infinite_ceiling_and_default_trigger() {
     let e = Envelope::new(DurationMs::ZERO, Ceiling::Default, true, Generation(1)).unwrap();
     assert_eq!(e.retention.ceiling(), Some(defaults::BURN_CEILING));
+    let held = Envelope::new(
+        DurationMs::from_days(91),
+        Ceiling::Default,
+        true,
+        Generation(1),
+    )
+    .unwrap();
+    assert_eq!(held.retention.floor(), DurationMs::from_days(91));
+    assert_eq!(held.retention.ceiling(), None);
+    assert_eq!(
+        default_ceiling(DurationMs::from_days(12), DurationMs::from_days(12)),
+        Some(DurationMs::from_days(12))
+    );
     assert_eq!(
         Envelope::new(DurationMs::ZERO, Ceiling::Default, false, Generation(1))
             .unwrap()
@@ -879,4 +892,45 @@ fn ceiling_does_not_wait_for_obsolete_trigger_evidence_to_refresh() {
     assert_eq!(decision.burn, BurnDecision::Delete(BurnCause::Ceiling));
     assert_eq!(decision.sender_outcome, Some(Outcome::ExpiredUndelivered));
     assert_eq!(decision.refusal, Some(Outcome::BurnedBeforeDelivery));
+}
+
+#[test]
+fn burn_limits_distinguish_acquired_boxes_from_handles_and_gateway_access() {
+    use rtk_proto::DisclosurePath::*;
+    use rtk_types::{Kind, LinkLevel::*};
+    let ordinary = applicable(&Kind::Text, false, &[Link(L0), Link(L3), Snapshot]);
+    assert_eq!(ordinary.len(), 6);
+    for word in [
+        "Model providers",
+        "screenshots",
+        "compromised",
+        "host that copied",
+        "Broker backups",
+        "search indexes",
+    ] {
+        assert!(ordinary.iter().any(|line| line.contains(word)), "{word}");
+    }
+    let paths = [
+        Link(L2),
+        Webhook,
+        Webhook,
+        Bridge("mirror".into()),
+        Notify("reply".into()),
+        Backup,
+        Archive,
+    ];
+    let all = applicable(&Kind::Secret, true, &paths);
+    assert_eq!(all.len(), 12);
+    assert!(BURN_LIMITS.iter().all(|limit| all.contains(limit)));
+    for (path, phrase) in [
+        (Link(L1), "Acquisition"),
+        (Link(L2), "Acquisition"),
+        (Notify("reply".into()), "notices"),
+        (Webhook, "in flight"),
+        (Archive, "archive copies"),
+    ] {
+        let limits = applicable(&Kind::Text, false, &[path]);
+        assert_eq!(limits.len(), 7);
+        assert!(limits.iter().any(|line| line.contains(phrase)), "{phrase}");
+    }
 }

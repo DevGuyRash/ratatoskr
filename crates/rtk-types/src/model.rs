@@ -377,6 +377,7 @@ impl From<BurnClass> for Vec<BurnTrigger> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "RawRetentionClass", into = "RawRetentionClass")]
 pub struct RetentionClass {
+    attachment_deadline: Option<Timestamp>,
     floor: DurationMs,
     ceiling: Option<DurationMs>,
 }
@@ -386,8 +387,24 @@ impl RetentionClass {
     pub fn new(floor: DurationMs, ceiling: Option<DurationMs>) -> Option<Self> {
         match ceiling {
             Some(c) if floor > c => None,
-            _ => Some(Self { floor, ceiling }),
+            _ => Some(Self {
+                floor,
+                ceiling,
+                attachment_deadline: None,
+            }),
         }
+    }
+
+    /// Bind the earliest attachment expiry to this message's signed retention class
+    /// (§6.3, §8.3). It constrains acceptance, never the lifetime of the text.
+    pub const fn with_attachment_deadline(mut self, deadline: Option<Timestamp>) -> Self {
+        self.attachment_deadline = deadline;
+        self
+    }
+
+    /// The earliest attachment expiry, absent on ordinary retention policies.
+    pub const fn attachment_deadline(&self) -> Option<Timestamp> {
+        self.attachment_deadline
     }
 
     /// The floor *F*: no trigger deletes the message before it.
@@ -403,6 +420,8 @@ impl RetentionClass {
 
 #[derive(Serialize, Deserialize)]
 struct RawRetentionClass {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attachment_deadline: Option<Timestamp>,
     floor: DurationMs,
     ceiling: Option<DurationMs>,
 }
@@ -411,13 +430,16 @@ impl TryFrom<RawRetentionClass> for RetentionClass {
     type Error = ParseError;
 
     fn try_from(raw: RawRetentionClass) -> Result<Self, Self::Error> {
-        RetentionClass::new(raw.floor, raw.ceiling).ok_or(ParseError::new("RetentionClass"))
+        RetentionClass::new(raw.floor, raw.ceiling)
+            .map(|class| class.with_attachment_deadline(raw.attachment_deadline))
+            .ok_or(ParseError::new("RetentionClass"))
     }
 }
 
 impl From<RetentionClass> for RawRetentionClass {
     fn from(class: RetentionClass) -> Self {
         Self {
+            attachment_deadline: class.attachment_deadline,
             floor: class.floor,
             ceiling: class.ceiling,
         }

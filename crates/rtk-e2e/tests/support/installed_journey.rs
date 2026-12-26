@@ -650,10 +650,16 @@ pub async fn journey(report: &mut Report) {
     );
     // Slack ends a connection after some hours, and the next one is at another host.
     platform.fake.disconnect(false);
+    // What is said before that can still come over the old connection.
+    eventually("the next connection", || {
+        let connections = platform.fake.sessions().0;
+        (connections == 2)
+            .then_some(())
+            .ok_or(connections.to_string())
+    });
     let next = "hello over the next connection";
     platform.fake.slack_says("U0ANN", next, false);
     hears(next);
-    assert_eq!(platform.fake.sessions().0, 2);
     report.step("what somebody writes in the channel reaches the space as what its bridge asserts of them, once the operator configured the token that Slack's socket needs");
 
     // ---- Somebody at the platform starts a conversation ----
@@ -747,7 +753,13 @@ pub async fn journey(report: &mut Report) {
     platform.fake.slack_says("U0ANN", late, false);
     std::thread::sleep(Duration::from_secs(30));
     assert!(!platform.mirrored().contains(&after));
-    assert!(heard(late).is_err());
+    let direct = "still talking after detachment";
+    endpoint.say(&space, direct);
+    hears(direct);
+    let inbox = result(friend.ask(&["inbox"]));
+    let messages = inbox["messages"].as_array().unwrap();
+    assert!(messages.iter().any(|message| message["text"] == direct));
+    assert!(!messages.iter().any(|message| message["text"] == late));
     let listed = endpoint.done(&["bridge", "list"], &json!({ "space": space, "limit": 10 }));
     assert_eq!(listed["items"], json!([]), "{listed}");
     report.step("a detached bridge carries nothing more either way");

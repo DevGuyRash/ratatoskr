@@ -535,8 +535,11 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
         "{:?}",
         left_there.reply
     );
+    // B hears of the noted end or of the removal first: the one closes the secret, the other
+    // deletes it.
     eventually("the end of the secret in the other space", || async {
-        b_custodian.explain(taken).await.unwrap().burned
+        let held = b_custodian.explain(taken).await.unwrap();
+        held.revoked || held.burned
     })
     .await;
 
@@ -582,4 +585,100 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
         let leaks = scanner.scan_dir(root).unwrap();
         assert!(leaks.is_empty(), "the value is in {root:?}: {leaks:?}");
     }
+}
+
+/// SEC-7.11-REGISTER, §4.9: two agents of one installation share its custodian, which holds a secret
+/// for one of them. A person gives each the same value in a secret of its own, and what ends for one
+/// goes on for the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agents_that_share_a_custodian_each_get_the_same_value_for_themselves() {
+    let rtkd = support::binary("rtkd", "rtkd").await;
+    let world = deployment::Deployment::start().await;
+    let held = || KeyCustody::PrincipalHeld;
+    let mut human = world.member(9301, PrincipalKind::Human, held()).await;
+    let phone = human.link_device(&world.pki, 9302).await;
+    let homes = [(); 2].map(|()| rtk_testkit::private_tempdir().unwrap());
+    let supervisor = Supervisor::start_in(
+        SupervisorPlan::user(&rtkd),
+        RestartPolicy {
+            max_restarts: 0,
+            start_timeout: Duration::from_secs(180),
+            ..Default::default()
+        },
+        Arc::new(rtk_env::SystemClock),
+        homes[0].path().to_owned(),
+    )
+    .unwrap();
+    let mut role = supervisor.role(ProcessRole::Custodian).unwrap();
+    role.wait_running().await.unwrap();
+    let (custodian, shared) = separate_custodian(homes[1].path(), true).await;
+    let shared = CustodianPeer::Remote(Arc::new(shared.assume_vouched()));
+    let mut person = Party::start(&world, human, Some(CustodianPeer::Local(role))).await;
+    let agent = world.member(9303, PrincipalKind::Agent, held()).await;
+    let mut b = Party::start(&world, agent, Some(shared.clone())).await;
+    let agent = world.member(9304, PrincipalKind::Agent, held()).await;
+    let mut c = Party::start(&world, agent, Some(shared)).await;
+    for (left, right) in [(&person, &b), (&person, &c), (&b, &c)] {
+        sdk::introduce(&left.member, &right.member).await;
+    }
+    for party in [&person, &b, &c] {
+        eventually("this agent's custodian to be certified", || async {
+            let entry = party.endpoint().kt_entry(None, 1).await.unwrap();
+            entry.is_some_and(|entry| !entry.custodian_keys.is_empty())
+        })
+        .await;
+    }
+    let space = team(&world, &person, &[&b, &c]).await;
+    publish(&world, &mut [&mut person, &mut b, &mut c]).await;
+    let mut declared = vec![phone.endpoint.posture(phone.device).await.unwrap().unwrap()];
+    for party in [&b, &c] {
+        let class = EnforcementClass::X1;
+        declared.push(world.pki.posture(party.endpoint(), 2, class).await);
+    }
+    for reader in [&person, &b, &c] {
+        for posture in &declared {
+            let read = reader.endpoint().record_posture(posture.clone());
+            read.await.unwrap();
+        }
+    }
+    confer(&person, &person, space, &["secret:create", "secret:share"]).await;
+    for party in [&b, &c] {
+        confer(&person, party, space, &["secret:use"]).await;
+    }
+    let (b_is, c_is) = (b.member.principal, c.member.principal);
+
+    let both = credential(space, VALUE_LEN, &[(b_is, 5), (c_is, 5)], &[]);
+    assert_eq!(
+        put(&person, both).await.err(),
+        Some(Outcome::PolicyDenied),
+        "one secret would end for both when it ends for one"
+    );
+    let canary = Canary::generate(&mut OsRng);
+    let give_to = async |who| {
+        let plan = put(&person, credential(space, VALUE_LEN, &[(who, 5)], &[])).await;
+        give(&person, &phone, plan.unwrap(), canary.value()).await
+    };
+    let (for_b, for_c) = (give_to(b_is).await, give_to(c_is).await);
+    eventually("the same value in both agents' custody", || async {
+        b.remaining(for_b).await == Some(5) && c.remaining(for_c).await == Some(5)
+    })
+    .await;
+    assert_eq!(b.remaining(for_c).await, None);
+    assert_eq!(c.remaining(for_b).await, None);
+
+    let reply = revoke(&person, for_b).await;
+    assert!(matches!(reply, Reply::Completed { .. }), "{reply:?}");
+    // The handle still shows; its custodian uses the value no more.
+    eventually("the end of one agent's secret", || async {
+        custodian.explain(for_b).await.unwrap().revoked
+    })
+    .await;
+    let other = custodian.explain(for_c).await.unwrap();
+    assert!(!other.revoked && !other.burned, "the other agent's stands");
+    assert_eq!(c.remaining(for_c).await, Some(5));
+
+    for party in [person, b, c] {
+        party.stop().await;
+    }
+    supervisor.shutdown().await.unwrap();
 }

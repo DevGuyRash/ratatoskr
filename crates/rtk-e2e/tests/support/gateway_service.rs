@@ -60,21 +60,24 @@ impl GatewayService {
     /// Have the gateway serve the L3 link `created` from its next start: its operator keeps what
     /// `rtk link create` printed in two files, and names them in the configuration.
     pub fn add_link(&self, created: &Value) {
-        let (creation, credential) = ("link.json", "link.credential");
-        crate::support::write_json(
-            &self.dir.path().join(creation),
-            &created["gateway_creation"],
-        );
-        crate::support::private(
-            &self.dir.path().join(credential),
-            created["authorization"].as_str().unwrap().as_bytes(),
-        );
         let mut config: Value =
             serde_json::from_slice(&std::fs::read(self.config()).unwrap()).unwrap();
-        config["links"] = json!([{
-            "creation": self.dir.path().join(creation),
-            "credential": self.dir.path().join(credential),
-        }]);
+        let links = config
+            .as_object_mut()
+            .unwrap()
+            .entry("links")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .unwrap();
+        let index = links.len();
+        let creation = self.dir.path().join(format!("link-{index}.json"));
+        let credential = self.dir.path().join(format!("link-{index}.credential"));
+        crate::support::write_json(&creation, &created["gateway_creation"]);
+        crate::support::private(
+            &credential,
+            created["authorization"].as_str().unwrap().as_bytes(),
+        );
+        links.push(json!({"creation": creation, "credential": credential}));
         crate::support::write_json(&self.config(), &config);
     }
 
@@ -122,7 +125,13 @@ impl GatewayService {
             .command("run")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(self.dir.path().join("gateway.stderr"))
+                    .unwrap(),
+            )
             .spawn()
             .unwrap();
         let output = child.stdout.take().unwrap();
@@ -233,7 +242,12 @@ impl Curl {
         }
     }
 
-    fn run(&self, path: &str, authorization: Option<&str>, body: Option<&str>) -> (u16, String) {
+    pub fn run(
+        &self,
+        path: &str,
+        authorization: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, String) {
         self.run_with(path, authorization, body, None)
     }
 

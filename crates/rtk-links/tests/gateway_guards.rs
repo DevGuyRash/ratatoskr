@@ -384,4 +384,26 @@ async fn gateway_deposit_checks_method_current_facts_and_signed_permit_fields() 
         1
     );
     assert_eq!(calls.get(), 1);
+
+    // Once the broker has the deposit it can already have redeemed it. The
+    // lookup deadline cannot replace its late permit with a refusal.
+    let slow = gateway
+        .deposit(
+            request(Method::Post),
+            rid,
+            content(),
+            ready_facts(&facts()),
+            &clock,
+            &pool(),
+            |claim, deposit| {
+                let answer = authorize(claim, deposit);
+                async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    answer.await
+                }
+            },
+        )
+        .await;
+    assert_eq!(slow.unwrap(), 1);
+    assert_eq!(calls.get(), 2);
 }

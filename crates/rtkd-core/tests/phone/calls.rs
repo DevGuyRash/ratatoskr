@@ -535,7 +535,7 @@ async fn person() {
     assert!(alice.from(line.bridge(), PERSON) < QUIET);
     let status = completed(r.bob.call::<ops::CallMediaStatus>(&line.call).await.reply);
     let recorded = std::path::Path::new(&status.recording_directory.unwrap())
-        .join(format!("{}.pcm", line.bridge()));
+        .join(format!("{}.pcm", line.bridge()).replace(':', "-"));
     let voiced = std::fs::read(recorded)
         .unwrap()
         .as_chunks::<{ 8 + 2 * 960 }>()

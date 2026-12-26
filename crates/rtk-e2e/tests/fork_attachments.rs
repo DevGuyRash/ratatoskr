@@ -45,6 +45,7 @@ fn creation() -> SpaceCreateRequest {
         confidentiality: Confidentiality::Sealed,
         discoverability: Discoverability::Private,
         required_capabilities: vec![],
+        required_proven: Vec::new(),
         retention: None,
         policy: None,
         profile: CryptoProfile::Standard,

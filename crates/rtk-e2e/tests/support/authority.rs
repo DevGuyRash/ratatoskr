@@ -155,6 +155,7 @@ impl Org {
     }
     pub fn agent_plan(&mut self, n: u8, controllers: ControllerSet) -> EnrollmentPlan {
         EnrollmentPlan {
+            home_nonce: None,
             principal: PrincipalId::from_bytes([n; 16]),
             kind: PrincipalKind::Agent,
             controllers: Some(controllers),
@@ -179,7 +180,17 @@ impl Daemon {
         Self::start_with(state, &binary()).await
     }
     pub async fn start_with(state: &Path, binary: &Path) -> Self {
-        let mut daemon = Self::spawn(state, binary).await;
+        Self::ready(Self::spawn(state, binary).await).await
+    }
+    /// Also let the shipped commands use this test daemon's local API.
+    #[allow(dead_code)]
+    pub async fn start_shared(state: &Path) -> Self {
+        Self::start_shared_with(state, &binary()).await
+    }
+    pub async fn start_shared_with(state: &Path, binary: &Path) -> Self {
+        Self::ready(Self::launch(state, binary, true).await).await
+    }
+    async fn ready(mut daemon: Self) -> Self {
         let mut client = rtk_api::LocalClient::new(&daemon.socket, nix::unistd::geteuid().as_raw());
         client.set_token(clone_token(&daemon.token));
         tokio::time::timeout(Duration::from_secs(120), async {
@@ -220,6 +231,9 @@ impl Daemon {
     }
     /// Start without waiting for readiness, for configurations the daemon must refuse.
     pub async fn spawn(state: &Path, binary: &Path) -> Self {
+        Self::launch(state, binary, false).await
+    }
+    async fn launch(state: &Path, binary: &Path, shared: bool) -> Self {
         use tokio::io::AsyncWriteExt;
         let seed = zeroize::Zeroizing::new([33; 32]);
         let (_, token) = rtkd_core::api::bootstrap_token(seed.clone()).unwrap();
@@ -228,6 +242,7 @@ impl Daemon {
             .args(["run", "--state-dir"])
             .arg(state)
             .arg("--token-stdin")
+            .args(shared.then_some("--share-token"))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(errors.try_clone().unwrap())
@@ -336,6 +351,7 @@ impl Org {
     /// The plan of a human's invitation: the first device supplies its own keys.
     pub fn human_plan(&self, n: u8) -> EnrollmentPlan {
         EnrollmentPlan {
+            home_nonce: None,
             principal: PrincipalId::from_bytes([n; 16]),
             kind: PrincipalKind::Human,
             controllers: None,
@@ -984,6 +1000,17 @@ pub async fn start_enrollment_host(org: &Org) -> Daemon {
 
 /// Enroll the device in `state` as a human of `org`, who can then approve headless devices.
 pub async fn enroll_approver(org: &mut Org, daemon: &Daemon, state: &Path) -> Human {
+    let plan = org.human_plan(2);
+    enroll_with_plan(org, daemon, state, plan).await
+}
+
+/// Redeem the administrator's exact plan using the stopped endpoint's actual device.
+pub async fn enroll_with_plan(
+    org: &mut Org,
+    daemon: &Daemon,
+    state: &Path,
+    plan: EnrollmentPlan,
+) -> Human {
     use rtk_crypto::{FileKeyStore, KeyStore, MachineId, MachineKey, Unlock};
     let endpoint = rtkd_core::endpoint::EndpointRuntime::open(state)
         .await
@@ -999,7 +1026,6 @@ pub async fn enroll_approver(org: &mut Org, daemon: &Daemon, state: &Path) -> Hu
         &machine,
     )
     .unwrap();
-    let plan = org.human_plan(2);
     let (ticket, bearer) = issued(
         daemon
             .call(AuthorityRequest::IssueTicket(org.invitation(&plan)))
@@ -1023,15 +1049,72 @@ pub async fn enroll_approver(org: &mut Org, daemon: &Daemon, state: &Path) -> Hu
             .await
             .unwrap(),
     );
+    install_person(org, endpoint.endpoint(), &human, result).await;
+    human
+}
+
+/// Give a device the identity the org's authority enrolled `human` with on it. Like a client that
+/// enrolls its own person, it knows the recovery signer of the code on their paper (§4.6).
+pub async fn install_person(
+    org: &Org,
+    endpoint: &rtk_sdk::Endpoint,
+    human: &Human,
+    result: EnrollmentResult,
+) {
+    let authority = org.configuration.organization.statement.authority.clone();
+    let signer = endpoint.device_key();
+    let recovery = RecoveryCode::from_bytes(&human.recovery_code)
+        .unwrap()
+        .verifying_key();
+    let binding = rtk_identity::RecoveryBinding {
+        principal: human.principal,
+        key: recovery,
+        bound_at: SystemClock.now(),
+    };
     endpoint
-        .endpoint()
-        .install_identity(rtk_sdk::Identity {
-            certificate: result.certificate,
-            credential: result.credential,
-            certificate_signer: endpoint.endpoint().device_key(),
-            authority: org.configuration.organization.statement.authority.clone(),
+        .record_principal(rtk_sdk::PrincipalFacts {
+            credential: result.credential.clone(),
+            authority: authority.clone(),
+            chain: vec![rtk_sdk::ChainEntry {
+                certificate: result.certificate.clone(),
+                signer,
+            }],
+            recovery_key: Some(recovery),
+            recovery_binding: Some(Signed::sign(binding, &human.device_key).unwrap()),
+            recovery_changes: Vec::new(),
+            kt: Vec::new(),
+            removals: Vec::new(),
+            rotations: Vec::new(),
         })
         .await
         .unwrap();
-    human
+    endpoint
+        .install_identity(rtk_sdk::Identity {
+            certificate: result.certificate,
+            credential: result.credential,
+            certificate_signer: signer,
+            authority,
+        })
+        .await
+        .unwrap();
+}
+
+/// Put the controllers of `human` where a daemon that enrolled its own person keeps them (§12.9): in
+/// the key store of the stopped daemon in `state`.
+#[allow(dead_code)]
+pub fn keep_controllers(state: &Path, human: &Human) {
+    use rtk_crypto::{FileKeyStore, KeyStore, MachineId, MachineKey, Unlock};
+    let directory = state.join("endpoint");
+    let machine = MachineId::detect().unwrap();
+    let key = MachineKey::load_or_create(&directory.join("machine.key")).unwrap();
+    let keys = FileKeyStore::open(
+        &directory.join("keys.rce"),
+        Unlock::MachineKey(&key),
+        &machine,
+    )
+    .unwrap();
+    let names = ["daemon-working-controller", "daemon-recovery-controller"];
+    for (name, key) in names.into_iter().zip(&human.controllers) {
+        keys.put_signing_key(name, key).unwrap();
+    }
 }

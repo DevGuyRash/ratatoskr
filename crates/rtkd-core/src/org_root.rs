@@ -11,7 +11,9 @@
 //!    signature with [`cosign`] until the threshold is met. The statement then goes to any member's
 //!    daemon (`rtk org-root apply`), which gives it to the broker and to the spaces it is in, and
 //!    [`install`] gives the authority its configuration under the new root.
-//! 4. [`compromise`] declares a stolen root. Everyone who learns of it holds the org's admissions
+//! 4. [`renew`] certifies the authority for another year under the same root, which every member and
+//!    broker goes on trusting; [`install`] gives it to the authority and its broker.
+//! 5. [`compromise`] declares a stolen root. Everyone who learns of it holds the org's admissions
 //!    `stale` until they pin another. [`replace`] makes that other root without a word from the
 //!    stolen one, and [`repin`] pins it on each client, by a person who compared its fingerprint.
 //!
@@ -40,9 +42,9 @@ use std::path::Path;
 
 const ROOT: &str = "org-root";
 const SIGNER: &str = "org-signer";
-const MAX_TEXT: usize = 2 * 1024 * 1024;
-/// How long an online authority certificate lasts. Nothing renews one under the same root yet:
-/// rotating the root before it lapses does.
+pub(crate) const MAX_TEXT: usize = 2 * 1024 * 1024;
+/// How long an online authority certificate lasts. [`renew`] extends it under the same root, and a
+/// rotation or replacement of the root does as well.
 const AUTHORITY_LIFETIME: DurationMs = DurationMs::from_days(365);
 
 /// What `certify` is told about a new org. All of it is public.
@@ -84,33 +86,58 @@ pub struct Reissue {
     /// Where the authority key was replaced too, the members' credentials signed with the new one.
     /// Empty where the org kept its authority key.
     pub credentials: Vec<Signed<rtk_proto::PrincipalCredential>>,
+    /// Rotations for members still on an earlier pin since the last replacement.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rotations: Vec<OrgRootStatement>,
+    /// New signatures for decisions whose original broker receipts remain authoritative.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<rtk_sdk::CarriedDecision>,
     /// The expulsions the org signed before, signed with the new key as well (§4.7): the members
     /// have no other word on which they keep whoever was expelled out.
     pub expulsions: Vec<Signed<rtk_identity::Expulsion>>,
 }
 
 impl Reissue {
-    /// What a person compares: all of the anchor, so that nothing of it can be changed on its way.
-    /// The credentials are signed by the authority the anchor certifies.
+    /// Bind the entire inventory so a pin cannot silently lose a veto or removal.
     pub(crate) fn fingerprint(&self) -> Result<String> {
-        let digest = rtk_proto::tagged_digest("ratatoskr.daemon.org-anchor", &self.anchor)
-            .map_err(domain)?;
+        let digest =
+            rtk_proto::tagged_digest("ratatoskr.daemon.org-reissue", self).map_err(domain)?;
         Ok(grouped(&digest))
     }
 
     /// Refuse a text whose parts do not belong together.
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         let refused = |_| Error::refused(Outcome::SignatureInvalid, "replaced org root");
         let root = self.anchor.org_root().map_err(refused)?;
         let authority = self.authority()?;
         authority
             .verify(&root, authority.issued_at)
             .map_err(refused)?;
+        let mut members = std::collections::BTreeSet::new();
         for credential in &self.credentials {
-            credential.verify(&authority.key).map_err(domain)?;
+            let signed = credential.verify(&authority.key).map_err(domain)?;
+            if signed.org != self.anchor.org
+                || !members.insert(signed.principal_id)
+                || (signed.home_nonce.is_some() && signed.require_home().is_err())
+            {
+                return Err(Error::refused(
+                    Outcome::SignatureInvalid,
+                    "replaced member identity",
+                ));
+            }
         }
         for expulsion in &self.expulsions {
-            expulsion.verify(&authority.key).map_err(domain)?;
+            rtk_identity::Expulsion::verify(expulsion, authority, &root, authority.issued_at)
+                .map_err(domain)?;
+        }
+        let mut positions = std::collections::BTreeSet::new();
+        for decision in &self.decisions {
+            let certificate = decision.verify(&authority.key).map_err(domain)?;
+            root.vouched(certificate, decision.at.sequenced_at)
+                .map_err(domain)?;
+            if !positions.insert((decision.at.principal, decision.at.position)) {
+                return Err(Error::malformed("repeated decision in root pin"));
+            }
         }
         Ok(())
     }
@@ -132,7 +159,8 @@ const PINNED: &str = "org-reissue.rce";
 pub struct Rotation {
     pub statement: OrgRootStatement,
     /// The org's trust under the new root.
-    pub next: OrgTrust,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<OrgTrust>,
 }
 
 pub(crate) fn text<T: Serialize>(value: &T) -> Result<String> {
@@ -140,7 +168,7 @@ pub(crate) fn text<T: Serialize>(value: &T) -> Result<String> {
 }
 
 /// Read one line of text a step printed: the text itself, or the JSON object it was printed in.
-async fn carried<T: DeserializeOwned + Serialize>(
+pub(crate) async fn carried<T: DeserializeOwned + Serialize>(
     input: &mut DeviceInput,
     field: &str,
     what: &'static str,
@@ -206,7 +234,7 @@ fn held(keys: &FileKeyStore, name: &'static str) -> Result<SigningKey> {
 }
 
 /// The key `name` in `directory`, made there first if the directory has none.
-fn made(directory: &Path, name: &str, class: KeyClass) -> Result<SigningKey> {
+pub(crate) fn made(directory: &Path, name: &str, class: KeyClass) -> Result<SigningKey> {
     let keys = key_store(directory)?;
     if let Some(key) = keys.signing_key(name).map_err(domain)? {
         return Ok(key);
@@ -323,12 +351,11 @@ pub async fn certify(directory: &Path) -> Result<()> {
         "org": org,
         "trust": text(&trust)?,
         "fingerprint": fingerprint(&trust.anchor.root),
-        "rotate_before": lapses(&trust),
+        "renew_before": lapses(&trust),
     }))
 }
 
-/// When the authority's certificate lapses. The org stops then, unless its root was rotated or
-/// replaced before, which certifies the authority again.
+/// When the authority's certificate lapses. The org stops then, unless it was certified again.
 fn lapses(trust: &OrgTrust) -> String {
     trust
         .configuration
@@ -404,13 +431,89 @@ fn reissued(current: &OrgTrust, root: &SigningKey, signers: OrgSigners) -> Resul
     })
 }
 
+/// `current` with its online authority key certified under the same root until `expiry`: the same
+/// org, trust and history in every other respect. The certificate begins when it always did, so
+/// whoever holds the earlier one recognizes this one as its renewal (§4.1).
+fn extended(current: &OrgTrust, root: &SigningKey, expiry: Timestamp) -> Result<OrgTrust> {
+    let mut next = current.clone();
+    let mut organization = current.configuration.organization.statement.clone();
+    let held = organization.authority.clone();
+    if organization.org != current.anchor.org || held.org != current.anchor.org {
+        return Err(Error::malformed("org trust"));
+    }
+    let authority = IdentityAuthorityKeyCertificate::sign(
+        held.org,
+        held.key,
+        held.issued_at.min(now()),
+        expiry,
+        root,
+    )
+    .map_err(domain)?;
+    if !authority.renews(&held) {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "the authority's certificate lasts as long already",
+        ));
+    }
+    organization.authority = authority.clone();
+    organization.version = organization
+        .version
+        .checked_add(1)
+        .ok_or_else(|| Error::malformed("org configuration version"))?;
+    next.configuration.organization = Signed::sign(organization, root).map_err(domain)?;
+    for certificate in next
+        .anchor
+        .authorities
+        .iter_mut()
+        .chain(&mut next.configuration.recertified)
+        .filter(|certificate| certificate.key == held.key)
+    {
+        *certificate = authority.clone();
+    }
+    Ok(next)
+}
+
+/// Certify the org's authority for another year with the root in `directory`, which stays the org's
+/// root (§4.1). The org's present trust comes on the input. No signer is asked: nothing changes that
+/// a member or broker pins.
+pub async fn renew(directory: &Path) -> Result<()> {
+    let mut input = DeviceInput::stdin();
+    let current: OrgTrust = carried(&mut input, "trust", "org trust").await?;
+    let root = held(key_store(directory)?.as_ref(), ROOT)?;
+    if root.verifying_key() != current.anchor.root {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "the root in this directory is not the org's present root",
+        ));
+    }
+    let next = extended(&current, &root, now().saturating_add(AUTHORITY_LIFETIME))?;
+    confirmed(
+        &mut input,
+        format!(
+            "Certify the online authority key of org {} for another year. The root stays.\nRoot: {}\nOnline authority key: {}\nUntil now it lapses {}, and from then on {}.",
+            next.anchor.org,
+            fingerprint(&root.verifying_key()),
+            fingerprint(&next.configuration.organization.statement.authority.key),
+            lapses(&current),
+            lapses(&next),
+        ),
+    )
+    .await?;
+    print(&serde_json::json!({
+        "trust": text(&next)?,
+        "pin": text(&pinned_by(&next))?,
+        "fingerprint": pinned_by(&next).fingerprint()?,
+        "renew_before": lapses(&next),
+    }))
+}
+
 /// The signers named for the next rotation: the present ones unless others are given.
-fn next_signers(
-    current: &OrgTrust,
+pub(crate) fn next_signers(
+    current: &TrustAnchor,
     keys: Vec<VerifyingKey>,
     threshold: Option<u8>,
 ) -> Result<OrgSigners> {
-    let present = current.anchor.signers.as_ref();
+    let present = current.signers.as_ref();
     let keys = match (keys.is_empty(), present) {
         (false, _) => keys,
         (true, Some(present)) => present.keys.clone(),
@@ -445,7 +548,7 @@ pub async fn rotate(
             "this root was pinned without signers: it changes only by pinning another (`rtkd org-root replace`)",
         )
     })?;
-    let signers = next_signers(&current, signers, threshold)?;
+    let signers = next_signers(&current.anchor, signers, threshold)?;
     // Kept before anything names it: a rotation whose new root is lost would lock the org out.
     let new = made(next, ROOT, KeyClass::OrgRoot)?;
     let next = reissued(&current, &new, signers.clone())?;
@@ -464,12 +567,12 @@ pub async fn rotate(
         statement: OrgRootStatement::Rotation {
             rotation: SignedOrgRootRotation::sign(rotation, &old, &new).map_err(domain)?,
         },
-        next,
+        next: Some(next),
     };
     progress(&rotation)
 }
 
-fn rendered(rotation: &OrgRootRotation) -> String {
+pub(crate) fn rendered(rotation: &OrgRootRotation) -> String {
     format!(
         "Replace the root of org {}.\nOld root: {}\nNew root: {}\nThe next change will need the new root and {} of these {} signers:\n{}\nThese online authority keys sign for the org under the new root:\n{}\nEvery member and broker of the org will trust the new root alone.",
         rotation.org,
@@ -501,7 +604,7 @@ fn rendered(rotation: &OrgRootRotation) -> String {
 
 /// Print a rotation with how many signatures it still needs and, once it needs none, the
 /// statement to apply and the org's trust under the new root.
-fn progress(rotation: &Rotation) -> Result<()> {
+pub(crate) fn progress(rotation: &Rotation) -> Result<()> {
     let OrgRootStatement::Rotation {
         rotation: signed, ..
     } = &rotation.statement
@@ -522,12 +625,14 @@ fn progress(rotation: &Rotation) -> Result<()> {
     if missing == 0 {
         // Each line is one step's whole input: the daemon's, then the authority's and brokers'.
         print(&serde_json::json!({ "statement": text(&rotation.statement)? }))?;
-        print(&serde_json::json!({
-            "trust": text(&rotation.next)?,
-            "pin": text(&pinned_by(&rotation.next))?,
-            "fingerprint": pinned_by(&rotation.next).fingerprint()?,
-            "rotate_before": lapses(&rotation.next),
-        }))?;
+        if let Some(next) = &rotation.next {
+            print(&serde_json::json!({
+                "trust": text(next)?,
+                "pin": text(&pinned_by(next))?,
+                "fingerprint": pinned_by(next).fingerprint()?,
+                "renew_before": lapses(next),
+            }))?;
+        }
     }
     Ok(())
 }
@@ -634,7 +739,7 @@ pub(crate) async fn declare(
 pub async fn replace(next: &Path, signers: Vec<VerifyingKey>, threshold: Option<u8>) -> Result<()> {
     let mut input = DeviceInput::stdin();
     let current: OrgTrust = carried(&mut input, "trust", "org trust").await?;
-    let signers = next_signers(&current, signers, threshold)?;
+    let signers = next_signers(&current.anchor, signers, threshold)?;
     let new = made(next, ROOT, KeyClass::OrgRoot)?;
     let next = reissued(&current, &new, signers)?;
     confirmed(
@@ -652,14 +757,20 @@ pub async fn replace(next: &Path, signers: Vec<VerifyingKey>, threshold: Option<
         "pin": text(&pinned_by(&next))?,
         "fingerprint": pinned_by(&next).fingerprint()?,
         "member_steps": crate::founded_root::MEMBER_STEPS,
-        "rotate_before": lapses(&next),
+        "renew_before": lapses(&next),
     }))
 }
 
 /// What a client pins of `trust`.
 fn pinned_by(trust: &OrgTrust) -> Reissue {
+    anchor_pin(&trust.anchor)
+}
+
+pub(crate) fn anchor_pin(anchor: &TrustAnchor) -> Reissue {
     Reissue {
-        anchor: trust.anchor.clone(),
+        anchor: anchor.clone(),
+        rotations: Vec::new(),
+        decisions: Vec::new(),
         credentials: Vec::new(),
         expulsions: Vec::new(),
     }
@@ -692,6 +803,9 @@ pub async fn install(state: Option<&Path>, anchor: Option<&Path>) -> Result<()> 
             "fingerprint": pin.fingerprint()?,
         }));
     };
+    if anchor.is_none() && crate::founded_root::replaced_anchor(state)?.is_some() {
+        return crate::founded_root::install(state, &mut input).await;
+    }
     let trust: OrgTrust = carried(&mut input, "trust", "org trust").await?;
     // Nothing is written that the authority or a broker would refuse to start with.
     trust.anchor.org_root().map_err(domain)?;
@@ -748,7 +862,7 @@ fn pinned_in(path: &Path, anchor: &TrustAnchor) -> Result<bool> {
         return Ok(false);
     }
     // Pinned before, perhaps from a text that had lost its credentials on the way.
-    if provision.anchor.root == anchor.root {
+    if provision.anchor == *anchor {
         return Ok(true);
     }
     provision.anchor = anchor.clone();
@@ -761,7 +875,7 @@ pub(crate) fn pinned(state: &Path, root: VerifyingKey) -> Result<Option<Reissue>
     match std::fs::read(state.join(PINNED)) {
         Ok(bytes) => Ok(Some(
             rtk_codec::from_slice::<Reissue>(&bytes)
-                .map_err(|_| Error::malformed("pinned org root"))?,
+                .map_err(Error::unreadable("pinned org root"))?,
         )
         .filter(|held| held.anchor.root == root)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -815,7 +929,7 @@ pub async fn repin(place: Pinned<'_>, told: &str) -> Result<()> {
             pinned_in(file, &pin.anchor)?
         }
         Pinned::State(state) => {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             if crate::service::administered(state)?.is_some() {
                 return Err(Error::refused(
                     Outcome::PolicyDenied,

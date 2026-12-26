@@ -1572,6 +1572,46 @@ async fn credential_namespaces(env: Env) {
 on_both! {
     native_startup_compares_generation_before_overwriting_it => native_startup;
     commits_that_wait_for_a_device_explain_its_epoch_and_those_it_read_do_not => waiting_commits;
+    a_device_that_did_more_than_the_broker_knows_is_told_so => forgotten_device;
+}
+
+/// PRD §4.6, §19. A broker that was put back from a copy may know neither the device nor a space it
+/// joined since. It says so, for its other spaces to be compared all the same.
+async fn forgotten_device(env: Env) {
+    use rtk_broker::endpoint_state::{DeviceState, StartupEvidence, StartupQuery};
+    use rtk_proto::{Signed, caps};
+    let broker = env.start(Start::default()).await;
+    let id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &id).await;
+    let (kept, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let unknown = rtk_types::SpaceId::from_bytes(random16());
+    let not_in = create_space(&mut alice).await;
+    let state = DeviceState {
+        device: id.device,
+        generation: 3,
+        epochs: vec![(kept, 1), (unknown, 4), (not_in, 2)],
+    };
+    let query = StartupQuery {
+        nonce: [33; 32],
+        local: Signed::sign(state, &id.key).unwrap(),
+    };
+    let query = Frame {
+        cap: caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: "endpoint.startup".into(),
+        corr: 901,
+        body: rtk_codec::to_vec(&Signed::sign(query, &id.key).unwrap()).unwrap(),
+    };
+    let reply = bob.call_frame(query).await;
+    let evidence: Signed<StartupEvidence> = rtk_codec::from_slice(&reply.body).unwrap();
+    let evidence = evidence.verify(&broker.key).unwrap();
+    assert_eq!(evidence.generation, 0);
+    let seen: Vec<_> = evidence.epochs.iter().map(|e| (e.space, e.epoch)).collect();
+    // A space it is not in looks like one that does not exist.
+    assert_eq!(seen, [(kept, 1), (unknown, 0), (not_in, 0)]);
+    alice.close().await;
+    bob.close().await;
+    broker.stop().await;
 }
 
 /// PRD §4.6 step 1. Bob is off while Alice adds and removes somebody: the broker counts both commits

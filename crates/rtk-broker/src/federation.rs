@@ -403,6 +403,8 @@ pub enum PeerMessage {
     },
     /// A heartbeat.
     Ping,
+    /// The hosting log cannot answer an exact lookup (§13.9, §18.1).
+    LookupUnavailable { id: u64 },
 }
 
 impl PeerMessage {
@@ -778,14 +780,29 @@ impl Federation {
             .map(|(id, _)| *id)
     }
 
+    /// A routed question needs one destination. Overlapping pins neither select
+    /// the first broker nor show that a name is absent from both logs.
+    fn unique_route(&self, hosts: impl Fn(&Peer) -> bool) -> BrokerResult<Option<BrokerId>> {
+        let mut routes = self.peers.iter().filter(|(_, peer)| hosts(peer));
+        let first = routes.next().map(|(id, _)| *id);
+        if routes.next().is_some() {
+            return Err(BrokerError::refused(Outcome::TargetUnavailable));
+        }
+        Ok(first)
+    }
+
+    pub(crate) fn route_to_home(&self, org: OrgId) -> BrokerResult<BrokerId> {
+        self.unique_route(|peer| peer.orgs.contains(&org))?
+            .ok_or_else(BrokerError::not_found)
+    }
+
     /// The peer hosting the KT of a handle's domain, if any.
-    pub(crate) fn kt_home(&self, handle: &str) -> Option<BrokerId> {
-        let (_, domain) = handle.rsplit_once('@')?;
+    pub(crate) fn kt_home(&self, handle: &str) -> BrokerResult<Option<BrokerId>> {
+        let Some((_, domain)) = handle.rsplit_once('@') else {
+            return Ok(None);
+        };
         let domain = domain.to_ascii_lowercase();
-        self.peers
-            .iter()
-            .find(|(_, peer)| peer.handle_domains.contains(&domain))
-            .map(|(id, _)| *id)
+        self.unique_route(|peer| peer.handle_domains.contains(&domain))
     }
 
     pub(crate) fn peer_key(&self, peer: BrokerId) -> Option<VerifyingKey> {
@@ -1079,7 +1096,7 @@ impl Federation {
             .entry(device)
             .or_default()
             .insert(peer, session.id);
-        let sequenced = crate::session::is_sequenced(frame.cap.as_str(), &frame.op);
+        let query = query_only(&frame);
         match self
             .ask(peer, |id| PeerMessage::Request {
                 id,
@@ -1100,7 +1117,7 @@ impl Federation {
             other => {
                 // The next request locates the space afresh, perhaps through another peer.
                 self.forget_route(space, peer);
-                Err(unanswered(other.err(), sequenced))
+                Err(unanswered(other.err(), query))
             }
         }
     }
@@ -1312,7 +1329,7 @@ impl Federation {
         certificate: rtk_proto::Signed<rtk_proto::DeviceCertificate>,
         permission: rtk_proto::Signed<crate::identity_admission::JournalPermission>,
     ) -> BrokerResult<rtk_proto::Signed<crate::identity_admission::ValidatedAdmission>> {
-        let peer = self.home_of(org).ok_or_else(BrokerError::not_found)?;
+        let peer = self.route_to_home(org)?;
         let unavailable = || BrokerError::refused(Outcome::TargetUnavailable);
         self.require_trust(peer).map_err(|_| unavailable())?;
         match self
@@ -1329,7 +1346,7 @@ impl Federation {
             }) if validation.statement.certificate == certificate
                 && validation.statement.permission == permission =>
             {
-                validation.verify(&self.peers[&peer].key)?;
+                validation.verify(&self.peers[&peer].key)?.check_home(org)?;
                 Ok(*validation)
             }
             Ok(_) => Err(BrokerError::not_found()),
@@ -1343,13 +1360,13 @@ impl Federation {
         &self,
         peer: BrokerId,
         identifier: LookupIdentifier,
-    ) -> Option<Vec<u8>> {
+    ) -> BrokerResult<Option<Vec<u8>>> {
         match self
             .ask(peer, |id| PeerMessage::Lookup { id, identifier })
             .await
         {
-            Ok(PeerMessage::Found { response, .. }) => response,
-            _ => None,
+            Ok(PeerMessage::Found { response, .. }) => Ok(response),
+            _ => Err(BrokerError::refused(Outcome::TargetUnavailable)),
         }
     }
 
@@ -1410,12 +1427,17 @@ fn out_of_reach(answer: &Frame) -> bool {
         .is_ok_and(|refused| refused.outcome == Outcome::TargetUnavailable)
 }
 
-/// What a device hears of a request without an answer. A peer that may have a message or a commit may
-/// have stored it, and nobody knows (§10.1, §19).
-fn unanswered(silence: Option<Silence>, sequenced: bool) -> BrokerError {
+fn query_only(frame: &Frame) -> bool {
+    crate::session::only_asks(frame.cap.as_str(), &frame.op)
+        || crate::session::is_read(frame.cap.as_str(), &frame.op)
+}
+
+/// What a device hears of a request without an answer. A forwarded change may already have
+/// taken effect (§10.1, §19).
+fn unanswered(silence: Option<Silence>, query: bool) -> BrokerError {
     BrokerError::refused(match silence {
         Some(Silence::NotAsked) => Outcome::TargetUnavailable,
-        _ if sequenced => Outcome::OutcomeUnknown { reason: None },
+        _ if !query => Outcome::OutcomeUnknown { reason: None },
         _ => Outcome::TargetUnavailable,
     })
 }
@@ -2012,6 +2034,19 @@ where
                     break;
                 }
             }
+            match claimed.require_home() {
+                Ok(()) => {}
+                Err(Outcome::SignatureInvalid) => {
+                    tracing::warn!(?peer, principal = %claimed.principal_id, org = %claimed.org, "forged home on a peer revocation");
+                    continue;
+                }
+                Err(_) => {
+                    // Leave the replay cursor before the unproved batch.
+                    tracing::warn!(?peer, principal = %claimed.principal_id, "home not known for a peer revocation, requesting replay");
+                    worker_reset.cancel();
+                    break;
+                }
+            }
             let relayed = (credential.clone(), event.clone());
             let applied =
                 crate::authority::apply_foreign(&worker, &sessions, &credential, event).await;
@@ -2280,6 +2315,7 @@ where
         PeerMessage::Located { id, .. }
         | PeerMessage::Response { id, .. }
         | PeerMessage::Found { id, .. }
+        | PeerMessage::LookupUnavailable { id }
         | PeerMessage::AdmissionValidated { id, .. }
         | PeerMessage::Journal { id, .. } => federation.answer(peer, id, message),
         PeerMessage::Locate { id, space, path } => {
@@ -2620,27 +2656,18 @@ where
             });
         }
         PeerMessage::Lookup { id, identifier } => {
-            if shared.journals.require_not_fail_closed().is_err() {
-                federation.notify(peer, PeerMessage::Found { id, response: None });
-                return true;
-            }
             let Ok(permit) = budget.clone().try_acquire_owned() else {
+                federation.notify(peer, PeerMessage::LookupUnavailable { id });
                 return true;
             };
             let shared = shared.clone();
             let federation = federation.clone();
             shared.clone().tracker.spawn(async move {
-                let kt = shared.kt.clone();
-                let result = crate::space::run_compute(&shared, move || {
-                    kt.require_complete()?;
-                    kt.lookup(identifier.clone())
-                })
-                .await;
-                let response = match result {
-                    Ok(rtk_kt::LookupResult::Found(found)) => rtk_codec::to_vec(&*found).ok(),
-                    _ => None,
+                let answer = match crate::server::home_lookup(&shared, identifier).await {
+                    Ok(response) => PeerMessage::Found { id, response },
+                    Err(_) => PeerMessage::LookupUnavailable { id },
                 };
-                federation.notify(peer, PeerMessage::Found { id, response });
+                federation.notify(peer, answer);
                 drop(permit);
             });
         }
@@ -2680,6 +2707,9 @@ where
     if !federation.speaks_for(from, origin.credential.statement.org) {
         return refused(BrokerError::refused(Outcome::NotAdmitted));
     }
+    if let Err(outcome) = origin.credential.statement.require_home() {
+        return refused(BrokerError::refused(outcome));
+    }
     // The next broker, and each forwarding broker beyond it, must get a hop to spend.
     if route.hops_left <= 1 {
         return refused(BrokerError::refused(Outcome::TargetUnavailable));
@@ -2714,7 +2744,7 @@ where
         path,
         hops_left: route.hops_left - 1,
     };
-    let sequenced = crate::session::is_sequenced(frame.cap.as_str(), &frame.op);
+    let query = query_only(&frame);
     let asked = federation.ask(next, |id| PeerMessage::Request {
         id,
         route: onward,
@@ -2725,7 +2755,7 @@ where
     });
     let answer = tokio::select! {
         biased;
-        () = over.cancelled() => return refused(unanswered(Some(Silence::NoAnswer), sequenced)),
+        () = over.cancelled() => return refused(unanswered(Some(Silence::NoAnswer), query)),
         answer = asked => answer,
     };
     match answer {
@@ -2737,7 +2767,7 @@ where
         }
         other => {
             federation.forget_route(space, next);
-            refused(unanswered(other.err(), sequenced))
+            refused(unanswered(other.err(), query))
         }
     }
 }

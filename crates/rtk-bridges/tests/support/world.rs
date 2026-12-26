@@ -900,8 +900,15 @@ impl Base {
             _ => ("team", "channel"),
         };
         let bridge_dir = tempfile::tempdir().unwrap();
+        let role = bridge_dir.path().join("bridge-role");
+        std::fs::create_dir(&role).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&role, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let store = BridgeStore::new(
-            rtk_store::EndpointStore::open(bridge_dir.path().join("bridge.db")).unwrap(),
+            rtk_store::EndpointStore::open(role.join("bridge.db")).unwrap(),
             pki.pool.clone(),
         );
         let bridge = Arc::new(Bridge::new(
@@ -1649,4 +1656,24 @@ pub fn on_large_stack<F: std::future::Future<Output = ()> + 'static>(journey: fn
         .unwrap()
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+/// Count replies only after the reader has caught up through the retry.
+pub async fn bridge_replies(
+    s: &Scenario,
+    reader: &rtk_sdk::Endpoint,
+    after: MessageRef,
+) -> Vec<rtk_bridges::dialogue::Dialogue> {
+    let sent = s.member.endpoint.space_info(s.space).await.unwrap().cursor;
+    sdk::eventually(reader, || async {
+        reader.space_info(s.space).await.unwrap().cursor >= sent
+    })
+    .await;
+    rtk_bridges::dialogue::read_all(reader, s.space, after.seq)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|(record, _)| record.sender == s.member.principal)
+        .filter_map(|(_, dialogue)| dialogue)
+        .collect()
 }
