@@ -1498,12 +1498,7 @@ pub(crate) fn prepare_space(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
 /// Returns whether the queue changed, and with it the space's record.
 fn lift_urgent(ctx: &mut Ctx<'_>, first: &OutboxEntry) -> Result<bool> {
     let space = first.space;
-    if !held_by_pre_send(ctx, first)?
-        || !matches!(send_gate(ctx, space)?, SendGate::Paused(_))
-        // What was written before the space became public is known by its place in the queue, and
-        // must not lose it before its author decided.
-        || crate::transparent::went_public(ctx, space)?
-    {
+    if !held_by_pre_send(ctx, first)? || !matches!(send_gate(ctx, space)?, SendGate::Paused(_)) {
         return Ok(false);
     }
     let mut urgent = Vec::new();
@@ -1535,7 +1530,17 @@ fn lift_urgent(ctx: &mut Ctx<'_>, first: &OutboxEntry) -> Result<bool> {
         .iter()
         .all(|entry| matches!(entry.state, EntryState::Queued))
     {
+        // Only sealed controls move ahead. Clear drafts keep their relative order, so the
+        // last unpublished draft still marks the boundary, at its new position.
+        let last = crate::transparent::unpublished(ctx, space)?
+            .last()
+            .map(|entry| entry.id);
         rearrange(ctx.tx, order)?;
+        if let Some(id) = last {
+            let draft =
+                load(ctx.tx, id)?.ok_or_else(|| crate::store::missing("unpublished draft"))?;
+            crate::transparent::hold_through(ctx, space, draft.order)?;
+        }
     }
     Ok(true)
 }

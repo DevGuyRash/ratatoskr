@@ -1462,10 +1462,10 @@ async fn stopped_before_the_announcement() {
     daemon.close().await;
 }
 
-/// Dora joined after the bridge, so her daemon cannot tell whether the attachment let it in. She
-/// detaches it as an administrator, and is not promised that it goes.
+/// Dora joined after the bridge. With Alice's daemon and the bridge service stopped,
+/// she can still finish the detach as the current administrator.
 #[test]
-fn an_administrator_who_joined_later_is_told_who_can_take_the_bridge_out() {
+fn an_administrator_who_joined_later_removes_the_bridge() {
     world::on_large_stack(joined_later);
 }
 async fn joined_later() {
@@ -1482,29 +1482,21 @@ async fn joined_later() {
     .await;
     let daemon = Daemon::start_for(&base, &dora, d.clone()).await;
     held_by(&dora, space, &[id]).await;
-    let said = detach(&daemon, id).await.still_member;
-    let said = said.expect("the bridge is still in");
-    let by_hand = format!("`rtk space remove {space} {bridge}`");
-    assert!(
-        said.contains("does not know whether this attachment let it in") && said.contains(&by_hand),
-        "{said}"
-    );
+    assert_eq!(detach(&daemon, id).await.still_member, None);
     let request = rtk_api::dto::SpaceRequest { space };
     let shown = completed(daemon.call::<ops::SpaceGet>(&request).await).leaving;
     assert!(shown.is_empty(), "{shown:?}");
-    assert!(is_member(&dora, space, bridge).await);
-    // Whoever was there when it came in does know.
-    held_by(&base.bob, space, &[]).await;
-    let leaving = base.bob.endpoint.departures(space).await.unwrap();
-    assert_eq!(leaving.len(), 1);
-    assert_eq!(leaving[0].principal, bridge);
+    assert!(!is_member(&dora, space, bridge).await);
+    sdk::eventually(&base.bob.endpoint, || async {
+        !is_member(&base.bob, space, bridge).await
+    })
+    .await;
     daemon.close().await;
 }
 
-/// Dora's daemon does not know how the bridge came in, and the bridge's service is on. She is told that
-/// it went.
+/// The service can race the administrator's Remove. Either may finish first.
 #[test]
-fn an_administrator_who_joined_later_sees_the_bridge_leave_by_itself() {
+fn an_administrator_who_joined_later_detaches_while_the_service_runs() {
     world::on_large_stack(leaves_by_itself);
 }
 async fn leaves_by_itself() {
@@ -1522,11 +1514,22 @@ async fn leaves_by_itself() {
     let daemon = Daemon::start_for(&base, &dora, d.clone()).await;
     held_by(&dora, space, &[id]).await;
     let service = async {
-        while !base.bridge.leave_where_ended(space).await.unwrap() {
+        loop {
+            let leave = base.bridge.leave_where_ended(space).await;
+            if base.member.endpoint.space_info(space).await.unwrap().state
+                == rtk_sdk::SpaceState::Removed
+                || leave.unwrap()
+            {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     };
-    let (detached, ()) = tokio::join!(detach(&daemon, id), service);
+    let (detached, finished) = tokio::join!(
+        detach(&daemon, id),
+        tokio::time::timeout(sdk::WAIT, service)
+    );
+    finished.unwrap();
     assert_eq!(detached.still_member, None);
     assert!(!is_member(&dora, space, base.member.principal).await);
     daemon.close().await;
@@ -1647,7 +1650,7 @@ async fn invited_by_another(forgets: bool) {
 
 /// `member`'s device does not know any more how anybody came into its spaces.
 fn forgets_who_let_in(member: &sdk::Member) {
-    let held = "DELETE FROM sdk_records WHERE kind = 'member-device-let-in'";
+    let held = "DELETE FROM sdk_records WHERE kind IN ('member-device-let-in', 'bridge-admission')";
     forgets(&member.db, held);
 }
 fn forgets(database: &std::path::Path, what: &str) {

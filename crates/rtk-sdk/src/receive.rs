@@ -1835,6 +1835,9 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                 }
             };
             report.expired_undelivered = expired;
+            if header.statement.kind == rtk_types::Kind::External {
+                crate::bridge_approval::note_external(ctx.tx, message)?;
+            }
             if ctx.unjudged.take() {
                 crate::newcomer::missed(ctx, message.space, message.seq)?;
                 crate::secret_word::unread(ctx, &header.statement)?;
@@ -1862,6 +1865,9 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
         }
         Sequenced::Accepted { id, annotation } => {
             if let Some(entry) = outbox::load(ctx.tx, id)? {
+                if entry.meta.kind == rtk_types::Kind::External {
+                    crate::bridge_approval::note_external(ctx.tx, message)?;
+                }
                 settle_own(ctx, entry, annotation)?;
             }
         }

@@ -235,6 +235,21 @@ async fn a_bridge_stays_while_another_attachment_may_stand() {
     assert!(has_to_leave(&s.carol, s.space, &s.member).await);
 }
 
+/// Even the attacher inviting the agent between approval and announcement makes an ordinary
+/// admission unless the Add was actually for the registration.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn approval_does_not_claim_a_subsequent_manual_invitation() {
+    let _serial = SERIAL.lock().await;
+    let s = a_former_bridge_by_hand().await;
+    removed_by_hand(&s).await;
+    let plan = s.plan(REGISTRATION, 24);
+    s.approve_attachment(&plan, &[&s.bob]).await;
+    by_hand(&s, &s.member).await;
+    announces(&s, &plan).await;
+    ends((&s.alice, &s.a), s.space, REGISTRATION, [&s.bob, &s.carol]).await;
+    stays(&s, &s.member).await;
+}
+
 /// Bob lets the agent in by hand after the space approved it as a bridge of Alice's, and before she says
 /// that it is attached. It is not in by her.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -310,12 +325,50 @@ async fn a_person_named_as_a_bridge_stays() {
     stays(&base, &dave).await;
 }
 
+/// No member present for the approval or Add runs maintenance. Dora can see the outstanding
+/// exposure on joining, but only her later grant permits the actual Remove.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_administrator_admitted_after_detach_finishes_the_removal() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    s.adopted().await;
+    ends((&s.alice, &s.a), s.space, s.id, [&s.bob, &s.carol]).await;
+    let (dora, d) = s.late_member(s.space).await;
+    for human in [&s.bob, &s.carol] {
+        world::acknowledge_pending(human, s.space).await;
+    }
+    assert!(has_to_leave(&dora, s.space, &s.member).await);
+    dora.endpoint.remove_departed(&d).await.unwrap();
+    assert!(is_member(&dora, s.space, &s.member).await);
+    administers(&s, &dora).await;
+    sdk::eventually(&dora.endpoint, || async {
+        dora.endpoint.state_confirmation(s.space).await.unwrap()
+            == rtk_sdk::StateConfirmation::Confirmed
+    })
+    .await;
+    dora.endpoint.remove_departed(&d).await.unwrap();
+    sdk::eventually(&s.alice.endpoint, || async {
+        !is_member(&s.alice, s.space, &s.member).await
+    })
+    .await;
+    assert!(!has_to_leave(&dora, s.space, &s.member).await);
+}
+
 /// Dora joins after a former bridge was let in by hand, and administers the space. The attachment that
 /// ended before says nothing of the agent, at whoever was there and at whoever was not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_administrator_who_joined_later_takes_nobody_out() {
     let _serial = SERIAL.lock().await;
     let s = a_former_bridge_by_hand().await;
+    // An old removal decision reaching the queue now must not affect this admission.
+    assert_eq!(
+        s.alice
+            .endpoint
+            .queue_bridge_removal(s.space, s.member.device)
+            .await
+            .unwrap(),
+        None
+    );
     let (dora, d) = s.late_member(s.space).await;
     for human in [&s.bob, &s.carol] {
         world::acknowledge_pending(human, s.space).await;

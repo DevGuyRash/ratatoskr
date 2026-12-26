@@ -254,7 +254,8 @@ pub fn copied(payload: &ExternalPayload) -> External {
 
 impl Endpoint {
     /// Who vouches for the external message `message`, sealed by `author` and sequenced `at`, and
-    /// what it says.
+    /// what it says. Call [`crate::BrokerClient::confirm_bridge_messages`] after receiving
+    /// messages to check new bridge claims. Unchecked claims name only the member.
     pub async fn external(
         &self,
         message: MessageRef,

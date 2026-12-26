@@ -2161,6 +2161,52 @@ impl Endpoint {
         .await
     }
 
+    /// Whether the attacher's journal has no unread identity event (§4.7). A page can
+    /// also skip unrelated authority events. Only an empty page at the head suffices.
+    /// Learning events remains the job of the ordinary identity maintenance round.
+    pub(crate) async fn attacher_current(
+        &self,
+        client: &BrokerClient,
+        principal: PrincipalId,
+        space: SpaceId,
+    ) -> Result<bool> {
+        let (mut after, own, org) = self
+            .run(move |ctx| {
+                Ok((
+                    read_through(ctx, principal)?,
+                    principal == ctx.principal()?,
+                    crate::facts::load(ctx.tx, principal)?
+                        .map(|facts| facts.credential.statement.org),
+                ))
+            })
+            .await?;
+        for _ in 0..MAX_LOG_PAGES {
+            let page: IdentityLog = client
+                .request(
+                    &IdentityLogRead {
+                        principal,
+                        after,
+                        authority: None,
+                        space: (!own).then_some(space),
+                        org: if own { None } else { org },
+                    },
+                    SUBMIT_TIMEOUT,
+                )
+                .await?;
+            if !page.entries.is_empty() {
+                return Ok(false);
+            }
+            let through = self
+                .run(move |ctx| page_through(ctx, principal, after, &page))
+                .await?;
+            if through == after {
+                return Ok(true);
+            }
+            after = through;
+        }
+        Ok(false)
+    }
+
     /// Read one page of `principal`'s identity journal after where this endpoint read it
     /// through, as a member of `space`; `true` when more may follow it. The read names the
     /// principal's org, so a space's sequencer that does not home the principal reaches the

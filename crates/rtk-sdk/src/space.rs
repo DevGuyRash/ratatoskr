@@ -1590,6 +1590,7 @@ pub(crate) const ISSUER_INFO: &[u8] = b"ratatoskr.sdk.capability-issuer";
 /// What a committer sends the members before an Add so each can run checks (a)–(f).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AdmissionData {
+    pub bridge: Option<rtk_types::RegistrationId>,
     pub egress: Option<Signed<rtk_labels::inventory::EgressDeclaration>>,
     pub consent: Signed<JoinConsent>,
     pub certificate: Signed<DeviceCertificate>,
@@ -1612,6 +1613,8 @@ pub(crate) struct AdmissionData {
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "AdmissionData")]
 struct AdmissionDataFieldsV2 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bridge: Option<rtk_types::RegistrationId>,
     egress: Option<Signed<rtk_labels::inventory::EgressDeclaration>>,
     consent: Signed<JoinConsent>,
     certificate: Signed<DeviceCertificate>,
@@ -3084,6 +3087,7 @@ pub(crate) fn readmit(
             certificate: request.certificate,
         },
         true,
+        None,
     )
 }
 /// This device's removal of a device of `person` that is not applied yet.
@@ -4295,6 +4299,15 @@ pub(crate) fn check_admission(
     }
     let candidate_facts = facts::load(tx, candidate.principal)?
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+    if data.bridge.is_some()
+        && (!matches!(record.policy.kind, SpaceKind::Group)
+            || !record
+                .policy
+                .holds_at(committer.principal, crate::bridge_approval::OP, at)
+            || candidate_facts.credential.statement.kind == rtk_proto::PrincipalKind::Human)
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
     if !record
         .policy
         .takes(candidate_facts.credential.statement.kind)
@@ -4715,6 +4728,7 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
     #[cfg(feature = "test-support")]
     let card = card.filter(|_| !matches!(ctx.tx.exists(CARDLESS, space.as_bytes()), Ok(true)));
     let admission = AdmissionData {
+        bridge: None,
         redemption,
         approval,
         candidate: card,
@@ -4822,23 +4836,25 @@ impl crate::Endpoint {
 }
 
 pub(crate) fn admit(ctx: &mut Ctx<'_>, offer: JoinOffer) -> Result<PendingAdmission> {
-    admit_device(ctx, offer, false)
+    admit_device(ctx, offer, false, None)
 }
 
 /// Queue the commit that adds the offered device, or with `readmission` the one that replaces its
 /// old leaf.
-fn admit_device(
+pub(crate) fn admit_device(
     ctx: &mut Ctx<'_>,
     offer: JoinOffer,
     readmission: bool,
+    bridge: Option<rtk_types::RegistrationId>,
 ) -> Result<PendingAdmission> {
     let Staged {
         mut record,
         committer: me,
-        admission,
+        mut admission,
         introduced,
         until,
     } = stage(ctx, &offer, readmission)?;
+    admission.bridge = bridge;
     let replaces = readmission.then_some(offer.certificate.statement.device);
     let space = record.space;
     let admission_data = outbox::queue(
@@ -5426,6 +5442,16 @@ pub(crate) fn commit_accepted(
             }
             let snapshot = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?))?;
             let data = admission_data(ctx.tx, space, consent.statement.key_package_ref, me.device)?;
+            if let Some(id) = data.bridge
+                && replaces.is_none()
+            {
+                crate::let_in::bind(
+                    ctx.tx,
+                    space,
+                    data.certificate.statement.device,
+                    crate::let_in::Binding::new(id),
+                )?;
+            }
             crate::governance::arrived(&mut record.policy, *candidate, data.redemption.as_ref());
             for certificate in &snapshot.members {
                 if certificate.device == data.certificate.statement.device {
@@ -5692,6 +5718,16 @@ pub(crate) fn record_commit(
                 added.key_package_ref,
                 summary.committer.device,
             )?;
+            if let Some(id) = data.bridge
+                && !readmitted.contains(&added.certificate.device)
+            {
+                crate::let_in::bind(
+                    ctx.tx,
+                    space,
+                    added.certificate.device,
+                    crate::let_in::Binding::new(id),
+                )?;
+            }
             crate::governance::arrived(
                 &mut record.policy,
                 added.certificate.principal,

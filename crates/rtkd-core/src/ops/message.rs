@@ -283,6 +283,13 @@ pub(super) async fn dispatch(
         }
         (OperationId::MessageRead, Request::MessageRead(input)) => {
             let mut view = read(&endpoint, input.message).await?;
+            if view.kind == rtk_types::Kind::External
+                && let Ok(client) = endpoint.sequencer().await
+            {
+                // An offline or incomplete read leaves the conservative member attribution.
+                let _ = client.confirm_bridge_messages(input.message.space).await;
+                view = read(&endpoint, input.message).await?;
+            }
             // Only this operation takes a view. A listing, a search or a locator never does.
             match view.state {
                 rtk_api::dto::MessageStateView::AwaitingView => {

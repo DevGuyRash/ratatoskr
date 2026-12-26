@@ -687,6 +687,11 @@ async fn what_came_before_stays_the_members() {
     s.settled().await;
     says("in time").await;
     for reader in [&s.bob, &s.carol] {
+        world::vouched_as(reader, space, "in time", world::MEMBERS_WORD).await;
+        s.client_of(reader)
+            .confirm_bridge_messages(space)
+            .await
+            .unwrap();
         world::vouched_as(reader, space, "in time", &bridges).await;
         world::vouched_as(reader, space, "too early", world::MEMBERS_WORD).await;
     }
@@ -707,6 +712,11 @@ async fn a_revoked_attachers_bridge_vouches_for_nothing_new() {
         };
         says("in time").await;
         for reader in [&s.bob, &s.carol] {
+            world::vouched_as(reader, space, "in time", world::MEMBERS_WORD).await;
+            s.client_of(reader)
+                .confirm_bridge_messages(space)
+                .await
+                .unwrap();
             world::vouched_as(reader, space, "in time", &bridges).await;
         }
         let records = if of_device {
@@ -726,6 +736,10 @@ async fn a_revoked_attachers_bridge_vouches_for_nothing_new() {
         }
         says("too late").await;
         for (reader, client) in [(&s.bob, &s.b), (&s.carol, &s.c)] {
+            // Even before the periodic journal replay, the new claim gets no credit.
+            world::vouched_as(reader, space, "too late", world::MEMBERS_WORD).await;
+            client.confirm_bridge_messages(space).await.unwrap();
+            world::vouched_as(reader, space, "too late", world::MEMBERS_WORD).await;
             reader
                 .endpoint
                 .sync_member_identities(client)
@@ -746,6 +760,37 @@ async fn a_revoked_attachers_bridge_vouches_for_nothing_new() {
         }
     }
 }
+/// Only the authority journal knows of this end. A status read cannot supply an MLS
+/// removal proof or a trustworthy time to change an earlier attribution.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn journal_only_detachment_withholds_new_claims_without_rewriting_history() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    s.adopted().await;
+    let reader = &s.bob;
+    let space = s.space;
+    let bridges = world::bridges_word(s.platform);
+    world::seals_as_bridge(&s.member, &s.m, space, s.platform, "earlier").await;
+    world::vouched_as(reader, space, "earlier", world::MEMBERS_WORD).await;
+    s.b.confirm_bridge_messages(space).await.unwrap();
+    world::vouched_as(reader, space, "earlier", &bridges).await;
+    attach::detach(&s.alice.endpoint, &s.a, &s.attacher)
+        .await
+        .unwrap();
+    world::seals_as_bridge(&s.member, &s.m, space, s.platform, "later").await;
+    world::vouched_as(reader, space, "later", world::MEMBERS_WORD).await;
+    s.b.confirm_bridge_messages(space).await.unwrap();
+    world::vouched_as(reader, space, "later", world::MEMBERS_WORD).await;
+    world::vouched_as(reader, space, "earlier", &bridges).await;
+    assert!(
+        !reader
+            .endpoint
+            .is_departing(space, s.member.principal)
+            .await
+            .unwrap()
+    );
+}
+
 /// Bob's endpoint has lost what it knew of Alice, so it cannot tell whether she is revoked. What he
 /// writes then opts in to no platform, and the bridge she attached opens no conversation with him.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

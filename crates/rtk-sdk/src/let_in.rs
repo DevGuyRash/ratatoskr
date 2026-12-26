@@ -2,20 +2,48 @@
 //! brought about, and no other: an agent that was a member before stays one, and so does one that
 //! somebody invited by hand.
 //!
-//! Every member that is there when a device is added keeps which device committed that, and where.
-//! Once an attachment is announced, that tells whether it let its bridge in: the attacher's device
-//! committed the admission, after the approvals were sequenced. An attachment always has one that the
-//! attacher did not give, so nobody can claim to have let in a member that was there before. The
-//! attacher's own device and the bridge's know it of an attachment too that the space never took. Who
-//! came later does not know it, and does nothing.
-//!
-//! None of this is part of the state that members agree on.
+//! The Add names the registration. The shared record survives expiry of the announcement and
+//! travels in the anchored state handed to later members. A local note can also cover a legacy
+//! admission or an end the space has not seen. It never becomes another member's evidence.
 use crate::endpoint::Ctx;
 use crate::store::Tx;
 use crate::{Endpoint, Result};
 use rtk_proto::DeviceCertificate;
 use rtk_types::{DeviceId, PrincipalId, RegistrationId, Seq, SpaceId};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+const BOUND: &str = "bridge-admission";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Binding {
+    registration: RegistrationId,
+    // Once announced, absence from the current attachments also proves expiry to a newcomer.
+    announced: bool,
+}
+
+impl Binding {
+    pub(crate) fn new(registration: RegistrationId) -> Self {
+        Self {
+            registration,
+            announced: false,
+        }
+    }
+}
+
+pub(crate) fn bindings(tx: &Tx<'_>, space: SpaceId) -> Result<BTreeMap<DeviceId, Binding>> {
+    tx.scan::<Binding>(BOUND, space.as_bytes())?
+        .into_iter()
+        .map(|(key, binding)| {
+            let device = crate::store::exact(&key[16..], "bridge admission")?;
+            Ok((DeviceId::from_bytes(device), binding))
+        })
+        .collect()
+}
+
+pub(crate) fn bind(tx: &Tx<'_>, space: SpaceId, device: DeviceId, binding: Binding) -> Result<()> {
+    tx.put(BOUND, &key(space, device), &binding)
+}
 
 /// How a member device came in, by `space ‖ device`. It lasts as long as the device is a member, also
 /// across a readmission (§4.6).
@@ -27,7 +55,7 @@ pub(crate) struct LetIn {
     committed: Option<(DeviceId, Seq)>,
     /// The attachment it was let in for.
     pub attachment: Option<RegistrationId>,
-    /// This device knows that the attachment is over, whatever the space's state says of it.
+    /// The attachment ended locally or was announced. A standing attachment always wins.
     pub over: bool,
 }
 
@@ -36,7 +64,16 @@ fn key(space: SpaceId, device: DeviceId) -> Vec<u8> {
 }
 
 pub(crate) fn of(tx: &Tx<'_>, space: SpaceId, device: DeviceId) -> Result<Option<LetIn>> {
-    tx.get(LET_IN, &key(space, device))
+    let at = key(space, device);
+    let local = tx.get::<LetIn>(LET_IN, &at)?;
+    let Some(binding) = tx.get::<Binding>(BOUND, &at)? else {
+        return Ok(local);
+    };
+    let mut known = local.unwrap_or_default();
+    known.over =
+        binding.announced || (known.attachment == Some(binding.registration) && known.over);
+    known.attachment = Some(binding.registration);
+    Ok(Some(known))
 }
 
 /// Follow the member devices across the commit of `committer` at `seq`. One that is both in `adds`
@@ -50,6 +87,7 @@ pub(crate) fn members_changed(
 ) -> Result<()> {
     let removed = |device: &DeviceId| removes.iter().any(|gone| gone.device == *device);
     for gone in removes.iter().filter(|gone| !adds.contains(&gone.device)) {
+        tx.delete(BOUND, &key(space, gone.device))?;
         tx.delete(LET_IN, &key(space, gone.device))?;
     }
     for device in adds.iter().filter(|device| !removed(device)) {
@@ -66,28 +104,30 @@ pub(crate) fn members_changed(
 /// came in itself it still knows if it was `readmitted`.
 pub(crate) fn joined(ctx: &Ctx<'_>, space: SpaceId, readmitted: bool) -> Result<()> {
     let (tx, me) = (ctx.tx, ctx.inner.device);
-    let own = if readmitted { of(tx, space, me)? } else { None };
+    let own = if readmitted {
+        tx.get::<LetIn>(LET_IN, &key(space, me))?
+    } else {
+        None
+    };
+    tx.delete_prefix(BOUND, space.as_bytes())?;
     tx.delete_prefix(LET_IN, space.as_bytes())?;
     own.map_or(Ok(()), |own| tx.put(LET_IN, &key(space, me), &own))
 }
 
-/// The space took `registration`, which `attacher` declared and whose last approval was sequenced at
-/// `approved`: note it where it let `bridge` in.
+/// Only an approved announcement for this admission can turn absence into evidence of expiry.
 pub(crate) fn announced(
     tx: &Tx<'_>,
     space: SpaceId,
     roster: &[DeviceCertificate],
-    (registration, bridge, attacher): (RegistrationId, PrincipalId, DeviceId),
-    approved: Seq,
+    registration: RegistrationId,
+    bridge: PrincipalId,
 ) -> Result<()> {
     for member in roster.iter().filter(|m| m.principal == bridge) {
-        let Some(mut let_in) = of(tx, space, member.device)? else {
-            continue;
-        };
-        let by_it = |(by, seq): (DeviceId, Seq)| by == attacher && approved < seq;
-        if let_in.attachment.is_none() && let_in.committed.is_some_and(by_it) {
-            let_in.attachment = Some(registration);
-            tx.put(LET_IN, &key(space, member.device), &let_in)?;
+        if let Some(mut binding) = tx.get::<Binding>(BOUND, &key(space, member.device))?
+            && binding.registration == registration
+        {
+            binding.announced = true;
+            bind(tx, space, member.device, binding)?;
         }
     }
     Ok(())
@@ -122,7 +162,7 @@ impl Endpoint {
                 let by_another = let_in
                     .committed
                     .is_some_and(|(by, _)| by != ctx.inner.device);
-                if let_in.attachment.is_none() && !by_another {
+                if !by_another && let_in.attachment.is_none_or(|id| id == registration) {
                     let_in.attachment = Some(registration);
                     ctx.tx.put(LET_IN, &key(space, member.device), &let_in)?;
                 }

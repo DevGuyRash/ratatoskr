@@ -509,7 +509,8 @@ impl<T: PlatformTransport> Bridge<T> {
                 if !self.is_good(via, pair, &offer).await? {
                     return Err(Outcome::NotAdmitted.into());
                 }
-                crate::attach::begin_admission(endpoint, client, self.kt.as_ref(), offer).await?
+                crate::attach::begin_admission(endpoint, client, self.kt.as_ref(), offer, None)
+                    .await?
             }
         };
         let welcome = match crate::attach::finish_admission(endpoint, client, admission).await {

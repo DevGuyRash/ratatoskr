@@ -601,7 +601,7 @@ async fn admit_offer(
                 return Err(Outcome::PolicyDenied.into());
             }
             held.put(ADMITTING, invitation.clone()).await?;
-            begin_admission(endpoint, client, kt, offer).await?
+            begin_admission(endpoint, client, kt, offer, Some(held.config().id)).await?
         }
     };
     let_in(endpoint, client, held, &invitation, begun).await?;
@@ -937,7 +937,7 @@ pub async fn admit(
     kt: Option<&rtk_sdk::KtSource>,
     offer: rtk_sdk::JoinOffer,
 ) -> Result<rtk_sdk::Welcome> {
-    let pending = begin_admission(endpoint, client, kt, offer).await?;
+    let pending = begin_admission(endpoint, client, kt, offer, None).await?;
     finish_admission(endpoint, client, pending).await
 }
 
@@ -947,6 +947,7 @@ pub(crate) async fn begin_admission(
     client: &rtk_sdk::BrokerClient,
     kt: Option<&rtk_sdk::KtSource>,
     offer: rtk_sdk::JoinOffer,
+    bridge: Option<RegistrationId>,
 ) -> Result<rtk_sdk::PendingAdmission> {
     let (space, candidate) = (
         offer.invitation.statement.space,
@@ -956,7 +957,10 @@ pub(crate) async fn begin_admission(
         .prepare_introductions(client, kt, space, candidate)
         .await
         .map_err(mapped)?;
-    endpoint.admit_native(offer).await.map_err(mapped)
+    endpoint
+        .admit_native_for(offer, bridge)
+        .await
+        .map_err(mapped)
 }
 
 /// The second half. It can be repeated until the broker's answer is known.
