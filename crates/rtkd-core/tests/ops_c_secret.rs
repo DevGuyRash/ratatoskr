@@ -608,7 +608,16 @@ async fn secret_get_reads_current_custodian_metadata_after_restart() {
         preview.secrets[0].use_class,
         Some(UseClass::Mediated(MraClass::Mra4))
     );
-    assert!(preview.secrets[0].outcome.is_none());
+    assert_eq!(
+        preview.secrets[0].outcome,
+        Some(Outcome::UnsupportedForRecipient)
+    );
+    assert!(
+        preview
+            .unknown
+            .iter()
+            .any(|item| item.contains("reservation"))
+    );
     daemon.stop().await;
     assert!(!state.path().join("api/rtkd.sock").exists());
 }
@@ -1023,6 +1032,37 @@ async fn a_bridge_uses_a_secret_through_a_bound_adapter_alone() {
     let outside = Outcome::SecretUseDenied {
         reason: Some(SecretUseDeniedReason::OutsideAdapter),
     };
+    // A new direct API call on this SC-3 installation refuses before disclosing
+    // the policy reason. The tool session below has its own, more specific refusal.
+    let call = SecretUseRequest {
+        space: up.solo.space,
+        request: RequestId::from_bytes([98; 16]),
+        handle: held,
+        use_name: "contained-0".into(),
+        args: serde_json::json!({"request":{"method":"GET","path":"/resource"}}),
+        deadline: mixed.policy.expiry,
+    };
+    let preview = PreflightRequest {
+        action: PreflightAction::SecretUse(call.clone()),
+        cached_only: true,
+    };
+    let Reply::Completed { result } = bridge
+        .client
+        .call::<ops::Preflight>(&preview, DEADLINE)
+        .await
+        .unwrap()
+        .reply
+    else {
+        panic!("bridge secret use preview");
+    };
+    assert_eq!(result.secrets.len(), 1);
+    assert_eq!(result.secrets[0].mode, SecretMode::Contained);
+    assert_eq!(
+        result.secrets[0].outcome,
+        Some(Outcome::UnsupportedForRecipient)
+    );
+    let used = bridge.client.call::<ops::SecretUse>(&call, DEADLINE).await;
+    assert_eq!(reported(used), Outcome::UnsupportedForRecipient);
     if cfg!(target_os = "linux") {
         for (destination, answer) in [
             ("https://example.org", &outside),

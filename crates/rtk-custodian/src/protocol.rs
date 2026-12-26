@@ -596,6 +596,12 @@ pub struct ReserveProgress {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)] // one call per frame; boxing would buy nothing
 pub enum GateCall {
+    /// Interrupt the HTTP exchange of this journaled generation (§14.3). Done means
+    /// the transport was signalled, never that the provider stopped or refunded it.
+    CancelGeneration {
+        attempt: rtk_types::AttemptId,
+        ext_key: rtk_proto::ExtKey,
+    },
     /// A sequenced use's checks without its use: every preceding check passes, then the passport
     /// waits for its spend-register winner (§7.11 `sequenced`). `Done` means a winner or an
     /// existing attempt is already held here; the use itself rechecks all of it.
@@ -748,6 +754,7 @@ impl GateCall {
                 | Self::Unposted { .. }
                 | Self::Queued { .. }
                 | Self::AdapterClasses { .. }
+                | Self::CancelGeneration { .. }
                 | Self::Conformance
                 | Self::Attempted { .. }
                 | Self::RetireExchange { .. }

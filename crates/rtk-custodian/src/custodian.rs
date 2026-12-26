@@ -87,6 +87,7 @@ pub(crate) struct Inner {
     pub adapters: Registry,
     pub gate_minted_lifetime: DurationMs,
     // Runtime-owned, bounded uses finish durable writes even when their caller disconnects.
+    pub generations: crate::model::Generations,
     pub use_tasks: Mutex<tokio::task::JoinSet<()>>,
     pub cell_uses:
         Mutex<std::collections::BTreeMap<[u8; 32], std::sync::Weak<tokio::sync::Mutex<()>>>>,
@@ -225,6 +226,7 @@ impl Custodian {
                     cells,
                     adapters: Registry::with_reviews(reviewed_adapters),
                     gate_minted_lifetime,
+                    generations: Default::default(),
                     use_tasks: Mutex::new(tokio::task::JoinSet::new()),
                     cell_uses: Mutex::new(std::collections::BTreeMap::new()),
                     in_flight: Mutex::new(std::collections::BTreeSet::new()),
@@ -280,6 +282,7 @@ impl Custodian {
             cells,
             adapters: Registry::with_reviews(reviewed_adapters),
             gate_minted_lifetime,
+            generations: Default::default(),
             use_tasks: Mutex::new(tokio::task::JoinSet::new()),
             cell_uses: Mutex::new(std::collections::BTreeMap::new()),
             in_flight: Mutex::new(std::collections::BTreeSet::new()),

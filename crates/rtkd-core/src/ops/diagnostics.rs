@@ -1936,6 +1936,7 @@ async fn preflight_other(
         .rights;
     let mut registration = None;
     let mut secrets = Vec::new();
+    let mut use_effect = None;
     let mut capability = None;
     let (op, args, kind) = match &input.action {
         PreflightAction::Link(link) => {
@@ -2205,29 +2206,14 @@ async fn preflight_other(
                 .iter()
                 .find(|clause| clause.name == secret.use_name)
                 .ok_or_else(|| Error::refused(Outcome::PolicyDenied, "secret use policy"))?;
-            // What the use signs beside its typed parameters: a document or a request by digest, and
-            // a provider call's reservation.
-            let mut parameters = match secret.args.get("parameters") {
-                None => Default::default(),
-                Some(given) => rtk_custodian::adapter::typed_parameters(
-                    serde_json::from_value(given.clone())
-                        .map_err(|_| Error::malformed("secret use parameters"))?,
-                )
-                .map_err(domain)?,
-            };
-            for (given, signed) in [
-                ("content_base64", "content_sha256"),
-                ("request", "content_sha256"),
-                ("budget", "reservation_sha256"),
-            ] {
-                if secret.args.get(given).is_some() {
-                    parameters.insert(
-                        signed.into(),
-                        rtk_secrets::policy::Parameter::Text("0".repeat(64)),
-                    );
-                }
-            }
-            clause.validate_parameters(&parameters).map_err(domain)?;
+            use_effect = Some(clause.effect);
+            #[cfg(feature = "notify")]
+            let outcome = crate::secret_use::preview(secret, context)
+                .await
+                .err()
+                .map(|error| error.outcome());
+            #[cfg(not(feature = "notify"))]
+            let outcome = Some(Outcome::CapabilityAbsent);
             secrets.push(SecretPrediction {
                 principal: me,
                 mode: if matches!(clause.form, rtk_secrets::policy::UseForm::Bound { .. }) {
@@ -2238,12 +2224,8 @@ async fn preflight_other(
                 use_class: Some(clause.class),
                 reveal_equivalent: clause.class
                     == rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4),
-                outcome: if panel.revoked || panel.burned || panel.handle.expiry() <= endpoint.now()
-                {
-                    Some(Outcome::PolicyDenied)
-                } else {
-                    None
-                },
+                outcome: outcome
+                    .or_else(|| (panel.revoked || panel.burned).then_some(Outcome::PolicyDenied)),
             });
             (
                 "secret.use".into(),
@@ -2329,6 +2311,17 @@ async fn preflight_other(
         registration.forbidding_rule = link.forbidden_reason.map(|rule| format!("{rule:?}"));
     }
     result.registration = registration;
+    if let Some(effect) = use_effect {
+        result.effect = effect;
+        result.unknown.push("Existing request results, live authority, custodian limits and budget reservations are checked at execution".into());
+        if secrets
+            .iter()
+            .any(|prediction| prediction.outcome == Some(Outcome::CeremonyRequired))
+        {
+            result.approval_required = true;
+            result.ceremony_required = true;
+        }
+    }
     result.secrets = secrets;
     crate::api::completed(operation, result)
 }

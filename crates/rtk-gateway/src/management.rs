@@ -400,7 +400,7 @@ async fn create(
     else {
         return Err(Outcome::UnsupportedForReachClass.into());
     };
-    // This gateway's custodian and its remote tools stay below the floor for secret uses (§7.11).
+    // A qualifying peer alone cannot grant a delegate authority over any handle (§7.11).
     if !input.secrets.is_empty() {
         return Err(Outcome::UnsupportedForReachClass.into());
     }

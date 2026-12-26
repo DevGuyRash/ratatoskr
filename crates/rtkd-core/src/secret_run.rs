@@ -434,7 +434,21 @@ mod implementation {
             let started = ledger.is_some();
             self.decided.store(true, Ordering::SeqCst);
             self.binding.begun.store(true, Ordering::SeqCst);
-            let answer = match self.proxy.authorize(call).await {
+            let work = self.proxy.authorize(call);
+            let answer = match ledger {
+                Some(ledger) => {
+                    provider_budget::watch(
+                        &self.binding.endpoint,
+                        ledger,
+                        permit,
+                        &self.binding.peer,
+                        work,
+                    )
+                    .await
+                }
+                None => work.await,
+            };
+            let answer = match answer {
                 Ok(answer) if rtk_env::failpoint!("secret.use.after_answer").is_ok() => answer,
                 // The custodian's reply was lost: whether it reached the provider is unknown.
                 _ => {

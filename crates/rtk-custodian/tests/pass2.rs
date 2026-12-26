@@ -3525,6 +3525,7 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
     use rtk_net::tls::{SpkiPin, SpkiPins, TlsIdentity, TrustRoots};
     let env = Env::new();
     let mut config = env.config();
+    config.conformance.constructions = vec!["remote-use-api".into()];
     config
         .reviewed_adapters
         .extend([reviewed("jwt"), reviewed("webhook-verify")]);
@@ -3610,6 +3611,10 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
     let client = from(b"the agent's");
     let (_, seen) = client.call(GateCall::Conformance, None).await.unwrap();
     assert!(seen.separate);
+    assert_eq!(
+        seen.accepted_digest(),
+        Ok(seen.statement.statement.digest().unwrap())
+    );
     let statement = &seen.statement.statement;
     assert_eq!(
         statement.earned_once_published,
@@ -3641,6 +3646,7 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
     let same = from(b"the custodian's");
     let (_, seen) = same.call(GateCall::Conformance, published).await.unwrap();
     assert!(!seen.separate);
+    assert!(seen.accepted_digest().is_err());
     for (caller, published) in [
         (&same, published),
         (&client, None),

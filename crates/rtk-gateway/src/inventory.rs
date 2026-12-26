@@ -54,6 +54,7 @@ fn destination(name: String, kind: DestinationKind, placement: Placement) -> Res
 /// Everybody who receives plaintext through this gateway in a space with these delegates.
 fn destinations<'a>(
     declaration: &Declaration,
+    class: CustodianClass,
     delegates: impl Iterator<Item = &'a DelegateRegistration>,
 ) -> Result<Vec<Destination>> {
     let own = || declaration.placement();
@@ -65,9 +66,7 @@ fn destinations<'a>(
         )?,
         destination(
             format!("custodian {}", declaration.operator),
-            DestinationKind::SecretCustodian {
-                class: CustodianClass::Sc3,
-            },
+            DestinationKind::SecretCustodian { class },
             own(),
         )?,
         destination(
@@ -116,7 +115,11 @@ impl Gateway {
             policy_generation: Generation(0),
             issued_at: self.endpoint.now(),
             refresh_interval: DurationMs::from_days(1),
-            destinations: destinations(&self.declaration, std::iter::empty())?,
+            destinations: destinations(
+                &self.declaration,
+                self.custodian.class(),
+                std::iter::empty(),
+            )?,
             persists_plaintext_to_disk: true,
             user_backup: false,
             backup_includes_custodian_keys: false,
@@ -169,7 +172,7 @@ impl Gateway {
         // The unnamed ones are said to be unknown: silence would read as nobody (§7.5).
         let unnamed = here().any(|delegate| delegate.services.is_empty());
         Ok(Told {
-            destinations: destinations(&self.declaration, here())?,
+            destinations: destinations(&self.declaration, self.custodian.class(), here())?,
             unknown: unnamed
                 .then(|| rtk_sdk::GATEWAY_UNNAMED_SERVICES.to_owned())
                 .into_iter()
@@ -330,7 +333,7 @@ mod tests {
             infrastructure: "Acme account".parse().unwrap(),
             at: Timestamp::UNIX_EPOCH,
         };
-        let shown = destinations(&declaration, std::iter::empty()).unwrap();
+        let shown = destinations(&declaration, CustodianClass::Sc3, std::iter::empty()).unwrap();
         assert!(
             shown
                 .iter()

@@ -175,6 +175,19 @@ impl Endpoint {
         .await
     }
 
+    /// Read back the current entry of this device's principal after certification (§25 F2).
+    pub async fn custodian_in_log(&self, client: &crate::BrokerClient) -> Result<bool> {
+        use rtk_broker::wire::{KtCurrent, KtRead};
+        let principal = self.identity().await?.certificate.statement.principal;
+        let current: KtCurrent = client
+            .request(&KtRead { principal }, std::time::Duration::from_secs(20))
+            .await?;
+        match current.entry {
+            Some(entry) => self.custodian_published(entry).await,
+            None => Ok(false),
+        }
+    }
+
     /// Whether `entry`, the principal's current KT entry, publishes the custodian this device
     /// certified last, its class and its conformance digest.
     pub async fn custodian_published(&self, entry: KtEntry) -> Result<bool> {

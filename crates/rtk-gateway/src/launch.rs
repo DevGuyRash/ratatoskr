@@ -47,6 +47,9 @@ pub struct LinkFile {
 pub struct GatewayConfig {
     /// Private directory of everything the gateway keeps for itself.
     pub state: PathBuf,
+    /// Omit for the bundled SC-3 process. Class comes only from signed evidence and KT.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custodian: Option<rtk_sdk::services::custodian::RemoteConfig>,
     pub listen: SocketAddr,
     /// The public `https` origin that delegates use.
     pub origin: String,
@@ -279,17 +282,28 @@ async fn run_owned(
         .local_addr()
         .map_err(|_| Error::from(Outcome::Failed))?;
     let operator = control::bind(&config.state).await?;
-    let executable = std::env::current_exe().map_err(|_| Error::from(Outcome::Failed))?;
-    let mut custodian = CustodianProcess::spawn(
-        &executable,
-        &config.state.join("custodian"),
-        identity.principal,
-    )
-    .await?;
+    let (mut child, custodian) = if let Some(remote) = config.custodian.clone() {
+        let peer = pool
+            .submit(move || crate::CustodianClient::remote(&remote))?
+            .await??;
+        peer.refresh(&endpoint, &client).await?;
+        (None, peer)
+    } else {
+        let executable = std::env::current_exe().map_err(|_| Error::from(Outcome::Failed))?;
+        let child = CustodianProcess::spawn(
+            &executable,
+            &config.state.join("custodian"),
+            identity.principal,
+        )
+        .await?;
+        let peer = child.client();
+        (Some(child), peer)
+    };
     let served = serve(
         &config,
         Service {
             installation: &installation,
+            custodian,
             client: client.clone(),
             auth,
             declaration,
@@ -301,11 +315,13 @@ async fn run_owned(
             #[cfg(feature = "acme")]
             renewal,
         },
-        &mut custodian,
+        child.as_mut(),
         parent.as_deref_mut(),
     )
     .await;
-    custodian.shutdown().await;
+    if let Some(child) = child {
+        child.shutdown().await;
+    }
     if let Ok(client) = Arc::try_unwrap(client) {
         client.close().await;
     }
@@ -326,6 +342,7 @@ async fn run_owned(
 /// What a started gateway owns besides its custodian.
 struct Service<'a> {
     installation: &'a Installation,
+    custodian: crate::CustodianClient,
     client: Arc<BrokerClient>,
     auth: AuthStore,
     declaration: crate::Declaration,
@@ -341,7 +358,7 @@ struct Service<'a> {
 async fn serve(
     config: &GatewayConfig,
     service: Service<'_>,
-    custodian: &mut CustodianProcess,
+    child: Option<&mut CustodianProcess>,
     mut parent: Option<&mut crate::management::Parent>,
 ) -> Result<()> {
     let gateway = Arc::new(
@@ -352,7 +369,7 @@ async fn serve(
             service.declaration,
             config.origin.clone(),
             service.installation.clock.clone(),
-            custodian.client(),
+            service.custodian,
             service.installation.pool.clone(),
             service.observer,
         )
@@ -418,6 +435,8 @@ async fn serve(
                     "reach": "R1",
                     "evidence": "unproven in this build",
                     "enforcement": "X0",
+                    "custodian": gateway.custodian.class(),
+                    "operator_holds_secret_values": true,
                     "wake": "none",
                 })
             );
@@ -436,7 +455,12 @@ async fn serve(
                 .unwrap_or(Ok(Ok(())))
                 .unwrap_or_else(|_| Err(Error::from(Outcome::Failed))),
             _ = stop_requested() => Ok(()),
-            _ = custodian.child.wait() => Err(Error::new(
+            _ = async {
+                match child {
+                    Some(child) => child.child.wait().await,
+                    None => std::future::pending().await,
+                }
+            } => Err(Error::new(
                 Outcome::TargetUnavailable,
                 "required custodian exited",
             )),
@@ -532,6 +556,7 @@ async fn upkeep(gateway: Arc<Gateway>, handoffs: PathBuf, stop: CancellationToke
                     );
                 }
                 note("key transparency was not refreshed", observed);
+                note("gateway custody was not refreshed", gateway.custodian.refresh(&gateway.endpoint, &gateway.broker).await);
                 note(
                     "the organization's root was not read",
                     session::root(&gateway.endpoint, &gateway.broker).await,

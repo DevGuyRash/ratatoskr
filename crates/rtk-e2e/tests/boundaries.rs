@@ -3032,6 +3032,62 @@ async fn provider_reservation(backend: common::Backend) {
     provider.fixture.stop().await;
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_a_running_generation_closes_the_provider_socket_sqlite() {
+    cancel_generation(common::Backend::Sqlite).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_a_running_generation_closes_the_provider_socket_postgres() {
+    cancel_generation(common::Backend::Postgres).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn cancel_generation(backend: common::Backend) {
+    let mut provider = Provider::start(backend).await;
+    provider.fixture.api.hold_completion();
+    let run = provider.start_run().await;
+    provider.accepted().await;
+    let daemon = &provider.fixture.daemon;
+    let view = completed(
+        daemon
+            .call::<ops::BudgetGet>(&BudgetGetRequest {
+                ledger: Rce::new(&provider.ledger).unwrap(),
+            })
+            .await,
+    )
+    .decode()
+    .unwrap();
+    // Four bytes per token are not assumed: reserve the whole byte cap plus output.
+    let maximum = 262_144 + 64 * 10;
+    assert_eq!(view.reserved, maximum);
+    assert_eq!(view.reservations.len(), 1);
+    let request = rtk_types::RequestId::from_bytes(*view.reservations[0].id.as_bytes());
+    let command = rtk_delivery::BudgetCommand::Cancel {
+        ledger: provider.ledger,
+        request,
+    };
+    completed(
+        daemon
+            .call::<ops::BudgetApply>(&BudgetRequest {
+                command: Rce::new(&command).unwrap(),
+            })
+            .await,
+    );
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        provider.fixture.api.completion_disconnected(),
+    )
+    .await
+    .expect("provider observed cancellation before its response or network timeout");
+    assert_eq!(provider.amounts().await, Some((0, maximum, maximum)));
+    assert_eq!(provider.fixture.api.completions(), [64]);
+    drop(run);
+    provider.fixture.stop().await;
+}
+
 /// The daemon's custodian child: the one whose command line names the custodian role.
 #[cfg(target_os = "linux")]
 fn custodian_child(daemon: u32) -> nix::unistd::Pid {

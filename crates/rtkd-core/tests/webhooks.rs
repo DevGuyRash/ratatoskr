@@ -1241,6 +1241,47 @@ async fn local_use() {
             data_encoding::BASE64.encode(&rtk_crypto::hmac_sha256(&raw, &signed))
         )
     };
+    // The bound operation is MRA-4 too. Its form permits a use and its own
+    // policy specifies E1. Preview must not perform the verification.
+    let preview = rtk_api::dto::PreflightRequest {
+        action: rtk_api::dto::PreflightAction::SecretUse(rtk_api::dto::SecretUseRequest {
+            space: r.base.space,
+            request: rtk_types::RequestId::from_bytes([1; 16]),
+            handle,
+            use_name: "bound:webhook-verify:verify".into(),
+            args: serde_json::json!({
+                "parameters": {"msg_id":"event-1","timestamp":now,"signature":signature("event-1")},
+                "content_base64": data_encoding::BASE64.encode(body),
+            }),
+            deadline: fresh(),
+        }),
+        cached_only: true,
+    };
+    let answer = rtkd_core::ops::dispatch(
+        rtk_api::OperationId::Preflight,
+        rtk_api::Request::Preflight(preview),
+        context.clone(),
+    )
+    .await
+    .unwrap();
+    let response =
+        serde_json::from_value::<rtk_api::dto::Response<rtk_api::dto::PreflightResult>>(answer)
+            .unwrap();
+    let Reply::Completed { result } = response.reply else {
+        panic!("bound use preview")
+    };
+    assert_eq!(result.effect, EffectClass::E1);
+    assert_eq!(result.secrets.len(), 1);
+    assert_eq!(result.secrets[0].outcome, None);
+    assert!(result.secrets[0].reveal_equivalent);
+    assert!(
+        custody
+            .custodian
+            .ledger(handle, 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     for (id, valid) in [("event-1", true), ("event-2", false)] {
         let answer = call(
             1,
@@ -3755,7 +3796,7 @@ async fn provider_call() {
             )
             .await
     };
-    let handle = made(2).await;
+    let handle = made(3).await;
     let ledger = BudgetId([7; 16]);
     let endpoint = &r.base.alice.endpoint;
     for command in [
@@ -3839,7 +3880,13 @@ async fn provider_call() {
     assert!(matches!(outcome(lost), Outcome::OutcomeUnknown { .. }));
     let held = (0, usage + maximum, maximum);
     assert_eq!(amounts().await, held);
-    api.release_completion();
+    // Consume the first disconnect, leaving the provider in hold mode for the next call.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        api.completion_disconnected(),
+    )
+    .await
+    .expect("timed-out connection closed");
     assert!(matches!(
         outcome(call(3, true).await),
         Outcome::OutcomeUnknown { .. }
@@ -3847,13 +3894,41 @@ async fn provider_call() {
     assert_eq!(api.completions(), [64, 64]);
     assert_eq!(amounts().await, held);
 
-    // The third use within the hour is refused by the custodian, before anything is sent.
-    let refused = outcome(call(4, true).await);
+    // A sequenced request cancellation must close the remote custodian's
+    // provider connection while the provider is still holding its response.
+    let (cancelled, ()) = tokio::join!(call(4, true), async {
+        api.completion_accepted().await;
+        let id = endpoint
+            .safety_control(
+                space,
+                rtk_delivery::SafetyCommand::Cancel {
+                    request: rtk_types::RequestId::from_bytes([4; 16]),
+                    cleanup: vec![],
+                    reason: "stop generation".into(),
+                },
+            )
+            .await
+            .unwrap();
+        r.base.a.wait_accepted(id, PATIENCE).await.unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            api.completion_disconnected(),
+        )
+        .await
+        .expect("provider observed cancellation");
+    });
+    assert!(matches!(outcome(cancelled), Outcome::OutcomeUnknown { .. }));
+    let held = (0, usage + 2 * maximum, 2 * maximum);
+    assert_eq!(amounts().await, held);
+    api.release_completion();
+
+    // The fourth use within the hour is refused by the custodian, before anything is sent.
+    let refused = outcome(call(5, true).await);
     assert!(
         !matches!(refused, Outcome::OutcomeUnknown { .. }),
         "{refused:?}"
     );
-    assert_eq!(api.completions(), [64, 64]);
+    assert_eq!(api.completions(), [64, 64, 64]);
     assert_eq!(amounts().await, held, "its reservation is released");
 
     assert!(!holds(&context.state_dir, key.as_bytes()));
