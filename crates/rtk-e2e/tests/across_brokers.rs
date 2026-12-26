@@ -1,7 +1,10 @@
-//! Two organizations, each with its own broker and a shipped `rtkd`, and the two brokers peering
+//! Two or three organizations, each with its own broker and a shipped `rtkd`, and the brokers peering
 //! (PRD §18.1). Their people share spaces once each organization's administrator installed a signed
 //! list that names the other. Without it they are refused, in words, and nobody is left waiting.
 #![cfg(target_os = "linux")]
+#[allow(dead_code)]
+#[path = "support/authority.rs"]
+mod authority;
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
 #[path = "support/provisioned.rs"]
@@ -264,9 +267,6 @@ impl Site {
             |name: &str, bytes: &[u8]| std::fs::write(self.state.join(name), bytes).unwrap();
         write("peer-cert.pem", cert.cert_pem.as_bytes());
         write("peer-ca.pem", ca.root_pem().as_bytes());
-        write("peer-org.rce", &rtk_codec::to_vec(&other.anchor).unwrap());
-        let logs = common::peer_kt([other.anchor.org]);
-        write("peer-kt.rce", &rtk_codec::to_vec(&logs).unwrap());
         // Its log took the operator's first entries when it started, and its people have written
         // newer ones of themselves since. A broker does not start over such a difference.
         let config: String = std::fs::read_to_string(&self.config)
@@ -280,22 +280,43 @@ impl Site {
                 &format!("listen = \"{}\"", self.address),
                 1,
             )
-            .replacen(
-                "anchors = [\"org.rce\"]",
-                "anchors = [\"org.rce\", \"peer-org.rce\"]",
-                1,
-            )
             // As the shipped server has it: nobody but the operator watches this log.
             .replacen("[state]\n", "[state]\nmember_operated_log = true\n", 1);
         assert!(replaced.contains("member_operated_log"));
         assert_ne!(config, replaced);
         let peering = format!(
             "\n[federation]\nlisten = \"127.0.0.1:{}\"\n\
-             tls_cert = \"peer-cert.pem\"\ntls_key = \"peer-key.pem\"\n\
-             [[federation.peers]]\nkey = \"{}\"\nname = \"{}\"\n\
-             address = \"127.0.0.1:{}\"\nca = \"peer-ca.pem\"\n\
-             orgs = [\"{}\"]\nhandle_domains = []\nkt = \"peer-kt.rce\"\n",
+             tls_cert = \"peer-cert.pem\"\ntls_key = \"peer-key.pem\"\n",
             self.peer_port,
+        );
+        std::fs::write(&self.config, replaced + &peering).unwrap();
+        self.add_peer(other);
+    }
+
+    fn add_peer(&self, other: &Site) {
+        let anchor = format!("{}.org.rce", other.name);
+        let logs = format!("{}.kt.rce", other.name);
+        std::fs::write(
+            self.state.join(&anchor),
+            rtk_codec::to_vec(&other.anchor).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            self.state.join(&logs),
+            rtk_codec::to_vec(&common::peer_kt([other.anchor.org])).unwrap(),
+        )
+        .unwrap();
+        let config = std::fs::read_to_string(&self.config).unwrap();
+        let replaced = config.replacen(
+            "anchors = [\"org.rce\"",
+            &format!("anchors = [\"org.rce\", \"{anchor}\""),
+            1,
+        );
+        assert_ne!(config, replaced);
+        let peering = format!(
+            "[[federation.peers]]\nkey = \"{}\"\nname = \"{}\"\n\
+             address = \"127.0.0.1:{}\"\nca = \"peer-ca.pem\"\n\
+             orgs = [\"{}\"]\nhandle_domains = []\nkt = \"{logs}\"\n",
             data_encoding::HEXLOWER.encode(&other.key.to_bytes()),
             other.name,
             other.peer_port,
@@ -307,19 +328,143 @@ impl Site {
 
 /// Two ordinary deployments, whose operators then peer their brokers.
 async fn orgs() -> (Org, Org) {
+    let mut orgs = deployments(
+        Backend::Sqlite,
+        &[("a.peers.test", true), ("b.peers.test", false)],
+        None,
+    )
+    .await;
+    let b = orgs.pop().unwrap();
+    (orgs.pop().unwrap(), b)
+}
+
+/// One person enrolls at a separate authority service. Its broker starts with
+/// the authority's public credential and device, just as in provisioned_person.
+async fn at_authority(env: &Env, org: &mut authority::Org) -> (Daemon, Process, String) {
+    use rtk_crypto::KeyStore as _;
+    let pg = if env.backend == Backend::Postgres {
+        let pg = authority::Postgres::start(&org.directory()).await.unwrap();
+        org.configuration.postgres = Some(pg.configuration.clone());
+        org.write_configuration();
+        Some(pg)
+    } else {
+        None
+    };
+    let binary = if pg.is_some() {
+        rtk_testkit::bin_path_with_features("rtkd", "rtkd", &["postgres"])
+    } else {
+        authority::binary()
+    };
+    let service = authority::Daemon::start_with(org.state.path(), &binary).await;
+    let state = tempfile::tempdir().unwrap();
+    let broker = env.path("provisioned-broker");
+    let log = rtk_sdk::local_broker::kt_trust(&broker).unwrap();
+    let remote = RemoteBrokerProvision {
+        endpoint: format!("wss://127.0.0.1:{}/v1/ws", rtk_testkit::free_port()),
+        ca: env.ca.cert_der().to_vec(),
+        broker: rtk_sdk::local_broker::key(&broker).unwrap(),
+        anchor: rtk_broker::TrustAnchor {
+            org: org.org,
+            root: org.configuration.root,
+            authorities: vec![org.configuration.organization.statement.authority.clone()],
+            namespace: None,
+            probationary: false,
+            generation: 0,
+            signers: None,
+        },
+        addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+    };
+    std::fs::write(
+        state.path().join("kt-trust.rce"),
+        rtk_codec::to_vec(&log).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        state.path().join("remote-broker.rce"),
+        rtk_codec::to_vec(&remote).unwrap(),
+    )
+    .unwrap();
+    let mut plan = org.human_plan(2);
+    let nonce = common::random16();
+    plan.home_nonce = Some(nonce);
+    plan.principal = rtk_proto::PrincipalCredential::id_for_home(org.org, nonce);
+    let human = authority::enroll_with_plan(org, &service, state.path(), plan).await;
+    service.stop().await;
+    let keys = provisioned::keys(state.path()).await;
+    for (name, key) in ["daemon-working-controller", "daemon-recovery-controller"]
+        .into_iter()
+        .zip(&human.controllers)
+    {
+        keys.put_signing_key(name, key).unwrap();
+    }
+    drop(keys);
+    let runtime = rtkd_core::endpoint::EndpointRuntime::open(state.path())
+        .await
+        .unwrap();
+    let identity = runtime.endpoint().identity().await.unwrap();
+    assert_eq!(identity.credential.statement.home_nonce, Some(nonce));
+    assert_eq!(identity.credential.statement.principal_id, human.principal);
+    std::fs::write(
+        broker.join("kt-bootstrap-0.rce"),
+        rtk_codec::to_vec(&provisioned::entry(&identity)).unwrap(),
+    )
+    .unwrap();
+    let config = common::write_config_for(
+        env,
+        &broker,
+        &common::Stores::main(env),
+        &[&remote.anchor],
+        "",
+    );
+    let address = remote
+        .endpoint
+        .trim_start_matches("wss://")
+        .trim_end_matches("/v1/ws");
+    let template = std::fs::read_to_string(&config).unwrap();
+    let bound = template
+        .replacen("127.0.0.1:0", address, 1)
+        .replace("[state]", "[state]\nmember_operated_log = true");
+    std::fs::write(&config, bound).unwrap();
+    let (process, _, _) = Process::broker(&config, &env.path("captures"), None, false).await;
+    std::fs::write(&config, template).unwrap();
+    runtime.start_remote_broker(&remote.endpoint).await.unwrap();
+    let client = runtime.sequencer().await.unwrap();
+    client.register_endpoint_state().await.unwrap();
+    client.stop().await.unwrap();
+    drop(client);
+    runtime.stop_monitoring().await;
+    drop(runtime);
+    drop(provisioned::keys(state.path()).await);
+    (Daemon::resume(state).await, process, remote.endpoint)
+}
+
+async fn deployments(
+    backend: Backend,
+    names: &[(&'static str, bool)],
+    mut service: Option<&mut authority::Org>,
+) -> Vec<Org> {
     let mut sites = Vec::new();
     let mut started = Vec::new();
-    // Alice makes groups, for which her controller keys are elsewhere. Bob decides where he sits.
-    for (name, separated) in [("a.peers.test", true), ("b.peers.test", false)] {
-        let env = Env::new(Backend::Sqlite).await.unwrap();
-        let (daemon, broker, remote) = provisioned::provisioned_person(&env, separated).await;
+    // The optional service enrolls the first person. Each group creator has
+    // the separation declaration needed to open a team.
+    for (name, separated) in names.iter().copied() {
+        let env = Env::new(backend).await.unwrap();
+        let (daemon, broker, remote) = match service.take() {
+            Some(org) => at_authority(&env, org).await,
+            None => provisioned::provisioned_person(&env, separated).await,
+        };
         drop(broker);
         sites.push(Site::of(&env, name, &remote));
         started.push((env, daemon, remote));
     }
     let ca = PeerCa::new();
-    sites[0].peer_with(&sites[1], &ca);
-    sites[1].peer_with(&sites[0], &ca);
+    for site in &sites {
+        let mut peers = sites.iter().filter(|other| other.name != site.name);
+        site.peer_with(peers.next().unwrap(), &ca);
+        for other in peers {
+            site.add_peer(other);
+        }
+    }
     let mut orgs = Vec::new();
     for ((env, daemon, remote), site) in started.into_iter().zip(sites) {
         // Without its own org's log a daemon cannot show a stranger who is asking, and asks nobody.
@@ -339,8 +484,119 @@ async fn orgs() -> (Org, Org) {
         org.start().await;
         orgs.push(org);
     }
-    let b = orgs.pop().unwrap();
-    (orgs.pop().unwrap(), b)
+    orgs
+}
+
+async fn two_partners(backend: Backend) {
+    let mut service = authority::Org::new();
+    let mut orgs = deployments(
+        backend,
+        &[
+            ("a.peers.test", false),
+            ("b.peers.test", true),
+            ("c.peers.test", true),
+        ],
+        Some(&mut service),
+    )
+    .await;
+    let mut carol = orgs.pop().unwrap();
+    let mut bob = orgs.pop().unwrap();
+    let mut alice = orgs.pop().unwrap();
+    let (a, b, c) = (
+        alice.connection_file(),
+        bob.connection_file(),
+        carol.connection_file(),
+    );
+    // Alice holds neither her org's root nor its issuing key.
+    let partners = [&c, &b].map(|file| {
+        rtk_sdk::provision::Connection::from_toml(&std::fs::read_to_string(file).unwrap()).unwrap()
+    });
+    let list = rtk_proto::Signed::sign(
+        rtk_sdk::PartnerList {
+            org: service.org,
+            partners: partners.into(),
+        },
+        &service.root,
+    )
+    .unwrap();
+    let file = alice.env.path("partners.rce");
+    std::fs::write(&file, rtk_codec::to_vec(&list).unwrap()).unwrap();
+    drop(alice.daemon.process.take());
+    let installed = alice.installs(&file).await;
+    assert_eq!(installed["status"], "completed", "{installed}");
+    alice.start_daemon().await;
+    bob.trusts(&[&a, &c]).await;
+    carol.trusts(&[&a, &b]).await;
+    let status = alice.done(&["daemon", "status"]).await;
+    let partners = status["partners"].as_array().unwrap();
+    assert_eq!(partners.len(), 2);
+    assert_ne!(bob.org, carol.org);
+    assert_eq!(partners[0]["domain"], partners[1]["domain"]);
+    // Carol answers while Bob is unreachable. She cannot settle his home.
+    drop(bob.daemon.process.take());
+    drop(bob.broker.take());
+    let waiting = alice.reply(&["dm", &bob.principal]).await;
+    assert_eq!(waiting["outcome"], "ceremony-required", "{waiting}");
+    assert!(
+        waiting["reason"]
+            .as_str()
+            .unwrap()
+            .contains("not known yet"),
+        "{waiting}"
+    );
+    assert_eq!(carol.done(&["airlock", "list"]).await["held"], json!([]));
+    bob.start().await;
+    // No second dm command. Maintenance retries the original request.
+    let direct = bob.accepts(&alice, None).await;
+    bob.is_in(&direct).await;
+    alice.is_in(&direct).await;
+    bob.says(&direct, "the original introduction reached me")
+        .await;
+    alice.hears("the original introduction reached me").await;
+
+    // The spaces, operator labels and display names match. Read both
+    // invitations before accepting either, and decide in reverse order.
+    let east = open_space(&bob).await.to_string();
+    let west = open_space(&carol).await.to_string();
+    let invitations = [
+        (&bob, &east, "from the east"),
+        (&carol, &west, "from the west"),
+    ];
+    for (other, group, _) in invitations {
+        assert!(partners.iter().any(|p| p["org"] == other.org.as_str()));
+        other.done(&["invite", group, &alice.principal]).await;
+    }
+    let held = eventually("both invitations are visible", || async {
+        let airlock = alice.done(&["airlock", "list"]).await;
+        let held = airlock["held"].as_array().unwrap();
+        (held.len() == 2).then(|| held.clone())
+    })
+    .await;
+    assert_eq!(held[0]["name"], "team");
+    assert_eq!(held[1]["name"], "team");
+    assert_ne!(held[0]["who"], held[1]["who"]);
+    for (other, group, message) in invitations.into_iter().rev() {
+        let item = held
+            .iter()
+            .find(|item| item["space"] == group.as_str())
+            .unwrap();
+        assert_eq!(item["org"], other.org.as_str());
+        assert_eq!(item["sender"], other.principal.as_str());
+        alice.accepts(other, Some(group)).await;
+        alice.is_in(group).await;
+        other.says(group, message).await;
+        alice.hears(message).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_partners_sqlite() {
+    two_partners(Backend::Sqlite).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_partners_postgres() {
+    two_partners(Backend::Postgres).await;
 }
 
 /// [`orgs`], where each trusts the other.

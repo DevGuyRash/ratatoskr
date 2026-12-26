@@ -25,7 +25,7 @@ const ORG_KEYS: [&str; 3] = [
 ];
 
 /// The key store of the daemon in `state`, once whoever held it has let go of it.
-async fn keys(state: &Path) -> FileKeyStore {
+pub(crate) async fn keys(state: &Path) -> FileKeyStore {
     let directory = state.join("endpoint");
     rtk_ipc::ensure_secure_socket_dir(&directory).unwrap();
     let machine = rtk_crypto::MachineId::detect().unwrap();
@@ -82,7 +82,7 @@ fn declared(
     Signed::sign(posture, root).unwrap()
 }
 
-fn entry(identity: &rtk_sdk::Identity) -> KtEntry {
+pub(crate) fn entry(identity: &rtk_sdk::Identity) -> KtEntry {
     let credential = &identity.credential.statement;
     KtEntry {
         principal: credential.principal_id,

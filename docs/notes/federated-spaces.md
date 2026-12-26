@@ -29,6 +29,8 @@ Not chosen: each person comparing a partner's fingerprint, which would make ever
 
 **When evidence is missing.** The home is unknown (`policy-input-stale`). The device keeps the facts and journal position it already has. Pending introductions, reservations and journal reads are retried. A nonce that gives a different ID is a forgery (`signature-invalid`). That answer cannot change the home or prevent a valid answer from a different log being checked.
 
+**At the broker.** A foreign session or revocation needs a credential whose ID matches the named organization. The peer must be pinned for that organization. The home broker checks a device against its current KT entry and signs the public nonce with its admission. The sequencer verifies the binding before admitting the device. A later journal read must name the home proved by the admission receipt. A missing proof can be supplied on retry. A mismatched record cannot advance the journal or change the roster. When more than one peer is configured for the same organization, a question that requires a single home waits for an unambiguous route.
+
 **A domain belongs to one org.** A list that names the own org's domain for a partner, or one domain twice, counts for nothing.
 
 **Roles** (§18.6). A role that somebody of another org issues carries only rights that person holds in the space (`require_delegated` in `rtk-sdk/src/governance.rs`).
