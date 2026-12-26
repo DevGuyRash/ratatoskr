@@ -3717,11 +3717,12 @@ async fn reissue(interrupted: bool) {
         let daemon = daemon.restart().await;
         let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
         daemon.clock.advance(DurationMs::from_hours(73));
+        daemon.read_feeds().await;
         (daemon, a)
     } else {
         (daemon, a)
     };
-    let reissued = completes::<ops::Enroll>(&a, &request).await;
+    let reissued = api::completed(a.call::<ops::Enroll>(&request).await);
     let proposal = reissued.proposal.unwrap();
     let grant = reissued.ticket.unwrap().decode().unwrap();
     let principal = grant.ticket.principal.unwrap();
