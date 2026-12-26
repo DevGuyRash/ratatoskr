@@ -1042,21 +1042,37 @@ async fn unnamed_operator() {
     let attachment = rtk_codec::from_slice(&ask.request.args).unwrap();
     let (shown, _) = base.decide(&base.bob, &attachment).await;
     assert!(shown.contains("host"), "{shown}");
-    // Satisfy the independent witness bound before checking the approval decision.
-    let head = base.world.pki.kt_current(base.alice.principal).checkpoint;
-    base.alice
-        .endpoint
-        .apply_kt_checkpoint(head, Vec::new())
-        .await
-        .unwrap();
-    // Whether an operator is named or not, the preflight says only that people have to decide.
+    // The attachment needs a decision even when no operator is named.
     let foretold = PreflightRequest {
         action: PreflightAction::Bridge(request.clone()),
         cached_only: false,
     };
     let foretold = completed(daemon.call::<ops::Preflight>(&foretold).await);
-    let hindered = foretold.unavailable.into_iter().map(|what| what.outcome);
-    assert_eq!(hindered.collect::<Vec<_>>(), [Outcome::CeremonyRequired]);
+    // Three host-confidentiality capabilities and the admission capability
+    // depend on the unavailable witness bound, independently of the ceremony.
+    let mut witnesses = Vec::new();
+    let mut decisions = Vec::new();
+    for item in &foretold.unavailable {
+        match &item.outcome {
+            Outcome::BoundViolated {
+                parameter: rtk_types::Param::KtWitnessK,
+            } => {
+                witnesses.push(item.capability.as_str());
+            }
+            other => decisions.push(other.clone()),
+        }
+    }
+    witnesses.sort_unstable();
+    assert_eq!(
+        witnesses,
+        [
+            "core.admission-validation",
+            "core.admission-validation",
+            "core.security-bounds",
+            "core.signature-binding",
+        ]
+    );
+    assert_eq!(decisions, [Outcome::CeremonyRequired]);
     let view = sdk_until(&base, || async {
         match daemon.call::<ops::BridgeAttach>(&request).await.reply {
             Reply::Completed { result } => Some(result),

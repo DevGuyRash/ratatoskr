@@ -2529,7 +2529,7 @@ impl Endpoint {
     pub async fn outbox_status(&self, id: OutboxId) -> Result<OutboxStatus> {
         self.run(move |ctx| {
             let entry = load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            if unresolved_removal(ctx, &entry)? {
+            if known_removal(ctx, &entry) {
                 return Ok(OutboxStatus::Failed(Outcome::OutcomeUnknown {
                     reason: None,
                 }));
@@ -2585,7 +2585,7 @@ impl Endpoint {
     pub async fn sent_ref(&self, id: OutboxId) -> Result<MessageRef> {
         self.run(move |ctx| {
             let entry = load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            if unresolved_removal(ctx, &entry)? {
+            if known_removal(ctx, &entry) {
                 return Err(Outcome::OutcomeUnknown { reason: None }.into());
             }
             match entry.state {
@@ -2635,6 +2635,12 @@ pub(crate) fn burn_derived_draft(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
         ctx.tx.put("derived-burn-pending", &id.0, &())?;
     }
     Ok(())
+}
+
+/// Status queries can still report the outbox's own evidence when the
+/// space is unreadable. Redrive requires the strict check below.
+fn known_removal(ctx: &Ctx<'_>, entry: &OutboxEntry) -> bool {
+    unresolved_removal(ctx, entry).unwrap_or(false)
 }
 
 fn unresolved_removal(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {

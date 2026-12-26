@@ -4051,6 +4051,20 @@ async fn an_effect_of_a_custodian_fenced_during_the_call_is_unknown() {
     assert!(answer.in_doubt());
 }
 
+/// Starts a use that pauses at a failpoint. The pause blocks its thread, and the custodian runs a
+/// use as a task of the runtime it is called on, so this use gets a runtime of its own: on a worker
+/// of the test's it could hold up whatever that worker was to run next, for as long as it pauses.
+fn paused_use(custodian: &Custodian, call: UseCall) -> tokio::task::JoinHandle<UseAnswer> {
+    let custodian = custodian.clone();
+    tokio::task::spawn_blocking(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(custodian.use_secret(call))
+    })
+}
+
 /// §10.2, CI-4′: while a charged use holds its cell's release open, nothing else enters the cell.
 /// An order in the same cell reaches the destination and its answer cannot be delivered: it is
 /// `outcome-unknown`, never a refusal that says that nothing happened.
@@ -4118,15 +4132,12 @@ async fn an_effect_whose_answer_a_busy_cell_cannot_take_is_unknown() {
         env.now(),
     );
     let free = custodian.explain(p.handle).await.unwrap().remaining_bits;
-    // The release stays open for far longer than an answer waits to enter the cell.
+    // The release stays open until the answer to the order is there. The time is a hang guard only.
     rtk_env::failpoints::set(
         "custodian.release.after_reserve",
-        rtk_env::failpoints::Action::Sleep(20_000),
+        rtk_env::failpoints::Action::Sleep(120_000),
     );
-    let running = tokio::spawn({
-        let custodian = custodian.clone();
-        async move { custodian.use_secret(charged).await }
-    });
+    let running = paused_use(&custodian, charged);
     // Bounded waits are hang guards only.
     tokio::time::timeout(Duration::from_secs(120), async {
         // An open release holds its charge in reserve; it is spent only when the release closes.
@@ -4147,6 +4158,7 @@ async fn an_effect_whose_answer_a_busy_cell_cannot_take_is_unknown() {
             env.now(),
         ))
         .await;
+    rtk_env::failpoints::remove("custodian.release.after_reserve");
     assert!(
         fake.seen().iter().any(|seen| seen.path == "/v1/orders"),
         "the destination took the order"
@@ -4242,9 +4254,7 @@ async fn destroying_a_cell_after_commit_does_not_block_reopen() {
         "custodian.release.after_commit",
         rtk_env::failpoints::Action::Sleep(3000),
     );
-    let service = custodian.clone();
-    let call = make();
-    let running = tokio::spawn(async move { service.use_secret(call).await });
+    let running = paused_use(&custodian, make());
     tokio::time::timeout(Duration::from_secs(120), entered.notified())
         .await
         .expect("charged use reaches the destination");

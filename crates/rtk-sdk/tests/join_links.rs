@@ -918,7 +918,8 @@ async fn an_enrollment_whose_use_was_taken_is_finished_whatever_happens() {
         (413, "expired"),
         (414, "removed"),
     ] {
-        let clock = rtk_env::ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
+        // Epoch changes can put an earlier control into send backoff during enrollment.
+        let clock = common::OffClock::default();
         let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
         let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
         let world = connect_world(pki, alice).await;
@@ -957,7 +958,7 @@ async fn an_enrollment_whose_use_was_taken_is_finished_whatever_happens() {
                 restate(&world, space, &bob, &["read", "send"]).await;
                 bob_client.enforce_links().await.unwrap();
             }
-            "expired" => drop(clock.advance(DurationMs::from_days(8))),
+            "expired" => clock.advance(DurationMs::from_days(8)),
             _ => {
                 let alice = &world.alice.endpoint;
                 let removed = alice.remove_device(space, bob.device).await.unwrap();

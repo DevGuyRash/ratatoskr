@@ -257,7 +257,7 @@ async fn binary_opens_a_members_locator_against_the_real_daemon() {
             let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!(output.status.code(), Some(0), "{value}");
             assert_eq!(value["operation"], "locator.resolve");
-            assert_eq!(value["schema"], "cli.json.locator.resolve/5");
+            assert_eq!(value["schema"], "cli.json.locator.resolve/6");
             let result = &value["reply"]["result"];
             match kind {
                 LocatorKind::Message => {
@@ -306,7 +306,7 @@ async fn bridged_dm_uses_the_source_lock_without_a_separate_target() {
         .await
         .unwrap();
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(value["schema"], "cli.json.dm/8");
+    assert_eq!(value["schema"], "cli.json.dm/9");
     assert_eq!(value["reply"]["outcome"], "not-admitted");
     daemon.stop();
 }
@@ -732,6 +732,7 @@ async fn daemon_and_child_broker_decisions_replay_without_sealed_register_data()
             .filter(|r| r.machine == machine)
             .collect();
         let expected = vec![machine; count];
+        assert_eq!(observed.len(), count, "{path} records for {machine}");
         check_runtime_trace(&observed, &expected).unwrap();
         observed.last_mut().unwrap().decision.clear();
         assert!(matches!(

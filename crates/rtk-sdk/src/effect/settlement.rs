@@ -505,56 +505,75 @@ impl EffectRunner {
         space: SpaceId,
         request: RequestId,
     ) -> Result<()> {
+        let _guard = self.lock(space, request).await;
         let held = self.request_record(space, request).await?;
         if self.endpoint.broker_regressed() || held.result.is_some() || held.history_only {
             return Ok(());
         }
-        let generation = match held.claim {
-            Some(claim) if claim.expires() > self.endpoint.now() => {
-                if claim.device != self.endpoint.device() {
-                    return Err(Outcome::Fenced.into());
-                }
-                claim.generation
-            }
-            Some(claim) if claim.device == self.endpoint.device() => {
-                let next = claim.generation.next().ok_or(Outcome::Fenced)?;
-                self.claim(client, space, request, next).await?;
-                next
-            }
-            _ => {
-                // A previous replacement can itself disappear. Refresh the
-                // journal before competing for the next lease with a saved answer.
-                if !client.evidence_is_whole(space, request).await {
-                    return Ok(());
-                }
-                let Some(attempt) = self.latest_attempt(space, request).await? else {
-                    return Ok(());
-                };
-                let Some(next) = self
-                    .endpoint
-                    .run(move |ctx| takeover_generation(ctx, space, request, attempt))
-                    .await?
-                else {
-                    return Ok(());
-                };
-                self.claim(client, space, request, next).await?;
-                next
-            }
-        };
-        let _guard = self.lock(space, request).await;
-        let mut log = self.log(space, request).await?;
-        if log.claim_generation < generation {
-            self.remember_claim(space, request, held.header.statement.thread, generation)
-                .await?;
-            log = self.log(space, request).await?;
+        let live = held
+            .claim
+            .filter(|claim| claim.expires() > self.endpoint.now());
+        if live.is_some_and(|claim| claim.device != self.endpoint.device()) {
+            return Err(Outcome::Fenced.into());
         }
+        let Some(mut log) = self
+            .endpoint
+            .run(move |ctx| {
+                let Some(log) = read_log(ctx, &log_key(space, request))? else {
+                    return Ok(None);
+                };
+                Ok(
+                    (log.record_acked && log.extension.is_some() && can_queue_result(ctx, &log)?)
+                        .then_some(log),
+                )
+            })
+            .await?
+        else {
+            return Ok(());
+        };
         let Some(record) = &log.record else {
             return Ok(());
         };
-        if !log.record_acked
-            || log.evidence_gap
-            || self.latest_attempt(space, request).await? != Some(record.statement.attempt_id)
-        {
+        let attempt = record.statement.attempt_id;
+        let previous = held.claim;
+        let returning = log.evidence_gap
+            || previous.is_none_or(|claim| {
+                claim.device != self.endpoint.device() || claim.generation != log.claim_generation
+            });
+        // A former holder cannot prove ownership under the lost lease. Before
+        // competing, prove only the saved answer against the latest attempt.
+        if returning && !client.evidence_is_whole(space, request).await {
+            return Ok(());
+        }
+        let generation = if let Some(claim) = live {
+            claim.generation
+        } else {
+            if self.latest_attempt(space, request).await? != Some(attempt) {
+                return Ok(());
+            }
+            let Some(next) = self
+                .endpoint
+                .run({
+                    let log = log.clone();
+                    move |ctx| next_result_claim(ctx, &log, previous, returning)
+                })
+                .await?
+            else {
+                return Ok(());
+            };
+            // This lease is for delivery only. Do not rewrite the execution
+            // generation or clear its evidence gap, even after acceptance.
+            let id = self
+                .endpoint
+                .claim(space, log.thread, request, next)
+                .await?;
+            client.wait_accepted(id, WAIT).await?;
+            if returning && !client.evidence_is_whole(space, request).await {
+                return Ok(());
+            }
+            next
+        };
+        if self.latest_attempt(space, request).await? != Some(attempt) {
             return Ok(());
         }
         let Some(status) = self
@@ -562,7 +581,19 @@ impl EffectRunner {
             .run({
                 let log = log.clone();
                 move |ctx| {
-                    if !result_released(ctx, &log, Some(log.claim_generation))? {
+                    let held = crate::request::require(ctx.tx, space, request)?;
+                    if !held.claim.is_some_and(|claim| {
+                        claim.device == ctx.inner.device
+                            && claim.generation == generation
+                            && claim.expires() > ctx.now
+                    }) {
+                        return Err(Outcome::Fenced.into());
+                    }
+                    if !result_released(ctx, &log, Some(generation))?
+                        || (returning
+                            && (!crate::evidence::covers(ctx, space, request, generation)?
+                                || !confirmed_answer(ctx, &log)?))
+                    {
                         return Ok(None);
                     }
                     extension_status(ctx, &log)
@@ -573,10 +604,11 @@ impl EffectRunner {
             return Ok(());
         };
         log.result = None;
-        if let Some(outcome) = log
-            .outcome
-            .clone()
-            .filter(|o| o.statement.status != OutcomeStatus::Unknown)
+        if !returning
+            && let Some(outcome) = log
+                .outcome
+                .clone()
+                .filter(|o| o.statement.status != OutcomeStatus::Unknown)
         {
             self.ensure_outcome(client, &mut log, &outcome).await?;
         }
@@ -584,12 +616,13 @@ impl EffectRunner {
             .response
             .as_ref()
             .map_or_else(Vec::new, |response| response.body.clone());
-        self.queue_completion(log, status, body).await?;
+        self.queue_completion(generation, log, status, body).await?;
         Ok(())
     }
 
     pub(super) async fn queue_completion(
         &self,
+        generation: Generation,
         mut log: AttemptLog,
         status: ResultStatus,
         body: Vec<u8>,
@@ -611,7 +644,7 @@ impl EffectRunner {
                         output: body,
                         possible_duplicates: log.duplicates,
                     },
-                    Some(log.claim_generation),
+                    Some(generation),
                     None,
                 )?;
                 log.result = Some(id);
@@ -620,39 +653,6 @@ impl EffectRunner {
             })
             .await
     }
-}
-
-fn takeover_generation(
-    ctx: &Ctx<'_>,
-    space: SpaceId,
-    request: RequestId,
-    attempt: AttemptId,
-) -> Result<Option<Generation>> {
-    let Some(log) = read_log(ctx, &log_key(space, request))? else {
-        return Ok(None);
-    };
-    let held = crate::request::require(ctx.tx, space, request)?;
-    if held.claim.is_some_and(|claim| claim.expires() > ctx.now)
-        || !holds_reconcile(ctx, space)?
-        || log.record.as_ref().map(|r| r.statement.attempt_id) != Some(attempt)
-        || !pending_result(ctx, &log)?
-        || missing_attempt(ctx, space, request, log.effect)?
-    {
-        return Ok(None);
-    }
-    let saved = log.extension.as_ref().and_then(|c| c.shown).or_else(|| {
-        log.outcome
-            .as_ref()
-            .and_then(|o| crate::evidence::outcome_decision(o.statement.status))
-    });
-    if saved.is_none() || saved != recovered_decision(ctx, space, request, attempt)? {
-        return Ok(None);
-    }
-    Ok(Some(
-        held.last_generation(ctx.tx)?
-            .next()
-            .ok_or(Outcome::Fenced)?,
-    ))
 }
 
 pub(super) fn can_queue_result(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<bool> {
@@ -689,14 +689,79 @@ fn result_released(ctx: &Ctx<'_>, log: &AttemptLog, sending: Option<Generation>)
     }
 }
 
+/// Recheck the claim after reading the journal. A renewal or another
+/// takeover invalidates the snapshot used to decide whether to compete.
+fn next_result_claim(
+    ctx: &Ctx<'_>,
+    log: &AttemptLog,
+    previous: Option<crate::request::ClaimRecord>,
+    returning: bool,
+) -> Result<Option<Generation>> {
+    let held = crate::request::require(ctx.tx, log.space, log.request)?;
+    if held.claim != previous
+        || held.claim.is_some_and(|claim| claim.expires() > ctx.now)
+        || held.result.is_some()
+        || held.history_only
+        || (returning && !confirmed_answer(ctx, log)?)
+        || extension_status(ctx, log)?.is_none()
+    {
+        return Ok(None);
+    }
+    Ok(Some(
+        held.last_generation(ctx.tx)?
+            .next()
+            .ok_or(Outcome::Fenced)?,
+    ))
+}
+
+/// Positive proof of a result is independent of authority to make a call.
+/// The replay must include the very same signed attempt and decision, even
+/// for the original reconciler whose local decision would normally suffice.
+fn confirmed_answer(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<bool> {
+    let (Some(contract), Some(record)) = (&log.extension, &log.record) else {
+        return Ok(false);
+    };
+    let attempt = record.statement.attempt_id;
+    let Some(saved) = contract.shown.or_else(|| {
+        log.outcome
+            .as_ref()
+            .and_then(|o| crate::evidence::outcome_decision(o.statement.status))
+    }) else {
+        return Ok(false);
+    };
+    let key = [log.effect.as_bytes().as_slice(), attempt.as_bytes()].concat();
+    Ok(record.statement.effect_class == EffectClass::E2
+        && record.statement.request_id == log.request
+        && record.statement.effect_id == log.effect
+        && (saved != Resolution::ConfirmedDone || log.response.is_some())
+        && holds_reconcile(ctx, log.space)?
+        && ctx
+            .tx
+            .get::<Signed<AttemptRecord>>(crate::evidence::ATTEMPT, &key)?
+            .as_ref()
+            == Some(record)
+        && !missing_attempt(ctx, log.space, log.request, log.effect)?
+        && recovered_decision(ctx, log.space, log.request, attempt)? == Some(saved))
+}
+
 fn pending_result(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<bool> {
-    Ok(log.extension.is_some()
-        && log.record_acked
-        && !log.evidence_gap
-        && crate::request::load(ctx.tx, log.space, log.request)?
+    if !log.record_acked
+        || log.extension.is_none()
+        || !crate::request::load(ctx.tx, log.space, log.request)?
             .is_some_and(|held| held.result.is_none() && !held.history_only)
-        && can_queue_result(ctx, log)?
-        && extension_status(ctx, log)?.is_some())
+        || !can_queue_result(ctx, log)?
+    {
+        return Ok(false);
+    }
+    if log.evidence_gap {
+        // A failed replay discards the previous head. Keep the saved answer
+        // discoverable for another read, never as permission to claim or send.
+        if !crate::evidence::complete(ctx, log.space)? {
+            return Ok(log.extension.as_ref().is_some_and(|c| c.shown.is_some()));
+        }
+        return confirmed_answer(ctx, log);
+    }
+    Ok(extension_status(ctx, log)?.is_some())
 }
 
 pub(super) fn extension_status(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<Option<ResultStatus>> {

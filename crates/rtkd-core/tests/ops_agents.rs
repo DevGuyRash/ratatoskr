@@ -320,10 +320,19 @@ echo end >> log"#,
         }
         until(async || w.told(message).await == expected).await;
     }
+    // The command acknowledges the first wake in the briefing. Urgent work
+    // can overtake a normal wake while the daemon collects the batch.
+    let acknowledged: MessageRef = briefing
+        .lines()
+        .find(|line| line.starts_with("- wake, "))
+        .and_then(|line| line.split_once(" ref "))
+        .map(|(_, value)| serde_json::from_str(value).unwrap())
+        .unwrap();
+    assert!([first, second].contains(&acknowledged));
     until(async || {
         w.sender
             .endpoint()
-            .receipts(first)
+            .receipts(acknowledged)
             .await
             .unwrap()
             .iter()

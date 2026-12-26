@@ -41,3 +41,4 @@ webhook.ping | optional | active | bounds: [dedup-retention rule: at least 7 day
 store.e1 | optional | active | bounds: [] | The primary currently supports transactional internal effects with E1 durability. Each E1 operation rechecks availability at execution (§10.2, §19).
 space.controls/1 | space-required | withdrawn | bounds: [] | Members agree on the first shared space and device control vocabulary and its application rules, with call controls conditional on call.sframe (§23.4).
 space.controls/2 | space-required | active | bounds: [] | Shared space controls include admission-bound bridge departures and the signed deployment declaration for replay of human reconciliation decisions, with call controls conditional on call.sframe (§23.4).
+wake.join | optional | active | bounds: [] | A joined delivery carries the broker's signed wake decision for this message and recipient (§11.5).

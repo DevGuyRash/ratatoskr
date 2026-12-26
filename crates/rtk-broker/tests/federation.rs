@@ -861,7 +861,11 @@ async fn mixed_resume(env: Env) {
 async fn resumes_distance(env: Env) {
     const AWAY: Duration = Duration::from_millis(120);
     let f_org = Org::new(false);
-    let (_, a, mut fake) = with_fake_peer(&env, &f_org, None).await;
+    // The final batch crosses the 32-space boundary. Give the fixture
+    // room to create those spaces before measuring resume responses.
+    let mut options = Start::default();
+    options.rates.space_creation.count = 33;
+    let (_, a, mut fake) = with_fake_peer_options(&env, &f_org, None, options).await;
     let mut carol = Client::connect(a.addr, &env.ca, &env.org.identity()).await;
     let mut bob = Client::connect(a.addr, &env.ca, &env.org.identity()).await;
     let own = create_space(&mut bob).await;
@@ -2653,9 +2657,14 @@ async fn order_at_a_peer(env: Env) {
     let mut alice = Client::connect(pair.a.addr, &env.ca, &alice_id).await;
     let mut bob = Client::connect(pair.b.addr, &env.ca, &bob_id).await;
     let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    // The whole pipeline is signed before any acceptance advances the helper's head.
+    let mut link = rtk_proto::ChainLink::GENESIS;
     let frames = (0..10u8)
         .map(|n| {
-            let sent = message(&bob_id, space, 1, &Spec::text(), &[n]);
+            let header =
+                altered_header(&bob_id, space, &Spec::text(), &[n], |h| h.prev_link = link);
+            link = link.next(u64::from(n) + 1, &header).unwrap();
+            let sent = message_with(header, space, 1, &[n]);
             bob.corr_frame(Frame::wrap(0, &sent).unwrap())
         })
         .collect();
@@ -2757,9 +2766,13 @@ async fn unanswered_send(env: Env) {
             Outcome::TargetUnavailable,
         ),
     ];
+    // A delayed handshake must not consume another request's peer lookup window.
+    let mut clients = Vec::new();
+    for id in &ids {
+        clients.push(Client::connect(a.addr, &env.ca, id).await);
+    }
     let mut waiting = Vec::new();
-    for (id, (request, expected)) in ids.iter().zip(requests) {
-        let mut client = Client::connect(a.addr, &env.ca, id).await;
+    for (mut client, (request, expected)) in clients.into_iter().zip(requests) {
         let frame = client.corr_frame(request);
         let corr = client.send_frames(vec![frame]).await[0];
         waiting.push(async move {

@@ -244,6 +244,84 @@ struct Mirrors {
     platform_workers: Workers,
 }
 
+// As in the bridge service, the operator chooses the space and discloses its placement.
+async fn join_mirror(
+    owner: &sdk::Member,
+    author: &BrokerClient,
+    executor: &sdk::Member,
+    space: SpaceId,
+) {
+    let KeyCustody::OperatedBy(operator) = executor
+        .endpoint
+        .identity()
+        .await
+        .unwrap()
+        .certificate
+        .statement
+        .key_custody
+    else {
+        panic!("mirror has an operator");
+    };
+    use rtk_labels::inventory::{
+        Destination, DestinationId, DestinationKind, EgressDeclaration, Placement,
+    };
+    let mut destination = Destination {
+        id: DestinationId([0; 16]),
+        name: Platform::Slack.display_name().into(),
+        kind: DestinationKind::Bridge {
+            platform: Platform::Slack.name().into(),
+            mode: rtk_proto::BridgeMode::Mirror,
+        },
+        placement: Placement::Service {
+            operator: Some(operator),
+            infrastructure: None,
+        },
+    };
+    destination.id = destination.expected_id().unwrap();
+    let bridge = &executor.endpoint;
+    let declaration = EgressDeclaration {
+        space,
+        member: executor.principal,
+        device: executor.device,
+        policy_generation: rtk_types::Generation(0),
+        issued_at: bridge.now(),
+        refresh_interval: rtk_types::DurationMs::from_days(1),
+        destinations: vec![destination],
+        persists_plaintext_to_disk: true,
+        user_backup: false,
+        backup_includes_custodian_keys: false,
+        unmediated_paths: Vec::new(),
+        unknown_paths: Vec::new(),
+    };
+    bridge.prepare_join_egress(declaration).await.unwrap();
+    let handoff = owner
+        .endpoint
+        .invite_handoff(None, space, executor.principal)
+        .await
+        .unwrap();
+    let rtk_sdk::JoinDecision::Offer(offer) =
+        bridge.consider_handoff(None, space, handoff).await.unwrap()
+    else {
+        panic!("the operator named this space");
+    };
+    owner
+        .endpoint
+        .prepare_introductions(author, None, space, executor.principal)
+        .await
+        .unwrap();
+    let pending = owner.endpoint.admit(*offer).await.unwrap();
+    author.wait_accepted(pending.commit, WAIT).await.unwrap();
+    bridge
+        .accept_handoff(space, owner.endpoint.welcome(pending).await.unwrap())
+        .await
+        .unwrap();
+    sdk::eventually(bridge, || async {
+        bridge.create_space_locator(space).await.is_ok()
+    })
+    .await;
+    sdk::confirm_growth(owner, space).await;
+}
+
 impl Mirrors {
     async fn prepare(
         pki: &sdk::Pki,
@@ -282,7 +360,7 @@ impl Mirrors {
         owner.endpoint.publish_space(&author, space).await.unwrap();
         author.flush();
         worker.flush();
-        sdk::join(pki, &owner, &author, &executor, space).await;
+        join_mirror(&owner, &author, &executor, space).await;
         for member in [&owner, &executor] {
             member
                 .endpoint

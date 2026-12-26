@@ -812,6 +812,8 @@ async fn who_cannot_judge_the_attacher_opts_in_to_nothing() {
         std::collections::BTreeSet::from([s.platform.name().to_owned()])
     );
     pair(1).await.unwrap();
+    // Stop the driver before a second SQLite handle edits the fixture and checkpoints it.
+    s.b.stop().await.unwrap();
 
     rtk_store::EndpointStore::open(&s.bob.db)
         .unwrap()
