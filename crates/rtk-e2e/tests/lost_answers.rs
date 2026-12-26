@@ -17,7 +17,9 @@ use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_env::failpoints::{self, Action};
 use rtk_proto::{Audience, Issuer, Payload, ReceiptKind, ResultStatus};
 use rtk_sdk::{BrokerClient, OutboxId, SpaceKind};
-use rtk_types::{DurationMs, Generation, Kind, MessageRef, RequestId, SpaceId, WakeLevel};
+use rtk_types::{
+    DurationMs, Generation, HasOutcome, Kind, MessageRef, Outcome, RequestId, SpaceId, WakeLevel,
+};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -471,13 +473,20 @@ fn resume(member: &sdk::Member, connector: impl rtk_sdk::Connector) -> BrokerCli
     client
 }
 
+struct Finished {
+    executor: rtk_types::DeviceId,
+    progress: [MessageRef; 2],
+    result: MessageRef,
+    after: MessageRef,
+}
+
 async fn execute(
     world: &World,
     mut bob: sdk::Member,
     asked: MessageRef,
     request: RequestId,
     next: MessageRef,
-) -> MessageRef {
+) -> Finished {
     let space = asked.space;
     let dial = |cut| {
         Probe::new(
@@ -522,6 +531,18 @@ async fn execute(
         .await
         .unwrap();
     client.wait_accepted(progress, sdk::WAIT).await.unwrap();
+    // Identify both reports from the worker while they are still readable.
+    let mut reports = Vec::new();
+    for entry in bob.endpoint.history(space).await.unwrap() {
+        if entry.kind == Kind::Progress && entry.message.seq > asked.seq {
+            let body = bob.endpoint.body(entry.message).await.unwrap();
+            assert!(matches!(body.payload, Payload::Progress(p) if p.request == request));
+            reports.push(entry.message);
+        }
+    }
+    reports.sort_by_key(|message| message.seq);
+    let reports: [MessageRef; 2] = reports.try_into().unwrap();
+    assert_eq!(reports[1], bob.endpoint.sent_ref(progress).await.unwrap());
     let answers = Answers(AtomicUsize::new(0));
     let outcome = runner.run(&client, space, request, &answers).await.unwrap();
     assert_eq!(answers.0.load(Ordering::SeqCst), 1);
@@ -530,8 +551,30 @@ async fn execute(
     };
     let after = say(&bob, &client, space, "after the result").await;
     assert!(after.seq > result.seq);
+    // Alice is still disconnected. A completed result alone does not establish
+    // that catch-up must cross erased progress positions on this backend.
+    for report in reports {
+        assert_eq!(
+            bob.endpoint.body(report).await.unwrap_err().outcome(),
+            Outcome::TargetBurned
+        );
+        let params = [
+            SqlParam::Bytes(space.as_bytes().to_vec()),
+            SqlParam::Int(report.seq.0.try_into().unwrap()),
+        ];
+        sdk::eventually(&bob.endpoint, || async {
+            world.env.query_count(Db::Primary,
+                "SELECT count(*) FROM space_log WHERE space_id=$1 AND seq=$2 AND burned=1 AND length(ciphertext)=0",
+                &params).await == 1
+        }).await;
+    }
     client.close().await;
-    after
+    Finished {
+        executor: bob.device,
+        progress: reports,
+        result,
+        after,
+    }
 }
 
 async fn check_history(
@@ -539,6 +582,8 @@ async fn check_history(
     carol: &sdk::Member,
     asked: MessageRef,
     request: RequestId,
+    finished: &Finished,
+    accepted: bool,
 ) {
     let space = asked.space;
     let owner = &alice.endpoint;
@@ -548,6 +593,49 @@ async fn check_history(
         .unwrap()
         .unwrap();
     assert_eq!(held.message, asked);
+    assert_eq!(
+        held.result,
+        Some((ResultStatus::Completed, finished.result))
+    );
+    assert_eq!(held.accepted, accepted);
+    assert_eq!(
+        held.state,
+        if accepted {
+            rtk_delivery::RequestState::Accepted
+        } else {
+            rtk_delivery::RequestState::OperationallyClosed
+        }
+    );
+    // The renewal is the last evidence of the generation held at completion.
+    let renewal = owner
+        .history_entry(finished.progress[1])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        held.claim,
+        Some((finished.executor, Generation(1), renewal.at))
+    );
+    assert_eq!(
+        held.claim_expires_at,
+        Some(renewal.at.saturating_add(rtk_proto::CLAIM_LEASE))
+    );
+    for report in finished.progress {
+        sdk::eventually(owner, || async {
+            owner
+                .history_entry(report)
+                .await
+                .unwrap()
+                .is_some_and(|row| row.status == rtk_sdk::HistoryStatus::Burned)
+        })
+        .await;
+        assert_eq!(
+            owner.body(report).await.unwrap_err().outcome(),
+            Outcome::BurnedBeforeDelivery
+        );
+        assert!(owner.inbox_entry(report).await.unwrap().is_none());
+        assert!(carol.endpoint.body(report).await.is_err());
+    }
     let history = owner.history(space).await.unwrap();
     for kind in [Kind::Request, Kind::Result] {
         assert_eq!(
@@ -556,7 +644,7 @@ async fn check_history(
             "{kind:?}"
         );
     }
-    let mut counts = (0, 0, 0, 0);
+    let mut counts = (0, 0, 0);
     for entry in history {
         let message = entry.message;
         if message.seq < asked.seq {
@@ -570,17 +658,15 @@ async fn check_history(
                 assert_eq!(message, asked);
                 counts.0 += 1;
             }
-            Payload::Progress(progress) => {
-                assert_eq!(progress.request, request);
-                counts.1 += 1;
-            }
-            Payload::Control(rtk_proto::ControlPayload::OutcomeDetails { .. }) => counts.2 += 1,
+            Payload::Progress(_) => panic!("retired progress is still readable"),
+            Payload::Control(rtk_proto::ControlPayload::OutcomeDetails { .. }) => counts.1 += 1,
             Payload::Result(result) => {
-                assert_eq!(held.result, Some((ResultStatus::Completed, message)));
+                assert_eq!(entry.status, rtk_sdk::HistoryStatus::Validated);
+                assert_eq!(message, finished.result);
                 assert_eq!(result.request, request);
                 assert_eq!(result.status, ResultStatus::Completed);
                 assert_eq!(result.output, b"for Alice");
-                counts.3 += 1;
+                counts.2 += 1;
             }
             _ => continue,
         }
@@ -593,11 +679,7 @@ async fn check_history(
         assert_eq!(header.status, rtk_sdk::HistoryStatus::NotAddressed);
         assert!(carol.endpoint.body(message).await.is_err());
     }
-    assert_eq!(
-        counts,
-        (1, 2, 1, 1),
-        "request, claim and progress, details, result"
-    );
+    assert_eq!(counts, (1, 1, 1), "readable request, details, result");
 }
 
 async fn late_reports(backend: Backend) {
@@ -663,7 +745,8 @@ async fn late_reports(backend: Backend) {
     client.close().await;
 
     let issuer = Issuer::Device(bob.device);
-    let after = execute(&world, bob, asked, request, next).await;
+    let finished = execute(&world, bob, asked, request, next).await;
+    let after = finished.after;
     let dial = || connector(&world.env, &world.pki, world.address);
     carol.reopen(&world.pki).await;
     let c = resume(&carol, dial());
@@ -700,12 +783,19 @@ async fn late_reports(backend: Backend) {
     sdk::eventually(&alice.endpoint, || async { delivered().await == 1 }).await;
     assert!(pages.seen.load(Ordering::SeqCst) >= 2);
     reads(&alice, after, "after the result").await;
-    check_history(&alice, &carol, asked, request).await;
+    check_history(&alice, &carol, asked, request, &finished, false).await;
+    let evidence = vec![rtk_delivery::AcceptanceEvidence::Message(finished.result)];
+    let acceptance = alice
+        .endpoint
+        .accept_result(space, request, evidence)
+        .await
+        .unwrap();
+    a.wait_accepted(acceptance, PATIENCE).await.unwrap();
     a.close().await;
     let a = resume(&alice, dial());
     let last = say(&alice, &a, space, "back again").await;
     reads(&carol, last, "back again").await;
-    check_history(&alice, &carol, asked, request).await;
+    check_history(&alice, &carol, asked, request, &finished, true).await;
     assert_eq!(delivered().await, 1);
     a.close().await;
     c.close().await;
