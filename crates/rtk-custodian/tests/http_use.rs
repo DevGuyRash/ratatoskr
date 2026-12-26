@@ -4573,3 +4573,49 @@ async fn only_a_proved_refusal_survives_as_evidence_of_non_delivery() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_rate_refusal_identifies_the_limit_and_keeps_the_next_ordinal() {
+    let world = World::start(true).await;
+    let mut clause = create_order(world.fake.destination());
+    clause.rate = Some(rtk_secrets::budget::Rate {
+        count: 1,
+        per: DurationMs::from_mins(1),
+    });
+    let (policy, _) = world.secret(vec![clause], Some(2)).await;
+    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    let call = || {
+        cell.call(
+            &world.creator,
+            &policy,
+            "bound:acme-http:create_order",
+            &order(1),
+            journaled(),
+            None,
+            world.env.now(),
+        )
+    };
+    let first = world.custodian.use_secret(call()).await;
+    assert!(matches!(
+        first.result,
+        UseResult::Done {
+            ledger_ordinal: 1,
+            ..
+        }
+    ));
+    let refused = world.custodian.use_secret(call()).await;
+    let reason = refusal(&refused);
+    assert_eq!(reason.to_string(), "secret-use-denied: rate-limit");
+    assert_eq!(refused.ledger.unwrap().statement.outcome, Some(reason));
+    assert_eq!(world.orders_sent(), 1);
+    world.env.clock.advance(DurationMs::from_mins(1));
+    let next = world.custodian.use_secret(call()).await;
+    assert!(matches!(
+        next.result,
+        UseResult::Done {
+            ledger_ordinal: 2,
+            ..
+        }
+    ));
+    assert_eq!(world.orders_sent(), 2);
+}
