@@ -145,6 +145,15 @@ pub(crate) fn contradicted(ctx: &Ctx<'_>, facts: &PrincipalFacts) -> Result<bool
     })
 }
 
+/// Whether `principal` is this device's own, and its journal goes by a first code that nobody
+/// accepted here although this device made another. Then somebody else has had this device's key, and
+/// this device lets nobody in with that code.
+pub(crate) fn displaced(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<bool> {
+    Ok(principal == ctx.principal()?
+        && foreign(ctx)?.is_some()
+        && crate::recovery_handoff::made_here(ctx, principal)?.is_some())
+}
+
 /// The first code that the history of a principal goes by.
 pub(crate) struct InForce {
     pub binding: Option<Signed<RecoveryBinding>>,

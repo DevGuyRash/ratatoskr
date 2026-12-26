@@ -3995,3 +3995,86 @@ async fn code_history_work_is_bounded_per_entry_in_each_derivation() {
         assert!((4.0 * records..12.0 * records).contains(&steps), "{work:?}");
     }
 }
+
+/// §4.6: Alice's computer is its own identity authority and made a code. Whoever has
+/// its key had another first code journaled before. Nobody accepted that one here, so the computer
+/// itself admits nobody with it. Once she accepted it, it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_authority_admits_nobody_to_itself_with_a_code_its_owner_did_not_accept() {
+    let mut met = Met::new([30_100]).await;
+    let (key, since) = met.first_device();
+    with_code(&mut met.alice).await;
+    let foreign = other_code(30_101);
+    met.bind(&foreign, &key, since).await;
+    let alice = &met.alice;
+    alice.endpoint.sync_identity(&met.a).await.unwrap();
+    assert_eq!(met.alerts().await, [(foreign.verifying_key(), true)]);
+    let new = Device::new(59);
+    let certificate = new.recovered(alice.principal, &foreign, met.pki.now());
+    let IdentityRecord::Recovery {
+        announcement,
+        code: Some(code),
+        ..
+    } = new.announcement(&certificate, &foreign)
+    else {
+        panic!("no recovery");
+    };
+    let admission = rtk_identity::RecoveryAdmission {
+        certificate,
+        rotation: code.rotation,
+        device_signature: code.device_signature,
+        announcement,
+        controllers: None,
+    };
+    let admit = async || {
+        let authority = met.pki.authority_cert.key;
+        let admitted = alice
+            .endpoint
+            .admit_recovered_device(admission.clone(), authority);
+        admitted.await.map(|_| ()).map_err(|error| error.outcome())
+    };
+    assert_eq!(admit().await, Err(Outcome::NotAdmitted));
+
+    let alerts = alice.endpoint.transparency_status().await.unwrap().alerts;
+    let accept = rtk_sdk::identity_ops::IdentityDecision::AcceptAlerts { alerts };
+    let proposal = alice
+        .endpoint
+        .prepare_identity_decision(accept)
+        .await
+        .unwrap();
+    let confirmation = common::confirmed(alice, proposal).await;
+    let accepted = alice
+        .endpoint
+        .confirm_identity(&met.a, proposal, confirmation);
+    accepted.await.unwrap();
+    assert_eq!(admit().await, Ok(()));
+}
+
+/// §4.6: a recovery with a code that people know from a card and that no entry names yet. Then the
+/// first device names it, behind a further device: that counts for nobody, so the recovery does not
+/// either, whoever had taken it before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_first_code_journaled_after_a_recovery_takes_it_back_for_everybody() {
+    let mut j = Journal::new(30_110, |_| Vec::new()).await;
+    let code = other_code(9_921);
+    j.met.told(30_112, &code).await;
+    let (principal, new) = (j.met.alice.principal, Device::new(98));
+    let certificate = new.recovered(principal, &j.code, j.at(20));
+    let since = j.met.first_device().1;
+    let entries = j.listed(vec![
+        new.announcement(&certificate, &j.code),
+        IdentityRecord::DeviceSet(DeviceSetChange::RecoveryBound {
+            binding: binding(principal, &j.code, &j.key, since),
+        }),
+    ]);
+    j.met.broker.keep_journal(entries[..3].to_vec());
+    assert!(devices(&j.met.read_by(0).await).contains(&new.id));
+    j.met.broker.keep_journal(entries);
+    for reader in [0, 1] {
+        let held = j.met.read_by(reader).await;
+        assert_eq!(
+            devices(&held),
+            [j.met.alice.device, j.phone.id, j.tablet.id]
+        );
+    }
+}
