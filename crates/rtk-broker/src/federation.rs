@@ -2041,10 +2041,11 @@ where
                     continue;
                 }
                 Err(_) => {
-                    // Leave the replay cursor before the unproved batch.
-                    tracing::warn!(?peer, principal = %claimed.principal_id, "home not known for a peer revocation, requesting replay");
-                    worker_reset.cancel();
-                    break;
+                    // Replay returns the same immutable credential. Both proxy sessions and
+                    // foreign admissions require the home opening, so this legacy identity
+                    // cannot have either here. Let the batch reach its replay checkpoint.
+                    tracing::warn!(?peer, principal = %claimed.principal_id, "peer revocation lacks a home binding; ignored");
+                    continue;
                 }
             }
             let relayed = (credential.clone(), event.clone());

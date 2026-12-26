@@ -273,6 +273,12 @@ async fn revoked_before_the_binding(env: Env) {
     })
     .await
     .expect("the link outlives the old entry");
+    assert!(
+        !authority
+            .revoked(RevocationTarget::Principal(before))
+            .await
+            .unwrap()
+    );
     drop(world.peer);
     world.other.stop().await;
     world.broker.stop().await;
