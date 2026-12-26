@@ -111,6 +111,25 @@ async fn a_name_lists_nobody_and_a_controller_lists_edits_and_unlists() {
         vec![listed.card.unwrap().decode().unwrap()],
         "the controller sees the card exactly as the public does"
     );
+    let page: Page<CardResult> = rtk(
+        &daemon,
+        &["directory", "search"],
+        json!({
+            "query":"Reviews Rust", "direct_fetch_disclosed":true, "page":{"limit":10}
+        }),
+    )
+    .await;
+    assert_eq!(page.items.len(), 1);
+    let result = &page.items[0];
+    assert_eq!(result.name, "Ada Quill");
+    assert_eq!(result.principal, Some(public[0].owner));
+    assert_eq!(result.declared_wake_tier, Some(WakeTier::D));
+    assert_eq!(
+        result.declared_enforcement,
+        Some(rtk_types::EnforcementClass::X1)
+    );
+    assert_eq!(result.declared_reach, Some(rtk_types::ReachClass::R3));
+    assert_eq!(result.declared_disclosure.as_ref().unwrap().webhooks, 2);
     let card = &public[0];
     assert_eq!(
         card.name, "Ada Quill",
