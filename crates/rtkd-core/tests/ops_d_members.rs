@@ -2080,10 +2080,19 @@ async fn transparent_copy(moderator: bool, reader: bool) {
         );
         // The destination reader has no subscription at the source when it burns.
         let owner = &team.alice.endpoint;
-        let removal = owner
-            .queue_native_removal(source, team.bob.device)
-            .await
-            .unwrap();
+        // Only one commit is on its way at a time, and the daemon may still have one of its own.
+        let removal = tokio::time::timeout(WAIT, async {
+            loop {
+                match owner.queue_native_removal(source, team.bob.device).await {
+                    Err(error) if error.outcome() == Outcome::CasConflict => {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                    removal => break removal.unwrap(),
+                }
+            }
+        })
+        .await
+        .unwrap();
         team.a.flush();
         owner.commit_native_change(&team.a, removal).await.unwrap();
         eventually(owner, || async {
