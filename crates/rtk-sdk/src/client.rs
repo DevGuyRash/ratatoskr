@@ -2406,7 +2406,12 @@ async fn handle_frame(
             frame.open::<Refused>()?.outcome
         };
         if let Some(id) = inflight.sends.remove(&frame.corr) {
-            match refuse(endpoint, id, outcome).await {
+            let wait = if frame.is::<Overloaded>() {
+                frame.open::<Overloaded>()?.retry_after
+            } else {
+                DurationMs::ZERO
+            };
+            match refuse(endpoint, id, outcome, wait).await {
                 Ok(true) => {
                     inflight.ids.remove(&id);
                     sends.settled(id);
@@ -2568,6 +2573,7 @@ async fn handle_frame(
                     if let Some(entry) = outbox::first_open(ctx, space)?
                         && !pending.contains(&entry.id)
                         && crate::transmission::exhausted(ctx, entry.id)?
+                        && crate::transmission::final_refusal(ctx, entry.id)?.is_none()
                     {
                         crate::transmission::again(ctx, entry.id)?;
                     }
@@ -2690,111 +2696,79 @@ async fn report_regression(
 
 /// Act on the broker's refusal of a message. Whether the refusal was recorded: the message is
 /// failed, or gone, and will not be sent again. A message that goes again was not settled.
-async fn refuse(endpoint: &Endpoint, id: OutboxId, outcome: Outcome) -> Result<bool> {
-    // `fenced` on a claim's transition is about the claim, and is final. On any other message it
-    // says that the broker does not hold the space's sequencer lease now, as while its cluster
-    // elects a leader: nothing was sequenced, and the message waits for a sequencer (§18.3).
-    let unled = outcome == Outcome::Fenced
-        && endpoint
-            .run(move |ctx| {
-                Ok(outbox::load(ctx.tx, id)?.is_some_and(|entry| {
-                    matches!(&entry.state, EntryState::Prepared { header, .. }
-                        if header.statement.claimed_state_change.is_none())
-                }))
-            })
-            .await?;
-    // A broker that can't reach the space's sequencer says nothing of the message. Nor does one that
-    // speaks of its own trouble: if an earlier try went without an answer, it may have the message all
-    // the same (§10.1, §19).
-    let waits = match outcome {
-        // The last one is of a broker that is closed after a restore.
-        Outcome::Failed
-        | Outcome::TimedOut
-        | Outcome::JournalUnavailable
-        | Outcome::OutcomeUnknown {
-            reason: Some(rtk_types::UnknownReason::EvidenceGap),
-        } => {
-            endpoint
-                .run(move |ctx| crate::transmission::unanswered_before(ctx, id))
-                .await?
-        }
-        _ => unled,
-    };
-    let outcome = if waits { Outcome::Overloaded } else { outcome };
-    match outcome {
-        Outcome::Overloaded | Outcome::OutcomeUnknown { reason: None } => {
-            if outcome == Outcome::Overloaded {
-                endpoint
-                    .run(move |ctx| crate::transmission::definite_refusal(ctx, id))
-                    .await?;
+async fn refuse(
+    endpoint: &Endpoint,
+    id: OutboxId,
+    outcome: Outcome,
+    wait: DurationMs,
+) -> Result<bool> {
+    // Record the network answer even when the local write that closes the
+    // entry fails. Such a fault spends the client's settlement budget alone.
+    let reason = outcome.clone();
+    let retry = endpoint
+        .run(move |ctx| {
+            let outcome = reason;
+            let Some(entry) = outbox::load(ctx.tx, id)?.filter(outbox::OutboxEntry::waits) else {
+                return Ok(false);
+            };
+            if matches!(outcome, Outcome::OutcomeUnknown { reason: None }) {
+                // Keep the original bytes, idempotency key and unanswered-attempt count.
+                return Ok(true);
             }
-            // The broker may already have sequenced it. Preserve its signed header, MLS bytes
-            // and idempotency key so the retry resolves the original send or pending commit.
-            Ok(false)
-        }
-        Outcome::EpochStale => {
-            endpoint
-                .run(move |ctx| crate::transmission::definite_refusal(ctx, id))
-                .await?;
-            endpoint
-                .run_changed(move |ctx| {
-                    let Some(entry) = outbox::load(ctx.tx, id)? else {
-                        return Ok(false);
-                    };
-                    if !matches!(entry.state, EntryState::Prepared { .. }) {
+            // A later routing failure says nothing about an earlier unanswered
+            // attempt. Overload spends time but no ambiguous-attempt allowance.
+            let retry = match outcome {
+                Outcome::TargetUnavailable => {
+                    let retry = crate::transmission::retry_unavailable(ctx, id)?;
+                    if !retry && crate::transmission::unanswered_before(ctx, id)? {
+                        crate::transmission::hold(ctx, id)?;
                         return Ok(true);
                     }
-                    if matches!(entry.kind, outbox::EntryKind::Commit(_)) {
-                        outbox::unlink_refused(ctx, &entry)?;
-                        space::commit_refused(ctx, &entry)?;
-                        let mut entry = entry;
-                        entry.state = EntryState::Failed(Outcome::EpochStale);
-                        outbox::store(ctx.tx, &entry)?;
-                        return Ok(true);
-                    }
-                    outbox::mark_stale(ctx, entry)
-                })
-                .await
-        }
-        other => {
-            endpoint
-                .run_changed(move |ctx| {
-                    // The broker did not route this attempt. The earlier
-                    // ones, or a bundle in transit, may still be accepted.
-                    if other == Outcome::TargetUnavailable {
-                        if crate::transmission::retry_unavailable(ctx, id)? {
-                            crate::transmission::definite_refusal(ctx, id)?;
-                            return Ok(false);
-                        }
-                        if crate::transmission::unanswered_before(ctx, id)? {
-                            crate::transmission::hold(ctx, id)?;
-                            return Ok(false);
-                        }
-                    }
-                    crate::transmission::definite_refusal(ctx, id)?;
-                    // One that was delivered meanwhile is settled, whatever the broker says after.
-                    if let Some(mut entry) =
-                        outbox::load(ctx.tx, id)?.filter(outbox::OutboxEntry::waits)
-                    {
-                        if other == Outcome::PolicyInputStale
-                            && (outbox::signed_before_change(ctx, &entry)?
-                                || outbox::may_hear_of_change(ctx, &entry)?)
-                        {
-                            return Ok(false);
-                        }
-                        outbox::unlink_refused(ctx, &entry)?;
-                        if matches!(entry.kind, outbox::EntryKind::Commit(_)) {
-                            space::commit_refused(ctx, &entry)?;
-                            crate::space_management::self_remove_refused(ctx, entry.space, id)?;
-                        }
-                        entry.state = EntryState::Failed(other);
-                        outbox::store(ctx.tx, &entry)?;
-                    }
-                    Ok(true)
-                })
-                .await
-        }
+                    retry
+                }
+                Outcome::Overloaded => true,
+                // A claim transition is fenced for good. Other sends wait for a leader.
+                Outcome::Fenced => matches!(&entry.state, EntryState::Prepared { header, .. }
+                if header.statement.claimed_state_change.is_none()),
+                Outcome::Failed
+                | Outcome::TimedOut
+                | Outcome::JournalUnavailable
+                | Outcome::OutcomeUnknown {
+                    reason: Some(rtk_types::UnknownReason::EvidenceGap),
+                } => crate::transmission::unanswered_before(ctx, id)?,
+                _ => false,
+            };
+            crate::transmission::definite_refusal(ctx, id, &outcome, wait)?;
+            Ok(retry)
+        })
+        .await?;
+    if retry {
+        return Ok(false);
     }
+    endpoint
+        .run_changed(move |ctx| {
+            let Some(entry) = outbox::load(ctx.tx, id)?.filter(outbox::OutboxEntry::waits) else {
+                return Ok(true);
+            };
+            if outcome == Outcome::TargetUnavailable && crate::transmission::may_have_left(ctx, id)?
+            {
+                crate::transmission::hold(ctx, id)?;
+                return Ok(false);
+            }
+            if outcome == Outcome::EpochStale && !matches!(entry.kind, outbox::EntryKind::Commit(_))
+            {
+                return outbox::mark_stale(ctx, entry);
+            }
+            if outcome == Outcome::PolicyInputStale
+                && (outbox::signed_before_change(ctx, &entry)?
+                    || outbox::may_hear_of_change(ctx, &entry)?)
+            {
+                return Ok(false);
+            }
+            outbox::fail_refused(ctx, entry, outcome)?;
+            Ok(true)
+        })
+        .await
 }
 
 impl Endpoint {

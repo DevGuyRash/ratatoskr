@@ -20,6 +20,71 @@ fn policy(max_attempts: u32, horizon: DurationMs) -> rtk_delivery::RetryPolicy {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overloaded_waits_for_the_server_and_ends_at_the_original_horizon() {
+    let clock = ManualClock::new(Timestamp::from_millis(1_800_000_000_000));
+    let pki = Pki::new(Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 8968, PrincipalKind::Human).await;
+    retry::set_retry_policy(&member, policy(2, DurationMs::from_secs(15)));
+    let ep = &member.endpoint;
+    let space = ep
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    let thread = ep.space_info(space).await.unwrap().main_thread;
+    let id = ep.send_text(space, thread, "busy".into()).await.unwrap();
+    let later = ep.send_text(space, thread, "next".into()).await.unwrap();
+    broker.overload_for(2, DurationMs::from_secs(10));
+    let client = BrokerClient::start(ep.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    eventually(ep, || async { broker.send_attempts() == 1 }).await;
+    // A control request answers behind the refusal, at the same clock time.
+    client.read_through(space, WAIT).await.unwrap();
+    clock.advance(DurationMs::from_secs(9));
+    assert!(ep.outbox_batch(1).await.unwrap().is_empty());
+    clock.advance(DurationMs::from_secs(1));
+    client.flush();
+    eventually(ep, || async { broker.send_attempts() == 2 }).await;
+    client.read_through(space, WAIT).await.unwrap();
+    clock.advance(DurationMs::from_secs(5));
+    client.wait_accepted(later, WAIT).await.unwrap();
+    assert_eq!(
+        ep.outbox_status(id).await.unwrap(),
+        OutboxStatus::Failed(Outcome::Overloaded)
+    );
+    assert_eq!(broker.send_attempts(), 3);
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leave_cannot_replace_an_exported_message() {
+    let pki = common::system_pki();
+    let member = Member::enroll(&pki, 8967, PrincipalKind::Human).await;
+    let ep = &member.endpoint;
+    let space = ep
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    let thread = ep.space_info(space).await.unwrap().main_thread;
+    let id = ep
+        .send_text(space, thread, "in transit".into())
+        .await
+        .unwrap();
+    let before = ep.outbox_batch(1).await.unwrap().remove(0);
+    assert_eq!(before.0, id);
+    ep.request_space_leave(space).await.unwrap();
+    let after = ep.outbox_batch(1).await.unwrap().remove(0);
+    assert_eq!(after.0, id);
+    assert_eq!(after.1.header, before.1.header);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repeated_non_delivery_releases_the_next_message_without_a_chain_gap() {
     let clock = ManualClock::new(Timestamp::from_millis(1_800_000_000_000));
     let pki = Pki::new(Arc::new(clock.clone()));

@@ -146,6 +146,7 @@ struct Inner<P, J> {
     /// Whether receipts reach the sender of the message they are about, as a real broker has it.
     forward_receipts: AtomicBool,
     overload_sends: AtomicU64,
+    retry_after: StdMutex<Option<DurationMs>>,
     trouble: StdMutex<Option<Outcome>>,
     ungranted_wakes: AtomicU64,
     /// By operation.
@@ -270,6 +271,7 @@ where
                 receipts: AtomicU64::new(0),
                 forward_receipts: AtomicBool::new(false),
                 overload_sends: AtomicU64::new(0),
+                retry_after: StdMutex::default(),
                 trouble: StdMutex::new(None),
                 ungranted_wakes: AtomicU64::new(0),
                 answers: StdMutex::default(),
@@ -733,6 +735,11 @@ where
         *self.inner.trouble.lock().unwrap() = None;
         self.inner.overload_sends.store(count, Ordering::SeqCst);
         self.inner.hold_overloads.store(hold, Ordering::SeqCst);
+    }
+
+    pub fn overload_for(&self, count: u64, wait: DurationMs) {
+        self.overload_sends(count, false);
+        *self.inner.retry_after.lock().unwrap() = Some(wait);
     }
 
     /// Answer the next `count` sends with `outcome`, and store none of them.
@@ -1603,6 +1610,11 @@ where
             {
                 if self.inner.hold_overloads.load(Ordering::SeqCst) {
                     return None;
+                }
+                if let Some(retry_after) = *self.inner.retry_after.lock().unwrap() {
+                    return Some(vec![
+                        Frame::wrap(frame.corr, &rtk_proto::Overloaded { retry_after }).unwrap(),
+                    ]);
                 }
                 let trouble = self.inner.trouble.lock().unwrap().clone();
                 let outcome = trouble.unwrap_or(Outcome::Overloaded);

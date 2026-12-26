@@ -1968,6 +1968,9 @@ pub(crate) fn sendable(
         if let Some(entry) = first_open(ctx, space.space)?
             && !crate::transmission::ready(ctx, entry.id)?
         {
+            if let Some(reason) = crate::transmission::final_refusal(ctx, entry.id)? {
+                fail_refused(ctx, entry, reason)?;
+            }
             continue;
         }
         prepare_space(ctx, space.space)?;
@@ -1993,7 +1996,7 @@ pub(crate) fn sendable(
             // The leave, and before it what may have been sequenced when it was asked for.
             let goes = match &next {
                 Some(entry) if Some(entry.id) == leave => true,
-                Some(entry) => crate::transmission::attempted(ctx, entry.id)?,
+                Some(entry) => crate::transmission::may_have_left(ctx, entry.id)?,
                 None => false,
             };
             if !goes {
@@ -2059,8 +2062,9 @@ pub(crate) fn cancel_space_sends(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()
 pub(crate) fn cancel_unsent(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     let mut sent = false;
     for entry in entries(ctx.tx, space)?.into_iter().rev() {
-        sent |= crate::transmission::attempted(ctx, entry.id)?;
-        if !sent || matches!(entry.state, EntryState::Queued) {
+        let attempted = crate::transmission::may_have_left(ctx, entry.id)?;
+        sent |= attempted;
+        if !sent || (matches!(entry.state, EntryState::Queued) && !attempted) {
             cancel(ctx, entry)?;
         }
     }
@@ -2077,10 +2081,7 @@ fn cancel_refused(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
         return Ok(());
     };
     for entry in entries(ctx.tx, space)?.into_iter().rev() {
-        if entry.order < leave.order
-            && (matches!(entry.state, EntryState::Queued)
-                || !crate::transmission::attempted(ctx, entry.id)?)
-        {
+        if entry.order < leave.order && !crate::transmission::may_have_left(ctx, entry.id)? {
             cancel(ctx, entry)?;
         }
     }
@@ -2120,13 +2121,9 @@ pub(crate) fn withdraw(ctx: &mut Ctx<'_>, id: OutboxId, reason: Outcome) -> Resu
     let Some(mut entry) = load(ctx.tx, id)? else {
         return Ok(false);
     };
-    let unsent = match entry.state {
-        EntryState::Queued => true,
-        EntryState::Prepared { .. } => {
-            matches!(entry.kind, EntryKind::Message) && !crate::transmission::attempted(ctx, id)?
-        }
-        _ => false,
-    };
+    let unsent = entry.waits()
+        && matches!(entry.kind, EntryKind::Message)
+        && !crate::transmission::may_have_left(ctx, id)?;
     if unsent {
         unlink_refused(ctx, &entry)?;
         entry.state = EntryState::Failed(reason);
@@ -2134,6 +2131,20 @@ pub(crate) fn withdraw(ctx: &mut Ctx<'_>, id: OutboxId, reason: Outcome) -> Resu
         forget_body(ctx.tx, rtk_proto::IdempotencyKey(entry.id.0))?;
     }
     Ok(unsent)
+}
+
+pub(crate) fn fail_refused(
+    ctx: &mut Ctx<'_>,
+    mut entry: OutboxEntry,
+    reason: Outcome,
+) -> Result<()> {
+    unlink_refused(ctx, &entry)?;
+    if matches!(entry.kind, EntryKind::Commit(_)) {
+        space::commit_refused(ctx, &entry)?;
+        crate::space_management::self_remove_refused(ctx, entry.space, entry.id)?;
+    }
+    entry.state = EntryState::Failed(reason);
+    store(ctx.tx, &entry)
 }
 
 /// The broker finally refused a prepared entry (§8.6): it was never sequenced, so this device's
@@ -2183,9 +2194,6 @@ impl Endpoint {
             let entry = load(ctx.tx, id)?.ok_or(Outcome::NotFound)?;
             if entry.meta.kind != Kind::Text || entry.meta.claimed_state_change.is_some() {
                 return Err(Outcome::PolicyDenied.into());
-            }
-            if crate::transmission::may_have_left(ctx, id)? {
-                return Ok(false);
             }
             withdraw(ctx, id, Outcome::BurnedBeforeDelivery)
         })
@@ -2322,9 +2330,10 @@ impl Endpoint {
                 return Ok(OutboxStatus::Held(outcome));
             }
             if status == OutboxStatus::Queued && crate::transmission::exhausted(ctx, id)? {
-                return Ok(OutboxStatus::Failed(Outcome::OutcomeUnknown {
-                    reason: None,
-                }));
+                return Ok(OutboxStatus::Failed(
+                    crate::transmission::final_refusal(ctx, id)?
+                        .unwrap_or(Outcome::OutcomeUnknown { reason: None }),
+                ));
             }
             Ok(status)
         })
@@ -2356,7 +2365,9 @@ impl Endpoint {
                 EntryState::Accepted { annotation, .. } => Ok(annotation.statement.message_ref()),
                 EntryState::Failed(outcome) => Err(SdkError::Outcome(outcome)),
                 _ if crate::transmission::exhausted(ctx, id)? => {
-                    Err(Outcome::OutcomeUnknown { reason: None }.into())
+                    Err(crate::transmission::final_refusal(ctx, id)?
+                        .unwrap_or(Outcome::OutcomeUnknown { reason: None })
+                        .into())
                 }
                 _ => Err(SdkError::Outcome(Outcome::DurablyQueued)),
             }

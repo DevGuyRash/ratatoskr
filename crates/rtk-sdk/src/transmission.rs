@@ -3,10 +3,11 @@ use crate::endpoint::Ctx;
 use crate::store::Tx;
 use crate::{OutboxId, Result};
 use rtk_delivery::RetryDecision;
-use rtk_types::{Outcome, Timestamp};
+use rtk_types::{DurationMs, Outcome, Timestamp};
 use serde::{Deserialize, Serialize};
 
 const RETRY: &str = "outbox-transmission-retry";
+const LAST_REFUSAL: &str = "outbox-last-refusal";
 const REFUSALS: &str = "outbox-transmission-refusals";
 const REDRIVE: &str = "outbox-transmission-redrive";
 // Other transports can carry these bytes without this session ever seeing an acknowledgment.
@@ -43,16 +44,11 @@ fn current(ctx: &Ctx<'_>, id: OutboxId) -> Result<Option<Retry>> {
     } else {
         horizon
     };
-    if retry.attempts == 0 && exhausted_at.is_none() {
-        // Nothing is in doubt. Keep the refusal count across long offline
-        // intervals instead of turning it into an ambiguous redrive.
-        return Ok(Some(retry));
-    }
     if !retry.exhausted && at <= ctx.now {
         retry.exhausted = true;
         ctx.tx.put(RETRY, &id.0, &retry)?;
     }
-    if retry.exhausted && exhausted_at.is_none() {
+    if retry.exhausted && exhausted_at.is_none() && retry.attempts > 0 {
         // Also backfill an exhausted row from an older endpoint, using when it exhausted,
         // rather than the later time at which this endpoint first observed it.
         ctx.tx.put(EXHAUSTED_AT, &id.0, &at)?;
@@ -95,7 +91,9 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<bool> {
         ctx.rng,
     )? {
         RetryDecision::RetryAt(at) => at,
-        RetryDecision::DeadLetter | RetryDecision::Quarantine => ctx.now,
+        RetryDecision::DeadLetter | RetryDecision::Quarantine => {
+            retry.started.saturating_add(policy.horizon)
+        }
     };
     ctx.tx.put(RETRY, &id.0, &retry)?;
     // Peeks and offline export do not start a network attempt. Once admitted,
@@ -135,6 +133,15 @@ pub(crate) fn hold(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
     Ok(())
 }
 
+/// Once the horizon expires with only definite refusals, the last
+/// one is final. An in-flight or exported copy precludes this decision.
+pub(crate) fn final_refusal(ctx: &Ctx<'_>, id: OutboxId) -> Result<Option<Outcome>> {
+    if exhausted(ctx, id)? && !may_have_left(ctx, id)? {
+        return ctx.tx.get(LAST_REFUSAL, &id.0);
+    }
+    Ok(None)
+}
+
 pub(crate) fn exhausted(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
     Ok(current(ctx, id)?.is_some_and(|r| r.exhausted))
 }
@@ -142,14 +149,18 @@ pub(crate) fn exhausted(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
 /// The broker does not have `id`: give the same bytes a new budget. They were handed to a transport
 /// before, so they stay what they are ([`attempted`]).
 pub(crate) fn again(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
+    let due = current(ctx, id)?.map_or(ctx.now, |previous| previous.due.max(ctx.now));
     clear(ctx.tx, id)?;
+    // Keep the earlier uncertainty separate from the fresh attempt
+    // count. Even a one-attempt budget must allow one actual retry.
+    exported(ctx.tx, id)?;
     ctx.tx.put(
         RETRY,
         &id.0,
         &Retry {
             started: ctx.now,
-            attempts: 1,
-            due: ctx.now,
+            attempts: 0,
+            due,
             exhausted: false,
         },
     )
@@ -168,14 +179,22 @@ pub(crate) fn clear(tx: &Tx<'_>, id: OutboxId) -> Result<()> {
     tx.delete(EXHAUSTED_AT, &id.0)?;
     tx.delete(REDRIVE, &id.0)?;
     tx.delete(REFUSALS, &id.0)?;
+    tx.delete(LAST_REFUSAL, &id.0)?;
     tx.delete(RETRY, &id.0)
 }
 
 /// A signed pre-acceptance refusal proves this transmission was not ambiguous (§10.1).
-pub(crate) fn definite_refusal(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
+pub(crate) fn definite_refusal(
+    ctx: &Ctx<'_>,
+    id: OutboxId,
+    outcome: &Outcome,
+    wait: DurationMs,
+) -> Result<()> {
     if let Some(mut retry) = ctx.tx.get::<Retry>(RETRY, &id.0)? {
         retry.attempts = retry.attempts.saturating_sub(1);
         retry.exhausted = false;
+        retry.due = retry.due.max(ctx.now.saturating_add(wait));
+        ctx.tx.put(LAST_REFUSAL, &id.0, outcome)?;
         ctx.tx.put(RETRY, &id.0, &retry)?;
         let refused = refusals(ctx.tx, id)?.saturating_add(1);
         ctx.tx.put(REFUSALS, &id.0, &refused)?;
