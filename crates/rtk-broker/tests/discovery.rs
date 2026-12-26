@@ -1515,6 +1515,18 @@ async fn join_cap(env: Env) {
     open_or_refusal::<Accepted>(&owner.call(&decline).await).unwrap();
     open_or_refusal::<Accepted>(&owner.call(&decline).await)
         .expect("a repeated decision is idempotent");
+    use rtk_retention::audit::{AuditKind, AuditSubject};
+    let events = broker.audited(space).await;
+    let decisions: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == AuditKind::JoinRequestDecided)
+        .collect();
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(
+        decisions[0].subject,
+        AuditSubject::Principal(requester_id.principal)
+    );
+    assert_eq!(decisions[0].actor, Some(owner_id.device));
     open_or_refusal::<Accepted>(&requester.call(&submit(3)).await)
         .expect("decline releases a live slot");
     // Closing and opening fresh authenticated sessions avoids expiring the session itself.

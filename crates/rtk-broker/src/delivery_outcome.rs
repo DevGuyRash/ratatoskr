@@ -14,6 +14,8 @@ pub(crate) struct DeliveryHistory {
     pub(crate) target: MessageRef,
     pub(crate) delivered: BTreeSet<DeviceId>,
     pub(crate) burned: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) wake_denied: bool,
     // Keep transport handoff separate from signed observations (§9.2).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     received: BTreeMap<PrincipalId, Timestamp>,
@@ -29,6 +31,7 @@ impl DeliveryHistory {
             target,
             delivered: BTreeSet::new(),
             burned: false,
+            wake_denied: false,
             received: BTreeMap::new(),
             acknowledged: BTreeMap::new(),
             claim: None,

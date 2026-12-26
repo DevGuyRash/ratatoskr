@@ -3645,6 +3645,7 @@ where
         if receipts.iter().any(|signed| matches!(signed.statement.subject(), ReceiptSubject::Message(reference) if reference.seq >= state.next_seq)) {
             return Err(BrokerError::refused(Outcome::Malformed));
         }
+        let mut observations = Vec::new();
         let mut delivered_through: Option<Seq> = None;
         let mut acknowledged = false;
         let mut reported: BTreeMap<DeviceId, Vec<Report>> = BTreeMap::new();
@@ -3664,6 +3665,21 @@ where
                         now,
                     )
                     .await?;
+                }
+                if signed.statement.kind() == ReceiptKind::DeliveredToEndpoint && device != sender {
+                    use rtk_retention::audit::{AuditEvent, AuditKind, AuditSubject};
+                    observations.push((
+                        rtk_proto::tagged_digest(
+                            "ratatoskr.audit.delivered",
+                            &(reference, device),
+                        )?,
+                        AuditEvent {
+                            kind: AuditKind::Delivered,
+                            subject: AuditSubject::Message(*reference),
+                            actor: Some(device),
+                            at: now,
+                        },
+                    ));
                 }
                 let reports = reported.entry(sender).or_default();
                 reports.push(signed.clone().into());
@@ -3733,6 +3749,7 @@ where
             crate::reports::keep(&mut txn, *sender, reports).await?;
         }
         txn.commit().await?;
+        crate::audit::observed(&self.shared, space, lease.generation, observations).await?;
         if acknowledged {
             self.retention_next = Some(now);
         }
@@ -4402,6 +4419,9 @@ where
             .find(|item| item.seq == target.seq)
             .map(|item| LogRecord::decode(&item.ciphertext).map(|record| (item.generation, record)))
             .transpose()?;
+        let wake_denied = found
+            .as_ref()
+            .is_some_and(|(_, record)| record.wake_denied());
         let (notice, burn_proof) = match found {
             Some((generation, record)) if record.digest()? == target.header_digest => {
                 let header = match &record {
@@ -4501,6 +4521,7 @@ where
         let mut tx = self.begin(lease).await?;
         let (inputs, mut history) = crate::delivery_outcome::for_burn(&mut tx, target).await?;
         if let Some(proof) = &burn_proof {
+            history.wake_denied = wake_denied;
             history.sign_burn(
                 proof.0.statement.signed_header.statement.sender_device,
                 now,
@@ -4918,7 +4939,33 @@ where
             let Some(recipient) = recipient else {
                 return Err(BrokerError::refused(Outcome::Malformed));
             };
+            let decision = || async {
+                use rtk_retention::audit::{AuditEvent, AuditKind, AuditSubject};
+                let source = rtk_proto::tagged_digest(
+                    "ratatoskr.audit.join-decision",
+                    &(self.space, request, recipient),
+                )?;
+                crate::audit::observed(
+                    &self.shared,
+                    self.space,
+                    lease.generation,
+                    vec![(
+                        source,
+                        AuditEvent {
+                            kind: AuditKind::JoinRequestDecided,
+                            subject: AuditSubject::Principal(recipient),
+                            actor: Some(caller.device),
+                            at: now,
+                        },
+                    )],
+                )
+                .await
+            };
             if value.handoffs.get(&caller.device) == Some(&(recipient, response.clone())) {
+                if !value.readmission && value.approver_device == Some(caller.device) {
+                    drop(txn);
+                    decision().await?;
+                }
                 return Ok(Accepted {
                     seq: None,
                     data: None,
@@ -4929,6 +4976,7 @@ where
                 .handoffs
                 .insert(caller.device, (recipient, response.clone()));
             let requester_device = value.requester_device.ok_or_else(BrokerError::not_found)?;
+            let deciding = !value.readmission && value.phase == JoinPhase::AwaitApproval;
             match value.phase {
                 JoinPhase::AwaitApproval => {
                     let held = self.rights_of(caller.principal);
@@ -5006,6 +5054,9 @@ where
             txn.put(StateTable::Registers, index_key, encode(&active)?)
                 .await?;
             txn.commit().await?;
+            if deciding {
+                decision().await?;
+            }
             return Ok(Accepted {
                 seq: None,
                 data: None,

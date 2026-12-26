@@ -199,6 +199,15 @@ async fn reports_while_away(env: Env) {
     let broker = env.start(Start::default()).await;
     let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
     let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    use rtk_retention::audit::{AuditKind, AuditSubject};
+    let events = broker.audited(space).await;
+    let deliveries: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == AuditKind::Delivered)
+        .collect();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].actor, Some(bob_id.device));
+    assert_eq!(deliveries[0].subject, AuditSubject::Message(message(&read)));
     let kept = [Report::Receipt(delivered), Report::Denial(denial)];
     let mut through = 0;
     for _ in 0..2 {

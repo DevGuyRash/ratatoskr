@@ -2302,6 +2302,10 @@ impl<'de> Deserialize<'de> for NoticeRecord {
 }
 
 impl LogRecord {
+    pub(crate) fn wake_denied(&self) -> bool {
+        matches!(self, Self::Message(message) if matches!(message.wake, Some(rtk_types::Outcome::WakeDenied { .. })))
+    }
+
     /// The record's encoding as stored in the space log.
     pub fn encode(&self) -> BrokerResult<Vec<u8>> {
         Ok(rtk_codec::to_vec(self)?)
