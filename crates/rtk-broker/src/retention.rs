@@ -346,6 +346,10 @@ where
                     None,
                 )
                 .await?;
+                // The replacement itself keeps its own lifetime (§6.13).
+                if !triggers.contains(&BurnTrigger::AfterAck) {
+                    return Ok(Fired { event: None, due });
+                }
                 return Ok(Fired::now(
                     TriggerFacts::sequenced(target, BurnTrigger::AfterAck, now, generation),
                     BurnAuthorization::AcknowledgmentBased {

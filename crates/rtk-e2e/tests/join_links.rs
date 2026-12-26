@@ -133,6 +133,7 @@ async fn a_link_lets_a_stranger_in_as_a_guest_after_both_sides_compared_the_code
     let space = team(&host).await;
     let thread = completed(
         host.call::<ops::ThreadCreate>(&ThreadCreateRequest {
+            default_burn: None,
             space,
             title: "visitors".into(),
             retention: None,

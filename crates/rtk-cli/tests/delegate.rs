@@ -46,6 +46,7 @@ impl Parent {
                 completed(
                     daemon
                         .call::<ops::ThreadCreate>(&ThreadCreateRequest {
+                            default_burn: None,
                             space,
                             title: title.into(),
                             retention: None,
