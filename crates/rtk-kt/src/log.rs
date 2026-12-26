@@ -83,6 +83,8 @@ impl KtEntry {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum KtAttribute {
+    /// Still eligible to decide on this principal's journal (§20.1).
+    DecidingDevice(rtk_types::DeviceId),
     /// The authority authenticated the first certificate's external admitting device (§4.2).
     SponsoredAdmission(Box<rtk_proto::Signed<rtk_proto::SponsoredAdmission>>),
     /// A handle binding, live or retired.

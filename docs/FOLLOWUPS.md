@@ -446,7 +446,6 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
   - An authority that enrolls by device code reads no journal and names no device, so a member it enrolled gets `capability-absent` (`rtkd-core/src/roles/authority/enrollment.rs`).
   - A generated or exchanged value is sealed to this custodian alone, because it would leave before anybody confirmed it. Relaying stays closed.
   - It refuses a log head older than the newest it accepted, and another one of the same size. It does not ask for a proof that a larger head continues the smaller one: that is what the log's witnesses sign, and a log without independent witnesses can show it a fork. A restored custody backup begins without a remembered head; heads older than an hour are refused in any case.
-  - A device that began to serve agents counts as the one the person decides on until its name expires, 7 days at most. One whose controllers were replaced stops counting as soon as the log has the new ones.
   - After a change of the organization's root it refuses until the installer is run again with the new connection.
   - The consent of a recipient, and the number of controllers a reveal needs, stay the daemon's word.
   - The reveal and the sealing were tested at the custodian, and the authority's declaration through daemons. The whole path inside an installed system was not run.

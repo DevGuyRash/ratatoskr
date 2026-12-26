@@ -159,7 +159,11 @@ impl Org {
                 )
                 .unwrap(),
             ),
-            attributes: vec![],
+            attributes: devices
+                .iter()
+                .filter(|d| d.custodian.is_none())
+                .map(|d| rtk_kt::KtAttribute::DecidingDevice(d.id))
+                .collect(),
         };
         self.log
             .append(LookupIdentifier::Principal(principal), entry, now)
@@ -492,6 +496,20 @@ async fn a_reveal_goes_only_to_the_device_its_person_decides_with() {
     )
     .unwrap();
     assert_eq!(opened.as_slice(), value.as_slice());
+
+    // The device now serves agents. The same certificate, controllers
+    // and unexpired authority name do not make it a deciding device.
+    let mut changed = newer.lookup.entry.clone();
+    changed.attributes.clear();
+    org.log
+        .append(LookupIdentifier::Principal(me), changed, now)
+        .unwrap();
+    let mut current = org.names(me, &phone, &[&controller], now);
+    current.named = newer.named.clone();
+    assert_eq!(
+        refused(&custodian, on_phone(Some(current))).await,
+        Outcome::SeparationRequired
+    );
 
     // The person moved their controllers: the old name still stands, and counts for nothing.
     let replaced = key(KeyClass::Controller);

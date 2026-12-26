@@ -145,6 +145,32 @@ fn attributes(
     Ok(attributes)
 }
 
+/// Publish current deciding devices alongside custodian certificates. Never
+/// copy an earlier decision into a head computed from a later journal.
+fn publish_custody(ctx: &crate::endpoint::Ctx<'_>, entry: &mut KtEntry) -> Result<()> {
+    let (records, active) = crate::identity_journal::custody(ctx, entry.principal)?;
+    entry
+        .attributes
+        .retain(|a| !matches!(a, KtAttribute::DecidingDevice(_)));
+    if let Some(set) = &entry.controller_set {
+        for device in &active {
+            if records.decides(*device, set, &active)
+                && entry.devices.iter().any(|listed| listed.device == *device)
+            {
+                entry.attributes.push(KtAttribute::DecidingDevice(*device));
+            }
+        }
+    }
+    for (device, custodian) in &records.custodians {
+        crate::custodian_kt::publish(
+            entry,
+            *device,
+            Some(&crate::custodian_kt::OwnCustodian::stated(custodian)),
+        );
+    }
+    Ok(())
+}
+
 /// Whether the replay reverted a controller change as signed inside a suspect range (§4.11).
 fn reverted(state: &IdentityState) -> bool {
     state.statements.iter().any(|record| {
@@ -242,16 +268,7 @@ impl Endpoint {
                 attributes: attributes(ctx, principal, current.as_ref(), size)?,
             };
             // The custodians its devices certified and journaled (§7.11, §25 F2).
-            for (device, custodian) in &crate::identity_journal::custody(ctx, principal)?
-                .0
-                .custodians
-            {
-                crate::custodian_kt::publish(
-                    &mut entry,
-                    *device,
-                    Some(&crate::custodian_kt::OwnCustodian::stated(custodian)),
-                );
-            }
+            publish_custody(ctx, &mut entry)?;
             Ok((current.as_ref() != Some(&entry)).then_some(entry))
         })
         .await
@@ -302,16 +319,7 @@ impl Endpoint {
             };
             // The custodians its other devices certified and journaled (§7.11, §25 F2), then this
             // one's, which its journal may not say yet.
-            for (device, custodian) in &crate::identity_journal::custody(ctx, principal)?
-                .0
-                .custodians
-            {
-                crate::custodian_kt::publish(
-                    &mut entry,
-                    *device,
-                    Some(&crate::custodian_kt::OwnCustodian::stated(custodian)),
-                );
-            }
+            publish_custody(ctx, &mut entry)?;
             crate::custodian_kt::publish(
                 &mut entry,
                 ctx.inner.device,

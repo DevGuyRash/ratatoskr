@@ -202,6 +202,11 @@ impl Custodian {
         }
         let own = self.inner.keys.custodian_key();
         if named.controllers.is_empty()
+            || !evidence
+                .lookup
+                .entry
+                .attributes
+                .contains(&rtk_kt::KtAttribute::DecidingDevice(device))
             || evidence
                 .lookup
                 .entry
