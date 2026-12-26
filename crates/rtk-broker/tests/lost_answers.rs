@@ -75,6 +75,28 @@ async fn first_answer(
     client.close().await;
 }
 
+// Publication has already claimed the only session place when the ready write fails (§4.9).
+on_both! {
+    a_failed_ready_write_releases_the_only_session_place => lost_ready;
+}
+
+async fn lost_ready(env: Env) {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let mut options = Start::default();
+    options.limits.max_connections = 1;
+    let broker = env.start(options).await;
+    let point = "broker.write_session_ready";
+    failpoints::set(point, Action::Error);
+    let failed =
+        Client::establish(broker.addr, &env.ca, &env.org.identity(), Binding::Exporter).await;
+    failpoints::remove(point);
+    assert_eq!(failed.err(), Some(Outcome::TargetUnavailable));
+    let mut other = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    create_space(&mut other).await;
+    other.close().await;
+    broker.stop().await;
+}
+
 /// The broker is told to stop when a message, or a commit, is on its disk and the answer is not
 /// yet on its way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
