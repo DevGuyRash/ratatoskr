@@ -1051,7 +1051,7 @@
   },
   "preflight": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
-    "request": "934631ffdf9b68100fd31946257066e2eb119805d31855e704bf5b325324b99d",
+    "request": "7b6f35b39b0bcb9d6e3cc08482104c2ef6fb557f85d1ec7296b57788c1958cb5",
     "response": "49b8b3e778edfce1c753bfe666869db67e3e90ea00ed24854e5c34d89ae55b8f",
     "schema": "cli.json.preflight/15"
   },
@@ -1375,13 +1375,13 @@
   },
   "space.create": {
     "outcomes": "2ddb3a2f4166a1d90ac6beee257e3e548349f900b1079244ac494ae36c4131d2",
-    "request": "3e3b95e7f46854d6fa1e294ef8b4ef8fcc47e7a4c13c9bdf631f3d12eb34a789",
+    "request": "4066d57e837af3938cfe0a5be8ac41321b2d8085f46274e115f8f7511ee90e9c",
     "response": "a6b3a3eeea1a105c84fab11e8531852231a44579f446eca27d889a450661c867",
     "schema": "cli.json.space.create/7"
   },
   "space.fork": {
     "outcomes": "67338ce513114e7ac872454969d5eae4b80fb818a2bd6f113a535d91c7fe9d22",
-    "request": "1b5e4cb3230b22d97209c39e2a45d02cbf7b460eceb9e63cf763eda893d9f58f",
+    "request": "294145ee5b3fb0872ff5faa0bb5b2632465afc227edd89cb2750e3683348fbfb",
     "response": "7b3fdbeb5649467470c9efa1e0e610c9c4402e07dcd6a251a5a892fd1a7aad45",
     "schema": "cli.json.space.fork/8"
   },
@@ -1471,7 +1471,7 @@
   },
   "space.update": {
     "outcomes": "d82725ac15bd420066b3b05902b471b55711b5fe4636f04eca9d03f3bd9c334f",
-    "request": "4bcab7eaccbc20139ccf08e300ffd0d148c9093ac41685c8fd8503b2be1e3bb1",
+    "request": "2633a47076fb45f5d9181655d48e3191a2c2f6080910e052d909844ec436125f",
     "response": "18cdd1a4e4dc8bfae5d2cbafd356be788b6d225c8b37010038bd327974fd418c",
     "schema": "cli.json.space.update/8"
   },
@@ -1525,7 +1525,7 @@
   },
   "template.apply": {
     "outcomes": "2ddb3a2f4166a1d90ac6beee257e3e548349f900b1079244ac494ae36c4131d2",
-    "request": "d13452848ff07b6d3b9faa571aed65d931146fa26f86224a59c873a7ab0f7e47",
+    "request": "12c8dabd53e99317dcc51fa6ea1aaa2699bc7509db19f6752ae3cf8407f46c1b",
     "response": "e6648ed4e4a283ac0556333a9f6cd73a05e45718b130616272a1b262ab899d64",
     "schema": "cli.json.template.apply/7"
   },

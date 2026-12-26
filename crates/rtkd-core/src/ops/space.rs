@@ -77,6 +77,7 @@ pub(super) async fn dispatch(
             if let Some(required) = input.required_capabilities {
                 group.required = required.into_iter().collect();
             }
+            group.required_proven.extend(input.required_proven);
             if let Some(profile) = input.profile {
                 group.profile = profile_for(profile);
             }
@@ -1331,6 +1332,7 @@ async fn creation_options(
                 .burn_ceiling,
         )?,
         required: input.required_capabilities.into_iter().collect(),
+        required_proven: input.required_proven.into_iter().collect(),
         witness_keys,
         ..Default::default()
     };

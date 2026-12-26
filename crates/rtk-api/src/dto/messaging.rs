@@ -17,6 +17,10 @@ pub struct SpaceCreateRequest {
     pub discoverability: Discoverability,
     #[schemars(with = "Vec<Via<CapabilityId>>")]
     pub required_capabilities: Vec<CapabilityId>,
+    /// Require proof for these capabilities from every member, in addition to support.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<Via<CapabilityId>>")]
+    pub required_proven: Vec<CapabilityId>,
     #[schemars(with = "Option<Via<RetentionClass>>")]
     pub retention: Option<RetentionClass>,
     /// Full edited template policy; evaluated together with the explicit constraints above.
@@ -222,6 +226,10 @@ pub struct SpaceUpdateRequest {
     pub retention: Option<RetentionClass>,
     #[schemars(with = "Option<Vec<Via<CapabilityId>>>")]
     pub required_capabilities: Option<Vec<CapabilityId>>,
+    /// Require proof for these capabilities from every member, in addition to support.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<Via<CapabilityId>>")]
+    pub required_proven: Vec<CapabilityId>,
     #[schemars(with = "Option<Via<rtk_policy::TemplatePolicy>>")]
     pub policy: Option<rtk_policy::TemplatePolicy>,
     pub profile: Option<CryptoProfile>,

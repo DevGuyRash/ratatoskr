@@ -906,6 +906,9 @@ pub struct SpaceCreateArgs {
     /// What members call the space.
     #[arg(long)]
     pub name: Option<String>,
+    /// Require proof of a capability from every member (repeatable). Unavailable without build evidence.
+    #[arg(long, requires = "name", conflicts_with = "args")]
+    pub require_proven: Vec<rtk_types::CapabilityId>,
     /// A private template: `team`, `swarm` or `announce`.
     #[arg(long, default_value = "team", conflicts_with = "args")]
     pub template: String,
@@ -2153,6 +2156,7 @@ fn space_create_invocation(args: &SpaceCreateArgs) -> Result<Invocation, Surface
         confidentiality,
         discoverability,
         required_capabilities: Vec::new(),
+        required_proven: args.require_proven.clone(),
         retention: None,
         policy,
         profile: Default::default(),

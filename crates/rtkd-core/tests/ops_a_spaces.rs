@@ -179,6 +179,25 @@ async fn bad_cursors_and_unrepresentable_space_options_are_refused_without_mutat
         .name,
         create.name
     );
+    let mut strict = solo();
+    let id: rtk_types::CapabilityId = "register".parse().unwrap();
+    strict.required_proven.push(id.clone());
+    let refusal = Outcome::UnsupportedRequirement { id };
+    outcome(daemon.call::<SpaceCreate>(&strict).await, refusal.clone());
+    let template = TemplateApplyRequest { create: strict };
+    outcome(
+        daemon.call::<TemplateApply>(&template).await,
+        refusal.clone(),
+    );
+    outcome(
+        daemon
+            .call::<Preflight>(&PreflightRequest {
+                action: PreflightAction::Template(template),
+                cached_only: true,
+            })
+            .await,
+        refusal,
+    );
     let mut apply = solo();
     apply.required_capabilities = vec!["rtk.cap.unsupported-space-option/1".parse().unwrap()];
     outcome(

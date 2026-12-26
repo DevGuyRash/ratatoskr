@@ -1655,6 +1655,7 @@ async fn preflight_other(
     {
         let document = super::space::template_for(&runtime, &create.template)?;
         let mut mechanisms = create.required_capabilities.clone();
+        mechanisms.extend(create.required_proven.iter().cloned());
         mechanisms.push(create.template.clone());
         if create.confidentiality == rtk_types::Confidentiality::Transparent {
             mechanisms.push(
@@ -1667,6 +1668,7 @@ async fn preflight_other(
             .require_mechanisms(mechanisms)
             .await
             .map_err(domain)?;
+        rtk_proto::check_unattested(&create.required_proven).map_err(domain)?;
         let mut document = document;
         if let Some(policy) = &create.policy {
             document.policy = policy.clone();
