@@ -96,6 +96,10 @@ pub(crate) fn recipient_key(seq: Seq, device: DeviceId) -> rtk_proto::DedupKey {
     crate::wire::state_key("delivered-recipient", &bytes)
 }
 
+pub(crate) fn audience_key(seq: Seq) -> rtk_proto::DedupKey {
+    crate::wire::state_key("expiry-audience", &seq.0.to_be_bytes())
+}
+
 pub(crate) fn candidates_key(seq: Seq) -> rtk_proto::DedupKey {
     crate::wire::state_key("delivery-candidates", &seq.0.to_be_bytes())
 }

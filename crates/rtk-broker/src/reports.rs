@@ -74,8 +74,12 @@ async fn drop_until<T: SequencedTxn>(
 pub(crate) async fn sender<T: SequencedTxn>(
     txn: &mut T,
     message: &MessageRef,
+    after_burn: bool,
 ) -> BrokerResult<Option<DeviceId>> {
     let Some(item) = txn.ciphertext(message.seq).await? else {
+        if !after_burn {
+            return Ok(None);
+        }
         // A recipient can only report its global deletion after ciphertext has gone.
         let history = txn
             .get(

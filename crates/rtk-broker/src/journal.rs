@@ -1578,6 +1578,11 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                     .await?;
                 tx.delete_sequenced(
                     StateTable::Registers,
+                    crate::delivery_outcome::audience_key(delivery.target.seq),
+                )
+                .await?;
+                tx.delete_sequenced(
+                    StateTable::Registers,
                     crate::quorum::message_key(delivery.target.seq),
                 )
                 .await?;

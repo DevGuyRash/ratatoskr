@@ -2978,6 +2978,16 @@ where
             })
             .map(|recipient| recipient.device)
             .collect();
+        if matches!(record, LogRecord::Message(_)) {
+            // Capture principals before anyone can leave or switch devices (§8.3).
+            let audience = crate::acknowledgment::principals(&self.roster, &recipients, sender);
+            txn.put(
+                StateTable::Registers,
+                crate::delivery_outcome::audience_key(seq),
+                encode(&audience)?,
+            )
+            .await?;
+        }
         if recipients.is_empty() {
             return Ok(recipients);
         }
@@ -3651,7 +3661,7 @@ where
         let mut reported: BTreeMap<DeviceId, Vec<Report>> = BTreeMap::new();
         for signed in &receipts {
             if let ReceiptSubject::Message(reference) = signed.statement.subject()
-                && let Some(sender) = crate::reports::sender(&mut txn, reference).await?
+                && let Some(sender) = crate::reports::sender(&mut txn, reference, true).await?
             {
                 if matches!(
                     signed.statement.kind(),
@@ -3749,10 +3759,10 @@ where
             crate::reports::keep(&mut txn, *sender, reports).await?;
         }
         txn.commit().await?;
-        crate::audit::observed(&self.shared, space, lease.generation, observations).await?;
         if acknowledged {
             self.retention_next = Some(now);
         }
+        crate::audit::observed(&self.shared, space, lease.generation, observations).await?;
         for (sender, reports) in reported {
             for report in reports {
                 if let Report::Receipt(receipt) = report {
@@ -3773,7 +3783,7 @@ where
         let lease = self.writable().await?;
         let mut txn = self.begin(lease).await?;
         self.sync(&mut txn).await?;
-        let sender = crate::reports::sender(&mut txn, &denial.message)
+        let sender = crate::reports::sender(&mut txn, &denial.message, false)
             .await?
             .ok_or_else(BrokerError::not_found)?;
         crate::reports::keep(&mut txn, sender, &[denial.clone().into()]).await?;

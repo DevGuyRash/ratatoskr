@@ -527,15 +527,21 @@ where
                         .ceiling_at(record.accepted_at())
                         .map_err(|e| BrokerError::from_outcome(&e))?
                         .ok_or_else(|| BrokerError::refused(Outcome::Malformed))?;
-                    let audience = crate::acknowledgment::audience(&record, item.seq, &self.roster)
-                        .into_iter()
-                        .filter_map(|device| {
-                            self.roster
-                                .members
-                                .get(&device)
-                                .map(|member| member.principal)
-                        })
-                        .collect();
+                    let audience = match tx
+                        .get(
+                            StateTable::Registers,
+                            crate::delivery_outcome::audience_key(item.seq),
+                        )
+                        .await?
+                    {
+                        Some(bytes) => decode(&bytes)?,
+                        // Older messages have only the current membership and join positions.
+                        None => crate::acknowledgment::principals(
+                            &self.roster,
+                            &crate::acknowledgment::audience(&record, item.seq, &self.roster),
+                            header.sender_device,
+                        ),
+                    };
                     Some((deadline, audience))
                 } else {
                     None
