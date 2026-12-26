@@ -3624,13 +3624,25 @@ async fn timed_picture() {
     let r = Running::start_on(Arc::new(clock.clone()), &TWILIO, false).await;
     r.bob_says("ready").await;
     r.shows("ready").await;
-    let mut compose = r.bob_composes("two pictures", &[
-        ("short.png", "image/png", b"temporary"),
-        ("long.png", "image/png", b"lasting"),
-    ]).await;
+    let mut compose = r
+        .bob_composes(
+            "two pictures",
+            &[
+                ("short.png", "image/png", b"temporary"),
+                ("long.png", "image/png", b"lasting"),
+            ],
+        )
+        .await;
     let bob = &r.base.bob.endpoint;
-    let until = bob.now().saturating_add(rtk_types::DurationMs::from_mins(2));
-    let file = compose.attachments.remove(0).expire_at(until, &r.base.b).await.unwrap();
+    let until = bob
+        .now()
+        .saturating_add(rtk_types::DurationMs::from_mins(2));
+    let file = compose
+        .attachments
+        .remove(0)
+        .expire_at(until, &r.base.b)
+        .await
+        .unwrap();
     compose.attachments.insert(0, file);
     let sent = bob.send(compose).await.unwrap();
     r.base.b.wait_accepted(sent, sdk::WAIT).await.unwrap();
@@ -3639,11 +3651,16 @@ async fn timed_picture() {
     let post = r.fake.posts().last().unwrap().clone();
     assert_eq!(post.files, 1);
     assert!(post.text.contains("open it in a native client"));
-    awaited("the untimed picture", || async { !r.fake.fetched().is_empty() }).await;
+    awaited("the untimed picture", || async {
+        !r.fake.fetched().is_empty()
+    })
+    .await;
     let got = r.fake.fetched()[0].clone();
     assert_eq!(got.bytes, b"lasting");
     assert_eq!(r.kept_files(), 1);
-    r.base.pass_time(&clock, rtk_types::DurationMs::from_mins(3)).await;
+    r.base
+        .pass_time(&clock, rtk_types::DurationMs::from_mins(3))
+        .await;
     assert!(bob.bridge_message(message).await.is_ok());
     assert_eq!(r.fake.fetch(&got.url).await.bytes, b"lasting");
     assert_eq!(r.kept_files(), 1);

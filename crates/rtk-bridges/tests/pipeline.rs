@@ -2680,7 +2680,12 @@ async fn platform_bounds_and_mms_urls_preserve_filtered_content() {
         if platform == Platform::Sms {
             let files_only = delivery("x".repeat(1531), vec![3], false);
             assert!(files_only.carries_content());
-            assert!(!files_only.with_mms_media(&registration, vec![None]).unwrap().carries_content());
+            assert!(
+                !files_only
+                    .with_mms_media(&registration, vec![None])
+                    .unwrap()
+                    .carries_content()
+            );
             let base = delivery("MMS text".into(), vec![3], false);
             let mms = base
                 .clone()
@@ -2733,8 +2738,7 @@ async fn platform_bounds_and_mms_urls_preserve_filtered_content() {
             assert!(delivery("x".repeat(limit + 1), vec![3], false).carries_content());
             let long = delivery("x".repeat(limit + 1), vec![], false);
             assert!(!long.carries_content());
-            let long = long.bound_request(&registration, "sender")
-                .unwrap();
+            let long = long.bound_request(&registration, "sender").unwrap();
             let rtk_custodian::adapter::platform::Request::Post { text, .. } =
                 rtk_custodian::adapter::platform::Request::decode(&long.body).unwrap()
             else {

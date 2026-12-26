@@ -126,7 +126,7 @@ pub async fn send(
     space: rtk_types::SpaceId,
     dialogue: &Dialogue,
 ) -> Result<MessageRef> {
-    let outbox = queue(endpoint, space, dialogue).await?;
+    let outbox = queue(endpoint, space, dialogue, None).await?;
     client.wait_accepted(outbox, WAIT).await.map_err(mapped)?;
     endpoint.sent_ref(outbox).await.map_err(mapped)
 }
@@ -135,18 +135,25 @@ pub(crate) async fn queue(
     endpoint: &Endpoint,
     space: SpaceId,
     dialogue: &Dialogue,
+    once: Option<rtk_types::RequestId>,
 ) -> Result<rtk_sdk::OutboxId> {
     let info = endpoint.space_info(space).await.map_err(mapped)?;
+    let body = rtk_codec::to_vec(dialogue).map_err(malformed)?;
+    let submission = once.map(|key| (key, rtk_crypto::sha256(&body)));
     let mut compose = Compose::new(
         space,
         info.main_thread,
         Payload::Control(ControlPayload::Domain {
             name: DIALOGUE.into(),
-            body: rtk_codec::to_vec(dialogue).map_err(malformed)?,
+            body,
         }),
     );
     compose.wake = WakeLevel::None;
-    endpoint.send(compose).await.map_err(mapped)
+    match submission {
+        Some((key, intent)) => endpoint.send_idempotent(compose, key, intent).await,
+        None => endpoint.send(compose).await,
+    }
+    .map_err(mapped)
 }
 
 /// What this endpoint holds of the dialogue in `space` after `after`: the message, its sender and

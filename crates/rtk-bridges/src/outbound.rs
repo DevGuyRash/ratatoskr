@@ -634,12 +634,8 @@ impl Delivery {
             },
             BridgeRoute::Content => match input.content {
                 Content::Text { text, files } => {
-                    let (text, files, retained) = bounded_content(
-                        registration.config.platform,
-                        &text,
-                        files,
-                        &input.locator,
-                    );
+                    let (text, files, retained) =
+                        bounded_content(registration.config.platform, &text, files, &input.locator);
                     content_allowed = retained;
                     let file_fallback = (matches!(
                         registration.config.platform,
@@ -668,12 +664,21 @@ impl Delivery {
     /// fallback before journaling so a resumed post reports the same disclosure.
     #[cfg(feature = "email")]
     pub(crate) fn fit_plain_email(mut self, from: &str, to: &str) -> Result<Self> {
-        if let Body::Post { text, files, file_fallback: Some(marker) } = &self.body {
+        if let Body::Post {
+            text,
+            files,
+            file_fallback: Some(marker),
+        } = &self.body
+        {
             let mut reduced = text.clone();
             if !mark_omission(&mut reduced, marker, Platform::Email)
                 && crate::email::mirror_mail(from, to, text, files)?.len() > MAX_PLATFORM_FILE
             {
-                self.body = Body::Post { text: reduced, files: Vec::new(), file_fallback: None };
+                self.body = Body::Post {
+                    text: reduced,
+                    files: Vec::new(),
+                    file_fallback: None,
+                };
                 self.content_allowed = false;
             }
         }
@@ -709,25 +714,26 @@ impl Delivery {
         else {
             return Err(Outcome::PolicyDenied.into());
         };
-        let (bytes, thread, retained) = fit_mail(text, files, file_fallback.as_deref(), |text, files| {
-            crate::email::protect(
-                from,
-                &registration.config.target,
-                date,
-                if self.content_allowed {
-                    subject
-                } else {
-                    crate::email::OUTER_SUBJECT
-                },
-                text,
-                files,
-                key,
-                now,
-                rng,
-                parent,
-            )
-            .map(|mail| mail.into_parts())
-        })?;
+        let (bytes, thread, retained) =
+            fit_mail(text, files, file_fallback.as_deref(), |text, files| {
+                crate::email::protect(
+                    from,
+                    &registration.config.target,
+                    date,
+                    if self.content_allowed {
+                        subject
+                    } else {
+                        crate::email::OUTER_SUBJECT
+                    },
+                    text,
+                    files,
+                    key,
+                    now,
+                    rng,
+                    parent,
+                )
+                .map(|mail| mail.into_parts())
+            })?;
         self.content_allowed &= retained;
         self.body = Body::Mail(bytes);
         Ok((self, thread))
@@ -1051,7 +1057,9 @@ fn mark_omission(text: &mut String, marker: &str, platform: Platform) -> bool {
     if text.len() <= platform_text_limit(platform) && text.ends_with(marker) {
         return text.len() > marker.len();
     }
-    if text.is_empty() || text.len().saturating_add(marker.len() + 1) > platform_text_limit(platform) {
+    if text.is_empty()
+        || text.len().saturating_add(marker.len() + 1) > platform_text_limit(platform)
+    {
         text.clear();
         text.push_str(marker);
         return false;
