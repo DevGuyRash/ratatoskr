@@ -5425,9 +5425,8 @@ where
     exit_code
 }
 
-/// How many seconds a step of an enrollment may take: the way to the organization's authority and
-/// back, and the minute two clocks may differ.
-const ENROLL_PATIENCE: u64 = 180;
+/// Allow the daemon to return its own timeout before the transport gives up.
+const ENROLL_PATIENCE: u64 = rtkd_core::api::ENROLL_DEADLINE.as_secs() + 5;
 
 /// Send a ticket's claim to the organization's identity authority through the broker this machine
 /// is connected to, so that nobody has to carry it. Where that is not possible now, the answer
@@ -5446,10 +5445,16 @@ async fn submit_claim(client: &SurfaceClient, value: &mut Value) {
         Duration::from_secs(ENROLL_PATIENCE),
     );
     let what = "waiting for the organization to admit this machine, up to a minute where a clock is a little off";
-    let answer = crate::patiently(what, asked)
-        .await
-        .ok()
-        .and_then(|body| serde_json::from_slice::<Value>(&body).ok());
+    let answer = match crate::patiently(what, asked).await {
+        Ok(body) => serde_json::from_slice::<Value>(&body).ok(),
+        Err(SurfaceError::TimedOut) => Some(reported(
+            OperationId::Enroll,
+            Outcome::TimedOut,
+            Some(rtkd_core::api::ENROLL_TIMEOUT),
+        )),
+        Err(_) => None,
+    };
+
     let carried = match answer {
         Some(answer) => {
             // No authority was reached, or this machine is connected to none.
@@ -5470,9 +5475,12 @@ async fn submit_claim(client: &SurfaceClient, value: &mut Value) {
     } else {
         carried
     };
-    result["next"] = Value::String(
-        "Carry `claim` to the operator, who runs `rtk enroll --redeem CLAIM`, then run `rtk enroll --accept APPROVAL` here with the approval that prints. Or run the same command again when the organization's server is reachable.".into(),
-    );
+    result["next"] = Value::String(match result["not_sent"].as_str() {
+        Some(rtk_sdk::CLOCKS_APART) => "Set both clocks right, then repeat the same enrollment command on this machine.".into(),
+        Some(rtk_sdk::DATED_AHEAD) => "Wait a minute, then repeat the same enrollment command on this machine.".into(),
+        Some(rtkd_core::identity::ENROLL_TLS) => "Check the clock and server certificate, then repeat the same enrollment command on this machine.".into(),
+        _ => "Carry `claim` to the operator, who runs `rtk enroll --redeem CLAIM`, then run `rtk enroll --accept APPROVAL` here with the approval that prints. Or run the same command again when the organization's server is reachable.".into(),
+    });
 }
 
 /// `rtk daemon run`: one daemon for every agent of the installation, in the foreground, until it

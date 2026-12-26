@@ -42,6 +42,11 @@ const MAX_CONNECTIONS: usize = 64;
 /// Connections one confined delegate holds open at a time.
 const MAX_DOOR_CONNECTIONS: usize = 16;
 const REQUEST_DEADLINE: Duration = Duration::from_secs(60);
+/// A round trip to the organization's authority and time for the two clocks to agree.
+pub const ENROLL_DEADLINE: Duration = Duration::from_secs(180);
+/// A timeout leaves enrollment resumable even if the authority acted.
+pub const ENROLL_TIMEOUT: &str =
+    "Enrollment timed out. Repeat the same command on this machine to resume.";
 const STREAM_HEARTBEAT: Duration = Duration::from_secs(10);
 
 /// Authorized local account and per-client token. Local peers are kernel-checked; loopback
@@ -2209,12 +2214,16 @@ async fn execute<E: ApiExecutor>(
     // Founding an installation goes on as long as it gets on.
     let deadline = match id {
         rtk_api::OperationId::Up => crate::supervisor::START_PATIENCE,
+        OperationId::Enroll => ENROLL_DEADLINE,
         _ => REQUEST_DEADLINE,
     };
     let result = tokio::time::timeout(deadline, answer).await;
     let value = match result {
         Ok(Ok(value)) => value,
         Ok(Err(error)) => reported(id, error.outcome(), error.proposal(), error.reason())?,
+        Err(_) if id == OperationId::Enroll => {
+            reported(id, Outcome::TimedOut, None, Some(ENROLL_TIMEOUT))?
+        }
         Err(_) => reported(id, Outcome::TimedOut, None, None)?,
     };
     validate(id, &value)?;

@@ -50,6 +50,111 @@ fn redeem(claim: &Value) -> Value {
     })
 }
 
+// Replay the real daemon's presentation, then give the binary clock diagnostics
+// from the authority or local transport. The CLI must keep the claim.
+struct Enrollment {
+    presentation: EnrollmentResult,
+    outcome: rtk_types::Outcome,
+    reason: &'static str,
+    changes: tokio::sync::watch::Sender<u64>,
+}
+
+impl rtkd_core::api::ApiExecutor for Enrollment {
+    async fn execute(
+        &self,
+        _: rtkd_core::api::ApiCaller,
+        request: rtk_api::Request,
+    ) -> rtkd_core::Result<Value> {
+        let op = request.operation();
+        match request {
+            rtk_api::Request::Enroll(input) => match input.link {
+                Some(EnrollLink::PresentTicket { .. }) => {
+                    rtkd_core::api::completed(op, &self.presentation)
+                }
+                Some(EnrollLink::SubmitClaim { .. }) => {
+                    rtkd_core::api::reported(op, self.outcome.clone(), None, Some(self.reason))
+                }
+                _ => panic!("unexpected enrollment step"),
+            },
+            _ => rtkd_core::api::reported(op, rtk_types::Outcome::TargetUnavailable, None, None),
+        }
+    }
+
+    fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+}
+
+async fn check_clock_hints(state: &Path, handoff: &str, mut result: Value) {
+    for field in ["claim", "not_sent", "next"] {
+        result.as_object_mut().unwrap().remove(field);
+    }
+    for (outcome, reason, remedy) in [
+        (
+            rtk_types::Outcome::PolicyInputStale,
+            rtk_sdk::CLOCKS_APART,
+            "clocks",
+        ),
+        (
+            rtk_types::Outcome::PolicyInputStale,
+            rtk_sdk::DATED_AHEAD,
+            "Wait a minute",
+        ),
+        (
+            rtk_types::Outcome::TargetUnavailable,
+            rtkd_core::identity::ENROLL_TLS,
+            "certificate",
+        ),
+    ] {
+        let executor = Enrollment {
+            presentation: serde_json::from_value(result.clone()).unwrap(),
+            outcome,
+            reason,
+            changes: tokio::sync::watch::channel(0).0,
+        };
+        let socket = state.join("test.sock");
+        let tokens = rtk_ipc::TokenRegistry::new();
+        let token = tokens.mint(&mut rand_core::OsRng).unwrap();
+        let api = rtkd_core::api::LocalApi::bind(
+            &socket,
+            rtk_ipc::current_user_id(),
+            tokens,
+            std::sync::Arc::new(executor),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        let (stop, cancel) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            api.run(async {
+                let _ = cancel.await;
+            })
+            .await
+            .unwrap()
+        });
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk"))
+            .current_dir(state)
+            .env_clear()
+            .env("RTK_API_SOCKET", &socket)
+            .env("RTK_API_TOKEN", token.authorization_header().as_str())
+            .args(["--json", "enroll", "--ticket", handoff])
+            .output()
+            .await
+            .unwrap();
+        stop.send(()).unwrap();
+        task.await.unwrap();
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let answer = &value["reply"]["result"];
+        assert!(answer["claim"].is_string());
+        assert_eq!(answer["not_sent"], reason);
+        let next = answer["next"].as_str().unwrap();
+        assert!(
+            next.contains(remedy) && !next.contains("--redeem"),
+            "{next}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_handed_over_ticket_enrolls_one_device_once() {
     let issuer = tempfile::tempdir().unwrap();
@@ -71,7 +176,10 @@ async fn a_handed_over_ticket_enrolls_one_device_once() {
 
     let presented = rtk(enrolling.path(), &["enroll", "--ticket", handoff]);
     assert_eq!(presented["reply"]["status"], "completed", "{presented}");
-    let claim = presented["reply"]["result"]["claim"].clone();
+    let result = &presented["reply"]["result"];
+    assert!(result["next"].as_str().unwrap().contains("--redeem"));
+    check_clock_hints(enrolling.path(), handoff, result.clone()).await;
+    let claim = result["claim"].clone();
     let decoded: Rce<TicketClaim> = serde_json::from_value(claim.clone()).unwrap();
     let decoded = decoded.decode().unwrap();
     assert_eq!(decoded.presentation.proof.ticket, grant.ticket.id);
