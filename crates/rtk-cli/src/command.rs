@@ -1554,6 +1554,9 @@ pub enum BackupCommand {
         /// this device knows none, alone. The answer says which.
         #[arg(long)]
         passphrase_file: Option<PathBuf>,
+        /// Add a FIDO2 passkey with PIN and hmac-secret. Carry this new credential file with the backup.
+        #[arg(long)]
+        passkey: Option<PathBuf>,
         /// How long the backup stays readable.
         #[arg(long, default_value = "365d")]
         expire: String,
@@ -1565,6 +1568,9 @@ pub enum BackupCommand {
     Restore {
         #[arg(long)]
         backup: PathBuf,
+        /// The credential file created with --passkey. Plug in the same security key.
+        #[arg(long, conflicts_with_all=["key_file","passphrase_file"])]
+        passkey: Option<PathBuf>,
         /// The file with the backup's key that `rtkd recovery open-backup` wrote.
         #[arg(long)]
         key_file: Option<PathBuf>,
@@ -1586,6 +1592,15 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
         read_secret_value_with_capacity(Some(path), None)
             .map(|bytes| stage(crate::transfer::Source::Bytes(bytes)))
     };
+    let authenticator = |path: &std::path::Path, create| {
+        use rtk_types::HasOutcome;
+        let key = rtkd_core::recovery_key::backup_passkey(path, create).map_err(|e| {
+            SurfaceError::BackupPasskey(e.outcome(), e.context().unwrap_or_default().to_owned())
+        })?;
+        Ok::<_, SurfaceError>(stage(crate::transfer::Source::Bytes(
+            zeroize::Zeroizing::new(key.expose_secret().to_vec()),
+        )))
+    };
     let encode = |operation, request: Value, uploads, output| {
         let mut invocation = Invocation::new(
             operation,
@@ -1601,6 +1616,7 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
             space,
             with_history,
             passphrase_file,
+            passkey,
             expire,
             output_dir,
         } => {
@@ -1610,6 +1626,10 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
                 .map(|text| serde_json::from_value(Value::String(text.trim().to_owned())))
                 .transpose()
                 .map_err(|_| SurfaceError::Malformed)?;
+            let prf = passkey
+                .as_deref()
+                .map(|p| authenticator(p, true))
+                .transpose()?;
             let request = BackupCreateRequest {
                 space,
                 history: if with_history {
@@ -1618,13 +1638,14 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
                     BackupHistory::None
                 },
                 recovery_key,
+                prf: prf.as_ref().map(|u| u.id),
                 passphrase: passphrase.as_ref().map(|upload| upload.id),
                 expires: rtk_env::SystemClock.now().saturating_add(lifetime),
             };
             encode(
                 OperationId::BackupCreate,
                 serde_json::to_value(request).map_err(|_| SurfaceError::Malformed)?,
-                passphrase.into_iter().collect(),
+                passphrase.into_iter().chain(prf).collect(),
                 Some(output_dir),
             )
         }
@@ -1632,6 +1653,7 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
             backup,
             key_file,
             passphrase_file,
+            passkey,
         } => {
             // `create` writes into a new directory, so that directory names its file too.
             let backup = if backup.is_dir() {
@@ -1649,7 +1671,11 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
                     let upload = private(&path)?;
                     (BackupKey::Passphrase { upload: upload.id }, upload)
                 }
-                (None, None) => return Err(SurfaceError::NoBackupKey),
+                (None, None) => {
+                    let upload =
+                        authenticator(passkey.as_deref().ok_or(SurfaceError::NoBackupKey)?, false)?;
+                    (BackupKey::Passkey { upload: upload.id }, upload)
+                }
                 _ => return Err(SurfaceError::Malformed),
             };
             let request = BackupRestoreRequest {

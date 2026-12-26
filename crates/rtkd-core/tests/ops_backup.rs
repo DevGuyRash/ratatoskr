@@ -142,6 +142,7 @@ async fn a_backup_restores_contacts_and_opted_in_history_and_never_loosens_conse
         space: Some(space),
         history,
         recovery_key: None,
+        prf: None,
         passphrase,
         expires,
     };

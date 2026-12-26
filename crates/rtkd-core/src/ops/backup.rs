@@ -51,7 +51,7 @@ async fn create(input: BackupCreateRequest, context: &DispatchContext) -> Result
     );
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let installed = false;
-    if installed && input.passphrase.is_some() {
+    if installed && (input.passphrase.is_some() || input.prf.is_some()) {
         return Err(Error::absent(
             "a system install seals a backup to your recovery code alone, because your agents could name a passphrase of their own",
         ));
@@ -113,7 +113,17 @@ async fn create(input: BackupCreateRequest, context: &DispatchContext) -> Result
             .map(str::to_owned),
     );
     let client = endpoint.sequencer().await?;
-    let created = sdk.create_backup(plan, passphrase).await.map_err(domain)?;
+    let prf = if let Some(upload) = input.prf {
+        notices
+            .push("The passkey and its credential file also open this backup. Keep both.".into());
+        Some(passkey(context, upload).await?)
+    } else {
+        None
+    };
+    let created = sdk
+        .create_backup_with_prf(plan, passphrase, prf)
+        .await
+        .map_err(domain)?;
     // Each space's ledger holds the backup, and its members read that this device's plaintext
     // history is in one, before the backup leaves the daemon (§7.9, §7.10).
     for (_, disclosed) in &created.disclosed {
@@ -196,6 +206,10 @@ async fn restore(
     let envelope: BackupEnvelope = rtk_codec::from_slice_with_limits(&bytes, limits)
         .map_err(|_| Error::malformed("endpoint backup"))?;
     let opened = match input.key {
+        BackupKey::Passkey { upload } => {
+            sdk.open_backup_with_prf(envelope, passkey(context, upload).await?)
+                .await
+        }
         BackupKey::Recovery { upload } => {
             let key = super::transfer::read_completed(context, upload, 32).await?;
             sdk.open_backup_with_key(envelope, key).await
@@ -268,6 +282,20 @@ async fn read(input: BackupReadRequest, context: &DispatchContext) -> Result<Bac
             .map(|held| sdk.archived_view(held.into()).map_err(domain))
             .collect::<Result<_>>()?,
     })
+}
+
+async fn passkey(
+    context: &DispatchContext,
+    upload: rtk_api::dto::TransferId,
+) -> Result<rtk_crypto::AeadKey> {
+    let bytes = super::transfer::read_completed(context, upload, 32).await?;
+    let key = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| Error::malformed("backup passkey"))?;
+    Ok(rtk_crypto::AeadKey::from_bytes(zeroize::Zeroizing::new(
+        key,
+    )))
 }
 
 async fn passphrase(

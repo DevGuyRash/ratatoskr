@@ -365,12 +365,22 @@ impl Endpoint {
         plan: BackupPlan,
         passphrase: Option<Passphrase>,
     ) -> Result<CreatedBackup> {
+        self.create_backup_with_prf(plan, passphrase, None).await
+    }
+
+    /// Also wrap the backup key with the authenticator's PRF when available (§4.2).
+    pub async fn create_backup_with_prf(
+        &self,
+        plan: BackupPlan,
+        passphrase: Option<Passphrase>,
+        prf: Option<AeadKey>,
+    ) -> Result<CreatedBackup> {
         self.run_changed(move |ctx| {
             check(&plan, ctx.now)?;
             if plan.recovery.is_none() && passphrase.is_none() {
                 return Err(Outcome::Malformed.into());
             }
-            let (envelope, contents) = build(ctx, plan.clone(), passphrase.as_ref(), None)?;
+            let (envelope, contents) = build(ctx, plan.clone(), passphrase.as_ref(), prf.as_ref())?;
             let mut spaces = vec![plan.space];
             spaces.extend(
                 contents

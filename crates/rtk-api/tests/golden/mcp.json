@@ -7329,6 +7329,18 @@
               "default": null,
               "description": "A completed private transfer holding a passphrase that opens it as well. It is needed where\nthe recovery code opens none."
             },
+            "prf": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TransferId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Private transfer holding the 32-byte passkey wrapping key."
+            },
             "recovery_key": {
               "anyOf": [
                 {
@@ -7493,6 +7505,18 @@
           "default": null,
           "description": "A completed private transfer holding a passphrase that opens it as well. It is needed where\nthe recovery code opens none."
         },
+        "prf": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TransferId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Private transfer holding the 32-byte passkey wrapping key."
+        },
         "recovery_key": {
           "anyOf": [
             {
@@ -7559,6 +7583,24 @@
               "properties": {
                 "kind": {
                   "const": "passphrase",
+                  "type": "string"
+                },
+                "upload": {
+                  "$ref": "#/$defs/TransferId"
+                }
+              },
+              "required": [
+                "kind",
+                "upload"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Private transfer holding the 32-byte passkey wrapping key.",
+              "properties": {
+                "kind": {
+                  "const": "passkey",
                   "type": "string"
                 },
                 "upload": {
