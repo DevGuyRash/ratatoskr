@@ -363,10 +363,16 @@ impl PrimaryStore for SqliteShardRouter {
         self.route(space).await?.read_cursor(space, recipient).await
     }
     async fn sequenced(&self, space: SpaceId, lease: SequencerLease) -> StoreResult<Self::Txn> {
-        self.routed(
-            space,
-            |shard| async move { shard.sequenced(space, lease).await },
-        )
+        let root = &self.initial[0];
+        self.routed(space, |shard| async move {
+            let mut tx = shard.sequenced(space, lease).await?;
+            // All non-space scopes live on the first shard, even after a move.
+            // Routers only admit file-backed shards, so this uses a WAL reader.
+            if shard.path != root.path {
+                tx.principal_store = Some(root.database.clone());
+            }
+            Ok(tx)
+        })
         .await
     }
 }
