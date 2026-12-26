@@ -423,6 +423,12 @@ async fn realigned_rights(env: Env) {
         &mut [&mut editor, &mut subject],
     )
     .await;
+    let read = rtk_broker::retention_policy::Read { space };
+    let outsider_id = env.org.identity();
+    let mut outsider = Client::connect(broker.addr, &env.ca, &outsider_id).await;
+    assert_eq!(refused(&outsider.call(&read).await), Outcome::NotFound);
+    outsider.close().await;
+
     let urgent = || Spec::text().wake(WakeLevel::Urgent, [owner_id.principal]);
     let accepted: SendAccepted =
         open_or_refusal(&send(&mut subject, space, &urgent(), b"before").await).unwrap();
@@ -498,6 +504,10 @@ async fn realigned_rights(env: Env) {
         },
     );
     open_or_refusal::<AuthorityAck>(&editor.call(&change(&quiet)).await).unwrap();
+    let observed: rtk_broker::retention_policy::Current =
+        open_or_refusal(&subject.call(&read).await).unwrap();
+    assert_eq!(observed.space, space);
+    assert_eq!(observed.policy, quiet);
     let mut spec = urgent();
     spec.policy_generation = quiet.generation;
     let accepted: SendAccepted =

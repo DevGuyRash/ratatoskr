@@ -189,6 +189,10 @@ pub(crate) enum Command {
         caller: Caller,
         reply: oneshot::Sender<BrokerResult<BTreeSet<rtk_policy::Right>>>,
     },
+    CurrentPolicy {
+        caller: Caller,
+        reply: oneshot::Sender<BrokerResult<crate::retention_policy::Current>>,
+    },
     Receipts {
         caller: Caller,
         receipts: Vec<Signed<Receipt>>,
@@ -554,6 +558,7 @@ fn refuse(command: Command, error: BrokerError) {
         Command::Subscribe { reply, .. } => drop(reply.send(Err(error))),
         Command::Member { reply, .. } => drop(reply.send(Err(error))),
         Command::GrantFence { reply, .. } => drop(reply.send(Err(error))),
+        Command::CurrentPolicy { reply, .. } => drop(reply.send(Err(error))),
         Command::Rights { reply, .. } => drop(reply.send(Err(error))),
         Command::Receipts { reply, .. } | Command::Denied { reply, .. } => {
             drop(reply.send(Err(error)));
@@ -1124,6 +1129,7 @@ where
             | Command::Subscribe { caller, .. }
             | Command::Member { caller, .. }
             | Command::GrantFence { caller, .. }
+            | Command::CurrentPolicy { caller, .. }
             | Command::Rights { caller, .. }
             | Command::Receipts { caller, .. }
             | Command::Denied { caller, .. }
@@ -1370,6 +1376,16 @@ where
             } => {
                 let result = self.grant_fence(caller, applied).await;
                 let _ = reply.send(self.fenced(result).await);
+            }
+            Command::CurrentPolicy { caller, reply } => {
+                let current = self
+                    .member(&caller)
+                    .map(|_| crate::retention_policy::Current {
+                        space: self.space,
+                        policy: self.policy.clone(),
+                        retention: self.retention_policy.map(|(_, class)| class),
+                    });
+                let _ = reply.send(current);
             }
             Command::Rights { caller, reply } => {
                 // In a closed space what is there can be read and burned, and what was under way
