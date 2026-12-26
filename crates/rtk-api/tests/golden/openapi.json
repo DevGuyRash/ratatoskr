@@ -14388,6 +14388,17 @@
           "snapshot": {
             "$ref": "#/components/schemas/PolicySnapshotId"
           },
+          "space_creation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SpaceCreateRequest"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Editable creation request with the effective template policy and resolved defaults (§6.15)."
+          },
           "template_policy": {
             "anyOf": [
               {
@@ -32995,7 +33006,7 @@
             ]
           },
           "webhooks_allowed": {
-            "default": false,
+            "default": true,
             "type": "boolean"
           }
         },

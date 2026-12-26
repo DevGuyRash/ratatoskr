@@ -70,6 +70,9 @@ pub enum SdkError {
     /// `policy-denied`, so that the agent knows before it writes for everyone. The next one goes.
     #[error("policy-denied: the space is public now")]
     SpaceIsPublic,
+    /// No publisher-to-controller binding is available for §6.15.
+    #[error("This build cannot check an organization's template yet.")]
+    OrganizationTemplateUnavailable,
     /// The high-risk rights of this device are withheld (§4.6): `policy-denied`, and why.
     #[error("policy-denied: {0}")]
     Withheld(Withheld),
@@ -193,7 +196,9 @@ impl HasOutcome for SdkError {
             SdkError::Failpoint(_) => Outcome::Failed,
             SdkError::Invalid(_) => Outcome::Malformed,
             SdkError::CeremonyRequired(_) => Outcome::CeremonyRequired,
-            SdkError::SpaceIsPublic => Outcome::PolicyDenied,
+            SdkError::SpaceIsPublic | SdkError::OrganizationTemplateUnavailable => {
+                Outcome::PolicyDenied
+            }
             SdkError::Withheld(_) => Outcome::PolicyDenied,
             SdkError::ClocksApart | SdkError::DatedAhead => Outcome::PolicyInputStale,
             SdkError::NotifyRefused(_) => Outcome::PolicyDenied,
@@ -209,6 +214,7 @@ impl HasOutcome for SdkError {
 
     fn explanation(&self) -> Option<String> {
         match self {
+            SdkError::OrganizationTemplateUnavailable => Some(self.to_string()),
             SdkError::Withheld(why) => Some(why.to_string()),
             SdkError::Store(error) => error.explanation(),
             SdkError::Codec(error) => error.explanation(),

@@ -258,45 +258,25 @@ fn plan_named(
     kind: SpaceKind,
     options: CreationOptions,
 ) -> Result<space::ProposedSpace> {
-    let auditor = template
-        .policy
+    let explicit = options.policy.is_some();
+    let mut policy = options.policy.unwrap_or_else(|| template.policy.clone());
+    policy.set_axes(options.confidentiality, options.discoverability);
+    if !explicit && options.discoverability == rtk_types::Discoverability::Listed {
+        policy.join_mode = listed_join_mode(policy.join_mode);
+    }
+    policy.history_none = matches!(options.group.history, rtk_mls::HistoryPolicy::None);
+    let auditor = policy
         .incident_auditor
         .then(|| ctx.principal())
         .transpose()?;
-    let mut planned = space::plan_space(ctx, template, kind, auditor)?;
+    let mut planned = space::plan_edited_space(ctx, template, kind, auditor, Some(policy))?;
     planned.policy.name = options.name;
-    let explicit = options.policy.is_some();
-    if let Some(policy) = options.policy {
-        planned.policy.policy = policy;
-    }
-    planned
-        .policy
-        .policy
-        .set_axes(options.confidentiality, options.discoverability);
-    crate::transparent::require(&planned.policy, &mut planned.group)?;
-    if !explicit && options.discoverability == rtk_types::Discoverability::Listed {
-        planned.policy.policy.join_mode = listed_join_mode(planned.policy.policy.join_mode);
-    }
-    planned.policy.label = match options.confidentiality {
-        rtk_types::Confidentiality::Transparent => rtk_types::ConfidentialityLabel::Transparent,
-        rtk_types::Confidentiality::Sealed
-            if matches!(
-                planned.policy.label,
-                rtk_types::ConfidentialityLabel::Transparent
-            ) =>
-        {
-            rtk_types::ConfidentialityLabel::Sealed
-        }
-        rtk_types::Confidentiality::Sealed => planned.policy.label,
-    };
     if let Some(retention) = options.retention {
         planned.policy.retention_floor = retention.floor();
         planned.policy.retention_ceiling = retention.ceiling();
     }
     planned.group.profile = options.group.profile;
     planned.group.history = options.group.history;
-    planned.policy.policy.history_none =
-        matches!(planned.group.history, rtk_mls::HistoryPolicy::None);
     planned.group.required.extend(options.group.required);
     planned.group.witness_keys = options.group.witness_keys;
     if let Some(k) = options.witness_k {
@@ -310,11 +290,6 @@ fn plan_named(
     }
     policy_shape(&planned.policy, &planned.group)?;
     space::require_creator_floor(ctx, &planned.policy)?;
-    let principals: Vec<_> = planned.policy.rights.keys().copied().collect();
-    for principal in principals {
-        let rights = space::expected_rights(&planned.policy, principal);
-        planned.policy.rights.insert(principal, rights);
-    }
     planned.statement = Signed::sign(
         space::PolicyStatement {
             generation: Generation(1),
@@ -350,17 +325,35 @@ impl Endpoint {
         template: TemplateDocument,
         kind: SpaceKind,
         options: CreationOptions,
-    ) -> Result<rtk_policy::TemplatePreview> {
+    ) -> Result<(CreationOptions, rtk_types::ConfidentialityLabel)> {
         self.run(move |ctx| {
             let planned = plan_named(ctx, template, kind, options)?;
             let creator = ctx.identity()?.certificate.statement.clone();
+            crate::withdrawal::require_mandatory(ctx.tx)?;
+            crate::withdrawal::require_usable(ctx.tx, &planned.group.required)?;
+            crate::endpoint::with_mls_read(ctx, |_, validation| {
+                Group::check_creation(&creator, &planned.group, validation)?;
+                Ok(())
+            })?;
             let earned_label =
                 space::earned_label(ctx, planned.space, &planned.policy, &[creator], 0)?.label;
-            Ok(rtk_policy::TemplatePreview {
-                template: planned.policy.template,
-                policy: planned.policy.policy,
+            let policy = planned.policy;
+            let retention = RetentionClass::new(policy.retention_floor, policy.retention_ceiling)
+                .ok_or(Outcome::PolicyDenied)?;
+            Ok((
+                CreationOptions {
+                    name: policy.name,
+                    confidentiality: policy.policy.confidentiality,
+                    discoverability: policy.policy.discoverability,
+                    policy: Some(policy.policy),
+                    retention: Some(retention),
+                    group: planned.group,
+                    witness_k: Some(policy.witness_k),
+                    kt_max_staleness: Some(policy.kt_max_staleness),
+                    verified_within: Some(policy.verified_within),
+                },
                 earned_label,
-            })
+            ))
         })
         .await
     }

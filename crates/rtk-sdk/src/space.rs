@@ -2600,9 +2600,24 @@ pub(crate) fn plan_space(
     kind: SpaceKind,
     auditor: Option<PrincipalId>,
 ) -> Result<ProposedSpace> {
+    plan_edited_space(ctx, template, kind, auditor, None)
+}
+
+/// Verify the unedited document. All creator constraints and derived policy
+/// (including auditor, member rights and retention) then use the chosen values.
+pub(crate) fn plan_edited_space(
+    ctx: &mut Ctx<'_>,
+    mut template: TemplateDocument,
+    kind: SpaceKind,
+    auditor: Option<PrincipalId>,
+    edited: Option<TemplatePolicy>,
+) -> Result<ProposedSpace> {
     let identity = ctx.identity()?;
     let me = identity.certificate.statement.principal;
     verify_template(ctx, &template)?;
+    if let Some(policy) = edited {
+        template.policy = policy;
+    }
     if template.policy.agents_only
         && identity.credential.statement.kind != rtk_proto::PrincipalKind::Agent
     {
@@ -2724,8 +2739,7 @@ pub(crate) fn verify_template(ctx: &Ctx<'_>, template: &TemplateDocument) -> Res
                 Err(SdkError::Outcome(Outcome::SignatureInvalid))
             }
         }
-        // An org's own templates need its controller key pinned and `template:apply`.
-        TemplatePublisher::Org(_) => Err(SdkError::Outcome(Outcome::PolicyDenied)),
+        TemplatePublisher::Org(_) => Err(SdkError::OrganizationTemplateUnavailable),
     }
 }
 

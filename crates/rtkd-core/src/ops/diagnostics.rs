@@ -232,6 +232,7 @@ async fn preflight_endpoint(
             ceremony_required: preview.ceremony_required,
             unavailable: Vec::new(),
             andons,
+            space_creation: None,
             template_policy: None,
         },
     )
@@ -1495,6 +1496,7 @@ fn evaluated_preflight(
             vec![]
         },
         andons: Vec::new(),
+        space_creation: None,
         template_policy: None,
     })
 }
@@ -1520,19 +1522,29 @@ async fn preflight_other(
         }
         let (document, kind, options) =
             super::space::creation_plan(&runtime, create.clone()).await?;
-        let preview = endpoint
+        let (preview, label) = endpoint
             .preview_named_space(document, kind, options)
             .await
             .map_err(domain)?;
+        let mut editable = create.clone();
+        editable.policy = preview.policy;
+        editable.retention = preview.retention;
+        editable.required_capabilities = preview.group.required.into_iter().collect();
+        editable.kt_max_staleness = preview.kt_max_staleness;
+        editable.verified_within = preview.verified_within.map(|policy| match policy {
+            rtk_sdk::VerifiedWithin::ByLabel => VerifiedWithinPolicy::ByLabel,
+            rtk_sdk::VerifiedWithin::Off => VerifiedWithinPolicy::Off,
+            rtk_sdk::VerifiedWithin::Within(age) => VerifiedWithinPolicy::Within(age),
+        });
         let snapshot = rtk_crypto::sha256(
-            &rtk_codec::to_vec(&(create, &preview))
+            &rtk_codec::to_vec(&(&editable, label))
                 .map_err(|_| Error::malformed("template preview"))?,
         );
         let result = PreflightResult {
             snapshot: PolicySnapshotId(snapshot),
             cached_only: input.cached_only,
             advisory: true,
-            label: preview.earned_label,
+            label,
             open_paths: vec![],
             label_history: vec![],
             destinations: vec![],
@@ -1546,7 +1558,8 @@ async fn preflight_other(
             ceremony_required: false,
             unavailable: vec![],
             andons: vec![],
-            template_policy: Some(preview.policy),
+            template_policy: editable.policy.clone(),
+            space_creation: Some(editable),
         };
         return crate::api::completed(operation, result);
     }

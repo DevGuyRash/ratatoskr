@@ -223,8 +223,13 @@ fn preflight_reports_unknown_consent_and_full_template_policy() {
         ceremony_required: true,
         unavailable: vec![],
         andons: vec![],
+        space_creation: None,
         template_policy: Some(rtk_policy::SpaceTemplate::Team.policy()),
     };
+    assert_eq!(
+        serde_json::to_value(&result).unwrap()["template_policy"]["webhooks_allowed"],
+        true
+    );
     let response = ops::Preflight::response(Reply::Completed { result }).unwrap();
     let bytes = serde_json::to_vec(&response).unwrap();
     ops::Preflight::spec().validate_response(&bytes).unwrap();
