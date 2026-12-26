@@ -660,6 +660,14 @@ pub(crate) fn apply_sequenced(
                 let device = header.statement.sender_device;
                 crate::space_archive::receive_page(ctx, record, (device, sender), bytes)?;
             }
+            crate::effect::EXTENSION_TARGET if !history_only => {
+                crate::effect::receive_extension_target(
+                    ctx,
+                    record.space,
+                    header.statement.sender_device,
+                    bytes,
+                )?;
+            }
             crate::effect::DISCLOSURE_CONTROL => {
                 crate::effect::receive_disclosure(ctx, record.space, sender, bytes)?;
             }

@@ -2895,6 +2895,45 @@ impl Keyed {
             .await;
         self.e.invoke(request, grants).await
     }
+    async fn result(
+        &self,
+        request: RequestId,
+        expected: rtk_proto::ResultStatus,
+        body: &[u8],
+    ) -> rtk_types::MessageRef {
+        use std::time::Duration;
+        let query = RequestRef {
+            space: self.e.space,
+            request,
+        };
+        tokio::time::timeout(Duration::from_secs(120), async {
+            loop {
+                let detail = completed(self.e.daemon.call::<ops::RequestGet>(&query).await);
+                if let Some(ReadableMessage::Readable { message }) = detail.result {
+                    assert_eq!(detail.status.state, RequestStateView::OperationallyClosed);
+                    assert_eq!(detail.status.result, Some(message.message));
+                    assert_eq!(message.thread, self.e.thread);
+                    let Some(MessageContent::Result {
+                        request: original,
+                        status,
+                        possible_duplicates,
+                        output: ValueView::Opaque { bytes },
+                    }) = message.content
+                    else {
+                        panic!("missing external result")
+                    };
+                    assert_eq!(original, request);
+                    assert_eq!(status, expected);
+                    assert_eq!(possible_duplicates, 0);
+                    assert_eq!(bytes, body);
+                    break message.message;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .expect("the original request received its result")
+    }
     async fn unknown(&self) -> rtk_labels::ux::UnknownAnswer {
         let answer = completed(
             self.e
@@ -3055,8 +3094,9 @@ async fn an_e2_effect_cut_off_by_a_crash_is_settled_by_its_key_and_not_sent_agai
         .queue(rtk_testkit::Disposition::DelayAfter(Duration::from_secs(
             25,
         )));
+    let (request, grants) = k.e.network_call(&k.installation, &k.origin, 10).await;
     {
-        let call = k.call(10);
+        let call = k.e.invoke(request, grants);
         tokio::pin!(call);
         tokio::select! {
             reply = &mut call => panic!("the call was still open: {reply:?}"),
@@ -3084,8 +3124,98 @@ async fn an_e2_effect_cut_off_by_a_crash_is_settled_by_its_key_and_not_sent_agai
     })
     .await
     .expect("the daemon asks and settles the effect by itself");
+    let status = rtk_proto::ResultStatus::Completed;
+    let result = k.result(request, status.clone(), br#"{"outcome":1}"#).await;
+    k.e.daemon.restart().await;
+    assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
+    assert_eq!(k.result(request, status, br#"{"outcome":1}"#).await, result);
     let counts = k.fake.counts();
     assert_eq!((counts.requests, counts.performed), (1, 1));
+}
+
+/// PB4 is after the outcome acknowledgement but before the result is queued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_e2_effect_interrupted_after_its_outcome_only_needs_the_result() {
+    let mut k = Keyed::start(KEEPS_KEYS, None, Budgets::default()).await;
+    k.e.daemon
+        .restart_with_failpoints("executor.pb4=error")
+        .await;
+    assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
+    let (request, grants) = k.e.network_call(&k.installation, &k.origin, 10).await;
+    assert!(matches!(
+        k.e.invoke(request, grants).await,
+        Reply::Reported { .. }
+    ));
+    k.e.daemon.restart().await;
+    assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
+    k.result(
+        request,
+        rtk_proto::ResultStatus::Completed,
+        br#"{"outcome":1}"#,
+    )
+    .await;
+    let counts = k.fake.counts();
+    assert_eq!(
+        (counts.requests, counts.performed, counts.lookups),
+        (1, 1, 0)
+    );
+}
+
+/// PB2 is after the journal acknowledgement and before the one-call permit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_e2_effect_interrupted_before_start_is_absent_on_lookup() {
+    let mut k = Keyed::start(KEEPS_KEYS, None, Budgets::default()).await;
+    k.e.daemon
+        .restart_with_failpoints("executor.pb2=error")
+        .await;
+    assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
+    let (request, grants) = k.e.network_call(&k.installation, &k.origin, 10).await;
+    assert!(matches!(
+        k.e.invoke(request, grants).await,
+        Reply::Reported { .. }
+    ));
+    k.e.daemon.restart().await;
+    assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
+    k.result(
+        request,
+        rtk_proto::ResultStatus::Failed(Outcome::Failed),
+        &[],
+    )
+    .await;
+    assert!(k.fake.counts().lookups > 0);
+    assert_eq!(k.fake.counts().requests, 0);
+    assert!(k.unknown().await.effects.is_empty());
+}
+
+/// A missing key alone permits a same-key retry inside the invocation. A final
+/// negative after the invocation closes the original request without another POST.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_e2_effect_confirmed_absent_after_restart_fails_the_original_request_once() {
+    let mut k = Keyed::start(KEEPS_KEYS, None, Budgets::default()).await;
+    for _ in 0..rtk_wasm::E2_SENDS {
+        k.fake.queue(rtk_testkit::Disposition::FailBefore(503));
+    }
+    let (request, grants) = k.e.network_call(&k.installation, &k.origin, 10).await;
+    assert!(matches!(
+        outcome_of(k.e.invoke(request, grants).await),
+        Outcome::OutcomeUnknown { .. }
+    ));
+    assert_eq!(k.unknown().await.effects.len(), 1);
+    drop(k.e.daemon.process.take());
+    k.fake.confirm_absence(effect_key(&k.fake.requests()));
+    k.e.daemon.restart().await;
+    assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
+    let status = rtk_proto::ResultStatus::Failed(Outcome::Failed);
+    let result = k.result(request, status.clone(), &[]).await;
+    assert!(k.unknown().await.effects.is_empty());
+    k.e.daemon.restart().await;
+    assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
+    assert_eq!(k.result(request, status, &[]).await, result);
+    let counts = k.fake.counts();
+    assert_eq!(
+        (counts.requests, counts.performed),
+        (u64::from(rtk_wasm::E2_SENDS), 0)
+    );
 }
 
 /// PRD §10.2, §10.1: a system that breaks its contract gets a bounded number of sends. "Not found"
