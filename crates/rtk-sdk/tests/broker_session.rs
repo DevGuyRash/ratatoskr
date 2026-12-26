@@ -237,30 +237,29 @@ async fn offline_reports(cut: bool, refuse: bool) {
     close_broker_client(a).await;
     assert_eq!(alice.endpoint.denial(asked).await.unwrap(), None);
 
-    let dial = |cut, seen| Probe {
-        inner: world.connector(),
-        watch: Watch::Write {
-            message: asked,
-            denial: true,
-            cut,
-        },
-        seen,
+    let dial = |cut| {
+        Probe::new(
+            world.connector(),
+            Watch::Write {
+                message: asked,
+                denial: true,
+                cut,
+            },
+        )
     };
-    let writes = std::sync::Arc::new(AtomicUsize::new(0));
     if cut {
-        let first = BrokerClient::start(bob.endpoint.clone(), dial(true, writes.clone()));
-        tokio::time::timeout(WAIT, async {
-            while writes.load(Ordering::SeqCst) == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+        let (connector, writes) = dial(true);
+        let first = BrokerClient::start(bob.endpoint.clone(), connector);
+        eventually(&bob.endpoint, || async {
+            writes.seen.load(Ordering::SeqCst) == 1
         })
-        .await
-        .unwrap();
+        .await;
         first.close().await;
         assert_eq!(count(&records(&bob), "denial-out"), 1);
         bob.reopen(&world.pki).await;
     }
-    let b = BrokerClient::start(bob.endpoint.clone(), dial(false, writes.clone()));
+    let (connector, writes) = dial(false);
+    let b = BrokerClient::start(bob.endpoint.clone(), connector);
     let c = BrokerClient::start(carol.endpoint.clone(), world.connector());
     for (member, status) in [
         (
@@ -280,7 +279,7 @@ async fn offline_reports(cut: bool, refuse: bool) {
         })
         .await;
     }
-    assert!(writes.load(Ordering::SeqCst) >= 1 + usize::from(cut));
+    assert!(writes.accepted.load(Ordering::SeqCst));
     carol.endpoint.request_space_leave(space).await.unwrap();
     eventually(&carol.endpoint, || async {
         let info = carol.endpoint.space_info(space).await.unwrap();
@@ -296,19 +295,15 @@ async fn offline_reports(cut: bool, refuse: bool) {
     b.close().await;
     c.close().await;
 
-    let reads = std::sync::Arc::new(AtomicUsize::new(0));
+    let (connector, reads) = Probe::new(
+        world.connector(),
+        Watch::Read {
+            space,
+            blocked: Default::default(),
+        },
+    );
     let a = if refuse {
-        BrokerClient::start(
-            alice.endpoint.clone(),
-            Probe {
-                inner: world.connector(),
-                watch: Watch::Read {
-                    space,
-                    blocked: Default::default(),
-                },
-                seen: reads.clone(),
-            },
-        )
+        BrokerClient::start(alice.endpoint.clone(), connector)
     } else {
         BrokerClient::start(alice.endpoint.clone(), world.connector())
     };
@@ -334,7 +329,7 @@ async fn offline_reports(cut: bool, refuse: bool) {
     let info = alice.endpoint.space_info(space).await.unwrap();
     assert!(!info.devices.contains(&carol.device), "she left before");
     if refuse {
-        assert!(reads.load(Ordering::SeqCst) >= 2);
+        assert!(reads.seen.load(Ordering::SeqCst) >= 2);
     }
     sent(&alice, &a, space).await;
     a.close().await;

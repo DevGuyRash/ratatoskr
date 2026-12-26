@@ -8,11 +8,20 @@ mod common;
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod sdk;
 
+#[path = "../../rtk-sdk/tests/common/report_probe.rs"]
+mod report_probe;
+
 use common::{Backend, Db, Env, SqlParam, Start};
+use report_probe::{Probe, Watch};
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_env::failpoints::{self, Action};
+use rtk_proto::{Audience, Issuer, Payload, ReceiptKind, ResultStatus};
 use rtk_sdk::{BrokerClient, OutboxId, SpaceKind};
-use rtk_types::SpaceId;
+use rtk_types::{DurationMs, Generation, Kind, MessageRef, RequestId, SpaceId, WakeLevel};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 
 static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -53,6 +62,18 @@ struct World {
     space: SpaceId,
 }
 
+fn connector(env: &Env, pki: &sdk::Pki, address: std::net::SocketAddr) -> rtk_sdk::WssConnector {
+    rtk_sdk::WssConnector::new(
+        sdk::loopback_network(&env.ca, pki.clock.clone(), &[address.port()]),
+        rtk_net::Destination::parse(&format!("wss://{address}/v1/ws")).unwrap(),
+        rtk_net::Limits {
+            request_bytes: rtk_proto::MAX_FRAME_LEN,
+            response_bytes: rtk_proto::MAX_FRAME_LEN,
+            ..Default::default()
+        },
+    )
+}
+
 impl World {
     async fn new(env: Env) -> Self {
         let mut pki = sdk::system_pki();
@@ -74,15 +95,7 @@ impl World {
             for other in &people {
                 sdk::introduce(&other.member, &member).await;
             }
-            let connector = rtk_sdk::WssConnector::new(
-                sdk::loopback_network(&env.ca, pki.clock.clone(), &[address.port()]),
-                rtk_net::Destination::parse(&format!("wss://{address}/v1/ws")).unwrap(),
-                rtk_net::Limits {
-                    request_bytes: rtk_proto::MAX_FRAME_LEN,
-                    response_bytes: rtk_proto::MAX_FRAME_LEN,
-                    ..Default::default()
-                },
-            );
+            let connector = connector(&env, &pki, address);
             let client = BrokerClient::start_bootstrap(member.endpoint.clone(), connector);
             client.connected(sdk::WAIT).await.unwrap();
             people.push(Seat { member, client });
@@ -139,7 +152,7 @@ impl World {
 
     /// The server is told to stop when what `act` sends is on its disk and nothing says so yet, and
     /// is started again.
-    async fn stopped_in_the_gap(&mut self, act: impl AsyncFnOnce(&Self) -> OutboxId) -> OutboxId {
+    async fn stopped_in_the_gap<T>(&mut self, act: impl AsyncFnOnce(&Self) -> T) -> T {
         let before = self.held().await;
         let gap = Held::at(STORED, 1_500);
         let id = act(self).await;
@@ -161,10 +174,7 @@ impl World {
 
     /// The server's PostgreSQL is restarted, as for an update, when what `act` sends is on its disk
     /// and it has not said so yet. It stays away long enough for the device to send that again.
-    async fn database_restarted_in_the_gap(
-        &mut self,
-        act: impl AsyncFnOnce(&Self) -> OutboxId,
-    ) -> OutboxId {
+    async fn database_restarted_in_the_gap<T>(&mut self, act: impl AsyncFnOnce(&Self) -> T) -> T {
         let before = self.held().await;
         let pg = self.env.pg.as_ref().unwrap();
         let database = pg.cluster.connect(&pg.primary).await;
@@ -375,4 +385,340 @@ async fn a_commit_stored_while_the_database_restarts_is_made_once() {
     let mut world = World::new(env).await;
     let id = world.database_restarted_in_the_gap(remove_carol).await;
     is_made_once(world, id).await;
+}
+
+struct Answers(AtomicUsize);
+impl rtk_sdk::ExternalSystem for Answers {
+    fn declaration(&self) -> rtk_sdk::ExternalDeclaration {
+        rtk_sdk::ExternalDeclaration {
+            durable_external_keys: false,
+            external_lookup: false,
+            external_retention: DurationMs::ZERO,
+            duplicate_tolerant: false,
+        }
+    }
+    fn target(&self) -> &str {
+        "https://answers.invalid/"
+    }
+    async fn call(&self, _: &rtk_sdk::EffectPermit, _: &str, _: &[u8]) -> rtk_sdk::CallResult {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        rtk_sdk::CallResult::Done(rtk_sdk::ExternalResponse {
+            status: Some(200),
+            body: b"for Alice".to_vec(),
+        })
+    }
+    async fn lookup(&self, _: &rtk_sdk::EffectPermit) -> rtk_sdk::LookupAnswer {
+        rtk_sdk::LookupAnswer::Unknown
+    }
+}
+
+async fn say(
+    member: &sdk::Member,
+    client: &BrokerClient,
+    space: SpaceId,
+    text: &str,
+) -> MessageRef {
+    let endpoint = &member.endpoint;
+    let thread = endpoint.space_info(space).await.unwrap().main_thread;
+    let id = endpoint
+        .send_text(space, thread, text.into())
+        .await
+        .unwrap();
+    client.wait_accepted(id, PATIENCE).await.unwrap();
+    endpoint.sent_ref(id).await.unwrap()
+}
+
+async fn reads(member: &sdk::Member, message: MessageRef, expected: &str) {
+    let endpoint = &member.endpoint;
+    sdk::eventually(endpoint, || async {
+        endpoint
+            .body(message)
+            .await
+            .is_ok_and(|body| matches!(body.payload, Payload::Text(text) if text.text == expected))
+    })
+    .await;
+}
+
+async fn ask(world: &World, recipient: rtk_types::PrincipalId) -> (OutboxId, RequestId) {
+    let space = world.space;
+    let alice = &world.people[0].member.endpoint;
+    let hour = DurationMs::from_hours(1);
+    let rights = [rtk_policy::Right::new(sdk::NOTIFY_E3).unwrap()].into();
+    let capability = alice
+        .grant_capability(space, alice.device_key(), rights, hour)
+        .await
+        .unwrap();
+    alice
+        .request(rtk_sdk::RequestSpec {
+            space,
+            thread: alice.space_info(space).await.unwrap().main_thread,
+            op: sdk::NOTIFY_E3.into(),
+            args: Vec::new(),
+            capability,
+            deadline: alice.now().saturating_add(hour),
+            parent: None,
+            audience: Audience::Principals([recipient].into()),
+            wake: WakeLevel::None,
+            wake_targets: Default::default(),
+        })
+        .await
+        .unwrap()
+}
+
+fn resume(member: &sdk::Member, connector: impl rtk_sdk::Connector) -> BrokerClient {
+    let client = BrokerClient::start_bootstrap(member.endpoint.clone(), connector);
+    client.flush();
+    client
+}
+
+async fn execute(
+    world: &World,
+    mut bob: sdk::Member,
+    asked: MessageRef,
+    request: RequestId,
+    next: MessageRef,
+) -> MessageRef {
+    let space = asked.space;
+    let dial = |cut| {
+        Probe::new(
+            connector(&world.env, &world.pki, world.address),
+            Watch::Write {
+                message: asked,
+                denial: false,
+                cut,
+            },
+        )
+    };
+    let (connector, first_write) = dial(true);
+    let first = resume(&bob, connector);
+    sdk::eventually(&bob.endpoint, || async {
+        first_write.seen.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    first.close().await;
+    bob.reopen(&world.pki).await;
+    let (connector, replay) = dial(false);
+    let client = resume(&bob, connector);
+    reads(&bob, next, "after the request").await;
+    sdk::eventually(&bob.endpoint, || async {
+        replay.accepted.load(Ordering::SeqCst)
+    })
+    .await;
+    let snapshot = bob
+        .endpoint
+        .request_snapshot(space, request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.message, asked);
+    let runner = rtk_sdk::EffectRunner::new(bob.endpoint.clone());
+    runner
+        .claim(&client, space, request, Generation(1))
+        .await
+        .unwrap();
+    let progress = bob
+        .endpoint
+        .progress_for_request(space, request, "halfway".into())
+        .await
+        .unwrap();
+    client.wait_accepted(progress, sdk::WAIT).await.unwrap();
+    let answers = Answers(AtomicUsize::new(0));
+    let outcome = runner.run(&client, space, request, &answers).await.unwrap();
+    assert_eq!(answers.0.load(Ordering::SeqCst), 1);
+    let rtk_sdk::EffectOutcome::Done { result, .. } = outcome else {
+        panic!("request did not complete")
+    };
+    let after = say(&bob, &client, space, "after the result").await;
+    assert!(after.seq > result.seq);
+    client.close().await;
+    after
+}
+
+async fn check_history(
+    alice: &sdk::Member,
+    carol: &sdk::Member,
+    asked: MessageRef,
+    request: RequestId,
+) {
+    let space = asked.space;
+    let owner = &alice.endpoint;
+    let held = owner
+        .request_snapshot(space, request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(held.message, asked);
+    let history = owner.history(space).await.unwrap();
+    for kind in [Kind::Request, Kind::Result] {
+        assert_eq!(
+            history.iter().filter(|row| row.kind == kind).count(),
+            1,
+            "{kind:?}"
+        );
+    }
+    let mut counts = (0, 0, 0, 0);
+    for entry in history {
+        let message = entry.message;
+        if message.seq < asked.seq {
+            continue;
+        }
+        let Ok(body) = owner.body(message).await else {
+            continue;
+        };
+        match body.payload {
+            Payload::Request(_) => {
+                assert_eq!(message, asked);
+                counts.0 += 1;
+            }
+            Payload::Progress(progress) => {
+                assert_eq!(progress.request, request);
+                counts.1 += 1;
+            }
+            Payload::Control(rtk_proto::ControlPayload::OutcomeDetails { .. }) => counts.2 += 1,
+            Payload::Result(result) => {
+                assert_eq!(held.result, Some((ResultStatus::Completed, message)));
+                assert_eq!(result.request, request);
+                assert_eq!(result.status, ResultStatus::Completed);
+                assert_eq!(result.output, b"for Alice");
+                counts.3 += 1;
+            }
+            _ => continue,
+        }
+        let header = carol
+            .endpoint
+            .history_entry(message)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(header.status, rtk_sdk::HistoryStatus::NotAddressed);
+        assert!(carol.endpoint.body(message).await.is_err());
+    }
+    assert_eq!(
+        counts,
+        (1, 2, 1, 1),
+        "request, claim and progress, details, result"
+    );
+}
+
+async fn late_reports(backend: Backend) {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let Some(env) = Env::new(backend).await else {
+        eprintln!("Skipped restricted request on {backend:?}: backend unavailable");
+        return;
+    };
+    let mut world = World::new(env).await;
+    let space = world.space;
+    let owner = &world.people[0];
+    let template = world.pki.template(rtk_policy::SpaceTemplate::Team);
+    let healthy = owner
+        .member
+        .endpoint
+        .create_space(template, SpaceKind::Group)
+        .await
+        .unwrap();
+    owner
+        .member
+        .endpoint
+        .publish_space(&owner.client, healthy)
+        .await
+        .unwrap();
+    owner.client.flush();
+    joins(owner, &world.people[2], healthy).await;
+    let baseline = say(&owner.member, &owner.client, healthy, "before").await;
+    reads(&world.people[2].member, baseline, "before").await;
+    for seat in &world.people {
+        sdk::confirm_growth(&seat.member, space).await;
+        seat.member
+            .endpoint
+            .acknowledge_membership(space, None)
+            .await
+            .unwrap();
+    }
+    // No recipient can report the request while its author is still online.
+    let Seat {
+        member: mut carol,
+        client,
+    } = world.people.pop().unwrap();
+    client.close().await;
+    let Seat {
+        member: bob,
+        client,
+    } = world.people.pop().unwrap();
+    client.close().await;
+    let recipient = bob.principal;
+    let act = async |world: &World| ask(world, recipient).await;
+    let (id, request) = match backend {
+        Backend::Sqlite => world.stopped_in_the_gap(act).await,
+        Backend::Postgres => world.database_restarted_in_the_gap(act).await,
+    };
+    let Seat {
+        member: alice,
+        client,
+    } = world.people.pop().unwrap();
+    let accepted = client.wait_accepted(id, PATIENCE).await.unwrap();
+    let asked = alice.endpoint.sent_ref(id).await.unwrap();
+    assert_eq!(asked.seq, accepted);
+    let next = say(&alice, &client, space, "after the request").await;
+    assert_eq!(next.seq.0, accepted.0 + 1);
+    client.close().await;
+
+    let issuer = Issuer::Device(bob.device);
+    let after = execute(&world, bob, asked, request, next).await;
+    let dial = || connector(&world.env, &world.pki, world.address);
+    carol.reopen(&world.pki).await;
+    let c = resume(&carol, dial());
+    reads(&carol, next, "after the request").await;
+    reads(&carol, after, "after the result").await;
+
+    let blocked = Arc::new(AtomicBool::new(true));
+    let (connector, pages) = Probe::new(
+        dial(),
+        Watch::Read {
+            space,
+            blocked: blocked.clone(),
+        },
+    );
+    let a = resume(&alice, connector);
+    sdk::eventually(&alice.endpoint, || async {
+        pages.seen.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    let other = say(&alice, &a, healthy, "while the reports wait").await;
+    reads(&carol, other, "while the reports wait").await;
+    let delivered = async || {
+        alice
+            .endpoint
+            .receipts(asked)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.issuer() == issuer && r.kind() == ReceiptKind::DeliveredToEndpoint)
+            .count()
+    };
+    assert_eq!(delivered().await, 0);
+    blocked.store(false, Ordering::SeqCst);
+    sdk::eventually(&alice.endpoint, || async { delivered().await == 1 }).await;
+    assert!(pages.seen.load(Ordering::SeqCst) >= 2);
+    reads(&alice, after, "after the result").await;
+    check_history(&alice, &carol, asked, request).await;
+    a.close().await;
+    let a = resume(&alice, dial());
+    let last = say(&alice, &a, space, "back again").await;
+    reads(&carol, last, "back again").await;
+    check_history(&alice, &carol, asked, request).await;
+    assert_eq!(delivered().await, 1);
+    a.close().await;
+    c.close().await;
+    world.close().await;
+    eprintln!("Completed restricted request and late reports on {backend:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restricted_request_and_late_reports_on_sqlite() {
+    late_reports(Backend::Sqlite).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restricted_request_and_late_reports_on_postgres() {
+    late_reports(Backend::Postgres).await;
 }

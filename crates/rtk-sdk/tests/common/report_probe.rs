@@ -21,18 +21,38 @@ pub enum Watch {
     },
 }
 
+#[derive(Default)]
+pub struct Observed {
+    pub seen: AtomicUsize,
+    pub accepted: AtomicBool,
+}
+
 pub struct Probe<T> {
-    pub inner: T,
-    pub watch: Watch,
-    pub seen: Arc<AtomicUsize>,
+    inner: T,
+    watch: Watch,
+    observed: Arc<Observed>,
+    pending: Option<u64>,
+}
+
+impl Probe<WssConnector> {
+    pub fn new(inner: WssConnector, watch: Watch) -> (Self, Arc<Observed>) {
+        let observed = Arc::new(Observed::default());
+        (
+            Self {
+                inner,
+                watch,
+                observed: observed.clone(),
+                pending: None,
+            },
+            observed,
+        )
+    }
 }
 
 impl Connector for Probe<WssConnector> {
     type Transport = Probe<WssTransport>;
     async fn connect(&mut self) -> rtk_sdk::Result<(Self::Transport, Option<[u8; 32]>)> {
-        if !matches!(self.watch, Watch::Write { cut: false, .. })
-            && self.seen.load(Ordering::SeqCst) > 0
-        {
+        if self.observed.seen.load(Ordering::SeqCst) > 0 {
             return Err(TransportError::Closed.into());
         }
         let (inner, exporter) = self.inner.connect().await?;
@@ -40,7 +60,8 @@ impl Connector for Probe<WssConnector> {
             Probe {
                 inner,
                 watch: self.watch.clone(),
-                seen: self.seen.clone(),
+                observed: self.observed.clone(),
+                pending: None,
             },
             exporter,
         ))
@@ -58,41 +79,49 @@ impl FrameTransport for Probe<WssTransport> {
         else {
             return self.inner.send(frame).await;
         };
-        let reports = rtk_sdk::SessionBatch::open(&frame).is_ok_and(|batch| {
-            batch.statement.frames.iter().any(|item| {
-                if denial {
-                    item.open::<rtk_proto::Denial>()
-                        .is_ok_and(|d| d.message == message)
-                } else {
-                    item.open::<rtk_proto::Receipts>().is_ok_and(|page| {
-                        page.receipts.iter().any(|receipt| {
-                            receipt.statement.subject()
-                                == &rtk_proto::ReceiptSubject::Message(message)
-                                && receipt.statement.kind()
-                                    == rtk_proto::ReceiptKind::DeliveredToEndpoint
+        let corr = rtk_sdk::SessionBatch::open(&frame).ok().and_then(|batch| {
+            batch
+                .statement
+                .frames
+                .iter()
+                .find(|item| {
+                    if denial {
+                        item.open::<rtk_proto::Denial>()
+                            .is_ok_and(|d| d.message == message)
+                    } else {
+                        item.open::<rtk_proto::Receipts>().is_ok_and(|page| {
+                            page.receipts.iter().any(|receipt| {
+                                receipt.statement.subject()
+                                    == &rtk_proto::ReceiptSubject::Message(message)
+                                    && receipt.statement.kind()
+                                        == rtk_proto::ReceiptKind::DeliveredToEndpoint
+                            })
                         })
-                    })
-                }
-            })
+                    }
+                })
+                .map(|item| item.corr)
         });
         self.inner.send(frame).await?;
-        if reports {
-            self.seen.fetch_add(1, Ordering::SeqCst);
+        if corr.is_some() {
+            self.pending = corr;
+            self.observed.seen.fetch_add(1, Ordering::SeqCst);
         }
         Ok(())
     }
     async fn recv(&mut self) -> Result<Frame, TransportError> {
-        if matches!(self.watch, Watch::Write { cut: true, .. })
-            && self.seen.load(Ordering::SeqCst) > 0
-        {
+        if matches!(self.watch, Watch::Write { cut: true, .. }) && self.pending.is_some() {
             return Err(TransportError::Closed);
         }
         let frame = self.inner.recv().await?;
+        if self.pending == Some(frame.corr) && frame.open::<rtk_broker::wire::Accepted>().is_ok() {
+            self.observed.accepted.store(true, Ordering::SeqCst);
+        }
         if let Watch::Read { space, blocked } = &self.watch
             && frame
                 .open::<rtk_broker::wire::KeptReports>()
                 .is_ok_and(|p| p.space == *space)
-            && (self.seen.fetch_add(1, Ordering::SeqCst) == 0 || blocked.load(Ordering::SeqCst))
+            && (self.observed.seen.fetch_add(1, Ordering::SeqCst) == 0
+                || blocked.load(Ordering::SeqCst))
         {
             return Frame::wrap(
                 frame.corr,
