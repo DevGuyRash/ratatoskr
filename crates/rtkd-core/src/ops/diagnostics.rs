@@ -260,7 +260,14 @@ async fn explain(
         rtk_api::dto::ExplainTarget::Bridge(id) => {
             let (view, revoked) = super::bridge::diagnostic(context, *id).await?;
             let mut result = metadata_result(input.target.clone());
+            #[cfg(feature = "notify")]
+            let posts = mirror_history(endpoint, &view).await?;
+            #[cfg(not(feature = "notify"))]
+            let posts: Vec<(rtk_types::MessageRef, rtk_types::Timestamp, bool)> = Vec::new();
             result.detail = Some(serde_json::json!({
+                "posts": posts.iter().map(|(message, at, placeholder)| serde_json::json!({
+                    "message": message, "reported_at": at, "placeholder": placeholder,
+                })).collect::<Vec<_>>(),
                 "bridge": view,
                 "plaintext_recipient": format!(
                     "{} (operated by {}) and {} read what crosses; the platform keeps what it receives",
@@ -282,8 +289,8 @@ async fn explain(
                     "the bridge member {} is a declared plaintext recipient; the {:?} platform keeps what it receives",
                     view.principal, view.platform
                 ),
-                deliveries: vec![],
-                notices: vec![],
+                deliveries: posts.iter().map(|(_, at, _)| delivered(*at)).collect(),
+                notices: posts.iter().filter(|(_, _, placeholder)| *placeholder).map(|(_, at, _)| delivered(*at)).collect(),
                 redemptions: 0,
                 fetches: 0,
                 coarse_ip_classes: vec![],
@@ -697,6 +704,32 @@ async fn read_execution_evidence(
             .collect(),
     })
 }
+fn delivered(at: rtk_types::Timestamp) -> rtk_api::dto::TraceStep {
+    rtk_api::dto::TraceStep { stage: rtk_api::dto::TraceStage::Delivered, at, outcome: None }
+}
+
+/// Only the attached principal can attest to a post. Keep the newest 128 reports.
+#[cfg(feature = "notify")]
+async fn mirror_history(endpoint: &rtk_sdk::Endpoint, view: &rtk_api::dto::BridgeView) -> Result<Vec<(rtk_types::MessageRef, rtk_types::Timestamp, bool)>> {
+    let mut posts = std::collections::VecDeque::new();
+    let mut after = rtk_types::Seq(0);
+    loop {
+        let page = rtk_bridges::dialogue::read(endpoint, view.space, after, 128).await.map_err(domain)?;
+        let full = page.len() == 128;
+        for (record, dialogue) in page {
+            after = record.message.seq;
+            if record.sender == view.principal
+                && let Some(rtk_bridges::dialogue::Dialogue::Mirrored { registration, message, placeholder }) = dialogue
+                && registration == view.registration && message.space == view.space && message.seq < after
+            {
+                if posts.len() == 128 { posts.pop_front(); }
+                posts.push_back((message, record.delivered_at, placeholder));
+            }
+        }
+        if !full { return Ok(posts.into()); }
+    }
+}
+
 fn registration_report(revoked: bool) -> rtk_explain::explain::RegistrationReport {
     rtk_explain::explain::RegistrationReport {
         state: if revoked {

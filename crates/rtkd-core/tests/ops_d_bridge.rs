@@ -391,7 +391,7 @@ async fn scenario() {
     })
     .await;
     base.says(&base.alice, &base.a, "hello from alice").await;
-    base.says(&base.bob, &base.b, "bob never published an opt-in")
+    let withheld = base.says(&base.bob, &base.b, "bob never published an opt-in")
         .await;
     let report = base.bridge.mirror_pass(&registration).await.unwrap();
     assert_eq!((report.posted, report.withheld), (1, 1), "{report:?}");
@@ -403,6 +403,19 @@ async fn scenario() {
             .any(|text| text.contains("bob never published")),
         "an author who did not opt in is never mirrored as content"
     );
+
+    let trace = sdk_until(&base, || async {
+        let trace = completed(daemon.call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Bridge(id), diagram: false,
+        }).await);
+        (trace.registration.as_ref()?.deliveries.len() == 2).then_some(trace)
+    }).await;
+    assert_eq!(trace.registration.unwrap().notices.len(), 1);
+    let detail = trace.detail.unwrap();
+    assert_eq!(detail["posts"][0]["placeholder"], false);
+    assert_eq!(detail["posts"][1]["placeholder"], true);
+    assert_eq!(detail["posts"][1]["message"], serde_json::json!(withheld));
+    assert!(!detail.to_string().contains("bob never published"));
 
     // Linking: the bridge posts a one-time code to the platform account, the member confirms it
     // on an enrolled device (PRD §17.6 identity).
