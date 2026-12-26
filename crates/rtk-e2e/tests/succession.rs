@@ -192,15 +192,7 @@ impl World<SqlitePrimaryStore, SqliteJournalStore> {
 impl<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static> World<P, J> {
     fn with_stores(primary: P, authority: J, evidence: J, env: Env) -> Self {
         let mut pki = sdk::system_pki();
-        let mut signing = zeroize::Zeroizing::new([0; 32]);
-        rtk_crypto::hkdf_sha256(
-            b"ratatoskr.broker.keys/1",
-            &env.seed,
-            b"ratatoskr.broker.signing",
-            &mut *signing,
-        )
-        .unwrap();
-        pki.broker = SigningKey::generate(&mut SeededRng::from_seed(*signing), KeyClass::Broker);
+        pki.broker = signer(&env.seed);
         Self {
             primary,
             authority,
@@ -279,6 +271,18 @@ impl<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static> Wor
             Err(rtk_store::StoreError::Fenced)
         ));
     }
+}
+
+fn signer(seed: &[u8; 32]) -> SigningKey {
+    let mut signing = zeroize::Zeroizing::new([0; 32]);
+    rtk_crypto::hkdf_sha256(
+        b"ratatoskr.broker.keys/1",
+        seed,
+        b"ratatoskr.broker.signing",
+        &mut *signing,
+    )
+    .unwrap();
+    SigningKey::generate(&mut SeededRng::from_seed(*signing), KeyClass::Broker)
 }
 
 const SECOND: [u8; 32] = [91; 32];
@@ -517,6 +521,27 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     }
     let proposal = world.propose(space, SECOND).await.unwrap();
     assert_eq!(proposal.history.len() as u64, tip.0);
+    let inspection = rtk_broker::succession::Offer {
+        checked_at: pki
+            .now()
+            .checked_sub(rtk_types::DurationMs::from_mins(6))
+            .unwrap(),
+        proposal: proposal.clone(),
+    };
+    let stale = rtk_proto::Signed::sign(inspection.clone(), &signer(&SECOND)).unwrap();
+    assert_eq!(
+        owner.inspect_succession(stale).await.unwrap_err().outcome(),
+        Outcome::PolicyStaleSyncRequired
+    );
+    let untrusted = rtk_proto::Signed::sign(inspection, &pki.broker).unwrap();
+    assert_eq!(
+        owner
+            .inspect_succession(untrusted)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::SignatureInvalid
+    );
     assert_eq!(
         world.propose(space, [93; 32]).await.unwrap_err().outcome(),
         Outcome::PolicyDenied

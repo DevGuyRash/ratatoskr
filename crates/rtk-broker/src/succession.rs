@@ -35,7 +35,12 @@ fn fenced() -> BrokerError {
 }
 
 /// A fresh proof of the shared checkpoint from the server named in the plan.
-impl Statement for Proposal {
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Offer {
+    pub checked_at: Timestamp,
+    pub proposal: Proposal,
+}
+impl Statement for Offer {
     fn statement_class(&self) -> StatementClass {
         StatementClass::new("ratatoskr.succession.offer", KeyClass::Broker)
     }

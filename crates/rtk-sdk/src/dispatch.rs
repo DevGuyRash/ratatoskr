@@ -361,7 +361,7 @@ fn other_own_devices(ctx: &mut Ctx<'_>, space: SpaceId, me: PrincipalId) -> Resu
     // The group that just decrypted the message: a roster that cannot be read is a fault of this
     // endpoint, and must not read as "no other device" (a per-principal view would then not be
     // coordinated across this principal's devices).
-    crate::endpoint::with_mls(ctx, |p, v| {
+    crate::endpoint::with_space_mls(ctx, space, |p, v| {
         Ok(rtk_mls::Group::from_space(space)
             .info(p, v)?
             .members

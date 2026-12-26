@@ -1385,7 +1385,7 @@ fn sign_and_link(
 /// Prepare only the next send. Ordinary transmission must not load or encrypt an entire
 /// offline backlog before the first frame can leave (§5, bounded backpressure).
 pub(crate) fn prepare_space(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
-    if crate::recovery_evidence::require_ready(ctx).is_err() {
+    if crate::succession::require_ready(ctx, space).is_err() {
         return Ok(());
     }
     let mut record = space::load(ctx.tx, space)?;
@@ -1755,7 +1755,7 @@ fn refresh_stale(ctx: &mut Ctx<'_>, entry: &mut OutboxEntry) -> Result<()> {
     let EntryState::Prepared { mls, header, .. } = &entry.state else {
         return Ok(());
     };
-    let epoch = with_mls(ctx, |p, v| {
+    let epoch = crate::endpoint::with_space_mls(ctx, entry.space, |p, v| {
         Ok(Group::from_space(entry.space).info(p, v)?.epoch)
     })?;
     let record = space::load(ctx.tx, entry.space)?;
@@ -1931,9 +1931,7 @@ pub(crate) fn sendable(
     reading: &Reading,
 ) -> Result<Vec<(OutboxId, SendMessage)>> {
     let unread = &reading.unread;
-    if crate::recovery_evidence::require_ready(ctx).is_err()
-        || crate::contradiction::device_lost(ctx.tx)?
-    {
+    if crate::contradiction::device_lost(ctx.tx)? {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
@@ -1944,6 +1942,9 @@ pub(crate) fn sendable(
             .as_ref()
             .is_some_and(|set| !set.contains(&space.space))
         {
+            continue;
+        }
+        if crate::succession::require_ready(ctx, space.space).is_err() {
             continue;
         }
         // Most spaces have nothing to do in most passes. Each step below reads the space's whole

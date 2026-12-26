@@ -1181,7 +1181,10 @@ async fn drive<C: Connector>(
                     && !rotated_refused
                     && endpoint.rotation_journaled().await.unwrap_or(false);
                 let evidence_key = match space {
-                    Some(id) => endpoint.sequencer_key(id).await.ok(),
+                    Some(id) => endpoint
+                        .run(move |ctx| crate::succession::candidate(ctx.tx, id))
+                        .await
+                        .ok(),
                     None => Some(endpoint.inner.trust.broker),
                 };
                 let end = run_session(
@@ -1378,6 +1381,21 @@ where
         corr: 0,
         body,
     })
+}
+
+/// Before subscribing, the only expected response is to this query.
+async fn initial_answer<T: FrameTransport>(
+    session: &mut Session<T>,
+    mut query: Frame,
+) -> Result<Frame> {
+    let corr = session.corr();
+    query.corr = corr;
+    session.send(vec![query]).await?;
+    let answer = recv_within(&mut session.transport, HANDSHAKE_DEADLINE).await?;
+    if answer.corr != corr {
+        return Err(Outcome::Malformed.into());
+    }
+    Ok(answer)
 }
 
 /// Read the authority feeds before this session asks for the messages that waited (§5.1), where
@@ -1714,7 +1732,7 @@ async fn run_session<T: FrameTransport>(
         rotated,
     } = mode;
     let mut route_change = endpoint.inner.route_change.subscribe();
-    let (initial_spaces, route, session) = steps
+    let (initial_spaces, route, broker_key, session) = steps
         .take(SessionStep::Start, async {
             let (spaces, route, broker) = endpoint
                 .run(move |ctx| {
@@ -1729,6 +1747,7 @@ async fn run_session<T: FrameTransport>(
             Ok((
                 spaces,
                 route,
+                broker,
                 handshake(endpoint, transport, exporter, rotated, broker, proof).await?,
             ))
         })
@@ -1737,6 +1756,61 @@ async fn run_session<T: FrameTransport>(
         Ok(session) => session,
         Err(end) => return Ok(end),
     };
+    if let Some(space) = space {
+        // Compare the state as reopened, before adopting an appointment
+        // advances the local counter. No scoped work is released until the
+        // verified decision below actually pins this key.
+        if endpoint.startup_state() == crate::StartupState::Synchronizing {
+            let (nonce, query) = endpoint
+                .run(move |ctx| {
+                    let state = crate::recovery_evidence::one_space(ctx, space)?;
+                    let nonce = ctx.random();
+                    let challenge = crate::StartupChallenge {
+                        nonce,
+                        local: Signed::sign(state, ctx.inner.keys().signing())?,
+                    };
+                    let cap = caps::SIGNATURE_BINDING
+                        .parse()
+                        .map_err(|_| SdkError::Invalid("capability"))?;
+                    Ok((
+                        nonce,
+                        domain_frame(ctx, cap, "endpoint.startup".into(), challenge)?,
+                    ))
+                })
+                .await?;
+            let reply = initial_answer(&mut session, query).await?;
+            crate::succession::compare(
+                endpoint,
+                space,
+                broker_key,
+                nonce,
+                rtk_codec::from_slice(&reply.body)?,
+            )
+            .await?;
+        }
+        if let Some(proposal) = crate::succession::pending(endpoint, space).await? {
+            if proposal.successor != broker_key {
+                return Err(Outcome::Fenced.into());
+            }
+            let query = Frame {
+                cap: caps::SIGNATURE_BINDING
+                    .parse()
+                    .map_err(|_| SdkError::Invalid("capability"))?,
+                op: rtk_broker::succession::INSTALLED.into(),
+                corr: 0,
+                body: rtk_codec::to_vec(&space)?,
+            };
+            let reply = initial_answer(&mut session, query).await?;
+            let (decision, installed) = rtk_codec::from_slice(&reply.body)?;
+            endpoint
+                .adopt_succession(proposal, decision, installed)
+                .await?;
+            route_change.borrow_and_update();
+        }
+        if endpoint.sequencer_key(space).await? != broker_key {
+            return Err(Outcome::Fenced.into());
+        }
+    }
     if rotated {
         endpoint.switch_device_key().await?;
     }

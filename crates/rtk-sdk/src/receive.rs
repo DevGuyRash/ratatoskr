@@ -1878,7 +1878,7 @@ fn process_delivery(
     deliver: Deliver,
     bundle_state: Option<crate::InboxState>,
 ) -> Result<Processed> {
-    if crate::recovery_evidence::require_ready(ctx).is_err() {
+    if crate::succession::require_ready(ctx, deliver.annotation.statement.space).is_err() {
         return Ok(Processed::Wait);
     }
     let annotation = deliver.annotation.clone();
@@ -2441,7 +2441,7 @@ fn foreign_delivery(
                 sender,
             ))));
         }
-        with_mls(ctx, |p, v| {
+        crate::endpoint::with_space_mls(ctx, space_id, |p, v| {
             let group = Group::from_space(space_id);
             match group.process(p, &mls, &header, v)? {
                 rtk_mls::Processed::Application(app) => {

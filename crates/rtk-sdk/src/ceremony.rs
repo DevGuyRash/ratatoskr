@@ -573,7 +573,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             statement,
         } => {
             text.push_str(&format!(
-                "Appoint broker {} to sequence space {} in place of broker {} at generation {}.\nKeep history through position {} (hash {}). This device can approve no other appointment for this generation.\nAppoint it?\n",
+                "Appoint broker {} to sequence space {} in place of broker {} at generation {}.\nThis device checked every position it received through {} (checkpoint {}). The new server reports a complete sequence, both journals, the signed audit record and sealed attachments. Both people must agree. Once installed, the old server can never take this space back. This vote cannot be changed for this generation.\nAppoint it?\n",
                 hex(statement.new_broker.as_bytes()), statement.space, hex(previous.as_bytes()),
                 statement.generation.0, statement.anchor.seq.0, hex(&statement.anchor.hash),
             ));

@@ -126,6 +126,7 @@ pub(crate) struct Inner {
     pub trust: TrustAnchors,
     pub changes: watch::Sender<u64>,
     pub route_change: watch::Sender<()>,
+    pub successors_compared: Mutex<BTreeMap<SpaceId, VerifyingKey>>,
     pub startup: Mutex<StartupState>,
     /// Set when a broker's record was found behind this endpoint's state.
     pub regressed: std::sync::atomic::AtomicBool,
@@ -290,6 +291,16 @@ pub(crate) fn with_mls<T>(
     apply: impl FnOnce(&Provider<'_, &Tx<'_>>, &rtk_mls::Validation<'_>) -> Result<T>,
 ) -> Result<T> {
     crate::recovery_evidence::require_ready(ctx)?;
+    with_mls_read(ctx, apply)
+}
+
+/// The same MLS transaction gate for an operation confined to this one group.
+pub(crate) fn with_space_mls<T>(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    apply: impl FnOnce(&Provider<'_, &Tx<'_>>, &rtk_mls::Validation<'_>) -> Result<T>,
+) -> Result<T> {
+    crate::succession::require_ready(ctx, space)?;
     with_mls_read(ctx, apply)
 }
 
@@ -660,6 +671,7 @@ impl Endpoint {
                 trust: config.trust,
                 changes,
                 route_change: watch::channel(()).0,
+                successors_compared: Default::default(),
                 startup: Mutex::new(startup),
                 retirement_overdue: std::sync::atomic::AtomicBool::new(false),
                 verified_egress: Mutex::new(BTreeMap::new()),

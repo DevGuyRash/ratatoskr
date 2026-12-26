@@ -14,6 +14,8 @@ use crate::store::{Tx, kind};
 use crate::{Endpoint, Result, SdkError, TypedDecision, ceremony, receive, sequencer, space};
 
 const VOTE: &str = "succession-vote";
+const OFFER: &str = "succession-review";
+const APPROVED: &str = "succession-approved";
 const MOVES: &str = "succession-moves";
 
 #[derive(Serialize, Deserialize)]
@@ -40,7 +42,12 @@ fn check(
     proposal: &Proposal,
 ) -> Result<(rtk_broker::SpacePolicy, Devices, SuccessionStatement)> {
     let space = proposal.space;
-    crate::recovery_evidence::require_ready(ctx)?;
+    if moves(ctx.tx, space)?
+        .iter()
+        .any(|m| m.previous == proposal.successor)
+    {
+        return Err(Outcome::Fenced.into());
+    }
     crate::contradiction::require_whole(ctx.tx, space)?;
     let record = space::load(ctx.tx, space)?;
     if ctx.delegate.is_some()
@@ -63,7 +70,7 @@ fn check(
     {
         return Err(Outcome::PolicyInputStale.into());
     }
-    let devices: Devices = space::roster(ctx, space)?
+    let devices: Devices = space::shown_roster(ctx, space)?
         .into_iter()
         .map(|cert| (cert.device, (cert.principal, cert.device_key)))
         .collect();
@@ -90,6 +97,97 @@ fn check(
 }
 
 impl Endpoint {
+    /// Verify the candidate signature, both local policy copies and the
+    /// complete common tip without casting a vote.
+    pub async fn inspect_succession(
+        &self,
+        offer: Signed<rtk_broker::succession::Offer>,
+    ) -> Result<SuccessionStatement> {
+        self.run(move |ctx| {
+            let inspection = offer.verify(&offer.statement.proposal.successor)?;
+            // Do not present an old report as present readiness. A new inspection
+            // of an unchanged checkpoint preserves both people's ballots.
+            if !inspection
+                .checked_at
+                .is_fresh(ctx.now, rtk_types::DurationMs::from_mins(5))
+            {
+                return Err(Outcome::PolicyStaleSyncRequired.into());
+            }
+            let proposal = &inspection.proposal;
+            let (_, _, decision) = check(ctx, proposal)?;
+            if let Some(old) = ctx
+                .tx
+                .get::<SuccessionVote>(VOTE, proposal.space.as_bytes())?
+                && old.statement.statement.generation >= decision.generation
+                && old.statement.statement != decision
+            {
+                return Err(Outcome::CasConflict.into());
+            }
+            Ok(decision)
+        })
+        .await
+    }
+
+    /// Check carried signatures against the actual members, not the transport.
+    pub async fn check_succession_votes(
+        &self,
+        proposal: Proposal,
+        votes: Vec<SuccessionVote>,
+    ) -> Result<()> {
+        self.run(move |ctx| {
+            let (policy, devices, statement) = check(ctx, &proposal)?;
+            proposal
+                .verify(&policy, &devices, &Appointment { statement, votes })
+                .map_err(refused)
+        })
+        .await
+    }
+
+    /// Only the exact decision shown to this principal may be confirmed.
+    pub async fn confirm_succession(
+        &self,
+        id: rtk_types::ProposalId,
+        confirmation: Signed<CeremonyConfirmation>,
+    ) -> Result<SuccessionVote> {
+        let proposal = self
+            .run(move |ctx| {
+                ctx.tx
+                    .get::<Proposal>(OFFER, id.as_bytes())?
+                    .ok_or(Outcome::NotFound.into())
+            })
+            .await?;
+        self.approve_succession(proposal, Some(confirmation)).await
+    }
+
+    /// The operator can collect this durable ballot even after the daemon closed.
+    pub async fn succession_vote(&self, space: SpaceId) -> Result<Option<SuccessionVote>> {
+        self.run(move |ctx| {
+            if ctx.delegate.is_some() {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            ctx.tx.get(VOTE, space.as_bytes())
+        })
+        .await
+    }
+
+    /// An approved vote alone does not move traffic.
+    pub async fn has_successor(&self, space: SpaceId) -> Result<bool> {
+        self.run(move |ctx| Ok(current(ctx.tx, space)?.is_some()))
+            .await
+    }
+    /// A connection made for one of these spaces waits for the installed proof.
+    pub async fn succession_routes(&self) -> Result<Vec<SpaceId>> {
+        self.run(|ctx| {
+            Ok(ctx
+                .tx
+                .scan::<Proposal>(APPROVED, &[])?
+                .into_iter()
+                .map(|(_, p)| p.space)
+                .collect())
+        })
+        .await
+    }
+
     /// Confirm this exact proposal on a separated device. A repeated call returns
     /// the same durable vote. Conflicting votes for this generation are refused.
     pub async fn approve_succession(
@@ -108,6 +206,7 @@ impl Endpoint {
                 }
                 return Err(Outcome::CasConflict.into());
             }
+            require_ready(ctx, space)?;
             let typed = TypedDecision::Succession {
                 previous: proposal.previous,
                 statement: statement.clone(),
@@ -115,6 +214,7 @@ impl Endpoint {
             let window = ctx.operational()?.airlock_window;
             let Some(confirmation) = confirmation else {
                 let (id, _) = ceremony::require_once(ctx, typed, window)?;
+                ctx.tx.put(OFFER, id.as_bytes(), &proposal)?;
                 return Ok(Err(SdkError::CeremonyRequired(id)));
             };
             let id = ceremony::proposal(ctx.principal()?, &typed, ctx.now, ctx.now)?.id;
@@ -126,6 +226,9 @@ impl Endpoint {
                 statement: Signed::sign(statement, ctx.inner.keys().signing())?,
             };
             ctx.tx.put(VOTE, space.as_bytes(), &vote)?;
+            ctx.tx.put(APPROVED, space.as_bytes(), &proposal)?;
+            ctx.tx.delete(OFFER, id.as_bytes())?;
+            ctx.inner.route_change.send_replace(());
             ctx.next_generation()?;
             Ok(Ok(vote))
         })
@@ -162,6 +265,11 @@ impl Endpoint {
             if voted.statement.statement != statement {
                 return Err(Outcome::CasConflict.into());
             }
+            if crate::recovery_evidence::require_ready(ctx).is_err()
+                && !compared(ctx, space, proposal.successor)
+            {
+                return Err(Outcome::PolicyInputStale.into());
+            }
             let previous = sequencer::key(ctx, space)?;
             moves.push(Move {
                 previous,
@@ -197,7 +305,7 @@ impl Route {
             )?));
         }
         let key = match space {
-            Some(space) => current(ctx.tx, space)?.ok_or(SdkError::Outcome(Outcome::Fenced))?,
+            Some(space) => candidate(ctx.tx, space)?,
             None => ctx.inner.trust.broker,
         };
         Ok((Self { space, moved }, key))
@@ -231,4 +339,118 @@ impl Route {
     pub fn scoped(&self) -> bool {
         self.space.is_some() || !self.moved.is_empty()
     }
+}
+
+pub(crate) fn candidate(tx: &Tx<'_>, space: SpaceId) -> Result<VerifyingKey> {
+    if let Some(p) = tx.get::<Proposal>(APPROVED, space.as_bytes())? {
+        return Ok(p.successor);
+    }
+    current(tx, space)?.ok_or(Outcome::Fenced.into())
+}
+
+/// Only a space that passed its own nonce, storage and epoch comparison may
+/// resume without the home broker. Device-wide work stays held.
+pub(crate) fn require_ready(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
+    if crate::recovery_evidence::require_ready(ctx).is_ok() {
+        return Ok(());
+    }
+    if current(ctx.tx, space)?.is_some_and(|key| compared(ctx, space, key)) {
+        return Ok(());
+    }
+    Err(Outcome::PolicyInputStale.into())
+}
+
+fn compared(ctx: &Ctx<'_>, space: SpaceId, key: VerifyingKey) -> bool {
+    ctx.inner
+        .successors_compared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&space)
+        == Some(&key)
+}
+
+pub(crate) async fn compare(
+    endpoint: &Endpoint,
+    space: SpaceId,
+    key: VerifyingKey,
+    nonce: [u8; 32],
+    evidence: Signed<crate::StartupEvidence>,
+) -> Result<()> {
+    endpoint
+        .run(move |ctx| {
+            if candidate(ctx.tx, space)? != key {
+                return Err(Outcome::Fenced.into());
+            }
+            let value = evidence.verify(&key)?;
+            let local = crate::recovery_evidence::one_space(ctx, space)?;
+            let [epoch] = value.epochs.as_slice() else {
+                return Err(Outcome::PolicyInputStale.into());
+            };
+            if value.nonce != nonce
+                || value.device != local.device
+                || epoch.space != space
+                || !value
+                    .at
+                    .is_fresh(ctx.now, rtk_types::defaults::REVOCATION_FEED_FRESHNESS)
+                || crate::contradiction::device_lost(ctx.tx)?
+                || crate::contradiction::lost(ctx.tx, space)?
+            {
+                return Err(Outcome::PolicyInputStale.into());
+            }
+            let identity = ctx.identity()?;
+            let device_key = crate::facts::device_key(
+                ctx.tx,
+                ctx.now,
+                &ctx.inner.trust,
+                identity.credential.statement.principal_id,
+                local.device,
+            )?;
+            if device_key != ctx.inner.keys().signing().verifying_key() {
+                return Err(Outcome::NotAdmitted.into());
+            }
+            let [(_, held)] = local.epochs.as_slice() else {
+                return Err(Outcome::Fenced.into());
+            };
+            let decision = rtk_identity::safe_rejoin_decision(rtk_identity::SafeRejoinInput {
+                local_generation: local.generation,
+                broker_generation: value.generation,
+                hardware_counter: Some(ctx.inner.keystore.state_counter()),
+                local_epoch: *held,
+                broker_epoch: epoch.epoch,
+                queued_handshakes: epoch.queued_handshakes,
+                checkpoint_generation: None,
+                key_status: rtk_identity::KeyAdmissionStatus::Active,
+            })?;
+            let confirmed = crate::recovery_evidence::confirmed_generation(ctx.tx)?;
+            if *held != epoch.epoch
+                || !matches!(
+                    decision,
+                    rtk_identity::SafeRejoinDecision::Normal
+                        | rtk_identity::SafeRejoinDecision::BrokerRegressed
+                )
+                || confirmed.is_none_or(|g| g > value.generation)
+            {
+                return Err(Outcome::Fenced.into());
+            }
+            Ok(())
+        })
+        .await?;
+    endpoint
+        .inner
+        .successors_compared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(space, key);
+    Ok(())
+}
+
+/// Recover a lost installation reply before subscribing or touching the outbox.
+pub(crate) async fn pending(endpoint: &Endpoint, space: SpaceId) -> Result<Option<Proposal>> {
+    endpoint
+        .run(move |ctx| {
+            let proposal = ctx.tx.get::<Proposal>(APPROVED, space.as_bytes())?;
+            let current = current(ctx.tx, space)?;
+            Ok(proposal.filter(|p| Some(p.successor) != current))
+        })
+        .await
 }

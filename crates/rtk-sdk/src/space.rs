@@ -2331,7 +2331,7 @@ fn roster_devices(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<BTreeSet<DeviceId
 }
 
 pub(crate) fn roster(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Vec<DeviceCertificate>> {
-    crate::recovery_evidence::require_ready(ctx)?;
+    crate::succession::require_ready(ctx, space)?;
     shown_roster(ctx, space)
 }
 

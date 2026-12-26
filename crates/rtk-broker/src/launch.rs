@@ -358,7 +358,7 @@ enum Job {
 }
 enum Opened {
     Service(Box<Launched>),
-    Offer(Box<rtk_proto::Signed<crate::succession::Proposal>>),
+    Offer(Box<rtk_proto::Signed<crate::succession::Offer>>),
     Installed,
 }
 
@@ -381,7 +381,7 @@ async fn offline(config: &BrokerConfig, job: Job) -> BrokerResult<Opened> {
 pub async fn succession_offer(
     config: &BrokerConfig,
     space: rtk_types::SpaceId,
-) -> BrokerResult<rtk_proto::Signed<crate::succession::Proposal>> {
+) -> BrokerResult<rtk_proto::Signed<crate::succession::Offer>> {
     match offline(config, Job::Inspect(space)).await? {
         Opened::Offer(proposal) => Ok(*proposal),
         _ => Err(BrokerError::Failed("expected succession offer")),
@@ -658,7 +658,7 @@ where
     }
     match job {
         Job::Inspect(space) => {
-            let offer = crate::succession::inspect(
+            let proposal = crate::succession::inspect(
                 &journals,
                 space,
                 keys.verifying_key(),
@@ -666,6 +666,11 @@ where
                 &blobs,
             )
             .await?;
+            // A fresh inspection does not change a vote over the same checkpoint.
+            let offer = crate::succession::Offer {
+                checked_at: SystemClock.now(),
+                proposal,
+            };
             let signed = journals
                 .compute()
                 .submit(move || rtk_proto::Signed::sign(offer, keys.signing()))?
