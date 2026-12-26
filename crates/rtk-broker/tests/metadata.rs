@@ -1,0 +1,166 @@
+//! Operator metadata policy at the broker's network boundary (PRD §16.1).
+mod common;
+use common::*;
+use rtk_broker::{
+    MetadataExtension, SpacePolicy,
+    metadata::Decision,
+    wire::{SpaceCreate, SpaceCreated},
+};
+use rtk_proto::{Card, JoinMode, PublicHeader, SendAccepted, Signed};
+use rtk_types::{Discoverability, Outcome, SpaceId, WakeLevel};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use tokio::sync::oneshot;
+
+on_both! {
+    policy_isolation_delivery_and_retry => delivery;
+    only_listed_covered_slots_move => ranking;
+}
+
+#[derive(Default)]
+struct Policy {
+    spaces: Vec<SpaceId>,
+    fail: AtomicBool,
+    gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+}
+impl MetadataExtension for Policy {
+    fn covers(&self, space: SpaceId) -> bool {
+        self.spaces.contains(&space)
+    }
+    fn ranks(&self, space: SpaceId) -> bool {
+        self.covers(space)
+    }
+    fn decide(&self, header: &PublicHeader) -> Result<Decision, Outcome> {
+        assert!(self.covers(header.space));
+        if let Some((entered, resume)) = self.gate.lock().unwrap().take() {
+            entered.send(()).unwrap();
+            resume.blocking_recv().unwrap();
+        }
+        if self.fail.load(Ordering::Acquire) {
+            return Err(Outcome::PolicyDenied);
+        }
+        Ok(Decision {
+            wake_ceiling: Some(WakeLevel::None),
+            per_minute: Some(1),
+            cursor_unwoken: true,
+        })
+    }
+    fn score(&self, card: &Card) -> Result<i32, Outcome> {
+        match card.name.as_str() {
+            "first" => Ok(-5),
+            "last" if self.fail.load(Ordering::Acquire) => Err(Outcome::Failed),
+            "last" => Ok(5),
+            _ => panic!("outside the grant"),
+        }
+    }
+}
+
+async fn delivery(env: Env) {
+    let space = SpaceId::from_bytes(random16());
+    let (entered, running) = oneshot::channel();
+    let (release, resume_policy) = oneshot::channel();
+    let policy = Arc::new(Policy {
+        spaces: vec![space],
+        gate: Mutex::new(Some((entered, resume_policy))),
+        ..Default::default()
+    });
+    let mut start = Start {
+        metadata: Some(policy.clone()),
+        ..Default::default()
+    };
+    start.limits.compute_threads = 1;
+    let broker = env.start(start).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let reply = owner
+        .call(&SpaceCreate {
+            space,
+            epoch: 0,
+            policy: SpacePolicy::new_private(owner.id.principal),
+        })
+        .await;
+    open_or_refusal::<SpaceCreated>(&reply).unwrap();
+    let seq = add_members(&mut owner, space, 0, &[&member.id]).await;
+    resume(&mut member, space, 0).await;
+    items_through(&mut member, seq, WAIT).await;
+    let mut other = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let (elsewhere, added) = space_with(&mut other, &mut []).await;
+    let spec = Spec::text().wake(WakeLevel::Urgent, [member.id.principal]);
+    let send = message(&owner.id, space, 1, &spec, b"routed");
+    let (reply, ()) = tokio::join!(owner.call(&send), async {
+        tokio::time::timeout(WAIT, running).await.unwrap().unwrap();
+        let independent = tokio::time::timeout(WAIT, send_text(&mut other, elsewhere, 1, b"other"))
+            .await
+            .unwrap();
+        assert_eq!(independent.annotation.statement.seq.0, added + 1);
+        assert_eq!(
+            items(&mut other, 1, WAIT).await[0].body().unwrap(),
+            b"other"
+        );
+        release.send(()).unwrap();
+    });
+    let first: SendAccepted = open_or_refusal(&reply).unwrap();
+    assert!(first.wake.is_some());
+    let got = items(&mut member, 1, WAIT).await;
+    assert_seqs(&got, &broker.key, &[seq + 1]);
+    assert_eq!(got[0].body().unwrap(), b"routed");
+    assert_eq!(got[0].annotation().statement.wake_granted, WakeLevel::None);
+    let next = message(&owner.id, space, 1, &Spec::text(), b"again");
+    assert_eq!(refused(&owner.call(&next).await), Outcome::Overloaded);
+    policy.fail.store(true, Ordering::Release);
+    assert_eq!(refused(&owner.call(&next).await), Outcome::PolicyDenied);
+    let retry: SendAccepted = open_or_refusal(&owner.call(&send).await).unwrap();
+    assert!(retry.deduplicated);
+    assert_eq!(first.annotation, retry.annotation);
+    broker.stop().await;
+}
+
+async fn ranking(env: Env) {
+    let spaces = [1, 2, 3].map(|i| SpaceId::from_bytes([i; 16]));
+    let policy = Arc::new(Policy {
+        spaces: vec![spaces[0], spaces[2]],
+        ..Default::default()
+    });
+    let broker = env
+        .start(Start {
+            metadata: Some(policy.clone()),
+            ..Default::default()
+        })
+        .await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    for (space, name) in spaces.into_iter().zip(["first", "middle", "last"]) {
+        let mut policy = SpacePolicy::new_private(owner.id.principal);
+        policy.visibility = Discoverability::Listed;
+        policy.join_mode = JoinMode::RequestToJoin;
+        policy.card = Some(space_card(&owner.id, space, name, "public"));
+        let reply = owner
+            .call(&SpaceCreate {
+                space,
+                epoch: 0,
+                policy,
+            })
+            .await;
+        open_or_refusal::<SpaceCreated>(&reply).unwrap();
+    }
+    let https = Https::new(broker.addr, &env.ca);
+    for (fail, names) in [
+        (false, ["last", "middle", "first"]),
+        (true, ["first", "middle", "last"]),
+    ] {
+        policy.fail.store(fail, Ordering::Release);
+        let response = https
+            .request("GET", "/v1/directory?q=public", Vec::new(), &[])
+            .await;
+        let cards: Vec<Signed<Card>> = rtk_codec::from_slice(&response.body).unwrap();
+        assert_eq!(
+            cards
+                .iter()
+                .map(|c| c.statement.name.as_str())
+                .collect::<Vec<_>>(),
+            names
+        );
+    }
+    broker.stop().await;
+}

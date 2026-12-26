@@ -146,6 +146,7 @@ fn provision_broker_policy(
         budgets,
         runtime: Runtime::Wasmi,
         policy: BrokerPolicy {
+            options: None,
             operation,
             principal: PrincipalId::from_bytes([77; 16]),
             spaces: spaces.iter().copied().collect(),
@@ -224,6 +225,7 @@ async fn broker_applies_a_header_policy_to_exactly_the_provisioned_spaces() {
     let rules = file(
         "policy.json",
         serde_json::to_vec(&BrokerPolicy {
+            options: None,
             operation: policy.manifest.operations[0].name.clone(),
             principal: PrincipalId::from_bytes([77; 16]),
             spaces: [space].into(),

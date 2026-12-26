@@ -160,6 +160,7 @@ impl Placement {
 pub enum InvocationInput {
     Empty,
     Broker(PublicHeader),
+    Listed(Box<rtk_proto::Card>),
     Endpoint {
         header: Option<PublicHeader>,
         #[serde(with = "crate::ipc::erased_bytes")]
@@ -469,6 +470,18 @@ impl ExtensionInstance {
         scope: InvocationScope,
         input: InvocationInput,
     ) -> Result<(CompiledExtension, String, HostContext)> {
+        self.prepare_authorized(scope, input, None)
+    }
+
+    /// Broker grants are presented and consumed in the same critical section.
+    /// A concurrent swap cannot split the grants across generations or leave
+    /// a partial grant behind if the admission budget is exhausted.
+    pub(crate) fn prepare_authorized(
+        &self,
+        scope: InvocationScope,
+        input: InvocationInput,
+        once: Option<GrantAuthority>,
+    ) -> Result<(CompiledExtension, String, HostContext)> {
         let mut c = self.inner.control.lock().map_err(|_| Error::Host)?;
         // This invocation's own grants are consumed here, before anything can refuse it: one
         // that is refused leaves nothing behind to count against later invocations (§16.4).
@@ -491,6 +504,12 @@ impl ExtensionInstance {
         let header = match &input {
             InvocationInput::Broker(h) => Some(h),
             InvocationInput::Endpoint { header, .. } => header.as_ref(),
+            InvocationInput::Listed(card) => {
+                if card.subject != rtk_proto::CardSubject::Space(scope.space) {
+                    return Err(Error::Refused(Outcome::TargetMismatch));
+                }
+                None
+            }
             InvocationInput::Empty => None,
         };
         if header.is_some_and(|h| h.space != scope.space) {
@@ -498,9 +517,31 @@ impl ExtensionInstance {
         }
         let now = self.inner.services.clock.now();
         c.grants.retain(|_, g| now < g.expires_at);
+        if let Some(authority) = once {
+            if authority.capabilities.len() > self.inner.budgets.grants as usize {
+                return Err(Error::Refused(Outcome::Overloaded));
+            }
+            for capability in &authority.capabilities {
+                if !c.module.manifest().capabilities.contains(capability) {
+                    return Err(Error::Refused(Outcome::CapabilityAbsent));
+                }
+                let grant = Grant {
+                    instance: self.inner.id,
+                    generation: c.generation,
+                    space: scope.space,
+                    principal: scope.principal,
+                    operation: scope.operation.clone(),
+                    capability: capability.clone(),
+                    invocation: Some(scope.request),
+                    expires_at: authority.expires_at,
+                };
+                authority.authorize(&grant, now)?;
+                invocation_grants.push(grant);
+            }
+        }
         let op = c.module.manifest().operation(&scope.operation)?.clone();
         match (&input, c.module.manifest().side) {
-            (InvocationInput::Broker(_), Side::Endpoint)
+            (InvocationInput::Broker(_) | InvocationInput::Listed(_), Side::Endpoint)
             | (InvocationInput::Endpoint { .. }, Side::Broker) => {
                 return Err(Error::Refused(Outcome::PolicyDenied));
             }

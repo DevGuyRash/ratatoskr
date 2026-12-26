@@ -1928,23 +1928,9 @@ where
         let shared = self.shared.clone();
         let header = message.header.statement.clone();
         let digest = message.header.digest()?;
-        let now = self.now();
+        let mut now = self.now();
         let mut retention_next = self.retention_deadline(&header, now)?;
         let (epoch, body) = self.read_content(&caller, &message).await?;
-        // An operator-installed policy sees the public header and nothing else (§16.1). It runs
-        // before the transaction opens, on the compute pool, so that a slow policy never holds
-        // the store's writer. It judges every submission, including the retry of one the broker
-        // already accepted; the policy is the operator's and changes only when they change it.
-        if let Some(extension) = shared.metadata.clone() {
-            let public = header.clone();
-            run_compute(&shared, move || {
-                extension.admit(&public).map_err(BrokerError::refused)
-            })
-            .await?;
-        }
-        let mut txn = self.begin(lease).await?;
-        let state = self.sync(&mut txn).await?;
-        self.member(&caller)?;
         let key = SendKey {
             sender_device: caller.device,
             space: self.space,
@@ -1952,13 +1938,35 @@ where
             idempotency_key: header.idempotency_key,
         };
         let dedup = send_dedup_key(&key)?;
-        if let Some(prior) = txn.get_dedup(dedup).await? {
-            drop(txn);
-            let prior: Acceptance = decode(&prior)?;
-            if prior.header_digest != digest {
-                return Err(BrokerError::refused(Outcome::HeaderMismatch));
+        let mut decision = crate::metadata::Decision::default();
+        let mut pending = shared.metadata.as_ref().filter(|p| p.covers(self.space));
+        let (mut txn, state) = loop {
+            // An accepted retry has no new decision or reducer step. Never
+            // keep the writer while executing a guest. Re-check the fence,
+            // session, membership and dedup under the final transaction.
+            let session = self.command_session.clone();
+            let mut txn = self.begin(lease).await?;
+            let state = self.sync(&mut txn).await?;
+            self.member(&caller)?;
+            if let Some(prior) = txn.get_dedup(dedup).await? {
+                drop(txn);
+                let prior: Acceptance = decode(&prior)?;
+                if prior.header_digest != digest {
+                    return Err(BrokerError::refused(Outcome::HeaderMismatch));
+                }
+                return self.accepted(prior.seq, true).await;
             }
-            return self.accepted(prior.seq, true).await;
+            let Some(extension) = pending.take() else {
+                break (txn, state);
+            };
+            drop(txn);
+            self.command_session = session;
+            decision = extension.decide(header.clone()).await?;
+            now = self.now();
+            retention_next = self.retention_deadline(&header, now)?;
+        };
+        if let Some(limit) = decision.per_minute {
+            crate::metadata::debit(&mut txn, caller.principal, now, limit).await?;
         }
         self.closure = txn
             .get(StateTable::Registers, crate::closure::key())
@@ -2052,7 +2060,14 @@ where
         }
         self.check_dispatch_consent(&caller, &header, now).await?;
         let (grants, wake) = self
-            .grant_wakes(&caller, &header, &role_rights, state.next_seq, now)
+            .grant_wakes(
+                &caller,
+                &header,
+                &role_rights,
+                state.next_seq,
+                now,
+                decision.wake_ceiling.unwrap_or(WakeLevel::Interrupt),
+            )
             .await?;
         let request = SendRequest {
             sender_device: caller.device,
@@ -2166,7 +2181,13 @@ where
         });
         self.ping_offline(&record, now);
         let reply = self.accepted_from(acceptance.seq, lease.generation, &record, false);
-        self.publish(acceptance.seq, lease.generation, record).await;
+        self.route(
+            acceptance.seq,
+            lease.generation,
+            record,
+            decision.cursor_unwoken,
+        )
+        .await;
         reply
     }
 
@@ -2849,6 +2870,7 @@ where
         role_rights: &BTreeSet<rtk_policy::Right>,
         next_seq: Seq,
         now: Timestamp,
+        ceiling: WakeLevel,
     ) -> BrokerResult<(BTreeMap<PrincipalId, WakeLevel>, Option<Outcome>)> {
         let request = WakeRequest::new(header.wake_requested, header.wake_targets.iter().copied())?;
         if request.wake_requested() == WakeLevel::None {
@@ -2901,7 +2923,7 @@ where
                 recipient: *target,
                 request: &request,
                 rights: &rights,
-                consent_ceiling,
+                consent_ceiling: consent_ceiling.min(ceiling),
                 quiet_hours_ceiling: self.shared.quiet_hours_ceiling(*target, now).await?,
                 budgets: &mut self.budgets,
                 coalescer: &mut self.coalescer,
@@ -5528,7 +5550,18 @@ where
     /// Hand a committed item to the fan-out (bounded; the sequencer machine's schedule keeps the
     /// backlog under the queue limit, so this waits only briefly).
     async fn publish(&mut self, seq: Seq, generation: Generation, record: LogRecord) {
+        self.route(seq, generation, record, false).await;
+    }
+
+    async fn route(
+        &mut self,
+        seq: Seq,
+        generation: Generation,
+        record: LogRecord,
+        cursor_unwoken: bool,
+    ) {
         let item = Committed {
+            cursor_unwoken,
             seq,
             generation,
             burns: self.burns.count(),
@@ -5602,6 +5635,7 @@ pub(crate) enum Fanout {
 
 /// A committed item awaiting fan-out.
 pub(crate) struct Committed {
+    cursor_unwoken: bool,
     seq: Seq,
     generation: Generation,
     /// The space's burn count at the commit.
@@ -5637,6 +5671,7 @@ async fn fanout_task<P, J>(
                 // A slow fan-out (tests slow it here) backs accepted messages up against the
                 // space's queue limit, past which senders get `overloaded` (§15.2).
                 let _ = rtk_env::failpoint!("broker.before_fanout");
+                let cursor_unwoken = committed.cursor_unwoken;
                 let item = match sign_item(&shared, space, *committed).await {
                     Ok(item) => Arc::new(item),
                     Err(error) => {
@@ -5650,7 +5685,13 @@ async fn fanout_task<P, J>(
                         continue;
                     }
                 };
-                subscribers.retain(|_, (_, subscriber)| subscriber.offer(&item));
+                subscribers.retain(|_, (recipient, subscriber)| {
+                    if cursor_unwoken && matches!(item.record.as_ref(), LogRecord::Message(m) if !m.grants.contains_key(&recipient.principal)) {
+                        subscriber.cursor()
+                    } else {
+                        subscriber.offer(&item)
+                    }
+                });
                 drained.fetch_add(1, Ordering::AcqRel);
             }
         }

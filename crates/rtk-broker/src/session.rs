@@ -1341,6 +1341,7 @@ struct Ready {
 pub(crate) struct Outbox {
     tx: mpsc::Sender<Live>,
     spaces: BTreeMap<SpaceId, Sub>,
+    last_page: Option<SpaceId>,
     ready: VecDeque<Ready>,
 }
 
@@ -1349,6 +1350,7 @@ impl Outbox {
         Self {
             tx,
             spaces: BTreeMap::new(),
+            last_page: None,
             ready: VecDeque::new(),
         }
     }
@@ -1423,6 +1425,7 @@ impl Outbox {
     /// Take in one live item or frame.
     fn absorb(&mut self, live: Live) {
         match live {
+            Live::CatchUp => {}
             Live::Frame(frame) => self.ready.push_back(Ready { frame, item: None }),
             Live::Item(item) => {
                 let Some(sub) = self.spaces.get_mut(&item.space) else {
@@ -1478,15 +1481,22 @@ impl Outbox {
             }
         }
         if self.ready.len() < max {
+            // Rotate pages so a busy space routed by cursor cannot
+            // monopolize a shared session's catch-up work.
+            use std::ops::Bound::{Excluded, Unbounded};
+            let start = self.last_page.map_or(Unbounded, Excluded);
             let space = self
                 .spaces
-                .iter()
+                .range((start, Unbounded))
+                .chain(self.spaces.iter())
+                .take(self.spaces.len())
                 .find(|(_, sub)| {
                     !sub.removed
                         && (sub.catch_up != CatchUp::Live || sub.lagged.load(Ordering::Acquire))
                 })
                 .map(|(space, _)| *space);
             if let Some(space) = space {
+                self.last_page = Some(space);
                 self.catch_up_page(shared, space).await?;
             }
         }

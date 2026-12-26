@@ -3,7 +3,7 @@ use super::read_provision;
 use crate::{Error, Result};
 use rtk_broker::MetadataExtension;
 use rtk_crypto::VerifyingKey;
-use rtk_proto::PublicHeader;
+use rtk_proto::{Card, PublicHeader};
 use rtk_types::{HasOutcome, Outcome, RegistrationId};
 use rtk_wasm::{
     BrokerMetadataHost, BrokerPolicy, Budgets, ExtensionPackage, HostServices, Placement, Runtime,
@@ -63,8 +63,28 @@ pub fn provision_broker_policy(
 
 struct Policy(BrokerMetadataHost);
 impl MetadataExtension for Policy {
-    fn admit(&self, header: &PublicHeader) -> std::result::Result<(), Outcome> {
-        self.0.admit(header).map_err(|error| error.outcome())
+    fn covers(&self, space: rtk_types::SpaceId) -> bool {
+        self.0.covers(space)
+    }
+
+    fn decide(
+        &self,
+        header: &PublicHeader,
+    ) -> std::result::Result<rtk_broker::metadata::Decision, Outcome> {
+        let d = self.0.decide(header).map_err(|error| error.outcome())?;
+        Ok(rtk_broker::metadata::Decision {
+            wake_ceiling: d.wake_ceiling,
+            per_minute: d.per_minute,
+            cursor_unwoken: d.cursor_unwoken,
+        })
+    }
+
+    fn ranks(&self, space: rtk_types::SpaceId) -> bool {
+        self.0.ranks(space)
+    }
+
+    fn score(&self, card: &Card) -> std::result::Result<i32, Outcome> {
+        self.0.score(card).map_err(|error| error.outcome())
     }
 }
 
