@@ -347,11 +347,23 @@ fn trusting(a: &sdk::Pki, b: &sdk::Pki) -> Start {
 /// Alice and Bob, each connected to the own broker. Bob is a person: an agent accepts no inviter of
 /// another org, whatever its manifest allows.
 async fn seated(world: &World) -> (Seat, Seat) {
+    seated_as(
+        world,
+        rtk_proto::PrincipalKind::Human,
+        rtk_types::KeyCustody::PrincipalHeld,
+    )
+    .await
+}
+
+async fn seated_as(
+    world: &World,
+    kind: rtk_proto::PrincipalKind,
+    custody: rtk_types::KeyCustody,
+) -> (Seat, Seat) {
     let alice = sdk::Member::enroll_org_managed(&world.a_pki, 9101).await;
     // His device reads the heads of the log from his broker, which has a log of its own.
-    let kind = rtk_proto::PrincipalKind::Human;
     let feeds = world.b_pki.feeds_without_kt(1);
-    let bob = sdk::Member::enroll_with_feeds(&world.b_pki, 9102, kind, feeds).await;
+    let bob = sdk::Member::enroll_with_custody(&world.b_pki, 9102, kind, feeds, custody).await;
     let identity = bob.endpoint.identity().await.unwrap();
     world
         .bobs()
@@ -541,6 +553,130 @@ async fn joins(alice: &Seat, bob: &Seat, space: SpaceId) {
     bob.client.flush();
     // Bob is in once he holds the key the committer sends him right after the commit.
     sdk::eventually(b, || async { b.create_space_locator(space).await.is_ok() }).await;
+}
+
+/// A bridge operated in the partner organization answers only the
+/// admission handoff for its configured space (§17.6, §18.7). No platform
+/// transport or mirroring is needed to become a member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bridge_joins_from_its_own_organization() {
+    use rtk_bridges::{
+        attach,
+        bridge::{Bridge, Provision},
+        registration::Local,
+        store::BridgeStore,
+    };
+    use rtk_broker::wire::{Accepted, BridgeHandoffRead, BridgeHandoffSubmit, BridgeHandoffs};
+    use rtk_webhooks::workers::{WorkerLimits, Workers};
+    use std::sync::Arc;
+    let world = World::peered().await;
+    let (alice, Seat { member, client }) = seated_as(
+        &world,
+        rtk_proto::PrincipalKind::Service,
+        rtk_types::KeyCustody::OperatedBy("Partner Bridges".parse().unwrap()),
+    )
+    .await;
+    let client = Arc::new(client);
+    let [a, b] = world.partners();
+    let host = &alice.member.endpoint;
+    host.trust_partners(Some(a)).await.unwrap();
+    member.endpoint.trust_partners(Some(b)).await.unwrap();
+    let space = opened(
+        &world,
+        &alice,
+        rtk_policy::SpaceTemplate::Team,
+        SpaceKind::Group,
+    )
+    .await;
+    let invitation = host
+        .invite_handoff(None, space, member.principal)
+        .await
+        .unwrap();
+    let registration = rtk_types::RegistrationId::from_bytes([37; 16]);
+    let mut submit = BridgeHandoffSubmit {
+        space,
+        registration,
+        recipient: Some(member.principal),
+        invitation: Some(rtk_codec::to_vec(&invitation).unwrap()),
+        offer: None,
+        welcome: None,
+    };
+    let _: Accepted = alice.client.request(&submit, sdk::WAIT).await.unwrap();
+
+    let disk = tempfile::tempdir().unwrap();
+    let store = BridgeStore::new(
+        rtk_store::EndpointStore::open(disk.path().join("bridge.db")).unwrap(),
+        world.b_pki.pool.clone(),
+    );
+    let provision = Provision {
+        platform: rtk_bridges::Platform::Slack,
+        local: Local {
+            credential: rtk_types::SecretHandleId::from_bytes([8; 16]),
+            namespace: "team".into(),
+            target: "channel".into(),
+        },
+        private_repository: false,
+    };
+    let workers = Workers::new(WorkerLimits {
+        total: 1,
+        per_sink: 1,
+        per_registrant: 1,
+        max_sinks: 1,
+        requests_per_minute: 1,
+        breaker_failures: 1,
+        breaker_cooldown: rtk_types::DurationMs::from_secs(1),
+    })
+    .unwrap();
+    let bridge = Bridge::new(
+        member.endpoint.clone(),
+        client.clone(),
+        store,
+        SpaceId::from_bytes([3; 16]),
+        provision,
+        (),
+        workers,
+        Arc::new(rtk_env::SystemClock),
+        Arc::new(SigningKey::generate(
+            &mut SeededRng::from_u64(77),
+            KeyClass::Device,
+        )),
+        Default::default(),
+    );
+    let served = bridge.serve_handoffs(space).await.unwrap();
+    assert_eq!(served.answered, [registration]);
+    assert!(!served.joined);
+    let read = BridgeHandoffRead { space };
+    let held: BridgeHandoffs = alice.client.request(&read, sdk::WAIT).await.unwrap();
+    assert_eq!(held.offers.len(), 1);
+    assert_eq!(held.offers[0].0, registration);
+    let answer: attach::Answer = rtk_codec::from_slice(&held.offers[0].1).unwrap();
+    host.meet_invitee(member.principal, answer.card)
+        .await
+        .unwrap();
+    let welcome = attach::admit(host, &alice.client, None, answer.offer)
+        .await
+        .unwrap();
+    submit.invitation = None;
+    submit.recipient = None;
+    submit.welcome = Some(rtk_codec::to_vec(&welcome).unwrap());
+    let _: Accepted = alice.client.request(&submit, sdk::WAIT).await.unwrap();
+    assert!(bridge.serve_handoffs(space).await.unwrap().joined);
+    client.follow_partners().await.unwrap();
+    client.flush();
+    say(
+        &alice.member,
+        &alice.client,
+        space,
+        "after the bridge joined",
+    )
+    .await;
+    sdk::eventually(&member.endpoint, || async {
+        texts(&member, space).await == ["after the bridge joined"]
+    })
+    .await;
+    drop(bridge);
+    let client = Arc::into_inner(client).unwrap();
+    world.close([alice, Seat { member, client }]).await;
 }
 
 /// What the two do where one broker serves both orgs.
