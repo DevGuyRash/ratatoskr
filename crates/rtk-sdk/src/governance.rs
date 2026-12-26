@@ -888,6 +888,11 @@ fn audit_key(space: SpaceId, role: &str, version: Generation) -> Vec<u8> {
     .concat()
 }
 
+/// The sequenced edit itself, where this member saw it rather than joining later.
+pub(crate) fn binding_seq(tx: &Tx<'_>, space: SpaceId, name: &str, version: Generation) -> Result<Option<Seq>> {
+    tx.get("role-binding-seq", &audit_key(space, name, version))
+}
+
 /// A role's current version.
 pub(crate) fn current_role(
     ctx: &Ctx<'_>,
@@ -1131,6 +1136,7 @@ pub(crate) fn apply_role_edit(
     // What an issuer stopped holding before this position (a role that expired) is cut first.
     prune_grants(ctx, &mut record.policy, ctx.now)?;
     keep_audit(ctx.tx, edit, &audit)?;
+    ctx.tx.put("role-binding-seq", &audit_key(space, &edit.role, edit.version), &seq)?;
     if edit.mutation == RoleMutation::ReplaceAuthority {
         let mut stop = record
             .policy

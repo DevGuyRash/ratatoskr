@@ -84,6 +84,16 @@ pub(crate) struct MessageRecord {
     pub superseded_by: Option<Seq>,
     /// For a refused message, the pipeline step that refused it (§6.4), kept for explain.
     pub refused_at: Option<u8>,
+    /// Sender's live named roles before applying this position (§12.2, §21.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roles: Option<Vec<(String, rtk_types::Generation)>>,
+}
+
+fn sender_roles(policy: &crate::SpacePolicy, sender: PrincipalId, at: rtk_types::Timestamp) -> Vec<(String, rtk_types::Generation)> {
+    if !policy.rights.contains_key(&sender) || policy.is_guest(sender) || policy.rules(sender).is_some_and(|rules| rules.revoked) {
+        return vec![];
+    }
+    policy.roles_of(sender, Some(at)).map(|role| (role.role.clone(), role.version)).collect()
 }
 
 impl MessageRecord {
@@ -251,6 +261,7 @@ fn deny(
             received_at: ctx.now,
             superseded_by: None,
             refused_at: Some(step),
+            roles: None,
         },
     )?;
     Ok(DeliveryReport {
@@ -1995,6 +2006,7 @@ fn header_only(
             received_at: ctx.now,
             superseded_by: None,
             refused_at: None,
+            roles: None,
         },
     )?;
     if header.statement.kind == rtk_types::Kind::Request {
@@ -2124,6 +2136,7 @@ fn settle_own(
                         received_at: ctx.now,
                         superseded_by: None,
                         refused_at: None,
+                        roles: None,
                     },
                 )?;
             }
@@ -2215,6 +2228,7 @@ pub(crate) fn accept_entry(
                     received_at: ctx.now,
                     superseded_by: None,
                     refused_at: None,
+                    roles: None,
                 },
             )?;
         }
@@ -2228,6 +2242,7 @@ pub(crate) fn accept_entry(
                 Err(SdkError::Outcome(Outcome::TargetBurned)) => None,
                 Err(fault) => return Err(fault),
             };
+            let record = space::load(ctx.tx, entry.space)?;
             ctx.tx.put_with_secret(
                 kind::MESSAGE,
                 &seq_key(message.space, message.seq),
@@ -2241,6 +2256,7 @@ pub(crate) fn accept_entry(
                     received_at: ctx.now,
                     superseded_by: None,
                     refused_at: None,
+                    roles: Some(sender_roles(&record.policy, identity.certificate.statement.principal, statement.delivered_at)),
                 },
                 body.as_deref().map(|b| b.as_slice()),
             )?;
@@ -2253,7 +2269,6 @@ pub(crate) fn accept_entry(
                     crate::secret_standing::given(ctx, message, me, device, secret)?;
                     crate::secret_word::give(ctx, message.space)?;
                 }
-                let record = space::load(ctx.tx, entry.space)?;
                 let outcome = at_sequenced_time(ctx, &annotation, &body, |ctx| {
                     crate::ops::apply_sequenced(
                         ctx,
@@ -2503,6 +2518,7 @@ fn foreign_delivery(
                     received_at: ctx.now,
                     superseded_by: None,
                     refused_at: None,
+                    roles: None,
                 },
             )?;
             return Ok(Processed::Done(DeliveryReport {
@@ -2721,6 +2737,7 @@ fn foreign_delivery(
             received_at: ctx.now,
             superseded_by: None,
             refused_at: None,
+            roles: (!history_only).then(|| sender_roles(&record.policy, sender.principal, annotation.statement.delivered_at)),
         },
         Some(&plaintext),
     )?;

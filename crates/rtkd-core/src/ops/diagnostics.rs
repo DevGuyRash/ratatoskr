@@ -603,6 +603,9 @@ async fn explain(
         }
         .await;
         let result = &mut value["reply"]["result"];
+        if result["unknown"].is_null() && (!missing.is_empty() || entries.is_err()) {
+            result["unknown"] = serde_json::json!([]);
+        }
         if let Some(unknown) = result["unknown"].as_array_mut() {
             unknown.extend(missing.into_iter().map(Value::String));
         }
@@ -1141,20 +1144,27 @@ async fn explain_endpoint(
         operation,
         rtk_api::dto::ExplainResult {
             unknown: {
-                let mut missing = vec![
-                    "role version at sequencing".into(),
-                    "role binding authority entry".into(),
-                ];
+                let mut missing = Vec::new();
+                if trace.roles.is_none() {
+                    missing.push("role version at sequencing".into());
+                }
+                if trace.roles.as_ref().is_none_or(|roles| roles.iter().any(|role| role.binding_seq.is_none())) {
+                    missing.push("role binding authority entry".into());
+                }
                 if cached {
                     missing.push("current attempt and outcome journal".into());
                 }
                 missing
             },
             target: input.target,
-            detail: Some(
-                serde_json::to_value(assembled.detail())
-                    .map_err(|_| Error::malformed("explain detail"))?,
-            ),
+            detail: Some({
+                let mut detail = serde_json::to_value(assembled.detail())
+                    .map_err(|_| Error::malformed("explain detail"))?;
+                if let Some(roles) = &trace.roles {
+                    detail["sender_roles"] = serde_json::json!(roles);
+                }
+                detail
+            }),
             lifecycle,
             wake: Some(rtk_api::dto::WakeTrace {
                 requested: trace.requested,
@@ -1220,7 +1230,7 @@ async fn explain_endpoint(
                 vec![]
             },
             generation: Some(trace.generation),
-            role_version: None,
+            role_version: trace.role_version(),
             registration: None,
             secret: None,
             controller: None,
