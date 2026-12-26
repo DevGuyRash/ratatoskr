@@ -322,6 +322,8 @@ Keep the clocks of both machines right. The custodian counts what the daemon kno
 
 For a ceremony-authorized reveal, the custodian operator runs `rtkd remote-custodian trust --state-dir DIR --connection connection.toml --fingerprint FINGERPRINT` and restarts the service. Compare the fingerprint independently with the organization. The custodian checks the deciding device against that authority and its transparency log and seals only to the confirmed ephemeral key. Without those pins a reveal is unavailable.
 
+Use the same trust pins before `rtk custodian rotate`. The remote service checks the authority, log and continuity of the certifying device. It re-seals locally, keeps spent counters, and destroys the old key. Use waits for the new statement in KT. After a lost reply use `rtk custodian rotate --args '{"replace":"OLD_KEY"}'`. Reconnect before the original configured key falls out of the 32-key history. The console refreshes its public key record on restart if a rotation was interrupted.
+
 ### Put a secret into it
 
 To choose among devices, use the device ID from `rtk device list PRINCIPAL`. Add `"recipient_devices": {"principal:…": "device:…"}` to the metadata, with the same principal ID as in `recipients`. The daemon refuses the request if that device lacks a verified custodian in the space. Without a choice it selects the strongest eligible custodian, then the newest. Check the device ID and custodian key on the confirming device.
@@ -363,7 +365,7 @@ The daemon that has this custodian then uses the secret with [`rtk secret use`](
 
 ### When the daemon's machine is stolen or taken over
 
-**Stop `rtkd remote-custodian serve` first, then replace the credential at the service that issued it.** Revoking alone is not enough: the custodian learns of a revocation only from the daemon it serves. Whoever holds that daemon's state directory can keep the news from it and go on using the secret, as its policy allows, until it expires. Instead of leaving `serve` off you can `admit` another daemon and start `serve` again, which shuts the old one out.
+**Stop `rtkd remote-custodian serve` first, then replace the credential at the service that issued it.** Revoking alone is not enough: the custodian learns of a revocation only from the daemon it serves. Whoever holds that daemon's state directory can keep the news from it and go on using the secret, as its policy allows, until it expires. With the service stopped run `rtkd remote-custodian disconnect --state-dir DIR`. To admit a new daemon repeat the pairing and infrastructure declaration before starting service again.
 
 The same holds on a machine that is still yours: every program of the daemon's account can read `remote-custodian/client.key` and the daemon's other keys, and call the custodian itself. It never gets the value. It can use the secret within its policy without the daemon's approvals or its stop, and it can delete what the custodian holds. So keep policies narrow and expiries short.
 

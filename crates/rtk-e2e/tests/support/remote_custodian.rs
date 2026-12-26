@@ -59,6 +59,7 @@ bin/rtkd remote-custodian serve --state-dir $state &
 until [ -e stop ]; do kill -0 $!; keep_time; sleep 0.2; done
 kill $!
 wait $!
+bin/rtkd remote-custodian disconnect --state-dir "$state" > ended
 touch finished
 "#;
 
@@ -345,6 +346,9 @@ impl Machine {
     pub fn stop(mut self) {
         std::fs::write(self.path("stop"), b"").unwrap();
         let console = self.guest.take().unwrap().join().unwrap();
+        let ended: Value = serde_json::from_slice(&self.wait("ended")).unwrap();
+        assert_eq!(ended["states"], "SC-3");
+        assert_eq!(ended["daemon_admitted"], false);
         assert!(
             self.path("finished").exists(),
             "the custodian's machine: {}\n{console}",

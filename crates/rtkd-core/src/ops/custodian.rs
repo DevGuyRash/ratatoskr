@@ -21,7 +21,7 @@ pub(super) async fn dispatch(
             let replace = input.replace.unwrap_or_else(|| present.clone());
             if replace == present {
                 custodian.provision(&runtime).await?;
-                info = custodian.rotate(runtime.endpoint()).await?;
+                info = custodian.rotate(&runtime).await?;
             } else if !info.identity.earlier.iter().any(|key| hex(key) == replace) {
                 return Err(Error::refused(
                     Outcome::NotFound,
@@ -30,8 +30,13 @@ pub(super) async fn dispatch(
             }
             // Others seal to what KT carries: until it carries the new key, what they seal is
             // refused here and has to be sent again.
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            if runtime.installed_custodian().is_some()
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                windows,
+                feature = "remote-custodian"
+            ))]
+            if runtime.separated_custodian().is_some()
                 && let Err(error) = crate::identity::maintain(&runtime).await
             {
                 tracing::warn!(target: "rtk_service", %error, "the new custodian key waits for the next publication");
@@ -39,11 +44,21 @@ pub(super) async fn dispatch(
         }
         _ => return Err(Error::malformed("custodian operation mismatch")),
     }
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        windows,
+        feature = "remote-custodian"
+    ))]
     let published = runtime
-        .installed_custodian()
-        .map(|custodian| custodian.carries(info.identity.custodian_key));
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        .separated_custodian()
+        .map(|custodian| custodian.carries(&info));
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        windows,
+        feature = "remote-custodian"
+    )))]
     let published = None;
     crate::api::completed(
         operation,

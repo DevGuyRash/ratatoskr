@@ -1202,13 +1202,51 @@ impl CustodianPeer {
     /// Rotate this custodian's key (§4.5): it makes the next one, `endpoint`'s device certifies
     /// it, and the custodian seals everything it holds again to it and destroys the old one.
     /// Repeating it after a lost answer rotates once more, which loses nothing.
-    pub async fn rotate(&self, endpoint: &rtk_sdk::Endpoint) -> Result<CustodianInfo> {
+    pub async fn rotate(
+        &self,
+        runtime: &crate::endpoint::EndpointRuntime,
+    ) -> Result<CustodianInfo> {
+        let endpoint = runtime.endpoint();
         let refused = |outcome| Error::refused(outcome, "custodian key rotation");
         let present = self.describe().await?;
-        let next = match decode(&self.command(encode(&Command::NextKey)?).await?)? {
-            Answer::NextKey(next) => next,
-            Answer::Refused(outcome) => return Err(refused(outcome)),
-            _ => return Err(Error::malformed("next custodian key reply")),
+        #[cfg(feature = "remote-custodian")]
+        let remote = if let Self::Remote(_) = self {
+            self.checks_named_keys()?;
+            let evidence = crate::ops::secret::recipients::evidence(
+                runtime,
+                runtime.principal(),
+                runtime.device(),
+            )
+            .await?;
+            let rotations = endpoint
+                .device_rotations(runtime.principal())
+                .await
+                .map_err(domain)?;
+            Some(move |rotation| GateCall::RotateCustodian {
+                evidence: Box::new(evidence.clone()),
+                rotations: rotations.clone(),
+                rotation,
+            })
+        } else {
+            None
+        };
+        let next = match self {
+            #[cfg(feature = "remote-custodian")]
+            Self::Remote(_) => {
+                let ask = remote
+                    .as_ref()
+                    .ok_or_else(|| Error::malformed("remote rotation"))?;
+                match self.gate(ask(None)).await? {
+                    GateAnswer::NextCustodianKey(next) => next,
+                    GateAnswer::Refused(outcome) => return Err(refused(outcome)),
+                    _ => return Err(Error::malformed("remote rotation proposal")),
+                }
+            }
+            _ => match decode(&self.command(encode(&Command::NextKey)?).await?)? {
+                Answer::NextKey(next) => next,
+                Answer::Refused(outcome) => return Err(refused(outcome)),
+                _ => return Err(Error::malformed("next custodian key reply")),
+            },
         };
         let [old, new] = endpoint
             .certify_rotation(
@@ -1223,6 +1261,14 @@ impl CustodianPeer {
             new,
             device_key: endpoint.device_key(),
         };
+        #[cfg(feature = "remote-custodian")]
+        if let Some(ask) = remote {
+            return match self.gate(ask(Some(Box::new(rotation)))).await? {
+                GateAnswer::Done => self.describe().await,
+                GateAnswer::Refused(outcome) => Err(refused(outcome)),
+                _ => Err(Error::malformed("remote rotation reply")),
+            };
+        }
         match decode(
             &self
                 .command(encode(&Command::RotateKey(Box::new(rotation)))?)
@@ -1330,6 +1376,16 @@ pub enum Separated {
     feature = "remote-custodian"
 ))]
 impl Separated {
+    pub(crate) fn carries(&self, info: &CustodianInfo) -> bool {
+        match self {
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            Self::Service(peer) => peer.carries(info.identity.custodian_key),
+            #[cfg(feature = "remote-custodian")]
+            Self::Remote(peer) => peer
+                .established()
+                .is_some_and(|digest| info.conformance.statement.digest().ok() == Some(digest)),
+        }
+    }
     pub(crate) async fn certify(&self, endpoint: &rtk_sdk::Endpoint) -> Result<()> {
         match self {
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -1358,7 +1414,6 @@ impl Separated {
 #[cfg(feature = "remote-custodian")]
 pub struct RemoteCustodian {
     client: rtk_custodian::remote::RemoteClient,
-    identity: CustodianIdentity,
     /// Whether a test's custodian vouches for the keys this daemon names.
     vouched: bool,
     standing: std::sync::Mutex<Standing>,
@@ -1389,10 +1444,9 @@ impl RemoteCustodian {
         Ok(remote)
     }
     fn open(config: &crate::config::RemoteCustodian) -> Result<Self> {
-        let (client, expected) = config.open().map_err(domain)?;
+        let (client, _) = config.open().map_err(domain)?;
         Ok(Self {
             client,
-            identity: expected,
             standing: std::sync::Mutex::new(Standing {
                 checks_keys: false,
                 accepted: Err("the remote custodian has not answered with its own keys yet"),
@@ -1506,10 +1560,10 @@ impl RemoteCustodian {
     /// The custodian's identity and its verified statement. Veiled cells run beside a
     /// custodian on the agent's host; this daemon has none.
     async fn describe(&self) -> Result<CustodianInfo> {
-        let conformance = self.exchange(GateCall::Conformance).await?.1.statement;
+        let seen = self.exchange(GateCall::Conformance).await?.1;
         Ok(CustodianInfo {
-            identity: self.identity.clone(),
-            conformance,
+            identity: seen.identity,
+            conformance: seen.statement,
             t_cell: rtk_custodian::TCellStatus::Unavailable {
                 reason: "T-CELL unavailable: veiled cells run beside a custodian on this host, and this daemon's custodian is remote".to_owned(),
             },

@@ -596,6 +596,12 @@ pub struct ReserveProgress {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)] // one call per frame; boxing would buy nothing
 pub enum GateCall {
+    /// §4.5 Remote only. Obtain a public proposal or commit the certifier's signed change.
+    RotateCustodian {
+        evidence: Box<crate::KeyEvidence>,
+        rotations: Vec<rtk_identity::DeviceKeyRotation>,
+        rotation: Option<Box<crate::KeyRotation>>,
+    },
     /// Interrupt the HTTP exchange of this journaled generation (§14.3). Done means
     /// the transport was signalled, never that the provider stopped or refunded it.
     CancelGeneration {
@@ -778,6 +784,7 @@ impl GateCall {
 /// Answers on the use socket.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum GateAnswer {
+    NextCustodianKey(X25519Public),
     /// Private spend-register progress, and this passport's won slot once proven.
     ReserveProgress(ReserveProgress),
     /// A reservation signed by this custodian, to publish in the creating space.

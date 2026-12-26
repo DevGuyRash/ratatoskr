@@ -513,6 +513,20 @@ pub fn trust(state: &Path, connection: &Path, fingerprint: &str) -> Result<()> {
     )
 }
 
+/// Stop the service first. Forget the admitted client and its deployment approval.
+pub fn disconnect(state: &Path) -> Result<()> {
+    let files = directory(state);
+    load::<Host>(&files.join(HOST), "remote custodian")?;
+    for file in [CLIENT, "ownership.rce"] {
+        match std::fs::remove_file(files.join(file)) {
+            Ok(()) => rtk_crypto::private_fs::sync_directory(&files)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    status(state)
+}
+
 /// Serve the custodian's use API until `stop`.
 pub async fn serve(state: &Path, stop: impl Future<Output = ()>) -> Result<()> {
     let files = directory(state);
@@ -545,13 +559,26 @@ pub async fn serve(state: &Path, stop: impl Future<Output = ()>) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(host.listen).await?;
     tracing::info!(target: "rtk_service", listen = %host.listen, "serving the custodian's use API");
     let monitor = custodian.run_authority_monitor(cancellation.cancelled());
-    let served = rtk_custodian::remote::serve_remote(
+    let served = rtk_custodian::remote::serve_managed(
         custodian.clone(),
         listener,
         server,
-        TrustRoots::Private(vec![client.clone().into()]),
-        vec![pin(&client)?],
+        (
+            TrustRoots::Private(vec![client.clone().into()]),
+            vec![pin(&client)?],
+        ),
         crate::second_device::host_mark,
+        move |identity| {
+            if identity.statement_key != host.identity.statement_key {
+                return Err(Outcome::SignatureInvalid.into());
+            }
+            let current = Host {
+                identity,
+                ..host.clone()
+            };
+            write(&files.join(HOST), &rtk_codec::to_vec(&current)?)
+                .map_err(|e| rtk_custodian::Error::from(e.outcome()))
+        },
         stop,
     );
     let result = tokio::select! {

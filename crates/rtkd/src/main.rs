@@ -433,6 +433,11 @@ enum RemoteStep {
         #[arg(long)]
         code: String,
     },
+    /// After stopping the remote service, end the admitted daemon's access.
+    Disconnect {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
     /// On the custodian machine, pin the organization and log for recipient checks.
     Trust {
         #[arg(long)]
@@ -1920,6 +1925,7 @@ async fn remote_custodian(step: RemoteStep) -> Result<()> {
             code,
             owner,
         } => remote_host::connect(&state_dir, &code, owner.as_deref()).await,
+        RemoteStep::Disconnect { state_dir } => remote_host::disconnect(&state_dir),
         RemoteStep::Trust {
             state_dir,
             connection,

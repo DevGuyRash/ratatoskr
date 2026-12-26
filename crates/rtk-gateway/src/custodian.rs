@@ -30,7 +30,6 @@ enum Peer {
 
 struct Remote {
     client: custodian::remote::RemoteClient,
-    identity: custodian::protocol::CustodianIdentity,
     published: std::sync::Mutex<Option<[u8; 32]>>,
 }
 impl Remote {
@@ -43,10 +42,9 @@ impl Remote {
 
 impl CustodianClient {
     pub fn remote(config: &custodian::RemoteConfig) -> Result<Self> {
-        let (client, identity) = config.open().map_err(|e| Error::new(e.outcome, e.reason))?;
+        let (client, _) = config.open().map_err(|e| Error::new(e.outcome, e.reason))?;
         Ok(Self(Peer::Remote(Arc::new(Remote {
             client,
-            identity,
             published: Default::default(),
         }))))
     }
@@ -69,13 +67,13 @@ impl CustodianClient {
         let Peer::Remote(remote) = &self.0 else {
             return Ok(());
         };
-        let identity = &remote.identity;
         *remote.standing() = None;
         let (_, seen) = remote
             .client
             .call(custodian::protocol::GateCall::Conformance, None)
             .await
             .map_err(|e| Error::new(e.outcome, e.reason))?;
+        let identity = &seen.identity;
         let accepted = seen.accepted_digest().ok();
         let class = if accepted.is_some() {
             CustodianClass::Sc1

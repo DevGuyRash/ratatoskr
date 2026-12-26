@@ -751,53 +751,8 @@ async fn remote_reveal(
     custodian: &Custodian,
     call: RevealCall,
 ) -> rtk_proto::SecretEnvelope {
-    use rtk_custodian::{
-        protocol::{GateAnswer, GateCall},
-        remote::{RemoteClient, serve_remote},
-    };
-    use rtk_net::tls::{SpkiPin, SpkiPins, TlsIdentity, TrustRoots};
-    let ca = rtk_testkit::TestCa::new();
-    let server = ca.issue_localhost();
-    let gate = ca.issue_client("gate.test");
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!(
-        "https://localhost:{}",
-        listener.local_addr().unwrap().port()
-    );
-    let (stop, done) = tokio::sync::oneshot::channel();
-    let task = tokio::spawn(serve_remote(
-        custodian.clone(),
-        listener,
-        TlsIdentity::from_pkcs8(
-            server.chain(),
-            Zeroizing::new(server.key_der().secret_der().to_vec()),
-        )
-        .unwrap(),
-        TrustRoots::Private(vec![ca.cert_der()]),
-        vec![SpkiPin::from_certificate(&gate.chain()[0]).unwrap()],
-        |name| rtk_identity::HostMark::new(name, Some(b"custody"), None),
-        async {
-            let _ = done.await;
-        },
-    ));
-    let mut client = RemoteClient::new(
-        network(&ca, &[&url], env.clock.clone()),
-        &url,
-        &TlsIdentity::from_pkcs8(
-            gate.chain(),
-            Zeroizing::new(gate.key_der().secret_der().to_vec()),
-        )
-        .unwrap(),
-        SpkiPins::new(
-            SpkiPin::from_certificate(&server.chain()[0]).unwrap(),
-            vec![SpkiPin([18; 32])],
-        )
-        .unwrap(),
-        custodian.identity(),
-        |name| rtk_identity::HostMark::new(name, Some(b"endpoint"), None),
-    )
-    .unwrap();
-    pin_fixture(&mut client, &gate.chain()[0], custodian, b"custody");
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    let (client, stop, task) = remote_pair(env, custodian).await;
     let published = Some(custodian.statement().unwrap().statement.digest().unwrap());
     let mut missing = call.clone();
     missing.evidence = None;
@@ -906,4 +861,130 @@ async fn import_to_another_principal_requires_its_devices_signed_consent() {
     }
     let payload = sealed(activate(Some(Signed::sign(consent, &desk.key).unwrap())).await);
     assert_eq!(payload.envelopes[0].device, desk.id);
+}
+
+#[cfg(feature = "remote-custodian")]
+async fn remote_pair(
+    env: &Env,
+    custodian: &Custodian,
+) -> (
+    rtk_custodian::remote::RemoteClient,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<rtk_custodian::Result<()>>,
+) {
+    use rtk_custodian::remote::{RemoteClient, serve_remote};
+    use rtk_net::tls::{SpkiPin, SpkiPins, TlsIdentity, TrustRoots};
+    let ca = rtk_testkit::TestCa::new();
+    let server = ca.issue_localhost();
+    let gate = ca.issue_client("gate.test");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "https://localhost:{}",
+        listener.local_addr().unwrap().port()
+    );
+    let (stop, done) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(serve_remote(
+        custodian.clone(),
+        listener,
+        TlsIdentity::from_pkcs8(
+            server.chain(),
+            Zeroizing::new(server.key_der().secret_der().to_vec()),
+        )
+        .unwrap(),
+        TrustRoots::Private(vec![ca.cert_der()]),
+        vec![SpkiPin::from_certificate(&gate.chain()[0]).unwrap()],
+        |name| rtk_identity::HostMark::new(name, Some(b"custody"), None),
+        async {
+            let _ = done.await;
+        },
+    ));
+    let mut client = RemoteClient::new(
+        network(&ca, &[&url], env.clock.clone()),
+        &url,
+        &TlsIdentity::from_pkcs8(
+            gate.chain(),
+            Zeroizing::new(gate.key_der().secret_der().to_vec()),
+        )
+        .unwrap(),
+        SpkiPins::new(
+            SpkiPin::from_certificate(&server.chain()[0]).unwrap(),
+            vec![SpkiPin([18; 32])],
+        )
+        .unwrap(),
+        custodian.identity(),
+        |name| rtk_identity::HostMark::new(name, Some(b"endpoint"), None),
+    )
+    .unwrap();
+    pin_fixture(&mut client, &gate.chain()[0], custodian, b"custody");
+    (client, stop, task)
+}
+
+#[cfg(feature = "remote-custodian")]
+#[tokio::test]
+async fn only_the_logged_certifier_rotates_and_the_old_publication_stops_working() {
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    let env = Env::new();
+    let mut config = env.config();
+    config.conformance.constructions = vec![rtk_custodian::REMOTE.into()];
+    let custodian = Custodian::open(config).await.unwrap();
+    let old = custodian.identity().custodian_key;
+    let device = Device::new(20, Some(old));
+    let principal = principal(20);
+    let mut org = Org::new();
+    org.publish(principal, &[&device], &key(KeyClass::Controller), env.now());
+    custodian.pin_keys(org.pins());
+    let evidence = org.names(principal, &device, &[], env.now());
+    let (client, stop, task) = remote_pair(&env, &custodian).await;
+    let published = Some(custodian.statement().unwrap().statement.digest().unwrap());
+    let ask = |rotation| GateCall::RotateCustodian {
+        evidence: Box::new(evidence.clone()),
+        rotations: vec![],
+        rotation,
+    };
+    let (GateAnswer::NextCustodianKey(next), _) = client.call(ask(None), published).await.unwrap()
+    else {
+        panic!("missing proposal")
+    };
+    let rotate = |key: &SigningKey| {
+        let certificate = |custodian_key| {
+            Signed::sign(
+                CustodianKeyCertificate {
+                    device: device.id,
+                    custodian_key,
+                    custodian_class: CustodianClass::Sc1,
+                    issued_at: env.now(),
+                },
+                key,
+            )
+            .unwrap()
+        };
+        ask(Some(Box::new(rtk_custodian::KeyRotation {
+            old: certificate(old),
+            new: certificate(next),
+            device_key: key.verifying_key(),
+        })))
+    };
+    assert!(matches!(
+        client
+            .call(rotate(&device_key()), published)
+            .await
+            .unwrap()
+            .0,
+        GateAnswer::Refused(_)
+    ));
+    assert_eq!(custodian.identity().custodian_key, old);
+    assert_eq!(
+        client.call(rotate(&device.key), published).await.unwrap().0,
+        GateAnswer::Done
+    );
+    let (answer, seen) = client.call(ask(None), published).await.unwrap();
+    assert_eq!(
+        answer,
+        GateAnswer::Refused(Outcome::UnsupportedForRecipient)
+    );
+    assert_eq!(seen.identity.custodian_key, next);
+    assert_eq!(seen.identity.earlier, vec![old]);
+    assert_ne!(seen.accepted_digest().ok(), published);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
 }
