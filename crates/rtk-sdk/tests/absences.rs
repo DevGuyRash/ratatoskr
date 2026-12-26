@@ -290,9 +290,17 @@ async fn partners_newcomer_after(seed: u64, away: DurationMs) {
     let pending = alice.endpoint.admit(offer).await.unwrap();
     a.wait_accepted(pending.commit, WAIT).await.unwrap();
     let epoch = alice.endpoint.space_info(space).await.unwrap().epoch;
+    let welcome = alice.endpoint.welcome(pending).await.unwrap();
     a.close().await;
 
     clock.advance(away);
+    if away <= DurationMs::from_days(28) {
+        // Bob is a stranger in the partner log to Carol. His introduction
+        // proves the old leaf, without a live lookup during the absence.
+        carol.endpoint.accept_welcome(welcome).await.unwrap();
+        let info = carol.endpoint.space_info(space).await.unwrap();
+        assert!(info.devices.contains(&bob.device));
+    }
     let b = connect(&bob);
     b.connected(WAIT).await.unwrap();
     eventually(&bob.endpoint, || async {
@@ -313,4 +321,14 @@ async fn a_partners_newcomer_after_two_hours() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_partners_newcomer_after_two_days() {
     partners_newcomer_after(12_201, DurationMs::from_days(2)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partners_newcomer_after_twenty_eight_days() {
+    partners_newcomer_after(12_211, DurationMs::from_days(28)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partners_newcomer_after_thirty_one_days() {
+    partners_newcomer_after(12_221, DurationMs::from_days(31)).await;
 }
