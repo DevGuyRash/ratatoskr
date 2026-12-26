@@ -112,15 +112,6 @@ impl<S> Counting<S> {
         }
     }
 
-    /// Pause both contenders after they have observed the old journal generation
-    /// and before either can advance it. Both acquire the same holder and term.
-    pub fn rendezvous(inner: S, space: SpaceId, barrier: Arc<tokio::sync::Barrier>) -> Self {
-        Self {
-            fence: Some((space, barrier)),
-            ..Self::new(inner)
-        }
-    }
-
     pub fn refuse_standing(&self, scope: Scope) {
         *self.unavailable.lock().unwrap() = Some(scope);
     }
