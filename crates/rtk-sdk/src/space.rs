@@ -3961,6 +3961,14 @@ pub(crate) fn standing_offer(
     let Some(invitation) = pending.invitation else {
         return Ok(None);
     };
+    // An agreement to a successor has its own expiry. Only the recovery
+    // ceremony knows whether it can authorize a new offer (§18.4).
+    if ctx.tx.exists(
+        crate::succession::ARCHIVE,
+        invitation.statement.space.as_bytes(),
+    )? {
+        return Ok(None);
+    }
     match join_offer(ctx, invitation, pending.accepted_in_ceremony)? {
         JoinDecision::Offer(offer) => Ok(Some(*offer)),
         _ => Ok(None),

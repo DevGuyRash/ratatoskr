@@ -510,6 +510,28 @@ fn participant(ctx: &mut Ctx<'_>, certificate: &Certificate) -> Result<Plan> {
     Ok(plan)
 }
 
+/// Assembly is durable evidence of past agreement. Only this device's
+/// own confirmation, still in time, can answer a current request to ask.
+fn current_agreement(ctx: &Ctx<'_>, plan: &Plan) -> Result<Option<Agreement>> {
+    let Some(prior) = ctx
+        .tx
+        .get::<Agreement>(AGREED, plan.destination.as_bytes())?
+    else {
+        return Ok(None);
+    };
+    if prior.statement.expires <= ctx.now {
+        return Ok(None);
+    }
+    let own = prior.verify(&ctx.inner.keys().signing().verifying_key())?;
+    if own.device != ctx.inner.device
+        || own.principal != ctx.principal()?
+        || own.plan != agreement_id(plan)?
+    {
+        return Err(Outcome::HeaderMismatch.into());
+    }
+    Ok(Some(prior))
+}
+
 fn verify_agreements(ctx: &mut Ctx<'_>, plan: &Plan, agreements: &[Agreement]) -> Result<()> {
     let devices = space::shown_roster(ctx, plan.statement.space)?
         .into_iter()
@@ -535,12 +557,7 @@ impl Endpoint {
     ) -> Result<(Plan, std::result::Result<Agreement, ProposalId>)> {
         self.run(move |ctx| {
             let plan = participant(ctx, &certificate)?;
-            if let Some(prior) = ctx
-                .tx
-                .get::<Agreement>(AGREED, plan.destination.as_bytes())?
-                && prior.statement.expires > ctx.now
-                && prior.statement.plan == agreement_id(&plan)?
-            {
+            if let Some(prior) = current_agreement(ctx, &plan)? {
                 return Ok((plan, Ok(prior)));
             }
             fresh(ctx, &certificate.offer.statement)?;

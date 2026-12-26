@@ -8,7 +8,7 @@ use crate::{
     endpoint::Ctx,
     space::{self, ProposedSpace},
 };
-use rtk_proto::Signed;
+use rtk_proto::{ConsentDecision, Signed};
 use rtk_types::{DeviceId, Generation, Outcome, PrincipalId, SpaceId, ThreadId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -311,15 +311,23 @@ impl Endpoint {
             space::verify_invitation(ctx, &invitation)?;
             crate::withdrawal::require_mandatory(ctx.tx)?;
             crate::withdrawal::require_usable(ctx.tx, &letter.group.required)?;
-            if space::admission_consent(ctx, letter)?.0 == rtk_proto::ConsentDecision::Deny {
+            let (decision, _) = space::admission_consent(ctx, letter)?;
+            if decision == ConsentDecision::Deny {
                 return Err(Outcome::DeclinedByRecipientPolicy.into());
             }
-            if let Some(offer) =
-                space::standing_offer(ctx, &space::invitation_digest(&invitation)?)?
+            // A standing offer can be returned unchanged. Do not let an
+            // automatic renewal turn expired approval into fresh consent.
+            let digest = space::invitation_digest(&invitation)?;
+            if space::still_consents(ctx, &digest)?
+                && let Some(offer) = space::standing_offer(ctx, &digest)?
             {
                 return Ok(offer);
             }
-            match space::join_offer(ctx, invitation, true)? {
+            let confirmed = super::current_agreement(ctx, &plan)?.is_some();
+            if decision == ConsentDecision::Ask && !confirmed {
+                return Err(Outcome::CeremonyRequired.into());
+            }
+            match space::join_offer(ctx, invitation, confirmed)? {
                 JoinDecision::Offer(offer) => Ok(*offer),
                 _ => Err(Outcome::DeclinedByRecipientPolicy.into()),
             }

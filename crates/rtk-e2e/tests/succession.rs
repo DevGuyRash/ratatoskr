@@ -836,6 +836,29 @@ async fn interrupted_posts() {
     second.shutdown().await;
 }
 
+async fn agree_to_roster(
+    endpoint: &rtk_sdk::Endpoint,
+    certificate: rtk_broker::succession::fresh::Certificate,
+) -> rtk_proto::Signed<rtk_sdk::RecoveryAgreement> {
+    let id = endpoint
+        .agree_fresh(certificate.clone())
+        .await
+        .unwrap()
+        .1
+        .unwrap_err();
+    let pending = endpoint.proposal(id).await.unwrap();
+    let yes = endpoint
+        .confirm_proposal(
+            pending.proposal,
+            CeremonyDecision::Confirm,
+            CeremonyChannel::SeparateDevice,
+        )
+        .await
+        .unwrap();
+    endpoint.confirm_membership(id, yes).await.unwrap();
+    endpoint.agree_fresh(certificate).await.unwrap().1.unwrap()
+}
+
 /// The endpoint can check intact signed history on both sides of the
 /// in-memory sender-chain cache boundary (§§7.7, 9.1, 18.4).
 async fn long_tail() {
@@ -946,23 +969,7 @@ async fn long_tail() {
                 let people = [owner, &b.member.endpoint];
                 let mut approvals = Vec::new();
                 for e in people {
-                    let id = e
-                        .agree_fresh(certificate.clone())
-                        .await
-                        .unwrap()
-                        .1
-                        .unwrap_err();
-                    let pending = e.proposal(id).await.unwrap();
-                    let yes = e
-                        .confirm_proposal(
-                            pending.proposal,
-                            CeremonyDecision::Confirm,
-                            CeremonyChannel::SeparateDevice,
-                        )
-                        .await
-                        .unwrap();
-                    e.confirm_membership(id, yes).await.unwrap();
-                    approvals.push(e.agree_fresh(certificate.clone()).await.unwrap().1.unwrap());
+                    approvals.push(agree_to_roster(e, certificate.clone()).await);
                 }
                 // Bob's process stops before assembly. When he resumes,
                 // both sides can use renewed agreements to the same plan.
@@ -974,6 +981,79 @@ async fn long_tail() {
                     assert_eq!(prepared, left);
                 }
             }
+            // A consent waiting for a controller must not be renewed from
+            // the archive alone. The absent person can return on day three
+            // without changing the appointment or asking the others again.
+            use rtk_proto::{
+                ConsentAction, ConsentDecision, ConsentRule, ConsentScope, ConsentSubject,
+            };
+            b.member
+                .narrow_consent(
+                    &world.pki,
+                    vec![
+                        ConsentRule::new(
+                            ConsentSubject::Anyone,
+                            ConsentAction::Contact,
+                            ConsentDecision::Ask,
+                            None,
+                            ConsentScope::Global,
+                            Some(
+                                world
+                                    .pki
+                                    .now()
+                                    .saturating_add(rtk_types::DurationMs::from_days(29)),
+                            ),
+                            false,
+                            None,
+                            None,
+                        )
+                        .unwrap(),
+                    ],
+                    &[
+                        ConsentAction::Admission,
+                        ConsentAction::Dispatch,
+                        ConsentAction::Wake,
+                    ],
+                )
+                .await;
+            let letters = owner.fresh_invitations(left.destination).await.unwrap();
+            assert_eq!(letters.len(), 1);
+            assert_eq!(letters[0].0, b.member.principal);
+            let letter = &letters[0].1;
+            let first = b
+                .member
+                .endpoint
+                .consent_fresh(letter.clone())
+                .await
+                .unwrap();
+            world.clock.set(3 * 24 * 60 * 60 * 1000);
+            b.member.reopen(&world.pki).await;
+            let returned = &b.member.endpoint;
+            assert!(first.consent.statement.expiry < world.pki.now());
+            assert_eq!(
+                returned
+                    .consent_fresh(letter.clone())
+                    .await
+                    .unwrap_err()
+                    .outcome(),
+                Outcome::CeremonyRequired
+            );
+            let mut inspection = certificate.offer.statement.clone();
+            inspection.checked_at = world.pki.now();
+            certificate.offer = rtk_proto::Signed::sign(inspection, &signer(&SECOND)).unwrap();
+            let renewal = agree_to_roster(returned, certificate).await;
+            assert_eq!(renewal.statement.plan, left.agreement_id().unwrap());
+            let second = returned.consent_fresh(letter.clone()).await.unwrap();
+            assert_eq!(second.consent.statement.space, left.destination);
+            assert!(second.consent.statement.expiry > world.pki.now());
+            assert_ne!(
+                first.consent.statement.key_package_ref,
+                second.consent.statement.key_package_ref
+            );
+            assert_eq!(
+                second,
+                returned.consent_fresh(letter.clone()).await.unwrap()
+            );
         }
     }
     a.client.stop().await.unwrap();

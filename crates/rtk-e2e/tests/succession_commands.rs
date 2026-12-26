@@ -1366,7 +1366,7 @@ async fn fresh_journey(team: bool, different: bool) {
             "invitation only",
             "role limits",
             "old grants",
-            "creator",
+            "original creator must",
             "approval threshold",
         ] {
             assert!(words.contains(phrase), "{phrase}: {words}");
