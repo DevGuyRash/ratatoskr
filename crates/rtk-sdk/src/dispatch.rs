@@ -844,7 +844,6 @@ fn check_retention(
 /// The sender's verified wake rights, from its role rights in the space (§11.2). What its roles
 /// restrict caps what they grant (§12.2).
 pub(crate) fn wake_rights(ctx: &Ctx<'_>, record: &SpaceRecord, sender: PrincipalId) -> WakeRights {
-    let ceiling = crate::authority::wake_restriction(record, sender, ctx.now);
     let holds = |right| record.policy.holds_at(sender, right, ctx.now);
     let held = if holds("wake:urgent") {
         WakeLevel::Urgent
@@ -854,9 +853,8 @@ pub(crate) fn wake_rights(ctx: &Ctx<'_>, record: &SpaceRecord, sender: Principal
         WakeLevel::None
     };
     let mut rights = WakeRights {
-        ceiling: held.min(ceiling),
-        interrupt: ceiling == WakeLevel::Interrupt
-            && (holds("interrupt") || holds("wake:interrupt")),
+        ceiling: held,
+        interrupt: holds("interrupt") || holds("wake:interrupt"),
         multicast: holds("wake:multicast"),
         targets: WakeTargetScope::Any,
         sender_limit: None,

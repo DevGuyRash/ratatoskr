@@ -3162,3 +3162,135 @@ async fn the_policy_issuer_states_what_a_member_may_not_do_and_may_disclose() {
     b.close().await;
     f.close().await;
 }
+
+/// PRD §11.3. The publisher is offline when one of two restrictions ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn role_wake_expiry_releases_only_the_temporary_limit_without_republication() {
+    use rtk_policy::Constraint;
+    use rtk_types::WakeLevel;
+    let f = Fixture::new().await;
+    let [owner, sender, recipient] = f.members.as_slice() else {
+        panic!("three members")
+    };
+    support::admit(owner, recipient, sender, f.space).await;
+    let a = api::Api::start(f.dirs[0].path(), owner.clone()).await;
+    let b = api::Api::start(f.dirs[1].path(), sender.clone()).await;
+    let c = api::Api::start(f.dirs[2].path(), recipient.clone()).await;
+    let target = recipient.principal();
+    api::completed(
+        c.call::<ops::ConsentPublish>(&SpaceRequest { space: f.space })
+            .await,
+    );
+    let assign = async |name: &str, expires, allowed, maximum| {
+        let write = RoleWriteRequest {
+            role: name.into(),
+            holders: vec![sender.principal()],
+            expires,
+            constraints: vec![
+                Constraint::WakeTargets(allowed),
+                Constraint::WakeBudget(maximum),
+            ],
+            ..role(f.space, 0, "wake:normal")
+        };
+        reported(
+            a.call::<ops::RoleCreate>(&write).await,
+            Outcome::DurablyQueued,
+        );
+        for api in [&b, &c] {
+            until(async || {
+                matches!(
+                    api.call::<ops::RoleGet>(&RoleRequest {
+                        space: f.space,
+                        role: name.into()
+                    })
+                    .await
+                    .reply,
+                    Reply::Completed { .. }
+                )
+            })
+            .await;
+        }
+    };
+    assign("steady", None, [target].into(), 1).await;
+    let now = || sender.endpoint().now();
+    let end = now().saturating_add(DurationMs::from_secs(15));
+    assign("temporary", Some(end), Default::default(), 0).await;
+    a.close().await;
+    owner.sequencer().await.unwrap().stop().await.unwrap();
+    let send = |id, to| MessageSendRequest {
+        idempotency_key: rtk_types::RequestId::from_bytes([id; 16]),
+        wake: WakeLevel::Normal,
+        wake_targets: vec![to],
+        ..proposed_send(f.space, None)
+    };
+    let predict = async |id| {
+        let preview = b
+            .call::<ops::Preflight>(&PreflightRequest {
+                action: PreflightAction::Send(send(id, target)),
+                cached_only: false,
+            })
+            .await;
+        let report = match preview.reply {
+            Reply::Completed { result }
+            | Reply::Reported {
+                result: Some(result),
+                ..
+            } => result,
+            other => panic!("{other:?}"),
+        };
+        report
+            .recipients
+            .into_iter()
+            .find(|r| r.principal == target)
+            .unwrap()
+            .wake
+    };
+    assert_eq!(predict(91).await, Some(WakeLevel::None));
+    let held = api::completed(b.call::<ops::MessageSend>(&send(91, target)).await);
+    assert_eq!(held.granted, WakeLevel::None);
+    assert!(now() < end);
+    until(async || now() >= end).await;
+    assert_eq!(predict(92).await, Some(WakeLevel::Normal));
+    let granted = api::completed(b.call::<ops::MessageSend>(&send(92, target)).await);
+    assert_eq!(granted.granted, WakeLevel::Normal);
+    until(async || {
+        recipient
+            .endpoint()
+            .inbox_entry(granted.message)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    assert_eq!(
+        recipient
+            .endpoint()
+            .dispatch(granted.message)
+            .await
+            .unwrap()
+            .level,
+        WakeLevel::Normal
+    );
+    let excluded = api::completed(
+        b.call::<ops::MessageSend>(&send(93, owner.principal()))
+            .await,
+    );
+    assert_eq!(
+        excluded.wake_outcome,
+        Some(Outcome::WakeDenied {
+            reason: Some(rtk_types::WakeReason::NoRight)
+        })
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    let over = api::completed(b.call::<ops::MessageSend>(&send(94, target)).await);
+    assert_eq!(over.granted, WakeLevel::None);
+    assert_eq!(
+        over.wake_outcome,
+        Some(Outcome::WakeDowngraded {
+            reason: Some(rtk_types::WakeReason::RateLimit)
+        })
+    );
+    b.close().await;
+    c.close().await;
+    f.close().await;
+}

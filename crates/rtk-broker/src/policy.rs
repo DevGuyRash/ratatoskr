@@ -171,7 +171,7 @@ pub struct SpacePolicy {
     pub awaiting_card: bool,
     /// Effective restrictions, without the sealed role names (§11.3).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub wake_limits: BTreeMap<PrincipalId, WakeLimits>,
+    pub wake_limits: BTreeMap<PrincipalId, BTreeMap<Timestamp, WakeLimits>>,
     /// First instant at which a published right no longer counts (§8.4, §12.2).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub expires: BTreeMap<PrincipalId, BTreeMap<Right, Timestamp>>,
@@ -277,6 +277,15 @@ impl SpacePolicy {
         held
     }
 
+    /// Each change point includes the limits in force from that instant (§11.3).
+    pub fn wake_limits_at(&self, principal: PrincipalId, at: Timestamp) -> Option<&WakeLimits> {
+        self.wake_limits
+            .get(&principal)?
+            .range(..=at)
+            .next_back()
+            .map(|(_, limits)| limits)
+    }
+
     /// Whether a control of `principal` may have changed what members may do, or whom they may let in. Nobody else's can have,
     /// whatever its header says. The space's owner issues its members' authority whatever rights it
     /// keeps itself.
@@ -366,16 +375,33 @@ impl SpacePolicy {
     /// vouch for. The sealed roles that justify a departure are not visible here, so the publisher
     /// adds only rights it holds itself. It may withdraw prior additions and tighten
     /// wake ceilings (§11.3), but cannot take away assigned send or membership rights.
-    fn realigns(&self, current: &SpacePolicy, held: &BTreeSet<Right>) -> bool {
+    fn realigns(&self, current: &SpacePolicy, held: &BTreeSet<Right>, at: Timestamp) -> bool {
         let assigned = current.assigned();
         let mut unchanged = assigned.clone();
         unchanged.generation = self.generation;
         // Extending a deadline confers authority just as adding the right does.
         self.assigned() == unchanged
             && current.wake_limits.iter().all(|(principal, before)| {
-                self.wake_limits
+                // An editor cannot schedule a loosening by moving a restriction's expiry.
+                let later = self
+                    .wake_limits
                     .get(principal)
-                    .is_some_and(|after| after.tightens(before))
+                    .into_iter()
+                    .flat_map(|steps| steps.keys());
+                std::iter::once(&at)
+                    .chain(before.keys())
+                    .chain(later)
+                    .filter(|time| **time >= at)
+                    .all(|time| {
+                        let unrestricted = WakeLimits::default();
+                        self.wake_limits_at(*principal, *time)
+                            .unwrap_or(&unrestricted)
+                            .tightens(
+                                current
+                                    .wake_limits_at(*principal, *time)
+                                    .unwrap_or(&unrestricted),
+                            )
+                    })
             })
             && current.expires.iter().all(|(principal, ends)| {
                 ends.iter().all(|(right, end)| {
@@ -519,7 +545,7 @@ impl SpacePolicy {
         }
         // An editor of named roles may bring the rights enforced here in line with them, and
         // change nothing else.
-        let realigns = holds(&held, rights::ROLE_EDIT) && self.realigns(current, &held);
+        let realigns = holds(&held, rights::ROLE_EDIT) && self.realigns(current, &held, at);
         let lists = holds(&held, rights::LIST) && self.only_lists(current);
         if !holds(&held, rights::ADMIN) && !realigns && !lists {
             // Request/yield may update only the separately authenticated floor state,
@@ -606,12 +632,17 @@ pub fn authorize(
 /// The intersection of a member's live role restrictions (§11.3).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WakeLimits {
+    pub ceiling: Option<WakeLevel>,
     pub targets: Option<BTreeSet<PrincipalId>>,
     pub maximum: Option<u32>,
 }
 
 impl WakeLimits {
     pub fn apply(&self, rights: &mut WakeRights) {
+        if let Some(ceiling) = self.ceiling {
+            rights.ceiling = rights.ceiling.min(ceiling);
+            rights.interrupt &= ceiling == WakeLevel::Interrupt;
+        }
         if let Some(allowed) = &self.targets {
             rights.targets = WakeTargetScope::AllowList(allowed.clone());
         }
@@ -619,9 +650,11 @@ impl WakeLimits {
     }
 
     fn tightens(&self, prior: &Self) -> bool {
-        prior
-            .maximum
-            .is_none_or(|old| self.maximum.is_some_and(|new| new <= old))
+        self.ceiling.unwrap_or(WakeLevel::Interrupt)
+            <= prior.ceiling.unwrap_or(WakeLevel::Interrupt)
+            && prior
+                .maximum
+                .is_none_or(|old| self.maximum.is_some_and(|new| new <= old))
             && prior
                 .targets
                 .as_ref()

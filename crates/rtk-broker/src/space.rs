@@ -3760,7 +3760,7 @@ where
             records: Vec::new(),
         };
         let mut rights = wake_rights(role_rights, caller.probationary);
-        if let Some(limits) = self.policy.wake_limits.get(&caller.principal) {
+        if let Some(limits) = self.policy.wake_limits_at(caller.principal, now) {
             limits.apply(&mut rights);
         }
         let members = self.roster.principals();

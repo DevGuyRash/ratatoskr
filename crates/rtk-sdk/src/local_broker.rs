@@ -441,11 +441,10 @@ pub(crate) fn project_rights(
     let mut wake_limits = BTreeMap::new();
     for principal in record.policy.rights.keys() {
         let expected = crate::space::expected_rights(&record.policy, *principal);
-        let limits = crate::authority::wake_limits(record, *principal, ctx.now);
-        if limits != rtk_broker::policy::WakeLimits::default() {
+        let limits = crate::authority::wake_schedule(record, *principal, ctx.now);
+        if !limits.is_empty() {
             wake_limits.insert(*principal, limits);
         }
-        let ceiling = crate::authority::wake_restriction(record, *principal, ctx.now);
         let mut departure = Departure::default();
         for name in rights::ALL.into_iter().chain(rights::TOLD) {
             // The header names the interrupt right by its wake level.
@@ -459,16 +458,16 @@ pub(crate) fn project_rights(
             };
             let mut may = false;
             for name in names {
-                may |= level <= ceiling
-                    && crate::authority::may(
-                        ctx,
-                        record,
-                        *principal,
-                        &rtk_policy::Right::new(*name)?,
-                    )?;
+                may |= crate::authority::may(
+                    ctx,
+                    record,
+                    *principal,
+                    &rtk_policy::Right::new(*name)?,
+                )?;
             }
             if may
-                && matches!(name, rights::BURN | rights::ADMIN | rights::SEND)
+                && (matches!(name, rights::BURN | rights::ADMIN | rights::SEND)
+                    || level != rtk_types::WakeLevel::None)
                 && let Some(end) = record.policy.runs_out(*principal, name, ctx.now)
             {
                 expires

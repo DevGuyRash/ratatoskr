@@ -354,7 +354,16 @@ pub(crate) fn wake_limits(
     principal: PrincipalId,
     now: Timestamp,
 ) -> rtk_broker::policy::WakeLimits {
-    let mut limits = rtk_broker::policy::WakeLimits::default();
+    let mut limits = rtk_broker::policy::WakeLimits {
+        ceiling: constraints_on(record, principal, now)
+            .iter()
+            .filter_map(|constraint| match constraint {
+                Constraint::WakeCeiling(level) => Some(*level),
+                _ => None,
+            })
+            .min(),
+        ..Default::default()
+    };
     for constraint in record
         .policy
         .roles_of(principal, Some(now))
@@ -374,20 +383,33 @@ pub(crate) fn wake_limits(
     limits
 }
 
-/// The highest wake level the constraints on `principal` leave it (§11.2, §12.2).
-pub(crate) fn wake_restriction(
+/// Project only changes in effective limits. Re-evaluate at each live role's end
+/// so that expiry of a child also releases any limits it alone inherited.
+pub(crate) fn wake_schedule(
     record: &SpaceRecord,
     principal: PrincipalId,
     now: Timestamp,
-) -> rtk_types::WakeLevel {
-    constraints_on(record, principal, now)
-        .into_iter()
-        .filter_map(|constraint| match constraint {
-            rtk_policy::Constraint::WakeCeiling(level) => Some(level),
-            _ => None,
-        })
-        .min()
-        .unwrap_or(rtk_types::WakeLevel::Interrupt)
+) -> BTreeMap<Timestamp, rtk_broker::policy::WakeLimits> {
+    let initial = wake_limits(record, principal, now);
+    if initial == rtk_broker::policy::WakeLimits::default() {
+        return BTreeMap::new();
+    }
+    let mut steps = BTreeMap::from([(Timestamp::from_millis(0), initial)]);
+    let ends: BTreeSet<_> = record
+        .policy
+        .roles_of(principal, Some(now))
+        .filter_map(|role| role.expires)
+        .collect();
+    for end in ends {
+        let limits = wake_limits(record, principal, end);
+        if steps
+            .last_key_value()
+            .is_none_or(|(_, prior)| *prior != limits)
+        {
+            steps.insert(end, limits);
+        }
+    }
+    steps
 }
 
 /// Every restriction `principal` acts under in the space whatever it does: those it inherited and
