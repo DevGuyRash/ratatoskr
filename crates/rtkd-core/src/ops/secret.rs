@@ -2716,7 +2716,7 @@ async fn confirm_reveal(
                     space: record.space,
                     sequencer: Some(sequencer),
                     twin_of: None,
-                    origin: rtk_proto::IngestOrigin::Import,
+                    origin: creation_origin(&record)?,
                     relay_signers: record.signers.clone(),
                     activation: None,
                     recipient_root: None,

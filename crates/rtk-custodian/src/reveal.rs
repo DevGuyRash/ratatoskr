@@ -136,7 +136,12 @@ impl Custodian {
             return Err(Error::new(Outcome::PolicyDenied, "reveal gate facts"));
         }
         let held = self
-            .read(|state, _| Ok(state.handles.contains_key(&call.handle)))
+            .read(|state, _| {
+                Ok(state
+                    .handles
+                    .get(&call.handle)
+                    .is_some_and(|held| held.bundle.policy.generation >= policy.generation))
+            })
             .await?;
         if !held {
             self.accept_for_reveal(call.payload.clone(), call.accept.clone())
@@ -171,6 +176,10 @@ impl Custodian {
                     .handle(&call.handle)
                     .cloned()
                     .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
+                // A concurrent acceptance or retirement can change custody since the read.
+                if record.bundle.policy != policy || record.envelope.is_none() {
+                    return Err(Error::new(Outcome::EpochStale, "reveal generation changed"));
+                }
                 let signers = record.signers();
                 let (credential, root) =
                     record.credential(call.token.clone(), call.recipient, &call.facts.revoked)?;
