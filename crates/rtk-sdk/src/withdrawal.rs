@@ -42,7 +42,9 @@ pub(crate) fn require_usable<'a>(
 
 /// Check a locally selected mechanism, including template IDs that need no session offer.
 pub(crate) fn require_named(tx: &Tx<'_>, name: &str) -> Result<()> {
-    let id = name.parse().map_err(|_| SdkError::Invalid("capability id"))?;
+    let id = name
+        .parse()
+        .map_err(|_| SdkError::Invalid("capability id"))?;
     require_usable(tx, [&id])
 }
 

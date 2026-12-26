@@ -103,7 +103,10 @@ impl GroupPolicy {
         self.history.validate()?;
         match &self.membership {
             MembershipLock::BridgedPair { .. }
-                if !self.required.iter().any(|id| id.as_str() == rtk_types::capabilities::SPACE_BRIDGED_PAIR) =>
+                if !self
+                    .required
+                    .iter()
+                    .any(|id| id.as_str() == rtk_types::capabilities::SPACE_BRIDGED_PAIR) =>
             {
                 return Err(Error::MembershipLock);
             }

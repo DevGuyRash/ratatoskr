@@ -870,7 +870,9 @@ pub(crate) fn apply_sequenced(
             crate::reputation::defect_reported(ctx, message, &header.statement.audience)?;
         }
         Payload::State(write) => {
-            if let Err(outcome) = receive::verdict(crate::withdrawal::require_named(ctx.tx, "register"))? {
+            if let Err(outcome) =
+                receive::verdict(crate::withdrawal::require_named(ctx.tx, "register"))?
+            {
                 return Ok(own.then_some(outcome));
             }
             let key = register_key(record.space, &write.register);

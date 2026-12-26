@@ -115,7 +115,8 @@ impl SpaceKind {
                         counterpart,
                     },
                     BTreeSet::from([rtk_types::capabilities::SPACE_BRIDGED_PAIR
-                        .parse().map_err(|_| SdkError::Invalid("capability id"))?]),
+                        .parse()
+                        .map_err(|_| SdkError::Invalid("capability id"))?]),
                     principals,
                 )
             }

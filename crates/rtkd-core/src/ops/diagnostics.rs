@@ -1514,9 +1514,16 @@ async fn preflight_other(
         let mut mechanisms = create.required_capabilities.clone();
         mechanisms.push(create.template.clone());
         if create.confidentiality == rtk_types::Confidentiality::Transparent {
-            mechanisms.push(rtk_types::capabilities::SPACE_TRANSPARENT.parse().map_err(|_| Error::malformed("transparent capability"))?);
+            mechanisms.push(
+                rtk_types::capabilities::SPACE_TRANSPARENT
+                    .parse()
+                    .map_err(|_| Error::malformed("transparent capability"))?,
+            );
         }
-        endpoint.require_mechanisms(mechanisms).await.map_err(domain)?;
+        endpoint
+            .require_mechanisms(mechanisms)
+            .await
+            .map_err(domain)?;
         let mut document = document;
         if let Some(policy) = &create.policy {
             document.policy = policy.clone();

@@ -637,7 +637,12 @@ fn carries_content(payload: &Payload) -> Result<bool> {
 }
 
 // Recheck at release too. A withdrawal can arrive while a message is queued.
-fn check_mechanisms(tx: &Tx<'_>, record: &space::SpaceRecord, payload: &Payload, refs: &[Locator]) -> Result<()> {
+fn check_mechanisms(
+    tx: &Tx<'_>,
+    record: &space::SpaceRecord,
+    payload: &Payload,
+    refs: &[Locator],
+) -> Result<()> {
     if !record.group.required.is_empty() && carries_content(payload)? {
         crate::withdrawal::require_usable(tx, &record.group.required)?;
     }
@@ -1663,7 +1668,8 @@ pub(crate) fn for_release(
         Some(outcome) => Some(outcome),
         None => secret_refusal(ctx, &entry)?,
     };
-    if refusal.is_none() && matches!(entry.kind, EntryKind::Message)
+    if refusal.is_none()
+        && matches!(entry.kind, EntryKind::Message)
         && let Some(bytes) = body(ctx.tx, &entry)?
     {
         let body = crate::store::stored_body(&bytes)?;

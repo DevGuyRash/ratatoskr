@@ -314,8 +314,21 @@ fn bridged_pair_lock_accepts_only_the_recorded_parties_in_real_groups() {
     {
         let tx = bridge.store.transaction();
         let p = Provider::new(&w.crypto, &mut bridge.rng, &tx);
-        let error = group.add_member(&p, &bridge.signer, &header, &consent, &w.validation(), |_| Ok(())).err().unwrap();
-        assert_eq!(error.outcome(), Outcome::UnsupportedRequirement { id: required });
+        let error = group
+            .add_member(
+                &p,
+                &bridge.signer,
+                &header,
+                &consent,
+                &w.validation(),
+                |_| Ok(()),
+            )
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.outcome(),
+            Outcome::UnsupportedRequirement { id: required }
+        );
     }
     invite(&w, group, &mut bridge, &mut linked);
     let (commit, header, consent) = invite(&w, group, &mut bridge, &mut counterpart);
