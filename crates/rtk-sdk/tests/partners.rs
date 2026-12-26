@@ -16,6 +16,37 @@ fn file(org: &Pki) -> rtk_sdk::provision::Connection {
     org.connection("127.0.0.1:9443".parse().unwrap(), vec![1; 32])
 }
 
+/// A public ticket URL selects an exact installed origin. Two partners
+/// using the same address cannot select one another's keys.
+#[tokio::test]
+async fn guest_ticket_origins_need_one_current_partner() {
+    let home = system_pki();
+    let (east, west) = (home.separate_org(9), home.separate_org(11));
+    let alice = Member::enroll(&home, 1, PrincipalKind::Human).await;
+    let endpoint = &alice.endpoint;
+    let origin = file(&east).broker.origin();
+    let route = || endpoint.partner_broker_at(origin.clone());
+    assert!(route().await.unwrap().is_none());
+    let list = home.partners(vec![file(&east)]);
+    endpoint.trust_partners(Some(list)).await.unwrap();
+    assert_eq!(route().await.unwrap().unwrap(), file(&east).broker);
+    assert!(
+        endpoint
+            .partner_broker_at("https://127.0.0.1:9444".into())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let list = home.partners(vec![file(&east), file(&west)]);
+    endpoint.trust_partners(Some(list)).await.unwrap();
+    assert_eq!(
+        route().await.unwrap_err().outcome(),
+        Outcome::TargetMismatch
+    );
+    endpoint.trust_partners(None).await.unwrap();
+    assert!(route().await.unwrap().is_none());
+}
+
 async fn outcome_of(member: &Member, other: &Member) -> Option<Outcome> {
     let recorded = member.endpoint.record_principal(other.facts.clone()).await;
     recorded.err().map(|error| error.outcome())

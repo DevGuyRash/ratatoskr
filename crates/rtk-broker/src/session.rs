@@ -3274,8 +3274,12 @@ where
                 let target = signed.verify(&caller.key)?.partner;
                 match (session.origin, target) {
                     (None, Some((org, peer))) if selected => {
-                        let pinned = shared.federation.as_ref().and_then(|f| f.home_of(org));
-                        if pinned != Some(peer) {
+                        let pinned = shared
+                            .federation
+                            .as_ref()
+                            .ok_or_else(BrokerError::not_found)?
+                            .route_to_home(org)?;
+                        if pinned != peer {
                             return Err(BrokerError::not_found());
                         }
                         held.abroad = true;
