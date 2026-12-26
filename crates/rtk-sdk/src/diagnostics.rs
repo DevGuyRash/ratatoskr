@@ -47,6 +47,16 @@ impl Endpoint {
         &self,
         target: rtk_explain::explain::Target,
     ) -> Result<rtk_explain::explain::ExplainReport> {
+        if matches!(target, rtk_explain::explain::Target::Bound(_)) {
+            return Self::preview_reads(self.metadata(target)).await;
+        }
+        self.metadata(target).await
+    }
+
+    async fn metadata(
+        &self,
+        target: rtk_explain::explain::Target,
+    ) -> Result<rtk_explain::explain::ExplainReport> {
         self.run(move |ctx| {
             use crate::store::kind;
             use rtk_explain::explain::*;
@@ -247,11 +257,30 @@ impl Endpoint {
                     }
                     found.ok_or(SdkError::Outcome(Outcome::NotFound))?
                 }
-                Target::Bound(parameter) => Item::Bound(BoundReport::evaluate(
-                    parameter,
-                    &rtk_labels::Bounds::ok(),
-                    &Default::default(),
-                )),
+                Target::Bound(parameter) => {
+                    let mut observations = std::collections::BTreeMap::new();
+                    let mut failed = std::collections::BTreeSet::new();
+                    for record in crate::space::all(ctx.tx)? {
+                        if !record.policy.holds_at(me, "read", ctx.now) {
+                            continue;
+                        }
+                        let local = crate::security_answers::observed_bounds(ctx, record.space)?;
+                        observations
+                            .insert(record.space, parameter.and_then(|p| local.get(&p).copied()));
+                        for (bound, holds) in local {
+                            if !holds && parameter.is_none_or(|wanted| wanted == bound) {
+                                failed.insert(bound);
+                            }
+                        }
+                    }
+                    let mut report = BoundReport::evaluate(
+                        parameter,
+                        &rtk_labels::Bounds::violated(failed),
+                        &Default::default(),
+                    );
+                    report.observations = observations;
+                    Item::Bound(report)
+                }
                 _ => return Err(Outcome::Malformed.into()),
             };
             let snapshot = rtk_explain::SnapshotId(rtk_crypto::sha256(&rtk_codec::to_vec(&(
@@ -397,7 +426,7 @@ impl Endpoint {
         let observed = self.message_trace(reference).await?;
         let mut trace = rtk_explain::explain::Trace {
             authority_generation: Some(observed.generation),
-            role_version: Some(observed.policy_generation),
+            role_version: None,
             lifecycle: vec![rtk_explain::explain::LifecycleEvent {
                 stage: rtk_explain::explain::Stage::Sequenced,
                 at: observed.entry.at,
@@ -633,7 +662,12 @@ impl Endpoint {
 }
 
 /// Request ancestry retained after content erasure, in parent-to-child order.
-pub type RequestLineage = (RequestId, rtk_types::PrincipalId, Generation, Generation);
+pub type RequestLineage = (
+    RequestId,
+    rtk_types::PrincipalId,
+    Option<Generation>,
+    Generation,
+);
 impl Endpoint {
     pub async fn request_diagnostic_lineage(
         &self,
@@ -656,7 +690,7 @@ impl Endpoint {
                 ancestors.push((
                     parent,
                     held.requester,
-                    held.header.statement.policy_generation,
+                    None,
                     held.annotation.statement.generation,
                 ));
             }

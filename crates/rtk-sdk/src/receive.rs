@@ -588,6 +588,21 @@ fn check_quote(ctx: &Ctx<'_>, record: &SpaceRecord, opened: &Opened) -> Result<(
     Ok(())
 }
 
+/// Public operation facts shared by dispatch and its published-consent preview.
+pub(crate) fn dispatch_world(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    sender: PrincipalId,
+    thread: rtk_types::ThreadId,
+    op: &str,
+) -> Result<rtk_policy::ConsentWorld> {
+    Ok(rtk_policy::ConsentWorld {
+        operation: Some(op.to_owned()),
+        operation_effect_class: Some(ctx.inner.registry.resolve(op).effect_class),
+        ..crate::consent::world(ctx, record, sender, Some(thread))?
+    })
+}
+
 /// This principal's consent to execute `op` for `sender`.
 pub(crate) fn dispatch_consent(
     ctx: &Ctx<'_>,
@@ -597,12 +612,7 @@ pub(crate) fn dispatch_consent(
     op: &str,
 ) -> Result<ConsentResult> {
     let identity = ctx.identity()?;
-    let descriptor = ctx.inner.registry.resolve(op);
-    let mut world = rtk_policy::ConsentWorld {
-        operation: Some(op.to_owned()),
-        operation_effect_class: Some(descriptor.effect_class),
-        ..crate::consent::world(ctx, record, sender, Some(header.thread))?
-    };
+    let mut world = dispatch_world(ctx, record, sender, header.thread, op)?;
     let (manifest, mut policy) = crate::ops::consent_config(ctx.tx)?;
     // Consent is what a principal accepts from others (§12.9), and the operator's allow-list says
     // what its endpoint executes for them. A request of its own, such as the use of a secret, a

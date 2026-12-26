@@ -267,6 +267,8 @@ pub enum ActionKind {
         maximum: rtk_delivery::DefensibleCost,
     },
     Pairing,
+    /// Ordinary text has no request-dispatch gate (§6.4 step 5).
+    Text(rtk_wake::WakeRequest),
     Send(rtk_wake::WakeRequest),
     Link(rtk_policy::LinkRequest),
     Webhook(rtk_delivery::EgressAuthorization),
@@ -364,7 +366,7 @@ fn authority(
     consent: Option<&ConsentResult>,
 ) -> Decision {
     let mut operation = operation.clone();
-    if let ActionKind::Send(request) = &action.kind {
+    if let ActionKind::Send(request) | ActionKind::Text(request) = &action.kind {
         operation.wake_requested = request.wake_requested();
         if action
             .operation
@@ -402,6 +404,16 @@ fn authority(
 /// references expose no ability to spend, claim, consume approvals, read once or write journals.
 pub fn evaluate(snapshot: &PolicySnapshot, action: &Action) -> PreflightReport {
     let descriptor = snapshot.registry.resolve(&action.operation.op);
+    evaluate_operation(snapshot, action, &descriptor, 0)
+}
+
+/// The owning driver can refine the registry floor with the space's operation policy.
+pub fn evaluate_operation(
+    snapshot: &PolicySnapshot,
+    action: &Action,
+    descriptor: &rtk_policy::OperationDescriptor,
+    threshold: usize,
+) -> PreflightReport {
     let mut declaration = action.effect;
     declaration.class = Some(descriptor.effect_class);
     declaration.stance = descriptor.e3_stance;
@@ -410,7 +422,7 @@ pub fn evaluate(snapshot: &PolicySnapshot, action: &Action) -> PreflightReport {
         .unwrap_or(rtk_types::DurationMs::ZERO);
     let classification =
         rtk_delivery::classify_operation(Some(declaration)).map_err(|e| e.outcome());
-    let requirement = rtk_policy::ApprovalRequirement::for_operation(&descriptor);
+    let requirement = rtk_policy::ApprovalRequirement::for_operation(descriptor);
     let required_approvers =
         action
             .approval
@@ -421,6 +433,7 @@ pub fn evaluate(snapshot: &PolicySnapshot, action: &Action) -> PreflightReport {
                     .max(usize::from(requirement.threshold))
                     .max(1)
             });
+    let required_approvers = required_approvers.max(threshold);
     let ceremony_required = requirement.human_required
         || action
             .approval
@@ -575,7 +588,19 @@ fn evaluate_recipients(snapshot: &PolicySnapshot, action: &Action) -> Vec<Recipi
         .recipients
         .iter()
         .map(|(id, r)| {
-            let consent = recipient_consent(snapshot, *id, r);
+            let consent = if matches!(action.kind, ActionKind::Text(_)) {
+                if snapshot
+                    .recipients
+                    .get(id)
+                    .is_some_and(|policy| policy.published.is_some())
+                {
+                    ConsentResult::Allow { ceiling: None }
+                } else {
+                    ConsentResult::Unknown
+                }
+            } else {
+                recipient_consent(snapshot, *id, r)
+            };
             let consent_outcome = consent.sender_outcome(r.action);
             let consent_decision = consent::published_decision(&consent);
             let revealed_rule = match &consent {
@@ -592,7 +617,7 @@ fn evaluate_recipients(snapshot: &PolicySnapshot, action: &Action) -> Vec<Recipi
             let mut wake = None;
             let mut notification = None;
             if decision == Decision::Allowed {
-                if let (ActionKind::Send(request), Some(policy)) =
+                if let (ActionKind::Send(request) | ActionKind::Text(request), Some(policy)) =
                     (&action.kind, snapshot.recipients.get(id))
                 {
                     let wake_consent = consent::evaluate(
@@ -677,7 +702,7 @@ fn evaluate_approval(
     required_approvers: usize,
     ceremony_required: bool,
 ) -> Decision {
-    if requirement.threshold == 0 && !requirement.human_required && action.approval.is_none() {
+    if required_approvers == 0 && !requirement.human_required && action.approval.is_none() {
         return Decision::Allowed;
     }
     let Some(input) = &action.approval else {
@@ -757,7 +782,7 @@ fn evaluate_kind(snapshot: &PolicySnapshot, action: &Action) -> KindResult {
     let mut secret = None;
     let mut template = None;
     let decision = match &action.kind {
-        ActionKind::Operation | ActionKind::Send(_) => Decision::Allowed,
+        ActionKind::Operation | ActionKind::Send(_) | ActionKind::Text(_) => Decision::Allowed,
         ActionKind::Claim {
             request,
             holder,

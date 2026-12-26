@@ -317,45 +317,8 @@ impl Endpoint {
     /// The bounds and conditions of the assurance catalog this endpoint can check in `space`
     /// (§3.9, §7.6, §8.5). A condition not named in the result is not checked.
     pub async fn checked_conditions(&self, space: SpaceId) -> Result<CheckedConditions> {
-        self.run(move |ctx| {
-            use rtk_types::Param;
-            let policy = space::load(ctx.tx, space)?.policy;
-            let marks = crate::facts::marks_in(ctx, space)?;
-            let fresh = |at: Option<rtk_types::Timestamp>, bound| {
-                at.is_some_and(|at| at.is_fresh(ctx.now, bound))
-            };
-            let kt = fresh(marks.kt_at, policy.kt_max_staleness);
-            let witnessed = marks.kt_witnesses >= policy.witness_k;
-            let burns = fresh(
-                marks.burn.map(|(_, at)| at),
-                rtk_types::defaults::BURN_SYNC_MAX_STALENESS,
-            );
-            let mut conditions = std::collections::BTreeMap::from([
-                ("fresh KT head".to_owned(), kt),
-                ("k independent witnesses".to_owned(), witnessed),
-            ]);
-            // This device being late refutes the condition; its being in time says nothing about
-            // the other endpoints the condition is about.
-            if !burns {
-                conditions.insert(
-                    "endpoints sync within the configured freshness bound".to_owned(),
-                    false,
-                );
-            }
-            Ok(CheckedConditions {
-                conditions,
-                bounds: [
-                    (kt, Param::KtMaxStaleness),
-                    (witnessed, Param::KtWitnessK),
-                    (burns, Param::BurnSyncMaxStaleness),
-                ]
-                .into_iter()
-                .filter(|(holds, _)| !holds)
-                .map(|(_, bound)| bound)
-                .collect(),
-            })
-        })
-        .await
+        self.inspect(move |ctx| checked_conditions(ctx, space))
+            .await
     }
 
     /// What losing every device and the recovery code destroys for this principal (§4.6), as
@@ -443,4 +406,51 @@ fn unseen_growth(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<crate::EgressGrowt
         seq = Seq(seq.0 - 1);
     }
     Ok(growth)
+}
+
+pub(crate) fn observed_bounds(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+) -> Result<std::collections::BTreeMap<rtk_types::Param, bool>> {
+    use rtk_types::Param;
+    let policy = space::load(ctx.tx, space)?.policy;
+    let marks = crate::facts::marks_in(ctx, space)?;
+    let fresh =
+        |at: Option<rtk_types::Timestamp>, bound| at.is_some_and(|at| at.is_fresh(ctx.now, bound));
+    let kt = fresh(marks.kt_at, policy.kt_max_staleness);
+    let witnessed = marks.kt_witnesses >= policy.witness_k;
+    let burns = fresh(
+        marks.burn.map(|(_, at)| at),
+        rtk_types::defaults::BURN_SYNC_MAX_STALENESS,
+    );
+    Ok(std::collections::BTreeMap::from([
+        (Param::KtMaxStaleness, kt),
+        (Param::KtWitnessK, witnessed),
+        (Param::BurnSyncMaxStaleness, burns),
+    ]))
+}
+
+pub(crate) fn checked_conditions(ctx: &Ctx<'_>, space: SpaceId) -> Result<CheckedConditions> {
+    use rtk_types::Param;
+    let observations = observed_bounds(ctx, space)?;
+    let mut conditions = std::collections::BTreeMap::new();
+    for (&parameter, &holds) in &observations {
+        let name = match parameter {
+            Param::KtMaxStaleness => "fresh KT head",
+            Param::KtWitnessK => "k independent witnesses",
+            // One device being on time cannot establish timely burns by every peer.
+            Param::BurnSyncMaxStaleness if !holds => {
+                "endpoints sync within the configured freshness bound"
+            }
+            _ => continue,
+        };
+        conditions.insert(name.to_owned(), holds);
+    }
+    Ok(CheckedConditions {
+        conditions,
+        bounds: observations
+            .into_iter()
+            .filter_map(|(bound, holds)| (!holds).then_some(bound))
+            .collect(),
+    })
 }
