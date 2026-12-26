@@ -593,6 +593,7 @@ impl Endpoint {
                                     deliver: Box::new(deliver),
                                     freshness,
                                     bundled: true,
+                                    join: None,
                                 },
                             )?;
                         }
