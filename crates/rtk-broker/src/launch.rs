@@ -496,14 +496,15 @@ async fn open_sqlite<T>(
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    // LockFileEx excludes SQLite's own second handle on Windows.
-    #[cfg(windows)]
+    // On Linux this lock and SQLite's own do not see each other. LockFileEx on Windows and flock on
+    // macOS exclude SQLite from a file that another handle of this very process has locked.
+    #[cfg(not(target_os = "linux"))]
     let lock_path = {
         let mut name = path.as_os_str().to_owned();
         name.push(".init-lock");
         std::path::PathBuf::from(name)
     };
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     let lock_path = &path;
     let lock = options
         .open(lock_path)
