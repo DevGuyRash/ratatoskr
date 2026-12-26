@@ -2006,6 +2006,7 @@ impl Endpoint {
         let keys = self
             .run_changed(move |ctx| {
                 let mut keys = BTreeMap::new();
+                let mut mismatch = false;
                 for (device, card) in outside {
                     let accepted = verdict(
                         rtk_codec::from_slice::<IntroductionCard>(&card)
@@ -2021,8 +2022,12 @@ impl Endpoint {
                         Ok((signed, key)) if signed == device => {
                             keys.insert(device, key);
                         }
+                        Err(Outcome::SignatureInvalid) => mismatch = true,
                         _ => tracing::debug!(%device, "introduction card refused"),
                     }
+                }
+                if mismatch && keys.is_empty() {
+                    return Err(Outcome::SignatureInvalid.into());
                 }
                 // Nobody is asked about a space that would not take them.
                 if !keys.is_empty() && !space::takes(ctx, space, recipient)? {

@@ -222,6 +222,50 @@ async fn neither_partner_can_take_an_unseen_person_by_answering_first() {
     }
 }
 
+/// A group invitation can wait for a person whose home is not known yet. Only
+/// a verified card allows the introduction to leave the sending device.
+#[tokio::test]
+async fn a_group_invitation_waits_for_the_home_of_a_stranger() {
+    let home = system_pki();
+    let (east, west) = (home.separate_org(9), home.separate_org(11));
+    let alice = Member::enroll(&home, 1, PrincipalKind::Human).await;
+    let bob = Member::enroll(&east, 2, PrincipalKind::Human).await;
+    alice
+        .endpoint
+        .trust_partners(Some(home.partners(vec![file(&east), file(&west)])))
+        .await
+        .unwrap();
+    let group = alice
+        .endpoint
+        .create_space(home.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    alice
+        .endpoint
+        .invite_member(group, bob.principal, None)
+        .await
+        .unwrap();
+    let pending = alice.endpoint.sent_introductions().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].recipient, bob.principal);
+    assert!(!pending[0].submitted);
+    let mismatch = claimed_by(&west, &bob).await;
+    let error = alice.endpoint.record_principal(mismatch).await.unwrap_err();
+    assert_eq!(error.outcome(), Outcome::SignatureInvalid);
+    assert_eq!(alice.endpoint.sent_introductions().await.unwrap(), pending);
+    assert!(
+        alice
+            .endpoint
+            .who(bob.principal)
+            .await
+            .unwrap()
+            .credential
+            .is_none()
+    );
+    assert_eq!(outcome_of(&alice, &bob).await, None);
+    assert_eq!(alice.endpoint.sent_introductions().await.unwrap(), pending);
+}
+
 /// A name leads to one org: no partner has the domain of the own one, or of another partner.
 #[tokio::test]
 async fn a_domain_belongs_to_one_org() {

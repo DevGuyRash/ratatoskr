@@ -653,6 +653,9 @@ async fn introduced(
         );
     }
     if let rtk_sdk::IntroductionStatus::Ended(outcome) = sent.status {
+        if outcome == Outcome::SignatureInvalid {
+            return crate::api::reported(operation, outcome, None, Some(super::airlock::MISMATCH));
+        }
         return crate::api::reported(
             operation,
             outcome,

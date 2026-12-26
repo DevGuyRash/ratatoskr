@@ -853,6 +853,11 @@ where
     let credential = credential.clone();
     run_compute(shared, move || {
         let held = &credential.statement;
+        // Preserve the mismatch verdict. Trying all authority certificates
+        // below would turn it into a generic lack of admission.
+        if held.home_nonce.is_some() {
+            held.require_home().map_err(BrokerError::refused)?;
+        }
         let listed = kt
             .entry(held.principal_id)?
             .into_iter()

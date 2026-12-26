@@ -67,9 +67,12 @@ pub(super) fn sent_view(sent: SentIntroduction) -> SentIntroductionView {
     }
 }
 
-/// What the sender of an invitation is told of the devices that it added to the space and that are
-/// not known to have joined.
+pub(super) const MISMATCH: &str = "The identity or signature on the introduction does not fit the verified records. Check the person's ID and home organization before trying again.";
+
 fn notice(sent: &SentIntroduction) -> Option<String> {
+    if sent.status == IntroductionStatus::Ended(Outcome::SignatureInvalid) {
+        return Some(MISMATCH.into());
+    }
     let remove = |device| {
         format!(
             "`rtk space remove {} {} --device {device}`",

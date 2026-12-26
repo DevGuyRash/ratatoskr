@@ -2901,12 +2901,14 @@ pub(crate) fn invite_guest(
 ) -> Result<Signed<Invitation>> {
     invite_by(ctx, space, invitee, Way::Link(of))
 }
-/// Whether `space`, where this device has it, takes a principal of the kind `principal` is.
-pub(crate) fn takes(ctx: &Ctx<'_>, space: SpaceId, principal: PrincipalId) -> Result<bool> {
-    let (Some(record), Some(facts)) = (find(ctx.tx, space)?, facts::load(ctx.tx, principal)?)
-    else {
+/// After learning the recipient's card, check their home and kind before sealing an invitation.
+pub(crate) fn takes(ctx: &mut Ctx<'_>, space: SpaceId, principal: PrincipalId) -> Result<bool> {
+    let Some(record) = find(ctx.tx, space)? else {
+        // A direct proposal has no roster yet.
         return Ok(true);
     };
+    crate::partner::require_two_orgs(ctx, space, principal)?;
+    let facts = facts::load(ctx.tx, principal)?.ok_or(Outcome::PolicyInputStale)?;
     Ok(record.policy.takes(facts.credential.statement.kind))
 }
 /// Whether `space` still is what `invitation` asked its invitee to join. Who else is a member, and
@@ -3022,7 +3024,10 @@ fn invite_by(
     let me = ctx.principal()?;
     let record = load(ctx.tx, space)?;
     require_sendable(&record)?;
-    if !matches!(way, Way::Return) {
+    // A first invitation starts the lookup. Its recipient is checked again
+    // before the introduction leaves this device and at admission.
+    let stranger = matches!(way, Way::Person { .. }) && facts::load(ctx.tx, invitee)?.is_none();
+    if !matches!(way, Way::Return) && !stranger {
         crate::partner::require_two_orgs(ctx, space, invitee)?;
     }
     let exchange = match &way {
