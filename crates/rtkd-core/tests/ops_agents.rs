@@ -237,6 +237,30 @@ echo end >> log"#,
         "confined = false",
     );
     w.start(&config, None).await;
+    // The second wake must exceed the first or the broker coalesces it before the
+    // agent can see both. Give the sender that level in the space's sealed policy.
+    let sender = w.sender.endpoint();
+    let client = w.sender.sequencer().await.unwrap();
+    let role = rtk_sdk::RoleWrite {
+        role: "on-call".into(),
+        expected: rtk_types::Generation(0),
+        rights: [rtk_policy::Right::new("wake:urgent").unwrap()].into(),
+        constraints: Default::default(),
+        holders: [w.sender.principal()].into(),
+        parents: vec![],
+        expires: None,
+        reason: "escalate a pending wake".into(),
+        stop: Default::default(),
+    };
+    let queued = sender
+        .write_role(w.space, role, rtk_sdk::RoleMutation::Create)
+        .await
+        .unwrap();
+    client
+        .wait_accepted(queued, governance::WAIT)
+        .await
+        .unwrap();
+    sender.align_broker_rights(&client, w.space).await.unwrap();
     // Two wakes inside one window make one run (§11.5).
     let first = w.send(HOSTILE, WakeLevel::Normal).await;
     let second = w.send("and test it", WakeLevel::Urgent).await;
