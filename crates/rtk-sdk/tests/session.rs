@@ -978,12 +978,13 @@ async fn a_last_look_applies_the_first_item_of_its_own_page() {
     let mut w = TwoSpaces::new(7612).await;
     let space = w.spaces[0];
     w.stop().await;
-    let last = w.broker.sequence_notice(space, settled(17), None).await;
+    let first = w.broker.sequence_notice(space, settled(17), None).await;
+    w.broker.append_after_page(space, settled(18));
     // No live subscription or automatic resume to mask a discarded first response.
     let client = BrokerClient::start_bootstrap(w.alice.endpoint.clone(), w.broker.connector());
     client.connected(WAIT).await.unwrap();
     client.read_through(space, WAIT).await.unwrap();
-    assert_eq!(w.info(space).await.cursor, last);
+    assert_eq!(w.info(space).await.cursor, Seq(first.0 + 1));
     client.close().await;
 }
 

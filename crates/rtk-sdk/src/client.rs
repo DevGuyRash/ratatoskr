@@ -704,7 +704,6 @@ impl BrokerClient {
     /// Wait until this device has applied everything that the sequencer has of `space` when it answers.
     /// `timed-out` after `timeout`.
     pub async fn read_through(&self, space: SpaceId, timeout: Duration) -> Result<()> {
-        let mut changes = self.endpoint.changes();
         tokio::time::timeout(timeout, async {
             let mut after = self.endpoint.space_position(space).await?.cursor;
             loop {
@@ -720,11 +719,16 @@ impl BrokerClient {
                 if end.through == after {
                     // Later pages can prove burns that fill earlier holes.
                     // Only the local cursor proves that the whole prefix applied.
-                    while self.endpoint.space_position(space).await?.cursor < after {
-                        let _ = tokio::time::timeout(Duration::from_millis(250), changes.changed())
-                            .await;
+                    let applied = self.endpoint.space_position(space).await?.cursor;
+                    if applied >= after {
+                        return Ok(());
                     }
-                    return Ok(());
+                    // A broker can report a head newer than the page it
+                    // read. Without a live subscription nobody will push
+                    // that missing suffix. Ask again within our deadline.
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    after = applied;
+                    continue;
                 }
                 after = end.through;
             }

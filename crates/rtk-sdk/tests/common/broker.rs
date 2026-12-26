@@ -87,6 +87,7 @@ struct State {
 #[derive(Default)]
 struct Told {
     unrelated_end: Option<Seq>,
+    after_page: Option<Notice>,
     /// Its record ends here.
     end: Option<Seq>,
     /// What it sends for a position: another notice, or nothing.
@@ -861,6 +862,16 @@ where
         }
     }
 
+    pub fn append_after_page(&self, space: SpaceId, notice: Notice) {
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(space)
+            .or_default()
+            .after_page = Some(notice);
+    }
+
     /// A late final frame from a different cursor request, before the next read response.
     pub fn unrelated_end(&self, space: SpaceId, through: Seq) {
         self.inner
@@ -1505,6 +1516,19 @@ where
             let (mut out, through) = self
                 .read(read.space, read.after, max, Some(principal))
                 .await;
+            // An older sequencer can read the page, commit one more
+            // item, then put the new high-water mark on the old page.
+            let late = self
+                .inner
+                .told
+                .lock()
+                .unwrap()
+                .get_mut(&read.space)
+                .and_then(|told| told.after_page.take());
+            let through = match late {
+                Some(notice) => self.sequence_notice(read.space, notice, None).await,
+                None => through,
+            };
             // Like dispatch in the shipping broker, correlate the entire page.
             for item in &mut out {
                 item.corr = frame.corr;
