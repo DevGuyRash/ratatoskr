@@ -856,6 +856,11 @@ impl Durable {
             counter,
         } = prepared;
         if let Err(e) = store.commit(write).await {
+            // Never serve a possibly stale view if a lost COMMIT reply
+            // could not be resolved under the head lock. Reopen verifies it.
+            if matches!(e.outcome, Outcome::OutcomeUnknown { .. }) {
+                self.halted = Some(e.outcome.clone());
+            }
             if e.outcome == Outcome::Fenced {
                 tracing::warn!("custodian fenced off: another custodian holds the anchored head");
                 self.halted = Some(Outcome::Fenced);

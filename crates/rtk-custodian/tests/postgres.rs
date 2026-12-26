@@ -46,6 +46,73 @@ fn token_policy(
     )
 }
 
+#[tokio::test]
+async fn a_busy_head_or_exhausted_pool_does_not_block_the_running_custodian() {
+    use std::time::Duration;
+    use tokio::time::timeout;
+    let cluster = match PgCluster::start().await {
+        Ok(cluster) => cluster,
+        Err(skip) => return skip.report(),
+    };
+    let pool = pool(&cluster).await;
+    let env = Env::new();
+    let service = open(&env, &pool).await;
+    let creator = Creator::new(1);
+    let first = token_policy(&creator, &service, env.now());
+    let other = token_policy(&creator, &service, env.now());
+    for policy in [&first, &other] {
+        let mut value = Vec::from(*b"acme_");
+        value.extend(data_encoding::HEXLOWER.encode(&random16()).bytes());
+        import(&service, &creator, policy, &value, env.now()).await;
+    }
+    let mut blocker = pool.get().await.unwrap();
+    let tx = blocker.transaction().await.unwrap();
+    tx.query_one(
+        "SELECT sequence FROM custodian_head WHERE id=1 FOR UPDATE",
+        &[],
+    )
+    .await
+    .unwrap();
+    let blocked = async {
+        let error = timeout(Duration::from_secs(5), service.revoke(first.handle))
+            .await
+            .expect("bounded write")
+            .unwrap_err();
+        assert_ne!(error.outcome, Outcome::Fenced);
+        let view = timeout(Duration::from_secs(1), service.explain(other.handle))
+            .await
+            .expect("independent read while held")
+            .unwrap();
+        assert!(!view.revoked);
+    };
+    blocked.await;
+    tx.rollback().await.unwrap();
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        held.push(pool.get().await.unwrap());
+    }
+    assert!(
+        timeout(Duration::from_secs(5), service.revoke(first.handle))
+            .await
+            .expect("bounded checkout")
+            .is_err()
+    );
+    drop(held);
+    drop(blocker);
+    service.revoke(first.handle).await.unwrap();
+    drop(service);
+    let reopened = open(&env, &pool).await;
+    let view = reopened.explain(first.handle).await.unwrap();
+    assert!(view.revoked);
+    assert_eq!(
+        view.ledger
+            .iter()
+            .filter(|event| event.statement.event == rtk_custodian::LedgerEvent::Revocation)
+            .count(),
+        1
+    );
+}
+
 /// SEC-7.11-FENCING (PostgreSQL): two custodians on one database race; the one whose view of
 /// the anchored head is stale fails its compare-and-set and stops, and a takeover fences the
 /// previous holder.
