@@ -567,6 +567,17 @@ async fn journey(env: Env, linked: bool) {
                 .then_some(())
         })
         .await;
+        if pass == 0 {
+            // This time the platform and the home journal already have the
+            // outcome. Loss interrupts the bridge's own retirement transaction.
+            say(&s, space, &qc, "already accepted").await;
+            let point = "bridge.mirror.retiring_flight";
+            rtk_env::failpoints::set(point, rtk_env::failpoints::Action::Error);
+            let interrupted = s.bridge.mirror_pass(&registration).await;
+            rtk_env::failpoints::remove(point);
+            assert!(interrupted.is_err() || interrupted.unwrap().deferred.is_some());
+            assert!(s.texts().iter().any(|text| text == "already accepted"));
+        }
         bc.read_through(space, sdk::WAIT).await.unwrap();
         qc.read_through(space, sdk::WAIT).await.unwrap();
         bc.stop().await.unwrap();
@@ -577,6 +588,13 @@ async fn journey(env: Env, linked: bool) {
         s.texts()
             .iter()
             .filter(|t| t.as_str() == "finish once")
+            .count(),
+        1
+    );
+    assert_eq!(
+        s.texts()
+            .iter()
+            .filter(|t| t.as_str() == "already accepted")
             .count(),
         1
     );

@@ -128,7 +128,8 @@ impl<T> Bridge<T> {
         // that starts the session. Never fall back to sending it over home.
         tokio::time::timeout(WAIT, async {
             loop {
-                if let Some(client) = pairs.lock().await.get(&space).cloned() {
+                let active = pairs.lock().await.get(&space).cloned();
+                if let Some(client) = active {
                     client.connected(WAIT).await.map_err(mapped)?;
                     return Ok(client);
                 }

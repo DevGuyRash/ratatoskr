@@ -70,7 +70,7 @@ pub(super) async fn dispatch(
     let mut report = None;
     let mut inspected = None;
     let mut decision = None;
-    let mut following = false;
+    let mut following = None;
     let current;
     let plan;
     let mut guidance = REPORT.to_owned();
@@ -94,16 +94,26 @@ pub(super) async fn dispatch(
                 continuing(context, runtime, space).await?;
                 if input.follow {
                     let mut votes = Vec::new();
+                    let mut report = None;
                     for raw in &input.votes {
                         let ballot: PairBallot =
                             parse(raw, "Give exactly the required pair votes.")?;
+                        if report
+                            .as_ref()
+                            .is_some_and(|held| held != &ballot.continuity)
+                            || ballot.continuity.statement.statement
+                                != ballot.vote.statement.statement
+                        {
+                            return Err(Error::refused(Outcome::PolicyInputStale, REPORT));
+                        }
+                        report = Some(ballot.continuity);
                         votes.push(ballot.vote);
                     }
+                    following = Some(BrokerId::from_key(&offer.statement.proposal.successor));
                     endpoint
                         .follow_succession(offer, votes)
                         .await
                         .map_err(|e| Error::refused(e.outcome(), CHECK))?;
-                    following = true;
                     guidance = "The votes match. This bridge will verify the installed decision before resuming the pair on its own connection.".into();
                 } else {
                     let proof = endpoint
@@ -225,12 +235,7 @@ pub(super) async fn dispatch(
         .map(|id| SuccessorView {
             broker: HEXLOWER.encode(id.as_bytes()),
             ready_for_approval: inspected == Some(*id),
-            can_take_over: following
-                && input
-                    .offers
-                    .first()
-                    .and_then(|raw| parse::<Signed<Offer>>(raw, CHECK).ok())
-                    .is_some_and(|o| BrokerId::from_key(&o.statement.proposal.successor) == *id),
+            can_take_over: following == Some(*id),
             reason: if current == *id {
                 "This server now sequences the conversation.".into()
             } else {

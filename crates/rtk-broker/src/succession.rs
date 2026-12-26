@@ -733,6 +733,13 @@ async fn check_companions<
     journals: &Journals<P, J>,
     target: SpaceId,
 ) -> BrokerResult<()> {
+    let dedicated = journals
+        .authority_state(Scope::Space(target), policy_key())
+        .await?
+        .map(|bytes| decode::<SpacePolicy>(&bytes))
+        .transpose()?
+        .and_then(|policy| policy.succession)
+        .is_some_and(|plan| plan.pair.is_some());
     for scope in journals.authority.scopes().await? {
         if let Scope::Space(id) = scope
             && id != target
@@ -743,7 +750,7 @@ async fn check_companions<
                     .await?
                     .ok_or_else(fenced)?,
             )?;
-            if !matches!(policy.lock, MembershipLock::Solo(_)) {
+            if dedicated || !matches!(policy.lock, MembershipLock::Solo(_)) {
                 return Err(BrokerError::refused(Outcome::CapabilityAbsent));
             }
         }

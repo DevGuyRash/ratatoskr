@@ -211,6 +211,15 @@ pub(crate) fn invited(
         }
         return Ok(None);
     }
+    if invitation
+        .policy
+        .succession
+        .as_ref()
+        .is_some_and(|plan| plan.pair.is_some())
+    {
+        // A partnership or the inviter's assertion cannot supply the missing pin.
+        return Err(Outcome::NotAdmitted.into());
+    }
     if space(ctx.tx)? == Some(invitation.space) {
         return Err(Outcome::Fenced.into());
     }

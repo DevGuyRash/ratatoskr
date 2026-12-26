@@ -1025,8 +1025,11 @@ fn a_dedicated_pair_uses_the_attachment_only_to_exchange_the_invitation_and_welc
 async fn dedicated() {
     use rtk_sdk::{BrokerClient, pair_service::PairService};
     let _serial = SERIAL.lock().await;
-    let s = Scenario::new().await;
+    let mut s = Scenario::new().await;
     s.adopted().await;
+    for home in [&s.m, &s.b, &s.c] {
+        home.register_endpoint_state().await.unwrap();
+    }
     let service = deployment::Deployment::with_key(s.world.pki.clock.clone(), [62; 32]).await;
     service.register(&s.member).await;
     service.register(&s.bob).await;
@@ -1074,13 +1077,13 @@ async fn dedicated() {
         .provision_pair(home.clone(), pin.clone())
         .await
         .unwrap();
-    let attachment = s.adopted().await;
     let mut reserved = None;
     for boundary in [
         "bridge.pair.before_creation",
         "bridge.pair.before_registration",
         "bridge.pair.after_registration",
     ] {
+        let attachment = s.adopted().await;
         rtk_env::failpoints::set(boundary, rtk_env::failpoints::Action::Error);
         let interrupted = s
             .bridge
@@ -1094,6 +1097,7 @@ async fn dedicated() {
             .await;
         rtk_env::failpoints::remove(boundary);
         assert_eq!(interrupted.unwrap_err().outcome(), Outcome::Failed);
+        s.base.reopen_parties().await;
         let routes = s.member.endpoint.succession_routes().await.unwrap();
         if boundary == "bridge.pair.before_creation" {
             assert!(routes.is_empty());

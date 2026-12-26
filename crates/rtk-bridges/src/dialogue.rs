@@ -1085,6 +1085,9 @@ impl BridgeStore {
                     .confirming_device(link.principal, link.device)
                     .await
                     .map_err(mapped)?;
+                if endpoint.now() >= valid_until {
+                    return Err(Outcome::NotAdmitted.into());
+                }
                 let enrolled = EnrolledDevice {
                     principal: link.principal,
                     device: link.device,
