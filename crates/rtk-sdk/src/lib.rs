@@ -137,7 +137,7 @@ pub use device_rotation::{DEVICE_ROTATION_CONTROL, DeviceRotationNotice};
 mod diagnostics;
 pub use diagnostics::MessageTrace;
 mod directory;
-pub use directory::{CardEdit, Listing, SpaceCard};
+pub use directory::{CardEdit, Listing, PrincipalDisclosure, SpaceCard};
 mod dispatch;
 mod effect;
 mod egress;

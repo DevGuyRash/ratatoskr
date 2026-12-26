@@ -656,7 +656,9 @@ async fn availability(env: Env) {
         entry.availability,
         Some(CardAvailability {
             accepts_introductions: true,
-            wake_tier: WakeTier::D,
+            wake_tier: Some(WakeTier::D),
+            declared_enforcement: None,
+            declared_reach: None,
         }),
         "only the wake tier class"
     );
@@ -705,7 +707,7 @@ async fn availability(env: Env) {
     assert_eq!(ack.version, 3);
     let entry = search(&https, "").await;
     assert_eq!(
-        entry[0].statement.availability.map(|a| a.wake_tier),
+        entry[0].statement.availability.and_then(|a| a.wake_tier),
         Some(WakeTier::A)
     );
 

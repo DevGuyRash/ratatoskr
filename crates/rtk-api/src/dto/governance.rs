@@ -1550,6 +1550,17 @@ pub struct DirectorySearchRequest {
 /// Published card, using the canonical wire record.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CardResult {
+    pub name: String,
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub principal: Option<PrincipalId>,
+    pub declared_disclosure: Option<CardDisclosure>,
+    /// Only the publisher's signature and identity are checked for these claims.
+    #[schemars(with = "Option<Via<WakeTier>>")]
+    pub declared_wake_tier: Option<WakeTier>,
+    #[schemars(with = "Option<Via<EnforcementClass>>")]
+    pub declared_enforcement: Option<EnforcementClass>,
+    #[schemars(with = "Option<Via<ReachClass>>")]
+    pub declared_reach: Option<ReachClass>,
     #[schemars(
         description = "Canonical RCE artifact: Card. Signatures and authority are verified by the executor."
     )]

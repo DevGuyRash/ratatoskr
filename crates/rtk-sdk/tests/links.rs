@@ -3382,7 +3382,10 @@ async fn a_space_card_is_edited_by_policy_and_survives_a_new_admission_key() {
     assert_eq!(card.capabilities[0].as_str(), "call.sframe");
     assert_eq!(card.gateway.as_deref(), Some("https://gw.example"));
     assert_eq!(card.owner, world.alice.principal);
-    assert_eq!(card.label, endpoint.space_info(space).await.unwrap().label);
+    assert_eq!(
+        card.label,
+        Some(endpoint.space_info(space).await.unwrap().label)
+    );
     assert_eq!(
         card.label_history,
         endpoint

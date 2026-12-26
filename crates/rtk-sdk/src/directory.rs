@@ -19,15 +19,26 @@ const WAIT: Duration = Duration::from_secs(10);
 /// The last card this device signed: a version it used is never used for another card.
 const OWN_CARD: &[u8] = b"principal-card";
 
+/// A principal's public declaration, independent of its private spaces (§13.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrincipalDisclosure {
+    pub label: ConfidentialityLabel,
+    pub history: String,
+    pub egress: EgressSummary,
+}
+
 /// The card fields a controller edits. An absent field keeps what the card says.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CardEdit {
+    pub declared_disclosure: Option<PrincipalDisclosure>,
     pub name: Option<String>,
     pub description: Option<String>,
     pub capabilities: Option<Vec<CapabilityId>>,
     pub accepted_operations: Option<Vec<String>>,
     pub accepts_introductions: Option<bool>,
     pub wake_tier: Option<WakeTier>,
+    pub declared_enforcement: Option<rtk_types::EnforcementClass>,
+    pub declared_reach: Option<rtk_types::ReachClass>,
     /// The origin of the gateway the principal operates (§17.4); empty removes it.
     pub gateway: Option<String>,
     /// The principal's own handle, which the caller has resolved to it; empty hides it.
@@ -64,6 +75,9 @@ impl SpaceCard {
         if edit.name.is_some()
             || edit.accepts_introductions.is_some()
             || edit.wake_tier.is_some()
+            || edit.declared_enforcement.is_some()
+            || edit.declared_reach.is_some()
+            || edit.declared_disclosure.is_some()
             || edit.handle.is_some()
         {
             return Err(Outcome::Malformed.into());
@@ -84,7 +98,7 @@ impl SpaceCard {
     }
 }
 
-/// Where a principal can be found, and the card exactly as the public sees it (§20).
+/// Listing policy and latest card, including when the operator suppresses it (§20).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Listing {
     pub visibility: Discoverability,
@@ -152,6 +166,19 @@ pub(crate) fn check_edit(edit: &CardEdit) -> Result<()> {
                 && origin.len() <= 256
     };
     let name = |name: &str| !name.trim().is_empty() && plain(name, 256) && !name.contains('\n');
+    if let Some(disclosure) = &edit.declared_disclosure
+        && (!plain(&disclosure.history, 1024)
+            || disclosure.history.trim().is_empty()
+            || disclosure.history.contains('\n')
+            || disclosure.egress.bridges.len() > 64
+            || disclosure
+                .egress
+                .bridges
+                .iter()
+                .any(|bridge| !name(&bridge.platform)))
+    {
+        return Err(Outcome::Malformed.into());
+    }
     if edit.name.as_deref().is_some_and(|value| !name(value))
         || edit
             .description
@@ -177,6 +204,16 @@ fn filled(value: String) -> Option<String> {
     (!value.is_empty()).then_some(value)
 }
 
+/// Earlier clients put Sealed and zero counts on every principal, with no
+/// history. Never show or re-sign those placeholders as actual declarations.
+pub(crate) fn displayed(mut card: Card) -> Card {
+    if matches!(card.subject, CardSubject::Principal(_)) && card.label_history.trim().is_empty() {
+        card.label = None;
+        card.egress = None;
+    }
+    card
+}
+
 fn compose(ctx: &Ctx<'_>, previous: Option<&Card>, edit: CardEdit) -> Result<Card> {
     let principal = ctx.principal()?;
     let shown = previous.and_then(|card| card.availability);
@@ -188,6 +225,12 @@ fn compose(ctx: &Ctx<'_>, previous: Option<&Card>, edit: CardEdit) -> Result<Car
     )];
     description.retain(|text| !text.trim().is_empty());
     description.extend(disclosures(ctx)?);
+    let (label, label_history, egress) = match edit.declared_disclosure {
+        Some(d) => (Some(d.label), d.history, Some(d.egress)),
+        None => previous
+            .map(|old| (old.label, old.label_history.clone(), old.egress.clone()))
+            .unwrap_or_default(),
+    };
     Ok(Card {
         subject: CardSubject::Principal(principal),
         version: 0,
@@ -206,19 +249,22 @@ fn compose(ctx: &Ctx<'_>, previous: Option<&Card>, edit: CardEdit) -> Result<Car
             .unwrap_or_default(),
         join_mode: None,
         admission_key: None,
-        label: ConfidentialityLabel::Sealed,
-        label_history: String::new(),
+        label,
+        label_history,
         owner: principal,
-        egress: EgressSummary::default(),
+        egress,
         availability: Some(CardAvailability {
             accepts_introductions: edit
                 .accepts_introductions
                 .or(shown.map(|shown| shown.accepts_introductions))
                 .unwrap_or(false),
-            wake_tier: edit
-                .wake_tier
-                .or(shown.map(|shown| shown.wake_tier))
-                .unwrap_or(WakeTier::A),
+            wake_tier: edit.wake_tier.or(shown.and_then(|shown| shown.wake_tier)),
+            declared_enforcement: edit
+                .declared_enforcement
+                .or(shown.and_then(|shown| shown.declared_enforcement)),
+            declared_reach: edit
+                .declared_reach
+                .or(shown.and_then(|shown| shown.declared_reach)),
         }),
         gateway: edit
             .gateway
@@ -294,7 +340,7 @@ impl BrokerClient {
     /// This principal's own listing.
     pub async fn listing(&self) -> Result<Listing> {
         let state = self.card_state().await?;
-        let card = state.card.map(|card| card.statement);
+        let card = state.card.map(|card| displayed(card.statement));
         let has_handle = self.endpoint.has_active_handle().await?;
         Ok(Listing {
             visibility: if state.listed {
@@ -319,7 +365,7 @@ impl BrokerClient {
         let card = self
             .endpoint
             .run(move |ctx| {
-                let previous = state.card.map(|card| card.statement);
+                let previous = state.card.map(|card| displayed(card.statement));
                 let mut card = compose(ctx, previous.as_ref(), edit)?;
                 if listed
                     && let Some(previous) = &previous

@@ -122,10 +122,42 @@ async fn directory(
             Err(error) => Err(error),
         };
         match found {
-            Ok(Some(card)) => items.push(rtk_api::dto::CardResult {
-                card: rtk_api::dto::Rce::new(&card)
-                    .map_err(|_| Error::malformed("directory card"))?,
-            }),
+            Ok(Some(card)) => {
+                let declared = card
+                    .availability
+                    .filter(|_| matches!(card.subject, rtk_proto::CardSubject::Principal(_)));
+                items.push(rtk_api::dto::CardResult {
+                    name: card.name.clone(),
+                    principal: match card.subject {
+                        rtk_proto::CardSubject::Principal(id) => Some(id),
+                        rtk_proto::CardSubject::Space(_) => None,
+                    },
+                    declared_disclosure: match (card.subject, card.label, &card.egress) {
+                        (rtk_proto::CardSubject::Principal(_), Some(label), Some(egress)) => {
+                            Some(rtk_api::dto::CardDisclosure {
+                                label,
+                                history: card.label_history.clone(),
+                                bridges: egress
+                                    .bridges
+                                    .iter()
+                                    .map(|bridge| rtk_api::dto::DeclaredBridge {
+                                        platform: bridge.platform.clone(),
+                                        mode: bridge.mode,
+                                    })
+                                    .collect(),
+                                webhooks: egress.webhooks,
+                                notify_registrations: egress.notify_registrations,
+                            })
+                        }
+                        _ => None,
+                    },
+                    declared_wake_tier: declared.and_then(|d| d.wake_tier),
+                    declared_enforcement: declared.and_then(|d| d.declared_enforcement),
+                    declared_reach: declared.and_then(|d| d.declared_reach),
+                    card: rtk_api::dto::Rce::new(&card)
+                        .map_err(|_| Error::malformed("directory card"))?,
+                });
+            }
             Ok(None) => {}
             // KT is not there, or not fresh and witnessed: the card is not shown unproven.
             Err(error)
