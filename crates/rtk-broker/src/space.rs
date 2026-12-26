@@ -745,6 +745,15 @@ fn holder_device(lease: SequencerLease) -> DeviceId {
     DeviceId::from_bytes(id)
 }
 
+// A space has one writer. All targets of a send see the same tentative state,
+// but only a committed message can cover a later wake (§11.5).
+struct PendingWakes {
+    budgets: WakeBudgetLedger,
+    coalescer: WakeCoalescer,
+    cycles: WakeCycleDetector,
+    records: Vec<rtk_env::TraceRecord>,
+}
+
 struct Actor<P, J> {
     command_session: Option<(Arc<crate::hub::Closer>, Timestamp)>,
     shared: Arc<Shared<P, J>>,
@@ -2124,7 +2133,7 @@ where
             retention_next = Some(now);
         }
         self.check_dispatch_consent(&caller, &header, now).await?;
-        let (grants, wake) = self
+        let (grants, wake, pending_wakes) = self
             .grant_wakes(
                 &caller,
                 &header,
@@ -2250,6 +2259,16 @@ where
                 Err(error) => retention::retry(&shared, self.space, &error),
             }
             return Err(error.into());
+        }
+        if let Some(pending) = pending_wakes {
+            self.budgets = pending.budgets;
+            self.coalescer = pending.coalescer;
+            self.cycles = pending.cycles;
+            if let Some(sink) = self.shared.trace.get() {
+                for record in pending.records {
+                    sink.record(record);
+                }
+            }
         }
         if let Some((sender, denial)) = exhaustion {
             self.shared.hub.send(sender, &Frame::wrap(0, &denial)?);
@@ -3093,17 +3112,21 @@ where
     /// coalescing, the loop detector and any broker-enforced consent ceiling. The grant goes in
     /// each recipient's annotation; the sender's receipt names the reduction, never the rule.
     async fn grant_wakes(
-        &mut self,
+        &self,
         caller: &Caller,
         header: &rtk_proto::PublicHeader,
         role_rights: &BTreeSet<rtk_policy::Right>,
         next_seq: Seq,
         now: Timestamp,
         ceiling: WakeLevel,
-    ) -> BrokerResult<(BTreeMap<PrincipalId, WakeLevel>, Option<Outcome>)> {
+    ) -> BrokerResult<(
+        BTreeMap<PrincipalId, WakeLevel>,
+        Option<Outcome>,
+        Option<PendingWakes>,
+    )> {
         let request = WakeRequest::new(header.wake_requested, header.wake_targets.iter().copied())?;
         if request.wake_requested() == WakeLevel::None {
-            return Ok((BTreeMap::new(), None));
+            return Ok((BTreeMap::new(), None, None));
         }
         if caller.probationary && request.wake_targets().len() > 1 {
             // A probationary identity never multicasts (§13.3): waking several principals with
@@ -3113,8 +3136,15 @@ where
                 Some(Outcome::WakeDenied {
                     reason: Some(rtk_types::WakeReason::NoRight),
                 }),
+                None,
             ));
         }
+        let mut pending = PendingWakes {
+            budgets: self.budgets.clone(),
+            coalescer: self.coalescer.clone(),
+            cycles: self.cycles.clone(),
+            records: Vec::new(),
+        };
         let rights = wake_rights(role_rights, caller.probationary);
         let members = self.roster.principals();
         let mut grants = BTreeMap::new();
@@ -3158,14 +3188,14 @@ where
                 rights: &rights,
                 consent_ceiling,
                 quiet_hours_ceiling: quiet,
-                budgets: &mut self.budgets,
-                coalescer: &mut self.coalescer,
+                budgets: &mut pending.budgets,
+                coalescer: &mut pending.coalescer,
                 group: Some(self.space),
                 role: None,
                 message_seq: Some(next_seq),
-                cycles: &self.cycles,
+                cycles: &pending.cycles,
             })?;
-            if let Some(sink) = self.shared.trace.get() {
+            if self.shared.trace.get().is_some() {
                 let input = crate::wake_trace::Grant {
                     space: self.space,
                     sender: caller.principal,
@@ -3176,7 +3206,7 @@ where
                     quiet,
                     seq: next_seq,
                 };
-                sink.record(rtk_env::TraceRecord::new(
+                pending.records.push(rtk_env::TraceRecord::new(
                     "runtime.wake",
                     rtk_codec::to_vec(&input).unwrap_or_default(),
                     rtk_codec::to_vec(&grant).unwrap_or_default(),
@@ -3185,13 +3215,13 @@ where
             }
             if grant.granted != WakeLevel::None {
                 grants.insert(*target, grant.granted);
-                let _ = self.cycles.record_edge(now, caller.principal, *target);
+                let _ = pending.cycles.record_edge(now, caller.principal, *target);
             }
             if let Some(reduced) = grant.outcome() {
                 reduce(grant.granted, reduced);
             }
         }
-        Ok((grants, outcome.map(|(_, outcome)| outcome)))
+        Ok((grants, outcome.map(|(_, outcome)| outcome), Some(pending)))
     }
 
     /// Write one pointer per recipient queue (§15.1); a recipient at its queue limit gets none
