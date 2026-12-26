@@ -1790,7 +1790,8 @@ where
         if policy.generation != Generation(1)
             || !holds(&creator_rights, rights::ADMIN)
             || !policy.lock_permits(caller.principal)
-            || (policy.card.is_some() && caller.probationary)
+            || (policy.lists() && !holds(&creator_rights, rights::LIST))
+            || ((policy.card.is_some() || policy.lists()) && caller.probationary)
         {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }

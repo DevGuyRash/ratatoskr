@@ -393,6 +393,22 @@ async fn card_limits(env: Env) {
     policy.visibility = Discoverability::Listed;
     policy.join_mode = JoinMode::RequestToJoin;
     policy.card = Some(space_card(&owner, space, "forum", "public"));
+    let mut admin_only = policy.clone();
+    assert!(
+        admin_only
+            .roles
+            .get_mut("owner")
+            .unwrap()
+            .remove(&right("list"))
+    );
+    let denied = client
+        .call(&SpaceCreate {
+            space,
+            epoch: 0,
+            policy: admin_only,
+        })
+        .await;
+    assert_eq!(refused(&denied), Outcome::PolicyDenied);
     let create = SpaceCreate {
         space,
         epoch: 0,
