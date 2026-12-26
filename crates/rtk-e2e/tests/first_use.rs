@@ -188,7 +188,7 @@ impl Installation {
     }
 }
 
-/// One `rtk-mcp` session of the owner, as an agent's harness starts it.
+/// One stdio session of the owner or a named agent, as its harness starts it.
 struct Mcp {
     server: Child,
     input: std::process::ChildStdin,
@@ -196,8 +196,14 @@ struct Mcp {
 }
 
 impl Mcp {
-    fn start(machine: &Installation) -> Self {
-        let mut server = Command::new(rtk_testkit::bin_path("rtk-mcp", "rtk-mcp"))
+    fn start(machine: &Installation, agent: Option<&str>) -> Self {
+        let mut command = Command::new(rtk_testkit::bin_path("rtk-mcp", "rtk-mcp"));
+        if let Some(name) = agent {
+            command
+                .args(["--agent", name])
+                .current_dir(machine.work.path().join(name));
+        }
+        let mut server = command
             .env_clear()
             .envs(rtkd_core::process::child_environment())
             .env("RTK_STATE_DIR", machine.state.path())
@@ -236,7 +242,9 @@ impl Mcp {
         let text = answer["result"]["content"][0]["text"]
             .as_str()
             .unwrap_or_else(|| panic!("{name}: {answer}"));
-        serde_json::from_str::<Value>(text).unwrap()["reply"].take()
+        let mut envelope = serde_json::from_str::<Value>(text).unwrap();
+        assert_eq!(answer["result"]["structuredContent"], envelope, "{name}");
+        envelope["reply"].take()
     }
 }
 
@@ -987,7 +995,7 @@ fn an_agent_reads_the_request_it_is_sent_and_the_requester_reads_the_result() {
     let opening = machine.receives(Some("bob"), "work follows");
     let thread = opening["thread"].clone();
 
-    let mut mcp = Mcp::start(&machine);
+    let mut mcp = Mcp::start(&machine, None);
     let request = json!(rtk_types::RequestId::from_bytes([0x51; 16]));
     let deadline = rtk_env::Clock::now(&rtk_env::SystemClock).as_millis() + 3_600_000;
     let submission = |arguments: Value| {
@@ -2056,7 +2064,96 @@ fn readme_approval(machine: &Installation, space: &str, request: &str, approver:
     assert!(answered);
 }
 
-/// §6.6 and §10.4. Only the two addressed workers are eligible.
+/// §17.5. The two MCP clients act for different agents. The requesting endpoint
+/// observes the actual claim and signed decision through the CLI.
+fn mcp_approval(
+    machine: &Installation,
+    target: &Value,
+    claim: &Value,
+    worker: &Value,
+    approver: &Value,
+) -> Value {
+    let mut bob = Mcp::start(machine, Some("bob"));
+    let mut carol = Mcp::start(machine, Some("carol"));
+    let reply = bob.tool("claim", claim);
+    assert_eq!(reply["status"], "completed", "{reply}");
+    let held = &reply["result"];
+    assert!(held["expires"].is_u64(), "{reply}");
+    assert_eq!(held["request"], target["request"]);
+    assert_eq!(held["executor"], worker["principal"]);
+    assert_eq!(held["generation"], 1);
+    let args = target.to_string();
+    machine.eventually("the requester sees Bob's lease", || {
+        let read = machine.done(None, &["request", "get", "--args", &args]);
+        let lease = &read["claim"];
+        (lease["device"] == worker["device"]
+            && lease["generation"] == 1
+            && lease["expires"] == held["expires"])
+            .then_some(())
+    });
+
+    let status = ["approval", "status", "--args", &args];
+    let preview = bob.tool("approval_status", target);
+    assert_eq!(preview["status"], "completed", "{preview}");
+    assert_eq!(preview, machine.rtk(Some("bob"), &status));
+    let ask = &preview["result"]["ask"];
+    assert_eq!(ask["target"], *target);
+    assert!(
+        ask["audience"]["principals"]
+            .as_array()
+            .unwrap()
+            .contains(&approver["principal"])
+    );
+    // Changing the preview cannot redirect the arguments, on either surface.
+    let mut changed = ask.clone();
+    changed["audience"]["principals"] = json!([worker["principal"]]);
+    let refused = bob.tool("approval_ask", &changed);
+    assert_eq!(refused["status"], "reported", "{refused}");
+    assert_eq!(refused["outcome"], "cas-conflict");
+    assert_eq!(
+        machine.refused(
+            Some("bob"),
+            &["approval", "ask", "--args", &changed.to_string()]
+        ),
+        "cas-conflict"
+    );
+
+    let queued = bob.tool("approval_ask", ask);
+    assert_eq!(queued["outcome"], "durably-queued", "{queued}");
+    let question = machine.eventually("Carol reads the question Bob sent", || {
+        machine.inbox(Some("carol")).into_iter().find(|m| {
+            m["kind"] == "approval-request" && m["content"]["request"] == target["request"]
+        })
+    });
+    assert_eq!(question["author"], worker["principal"]);
+    assert_eq!(question["content"]["check"], "matches-request");
+    assert_eq!(question["content"]["operation"], "send");
+    assert_eq!(
+        question["content"]["arguments"]["value"],
+        json!({"text":"report progress"})
+    );
+    let decision = json!({"message":question["message"],"decision":"approve"});
+    let queued = carol.tool("approval_decide", &decision);
+    assert_eq!(queued["outcome"], "durably-queued", "{queued}");
+    let observed = machine.eventually("the requester sees Carol's signed answer", || {
+        let view = machine.done(None, &status);
+        view["answers"][0].is_object().then_some(view)
+    });
+    assert_eq!(observed["questions"], json!([question["message"]]));
+    assert_eq!(observed["answers"].as_array().unwrap().len(), 1);
+    let answer = &observed["answers"][0];
+    assert_eq!(answer["message"]["space"], target["space"]);
+    assert_eq!(answer["approver"], approver["principal"]);
+    assert_eq!(answer["decision"], "approve");
+    machine.eventually("Bob sees the same answer through MCP", || {
+        let read = bob.tool("approval_status", target);
+        (read["result"]["answers"] == observed["answers"]).then_some(())
+    });
+    held.clone()
+}
+
+/// §6.6, §6.9 and §10.4. The same two workers decline, then finish fresh
+/// requests after approval through the README commands and through MCP.
 #[test]
 fn a_decline_survives_restart_and_only_the_last_decline_closes_the_request() {
     let mut machine = Installation::new();
@@ -2079,7 +2176,7 @@ fn a_decline_survives_restart_and_only_the_last_decline_closes_the_request() {
     }
     machine.done(None, &["send", "--space", space, "--text", "pool"]);
     let thread = machine.receives(Some("bob"), "pool")["thread"].clone();
-    for tag in [71, 72, 73] {
+    for tag in [71, 72, 73, 74] {
         let request = json!(rtk_types::RequestId::from_bytes([tag; 16]));
         let submission = json!({
             "space":space, "thread":thread, "request":request, "operation":"send",
@@ -2090,13 +2187,18 @@ fn a_decline_survives_restart_and_only_the_last_decline_closes_the_request() {
             None,
             &["request", "submit", "--args", &submission.to_string()],
         );
-        let reference = json!({"space":space,"request":request}).to_string();
+        let target = json!({"space":space,"request":request});
+        let reference = target.to_string();
         let get = ["request", "get", "--args", &reference];
         machine.eventually("work arrives", || {
             (machine.rtk(Some("bob"), &get)["status"] == "completed").then_some(())
         });
         let mut claim = json!({"space":space,"request":request,"lease":300_000});
-        let held = machine.done(Some("bob"), &["claim", "--args", &claim.to_string()]);
+        let held = if tag == 74 {
+            mcp_approval(&machine, &target, &claim, &second, &third)
+        } else {
+            machine.done(Some("bob"), &["claim", "--args", &claim.to_string()])
+        };
         assert_eq!(held["generation"], 1);
         if tag == 73 {
             readme_approval(
@@ -2105,6 +2207,8 @@ fn a_decline_survives_restart_and_only_the_last_decline_closes_the_request() {
                 request.as_str().unwrap(),
                 &third["principal"],
             );
+        }
+        if matches!(tag, 73 | 74) {
             let answer = json!({"space":space,"generation":held["generation"],"result":{"request":request,"status":"completed","output":{"ready":true}}});
             machine.done(Some("bob"), &["result", "--args", &answer.to_string()]);
             machine.eventually("work resumes after approval", || {
