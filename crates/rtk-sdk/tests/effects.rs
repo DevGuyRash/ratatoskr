@@ -17,6 +17,8 @@
 mod common;
 #[path = "common/damage.rs"]
 mod damage;
+#[path = "common/retry.rs"]
+mod retry;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -4748,6 +4750,11 @@ async fn a_different_device_delivers_after_the_settler_is_lost_and_returns() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_settled_result_survives_exhausted_routing_refusals() {
+    extension_handover(End::Outage).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replacement_reports_a_422_after_pb4_without_contacting_the_service() {
     extension_handover(End::Refused).await;
 }
@@ -4791,6 +4798,7 @@ async fn second_holder_with_the_answer_finishes_after_the_third_disappears() {
 enum End {
     Interrupted,
     Settled,
+    Outage,
     Returning,
     ReturningAfterThird,
     SecondReturns,
@@ -4805,13 +4813,14 @@ async fn extension_handover(end: End) {
     let original_returns = matches!(end, End::Returning | End::ReturningAfterThird);
     let returning = original_returns || end == End::SecondReturns;
     let third_claims = matches!(end, End::ReturningAfterThird | End::SecondReturns);
-    let lost_after_settlement = end == End::Settled || returning;
+    let lost_after_settlement = matches!(end, End::Settled | End::Outage) || returning;
     let pb4 = matches!(end, End::Refused | End::NotSent | End::Completed);
     let expected = match end {
         End::Refused | End::NotSent | End::NotDone => ResultStatus::Failed(Outcome::Failed),
         End::Abandoned => ResultStatus::Failed(Outcome::OutcomeUnknown { reason: None }),
         End::Interrupted
         | End::Settled
+        | End::Outage
         | End::Returning
         | End::ReturningAfterThird
         | End::SecondReturns
@@ -4821,6 +4830,7 @@ async fn extension_handover(end: End) {
         end,
         End::Interrupted
             | End::Settled
+            | End::Outage
             | End::Returning
             | End::ReturningAfterThird
             | End::SecondReturns
@@ -5040,7 +5050,10 @@ async fn extension_handover(end: End) {
         // Carol disappears after acquiring generation two, before the GET.
         assert!(question.is_some());
     } else {
-        if matches!(end, End::Interrupted | End::Settled | End::SecondReturns) {
+        if matches!(
+            end,
+            End::Interrupted | End::Settled | End::Outage | End::SecondReturns
+        ) {
             let permit = question.unwrap();
             assert_eq!(permit.executor, t.bob.device);
             let rtk_sdk::LookupAnswer::Found(response) = system.lookup(&permit).await else {
@@ -5208,6 +5221,62 @@ async fn extension_handover(end: End) {
         replacement.pending_extension_results().await.unwrap(),
         [(space, request)]
     );
+    if end == End::Outage {
+        retry::set_retry_policy(
+            finisher,
+            rtk_delivery::RetryPolicy {
+                base: DurationMs::from_secs(1),
+                cap: DurationMs::from_secs(4),
+                horizon: DurationMs::from_mins(5),
+                max_attempts: 2,
+                poison_after: 2,
+            },
+        );
+        let before = t.broker.send_attempts();
+        t.broker.refuse_sends(2, Outcome::TargetUnavailable);
+        replacement
+            .finish_extension_result(&c, space, request)
+            .await
+            .unwrap();
+        for attempt in 1..=2 {
+            eventually(&finisher.endpoint, || async {
+                t.broker.send_attempts() >= before + attempt
+            })
+            .await;
+            // The read answers behind the refusal on this connection.
+            c.read_through(space, WAIT).await.unwrap();
+            t.clock.advance(DurationMs::from_secs(5));
+            c.flush();
+        }
+        // Even with routing restored, polling cannot reset this claim's budget.
+        replacement
+            .finish_extension_result(&c, space, request)
+            .await
+            .unwrap();
+        c.read_through(space, WAIT).await.unwrap();
+        assert!(
+            replacement
+                .pending_extension_results()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(t.broker.send_attempts(), before + 2);
+        assert_eq!(
+            finisher
+                .endpoint
+                .request_result(space, request)
+                .await
+                .unwrap(),
+            None
+        );
+        t.clock.advance(DurationMs::from_mins(11));
+        finisher.endpoint.apply_feeds(t.pki.feeds(3)).await.unwrap();
+        assert_eq!(
+            replacement.pending_extension_results().await.unwrap(),
+            [(space, request)]
+        );
+    }
     for _ in 0..2 {
         replacement
             .finish_extension_result(&c, space, request)
@@ -5324,7 +5393,7 @@ async fn extension_handover(end: End) {
     );
     let lookups = match end {
         End::Interrupted | End::Returning | End::ReturningAfterThird => 1,
-        End::Settled | End::SecondReturns => 2,
+        End::Settled | End::Outage | End::SecondReturns => 2,
         _ => 0,
     };
     assert_eq!(
@@ -5349,7 +5418,11 @@ async fn extension_handover(end: End) {
     assert_eq!(results[0].sender_device, winner);
     assert_eq!(
         results[0].claim_generation,
-        previous_generation.next().unwrap()
+        if end == End::Outage {
+            Generation(3)
+        } else {
+            previous_generation.next().unwrap()
+        }
     );
     a.close().await;
     c.close().await;

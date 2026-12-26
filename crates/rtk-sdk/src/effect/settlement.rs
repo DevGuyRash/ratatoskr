@@ -557,25 +557,22 @@ impl EffectRunner {
         {
             return Ok(());
         }
-        if let Some(id) = log.result {
-            if !matches!(
-                self.endpoint.outbox_status(id).await?,
-                crate::outbox::OutboxStatus::Failed(Outcome::Fenced)
-            ) {
-                return Ok(());
-            }
-            log.result = None;
-        }
         let Some(status) = self
             .endpoint
             .run({
                 let log = log.clone();
-                move |ctx| extension_status(ctx, &log)
+                move |ctx| {
+                    if !result_released(ctx, &log, Some(log.claim_generation))? {
+                        return Ok(None);
+                    }
+                    extension_status(ctx, &log)
+                }
             })
             .await?
         else {
             return Ok(());
         };
+        log.result = None;
         if let Some(outcome) = log
             .outcome
             .clone()
@@ -659,15 +656,36 @@ fn takeover_generation(
 }
 
 pub(super) fn can_queue_result(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<bool> {
-    // An uncertain send still owns delivery. Only a definite fence releases it.
-    match log.result {
-        None => Ok(true),
-        Some(id) => Ok(crate::outbox::load(ctx.tx, id)?.is_some_and(|entry| {
-            matches!(
-                entry.status(),
-                crate::outbox::OutboxStatus::Failed(Outcome::Fenced)
+    result_released(ctx, log, None)
+}
+
+fn result_released(ctx: &Ctx<'_>, log: &AttemptLog, sending: Option<Generation>) -> Result<bool> {
+    let Some(id) = log.result else {
+        return Ok(true);
+    };
+    // Only a stored failure releases the old send. An exhausted but
+    // unanswered transmission still owns its prepared bytes.
+    let Some(entry) = crate::outbox::load(ctx.tx, id)? else {
+        return Ok(false);
+    };
+    match entry.state {
+        crate::outbox::EntryState::Failed(Outcome::Fenced) => Ok(true),
+        crate::outbox::EntryState::Failed(Outcome::TargetUnavailable) => {
+            // One bounded result send per claim. Expiry allows discovery,
+            // but finish_extension_result must win a new claim before queuing.
+            let refused = entry.meta.claim_generation;
+            if let Some(generation) = sending {
+                return Ok(generation > refused);
+            }
+            Ok(
+                crate::request::load(ctx.tx, log.space, log.request)?.is_some_and(|held| {
+                    held.claim.is_none_or(|claim| {
+                        claim.expires() <= ctx.now || claim.generation > refused
+                    })
+                }),
             )
-        })),
+        }
+        _ => Ok(false),
     }
 }
 
