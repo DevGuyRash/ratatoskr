@@ -12,6 +12,9 @@ pub enum BrokerError {
     /// The appointment would omit positions or require records this server lacks.
     #[error(transparent)]
     SuccessionHistory(#[from] crate::succession::HistoryGap),
+    /// An older primary cannot be served, even in read-only mode.
+    #[error("{}", rtk_store::StoreError::IncompatiblePrimary)]
+    IncompatiblePrimary,
     /// A typed refusal from a decision (policy, wake, sequencing, journal, storage).
     #[error("{0}")]
     Refused(Outcome),
@@ -56,6 +59,7 @@ impl HasOutcome for BrokerError {
     fn outcome(&self) -> Outcome {
         match self {
             BrokerError::SuccessionHistory(gap) => gap.outcome(),
+            BrokerError::IncompatiblePrimary => Outcome::CapabilityAbsent,
             BrokerError::Refused(outcome) => outcome.clone(),
             BrokerError::Overloaded { .. } => Outcome::Overloaded,
             BrokerError::Failed(_) | BrokerError::Config(_) => Outcome::Failed,
@@ -65,6 +69,7 @@ impl HasOutcome for BrokerError {
     fn explanation(&self) -> Option<String> {
         match self {
             Self::SuccessionHistory(gap) => gap.explanation(),
+            Self::IncompatiblePrimary => Some(self.to_string()),
             _ => None,
         }
     }
@@ -72,6 +77,9 @@ impl HasOutcome for BrokerError {
 
 impl From<rtk_store::StoreError> for BrokerError {
     fn from(error: rtk_store::StoreError) -> Self {
+        if matches!(error, rtk_store::StoreError::IncompatiblePrimary) {
+            return Self::IncompatiblePrimary;
+        }
         if matches!(error, rtk_store::StoreError::E1Unavailable) {
             tracing::warn!(%error, "refusing operation requiring E1");
         }

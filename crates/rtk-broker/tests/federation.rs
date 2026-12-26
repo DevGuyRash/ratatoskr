@@ -95,6 +95,7 @@ on_both! {
     receipts_for_a_private_space_at_a_peer_find_nothing => receipts_nowhere;
     many_spaces_at_a_stopped_partner_hold_up_no_message_at_home => many_spaces_away;
     a_silent_peer_holds_up_no_other_request_and_no_delivery => silent_peer;
+    a_resume_honors_the_longest_partner_delay_in_either_order => longest_delay;
     two_silent_partners_leave_room_for_home_delivery => two_silent_partners;
     a_silent_peer_does_not_hold_a_home_send_in_the_same_https_batch => silent_https;
     a_commit_that_waits_for_a_silent_home_holds_up_no_other_space => silent_home;
@@ -1751,12 +1752,9 @@ async fn reaches(seen: &tokio::sync::watch::Sender<usize>, count: usize) {
     );
 }
 
-/// Both links answer discovery but hold every forwarded send. The client
-/// offers 48 different spaces to each partner, then publishes at home on
-/// that same socket, without waiting for the excess sends to be refused.
-async fn two_silent_partners(env: Env) {
+async fn two_partners(env: &Env) -> (TestBroker, FakePeer, FakePeer) {
     let ca = PeerCa::new();
-    let site = Site::main(&env, &ca, "r.peers.test", env.org.id, "r.example");
+    let site = Site::main(env, &ca, "r.peers.test", env.org.id, "r.example");
     let (left, right) = (Org::new(false), Org::new(false));
     let pin = |name: &str, org: OrgId| {
         let key = FakePeer::key_below(site.id());
@@ -1776,7 +1774,7 @@ async fn two_silent_partners(env: Env) {
     let trust = [&env.org, &left, &right].map(|org| org.anchor.clone());
     let broker = site
         .start(
-            &env,
+            env,
             vec![a, b],
             Start {
                 trust: Some(trust.into()),
@@ -1784,10 +1782,65 @@ async fn two_silent_partners(env: Env) {
             },
         )
         .await;
-    let mut a = FakePeer::connect(&site, &ca, &cert_a, key_a, None).await;
-    let mut b = FakePeer::connect(&site, &ca, &cert_b, key_b, None).await;
+    let a = FakePeer::connect(&site, &ca, &cert_a, key_a, None).await;
+    let b = FakePeer::connect(&site, &ca, &cert_b, key_b, None).await;
     wait_peered(&broker, a.id).await;
     wait_peered(&broker, b.id).await;
+    (broker, a, b)
+}
+
+async fn longest_delay(env: Env) {
+    async fn busy(peer: &mut FakePeer, home: SpaceId, ms: u64) {
+        let retry_after = rtk_types::DurationMs::from_millis(ms);
+        loop {
+            match peer.recv(WAIT).await.expect("partner link stays open") {
+                PeerMessage::Locate { id, space, .. } => {
+                    peer.send(&PeerMessage::Located {
+                        id,
+                        relays: (space == home).then_some(0),
+                    })
+                    .await;
+                }
+                PeerMessage::Request {
+                    id, space, frame, ..
+                } => {
+                    assert_eq!(space, home);
+                    assert!(frame.is::<SessionResume>());
+                    let frames =
+                        vec![Frame::wrap(frame.corr, &Overloaded { retry_after }).unwrap()];
+                    peer.send(&PeerMessage::Response { id, frames }).await;
+                }
+                _ => {}
+            }
+        }
+    }
+    let (broker, mut a, mut b) = two_partners(&env).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let [slow, fast] = [(); 2].map(|_| Cursor {
+        space: SpaceId::from_bytes(random16()),
+        after: Seq(0),
+    });
+    let ask = async {
+        for cursors in [vec![slow, fast], vec![fast, slow]] {
+            let answer = owner.call(&SessionResume { cursors }).await;
+            assert_eq!(retry_after(&answer).unwrap().as_millis(), 3_123);
+        }
+    };
+    tokio::select! {
+        () = ask => {}
+        () = busy(&mut a, slow.space, 3_123) => unreachable!(),
+        () = busy(&mut b, fast.space, 100) => unreachable!(),
+    }
+    owner.close().await;
+    drop((a, b));
+    broker.stop().await;
+}
+
+/// Both links answer discovery but hold every forwarded send. The client
+/// offers 48 different spaces to each partner, then publishes at home on
+/// that same socket, without waiting for the excess sends to be refused.
+async fn two_silent_partners(env: Env) {
+    let (broker, mut a, mut b) = two_partners(&env).await;
     let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
     let mut reader = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
     // Only the reader follows now. The mixed resume below must actually

@@ -2576,6 +2576,7 @@ async fn hold_before_automatic_expiry(env: Env) {
         rtk_types::RetentionClass::new(DurationMs::from_secs(10), Some(DurationMs::from_secs(10)))
             .unwrap();
     let change = rtk_broker::retention_policy::Change {
+        through: None,
         policy: rtk_broker::wire::PolicyChange { space, policy },
         retention: hold,
     };
@@ -3294,6 +3295,7 @@ async fn retention_restart(pre_schedule: bool) {
     let mut policy = rtk_broker::SpacePolicy::new_private(id.principal);
     policy.generation = rtk_types::Generation(2);
     let change = rtk_broker::retention_policy::Change {
+        through: None,
         policy: rtk_broker::wire::PolicyChange { space, policy },
         retention: rtk_types::RetentionClass::new(
             DurationMs::ZERO,
@@ -4051,6 +4053,49 @@ async fn expiry_reports(env: Env) {
             (messages[2].seq, vec![]),
         ])
     );
+    alice.close().await;
+    broker.stop().await;
+}
+
+/// PRD §13.9. A busy actor is no evidence of lost membership and no
+/// reason to disclose that a private space has an actor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stalled_actor_only_delays_members() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (broker, primary, _) = counting::start(&env, Start::default()).await;
+    let owner = env.org.identity();
+    let member = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &owner).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &member).await;
+    let mut other = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let space = create_space(&mut alice).await;
+    add_members(&mut alice, space, 0, &[&member]).await;
+    let sent = send_text(&mut alice, space, 1, b"waiting").await;
+    let burn = burn_of(&owner, space, &sent);
+    let (entered, release) = primary.hold_next_authority_append(space);
+    let read = |space| rtk_proto::CursorRead {
+        space,
+        after: sent.annotation.statement.seq,
+        max: 0,
+    };
+    let check = async {
+        entered.await.unwrap();
+        for target in [space, rtk_types::SpaceId::from_bytes(random16())] {
+            assert_eq!(refused(&other.call(&read(target)).await), Outcome::NotFound);
+        }
+        assert_eq!(
+            refused(&bob.call(&read(space)).await),
+            Outcome::TargetUnavailable
+        );
+        release.send(()).unwrap();
+    };
+    let (reply, ()) = tokio::time::timeout(WAIT, async { tokio::join!(alice.call(&burn), check) })
+        .await
+        .unwrap();
+    open_or_refusal::<AuthorityAck>(&reply).unwrap();
+    assert!(bob.call(&read(space)).await.is::<rtk_proto::CursorEnd>());
+    other.close().await;
+    bob.close().await;
     alice.close().await;
     broker.stop().await;
 }

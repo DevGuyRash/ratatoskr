@@ -1588,7 +1588,15 @@ impl Outbox {
                 let seqs = checks.iter().map(|(_, seq)| *seq).collect();
                 let decisions = delivery_allowed(shared, space, seqs, sub.recipient).await?;
                 for ((index, _), decision) in checks.into_iter().zip(decisions) {
-                    allowed[index] = decision;
+                    allowed[index] = decision != ViewClass::Skip;
+                    if decision == ViewClass::Header {
+                        // A frame may already be queued when its trigger fires under a hold.
+                        // Keep the authenticated position, never the held ciphertext.
+                        let ready = &mut self.ready[index];
+                        let mut delivery = ready.frame.open::<rtk_proto::Deliver>()?;
+                        delivery.mls.clear();
+                        ready.frame = Frame::wrap(ready.frame.corr, &delivery)?;
+                    }
                 }
             }
         }
@@ -1902,11 +1910,7 @@ where
             biased;
             result = dispatch_inner(shared, sessions, router, session, frame, &mut held) => result,
             () = tokio::time::sleep_until(started + budget), if lookup && (partners || !cursor) => {
-                Err(if partners {
-                    BrokerError::refused(Outcome::TargetUnavailable)
-                } else {
-                    BrokerError::not_found()
-                })
+                Err(BrokerError::refused(Outcome::TargetUnavailable))
             }
             () = session.closer.closed() => {
                 Err(interrupted(session.closer.reason().unwrap_or(Outcome::Failed)))
@@ -2116,7 +2120,7 @@ async fn delivery_allowed<P, J>(
     space: SpaceId,
     seqs: Vec<Seq>,
     recipient: Recipient,
-) -> BrokerResult<Vec<bool>>
+) -> BrokerResult<Vec<ViewClass>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -2624,7 +2628,14 @@ where
                         // A retry delay takes precedence over other failures.
                         // Never let a later miss erase a transient failure.
                         held.refused |= refusal_floor(&error, NOT_FOUND_FLOOR).is_some();
-                        if matches!(error, BrokerError::Overloaded { .. })
+                        // The group must honor every partner's minimum (§15.2).
+                        if let (
+                            Some(BrokerError::Overloaded { retry_after }),
+                            BrokerError::Overloaded { retry_after: other },
+                        ) = (&mut failure, &error)
+                        {
+                            *retry_after = (*retry_after).max(*other);
+                        } else if matches!(error, BrokerError::Overloaded { .. })
                             || matches!(
                                 failure,
                                 None | Some(BrokerError::Refused(Outcome::NotFound))
@@ -2672,7 +2683,7 @@ where
             let ack = ask_session(session, retry, space, |reply| Command::Policy {
                 caller,
                 change: change.policy,
-                retention: Some(change.retention),
+                retention: Some((change.retention, change.through)),
                 reply,
             })
             .await?;
@@ -3653,7 +3664,11 @@ where
         });
         if !allowed && (read_only || answers.iter().any(missing)) {
             available?;
-            return Err(BrokerError::not_found());
+            return Err(if answers.iter().any(missing) {
+                BrokerError::not_found()
+            } else {
+                BrokerError::refused(Outcome::TargetUnavailable)
+            });
         }
     }
     if frames.iter().any(missing) {
@@ -4425,9 +4440,17 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let check = membership_at(shared, caller, space, after);
+    // Check the stored roster before queueing at an actor. A stranger
+    // cannot distinguish a full private mailbox from an absent space.
+    // The actor still authorizes the actual read or subscription.
+    let check = async {
+        crate::space::stored_reader(&shared.journals.primary, caller, space, after).await?;
+        membership_at(shared, caller, space, after).await
+    };
     match tokio::time::timeout_at(deadline, check).await {
-        Err(_) | Ok(Err(BrokerError::Overloaded { .. })) => Err(BrokerError::not_found()),
+        Err(_) | Ok(Err(BrokerError::Overloaded { .. })) => {
+            Err(BrokerError::refused(Outcome::TargetUnavailable))
+        }
         Ok(result) => result,
     }
 }
@@ -4559,7 +4582,9 @@ where
         wanted = wanted
             .into_iter()
             .zip(allowed)
-            .filter_map(|(item, allowed)| allowed.then_some(item))
+            .filter_map(|((seq, generation, record, _), class)| {
+                (class != ViewClass::Skip).then_some((seq, generation, record, class))
+            })
             .collect();
     }
     let space = read.space;

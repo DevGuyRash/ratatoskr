@@ -224,6 +224,31 @@ async fn a_member_creates_reads_lists_and_revokes_a_link_through_the_local_api()
     );
     assert_eq!(view.link, created.link);
     assert!(view.credential_transfer.is_none());
+    // Hold the broker's SQLite writer while this member lists a space
+    // known to contain a link. No incomplete page may be reported as empty.
+    let db = rusqlite::Connection::open(state.path().join("broker/primary.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let blocked = api
+        .call::<ops::LinkList>(&PageRequest {
+            space: Some(space),
+            cursor: None,
+            limit: 10,
+        })
+        .await;
+    db.execute_batch("ROLLBACK").unwrap();
+    assert!(
+        matches!(
+            blocked.reply,
+            Reply::Reported {
+                outcome: Outcome::TargetUnavailable,
+                ..
+            }
+        ),
+        "{:?}",
+        blocked.reply
+    );
+    // Retrying the same request after unlocking must return the link.
     let page = completed(
         api.call::<ops::LinkList>(&PageRequest {
             space: Some(space),

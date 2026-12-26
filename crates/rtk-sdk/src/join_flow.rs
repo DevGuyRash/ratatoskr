@@ -995,11 +995,15 @@ impl Endpoint {
                 offer,
                 consume,
             } => {
-                client.consume_ticket((**consume).clone(), None).await?;
                 let (requester, offer) = (*requester, (**offer).clone());
-                // Somebody may have joined since the offer was checked.
+                // A saved offer may be resumed after the roster or mandatory
+                // documents changed. Recheck before spending the reservation.
                 self.prepare_introductions(client, kt, space, requester)
                     .await?;
+                let check = offer.clone();
+                self.run(move |ctx| space::link_grant(ctx, &check).map(drop))
+                    .await?;
+                client.consume_ticket((**consume).clone(), None).await?;
                 return self
                     .run_changed(move |ctx| {
                         let pending = space::admit(ctx, offer)?;

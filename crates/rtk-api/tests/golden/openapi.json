@@ -472,6 +472,13 @@
               "$ref": "#/components/schemas/SentIntroductionView"
             },
             "type": "array"
+          },
+          "unsupported": {
+            "description": "Missing requirements of incoming invitations during the airlock window, newest first.",
+            "items": {
+              "$ref": "#/components/schemas/Outcome"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -15819,15 +15826,11 @@
             "type": "array"
           },
           "excluded": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/PrincipalId"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "The member who can't be admitted, where the evidence named one."
+            "description": "Every member barred from admission by the recovery plan.",
+            "items": {
+              "$ref": "#/components/schemas/PrincipalId"
+            },
+            "type": "array"
           },
           "source": {
             "$ref": "#/components/schemas/SpaceId"
@@ -15835,6 +15838,7 @@
         },
         "required": [
           "source",
+          "excluded",
           "agreed",
           "carried"
         ],
@@ -36326,7 +36330,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.airlock.list/2"
+                          "const": "cli.json.airlock.list/3"
                         }
                       }
                     }
@@ -36351,7 +36355,7 @@
         },
         "summary": "List the invitations waiting for this principal's controller, whose names and notes are untrusted, and what became of those it sent.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.airlock.list/2",
+        "x-rtk-json-capability": "cli.json.airlock.list/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",

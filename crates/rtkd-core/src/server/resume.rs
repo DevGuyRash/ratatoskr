@@ -36,6 +36,7 @@ pub async fn resume(layout: &Layout) -> Result<Resumed> {
     let _lock = layout.lock()?;
     layout.require_own_broker()?;
     let operator = layout.operator();
+    EndpointRuntime::check_layout(&operator)?;
     let _held = place::hold(&operator)?
         .ok_or_else(|| Error::refused(Outcome::PolicyDenied, copies::RUNNING))?;
 

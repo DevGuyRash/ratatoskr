@@ -148,6 +148,18 @@ async fn space_with_message_of(
     endpoint.publish_space(&world.client, space).await.unwrap();
     world.client.register_endpoint_state().await.unwrap();
     world.client.flush();
+    let message = snapshot_source(world, space, text).await;
+    // The author publishes that a snapshot of its messages is allowed (§12.9).
+    let consent = endpoint
+        .publish_derivative_consent(space, rtk_proto::DerivativeValue::Allow)
+        .await
+        .unwrap();
+    world.client.wait_accepted(consent, WAIT).await.unwrap();
+    (space, message)
+}
+
+async fn snapshot_source(world: &World, space: SpaceId, text: &str) -> MessageRef {
+    let endpoint = &world.alice.endpoint;
     let info = endpoint.space_info(space).await.unwrap();
     let mut compose = rtk_sdk::Compose::new(
         space,
@@ -161,21 +173,7 @@ async fn space_with_message_of(
     compose.derivative_policy.snapshot = rtk_proto::DerivativeValue::Allow;
     let outbox = endpoint.send(compose).await.unwrap();
     world.client.wait_accepted(outbox, WAIT).await.unwrap();
-    // The author publishes that a snapshot of its messages is allowed (§12.9).
-    let consent = endpoint
-        .publish_derivative_consent(space, rtk_proto::DerivativeValue::Allow)
-        .await
-        .unwrap();
-    world.client.wait_accepted(consent, WAIT).await.unwrap();
-    let message = endpoint
-        .history(space)
-        .await
-        .unwrap()
-        .into_iter()
-        .rfind(|entry| entry.kind == rtk_types::Kind::Text)
-        .expect("the message was accepted")
-        .message;
-    (space, message)
+    endpoint.sent_ref(outbox).await.unwrap()
 }
 
 fn view(space: SpaceId, messages: Vec<MessageRef>, level: LinkLevel, world: &World) -> LinkCreate {
@@ -518,6 +516,64 @@ async fn an_l2_link_opens_only_with_its_passphrase() {
         .revoke_link(made.space, made.prepared.link)
         .await
         .unwrap();
+    shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_link_declarations_preserve_certainty_only_while_sources_agree() {
+    let world = world().await;
+    let endpoint = &world.alice.endpoint;
+    let (space, first) = space_with_message(&world, "first source").await;
+    let second = snapshot_source(&world, space, "second source").await;
+    common::eventually(endpoint, || async {
+        endpoint.space_info(space).await.unwrap().cursor >= second.seq
+    })
+    .await;
+    let input = view(space, vec![first, second], LinkLevel::L1, &world);
+    let prepared = endpoint
+        .prepare_link(input, world.origin(), None)
+        .await
+        .unwrap();
+    let original = world
+        .client
+        .create_link(prepared.link)
+        .await
+        .unwrap()
+        .summary
+        .declaration;
+    let thread = endpoint.space_info(space).await.unwrap().main_thread;
+    let repeat = async |declaration: &rtk_links::machine::Declaration| {
+        let control = rtk_proto::Payload::Control(declaration.control_message().unwrap());
+        let sent = endpoint
+            .send(rtk_sdk::Compose::new(space, thread, control))
+            .await
+            .unwrap();
+        let seq = world.client.wait_accepted(sent, WAIT).await.unwrap();
+        common::eventually(endpoint, || async {
+            endpoint.space_info(space).await.unwrap().cursor >= seq
+        })
+        .await;
+    };
+
+    repeat(&original).await;
+    for message in [first, second] {
+        let answer = endpoint.message_disclosures(message).await.unwrap();
+        assert_eq!(answer.declared.len(), 1);
+        assert!(answer.summary().contains("Link holders who acquired"));
+    }
+
+    let mut changed = original.clone();
+    changed.scope = rtk_proto::ApprovalScope::Resolved(Vec::new());
+    // Replaying the first version after the conflict cannot settle it either.
+    for declaration in [&changed, &original] {
+        repeat(declaration).await;
+        for message in [first, second] {
+            let answer = endpoint.message_disclosures(message).await.unwrap();
+            assert!(answer.declared.is_empty());
+            assert!(answer.summary().contains("source selection is unavailable"));
+            assert!(!answer.summary().contains("Link holders who acquired"));
+        }
+    }
     shutdown(world).await;
 }
 

@@ -170,9 +170,9 @@ pub fn platform_effect(name: &str) -> Result<OutboundKind> {
 }
 
 /// The state control that attaches a bridge the space approved.
-pub const ATTACHMENT: &str = "rtk-bridges.attachment";
+pub const ATTACHMENT_CONTROL: &str = "rtk-bridges.attachment";
 /// The state control that ends an attachment before its expiry.
-pub(crate) const DETACHED: &str = "rtk-bridges.detached";
+pub(crate) const DETACHED_CONTROL: &str = "rtk-bridges.detached";
 /// Sequenced member-visible declaration. Local platform credential handles are deliberately
 /// absent; they belong only to the endpoint/custodian configuration, never the space feed.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -866,7 +866,7 @@ impl Endpoint {
             space,
             thread,
             rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
-                name: DETACHED.into(),
+                name: DETACHED_CONTROL.into(),
                 body: rtk_codec::to_vec(&registration)?,
             }),
         ))

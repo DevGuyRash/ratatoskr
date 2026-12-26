@@ -1054,27 +1054,8 @@ async fn an_invitation_made_while_a_device_that_refused_is_still_in_counts() {
 }
 
 /// The parts of a step of an invitation, as whoever carries it can put them together.
-mod forged {
-    use rtk_types::DeviceId;
-    use serde::{Deserialize, Serialize};
-    #[derive(Serialize, Deserialize)]
-    pub struct Card {
-        pub key: rtk_proto::Signed<rtk_sdk::IntroductionKey>,
-        principal: rtk_sdk::IdentityCard,
-    }
-    #[derive(Serialize)]
-    pub struct Step {
-        pub card: Card,
-        pub handoff: rtk_sdk::JoinHandoff,
-    }
-    #[derive(Serialize)]
-    pub struct Sealed {
-        pub shares: std::collections::BTreeMap<DeviceId, rtk_crypto::HpkeEnvelope>,
-        pub nonce: [u8; 12],
-        #[serde(with = "serde_bytes")]
-        pub body: Vec<u8>,
-    }
-}
+#[path = "common/introduction_wire.rs"]
+mod forged;
 
 impl Team {
     /// Whoever carries the steps of an invitation puts `handoff` in place of Bob's answer to Alice:

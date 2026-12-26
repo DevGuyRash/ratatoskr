@@ -476,6 +476,25 @@ impl<T: PlatformTransport> Sender<T> {
         mut report: Pass,
     ) -> Result<Pass> {
         let runner = EffectRunner::new(self.endpoint.clone());
+        if let Some(standing) = Delivery::settled(
+            registration,
+            &runner,
+            &self.client,
+            self.carrier,
+            flight.request,
+            flight.source,
+        )
+        .await?
+        {
+            if standing == rtk_sdk::EffectStanding::Done {
+                self.delivered(registration, now, &mut report).await?;
+            } else {
+                registration.finish_flight(false, now).await?;
+                self.back_off(registration, Outcome::Failed, now, &mut report)
+                    .await?;
+            }
+            return Ok(report);
+        }
         let outcome =
             match Delivery::restore_in(registration, &runner, self.carrier, flight.request).await {
                 Ok(delivery) => {
@@ -505,6 +524,18 @@ impl<T: PlatformTransport> Sender<T> {
         Ok(report)
     }
 
+    async fn delivered(
+        &self,
+        registration: &Registration,
+        now: Timestamp,
+        report: &mut Pass,
+    ) -> Result<()> {
+        registration.finish_flight(true, now).await?;
+        registration.set_retry(Retry::default()).await?;
+        report.delivered = true;
+        Ok(())
+    }
+
     async fn settle(
         &self,
         registration: &Registration,
@@ -514,9 +545,7 @@ impl<T: PlatformTransport> Sender<T> {
     ) -> Result<()> {
         match outcome {
             Ok(EffectOutcome::Done { .. } | EffectOutcome::Recovered { .. }) => {
-                registration.finish_flight(true, now).await?;
-                registration.set_retry(Retry::default()).await?;
-                report.delivered = true;
+                self.delivered(registration, now, report).await?;
             }
             Ok(EffectOutcome::FailedDefinite { response, .. }) => {
                 registration.finish_flight(false, now).await?;

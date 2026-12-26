@@ -5558,3 +5558,124 @@ async fn a_token_alone_cannot_settle_an_attempt_absent_from_replay() {
     t.b.close().await;
     t.c.close().await;
 }
+
+/// §20.1. A later declaration on the replaying member cannot undo a human
+/// confirmation. Disconnect before settlement so only journal replay can settle it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replay_uses_the_confirming_devices_posture_at_decision_time() {
+    use rtk_proto::Signed;
+    use rtk_types::ControllerSeparation::Cc3;
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(4841, PrincipalKind::Human).await;
+    let (request, _) = unknown_effect(&t, 54).await;
+    t.b.close().await;
+    let bob = EffectRunner::new(t.bob.endpoint.clone());
+    let mut later = t
+        .bob
+        .endpoint
+        .posture(t.alice.device)
+        .await
+        .unwrap()
+        .unwrap()
+        .statement;
+    reconcile(&t.alice, &t.a, t.space, request, Resolution::Abandoned)
+        .await
+        .unwrap();
+    t.clock.advance(DurationMs::from_secs(1));
+    later.at = t.clock.now();
+    later.generation = Generation(later.generation.0 + 1);
+    later.declaration.controller_separation = Cc3;
+    for controller in &mut later.controllers {
+        controller.separation = Cc3;
+        controller.on_agent_host = true;
+    }
+    let later = Signed::sign(later, &t.pki.root).unwrap();
+    t.bob.endpoint.record_posture(later.clone()).await.unwrap();
+    assert!(
+        bob.unreconciled_attempt(t.space, request)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    t.broker.replay_evidence(&t.bob.endpoint, t.space).await;
+    assert!(
+        bob.unreconciled_attempt(t.space, request)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        t.bob.endpoint.posture(t.alice.device).await.unwrap(),
+        Some(later)
+    );
+    t.a.close().await;
+    t.c.close().await;
+}
+
+/// A valid declaration about another device proves nothing about the confirmer,
+/// even with a fresh outer signature and a locally stored valid posture.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replay_refuses_a_reconciliation_with_another_devices_posture() {
+    use rtk_crypto::KeyStore;
+    use rtk_proto::{EvidenceEvent, JournalEntry, Signed};
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(4851, PrincipalKind::Human).await;
+    let (request, _) = unknown_effect(&t, 55).await;
+    t.b.close().await;
+    reconcile(&t.alice, &t.a, t.space, request, Resolution::Abandoned)
+        .await
+        .unwrap();
+
+    let mut entries = t.broker.evidence_entries(t.space).await;
+    let last = entries.pop().unwrap();
+    let EvidenceEvent::Reconciliation(record) = EvidenceEvent::from_body(last.body()).unwrap()
+    else {
+        panic!("the final entry settles the attempt");
+    };
+    let mut decision = record.statement;
+    let other = t
+        .carol
+        .endpoint
+        .posture(t.carol.device)
+        .await
+        .unwrap()
+        .unwrap();
+    decision.ceremony.as_mut().unwrap().posture = Some(rtk_codec::to_vec(&other).unwrap().into());
+    let key = t
+        .alice
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let event = EvidenceEvent::Reconciliation(Signed::sign(decision, &key).unwrap());
+    let previous = entries.last().unwrap().head();
+    entries.push(
+        JournalEntry::after(
+            &previous,
+            last.generation(),
+            event.dedup_key().unwrap(),
+            event.to_body().unwrap(),
+        )
+        .unwrap(),
+    );
+    let endpoint = &t.bob.endpoint;
+    let nonce = endpoint.begin_evidence_replay(t.space).await.unwrap();
+    let head = endpoint.replay_evidence(t.space, entries).await.unwrap();
+    let proof = t.broker.signs(rtk_sdk::EvidenceHead {
+        space: t.space,
+        nonce,
+        head,
+        at: t.pki.now(),
+        claims: [(request, Generation(1))].into(),
+    });
+    endpoint.finish_evidence_replay(proof, None).await.unwrap();
+    assert!(
+        EffectRunner::new(endpoint.clone())
+            .unreconciled_attempt(t.space, request)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    t.a.close().await;
+    t.c.close().await;
+}

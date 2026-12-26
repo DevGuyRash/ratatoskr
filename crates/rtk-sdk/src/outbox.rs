@@ -611,7 +611,7 @@ fn queue_again(ctx: &mut Ctx<'_>, mut entry: OutboxEntry) -> Result<()> {
 /// in it, what they may do, what they have to stop, the keys and facts that takes, and what they
 /// compare. A space whose verification is stale holds the first and lets the second pass (§7.7),
 /// so that the members can verify it again, and an administrator can change what it requires.
-fn carries_content(payload: &Payload) -> Result<bool> {
+pub(crate) fn carries_content(payload: &Payload) -> Result<bool> {
     use rtk_proto::ControlPayload;
     let Payload::Control(control) = payload else {
         return Ok(!matches!(payload, Payload::Checkpoint(_)));
@@ -629,6 +629,7 @@ fn carries_content(payload: &Payload) -> Result<bool> {
             !(crate::state_control::of(payload).is_some()
                 || [
                     crate::verification::CONTROL,
+                    crate::departure::CONTROL,
                     space::ADMISSION_CONTROL,
                     crate::device_rotation::DEVICE_ROTATION_CONTROL,
                     crate::identity_link::DEVICE_SET_CONTROL,
@@ -985,7 +986,12 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
             )
         }
         None => {
-            let request_id = RequestId::from_bytes(ctx.random());
+            let request_id =
+                if body.quote.is_some() && crate::request_close::waits(&burn_class.triggers) {
+                    crate::request_close::independent_id(&body)?
+                } else {
+                    RequestId::from_bytes(ctx.random())
+                };
             (
                 request_id,
                 None,
@@ -1129,7 +1135,7 @@ fn pre_send(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
 fn takes_back(ctx: &Ctx<'_>, space: SpaceId, payload: &Payload) -> Result<bool> {
     match payload {
         Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
-            if name == crate::bridge_approval::DETACHED
+            if name == crate::bridge_approval::DETACHED_CONTROL
                 || name == crate::secret_word::CONTROL
                 || name == crate::blocks::CONTROL =>
         {
@@ -2438,6 +2444,18 @@ impl Endpoint {
     /// [`BrokerClient`](crate::BrokerClient) sends it.
     pub async fn send(&self, compose: Compose) -> Result<OutboxId> {
         self.run_changed(move |ctx| queue(ctx, compose)).await
+    }
+
+    /// Resolve a message retry before preparing uploads or claiming an attachment view.
+    /// A miss reserves nothing. send_idempotent rechecks in the queue transaction.
+    pub async fn message_submission(
+        &self,
+        space: SpaceId,
+        key: RequestId,
+        intent: [u8; 32],
+    ) -> Result<Option<OutboxId>> {
+        self.inspect(move |ctx| replay_idempotent(ctx, space, key, intent))
+            .await
     }
 
     /// Queue a caller-authored message once, including across daemon restarts. `intent` is the

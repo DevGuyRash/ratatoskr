@@ -134,22 +134,7 @@ where
             }
             _ => return Err(BrokerError::refused(Outcome::CapabilityAbsent)),
         };
-        // Loading the ordinary space actor repairs its scope and acquires its lease; it also
-        // checks current membership. No independent gateway sequencer or policy is introduced.
-        let (reply, response) = tokio::sync::oneshot::channel();
-        crate::space::handle(&shared, space).submit(
-            crate::space::Command::Rights {
-                caller: request.caller.clone(),
-                reply,
-            },
-            rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms),
-        )?;
-        let rights = response
-            .await
-            .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))??;
-        if !crate::policy::holds(&rights, "read") {
-            return Err(BrokerError::not_found());
-        }
+        crate::links::check_read(&shared, &request.caller, space).await?;
         let restore = rtk_store::RestoreDecision::Serve;
         let store = crate::links::store(&shared, space, &restore)?;
         let signer = BrokerSigner {
@@ -335,10 +320,7 @@ where
         Box::pin(async move {
             let operation = self.process(&request);
             let result = match request.frame.op.as_str() {
-                READ | INSPECT => crate::links::lookup_frame(operation, Outcome::NotFound).await,
-                POST | STANDING => {
-                    crate::links::lookup_frame(operation, Outcome::TargetUnavailable).await
-                }
+                READ | INSPECT | POST | STANDING => crate::links::lookup_frame(operation).await,
                 _ => operation.await,
             };
             match result {

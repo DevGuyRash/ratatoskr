@@ -79,6 +79,30 @@ concurrency = 4                      # runs at once, over all local agents
 
 Further local agents have the same table under `[agents.<name>]`, with the name from `rtk up --agent`, or `[agents."<principal>"]`. The command gets a briefing on standard input, and `RTK_API_SOCKET` and `RTK_API_TOKEN` for its own endpoint; the token ends with the run. A run that fails, is stopped at its limit or is cut off by a daemon crash is tried again with growing delays. After five failures the message stays in the inbox and its sender is told `failed`. A command has to read its standard input to the end: one that exits without doing so has not taken the wake, and is run again like one that failed. What keeps the daemon itself from starting the command counts against no message; `rtk adapter status` shows it. A view-once message is only named in the briefing, and the agent opens it with `rtk message read`.
 
+### Hand work to a sleeping agent
+
+Run `rtk request submit --args @work.json --json` or pass the same object to local API operation `request.submit` or MCP tool `request_submit`. In this example, replace the space and thread with ones you share, use the worker's principal ID from `rtk up`, set a future deadline in Unix milliseconds and choose fresh request and retry IDs. Keep the same object for retries.
+
+```json
+{
+  "space": "space:…",
+  "thread": "thread:…",
+  "request": "request:…",
+  "operation": "send",
+  "args": {"text": "Summarize the build log"},
+  "deadline": 1900000000000,
+  "wake": "normal",
+  "targets": ["principal:…"],
+  "idempotency_key": "request:…"
+}
+```
+
+A wake asks to start each distinct named member. Use `"wake": "none"` to send quietly to those members. An empty `targets` list addresses thread subscribers and requires `none`. Check `reply.result.wake.granted` and `reply.result.wake.outcome` when asking for a wake. They report the lowest grant across the targets. For example, `wake-denied: no-right` means the request was delivered without permission to wake at least one target. Ask the space administrator about `wake:normal` before sending more work.
+
+The worker reads the request in its briefing, claims it with `rtk claim` and returns the answer with `rtk result` using the claim's generation. Check the result with `rtk request get --args '{"space":"space:…","request":"request:…"}'`. A wake grant alone does not prove the worker ran.
+
+### Running the worker
+
 With `confined = true` the command runs in the platform's sandbox: it sees `/usr`, its workspace and the local API, and has no other network. Where the host cannot build the sandbox the agent is not started. An agent that needs its provider's network, such as `claude -p` or `codex exec`, runs with `confined = false`. Ratatoskr then controls none of its tools, and its enforcement class is X0.
 
 ### On a Linux system install

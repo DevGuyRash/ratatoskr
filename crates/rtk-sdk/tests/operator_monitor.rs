@@ -194,6 +194,7 @@ async fn operator_changes_need_exact_logged_statements_and_cannot_erase_adverse_
         .append(rtk_kt::TrustChange::leaf(&previous, &next).unwrap())
         .unwrap();
     let change = rtk_kt::TrustChange {
+        reviews: vec![],
         signatures: [80, 81]
             .into_iter()
             .map(|seed| {

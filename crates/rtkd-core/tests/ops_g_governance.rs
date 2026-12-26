@@ -2012,6 +2012,73 @@ fn proposed_send(
     }
 }
 
+/// A conflicting retry must not spend the recipient's single attachment view (§8.4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn changed_retry_leaves_a_stored_attachment_view_for_its_recipient() {
+    let f = Fixture::with_humans(2, &[1]).await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    let mut source = proposed_send(f.space, None);
+    source.burn = Some(BurnChoice {
+        triggers: vec![rtk_types::BurnTrigger::ViewOnce],
+        hide_until_floor: false,
+    });
+    source.derivative_policy = Some(Default::default());
+    source.attachments.push(AttachmentInput {
+        name: "one.txt".into(),
+        media_type: "text/plain".into(),
+        expires_at: None,
+        source: AttachmentSource::Inline {
+            data: b"once".to_vec(),
+        },
+    });
+    let message = api::completed(a.call::<ops::MessageSend>(&source).await).message;
+    until(async || {
+        f.members[1]
+            .endpoint()
+            .inbox_entry(message)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+
+    // The same key on the second device is independent. Bind it there to a plain send.
+    let mut retry = proposed_send(f.space, None);
+    let first = api::completed(b.call::<ops::MessageSend>(&retry).await);
+    retry.attachments.push(AttachmentInput {
+        name: "copy.txt".into(),
+        media_type: "text/plain".into(),
+        expires_at: None,
+        source: AttachmentSource::Stored { message, index: 0 },
+    });
+    reported(
+        b.call::<ops::MessageSend>(&retry).await,
+        Outcome::CasConflict,
+    );
+    let read = AttachmentReadRequest {
+        message,
+        index: 0,
+        offset: 0,
+        length: 4,
+    };
+    let chunk = api::completed(b.call::<ops::AttachmentRead>(&read).await);
+    assert_eq!(chunk.data, b"once");
+    assert!(chunk.complete);
+    assert!(matches!(
+        b.call::<ops::AttachmentRead>(&read).await.reply,
+        Reply::Reported { .. }
+    ));
+    retry.attachments.clear();
+    assert_eq!(
+        api::completed(b.call::<ops::MessageSend>(&retry).await),
+        first
+    );
+    a.close().await;
+    b.close().await;
+    f.close().await;
+}
+
 async fn preflight_mention(
     api: &api::Api,
     space: rtk_types::SpaceId,
