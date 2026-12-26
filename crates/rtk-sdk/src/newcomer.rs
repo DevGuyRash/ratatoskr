@@ -257,8 +257,14 @@ fn capture(ctx: &Ctx<'_>, space: SpaceId) -> Result<State> {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Cut {
     state: State,
+    /// Written only where there is one: a build with calls reads what one without them kept.
     #[cfg(feature = "calls")]
+    #[serde(default, skip_serializing_if = "no_call")]
     call: crate::calls::Kept,
+}
+#[cfg(feature = "calls")]
+fn no_call(call: &crate::calls::Kept) -> bool {
+    matches!(call, (None, None))
 }
 /// The state of `space` as it is now.
 pub(crate) fn cut(ctx: &Ctx<'_>, space: SpaceId) -> Result<Cut> {
