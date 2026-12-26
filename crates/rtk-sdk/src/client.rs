@@ -2374,7 +2374,8 @@ async fn handle_frame(
 ) -> Result<Option<SessionEnd>> {
     // The broker correlates every item of a cursor page. Apply the
     // deliveries here and return only the final answer to the requester.
-    let item = frame.is::<Deliver>()
+    let delivery = frame.is::<Deliver>() || frame.is::<rtk_proto::JoinedDelivery>();
+    let item = delivery
         || frame.is::<rtk_broker::wire::NoticeDeliver>()
         || frame.is::<rtk_broker::wire::WelcomeDeliver>();
     let page = item
@@ -2448,7 +2449,7 @@ async fn handle_frame(
                 }
             }
         }
-    } else if frame.is::<Deliver>() || frame.is::<rtk_proto::JoinedDelivery>() {
+    } else if delivery {
         let (deliver, join) = if frame.is::<rtk_proto::JoinedDelivery>() {
             let joined: rtk_proto::JoinedDelivery = frame.open()?;
             (joined.delivery, Some(joined.join))
