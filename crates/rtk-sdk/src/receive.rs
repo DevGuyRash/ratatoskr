@@ -252,6 +252,7 @@ fn deny(
     header: &SignedHeader,
     mls: &[u8],
     sender: PrincipalId,
+    policy: Option<&crate::SpacePolicy>,
     step: u8,
     outcome: Outcome,
     receipts: Vec<Signed<Receipt>>,
@@ -271,7 +272,8 @@ fn deny(
             received_at: ctx.now,
             superseded_by: None,
             refused_at: Some(step),
-            roles: None,
+            roles: policy
+                .map(|policy| sender_roles(policy, sender, annotation.statement.delivered_at)),
         },
     )?;
     Ok(DeliveryReport {
@@ -1752,6 +1754,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                         &header,
                         &mls,
                         sender,
+                        None,
                         1,
                         error.outcome(),
                         Vec::new(),
@@ -2133,6 +2136,8 @@ fn settle_own(
             let key = seq_key(message.space, message.seq);
             if ctx.tx.get::<MessageRecord>(kind::MESSAGE, &key)?.is_none() {
                 let identity = ctx.identity()?;
+                let principal = identity.certificate.statement.principal;
+                let at = sequenced.statement.delivered_at;
                 ctx.tx.put(
                     kind::MESSAGE,
                     &key,
@@ -2146,7 +2151,8 @@ fn settle_own(
                         received_at: ctx.now,
                         superseded_by: None,
                         refused_at: None,
-                        roles: None,
+                        roles: space::find(ctx.tx, message.space)?
+                            .map(|record| sender_roles(&record.policy, principal, at)),
                     },
                 )?;
             }
@@ -2579,6 +2585,7 @@ fn foreign_delivery(
                 &header,
                 &mls,
                 sender,
+                None,
                 step,
                 outcome,
                 Vec::new(),
@@ -2609,6 +2616,7 @@ fn foreign_delivery(
                 &header,
                 &mls,
                 sender.principal,
+                None,
                 1,
                 error.outcome(),
                 Vec::new(),
@@ -2653,6 +2661,7 @@ fn foreign_delivery(
             &header,
             &mls,
             sender.principal,
+            (!history_only).then_some(&record.policy),
             2,
             Outcome::NotAdmitted,
             receipts,
@@ -2727,6 +2736,7 @@ fn foreign_delivery(
                 &header,
                 &mls,
                 sender.principal,
+                (!history_only).then_some(&record.policy),
                 step,
                 outcome,
                 receipts,
@@ -2784,6 +2794,7 @@ fn foreign_delivery(
             &header,
             &mls,
             sender.principal,
+            (!history_only).then_some(&record.policy),
             4,
             outcome,
             receipts,
