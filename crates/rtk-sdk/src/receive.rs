@@ -2352,6 +2352,13 @@ pub(crate) fn accept_entry(
                 if let Some(outcome) = outcome {
                     let me = identity.certificate.statement.principal;
                     crate::derivation::generation_seen(ctx, entry.space, me, &body)?;
+                    // The same denied row as every other member keeps: no content.
+                    let key = seq_key(message.space, message.seq);
+                    if let Some(mut row) = ctx.tx.get::<MessageRecord>(kind::MESSAGE, &key)? {
+                        row.status = MessageStatus::Denied(outcome.clone());
+                        ctx.tx.put(kind::MESSAGE, &key, &row)?;
+                        ctx.tx.clear_secret(kind::MESSAGE, &key)?;
+                    }
                     return refuse_own(ctx, entry, statement.seq, &header, outcome);
                 }
             }
