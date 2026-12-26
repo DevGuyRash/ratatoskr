@@ -421,7 +421,7 @@ async fn act(live: &Arc<Live>, request: Request) -> Result<Value> {
             let output = rtk_sdk::encode_json(&input.result.output).map_err(domain)?;
             let id = acting(live, request)
                 .await?
-                .result(scope.space, thread, request, input.result.status, output)
+                .result_at(input.space, thread, rtk_proto::ResultPayload { request: input.result.request, status: input.result.status, output, possible_duplicates: 0 }, input.generation, input.reply_to)
                 .await
                 .map_err(domain)?;
             accepted(live, id).await?;

@@ -714,7 +714,7 @@ pub async fn dispatch_with_caller(
     if let Some(principal) = activated
         && matches!(
             operation,
-            OperationId::MessageSend | OperationId::MessageEdit
+            OperationId::MessageSend | OperationId::MessageEdit | OperationId::Result
         )
         && let Ok(answer) = &result
         && answer["reply"]["reason"] == message::REPLIES_STOPPED

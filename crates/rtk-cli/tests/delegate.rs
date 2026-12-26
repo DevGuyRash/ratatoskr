@@ -614,6 +614,7 @@ async fn a_delegate_does_its_own_work_and_never_takes_over_its_agents() {
         lease: rtk_types::DurationMs::from_mins(5),
     };
     let result = |request, generation, output: &str| ResultRequest {
+ reply_to: None,
         space: parent.space,
         generation: rtk_types::Generation(generation),
         result: ResultInput {

@@ -310,7 +310,7 @@ impl OperationSpec {
         ) {
             result.push(F::CasConflict);
         }
-        if self.id == MessageEdit {
+        if matches!(self.id, MessageEdit | Result) {
             result.extend([F::TargetBurned, F::NotVisible]);
         }
         if self.id == SecretGet {
@@ -709,7 +709,7 @@ catalogue! {
     DaemonStop: "daemon.stop", 4, DaemonRequest => crate::dto::DaemonStatus, Write, false, "Stop a daemon role with owned-task cleanup.";
     AdapterStatus: "adapter.status", 1, Empty => AdapterStatusResult, Read, false, "Read each local agent's wake tier, classes, activation state and file drop.";
     AdapterHooks: "adapter.hooks", 1, AdapterHooksRequest => AdapterHooksResult, Registration, false, "Install, inspect or remove Ratatoskr's lifecycle hooks in Claude Code's or Codex's own settings; runs where the settings are, in the rtk CLI.";
-    DaemonStatus: "daemon.status", 4, Empty => crate::dto::DaemonStatus, Read, false, "Read daemon roles, earned platform classes and any delivery the broker client holds.";
+    DaemonStatus: "daemon.status", 5, Empty => crate::dto::DaemonStatus, Read, false, "Read daemon roles, earned platform classes and any delivery the broker client holds.";
     Run: "run", 4, RunRequest => RunResult, Secret, false, "Run a tool confined, with scoped per-process secret mounts; return its exit status and scrubbed output.";
     SpaceCreate: "space.create", 7, SpaceCreateRequest => SpaceView, Identity, false, "Create a space from a template and explicit policy.";
     SpaceList: "space.list", 6, PageRequest => Page<SpaceView>, Read, false, "List spaces visible to the caller.";
@@ -778,7 +778,7 @@ catalogue! {
     HandlingReport: "handling.report", 2, HandlingReportRequest => Rce<rtk_delivery::DeliveryEntry>, Request, false, "Report handling success or failure under its claim generation, with bounded retry and poison quarantine.";
     HandlingGet: "handling.get", 1, RequestRef => Rce<rtk_delivery::DeliveryEntry>, Read, false, "Read durable handling and dead-letter evidence.";
     RequestSubmit: "request.submit", 3, RequestSubmitRequest => RequestView, Request, false, "Submit a typed domain request with a required deadline.";
-    RequestGet: "request.get", 3, RequestRef => RequestDetail, Read, false, "Read a request with its operation and arguments, its lifecycle, and its result.";
+    RequestGet: "request.get", 4, RequestRef => RequestDetail, Read, false, "Read a request with its operation and arguments, its lifecycle, and its result.";
     RequestCancel: "request.cancel", 2, CancelRequest => RequestView, Request, false, "Cancel a request tree with cooperative cleanup.";
     RequestDispute: "request.dispute", 2, DisputeRequest => RequestView, Request, false, "Dispute a result with accountable evidence.";
     RequestResolve: "request.resolve", 2, DisputeRequest => RequestView, Request, false, "Resolve a dispute under the named authority.";
@@ -787,7 +787,7 @@ catalogue! {
     Claim: "claim", 2, ClaimRequest => ClaimResult, Request, false, "Claim work with a fenced generation and lease.";
     ClaimRenew: "claim.renew", 2, ClaimRequest => ClaimResult, Request, false, "Renew the current claim without reviving a stale holder.";
     ClaimRelease: "claim.release", 2, ClaimRequest => Committed, Request, false, "Release a claim under its current generation.";
-    Result: "result", 2, ResultRequest => RequestView, Request, false, "Return a typed result under the current claim.";
+    Result: "result", 3, ResultRequest => RequestView, Request, false, "Return a typed result under the current claim.";
     Accept: "accept", 2, AcceptRequest => RequestView, Request, false, "Accept a result with signed, referenced evidence.";
     Approve: "approve", 2, ApproveRequest => ProposalView, Write, false, "Propose or submit an approval; absent ceremony returns a proposal ID.";
     Confirm: "confirm", 4, ConfirmRequest => Committed, Identity, false, "Verify a signed ceremony confirmation on an authenticated ceremony path and carry out the confirmed decision.";

@@ -300,17 +300,14 @@ pub(super) async fn dispatch(
                 return Err(Error::refused(Outcome::Fenced, FENCED));
             }
             let output = rtk_sdk::encode_json(&input.result.output).map_err(domain)?;
-            let outbox = endpoint
+            let outbox = match endpoint
                 .endpoint()
-                .send_result(
-                    input.space,
-                    snapshot.thread,
-                    input.result.request,
-                    input.result.status,
-                    output,
-                )
+                .result_at(input.space, snapshot.thread, rtk_proto::ResultPayload { request: input.result.request, status: input.result.status, output, possible_duplicates: 0 }, input.generation, input.reply_to)
                 .await
-                .map_err(domain)?;
+                {
+                    Err(rtk_sdk::SdkError::ReplyStopped(_)) => return crate::api::reported(operation,Outcome::PolicyDenied,None,Some(super::message::REPLIES_STOPPED)),
+                    result => result.map_err(domain)?,
+                };
             let client = endpoint.sequencer().await?;
             client
                 .wait_accepted(outbox, BROKER_WAIT)

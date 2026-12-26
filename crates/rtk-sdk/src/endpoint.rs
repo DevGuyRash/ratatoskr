@@ -698,10 +698,16 @@ impl Endpoint {
         let delegate = self.delegate.clone();
         self.pool
             .submit(move || {
-                inner.transact(|ctx| {
+                let result = inner.transact(|ctx| {
                     ctx.delegate = delegate;
                     apply(ctx)
-                })
+                });
+                // Save only the question after the refused send has rolled back (§6.7).
+                if let Err(crate::SdkError::ReplyStopped(target)) = &result {
+                    inner.transact(|ctx| ctx.tx.put(crate::store::kind::SINGLETON,
+                        crate::ops::REPLY_REVIEW.as_bytes(), target))?;
+                }
+                result
             })?
             .await?
     }

@@ -362,6 +362,7 @@ async fn request_result_honors_the_supplied_fence_and_does_not_claim_acceptance(
     assert_eq!(renewed.generation, held.generation);
     assert!(renewed.expires >= held.expires);
     let mut result = ResultRequest {
+ reply_to: None,
         space,
         generation: rtk_types::Generation(2),
         result: ResultInput {

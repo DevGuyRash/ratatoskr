@@ -875,7 +875,7 @@ pub(super) async fn queued_changes(
             None,
             Some(SPACE_IS_PUBLIC),
         ),
-        Err(rtk_sdk::SdkError::Wake(error @ rtk_wake::WakeError::ReplyDepthLimit)) => {
+        Err(error @ rtk_sdk::SdkError::ReplyStopped(_)) => {
             crate::api::reported(operation, error.outcome(), None, Some(REPLIES_STOPPED))
         }
         Err(error) => Err(domain(error)),
@@ -887,7 +887,7 @@ const SPACE_IS_PUBLIC: &str = "PRD §6.2: this space is public now. Anyone can s
 
 /// What an agent is told when its automatic replies stop (§6.7 rule 6).
 pub(super) const REPLIES_STOPPED: &str = "PRD §6.7: automatic replies in this conversation have reached \
-    their limit, and so have edits of answered messages. Ask your controller; send what a person \
+    their limit, and so have edits of answered messages. Your controller can inspect reply_review in `rtk daemon status`. For a result, omit reply_to. Otherwise send what a person \
     asked for with `rtk send --directed`, or edit with `\"automatic\": false` in the `--args` of \
     `rtk message edit`";
 

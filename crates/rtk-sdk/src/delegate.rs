@@ -271,6 +271,27 @@ impl DelegatedEndpoint {
         status: rtk_proto::ResultStatus,
         output: Vec<u8>,
     ) -> Result<OutboxId> {
+        self.check_result_thread(space,thread,request).await?;
+        self.endpoint.send_result(space,thread,request,status,output).await
+    }
+
+    /// Return a fenced result with an optional reply in the delegate's scope.
+    pub async fn result_at(&self, space: SpaceId, thread: ThreadId, result: rtk_proto::ResultPayload, generation: Generation, reply_to: Option<MessageRef>) -> Result<OutboxId> {
+        self.check_result_thread(space,thread,result.request).await?;
+        if let Some(target) = reply_to {
+            let target_thread = self.endpoint.run(move |ctx| {
+                let message = crate::receive::message(ctx.tx, space, target.seq)?.filter(|m| m.reference() == target).ok_or(Outcome::NotFound)?;
+                Ok(message.header.statement.thread)
+            }).await?;
+            self.authorize(OperationRequest {
+                space: Some(space), thread: Some(target_thread),
+                ..OperationRequest::new("send", Vec::new())
+            }).await?;
+        }
+        self.endpoint.result_at(space,thread,result,generation,reply_to).await
+    }
+
+    async fn check_result_thread(&self,space: SpaceId,thread: ThreadId,request: RequestId) -> Result<()> {
         self.authorize(OperationRequest {
             space: Some(space),
             thread: Some(thread),
@@ -286,9 +307,7 @@ impl DelegatedEndpoint {
                 Ok(())
             })
             .await?;
-        self.endpoint
-            .send_result(space, thread, request, status, output)
-            .await
+        Ok(())
     }
     /// Extend the delegate's own claim, with a note.
     pub async fn renew_for(

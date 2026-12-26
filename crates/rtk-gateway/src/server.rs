@@ -517,13 +517,7 @@ impl Gateway {
                 }
                 let output = rtk_sdk::encode_json(&args.result.output)?;
                 let id = endpoint
-                    .result(
-                        args.space,
-                        info.thread,
-                        args.result.request,
-                        args.result.status,
-                        output,
-                    )
+                    .result_at(args.space, info.thread, rtk_sdk::services::proto::ResultPayload { request: args.result.request, status: args.result.status, output, possible_duplicates: 0 }, args.generation, args.reply_to)
                     .await?;
                 self.broker.wait_accepted(id, RESPONSE_WAIT).await?;
                 self.broker.register_endpoint_state().await?;

@@ -949,7 +949,8 @@ fn an_agent_reads_the_request_it_is_sent_and_the_requester_reads_the_result() {
     let space = machine.done(None, &["dm", bob]);
     let space = text(&space, "space");
     machine.done(None, &["send", "--space", space, "--text", "work follows"]);
-    let thread = machine.receives(Some("bob"), "work follows")["thread"].clone();
+    let opening = machine.receives(Some("bob"), "work follows");
+    let thread = opening["thread"].clone();
 
     let mut mcp = Mcp::start(&machine);
     let request = json!(rtk_types::RequestId::from_bytes([0x51; 16]));
@@ -1010,6 +1011,7 @@ fn an_agent_reads_the_request_it_is_sent_and_the_requester_reads_the_result() {
     let output = json!({"approved": false, "findings": [{"line": 14, "text": "unbounded"}]});
     let answer = json!({
         "space": space, "generation": claimed["generation"],
+        "reply_to": opening["message"],
         "result": {"request": request, "status": "completed", "output": output},
     });
     machine.done(Some("bob"), &["result", "--args", &answer.to_string()]);
@@ -1024,6 +1026,7 @@ fn an_agent_reads_the_request_it_is_sent_and_the_requester_reads_the_result() {
     assert_eq!(read["status"]["accepted"], false);
     let result = &read["result"]["message"];
     assert_eq!(result["author"], bob);
+    assert_eq!(result["reply_to"], opening["message"]);
     assert_eq!(result["state"], "validated");
     assert_eq!(
         result["content"],

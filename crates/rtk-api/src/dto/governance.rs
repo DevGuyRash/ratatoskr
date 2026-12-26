@@ -95,6 +95,10 @@ pub struct DaemonRequest {
 /// Observed role state, without process credentials.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DaemonStatus {
+    /// Controller, should this agent answer this message? Inspect it before directing a reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<MessageRef>>")]
+    pub reply_review: Option<MessageRef>,
     /// A detail-key retirement pass failed and awaits retry (PRD §7.10/C1).
     pub retirement_overdue: bool,
     pub running: Vec<DaemonRole>,

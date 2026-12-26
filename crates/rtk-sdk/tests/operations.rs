@@ -1498,12 +1498,14 @@ async fn automatic_replies_stop_at_the_depth_cap() {
         .await
         .unwrap_err();
     assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    assert_eq!(p.alice.endpoint.reply_review().await.unwrap(), Some(target));
     // A human reply is still possible.
     p.alice
         .endpoint
         .reply(target, p.thread, "enough".into(), None)
         .await
         .unwrap();
+    assert_eq!(p.alice.endpoint.reply_review().await.unwrap(), None);
     p.close().await;
 }
 
