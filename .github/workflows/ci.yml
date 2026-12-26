@@ -500,6 +500,10 @@
           "run": "set -euo pipefail\nrustup toolchain install\ncargo fetch --locked\n"
         },
         {
+          "name": "Ask administrators for their password",
+          "run": "set -euo pipefail\ncsrutil status\nsudo grep -rnE '^[^#]*(NOPASSWD|%admin)' /etc/sudoers /etc/sudoers.d || true\n# This job keeps the right it needs; every other administrator is asked for a password, as on any Mac.\nprintf '%s ALL=(ALL) NOPASSWD: ALL\\n' \"$(id -un)\" | sudo tee /private/etc/sudoers.d/zz-this-job\nsudo find /private/etc/sudoers /private/etc/sudoers.d -type f ! -name zz-this-job -exec sed -i '' -E '/^[[:space:]]*%admin/s/NOPASSWD:[[:space:]]*//' {} +\nsudo visudo -c\n"
+        },
+        {
           "name": "Install the services, attack them, upgrade and remove them",
           "env": {
             "RTK_PROVE_ON_THIS_MAC": "1"
