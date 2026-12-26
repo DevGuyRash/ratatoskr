@@ -177,6 +177,8 @@ impl crate::JournalStore for SqliteJournalStore {
                 {
                     return Ok(());
                 }
+                rtk_env::failpoint!("journal.advance_generation")
+                    .map_err(|_| StoreError::Unavailable)?;
                 let generation_i = u64_i64(generation.0, "generation")?;
                 let position_i = u64_i64(current.position, "journal position")?;
                 let hash = current.hash.0.to_vec();
