@@ -544,6 +544,11 @@ impl Endpoint {
             if reason(ctx, space, member)? != Some(DepartureReason::AttachmentEnded) {
                 return Ok(None);
             }
+            // A single inviter cannot cause a later administrator to evict an arbitrary agent
+            // through an unchecked Welcome. The departure remains visible while the anchor waits.
+            if crate::newcomer::confirmation(ctx, space)? != crate::StateConfirmation::Confirmed {
+                return Err(rtk_types::Outcome::PolicyInputStale.into());
+            }
             crate::space_management::queue_removal(ctx, space, device).map(Some)
         })
         .await

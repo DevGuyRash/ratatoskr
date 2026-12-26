@@ -1489,7 +1489,8 @@ async fn joined_later() {
     assert!(!is_member(&dora, space, bridge).await);
     sdk::eventually(&base.bob.endpoint, || async {
         !is_member(&base.bob, space, bridge).await
-    }).await;
+    })
+    .await;
     daemon.close().await;
 }
 
@@ -1514,14 +1515,20 @@ async fn leaves_by_itself() {
     held_by(&dora, space, &[id]).await;
     let service = async {
         loop {
-            if base.member.endpoint.space_info(space).await.unwrap().state == rtk_sdk::SpaceState::Removed
-                || base.bridge.leave_where_ended(space).await.unwrap_or(false) {
+            let leave = base.bridge.leave_where_ended(space).await;
+            if base.member.endpoint.space_info(space).await.unwrap().state
+                == rtk_sdk::SpaceState::Removed
+                || leave.unwrap()
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     };
-    let (detached, finished) = tokio::join!(detach(&daemon, id), tokio::time::timeout(sdk::WAIT, service));
+    let (detached, finished) = tokio::join!(
+        detach(&daemon, id),
+        tokio::time::timeout(sdk::WAIT, service)
+    );
     finished.unwrap();
     assert_eq!(detached.still_member, None);
     assert!(!is_member(&dora, space, base.member.principal).await);

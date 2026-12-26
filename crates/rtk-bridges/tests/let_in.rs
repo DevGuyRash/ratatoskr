@@ -341,6 +341,11 @@ async fn an_administrator_admitted_after_detach_finishes_the_removal() {
     dora.endpoint.remove_departed(&d).await.unwrap();
     assert!(is_member(&dora, s.space, &s.member).await);
     administers(&s, &dora).await;
+    sdk::eventually(&dora.endpoint, || async {
+        dora.endpoint.state_confirmation(s.space).await.unwrap()
+            == rtk_sdk::StateConfirmation::Confirmed
+    })
+    .await;
     dora.endpoint.remove_departed(&d).await.unwrap();
     sdk::eventually(&s.alice.endpoint, || async {
         !is_member(&s.alice, s.space, &s.member).await
