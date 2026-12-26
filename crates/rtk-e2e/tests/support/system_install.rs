@@ -698,7 +698,24 @@ async fn base(report: &mut Report) {
     .unwrap();
     let bridge = format!("slack={}", bridge.display());
     let [pin, trust] = release.trust();
-    let first = ["--operator", "operator", &pin, &trust, "--bridge", &bridge];
+    let gateway = Release::new("gateway-release");
+    let executable = program("rtk-gateway");
+    let proof = gateway.options(&executable, false);
+    let root = gateway.path("release-trust.rce");
+    let first = [
+        "--operator",
+        "operator",
+        &pin,
+        &trust,
+        "--bridge",
+        &bridge,
+        "--gateway-executable",
+        &proof[1],
+        "--gateway-release",
+        &proof[3],
+        "--gateway-release-trust",
+        &root,
+    ];
 
     // ---- Refusals before anything changes ----
     let unprivileged = rtk(
@@ -740,6 +757,8 @@ async fn base(report: &mut Report) {
     for (unit, user) in [
         ("rtkd-custodian.service", "rtk-custodian"),
         ("rtkd-run.service", "rtk-endpoint"),
+        ("rtkd-gateway.service", "rtk-gateway"),
+        ("rtkd-custodian-gateway.service", "rtk-gateway-custodian"),
         ("rtkd-custodian-bridge-slack.service", "rtk-custodian"),
         ("rtkd-bridge-slack.service", "rtk-bridge-slack"),
     ] {
@@ -1518,6 +1537,10 @@ async fn removal(world: &World, report: &mut Report) {
         "/var/lib/rtk-custodian",
         "/var/lib/rtk-endpoint",
         "/var/lib/rtk-bridge-slack",
+        "/var/lib/rtk-gateway",
+        "/var/lib/rtk-gateway-custodian",
+        "/etc/systemd/system/rtkd-gateway.service",
+        "/etc/systemd/system/rtkd-custodian-gateway.service",
         "/etc/ratatoskr/install.json",
         "/etc/ratatoskr/credentials",
         "/etc/ratatoskr/operator",

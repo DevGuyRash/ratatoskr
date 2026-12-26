@@ -76,6 +76,7 @@ fn host(arguments: &[&str]) {
     for (package, name) in [
         ("rtkd", "rtkd"),
         ("rtk-cli", "rtk"),
+        ("rtk-gateway", "rtk-gateway"),
         ("rtk-broker", "rtk-broker"),
     ] {
         let (built, to) = (rtk_testkit::bin_path(package, name), bin.join(name));
@@ -96,7 +97,7 @@ fn host(arguments: &[&str]) {
 
     let base = target.join("system-install-base.tar");
     let builds = target.join("system-install-base.builds");
-    let digests: String = ["rtkd", "rtk-broker", "rtk-cell-init"]
+    let digests: String = ["rtkd", "rtk-gateway", "rtk-broker", "rtk-cell-init"]
         .iter()
         .map(|name| {
             data_encoding::HEXLOWER

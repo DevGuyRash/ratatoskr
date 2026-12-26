@@ -636,6 +636,16 @@ fn steps(proof: &mut Proof, created: &mut Vec<String>) {
     nothing_is_there();
     proof.step("an installation is an administrator's alone to make");
 
+    let mut unavailable = first.clone();
+    unavailable.extend([
+        "--gateway-executable".into(),
+        first[1].clone(),
+        "--gateway-release".into(),
+        first[3].clone(),
+    ]);
+    refused(&proof.install(&unavailable), "capability-absent");
+    nothing_is_there();
+    proof.step("a gateway without a Windows service construction is refused before installation");
     let [custodian, endpoint] = services();
     result(proof.install(&first));
     for service in [&custodian, &endpoint] {

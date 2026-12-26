@@ -524,13 +524,7 @@ pub(super) fn start(_root: &Path, services: &BTreeSet<Service>) -> Result<()> {
     }
     for service in services {
         let ready = if *service == Service::Gateway {
-            service
-                .state()
-                .join(if service.state().join("gateway.json").exists() {
-                    "control.sock"
-                } else {
-                    "use.sock"
-                })
+            service.state().join("ready.sock")
         } else {
             service.api_socket()
         };

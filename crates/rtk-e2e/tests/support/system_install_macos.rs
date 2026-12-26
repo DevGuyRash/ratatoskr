@@ -71,6 +71,10 @@ fn host() {
     fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o755)).unwrap();
     for (built, name) in [
         (rtk_testkit::bin_path("rtkd", "rtkd"), "rtkd"),
+        (
+            rtk_testkit::bin_path("rtk-gateway", "rtk-gateway"),
+            "rtk-gateway",
+        ),
         (rtk_testkit::bin_path("rtk-cli", "rtk"), "rtk"),
         (std::env::current_exe().unwrap(), "program"),
     ] {
@@ -785,6 +789,8 @@ fn nothing_is_there() {
         "/etc/ratatoskr",
         "/var/lib/rtk-custodian",
         "/var/lib/rtk-endpoint",
+        "/var/lib/rtk-gateway",
+        "/var/lib/rtk-gateway-custodian",
         "/var/lib/rtk-run",
         "/var/lib/rtk-installer",
         "/var/log/ratatoskr",
@@ -794,6 +800,8 @@ fn nothing_is_there() {
     for label in [
         Service::Endpoint.launchd_label(),
         Service::Endpoint.custodian_launchd_label(),
+        Service::Gateway.launchd_label(),
+        Service::Gateway.custodian_launchd_label(),
     ] {
         assert!(!Path::new(&format!("/Library/LaunchDaemons/{label}.plist")).exists());
         assert!(!launchd(&label).0, "launchd has {label}");
@@ -936,15 +944,32 @@ fn steps(proof: &mut Proof, created: &mut Vec<Person>) {
         proof.program("release/trust").to_str().unwrap().into(),
     ]);
 
-    // A library that an account could replace would run with the keys.
-    let libraries = tool("/usr/bin/otool", &["-L", rtkd.to_str().unwrap()]);
-    for library in libraries.lines().skip(1).map(str::trim) {
-        assert!(
-            library.starts_with("/usr/lib/") || library.starts_with("/System/Library/"),
-            "{libraries}"
-        );
-    }
+    let gateway = Release::new(proof.program("gateway-release"));
+    let artifact = proof.program("rtk-gateway");
+    let signed = gateway.options(1, &artifact, false);
+    first.extend([
+        "--gateway-executable".into(),
+        signed[1].clone(),
+        "--gateway-release".into(),
+        signed[3].clone(),
+        "--gateway-release-trust".into(),
+        proof
+            .program("gateway-release/trust")
+            .to_str()
+            .unwrap()
+            .into(),
+    ]);
 
+    // A library that an account could replace would run with the keys.
+    for rtkd in [&rtkd, &artifact] {
+        let libraries = tool("/usr/bin/otool", &["-L", rtkd.to_str().unwrap()]);
+        for library in libraries.lines().skip(1).map(str::trim) {
+            assert!(
+                library.starts_with("/usr/lib/") || library.starts_with("/System/Library/"),
+                "{libraries}"
+            );
+        }
+    }
     let mut without_root = vec!["install", "--system"];
     without_root.extend(first.iter().map(String::as_str));
     refused(&proof.rtk(OPERATOR, &without_root), "policy-denied");
@@ -966,7 +991,15 @@ fn steps(proof: &mut Proof, created: &mut Vec<Person>) {
     }
     proof.cut_off(&rtkd, "install.files_in_place", &first);
     result(proof.install(&first));
-    for (label, user) in [(&custodian, "rtk-custodian"), (&endpoint, "rtk-endpoint")] {
+    for (label, user) in [
+        (&custodian, "rtk-custodian"),
+        (&endpoint, "rtk-endpoint"),
+        (&Service::Gateway.launchd_label(), "rtk-gateway"),
+        (
+            &Service::Gateway.custodian_launchd_label(),
+            "rtk-gateway-custodian",
+        ),
+    ] {
         let owner = tool("/bin/ps", &["-o", "uid=", "-p", &pid(label)]);
         assert_eq!(owner.trim(), uid(user).to_string(), "{label}");
         let shell = tool(

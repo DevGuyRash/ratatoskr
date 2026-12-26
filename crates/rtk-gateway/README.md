@@ -61,6 +61,8 @@ An assistant leaves `not yet examined` through an examination record: a JSON `Ex
 
 ## Same-machine custody
 
+Windows system installation currently refuses the gateway with `capability-absent`. Its standalone gateway can still use SC-1.
+
 On Linux and macOS, add `--gateway-executable FILE --gateway-release RECORD --gateway-release-trust TRUST` to the system install. Use the gateway's own executable, witnessed release record and release trust. Subsequent installs keep it unless you supply another gateway release. Its version history and signer changes are independent of the daemon's. The ordinary system uninstall removes both.
 
 The installer sets up `rtk-gateway` and `rtk-gateway-custodian`. Only the supervisor and its custodian receive the link seed. The supervisor verifies the gateway program against the installation receipt before launching it and accepts calls only from its own service account on the private use socket. The gateway needs no daemon library. Service separation, installation integrity, the signed construction record and publication of the statement in key transparency must all hold for SC-2.

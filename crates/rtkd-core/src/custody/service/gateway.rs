@@ -70,6 +70,8 @@ pub async fn gateway_service(stop: impl Future<Output = ()>) -> Result<()> {
     )
     .lines();
     let mut calls = JoinSet::new();
+    #[cfg(target_os = "macos")]
+    let mut probes = JoinSet::new();
     let mut ready = false;
     let mut serving = false;
     let mut marked = false;
@@ -86,7 +88,17 @@ pub async fn gateway_service(stop: impl Future<Output = ()>) -> Result<()> {
                 let answer:serde_json::Value=serde_json::from_str(&line).map_err(|_|Error::malformed("gateway readiness"))?;
                 serving=answer["listening"].is_string();
                 if !serving && answer["provisioning"]!=true {break Err(Error::malformed("gateway startup")); }
-                if !ready {crate::service::notify_ready()?;ready=true;}
+                if !ready {
+                    crate::service::notify_ready()?;
+                    #[cfg(target_os="macos")]
+                    {
+                        // launchd waits for a live listener. Bind only after the released
+                        // child has announced HTTPS readiness or first-time provisioning.
+                        let socket=rtk_ipc::PeerListener::bind(state.join("ready.sock"),rtk_ipc::current_user_id()).await?;
+                        probes.spawn(async move{loop{let _=socket.accept().await;}});
+                    }
+                    ready=true;
+                }
             }
             incoming=listener.accept(),if calls.len()<32=>{
                 if let Ok((stream,_))=incoming {
