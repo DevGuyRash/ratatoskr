@@ -822,7 +822,7 @@ async fn import_to_another_principal_requires_its_devices_signed_consent() {
     share(false).await;
 }
 #[tokio::test]
-async fn partner_consent_uses_its_own_log_and_cannot_name_the_deciding_device() {
+async fn partner_consent_uses_its_own_log_and_cannot_name_the_certifier() {
     share(true).await;
 }
 async fn share(across: bool) {
@@ -837,6 +837,7 @@ async fn share(across: bool) {
     let desk = Device::new(67, Some(target));
     let mut org = Org::new();
     org.publish(creator.principal, &[&phone], &controller, now);
+    custodian.pin_keys(org.pins());
     let mut partner = Org::new();
     partner.id = OrgId::from_bytes([8; 16]);
     if across {
@@ -865,7 +866,6 @@ async fn share(across: bool) {
     } else {
         org.publish(other, &[&desk], &key(KeyClass::Controller), now);
     }
-    custodian.pin_keys(org.pins());
     let mut policy = own_policy(&creator, target, now);
     policy.recipients[0].principal = other;
     policy.recipients[0].device = Some(desk.id);

@@ -239,12 +239,15 @@ pub(crate) fn verify_custodian_list(
     Ok(())
 }
 
-pub(crate) fn pin_custodian(
+/// Install the host's broker and the partner list signed under its
+/// independent root. The list is replaced only on a fresh start.
+pub fn pin_custodian(
     custodian: &rtk_custodian::Custodian,
     home: &crate::endpoint::RemoteBrokerProvision,
     list: Signed<PartnerList>,
 ) -> Result<()> {
     verify_custodian_list(home, &list)?;
+    custodian.pin_feed(home.broker).map_err(domain)?;
     let pins = list
         .statement
         .partners

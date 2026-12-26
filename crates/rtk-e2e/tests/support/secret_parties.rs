@@ -39,7 +39,11 @@ where
 }
 
 /// The custodian in `directory`, whose statement earned SC-1 for the build `build`.
-async fn opened(directory: &std::path::Path, build: [u8; 32]) -> Custodian {
+async fn opened(
+    directory: &std::path::Path,
+    build: [u8; 32],
+    network: Option<rtk_custodian::NetworkConfig>,
+) -> Custodian {
     let machine = rtk_crypto::MachineId::detect().unwrap();
     let key = rtk_crypto::MachineKey::load_or_create(&directory.join("machine.key")).unwrap();
     let (file, unlock) = (
@@ -59,7 +63,7 @@ async fn opened(directory: &std::path::Path, build: [u8; 32]) -> Custodian {
         store: StoreConfig::Sqlite(directory.join("custodian.db")),
         key_store: Arc::new(keys),
         clock: clock.clone(),
-        network: None,
+        network,
         compute: Arc::new(
             rtk_crypto::ComputePool::new(NonZeroUsize::MIN, NonZeroUsize::new(16).unwrap())
                 .unwrap(),
@@ -105,6 +109,11 @@ pub struct Serving {
     )>,
 }
 impl Serving {
+    pub async fn stop(&mut self) {
+        let (stop, task) = self.running.take().unwrap();
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+    }
     /// Serve `custodian` until the test's runtime ends, or the next build is installed.
     async fn serve(&mut self, custodian: Custodian) {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", self.port))
@@ -143,11 +152,9 @@ impl Serving {
     /// The same custodian started again with the next build of its program, which states another
     /// statement. `before` is the test's own hold on it: one process at a time has its keys.
     pub async fn update(&mut self, before: Custodian) -> Custodian {
-        let (stop, task) = self.running.take().unwrap();
-        stop.send(()).unwrap();
-        task.await.unwrap().unwrap();
+        self.stop().await;
         drop(before);
-        let custodian = opened(&self.directory, [8; 32]).await;
+        let custodian = opened(&self.directory, [8; 32], None).await;
         self.serve(custodian.clone()).await;
         custodian
     }
@@ -167,7 +174,15 @@ pub async fn served_custodian(
     directory: &std::path::Path,
     elsewhere: bool,
 ) -> (Custodian, RemoteCustodian, Serving) {
-    let custodian = opened(directory, [7; 32]).await;
+    networked_custodian(directory, elsewhere, None).await
+}
+
+pub async fn networked_custodian(
+    directory: &std::path::Path,
+    elsewhere: bool,
+    network: Option<rtk_custodian::NetworkConfig>,
+) -> (Custodian, RemoteCustodian, Serving) {
+    let custodian = opened(directory, [7; 32], network).await;
     let ca = TestCa::new();
     let mut serving = Serving {
         directory: directory.to_owned(),
@@ -271,9 +286,18 @@ impl Party {
         peer: Option<CustodianPeer>,
     ) -> Self {
         let client = world.client(&member).await;
+        Self::connected(&world.pki, member, client, state, peer).await
+    }
+    pub async fn connected(
+        pki: &sdk::Pki,
+        member: sdk::Member,
+        client: Arc<BrokerClient>,
+        state: tempfile::TempDir,
+        peer: Option<CustodianPeer>,
+    ) -> Self {
         client.flush();
         let daemon = Daemon::start_under(
-            &world.pki,
+            pki,
             &member,
             client.clone(),
             state.path().to_owned(),

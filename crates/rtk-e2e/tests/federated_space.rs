@@ -1760,3 +1760,29 @@ async fn the_custodians_question_survives_the_home_relay_and_partner_restart() {
     );
     world.close([alice, bob]).await;
 }
+
+#[cfg(target_os = "linux")]
+#[path = "../../rtk-bridges/tests/support/deployment.rs"]
+mod deployment;
+#[cfg(target_os = "linux")]
+#[path = "../../rtk-bridges/tests/support/enrollment.rs"]
+mod enrollment;
+#[cfg(target_os = "linux")]
+use rtk_bridges::{Platform, outbound::operation_descriptors};
+#[cfg(target_os = "linux")]
+#[path = "../../rtkd-core/tests/support/member_daemon.rs"]
+mod member_daemon;
+#[cfg(target_os = "linux")]
+mod world {
+    pub struct Base {
+        pub world: super::deployment::Deployment,
+        pub alice: super::sdk::Member,
+        pub a: std::sync::Arc<rtk_sdk::BrokerClient>,
+    }
+}
+#[cfg(target_os = "linux")]
+#[path = "support/secret_parties.rs"]
+mod parties;
+#[cfg(target_os = "linux")]
+#[path = "support/partner_secrets.rs"]
+mod partner_secrets;

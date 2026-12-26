@@ -2030,7 +2030,7 @@ impl Endpoint {
                 principal: identity.certificate.statement.principal,
                 org: identity.credential.statement.org,
                 device: ctx.inner.device,
-                space: space,
+                space,
                 sequencer: crate::sequencer::id(ctx, space)?,
                 expires: ctx.now.saturating_add(rtk_types::DurationMs::from_hours(1)),
                 consent: None,
