@@ -5,7 +5,6 @@ use rtk_delivery::{
     trace::{Input, encode},
 };
 use rtk_types::{SpaceId, WakeLevel};
-use rtk_wake::{WakeBudget, WakeBudgetLedger, WakeCoalescer, WakeCycleDetector};
 use std::collections::BTreeMap;
 
 /// The ordered machine list comes from the scenario, independently of the sink.
@@ -86,15 +85,14 @@ fn replay(record: &TraceRecord, wakes: &mut BTreeMap<SpaceId, Wakes>) -> Result<
         "runtime.wake.start" => {
             let i: rtk_broker::wake_trace::Start =
                 rtk_codec::from_slice_with_limits(bytes, LIMITS)?;
+            let space = i.space;
+            let (budgets, coalescer, cycles) = i.restore();
             wakes.insert(
-                i.space,
+                space,
                 Wakes {
-                    budgets: WakeBudgetLedger::new(
-                        WakeBudget::new(i.sender, i.window),
-                        WakeBudget::new(i.recipient, i.window),
-                    ),
-                    coalescer: WakeCoalescer::new(i.coalesce),
-                    cycles: WakeCycleDetector::default(),
+                    budgets,
+                    coalescer,
+                    cycles,
                 },
             );
             return Ok(rtk_codec::to_vec(&())?);

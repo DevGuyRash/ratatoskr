@@ -23,6 +23,19 @@ pub type PgBroker = TestBroker<PostgresPrimaryStore, PostgresJournalStore>;
 /// `RTK_ALLOW_SKIP_PG=1` allows skipping (the skip is reported). Keep the cluster alive as long
 /// as the broker.
 pub async fn broker(pki: &Pki) -> Option<(PgBroker, PgCluster)> {
+    let (primary, journal, cluster) = stores().await?;
+    let broker = TestBroker::new(
+        pki.broker.clone(),
+        primary,
+        journal,
+        pki.clock.clone(),
+        pki.pool.clone(),
+    );
+    Some((broker, cluster))
+}
+
+/// The TLS stores without a test broker, for a real WSS server.
+pub async fn stores() -> Option<(PostgresPrimaryStore, PostgresJournalStore, PgCluster)> {
     let mut cluster = match PgCluster::start().await {
         Ok(cluster) => cluster,
         Err(skip) => {
@@ -64,14 +77,7 @@ pub async fn broker(pki: &Pki) -> Option<(PgBroker, PgCluster)> {
         PostgresJournalStore::from_pool(pool(cluster.config(&journal_db), &tls), &primary)
             .await
             .unwrap();
-    let broker = TestBroker::new(
-        pki.broker.clone(),
-        primary,
-        journal,
-        pki.clock.clone(),
-        pki.pool.clone(),
-    );
-    Some((broker, cluster))
+    Some((primary, journal, cluster))
 }
 
 fn pool(mut config: Config, tls: &Arc<rustls::ClientConfig>) -> Pool {

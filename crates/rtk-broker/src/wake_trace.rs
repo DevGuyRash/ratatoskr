@@ -9,6 +9,23 @@ pub struct Start {
     pub recipient: u32,
     pub window: DurationMs,
     pub coalesce: DurationMs,
+    pub history: rtk_wake::WakeHistory,
+}
+
+impl Start {
+    pub fn restore(
+        self,
+    ) -> (
+        rtk_wake::WakeBudgetLedger,
+        rtk_wake::WakeCoalescer,
+        rtk_wake::WakeCycleDetector,
+    ) {
+        self.history.restore(
+            rtk_wake::WakeBudget::new(self.sender, self.window),
+            rtk_wake::WakeBudget::new(self.recipient, self.window),
+            self.coalesce,
+        )
+    }
 }
 
 #[derive(Serialize, Deserialize)]
