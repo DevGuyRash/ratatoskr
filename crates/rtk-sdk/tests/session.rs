@@ -408,6 +408,87 @@ async fn a_brokers_uncertain_send_reply_retries_without_resealing_or_duplicating
     b.close().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_can_cancel_an_unfinished_dial() {
+    struct Dial(Arc<tokio::sync::Notify>);
+    impl Connector for Dial {
+        type Transport = rtk_proto::MemoryTransport;
+        async fn connect(&mut self) -> rtk_sdk::Result<(Self::Transport, Option<[u8; 32]>)> {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+    }
+    let pki = common::system_pki();
+    let member = Member::enroll(&pki, 9184, PrincipalKind::Human).await;
+    let started = Arc::new(tokio::sync::Notify::new());
+    for consume in [false, true] {
+        let client = BrokerClient::start(member.endpoint.clone(), Dial(started.clone()));
+        tokio::time::timeout(WAIT, started.notified())
+            .await
+            .unwrap();
+        let status = client.status();
+        if consume {
+            // Fill the bounded command queue before closing the owned handle.
+            for _ in 0..1024 {
+                client.reconnect();
+            }
+            tokio::time::timeout(WAIT, client.close()).await.unwrap();
+        } else {
+            tokio::time::timeout(WAIT, client.stop())
+                .await
+                .expect("there is no live session to drain")
+                .unwrap();
+        }
+        assert_eq!(*status.borrow(), ClientStatus::Closed);
+    }
+}
+
+/// A reconnect queued before the first dial completes must survive that dial.
+/// Hold the second dial to prove shutdown observes it, too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_reconnect_survives_the_dial_and_stop_cancels_the_next_one() {
+    struct Gated<C> {
+        inner: C,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+    impl<C: Connector> Connector for Gated<C> {
+        type Transport = C::Transport;
+        async fn connect(&mut self) -> rtk_sdk::Result<(Self::Transport, Option<[u8; 32]>)> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            self.inner.connect().await
+        }
+    }
+
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 9185, PrincipalKind::Human).await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let client = BrokerClient::start(
+        member.endpoint.clone(),
+        Gated {
+            inner: broker.connector(),
+            entered: entered.clone(),
+            release: release.clone(),
+        },
+    );
+    tokio::time::timeout(WAIT, entered.notified())
+        .await
+        .unwrap();
+    client.reconnect();
+    release.notify_one();
+    tokio::time::timeout(WAIT, entered.notified())
+        .await
+        .expect("queued reconnect");
+    tokio::time::timeout(WAIT, client.stop())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(*client.status().borrow(), ClientStatus::Closed);
+}
+
 /// A connector that never reaches a broker, and notes when each attempt is made.
 struct Unreachable(Arc<Mutex<Vec<Instant>>>);
 
