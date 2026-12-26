@@ -823,8 +823,17 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     if let Payload::Request(request) = &compose.payload
         && request.independently_reproducible_evidence
     {
+        // The signed class is built later, from these same prepared attachments.
+        let mut evidence = envelope.clone();
+        evidence.retention = envelope.retention.with_attachment_deadline(
+            compose
+                .attachments
+                .iter()
+                .filter_map(|a| a.attachment.expires_at)
+                .min(),
+        );
         rtk_retention::policy::AcceptanceContract::c1(request.deadline).check(
-            &envelope,
+            &evidence,
             &burn_class,
             ctx.now,
         )?;

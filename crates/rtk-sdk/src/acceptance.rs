@@ -120,11 +120,7 @@ pub(crate) fn check_evidence(
         {
             return Err(Outcome::BurnConflictsAcceptanceContract.into());
         }
-        let mut envelope = space.policy.envelope()?;
-        envelope.retention = rtk_retention::policy::live_retention(
-            envelope.retention,
-            held.header.statement.retention_class,
-        )?;
+        let envelope = crate::space_management::message_envelope(ctx.tx, &space, header)?;
         contract.check(
             &envelope,
             &held.header.statement.burn_class,
@@ -360,8 +356,19 @@ impl Endpoint {
                 let (available, burned) = match cited_message(ctx, item)? {
                     Some(target) => match crate::dispatch::retention_gate(ctx, target)? {
                         Ok(()) => (
-                            crate::receive::message(ctx.tx, target.space, target.seq)?
-                                .is_some_and(|m| m.has_content()),
+                            crate::receive::message(ctx.tx, target.space, target.seq)?.is_some_and(
+                                |m| {
+                                    m.has_content()
+                                        && m.header
+                                            .statement
+                                            .retention_class
+                                            .attachment_deadline()
+                                            .is_none_or(|at| ctx.clock < at)
+                                },
+                            ) && !ctx.tx.exists(
+                                crate::attachment::ERASED,
+                                &crate::store::seq_key(target.space, target.seq),
+                            )?,
                             false,
                         ),
                         Err(Outcome::TargetBurned | Outcome::BurnedBeforeDelivery) => (false, true),
