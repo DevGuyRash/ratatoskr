@@ -1065,7 +1065,7 @@ pub(crate) fn check_policy(
 /// consent manifest is evaluated against.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Invitation {
-    /// Inviter-authenticated prior ranges and admission facts; expiry never erases them.
+    /// Legacy invitation-time inputs. New invitations hand them over only with the Welcome.
     pub label_snapshot: crate::LabelStateSnapshot,
     /// The space.
     pub space: SpaceId,
@@ -3119,7 +3119,6 @@ fn invite_by(
     }
     check_note(note.as_deref())?;
     let mut policy = record.policy.clone();
-    let mut label_snapshot = Default::default();
     if link.is_some() {
         // Whoever redeemed a link is a stranger until it joins, and a roster is for members
         // (§13.9). It gets the space's own terms, which their author signed without any member's
@@ -3135,10 +3134,9 @@ fn invite_by(
             .rights
             .entry(invitee)
             .or_insert_with(|| expected_rights(&record.policy, invitee));
-        label_snapshot = crate::label_state::snapshot(ctx, space)?;
     }
     let invitation = Invitation {
-        label_snapshot,
+        label_snapshot: Default::default(),
         space,
         inviter: me,
         inviter_device: ctx.inner.device,
@@ -4656,7 +4654,7 @@ pub(crate) fn link_grant(
     crate::identity_card::require_carried(
         ctx,
         staged.record.space,
-        &offer.invitation,
+        offer,
         mls,
         &staged.introduced,
     )?;
@@ -4792,7 +4790,7 @@ fn admit_device(
             replaces,
         },
     )?;
-    crate::identity_card::hold(ctx, space, commit, &offer.invitation, mls, &introduced)?;
+    crate::identity_card::hold(ctx, space, commit, &offer, mls, &introduced)?;
     let right = right_name(admission.committer.statement.right);
     outbox::commit_rests_on(ctx, &record, commit, right, Some(until))?;
     record.pending_commit = Some(commit);
@@ -5172,7 +5170,17 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
         &welcome.state,
     );
     ctx.now = local_now;
-    let labels = accepted?.unwrap_or_else(|| statement.label_snapshot.clone());
+    let labels = accepted?;
+    if labels.is_some() && !statement.label_snapshot.declarations.is_empty() {
+        // A newer snapshot supersedes the invitation but cannot excuse a forged declaration.
+        crate::label_state::check_snapshot(
+            ctx,
+            space,
+            &statement.label_snapshot,
+            commit.delivered_at,
+        )?;
+    }
+    let labels = labels.as_ref().unwrap_or(&statement.label_snapshot);
     crate::secret_standing::joined(ctx, space, commit_seq)?;
     let record = load(ctx.tx, space)?;
     crate::transparent::joined(ctx, space, known.as_ref(), &record.policy)?;
@@ -5181,7 +5189,7 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
         // Whether its right went and came back meanwhile, the state it was handed does not say.
         crate::links::left(ctx, space)?;
     }
-    crate::label_state::accept_snapshot(ctx, space, &labels, commit.delivered_at)?;
+    crate::label_state::accept_snapshot(ctx, space, labels, commit.delivered_at)?;
     let members = crate::endpoint::with_mls_read(ctx, |p, v| {
         Ok(Group::from_space(space).info(p, v)?.members)
     })?;
@@ -5374,8 +5382,7 @@ pub(crate) fn commit_accepted(
             &removes,
         )?;
         if let (Some(mut welcome), [newcomer]) = (release, adds.as_slice()) {
-            let by_link = welcome.invitation.statement.link.is_some();
-            welcome.state = crate::newcomer::handoff(ctx, space, seq, *newcomer, by_link)?;
+            welcome.state = crate::newcomer::handoff(ctx, space, seq, *newcomer)?;
             ctx.tx.put(kind::WELCOME, &entry.id.0, &welcome)?;
         }
     }

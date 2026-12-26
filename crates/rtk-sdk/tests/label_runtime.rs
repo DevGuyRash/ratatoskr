@@ -752,6 +752,16 @@ async fn approved_destinations_are_checked_before_add_and_forged_join_declaratio
     a.wait_accepted(change, WAIT).await.unwrap();
     let invitation = alice.endpoint.invite(space, bob.principal).await.unwrap();
     let generation = invitation.statement.policy.generation;
+    // A personal invitation predates this publication. The Welcome must include it.
+    let published = alice
+        .endpoint
+        .publish_egress_declaration(
+            declaration(&alice, space, vec![allowed.clone()]).await,
+            None,
+        )
+        .await
+        .unwrap();
+    let published_at = a.wait_accepted(published, WAIT).await.unwrap();
     let declaration = |destinations| EgressDeclaration {
         space,
         member: bob.principal,
@@ -822,6 +832,27 @@ async fn approved_destinations_are_checked_before_add_and_forged_join_declaratio
             .unwrap()
             .freshness,
         rtk_labels::inventory::DeclarationFreshness::Current
+    );
+    let joined = bob.endpoint.space_inventories(space).await.unwrap();
+    assert_eq!(joined.declarations.len(), 2);
+    assert!(
+        joined
+            .declarations
+            .iter()
+            .any(|(seq, d)| *seq == published_at && d.statement.device == alice.device)
+    );
+    let own = inventory
+        .declarations
+        .iter()
+        .find(|(_, d)| d.statement.device == bob.device)
+        .unwrap();
+    assert!(joined.declarations.contains(own));
+    assert!(
+        joined
+            .plaintext
+            .members
+            .iter()
+            .all(|m| m.freshness == rtk_labels::inventory::DeclarationFreshness::Current)
     );
     a.close().await;
     b.close().await;

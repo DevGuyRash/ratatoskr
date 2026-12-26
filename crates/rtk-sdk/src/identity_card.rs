@@ -436,17 +436,30 @@ pub(crate) fn introduced(ctx: &Ctx<'_>, welcome: &crate::Welcome) -> Result<BTre
 pub(crate) fn require_carried(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
-    invitation: &Signed<crate::Invitation>,
+    offer: &crate::JoinOffer,
     mls: usize,
     introductions: &Introductions,
 ) -> Result<()> {
     // The checkpoint names the head of each device's chain.
     const HEAD: usize = 128;
+    let roster = crate::space::roster(ctx, space)?;
+    // Labels travel in the sealed handoff. The Add's carrier has yet to sequence
+    // the candidate's declaration, so include it in the estimate here.
+    let mut labels = crate::label_state::snapshot(ctx, space, &roster)?;
+    if let Some(d) = &offer.egress {
+        labels
+            .declarations
+            .retain(|(_, old)| old.statement.device != d.statement.device);
+        labels
+            .declarations
+            .push((rtk_types::Seq(u64::MAX), d.clone()));
+    }
     let size = [
         mls,
+        rtk_codec::to_vec(&labels)?.len(),
         crate::newcomer::state_size(ctx, space)?,
-        rtk_codec::to_vec(invitation)?.len(),
-        crate::space::roster(ctx, space)?.len() * HEAD,
+        rtk_codec::to_vec(&offer.invitation)?.len(),
+        roster.len() * HEAD,
         rtk_codec::to_vec(introductions)?.len(),
     ]
     .into_iter()
@@ -462,11 +475,11 @@ pub(crate) fn hold(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     commit: crate::OutboxId,
-    invitation: &Signed<crate::Invitation>,
+    offer: &crate::JoinOffer,
     mls: usize,
     introductions: &Introductions,
 ) -> Result<()> {
-    require_carried(ctx, space, invitation, mls, introductions)?;
+    require_carried(ctx, space, offer, mls, introductions)?;
     ctx.tx.put(FOR_WELCOME, &commit.0, introductions)
 }
 
