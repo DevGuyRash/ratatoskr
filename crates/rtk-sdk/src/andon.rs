@@ -142,7 +142,9 @@ pub(crate) fn apply(
                 known.stop_execution = false;
             }
         }
-        if !known.engaged() { kept.remove(&scope); }
+        if !known.engaged() {
+            kept.remove(&scope);
+        }
         (scope, andon)
     };
     // Read in the log, a stop or its end is no longer one member's word.
@@ -184,11 +186,7 @@ pub(crate) fn in_force(tx: &Tx<'_>, space: SpaceId, principal: PrincipalId) -> R
 /// and nobody signs that a stop was lifted.
 const KEPT: &str = "andon-kept";
 /// Keep to `stops` in `space`, whatever the shared state says, until this is called again.
-pub(crate) fn keep(
-    tx: &Tx<'_>,
-    space: SpaceId,
-    stops: &BTreeMap<AndonScope, Andon>,
-) -> Result<()> {
+pub(crate) fn keep(tx: &Tx<'_>, space: SpaceId, stops: &BTreeMap<AndonScope, Andon>) -> Result<()> {
     if stops.is_empty() {
         tx.delete(KEPT, space.as_bytes())
     } else {

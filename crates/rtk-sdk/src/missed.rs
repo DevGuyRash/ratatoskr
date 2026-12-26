@@ -232,7 +232,12 @@ fn close(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
 }
 
 /// Never restore an earlier state across a change whose body has since burned.
-pub(crate) fn burned(tx: &Tx<'_>, space: SpaceId, seq: Seq, body: &rtk_proto::SealedBody) -> Result<()> {
+pub(crate) fn burned(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    seq: Seq,
+    body: &rtk_proto::SealedBody,
+) -> Result<()> {
     if state_control::of(&body.payload).is_some_and(|(name, _)| !state_control::stands_alone(name))
         && let Some((from, _)) = tx.get::<(Seq, crate::newcomer::Cut)>(BEFORE, space.as_bytes())?
         && seq >= from
@@ -279,18 +284,19 @@ impl Missed {
 
 pub(crate) fn stated(tx: &Tx<'_>, space: SpaceId, epoch: u64) -> Result<Missed> {
     let gaps = gaps(tx, space)?;
-    let mut before = gaps.into_iter().filter(|(_, gap)| gap.epoch < epoch).map(|(seq, _)| seq);
+    let mut before = gaps
+        .into_iter()
+        .filter(|(_, gap)| gap.epoch < epoch)
+        .map(|(seq, _)| seq);
     let named = before.by_ref().take(NAMED).collect();
-    Ok(Missed { named, more: before.next().is_some() })
+    Ok(Missed {
+        named,
+        more: before.next().is_some(),
+    })
 }
 /// This device takes the state its committer handed it at `commit`, and what is `handed` as missing
 /// in it. What it went on without in an earlier stay ends.
-pub(crate) fn replace(
-    ctx: &Ctx<'_>,
-    space: SpaceId,
-    commit: Seq,
-    handed: &Missed,
-) -> Result<()> {
+pub(crate) fn replace(ctx: &Ctx<'_>, space: SpaceId, commit: Seq, handed: &Missed) -> Result<()> {
     for of in [MISSED, LACKS, GIVEN] {
         ctx.tx.delete_prefix(of, space.as_bytes())?;
     }
@@ -315,17 +321,15 @@ pub(crate) fn replace(
 /// Whether nobody holds the content of `held` any more: it burned, or passed the ceiling (§8.3).
 fn lapsed(ctx: &Ctx<'_>, record: &SpaceRecord, held: &MessageRecord) -> Result<bool> {
     let sequenced = &held.annotation.statement;
-    if held.status == MessageStatus::Burned || crate::facts::burn_notice(ctx.tx, sequenced.space, sequenced.seq)?.is_some() {
+    if held.status == MessageStatus::Burned
+        || crate::facts::burn_notice(ctx.tx, sequenced.space, sequenced.seq)?.is_some()
+    {
         return Ok(true);
     }
     Ok(left(ctx, record, held)?.is_some_and(|left| left == DurationMs::ZERO))
 }
 /// How long `held` still lives under its ceiling, if it has one.
-fn left(
-    ctx: &Ctx<'_>,
-    record: &SpaceRecord,
-    held: &MessageRecord,
-) -> Result<Option<DurationMs>> {
+fn left(ctx: &Ctx<'_>, record: &SpaceRecord, held: &MessageRecord) -> Result<Option<DurationMs>> {
     let header = &held.header.statement;
     let envelope = crate::space_management::message_envelope(ctx.tx, record, header)?;
     let at = held.annotation.statement.delivered_at;
@@ -378,7 +382,9 @@ pub(crate) fn due(
     let mut wanted = BTreeSet::new();
     let mut first = Timestamp::from_millis(u64::MAX);
     for (seq, gap) in &mut gaps {
-        if !gap.takes_away { continue; }
+        if !gap.takes_away {
+            continue;
+        }
         // The clock was set back. It would hold the end off by as much.
         if gap.since > ctx.now {
             gap.since = ctx.now;
@@ -500,17 +506,19 @@ pub(crate) fn asked(
         if !state_control::takes_away(&opened.payload) {
             continue;
         }
-        let Some(bytes) = receive::as_sent(header, &body) else { continue };
-        let copy = Repair { seq, body: bytes.to_vec() };
+        let Some(bytes) = receive::as_sent(header, &body) else {
+            continue;
+        };
+        let copy = Repair {
+            seq,
+            body: bytes.to_vec(),
+        };
         let mut compose = control(&record, COPY, rtk_codec::to_vec(&copy)?);
         compose.audience = Audience::Principals([sender].into());
         // The copy outlives the original only where the floor makes it.
         if let Some(left) = left(ctx, &record, &held)? {
-            let envelope = crate::space_management::thread_envelope(
-                ctx.tx,
-                &record,
-                record.main_thread,
-            )?;
+            let envelope =
+                crate::space_management::thread_envelope(ctx.tx, &record, record.main_thread)?;
             let floor = envelope.retention.floor();
             compose.retention = RetentionClass::new(floor, Some(left.max(floor)));
         }
@@ -573,7 +581,9 @@ pub(crate) fn given(
     if !gap.takes_away || gap.overtaken || gap.epoch == 0 || !record.is_operational() {
         return Ok(());
     }
-    let Some(held) = receive::message(ctx.tx, space, seq)? else { return Ok(()) };
+    let Some(held) = receive::message(ctx.tx, space, seq)? else {
+        return Ok(());
+    };
     if lapsed(ctx, &record, &held)? {
         return Err(Outcome::TargetBurned.into());
     }
@@ -602,7 +612,11 @@ pub(crate) fn given(
             return Err(Outcome::PolicyInputStale.into());
         }
         let last = space::load(ctx.tx, space)?.cursor;
-        judge_again(ctx, space, seq.0.saturating_add(1)..last.0.saturating_add(1))?;
+        judge_again(
+            ctx,
+            space,
+            seq.0.saturating_add(1)..last.0.saturating_add(1),
+        )?;
     } else if !receive::take_copy(ctx, copy)? {
         return Err(Outcome::PolicyInputStale.into());
     }
@@ -632,7 +646,9 @@ fn judge_again(ctx: &mut Ctx<'_>, space: SpaceId, positions: std::ops::Range<u64
             continue;
         }
         let Some(plaintext) = receive::message_body(ctx.tx, space, Seq(position))? else {
-            if held.has_content() { return Err(Outcome::PolicyInputStale.into()); }
+            if held.has_content() {
+                return Err(Outcome::PolicyInputStale.into());
+            }
             continue;
         };
         let body = crate::store::stored_body(&plaintext)?;
@@ -642,7 +658,9 @@ fn judge_again(ctx: &mut Ctx<'_>, space: SpaceId, positions: std::ops::Range<u64
             continue;
         }
         let judged = receive::judge_again(ctx, &held.annotation, &held.header, &body)?;
-        if ctx.unjudged.take() { return Err(Outcome::PolicyInputStale.into()); }
+        if ctx.unjudged.take() {
+            return Err(Outcome::PolicyInputStale.into());
+        }
         if held.status == MessageStatus::Own {
             continue;
         }

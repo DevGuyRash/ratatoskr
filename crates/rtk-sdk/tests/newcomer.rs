@@ -1769,8 +1769,13 @@ async fn a_member_kept_from_a_control_blames_nobody() {
             }
         }
         if role {
-            assert_eq!(carol.endpoint.state_confirmation(t.space).await.unwrap(),
-                StateConfirmation::Unchecked { source: carol.principal, since: withheld });
+            assert_eq!(
+                carol.endpoint.state_confirmation(t.space).await.unwrap(),
+                StateConfirmation::Unchecked {
+                    source: carol.principal,
+                    since: withheld
+                }
+            );
         } else {
             assert!(t.is_confirmed(&carol).await);
         }
@@ -3289,9 +3294,19 @@ async fn a_member_without_the_admitters_posture_follows_its_admissions() {
 async fn members_that_each_missed_a_control_settle_it_between_them() {
     let clock = clock_at(-3 * 60 * 60 * 1000);
     let mut t = team_on(Pki::new(clock.clone()), 10_171).await;
-    t.role(RoleMutation::Create, write("safety", 0, &["andon"], &[t.bob.principal]), &[&t.alice, &t.bob]).await;
+    t.role(
+        RoleMutation::Create,
+        write("safety", 0, &["andon"], &[t.bob.principal]),
+        &[&t.alice, &t.bob],
+    )
+    .await;
     t.away().await;
-    t.role(RoleMutation::Create, write("unheard", 0, &["send"], &[t.alice.principal]), &[&t.alice]).await;
+    t.role(
+        RoleMutation::Create,
+        write("unheard", 0, &["send"], &[t.alice.principal]),
+        &[&t.alice],
+    )
+    .await;
     let hers = t.info_cursor(&t.alice).await;
     let spare = t.alice_away(10_176).await;
     deliver_altered(&t, &t.bob, &[hers], withhold).await;
@@ -3304,18 +3319,44 @@ async fn members_that_each_missed_a_control_settle_it_between_them() {
     for member in [&t.alice, &t.bob] {
         assert!(!t.is_confirmed(member).await);
     }
-    let refused = t.alice.endpoint.remove_device(t.space, t.bob.device).await.unwrap_err();
+    let refused = t
+        .alice
+        .endpoint
+        .remove_device(t.space, t.bob.device)
+        .await
+        .unwrap_err();
     assert_eq!(refused.outcome(), Outcome::PolicyInputStale);
     let sure = async || t.is_confirmed(&t.alice).await && t.is_confirmed(&t.bob).await;
     t.works_it_out(&clock, &[&t.alice, &t.bob], sure).await;
     t.agree(&[&t.alice, &t.bob]).await;
-    assert!(t.alice.endpoint.andons(t.space).await.unwrap()[0].1.stop_execution);
-    assert_eq!(t.bob.endpoint.role_record(t.space, "unheard".into()).await.unwrap().version, Generation(1));
+    assert!(
+        t.alice.endpoint.andons(t.space).await.unwrap()[0]
+            .1
+            .stop_execution
+    );
+    assert_eq!(
+        t.bob
+            .endpoint
+            .role_record(t.space, "unheard".into())
+            .await
+            .unwrap()
+            .version,
+        Generation(1)
+    );
     t.close(vec![]).await;
 }
 
 async fn stop(t: &Team, by: &Member, client: &BrokerClient) -> Seq {
-    let id = by.endpoint.andon(t.space, AndonScope::Space, AndonControl::StopExecution, true).await.unwrap();
+    let id = by
+        .endpoint
+        .andon(
+            t.space,
+            AndonScope::Space,
+            AndonControl::StopExecution,
+            true,
+        )
+        .await
+        .unwrap();
     client.wait_accepted(id, WAIT).await.unwrap()
 }
 
@@ -3393,7 +3434,12 @@ async fn what_an_admitter_missed_is_no_lie_of_its() {
         assert_eq!(admitted.unwrap_err().outcome(), Outcome::PolicyInputStale);
         t.ask(&[(&t.bob, t.b.as_ref().unwrap())]).await;
         t.confirmed(&t.bob).await;
-        let role = t.bob.endpoint.role_record(t.space, "unheard".into()).await.unwrap();
+        let role = t
+            .bob
+            .endpoint
+            .role_record(t.space, "unheard".into())
+            .await
+            .unwrap();
         assert_eq!(role.version, Generation(1));
         assert_eq!(t.state(&t.bob).await, SpaceState::Active);
         t.close(vec![d]).await;
@@ -3425,7 +3471,12 @@ async fn two_that_missed_the_same_stop_do_not_confirm_each_other() {
         for member in [&t.bob, &carol] {
             common::confirm_growth(member, space).await;
         }
-        let duty = write("duty", 0, &["andon", "invite", "space:admin"], &[t.bob.principal]);
+        let duty = write(
+            "duty",
+            0,
+            &["andon", "invite", "space:admin"],
+            &[t.bob.principal],
+        );
         t.role(RoleMutation::Create, duty, &[&t.alice, &t.bob, &carol])
             .await;
         let thread = t.bob.endpoint.space_info(space).await.unwrap().main_thread;
@@ -3477,9 +3528,16 @@ async fn two_that_missed_the_same_stop_do_not_confirm_each_other() {
         }
         assert!(carol.endpoint.dispatch(work).await.is_err());
         let scope = AndonScope::Space;
-        let lift = t.bob.endpoint.andon(space, scope, AndonControl::StopExecution, false);
+        let lift = t
+            .bob
+            .endpoint
+            .andon(space, scope, AndonControl::StopExecution, false);
         let lift = lift.await.unwrap();
-        t.b.as_ref().unwrap().wait_accepted(lift, WAIT).await.unwrap();
+        t.b.as_ref()
+            .unwrap()
+            .wait_accepted(lift, WAIT)
+            .await
+            .unwrap();
         t.caught_up(&[&t.alice, &carol]).await;
         for member in [&t.alice, &carol] {
             assert!(!member.endpoint.space_info(space).await.unwrap().agents_held);
@@ -3532,23 +3590,54 @@ async fn missed_stop(seed: u64, alter: fn(&mut Vec<u8>), pause: bool, burn: bool
     for member in all {
         common::confirm_growth(member, space).await;
     }
-    t.role(RoleMutation::Create, write("invitees", 0, &["invite"], &[agent.principal]), &all).await;
-    t.role(RoleMutation::Create, write("safety", 0, &["andon"], &[t.bob.principal]), &all).await;
+    t.role(
+        RoleMutation::Create,
+        write("invitees", 0, &["invite"], &[agent.principal]),
+        &all,
+    )
+    .await;
+    t.role(
+        RoleMutation::Create,
+        write("safety", 0, &["andon"], &[t.bob.principal]),
+        &all,
+    )
+    .await;
     let thread = agent.endpoint.space_info(space).await.unwrap().main_thread;
     let op = "send".to_owned();
-    let capability = t.bob.endpoint.request_capability(space, op.clone(), DurationMs::from_mins(30)).await.unwrap();
-    let (id, _) = t.bob.endpoint.request(rtk_sdk::RequestSpec {
-        space, thread, op, args: Vec::new(), capability,
-        deadline: clock.now().saturating_add(DurationMs::from_hours(1)),
-        parent: None, audience: rtk_proto::Audience::ThreadSubscribers,
-        wake: rtk_types::WakeLevel::None, wake_targets: Default::default(),
-    }).await.unwrap();
+    let capability = t
+        .bob
+        .endpoint
+        .request_capability(space, op.clone(), DurationMs::from_mins(30))
+        .await
+        .unwrap();
+    let (id, _) = t
+        .bob
+        .endpoint
+        .request(rtk_sdk::RequestSpec {
+            space,
+            thread,
+            op,
+            args: Vec::new(),
+            capability,
+            deadline: clock.now().saturating_add(DurationMs::from_hours(1)),
+            parent: None,
+            audience: rtk_proto::Audience::ThreadSubscribers,
+            wake: rtk_types::WakeLevel::None,
+            wake_targets: Default::default(),
+        })
+        .await
+        .unwrap();
     let b = t.b.as_ref().unwrap();
     b.wait_accepted(id, WAIT).await.unwrap();
     let work = t.bob.endpoint.sent_ref(id).await.unwrap();
     t.caught_up(&all).await;
     agent.endpoint.dispatch(work).await.unwrap();
-    let tool = async |member: &Member| member.endpoint.authorize_tool(work, "send".into(), Vec::new()).await;
+    let tool = async |member: &Member| {
+        member
+            .endpoint
+            .authorize_tool(work, "send".into(), Vec::new())
+            .await
+    };
     for member in [&t.alice, &agent] {
         tool(member).await.unwrap();
     }
@@ -3559,11 +3648,21 @@ async fn missed_stop(seed: u64, alter: fn(&mut Vec<u8>), pause: bool, burn: bool
     let target = AndonScope::Principal(agent.principal);
     let second = AndonScope::Principal(other.principal);
     let stop = AndonControl::StopExecution;
-    let id = t.bob.endpoint.andon(space, target, stop, true).await.unwrap();
+    let id = t
+        .bob
+        .endpoint
+        .andon(space, target, stop, true)
+        .await
+        .unwrap();
     let missing = b.wait_accepted(id, WAIT).await.unwrap();
     let original = t.bob.endpoint.sent_ref(id).await.unwrap();
     if pause {
-        let id = t.bob.endpoint.andon(space, second, AndonControl::PauseDispatch, true).await.unwrap();
+        let id = t
+            .bob
+            .endpoint
+            .andon(space, second, AndonControl::PauseDispatch, true)
+            .await
+            .unwrap();
         b.wait_accepted(id, WAIT).await.unwrap();
     }
     if burn {
@@ -3588,9 +3687,15 @@ async fn missed_stop(seed: u64, alter: fn(&mut Vec<u8>), pause: bool, burn: bool
     for member in [&t.alice, &agent] {
         assert!(!t.is_confirmed(member).await);
         assert!(member.endpoint.space_info(space).await.unwrap().agents_held);
-        assert_eq!(tool(member).await.unwrap_err().outcome(), Outcome::PolicyDenied);
+        assert_eq!(
+            tool(member).await.unwrap_err().outcome(),
+            Outcome::PolicyDenied
+        );
     }
-    assert_eq!(agent.endpoint.dispatch(work).await.unwrap_err().outcome(), Outcome::PolicyDenied);
+    assert_eq!(
+        agent.endpoint.dispatch(work).await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
     assert!(agent.endpoint.next_dispatch().await.unwrap().is_none());
     let epoch = agent.endpoint.space_info(space).await.unwrap().epoch;
     t.back().await;
@@ -3612,12 +3717,23 @@ async fn missed_stop(seed: u64, alter: fn(&mut Vec<u8>), pause: bool, burn: bool
         let info = member.endpoint.space_info(space).await.unwrap();
         assert!(!info.agents_held);
         assert_eq!(info.epoch, epoch);
-        assert_eq!(member.endpoint.andons(space).await.unwrap(), t.bob.endpoint.andons(space).await.unwrap());
+        assert_eq!(
+            member.endpoint.andons(space).await.unwrap(),
+            t.bob.endpoint.andons(space).await.unwrap()
+        );
         member.endpoint.body(original).await.unwrap();
     }
     tool(&t.alice).await.unwrap();
-    assert_eq!(tool(&agent).await.unwrap_err().outcome(), Outcome::PolicyDenied);
-    let id = t.bob.endpoint.andon(space, target, stop, false).await.unwrap();
+    assert_eq!(
+        tool(&agent).await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    let id = t
+        .bob
+        .endpoint
+        .andon(space, target, stop, false)
+        .await
+        .unwrap();
     t.b.as_ref().unwrap().wait_accepted(id, WAIT).await.unwrap();
     t.caught_up(&[&agent]).await;
     tool(&agent).await.unwrap();
@@ -3664,7 +3780,16 @@ async fn garbage_and_a_false_word_lift_no_stop() {
         let hire = write("hire", 0, &["invite", "andon"], &[mallory.principal]);
         t.role(RoleMutation::Create, hire, &[&t.alice, &t.bob, &mallory])
             .await;
-        let raised = t.alice.endpoint.andon(t.space, AndonScope::Space, AndonControl::StopExecution, true).await;
+        let raised = t
+            .alice
+            .endpoint
+            .andon(
+                t.space,
+                AndonScope::Space,
+                AndonControl::StopExecution,
+                true,
+            )
+            .await;
         t.a.wait_accepted(raised.unwrap(), WAIT).await.unwrap();
         t.caught_up(&[&t.alice, &t.bob, &mallory]).await;
 
@@ -3711,13 +3836,28 @@ async fn garbage_and_a_false_word_lift_no_stop() {
             assert_eq!(t.state(member).await, SpaceState::Active);
             member.endpoint.request_state_confirmations().await.unwrap();
             assert_eq!(t.state(member).await, SpaceState::Contradicted);
-            assert!(member.endpoint.trouble(t.space).await.unwrap().disputed_with.is_empty());
+            assert!(
+                member
+                    .endpoint
+                    .trouble(t.space)
+                    .await
+                    .unwrap()
+                    .disputed_with
+                    .is_empty()
+            );
         }
         if claims {
             let welcome = returning(&t, &t.bob, (&mallory, &m)).await;
             t.bob.endpoint.accept_welcome(welcome).await.unwrap();
             assert_eq!(t.state(&t.bob).await, SpaceState::Active);
-            assert!(t.bob.endpoint.space_info(t.space).await.unwrap().agents_held);
+            assert!(
+                t.bob
+                    .endpoint
+                    .space_info(t.space)
+                    .await
+                    .unwrap()
+                    .agents_held
+            );
         }
         t.close(vec![m]).await;
     }
@@ -3729,7 +3869,12 @@ async fn garbage_and_a_false_word_lift_no_stop() {
 async fn the_sole_remaining_member_still_lacks_the_stop() {
     let clock = clock_at(0);
     let mut t = team_on(Pki::new(clock.clone()), 10_551).await;
-    t.role(RoleMutation::Create, write("safety", 0, &["andon"], &[t.bob.principal]), &[&t.alice, &t.bob]).await;
+    t.role(
+        RoleMutation::Create,
+        write("safety", 0, &["andon"], &[t.bob.principal]),
+        &[&t.alice, &t.bob],
+    )
+    .await;
     let spare = t.alice_away(10_556).await;
     let garbage = stop(&t, &t.bob, t.b.as_ref().unwrap()).await;
     deliver_altered(&t, &t.alice, &[garbage], damage).await;
@@ -3745,7 +3890,14 @@ async fn the_sole_remaining_member_still_lacks_the_stop() {
     clock.advance(DurationMs::from_days(8));
     let asked = t.alice.endpoint.request_state_confirmations().await;
     assert!(asked.unwrap().is_empty());
-    assert!(t.alice.endpoint.space_info(t.space).await.unwrap().agents_held);
+    assert!(
+        t.alice
+            .endpoint
+            .space_info(t.space)
+            .await
+            .unwrap()
+            .agents_held
+    );
     assert_eq!(t.state(&t.alice).await, SpaceState::Active);
 
     let alice = &t.alice.endpoint;
@@ -3879,7 +4031,17 @@ async fn a_member_that_may_be_behind_judges_what_others_do_as_everybody_does() {
     t.caught_up(&[&t.alice, &t.bob, &carol]).await;
     c.close().await;
 
-    let id = t.alice.endpoint.andon(t.space, AndonScope::Space, AndonControl::StopExecution, false).await.unwrap();
+    let id = t
+        .alice
+        .endpoint
+        .andon(
+            t.space,
+            AndonScope::Space,
+            AndonControl::StopExecution,
+            false,
+        )
+        .await
+        .unwrap();
     let gone = t.a.wait_accepted(id, WAIT).await.unwrap();
     let thread = t.alice.endpoint.space_info(t.space).await.unwrap();
     let thread = thread.main_thread;
@@ -4307,7 +4469,13 @@ impl Team {
         for member in members {
             let info = member.endpoint.space_info(self.space).await.unwrap();
             let reasons = member.endpoint.contradictions(self.space).await.unwrap();
-            held.push((info.state, info.epoch, info.cursor, info.confirmation, reasons));
+            held.push((
+                info.state,
+                info.epoch,
+                info.cursor,
+                info.confirmation,
+                reasons,
+            ));
         }
         panic!("the members did not work it out: {held:?}");
     }

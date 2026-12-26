@@ -568,8 +568,7 @@ pub(crate) fn apply_sequenced(
             }
             crate::missed::QUESTION if !own && !history_only => {
                 let device = header.statement.sender_device;
-                if let Err(error) =
-                    crate::missed::asked(ctx, record.space, (sender, device), bytes)
+                if let Err(error) = crate::missed::asked(ctx, record.space, (sender, device), bytes)
                 {
                     return Ok(Some(void(error)?));
                 }

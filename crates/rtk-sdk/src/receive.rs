@@ -408,7 +408,8 @@ fn judge_item(
     boundary: Boundary,
 ) -> std::result::Result<Judged, Rejection> {
     if crate::state_control::takes_away(&opened.body().payload)
-        && opened.header().statement.op_class != OpClass::Control {
+        && opened.header().statement.op_class != OpClass::Control
+    {
         return Err(Rejection::Step(3, Outcome::HeaderMismatch));
     }
     // A control of the space's own state is judged where it is applied, by the control and the
@@ -2779,7 +2780,7 @@ fn take_opened(
         && ctx
             .tx
             .get::<(Seq, Timestamp)>(REQUEST_WAIT, record.space.as_bytes())?
-            == Some((seq, deadline))
+            == Some((message.seq, deadline))
     {
         return Ok(Processed::Done(deny(
             ctx,
@@ -3047,7 +3048,15 @@ pub(crate) fn take_copy(ctx: &mut Ctx<'_>, copy: HeldCopy) -> Result<bool> {
     let record = space::load(ctx.tx, copy.opened.header().statement.space)?;
     let (sender, plaintext) = (&copy.sender, &copy.plaintext);
     ctx.unjudged.set(false);
-    let taken = take_opened(ctx, &record, copy.opened, sender, Vec::new(), plaintext, None)?;
+    let taken = take_opened(
+        ctx,
+        &record,
+        copy.opened,
+        sender,
+        Vec::new(),
+        plaintext,
+        None,
+    )?;
     let Processed::Done(report) = taken else {
         return Ok(false);
     };
@@ -3084,7 +3093,9 @@ pub(crate) fn burn_copy_only(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<
             .tx
             .get_secret(kind::MESSAGE, &key)?
             .and_then(|plaintext| SealedBody::from_plaintext(&plaintext).ok());
-        if let Some(body) = &body { crate::missed::burned(ctx.tx, space, seq, body)?; }
+        if let Some(body) = &body {
+            crate::missed::burned(ctx.tx, space, seq, body)?;
+        }
         let original = record.clone();
         record.status = MessageStatus::Burned;
         record.mls.clear();

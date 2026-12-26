@@ -58,7 +58,13 @@ struct World {
 impl World {
     async fn new() -> Self {
         let fixture = governance::Fixture::with_members(2).await;
-        fixture.members[1].sequencer().await.unwrap().stop().await.unwrap();
+        fixture.members[1]
+            .sequencer()
+            .await
+            .unwrap()
+            .stop()
+            .await
+            .unwrap();
         Self::disconnected(fixture).await
     }
 
@@ -242,19 +248,36 @@ async fn a_missing_stop_and_then_the_stop_itself_hold_the_same_wake() {
     let stop = rtk_proto::AndonControl::StopExecution;
     let id = sender.andon(space, scope, stop, true).await.unwrap();
     let position = client.wait_accepted(id, governance::WAIT).await.unwrap();
-    let bundles = sender.export_bundle_with_options(space, after, 1 << 20, 100, false).await.unwrap();
+    let bundles = sender
+        .export_bundle_with_options(space, after, 1 << 20, 100, false)
+        .await
+        .unwrap();
     for bytes in bundles {
-        let bundle = rtk_proto::UnverifiedBundle::decode(&bytes).unwrap().verify(&sender.device_key()).unwrap();
+        let bundle = rtk_proto::UnverifiedBundle::decode(&bytes)
+            .unwrap()
+            .verify(&sender.device_key())
+            .unwrap();
         for item in bundle.into_items() {
             if let rtk_proto::BundleItem::Sequenced(mut delivery) = item {
                 if delivery.annotation.statement.seq == position {
                     delivery.mls.clear();
                 }
-                receiver.endpoint().process_delivery(delivery).await.unwrap();
+                receiver
+                    .endpoint()
+                    .process_delivery(delivery)
+                    .await
+                    .unwrap();
             }
         }
     }
-    assert!(receiver.endpoint().space_info(space).await.unwrap().agents_held);
+    assert!(
+        receiver
+            .endpoint()
+            .space_info(space)
+            .await
+            .unwrap()
+            .agents_held
+    );
     let mut w = World::disconnected(fixture).await;
     let wake = w.send("resume this wake", WakeLevel::Urgent).await;
     client.stop().await.unwrap();
@@ -269,8 +292,14 @@ async fn a_missing_stop_and_then_the_stop_itself_hold_the_same_wake() {
     // Reconnect the only holder. The daemon asks for the body itself.
     let provision: rtkd_core::endpoint::RemoteBrokerProvision = rtk_codec::from_slice(
         &std::fs::read(w._sender_state.path().join("remote-broker.rce")).unwrap(),
-    ).unwrap();
-    let connector = rtkd_core::endpoint::remote_connector(&w.address, provision.ca.clone(), provision.addresses.clone()).unwrap();
+    )
+    .unwrap();
+    let connector = rtkd_core::endpoint::remote_connector(
+        &w.address,
+        provision.ca.clone(),
+        provision.addresses.clone(),
+    )
+    .unwrap();
     let sender = w.sender.endpoint();
     let online = rtk_sdk::BrokerClient::start_bootstrap(sender.clone(), connector);
     online.connected(governance::WAIT).await.unwrap();
@@ -278,8 +307,13 @@ async fn a_missing_stop_and_then_the_stop_itself_hold_the_same_wake() {
     until(async || {
         let stops = completed(w.daemon().call::<ops::AndonList>(&request).await);
         stops.andons.iter().any(|a| a.stop_execution)
-    }).await;
-    assert!(completed(w.daemon().call::<ops::SpaceGet>(&request).await).agents_held.is_none());
+    })
+    .await;
+    assert!(
+        completed(w.daemon().call::<ops::SpaceGet>(&request).await)
+            .agents_held
+            .is_none()
+    );
     next_wake_window().await;
     assert!(w.last_run().await.is_none());
     assert!(!w.file("briefing").exists());

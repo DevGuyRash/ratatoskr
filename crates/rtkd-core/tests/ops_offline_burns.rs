@@ -453,7 +453,11 @@ async fn a_role_change_past_the_ceiling_is_missed_openly() {
     assert!(why.contains("never read something"), "{why}");
     member.close().await;
     // The ceiling is proof that a copy may no longer be handed over.
-    let asked = away.endpoint(1).request_state_confirmations().await.unwrap();
+    let asked = away
+        .endpoint(1)
+        .request_state_confirmations()
+        .await
+        .unwrap();
     assert!(asked.is_empty());
     assert!(away.endpoint(1).awaits_return(space).await.unwrap());
     assert_eq!(

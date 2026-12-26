@@ -716,9 +716,7 @@ pub(crate) fn receive_anchor(
     let complete = anchor.missed.is_empty();
     let (device, sender) = (author.device, author.principal);
     // An unread control on either side may explain a difference.
-    if agrees == Some(false)
-        && complete && !missed::any(ctx.tx, space)?
-    {
+    if agrees == Some(false) && complete && !missed::any(ctx.tx, space)? {
         return conflict(ctx, space, sender, anchor.epoch);
     }
     let open = admissions(ctx.tx, space)?;
@@ -988,7 +986,7 @@ impl Endpoint {
             Ok(rtk_codec::to_vec(&Anchor {
                 epoch,
                 digest,
-                    missed: missed::Missed::default(),
+                missed: missed::Missed::default(),
             })?)
         })
         .await

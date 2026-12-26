@@ -599,9 +599,10 @@ impl SpacePolicy {
     /// anybody else can take away is only what its sender gave.
     pub(crate) fn exceeds_a_member(&self, principal: PrincipalId, now: Timestamp) -> bool {
         self.live_issuances(principal, now).next().is_some()
-            || self.rights_at(principal, now).iter().any(|right| {
-                right.as_str() != "report" && !MEMBER_RIGHTS.contains(&right.as_str())
-            })
+            || self
+                .rights_at(principal, now)
+                .iter()
+                .any(|right| right.as_str() != "report" && !MEMBER_RIGHTS.contains(&right.as_str()))
     }
 
     /// When `principal` stops holding `right`, which it holds at `now`, if nothing changes: the

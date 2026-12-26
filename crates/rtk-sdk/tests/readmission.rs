@@ -927,7 +927,14 @@ async fn a_device_that_missed_a_change_for_good_comes_back_by_itself() {
     let bob = member(&world, 7202).await;
     let carol = member(&world, 7203).await;
     let dave = member(&world, 7204).await;
-    for (one, other) in [(&alice, &bob), (&alice, &carol), (&bob, &carol), (&alice, &dave), (&bob, &dave), (&carol, &dave)] {
+    for (one, other) in [
+        (&alice, &bob),
+        (&alice, &carol),
+        (&bob, &carol),
+        (&alice, &dave),
+        (&bob, &dave),
+        (&carol, &dave),
+    ] {
         introduce(one, other).await;
     }
     let a = world.client(&alice).await;
@@ -953,9 +960,16 @@ async fn a_device_that_missed_a_change_for_good_comes_back_by_itself() {
         .endpoint
         .publish_authority(group, carol.principal, rules);
     let changed = a.wait_accepted(changed.await.unwrap(), WAIT).await.unwrap();
-    let bundles = alice.endpoint.export_bundle_with_options(group, before, 1 << 20, 100, false).await.unwrap();
+    let bundles = alice
+        .endpoint
+        .export_bundle_with_options(group, before, 1 << 20, 100, false)
+        .await
+        .unwrap();
     for bytes in bundles {
-        let bundle = rtk_proto::UnverifiedBundle::decode(&bytes).unwrap().verify(&alice.endpoint.device_key()).unwrap();
+        let bundle = rtk_proto::UnverifiedBundle::decode(&bytes)
+            .unwrap()
+            .verify(&alice.endpoint.device_key())
+            .unwrap();
         for item in bundle.into_items() {
             if let rtk_proto::BundleItem::Sequenced(mut delivery) = item {
                 if delivery.annotation.statement.seq == changed {
@@ -975,7 +989,8 @@ async fn a_device_that_missed_a_change_for_good_comes_back_by_itself() {
     let b = resumed(&world, &bob).await;
     eventually(&bob.endpoint, || async {
         bob.endpoint.space_info(group).await.unwrap().epoch >= epoch
-    }).await;
+    })
+    .await;
     tokio::time::timeout(WAIT * 3, async {
         while state(&bob, group).await != SpaceState::Contradicted {
             bob.endpoint.request_state_confirmations().await.unwrap();
