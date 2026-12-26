@@ -418,7 +418,7 @@ pub async fn pg_with_tls(ca: &TestCa) -> Option<PgEnv> {
         .append(true)
         .open(dir.join("postgresql.conf"))
         .unwrap()
-        .write_all(b"\nssl=on\nssl_min_protocol_version='TLSv1.3'\nmax_connections=400\n")
+        .write_all(b"\nssl=on\nssl_min_protocol_version='TLSv1.3'\nmax_connections=400\nmax_wal_senders=0\n")
         .unwrap();
     cluster.restart("primary").await;
     let primary = cluster.create_database().await;

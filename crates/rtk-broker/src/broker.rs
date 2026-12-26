@@ -318,6 +318,7 @@ where
 
     /// Repair and check the journals, then serve.
     pub async fn start(mut self) -> BrokerResult<Broker<P, J>> {
+        self.primary.require_e1().await?;
         if let Some(configuration) = &self.witnessing {
             match std::fs::read(&configuration.retained_heads) {
                 Ok(bytes) => {

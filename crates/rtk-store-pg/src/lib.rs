@@ -37,8 +37,16 @@ impl TransactionClient {
         result
     }
 
-    async fn commit(mut self) -> StoreResult<()> {
-        self.simple_query("SELECT 1").await.map_err(pg_error)?;
+    async fn commit(self) -> StoreResult<()> {
+        self.commit_sequenced(false).await
+    }
+
+    async fn commit_sequenced(mut self, require_quorum: bool) -> StoreResult<()> {
+        if require_quorum {
+            check_quorum(&self).await?;
+        } else {
+            self.simple_query("SELECT 1").await.map_err(pg_error)?;
+        }
         self.batch_execute("COMMIT").await.map_err(|error| {
             // Constraint/serialization failures explicitly abort. A lost connection,
             // server shutdown or canceled synchronous-commit wait cannot prove rollback.
@@ -53,6 +61,11 @@ impl TransactionClient {
                 StoreError::CommitUnknown
             }
         })?;
+        // Removing the quorum can release a COMMIT already waiting on replication.
+        // Once sent, its local effects may exist even if we cannot acknowledge them.
+        if require_quorum {
+            check_quorum(&self).await.map_err(|_| StoreError::CommitUnknown)?;
+        }
         self.0.take(); // Only a successfully committed session returns to the pool.
         Ok(())
     }
@@ -125,6 +138,7 @@ impl Topology {
 pub struct PostgresPrimaryStore {
     pool: Pool,
     durability: Durability,
+    broker: bool,
     cluster_id: String,
 }
 
@@ -146,6 +160,7 @@ impl PostgresPrimaryStore {
         let store = Self {
             pool,
             durability: topology.durability(),
+            broker: false,
             cluster_id,
         };
         drop(client);
@@ -160,11 +175,7 @@ impl PostgresPrimaryStore {
 
     /// E1 is available only for a synchronous quorum deployment.
     pub async fn ensure_e1_available(&self) -> StoreResult<()> {
-        if self.inspect_topology().await?.durability() == Durability::SynchronousQuorum {
-            Ok(())
-        } else {
-            Err(StoreError::E1Unavailable)
-        }
+        check_quorum(&self.client().await?).await
     }
 
     /// Observes the current connection's actual settings, including changes after startup.
@@ -284,7 +295,31 @@ impl PostgresPrimaryStore {
     }
 }
 
+// A disconnected standby looks exactly like no standby. Streaming replication
+// must be disabled until restart. Check again on every writer connection.
+async fn standalone(client: &deadpool_postgres::Client) -> StoreResult<bool> {
+    Ok(client.query_one(
+        "SELECT current_setting('max_wal_senders') = '0' AND NOT pg_is_in_recovery()", &[]
+    ).await.map_err(pg_error)?.get(0))
+}
+
+async fn check_quorum(client: &deadpool_postgres::Client) -> StoreResult<()> {
+    if topology(client).await?.durability() != Durability::SynchronousQuorum {
+        return Err(StoreError::E1Unavailable);
+    }
+    Ok(())
+}
+
 impl PrimaryStore for PostgresPrimaryStore {
+    async fn require_e1(&mut self) -> StoreResult<()> {
+        let local = standalone(&self.client().await?).await?;
+        if !local {
+            self.ensure_e1_available().await?;
+        }
+        self.broker = true;
+        Ok(())
+    }
+
     type Txn = PgSequencedTxn;
     async fn claims_since(
         &self,
@@ -376,7 +411,12 @@ impl PrimaryStore for PostgresPrimaryStore {
             return Err(StoreError::Fenced);
         }
         check_restore(&client, false).await?;
+        let require_quorum = self.broker && !standalone(&client).await?;
+        if require_quorum {
+            check_quorum(&client).await?;
+        }
         Ok(PgSequencedTxn {
+            require_quorum,
             client: Some(client),
             space,
             lease,
@@ -387,6 +427,7 @@ impl PrimaryStore for PostgresPrimaryStore {
 
 /// A live transaction; reads and writes occur after the fence lock and before COMMIT.
 pub struct PgSequencedTxn {
+    require_quorum: bool,
     client: Option<TransactionClient>,
     space: SpaceId,
     lease: SequencerLease,
@@ -679,7 +720,7 @@ impl SequencedTxn for PgSequencedTxn {
         if generation != self.lease.generation || holder != *self.lease.holder.as_bytes() {
             return Err(StoreError::Fenced);
         }
-        client.commit().await?;
+        client.commit_sequenced(self.require_quorum).await?;
         rtk_env::failpoint!("sequenced.after_commit").map_err(|_| StoreError::CommitUnknown)?;
         Ok(self.items)
     }

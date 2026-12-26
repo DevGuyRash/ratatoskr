@@ -524,3 +524,60 @@ async fn w7_postgres_cluster() {
             .all(|time| time < Duration::from_millis(100))
     );
 }
+
+/// §19. One live session must lose both write paths on a reload, even though
+/// the primary is still writable and the broker still owns the same lease.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e1_requires_a_live_quorum_configuration() {
+    use rtk_broker::budget::{BudgetSlice, Settlement};
+    use rtk_broker::wire::{AuthorityAck, BudgetSettle, BudgetSettled, PolicyChange};
+    let env = environment().await;
+    let pg = env.pg.as_ref().unwrap();
+    let (server, address) = node(&env, "quorum", false).await;
+    let id = env.org.identity();
+    let mut client = Client::connect(address, &env.ca, &id).await;
+    let space = create_space(&mut client).await;
+    let mut policy = rtk_broker::SpacePolicy::new_private(id.principal);
+    policy.generation = Generation(2);
+    policy.budgets.insert("compute".into(), BudgetSlice { ceiling: 10, concurrency: 2 });
+    open_or_refusal::<AuthorityAck>(&client.call(&PolicyChange { space, policy }).await).unwrap();
+    let spec = Spec { policy_generation: Generation(2), ..Spec::text() };
+    let header = altered_header(&id, space, &spec, b"reserve", |h| {
+        h.budget_claim = Some(rtk_proto::BudgetClaim { ledger: "compute".into(), amount: 6 });
+    });
+    let first = message_with(header, space, 0, b"reserve");
+    open_or_refusal::<SendAccepted>(&client.call(&first).await).unwrap();
+    let settle = BudgetSettle {
+        space, ledger: "compute".into(), request: first.header.statement.request_id,
+        settlement: Settlement::Usage { actual: 2 },
+        idempotency_key: rtk_proto::IdempotencyKey(random16()),
+    };
+    let next = message(&id, space, 0, &Spec { policy_generation: Generation(2), ..Spec::text() }, b"next");
+    let admin = pg.cluster.connect("postgres").await;
+    let change = async |sync: bool| {
+        admin.batch_execute(if sync { "ALTER SYSTEM RESET synchronous_standby_names" }
+            else { "ALTER SYSTEM SET synchronous_standby_names = ''" }).await.unwrap();
+        admin.batch_execute("SELECT pg_reload_conf()").await.unwrap();
+        tokio::time::timeout(WAIT, async {
+            while admin.query_one("SELECT current_setting('synchronous_standby_names') <> ''", &[]).await.unwrap().get::<_,bool>(0) != sync {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }).await.unwrap();
+    };
+    change(false).await;
+    assert_eq!(refused(&client.call(&next).await), Outcome::CapabilityAbsent);
+    assert_eq!(refused(&client.call(&settle).await), Outcome::CapabilityAbsent);
+    assert!(String::from_utf8_lossy(&server.stderr()).contains("acknowledged writes may be lost on failover"));
+    let config = write_config(&env, &env.path("async"), "");
+    let mut command = rtk_testkit::crash_command(support::binary("rtk-broker","rtk-broker").await);
+    command.arg(config).env_clear();
+    let mut refused_start = Server::spawn(command, &env.path("captures"), "async");
+    assert!(!tokio::time::timeout(WAIT, refused_start.wait()).await.unwrap().success());
+    assert!(String::from_utf8_lossy(&refused_start.stderr()).contains("acknowledged writes may be lost on failover"));
+    change(true).await;
+    let result = open_or_refusal::<BudgetSettled>(&client.call(&settle).await).unwrap();
+    assert!(!result.deduplicated);
+    assert_eq!((result.reserved, result.settled), (0, 2));
+    open_or_refusal::<SendAccepted>(&client.call(&next).await).unwrap();
+    client.close().await;
+}

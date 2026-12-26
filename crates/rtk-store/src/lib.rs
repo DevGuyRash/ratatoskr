@@ -259,6 +259,12 @@ pub trait JournalStore: Send + Sync {
 /// The single write path for state sequenced in a space. All state that affects sequencing goes
 /// through these methods; direct table writes are private to each backend.
 pub trait PrimaryStore: Send + Sync {
+    /// Require E1 for broker sequencing, at startup and through commit. Single-writer
+    /// local stores have no replication mode to negotiate.
+    fn require_e1(&mut self) -> impl Future<Output = StoreResult<()>> + Send {
+        async { Ok(()) }
+    }
+
     /// Reads recorded claim candidates for restore reporting; never inferred from surviving journal entries.
     fn claims_since(
         &self,
