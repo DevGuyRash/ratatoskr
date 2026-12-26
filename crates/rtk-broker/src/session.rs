@@ -1396,7 +1396,7 @@ pub(crate) struct Outbox {
     ready: VecDeque<Ready>,
 }
 
-fn wake_joins(selection: &CapabilitySelection) -> bool {
+pub(crate) fn wake_joins(selection: &CapabilitySelection) -> bool {
     selection
         .ids
         .iter()
