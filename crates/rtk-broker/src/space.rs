@@ -292,6 +292,7 @@ pub(crate) struct Subscribed {
 #[derive(Clone)]
 pub(crate) struct SpaceHandle {
     tx: mpsc::Sender<Command>,
+    lease_lost: Arc<tokio::sync::Notify>,
     /// At most one evaluation through acceptance per covered space.
     pub(crate) evaluation: Arc<tokio::sync::Mutex<()>>,
 }
@@ -307,7 +308,12 @@ impl SpaceHandle {
         })
     }
 
-    /// Hand a command that must not be dropped (unsubscriptions, lease loss), waiting for room.
+    /// One retained permit suffices. The actor checks current ownership when it wakes.
+    pub(crate) fn signal_lease_loss(&self) {
+        self.lease_lost.notify_one();
+    }
+
+    /// Hand a command that must not be dropped, waiting for room.
     pub(crate) async fn submit_wait(&self, command: Command) {
         let _ = self.tx.send(command).await;
     }
@@ -447,8 +453,10 @@ where
         return handle.clone();
     }
     let (tx, rx) = mpsc::channel(shared.limits.space_mailbox);
+    let lease_lost = Arc::new(tokio::sync::Notify::new());
     let handle = SpaceHandle {
         tx,
+        lease_lost: lease_lost.clone(),
         evaluation: Default::default(),
     };
     spaces.insert(space, handle.clone());
@@ -456,7 +464,7 @@ where
     shared.tracker.spawn(async move {
         let cancel = shared_task.cancel.clone();
         tokio::select! {
-            () = run(shared_task.clone(), space, rx) => {}
+            () = run(shared_task.clone(), space, rx, lease_lost) => {}
             () = cancel.cancelled() => {}
         }
         let mut spaces = shared_task.spaces.lock().unwrap_or_else(|e| e.into_inner());
@@ -473,8 +481,12 @@ const IDLE: std::time::Duration = std::time::Duration::from_secs(300);
 /// alive (§13.9).
 const PHANTOM_IDLE: std::time::Duration = std::time::Duration::from_secs(1);
 
-async fn run<P, J>(shared: Arc<Shared<P, J>>, space: SpaceId, mut rx: mpsc::Receiver<Command>)
-where
+async fn run<P, J>(
+    shared: Arc<Shared<P, J>>,
+    space: SpaceId,
+    mut rx: mpsc::Receiver<Command>,
+    lease_lost: Arc<tokio::sync::Notify>,
+) where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
@@ -515,6 +527,7 @@ where
         let command = match pending.take() {
             Some(command) => Some(command),
             None => tokio::select! {
+                () = lease_lost.notified() => Some(Command::LeaseLost),
                 command = rx.recv() => command,
                 _ = retention.tick(), if actor.exists() => Some(Command::RetentionTick),
                 () = tokio::time::sleep_until(last_request + idle), if actor.idle() => None,

@@ -28,7 +28,6 @@ use crate::push::{PushDispatcher, Registrations};
 use crate::router::{FrameService, Router};
 use crate::server::{Server, serve};
 use crate::session::Sessions;
-use crate::space::Command;
 use crate::wire::{TrustAnchor, decode};
 
 /// Everything a broker is built from.
@@ -613,10 +612,7 @@ where
                                 .get(&space)
                                 .cloned();
                             if let Some(handle) = active {
-                                tokio::select! {
-                                    _ = handle.submit_wait(Command::LeaseLost) => {}
-                                    () = renewer.cancel.cancelled() => return,
-                                }
+                                handle.signal_lease_loss();
                             }
                         }
                     }
