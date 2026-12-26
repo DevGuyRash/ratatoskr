@@ -9,6 +9,7 @@ use tokio::sync::oneshot;
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 on_both! {
+    unavailable_standing_forces_cursor_recovery_on_poll => unavailable_standing;
     disconnect_before_subscription_reply_releases_the_actor => cancel_subscribe;
     removal_and_rejoin_do_not_double_count_a_session => rejoin;
     a_notice_does_not_release_an_accepted_messages_slot => notice_backlog;
@@ -159,4 +160,62 @@ async fn rejoin(env: Env) {
     reader.close().await;
     owner.close().await;
     retires(broker).await;
+}
+
+async fn unavailable_standing(env: Env) {
+    let _guard = SERIAL.lock().await;
+    let mut options = Start::default();
+    options.limits.subscription_buffer = 1;
+    let broker = env.start(options).await;
+    let mut sender = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let id = env.org.identity();
+    let mut reader = Https::new(broker.addr, &env.ca);
+    reader.establish(&id).await.unwrap();
+    let space = create_space(&mut sender).await;
+    let added = add_members(&mut sender, space, 0, &[&id]).await;
+    let request = rtk_proto::SessionResume {
+        cursors: vec![rtk_proto::Cursor {
+            space,
+            after: rtk_types::Seq(added),
+        }],
+    };
+    let replies = reader
+        .frames(vec![rtk_proto::Frame::wrap(1, &request).unwrap()])
+        .await;
+    open_or_refusal::<rtk_broker::wire::Accepted>(&replies[0]).unwrap();
+    let (idle, release) = hold("broker.subscriber_idle");
+    let (frames, ()) = tokio::join!(reader.poll(500), async {
+        entered(idle).await;
+        release.send(()).unwrap();
+    });
+    assert!(frames.is_empty());
+    failpoints::set("broker.delivery_standing", Action::Error);
+    for i in 1..=10 {
+        send_text(&mut sender, space, 1, &[i]).await;
+        assert!(reader.poll(40).await.is_empty());
+    }
+    // Recovery must read the log. A growing ready queue would deliver all
+    // ten frames without ever needing this page.
+    let (page, release) = hold("broker.before_catch_up_page");
+    failpoints::remove("broker.delivery_standing");
+    let collect = async {
+        let mut got = Vec::new();
+        while got.len() < 10 {
+            let frames = reader.poll(500).await;
+            got.extend(frames.iter().filter_map(Item::from_frame));
+        }
+        got
+    };
+    let (got, ()) = tokio::time::timeout(WAIT, async {
+        tokio::join!(collect, async {
+            entered(page).await;
+            release.send(()).unwrap();
+        })
+    })
+    .await
+    .unwrap();
+    let expected: Vec<_> = (added + 1..=added + 10).collect();
+    assert_seqs(&got, &broker.key, &expected);
+    sender.close().await;
+    broker.stop().await;
 }

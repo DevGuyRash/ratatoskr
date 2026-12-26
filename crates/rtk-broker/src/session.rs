@@ -1190,7 +1190,12 @@ impl Session {
         J: JournalStore + Clone + 'static,
     {
         let recovery = shared.journals.mode() == crate::journal::ServingMode::FailClosed;
-        if let Err(error) = self.current(shared, recovery).await {
+        let standing = if rtk_env::failpoint!("broker.delivery_standing").is_err() {
+            Err(BrokerError::refused(Outcome::JournalUnavailable))
+        } else {
+            self.current(shared, recovery).await
+        };
+        if let Err(error) = standing {
             if matches!(
                 error.outcome(),
                 Outcome::JournalUnavailable | Outcome::Overloaded
@@ -1213,18 +1218,25 @@ impl Session {
     /// limit or unavailable standing left buffered.
     pub(crate) async fn delivery_pending(&self) -> bool {
         let outbox = self.outbox.lock().await;
-        let pending = !outbox.ready.is_empty() || outbox.catching_up();
-        if !pending && !outbox.spaces.is_empty() {
-            drop(outbox);
-            rtk_env::failpoints::rendezvous("broker.subscriber_idle").await;
-        }
-        pending
+        outbox.pending()
     }
 
     /// Wait for the next live item (cancellation-safe: nothing is taken from the channel unless
     /// it is returned).
     pub(crate) async fn next_live(&self) -> Option<Live> {
-        self.live.lock().await.recv().await
+        let mut live = self.live.lock().await;
+        // Another poll could have made work ready while we waited for the
+        // receiver. Recheck before freeing another bounded channel slot.
+        let outbox = self.outbox.lock().await;
+        if outbox.pending() {
+            return Some(Live::CatchUp);
+        }
+        let follows = !outbox.spaces.is_empty();
+        drop(outbox);
+        if follows {
+            rtk_env::failpoints::rendezvous("broker.subscriber_idle").await;
+        }
+        live.recv().await
     }
 
     /// Take in a live item [`Session::next_live`] returned.
@@ -1461,9 +1473,9 @@ impl Outbox {
         Ok(())
     }
 
-    /// Whether any subscription still has catch-up work.
-    fn catching_up(&self) -> bool {
-        self.spaces.values().any(Sub::pending)
+    /// Buffered work must stay within the outbox budget even during standing failures.
+    fn pending(&self) -> bool {
+        !self.ready.is_empty() || self.spaces.values().any(Sub::pending)
     }
 
     /// Take in one live item or frame.
@@ -1676,6 +1688,7 @@ impl Outbox {
         J: JournalStore + Clone + 'static,
     {
         let page = shared.limits.catch_up_page;
+        rtk_env::failpoints::rendezvous("broker.before_catch_up_page").await;
         let items = shared
             .journals
             .primary
