@@ -472,42 +472,45 @@ async fn export(
     }
     let endpoint = context.endpoint()?;
     let after = input.after.unwrap_or(rtk_types::Seq(0));
+    let export_error = |error: rtk_sdk::SdkError| {
+        if input.qr && error.outcome() == Outcome::BundleStale {
+            Error::Explained {
+                outcome: Outcome::BundleStale,
+                reason: BundleExportRequest::RESTART_QR.into(),
+            }
+        } else {
+            domain(error)
+        }
+    };
+    let mut receipts = Vec::new();
     let (files, next_cursor) = if input.qr {
-        let page = endpoint
+        let (parts, next, receipt) = endpoint
             .endpoint()
-            .export_qr_page(input.spaces, after, input.include_outbox, input.cursor)
+            .stage_qr_page(input.spaces, after, input.include_outbox, input.cursor)
             .await
-            .map_err(|error| {
-                if error.outcome() == Outcome::BundleStale {
-                    Error::Explained {
-                        outcome: Outcome::BundleStale,
-                        reason: BundleExportRequest::RESTART_QR.into(),
-                    }
-                } else {
-                    domain(error)
-                }
-            })?;
-        check_export_quota(context, &page.0).await?;
-        page
+            .map_err(export_error)?;
+        check_export_quota(context, &parts).await?;
+        receipts.push(receipt);
+        (parts, next)
     } else {
         if input.cursor.is_some() {
             return Err(Error::malformed("cursor without QR export"));
         }
         let mut files = Vec::new();
         for space in input.spaces {
-            files.extend(
-                endpoint
-                    .endpoint()
-                    .export_bundle_with_options(
-                        space,
-                        after,
-                        rtk_proto::MAX_BUNDLE_LEN,
-                        rtk_proto::MAX_BUNDLE_ITEMS,
-                        input.include_outbox,
-                    )
-                    .await
-                    .map_err(domain)?,
-            );
+            let (bundles, receipt) = endpoint
+                .endpoint()
+                .stage_bundle_files(
+                    space,
+                    after,
+                    rtk_proto::MAX_BUNDLE_LEN,
+                    rtk_proto::MAX_BUNDLE_ITEMS,
+                    input.include_outbox,
+                )
+                .await
+                .map_err(domain)?;
+            receipts.push(receipt);
+            files.extend(bundles);
             check_export_quota(context, &files).await?;
         }
         (files, None)
@@ -524,7 +527,15 @@ async fn export(
                 complete: true,
             });
         }
-        crate::api::completed(operation, &page)
+        let response = crate::api::completed(operation, &page)?;
+        // The handles are still private. A failed handoff rolls back the
+        // entire page, including a send withdrawn while the files were written.
+        endpoint
+            .endpoint()
+            .publish_bundles(receipts)
+            .await
+            .map_err(export_error)?;
+        Ok(response)
     }
     .await;
     if result.is_err() {

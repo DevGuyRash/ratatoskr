@@ -1,6 +1,6 @@
 //! Bounded SDK QR transport for signed bundles (§5.1, C1). Rendering/scanning pixels belongs
 //! to the frontend; this receiver owns one reassembly and applies only a complete signed file.
-use crate::{BundleImport, Endpoint, Result};
+use crate::{BundleHandoff, BundleImport, Endpoint, Result};
 use rtk_proto::{QrPart, QrReassembly};
 use rtk_types::{Outcome, Param, Seq, SpaceId, Timestamp};
 
@@ -72,11 +72,12 @@ impl Endpoint {
         after: Seq,
         include_outbox: bool,
     ) -> Result<Vec<Vec<Vec<u8>>>> {
-        let files = self.qr_files(space, after, include_outbox).await?;
+        let (files, receipt) = self.qr_files(space, after, include_outbox).await?;
         let mut sequences = Vec::new();
         for bytes in files {
             sequences.push(self.encode_sequence(&bytes).await?);
         }
+        self.publish_bundles(vec![receipt]).await?;
         Ok(sequences)
     }
 
@@ -89,10 +90,25 @@ impl Endpoint {
         include_outbox: bool,
         cursor: Option<String>,
     ) -> Result<(Vec<Vec<u8>>, Option<String>)> {
-        let (bytes, next) = self
+        let (parts, next, receipt) = self
+            .stage_qr_page(spaces, after, include_outbox, cursor)
+            .await?;
+        self.publish_bundles(vec![receipt]).await?;
+        Ok((parts, next))
+    }
+
+    /// As [`Self::stage_bundle_files`] for a single QR sequence.
+    pub async fn stage_qr_page(
+        &self,
+        spaces: Vec<SpaceId>,
+        after: Seq,
+        include_outbox: bool,
+        cursor: Option<String>,
+    ) -> Result<(Vec<Vec<u8>>, Option<String>, BundleHandoff)> {
+        let (bytes, next, receipt) = self
             .run(move |ctx| crate::bundle::qr_page(ctx, &spaces, after, include_outbox, cursor))
             .await?;
-        Ok((self.encode_sequence(&bytes).await?, next))
+        Ok((self.encode_sequence(&bytes).await?, next, receipt))
     }
 
     async fn qr_files(
@@ -100,9 +116,9 @@ impl Endpoint {
         space: SpaceId,
         after: Seq,
         include_outbox: bool,
-    ) -> Result<Vec<Vec<u8>>> {
+    ) -> Result<(Vec<Vec<u8>>, BundleHandoff)> {
         let settings = self.operational_defaults().await?;
-        self.export_bundle_with_options(
+        self.stage_bundle_files(
             space,
             after,
             file_limit(settings.bundle_max_qr_parts),

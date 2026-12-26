@@ -549,3 +549,70 @@ async fn qr_export_reuses_transfer_slots_across_a_long_conversation() {
     drop(a);
     fixture.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_outbox_sends_in_a_published_page_are_beyond_recall() {
+    let fixture = governance::Fixture::with_members(2).await;
+    let space = fixture.space;
+    let bob = &fixture.members[1];
+    bob.sequencer().await.unwrap().stop().await.unwrap();
+    let api = api::Api::start(fixture.dirs[1].path(), bob.clone()).await;
+    let sender = bob.endpoint();
+    let info = sender.space_info(space).await.unwrap();
+    let mut settings = sender.operational_defaults().await.unwrap();
+    settings.bundle_max_items = 1;
+    sender
+        .configure_operational_defaults(settings)
+        .await
+        .unwrap();
+    let send = |text: &str| sender.send_text(space, info.main_thread, text.to_owned());
+    let first = send("first page").await.unwrap();
+    let second = send("later page").await.unwrap();
+    let mut request = BundleExportRequest {
+        spaces: vec![space],
+        after: Some(info.cursor),
+        include_outbox: true,
+        qr: true,
+        cursor: None,
+    };
+    let page = api::completed(api.call::<ops::BundleExport>(&request).await);
+    assert!(page.next_cursor.is_some());
+    assert!(!sender.withdraw_text(first).await.unwrap());
+    assert!(sender.withdraw_text(second).await.unwrap());
+
+    // Leave the first page staged and use every remaining transfer slot.
+    for index in page.items.len()..256 {
+        api::completed(
+            api.call::<ops::BlobWrite>(&BlobWriteRequest {
+                upload: TransferId((index as u128).to_be_bytes()),
+                offset: 0,
+                data: Vec::new(),
+                complete: true,
+            })
+            .await,
+        );
+    }
+    // Put the new send in the refused page alongside the first, which
+    // remains in the offline outbox until the broker acknowledges it.
+    let mut settings = sender.operational_defaults().await.unwrap();
+    settings.bundle_max_items = 2;
+    sender
+        .configure_operational_defaults(settings)
+        .await
+        .unwrap();
+    for qr in [true, false] {
+        request.qr = qr;
+        let refused = send("no room").await.unwrap();
+        assert!(matches!(
+            api.call::<ops::BundleExport>(&request).await.reply,
+            Reply::Reported {
+                outcome: Outcome::Overloaded,
+                ..
+            }
+        ));
+        assert!(sender.withdraw_text(refused).await.unwrap());
+    }
+    assert!(!sender.withdraw_text(first).await.unwrap());
+    api.close().await;
+    fixture.close().await;
+}

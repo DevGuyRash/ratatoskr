@@ -298,7 +298,7 @@ pub use backup::{
     SpaceContents,
 };
 pub use budget::BudgetReservation;
-pub use bundle::{BundleImport, ImportedItem};
+pub use bundle::{BundleHandoff, BundleImport, ImportedItem};
 pub use capability::IssuerKey;
 pub use ceremony::{
     AddedDevice, AdmissionApproval, AirlockDecision, CeremonyLabel, ContradictionDecision,

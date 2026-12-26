@@ -257,11 +257,9 @@ fn export_items(
         if !matches!(entry.state, EntryState::Prepared { .. }) {
             continue;
         }
-        let id = entry.id;
         let Some(message) = outbox::for_release(ctx, entry)? else {
             break;
         };
-        crate::transmission::exported(ctx.tx, id)?;
         items.push(BundleItem::SignedOutbound(rtk_proto::Signed::sign(
             message,
             ctx.inner.keys().signing(),
@@ -293,6 +291,53 @@ fn split(
     Ok(groups)
 }
 
+/// Outbound sends in the files selected for private staging. The driver must
+/// publish all receipts together before giving out any transfer handles.
+#[derive(Default)]
+#[must_use]
+pub struct BundleHandoff(Vec<(outbox::OutboxId, [u8; 32])>);
+
+impl BundleHandoff {
+    fn digest(send: &rtk_proto::SendMessage) -> Result<[u8; 32]> {
+        Ok(rtk_proto::tagged_digest("rtk-sdk.bundle.send", send)?)
+    }
+
+    fn record(&mut self, items: &[BundleItem]) -> Result<()> {
+        for item in items {
+            if let BundleItem::SignedOutbound(send) = item {
+                let id = outbox::OutboxId(send.statement.header.statement.idempotency_key.0);
+                self.0.push((id, Self::digest(&send.statement)?));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Endpoint {
+    /// Commit the handoff after private staging and before exposing the bytes.
+    /// A withdrawal or relink during staging invalidates the entire response.
+    pub async fn publish_bundles(&self, receipts: Vec<BundleHandoff>) -> Result<()> {
+        if receipts.iter().all(|receipt| receipt.0.is_empty()) {
+            return Ok(());
+        }
+        self.run(move |ctx| {
+            for (id, expected) in receipts.into_iter().flat_map(|receipt| receipt.0) {
+                let entry = outbox::load(ctx.tx, id)?.ok_or(Outcome::BundleStale)?;
+                if !matches!(entry.state, EntryState::Prepared { .. }) {
+                    return Err(Outcome::BundleStale.into());
+                }
+                let send = outbox::for_release(ctx, entry)?.ok_or(Outcome::BundleStale)?;
+                if BundleHandoff::digest(&send)? != expected {
+                    return Err(Outcome::BundleStale.into());
+                }
+                crate::transmission::exported(ctx.tx, id)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+}
+
 fn export(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
@@ -300,16 +345,21 @@ fn export(
     max_len: usize,
     max_items: usize,
     include_outbox: bool,
-) -> Result<Vec<Vec<u8>>> {
+) -> Result<(Vec<Vec<u8>>, BundleHandoff)> {
     let stamp = stamp(ctx, space)?;
     let items = export_items(ctx, space, after, Seq(u64::MAX), include_outbox)?;
     let groups = split(ctx, items, max_len, max_items)?;
     let count = u32::try_from(groups.len()).map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
-    groups
+    let mut receipt = BundleHandoff::default();
+    let files = groups
         .into_iter()
         .zip(1..=count)
-        .map(|(items, number)| seal(ctx, space, stamp, number, count, items))
-        .collect()
+        .map(|(items, number)| {
+            receipt.record(&items)?;
+            seal(ctx, space, stamp, number, count, items)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((files, receipt))
 }
 
 fn seal(
@@ -372,7 +422,7 @@ pub(crate) fn qr_page(
     after: Seq,
     include_outbox: bool,
     cursor: Option<String>,
-) -> Result<(Vec<u8>, Option<String>)> {
+) -> Result<(Vec<u8>, Option<String>, BundleHandoff)> {
     let limit = crate::qr::file_limit(ctx.operational()?.bundle_max_qr_parts);
     let stale = || SdkError::Outcome(Outcome::BundleStale);
     let request = rtk_proto::tagged_digest(
@@ -394,6 +444,7 @@ pub(crate) fn qr_page(
         Vec::new()
     };
     let mut page = None;
+    let mut receipt = BundleHandoff::default();
     // On the first request fix every space's end in this same transaction.
     // On continuation only the first unfinished space needs to be read.
     let start = if resuming {
@@ -450,13 +501,15 @@ pub(crate) fn qr_page(
             let count = number
                 .checked_add(u32::try_from(groups.len() - 1).map_err(|_| stale())?)
                 .ok_or_else(stale)?;
+            let selected = groups.remove(0);
+            receipt.record(&selected)?;
             page = Some(seal(
                 ctx,
                 space,
                 stamp(ctx, space)?,
                 number,
                 count,
-                groups.remove(0),
+                selected,
             )?);
             if !groups.is_empty() {
                 next_number = number.checked_add(1).ok_or_else(stale)?;
@@ -485,7 +538,7 @@ pub(crate) fn qr_page(
     } else {
         Some(data_encoding::BASE64URL_NOPAD.encode(&rtk_codec::to_vec(&(request, windows))?))
     };
-    Ok((page.ok_or_else(stale)?, cursor))
+    Ok((page.ok_or_else(stale)?, cursor, receipt))
 }
 
 /// Verify the bundle and decide its freshness against this endpoint's marks.
@@ -666,6 +719,23 @@ impl Endpoint {
         max_items: usize,
         include_outbox: bool,
     ) -> Result<Vec<Vec<u8>>> {
+        let (files, receipt) = self
+            .stage_bundle_files(space, after, max_len, max_items, include_outbox)
+            .await?;
+        self.publish_bundles(vec![receipt]).await?;
+        Ok(files)
+    }
+
+    /// For private transfer staging only. Keep the files private until
+    /// [`Self::publish_bundles`] succeeds, and discard them on failure.
+    pub async fn stage_bundle_files(
+        &self,
+        space: SpaceId,
+        after: Seq,
+        max_len: usize,
+        max_items: usize,
+        include_outbox: bool,
+    ) -> Result<(Vec<Vec<u8>>, BundleHandoff)> {
         self.run(move |ctx| export(ctx, space, after, max_len, max_items, include_outbox))
             .await
     }
