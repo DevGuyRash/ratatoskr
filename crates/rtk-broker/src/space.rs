@@ -2878,6 +2878,28 @@ where
             txn.put(StateTable::Registers, wake_history_key(), encode(&history)?)
                 .await?;
         }
+        if let Some(action) = message.audit {
+            let expected = match action {
+                rtk_proto::SendAudit::GrantIssued => Kind::Control,
+                rtk_proto::SendAudit::Declassified => Kind::External,
+            };
+            if header.kind != expected || header.claimed_state_change.is_some() {
+                return Err(BrokerError::refused(Outcome::HeaderMismatch));
+            }
+            let target = MessageRef {
+                space: self.space,
+                seq: acceptance.seq,
+                header_digest: digest,
+            };
+            rtk_store::audit::Observation {
+                action: rtk_store::audit::Action::Reported(target, action),
+                actor: caller.device,
+                at: accepted_at,
+                generation: lease.generation,
+            }
+            .record(&mut txn)
+            .await?;
+        }
         txn.put_dedup(dedup, encode(&acceptance)?).await?;
         let recipients = self
             .queue_pointers(&mut txn, &record, acceptance.seq, caller.device)

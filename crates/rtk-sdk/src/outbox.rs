@@ -1859,6 +1859,7 @@ pub(crate) fn for_release(
     {
         return Ok(None);
     }
+    let mut audit = None;
     let mut refusal = match burn_refusal(ctx.tx, &entry)? {
         Some(outcome) => Some(outcome),
         None => secret_refusal(ctx, &entry)?,
@@ -1869,6 +1870,28 @@ pub(crate) fn for_release(
     {
         let body = crate::store::stored_body(&bytes)?;
         let record = space::load(ctx.tx, entry.space)?;
+        // Fences and disclosure intents cannot establish either decision.
+        let key = ctx.inner.keys().signing().verifying_key();
+        audit = match &body.payload {
+            Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
+                if name == crate::governance::GRANT_CONTROL =>
+            {
+                let issued: crate::governance::Conferral<crate::governance::GrantIssuance> =
+                    rtk_codec::from_slice(body)?;
+                let grant = issued.statement.verify(&key)?;
+                (grant.device == ctx.inner.device && grant.space == entry.space)
+                    .then_some(rtk_proto::SendAudit::GrantIssued)
+            }
+            Payload::External(value) if value.source.starts_with(rtk_delivery::UNNAMED_SOURCE) => {
+                let copy: rtk_delivery::DerivedContent = rtk_codec::from_slice(&value.content)?;
+                let manifest = copy.manifest.verify(&key)?;
+                (manifest.projector == ctx.inner.device
+                    && manifest.selection.destination == entry.space
+                    && manifest.declassified)
+                    .then_some(rtk_proto::SendAudit::Declassified)
+            }
+            _ => None,
+        };
         for source in crate::derivation::source_spaces(ctx, &body)? {
             if crate::receive::waiting_at_cursor(ctx.tx, source)? {
                 return Ok(None);
@@ -1913,6 +1936,7 @@ pub(crate) fn for_release(
         crate::transparent::epoch(&record, &header.statement.kind, &mls)?;
     }
     Ok(Some(SendMessage {
+        audit,
         header,
         mls,
         device_generation: generation,

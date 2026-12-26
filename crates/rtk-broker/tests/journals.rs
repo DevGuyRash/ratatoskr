@@ -1430,6 +1430,43 @@ async fn recovery_by_a_device(env: Env) {
     let again = offered(&env, &mut recovered, genuine, false).await.unwrap();
     assert_eq!(again.statement, first.statement);
     assert_eq!(journal_end(&mut recovered).await, position);
+    use rtk_retention::audit::{AuditKind, AuditLog, AuditSubject};
+    // The bare replacement announcement made neither change. A second
+    // publication of the founder and a replay of the recovery add nothing.
+    for (scope, kind, subject) in [
+        (
+            kt_scope(&broker),
+            AuditKind::DeviceAdded,
+            AuditSubject::Device(device.device),
+        ),
+        (
+            Scope::Principal(founder.principal),
+            AuditKind::Recovery,
+            AuditSubject::Principal(founder.principal),
+        ),
+    ] {
+        let mut chain = AuditLog::new(scope);
+        let events: Vec<_> = broker
+            .running
+            .audit_records(scope)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| chain.apply(r, &broker.key).unwrap())
+            .filter(|event| event.kind == kind)
+            .collect();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.subject == subject)
+                .count(),
+            1
+        );
+        assert_eq!(
+            events.len(),
+            if kind == AuditKind::DeviceAdded { 2 } else { 1 }
+        );
+    }
 }
 
 /// §4.6: a code admits one device. The broker learns the first code from the first recovery, or that it

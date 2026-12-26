@@ -75,3 +75,42 @@ async fn delivery_and_audit_survive_the_same_commit_without_retry() {
         broker.stop().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_authenticated_declassification_is_collected_once_at_acceptance() {
+    for backend in [Backend::Sqlite, Backend::Postgres] {
+        let Some(env) = Env::new(backend).await else {
+            continue;
+        };
+        let broker = env.start(Start::default()).await;
+        let sender = env.org.identity();
+        let mut alice = Client::connect(broker.addr, &env.ca, &sender).await;
+        let recipient = env.org.identity();
+        let mut bob = Client::connect(broker.addr, &env.ca, &recipient).await;
+        let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+        bob.close().await;
+        let mut spec = Spec::text();
+        spec.kind = rtk_types::Kind::External;
+        let mut copy = message(&sender, space, 1, &spec, b"sealed projection");
+        copy.audit = Some(rtk_proto::SendAudit::Declassified);
+        let accepted: rtk_proto::SendAccepted = open_or_refusal(&alice.call(&copy).await).unwrap();
+        let again: rtk_proto::SendAccepted = open_or_refusal(&alice.call(&copy).await).unwrap();
+        assert!(again.deduplicated);
+        let exported: Vec<_> = broker
+            .audited(space)
+            .await
+            .into_iter()
+            .filter(|event| event.kind == AuditKind::Declassified)
+            .map(|event| (event.actor, event.subject))
+            .collect();
+        assert_eq!(
+            exported,
+            [(
+                Some(sender.device),
+                AuditSubject::Message(accepted.annotation.statement.message_ref())
+            )]
+        );
+        alice.close().await;
+        broker.stop().await;
+    }
+}

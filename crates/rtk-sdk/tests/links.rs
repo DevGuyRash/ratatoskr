@@ -102,6 +102,21 @@ async fn a_deposed_sequencer_cannot_authorize_a_grant() {
         endpoint.space_info(space).await.unwrap().cursor >= seq
     })
     .await;
+    // Both a successful fence without issuance and an unrelated control
+    // precede collection. Neither is a grant.
+    let scope = rtk_proto::Scope::Space(space);
+    let mut chain = rtk_retention::audit::AuditLog::new(scope);
+    let issued: Vec<_> = world
+        .broker
+        .audit_records(scope, 1)
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| chain.apply(r, &world.broker.verifying_key()).unwrap())
+        .filter(|e| e.kind == rtk_retention::audit::AuditKind::GrantIssued)
+        .collect();
+    assert_eq!(issued.len(), 1);
+    assert_eq!(issued[0].actor, Some(world.alice.device));
     world
         .primary
         .advance_generation(

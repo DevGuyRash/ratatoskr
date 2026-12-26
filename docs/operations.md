@@ -28,6 +28,8 @@ sudo -u ratatoskr rtkd server init --dir /srv/ratatoskr/server --domain example.
 
 What encrypts the server’s metadata on disk? Add `--at-rest-encryption 'LUKS2'` if that is what you use, or `--at-rest-encryption none` if you use no encryption. How long can a deleted message survive in backups? Add `--backup-retention-days 14` for two weeks or use 0 for no backups. Omit either answer if unknown. Members see the signed declaration in `rtk security readers`. To change it, edit `at_rest_encryption` or `backup_retention_days` under `[operator]` in `broker/broker.toml` and restart.
 
+The signed audit records a device’s first publication under the transparency log’s scope and a recovery by code under the principal’s scope when the identity service accepts the recovery record. A recovery can still be contested. A sender reports grant issuance and declassification on the authenticated submission of the signed grant control or the weaker destination copy. The broker records this report on acceptance with the message reference, device and time. It learns neither the granted rights nor the selected sources from that report. Members verify the sealed decision. A broker cannot independently verify the contents of a sealed message or detect a sender that omits a report.
+
 `init` makes everything and starts nothing. It prints the fingerprint of the connection file, which you need below. Then let systemd run the server. Put this in `/etc/systemd/system/ratatoskr.service`:
 
 ```ini

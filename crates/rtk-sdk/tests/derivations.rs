@@ -446,6 +446,14 @@ async fn derivatives<P, J>(
     .await;
     let content = carol.endpoint.derived_content(copy).await.unwrap();
     assert_eq!(broker.ends(copy).await, Some(end));
+    assert_eq!(
+        broker.send_audit(copy).await,
+        content
+            .manifest
+            .statement
+            .declassified
+            .then_some(rtk_proto::SendAudit::Declassified)
+    );
     assert_eq!(content.manifest.statement.selection, plan);
     let damage = DamagedBody::record_changed(
         &carol,

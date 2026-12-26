@@ -80,6 +80,7 @@ fn routed(deliver: &Deliver, principal: rtk_types::PrincipalId) -> Deliver {
 
 #[derive(Default)]
 struct State {
+    send_audit: BTreeMap<rtk_types::HeaderDigest, rtk_proto::SendAudit>,
     spaces: BTreeMap<SpaceId, SpaceLog>,
     sessions: BTreeMap<u64, SessionHandle>,
 }
@@ -1357,6 +1358,16 @@ where
     }
 
     /// The messages and commits sequenced in a space, in order.
+    pub async fn send_audit(&self, message: rtk_types::MessageRef) -> Option<rtk_proto::SendAudit> {
+        self.inner
+            .state
+            .lock()
+            .await
+            .send_audit
+            .get(&message.header_digest)
+            .copied()
+    }
+
     pub async fn log(&self, space: SpaceId) -> Vec<Deliver> {
         self.inner
             .primary
@@ -1968,6 +1979,7 @@ where
                 return Some(vec![Frame::wrap(frame.corr, &Refused { outcome }).unwrap()]);
             }
             let send = SendMessage {
+                audit: None,
                 header: commit.header,
                 mls: commit.mls,
                 device_generation: commit.device_generation,
@@ -2625,6 +2637,9 @@ where
         let mut state = self.inner.state.lock().await;
         if self.ensure_space(&mut state, header.space).await.is_err() {
             return refuse(Outcome::TargetUnavailable);
+        }
+        if let Some(action) = send.audit {
+            state.send_audit.insert(digest, action);
         }
         let log = state.spaces.get_mut(&header.space).unwrap();
         let request = SendRequest {

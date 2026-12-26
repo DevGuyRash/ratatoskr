@@ -58,6 +58,11 @@ pub(crate) struct KtRecord {
 }
 
 impl KtRecord {
+    /// Only the authenticated log update may supply publication metadata (§9.3).
+    pub(crate) fn published(keys: &BrokerKeys, entry: &JournalEntry) -> BrokerResult<LogUpdate> {
+        Ok(Self::open(keys, entry)?.update)
+    }
+
     fn covered(
         scope: Scope,
         kt_position: u64,

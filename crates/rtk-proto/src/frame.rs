@@ -155,10 +155,20 @@ pub mod ops {
     pub const OVERLOADED: &str = "overloaded";
 }
 
+/// Metadata reported with the authenticated send (§9.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SendAudit {
+    GrantIssued,
+    Declassified,
+}
+
 /// Submit a message (§5): the sender-signed header and the MLS message. The device's monotonic
 /// state generation rides along, signed with the frame batch (§4.6).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendMessage {
+    /// The sender's account of the sealed decision, effective on acceptance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit: Option<SendAudit>,
     /// The signed header; its `idempotency_key` deduplicates retries of this send.
     pub header: SignedHeader,
     /// The MLS message, its AAD the signed header. In a transparent space, for a kind that travels

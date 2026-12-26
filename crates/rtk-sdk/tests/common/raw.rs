@@ -235,6 +235,7 @@ impl RawDevice {
                 .unwrap()
         });
         SendMessage {
+            audit: None,
             header: signed,
             mls,
             device_generation: 1,
@@ -281,6 +282,7 @@ impl RawDevice {
                 .unwrap()
         });
         SendMessage {
+            audit: None,
             header: signed,
             mls,
             device_generation: 1,
@@ -302,6 +304,7 @@ impl RawDevice {
                 .unwrap()
         });
         SendMessage {
+            audit: None,
             header: signed,
             mls,
             device_generation: 1,
