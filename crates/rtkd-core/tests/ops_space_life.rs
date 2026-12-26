@@ -1519,3 +1519,81 @@ async fn a_consumed_view_waits_for_the_raised_floor() {
     assert!(life.read(0, message).await.is_ok());
     life.close().await;
 }
+
+/// §8.6. Check the same original request on both sides of a live dispute.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn both_members_apply_the_same_dispute_resolution() {
+    let life = Life::new().await;
+    life.envelope(DurationMs::ZERO, Some(BurnTrigger::OnDisputeClose))
+        .await;
+    let space = life.space();
+    let request = life.ask(229, None).await;
+    let owner = &life.api[0];
+    let original = completed(
+        owner
+            .call::<ops::RequestGet>(&RequestRef { space, request })
+            .await,
+    );
+    let Some(ReadableMessage::Readable { message, .. }) = original.request else {
+        panic!("expected the original request")
+    };
+    let target = message.message;
+    until(async || life.read(1, target).await.is_ok()).await;
+    completed(
+        owner
+            .call::<ops::RequestCancel>(&CancelRequest {
+                space,
+                request,
+                reason: "work stopped".into(),
+            })
+            .await,
+    );
+    let dispute = DisputeRequest {
+        space,
+        request,
+        reason: "check cancellation".into(),
+        evidence: vec![],
+    };
+    assert_eq!(
+        completed(owner.call::<ops::RequestDispute>(&dispute).await).state,
+        RequestStateView::Disputed
+    );
+    for member in 0..2 {
+        assert!(life.read(member, target).await.is_ok());
+    }
+    assert!(life.host(target).await.is_some());
+    assert_eq!(
+        completed(owner.call::<ops::RequestResolve>(&dispute).await).state,
+        RequestStateView::DisputeClosed
+    );
+    until(async || life.host(target).await.is_none()).await;
+    let mut proofs = Vec::new();
+    for member in 0..2 {
+        let endpoint = life.f.members[member].endpoint();
+        until(async || {
+            !endpoint
+                .message_tombstones(target)
+                .await
+                .unwrap()
+                .is_empty()
+        })
+        .await;
+        assert_ne!(
+            endpoint.erasure(target).await.unwrap(),
+            rtk_sdk::Erasure::Held
+        );
+        let proof = endpoint
+            .message_tombstones(target)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(matches!(
+            proof.statement.burn_authorization,
+            rtk_proto::BurnAuthorization::RequestClose { .. }
+        ));
+        proofs.push(proof);
+    }
+    assert_eq!(proofs[0], proofs[1]);
+    life.close().await;
+}
