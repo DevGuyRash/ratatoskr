@@ -439,38 +439,36 @@ async fn expired_content_leaves_no_gap_before_the_next_live_message() {
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
     a.connected(WAIT).await.unwrap();
     b.connected(WAIT).await.unwrap();
+    let ceiling = DurationMs::from_secs(30);
     let space = alice
         .endpoint
-        .create_space(pki.template(SpaceTemplate::Team), rtk_sdk::SpaceKind::Group)
-        .await
-        .unwrap();
-    common::join(&pki, &alice, &a, &bob, space).await;
-    common::confirm_growth(&alice, space).await;
-    let ceiling = DurationMs::from_secs(30);
-    let (policy, generation) = alice
-        .endpoint
-        .change_space_policy(
-            space,
-            Generation(1),
-            rtk_sdk::space_management::PolicyChange {
-                retention: Some(
-                    rtk_types::RetentionClass::new(DurationMs::ZERO, Some(ceiling)).unwrap(),
-                ),
-                ..Default::default()
+        .create_named_space(
+            pki.template(SpaceTemplate::Team),
+            rtk_sdk::SpaceKind::Group,
+            rtk_sdk::space_management::CreationOptions {
+                name: "Short retention".into(),
+                policy: None,
+                confidentiality: rtk_types::Confidentiality::Sealed,
+                discoverability: rtk_types::Discoverability::Private,
+                retention: rtk_types::RetentionClass::new(DurationMs::ZERO, Some(ceiling)),
+                group: Default::default(),
+                witness_k: None,
+                kt_max_staleness: None,
+                verified_within: None,
             },
         )
         .await
         .unwrap();
-    a.wait_accepted(policy, WAIT).await.unwrap();
-    eventually(&bob.endpoint, || async {
+    common::join(&pki, &alice, &a, &bob, space).await;
+    common::confirm_growth(&alice, space).await;
+    assert_eq!(
         bob.endpoint
-            .space_info(space)
+            .managed_policy(space)
             .await
             .unwrap()
-            .policy_generation
-            == generation
-    })
-    .await;
+            .retention_ceiling,
+        Some(ceiling)
+    );
     b.close().await;
     let info = bob.endpoint.space_info(space).await.unwrap();
     let send = async |text: &str| {
