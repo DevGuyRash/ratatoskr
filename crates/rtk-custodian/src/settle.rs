@@ -88,9 +88,16 @@ enum Credential {
     NeverIssued,
 }
 
+/// Exact public projection of webhook-v1. Policy validation ties the use name to the adapter.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SinkAnswer {
+    status: u16,
+}
+
 impl Custodian {
     /// How the call `principal` made under `ext_key` ended, by this custodian's own record. It
-    /// calls nobody, spends nothing and returns nothing of what a use released.
+    /// calls nobody and spends nothing. Only a webhook's status is evidence of delivery.
     ///
     /// A use needs explicit proof of non-delivery. Older failures lack it.
     pub async fn attempt_report(
@@ -108,6 +115,19 @@ impl Custodian {
             };
             let exchange = binding.use_name == EXCHANGE;
             Ok(match &binding.stage {
+                AttemptStage::Done {
+                    output,
+                    echo_detected,
+                } if binding.use_name == "bound:webhook-v1:deliver_event" => {
+                    match serde_json::from_slice::<SinkAnswer>(output) {
+                        Ok(answer) if !echo_detected && binding.release.is_none() => {
+                            AttemptReport::Webhook {
+                                status: answer.status,
+                            }
+                        }
+                        _ => AttemptReport::Unknown,
+                    }
+                }
                 AttemptStage::Done { output, .. } => AttemptReport::Done {
                     created: exchange
                         .then(|| rtk_codec::from_slice(output).ok().map(Box::new))

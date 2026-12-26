@@ -184,6 +184,11 @@ pub enum AttemptReport {
         /// For an `exchange`, what it created. Of a use, nothing that it returned.
         created: Option<Box<IngestAnswer>>,
     },
+    /// The webhook adapter returned the sink's HTTP status. An answer alone is not delivery.
+    Webhook {
+        /// Only the status, never the sink's response body.
+        status: u16,
+    },
     /// The destination refused a use or exchange and nothing took effect.
     Refused(Outcome),
     /// This custodian does not know, or knows no such call.

@@ -3860,3 +3860,74 @@ async fn provider_call() {
     drop(context);
     r.close().await;
 }
+
+#[cfg(feature = "test-support")]
+#[test]
+fn a_signed_webhook_lost_after_the_sink_replied_is_settled_only_by_its_status() {
+    world::on_large_stack(lost_sink_answers);
+}
+
+#[cfg(feature = "test-support")]
+async fn lost_sink_answers() {
+    let _serial = SERIAL.lock().await;
+    let r = Running::start_as(rtk_proto::PrincipalKind::Agent, "", None).await;
+    r.grant(&["webhook:register:egress", "secret:use", "reconcile"])
+        .await;
+    let origin = r.url.strip_suffix("/hook").unwrap();
+    let handle = r
+        .custody
+        .secret(
+            &r.alice.context.state_dir,
+            &r.base.alice,
+            r.base.space,
+            rtk_types::SecretKind::MacKey,
+            shared_secret(&random()).as_bytes(),
+            vec![deliveries(origin, "/hook")],
+        )
+        .await;
+    let view = approved(
+        &r,
+        &WebhookRegisterRequest {
+            stance: WebhookStance::E3AtMostOnce,
+            signing: WebhookSigning::CompatHmac,
+            signing_handle: Some(handle),
+            selector: Some("kind:text".into()),
+            ..r.request(WebhookKind::Egress)
+        },
+    )
+    .await;
+    let id = r.prove(&view).await.registration;
+    let lose = async |text: &'static str| {
+        rtk_env::failpoints::set("executor.pb3", rtk_env::failpoints::Action::Error);
+        let message = r.says(text, |_| {}).await;
+        r.becomes(id, message, WebhookUndeliveredState::OutcomeUnknown)
+            .await;
+        rtk_env::failpoints::remove("executor.pb3");
+        message
+    };
+    let delivered = lose("accepted").await;
+    r.sink.queue_reply(Answer::Fail(404));
+    let rejected = lose("declined").await;
+    r.sink.queue_reply(Answer::Fail(500));
+    let ambiguous = lose("unknown").await;
+    r.stop_worker().await;
+    let mut context = (*r.alice.context).clone();
+    context.custodian = Some(rtkd_core::custody::CustodianPeer::Remote(Arc::new(
+        r.custody.remote(&context.state_dir, true).await,
+    )));
+    context.close_joins().await;
+    context.resume_joins().await;
+    r.start_worker();
+    awaited("the acknowledged delivery to leave the queue", || async {
+        r.undelivered(id, delivered).await.is_none()
+    })
+    .await;
+    r.becomes(id, rejected, WebhookUndeliveredState::Rejected)
+        .await;
+    r.becomes(id, ambiguous, WebhookUndeliveredState::OutcomeUnknown)
+        .await;
+    context.close_joins().await;
+    assert_eq!(r.sink.deliveries().len(), 3);
+    drop(context);
+    r.close().await;
+}

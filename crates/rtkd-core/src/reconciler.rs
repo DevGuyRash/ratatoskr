@@ -34,7 +34,9 @@ const MOST_QUESTIONS: u32 = 8;
 /// What the custodian does for this endpoint under the call's own key: every use of a secret with
 /// an effect, of the local API and of `rtk run`, and an exchange, whose secret [`exchanges`]
 /// finishes.
-const IN_CUSTODY: [&str; 2] = ["secret.use", "secret.create"];
+const IN_CUSTODY: [&str; 3] = ["secret.use", "secret.create", WEBHOOK_ONCE];
+/// Only at-most-once deliveries are handed to the reconciler (§17.3).
+pub(crate) const WEBHOOK_ONCE: &str = "rtk.webhooks.egress.once";
 
 /// What became of one unknown outcome in one pass.
 pub(crate) enum Pass {
@@ -167,7 +169,23 @@ async fn in_custody(
                 return Ok(Pass::Open);
             };
             let shown = match custodian_report(context, &permit).await? {
-                AttemptReport::Done { .. } => answered(None),
+                AttemptReport::Webhook { status } if effect.operation == WEBHOOK_ONCE => {
+                    // ConfirmedNotDone would have the worker send again. A definite
+                    // rejection ends this delivery, just as the live sink response does.
+                    let resolution = match status {
+                        200..=299 => Resolution::ConfirmedDone,
+                        s if rtk_delivery::definite_refusal(s) => Resolution::Abandoned,
+                        _ => return Ok(Pass::Open),
+                    };
+                    Shown {
+                        resolution,
+                        response: None,
+                        note: format!("the custodian recorded HTTP {status} from the webhook sink"),
+                    }
+                }
+                // A direct secret.use asks for the adapter call, not delivery of a queued job.
+                AttemptReport::Webhook { .. } if effect.operation == "secret.use" => answered(None),
+                AttemptReport::Done { .. } if effect.operation != WEBHOOK_ONCE => answered(None),
                 AttemptReport::Refused(_) if effect.operation == "secret.use" => Shown {
                     resolution: Resolution::ConfirmedNotDone,
                     response: None,

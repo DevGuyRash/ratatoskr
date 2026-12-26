@@ -328,7 +328,8 @@ async fn how_ended(
                     Ended::Unknown { asked }
                 });
             }
-            AttemptReport::Done { .. } | AttemptReport::Unknown => {}
+            AttemptReport::Done { .. } | AttemptReport::Webhook { .. } | AttemptReport::Unknown => {
+            }
         }
         let target = target_of(record)?;
         if ask_issuer && let Some(url) = target.settlement_url {
