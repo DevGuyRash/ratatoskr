@@ -747,7 +747,7 @@ impl Person {
     }
 
     /// What the daemon answers once the code `written` handed over to another, and that one.
-    fn changes_code(&self, written: &str) -> (Value, String) {
+    fn changes_code(&self, written: &str) -> (Value, String, String) {
         let ask = self.home.done(None, &["enroll", "--change-code"]);
         let mut client = Client::start(self.phone.command(&self.rtkd, &["recovery", "change"]));
         client.say(text(&ask, "handover"));
@@ -759,7 +759,11 @@ impl Person {
         let (sheet, proof) = client.spend(written);
         let changed = ["enroll", "--changed-code", text(&proof, "handover")];
         let (reply, _) = self.home.rtk(None, &changed);
-        (reply, text(&sheet, "code").to_owned())
+        (
+            reply,
+            text(&sheet, "code").to_owned(),
+            changed[2].to_owned(),
+        )
     }
 
     /// Put another device in the phone's place with the code `written`.
@@ -902,9 +906,17 @@ fn a_person_who_lost_the_device_that_decides_gets_another_with_their_code() {
 #[test]
 fn a_person_changes_their_code_while_they_have_it_and_their_devices() {
     let mut person = Person::new();
-    let (changed, written) = person.changes_code(&person.written);
+    let (changed, written, first) = person.changes_code(&person.written);
     assert_eq!(changed["status"], "completed", "{changed}");
-    assert_ne!(written, person.written);
+    assert!(written != person.written);
+    let (changed, current, _) = person.changes_code(&written);
+    assert_eq!(changed["status"], "completed");
+    assert!(text(&changed["result"], "note").contains("counts from now on"));
+    let repeated = person
+        .home
+        .done(None, &["enroll", "--changed-code", &first]);
+    let note = text(&repeated, "note");
+    assert!(note.contains("no longer") && !note.contains("make a new backup"));
 
     // Whoever types the old one is told before anything new is shown.
     let ask = person.home.done(None, &["enroll", "--change-code"]);
@@ -922,9 +934,19 @@ fn a_person_changes_their_code_while_they_have_it_and_their_devices() {
     let (refused, _) = person.home.rtk(None, &admit);
     assert_ne!(refused["status"], "completed", "{refused}");
 
-    let next = person.recover("next", &written);
+    let stale = person.takes("stale", &written);
+    let admit = ["enroll", "--admit-recovery", stale.admission.as_str()];
+    assert_ne!(person.home.rtk(None, &admit).0["status"], "completed");
+
+    let next = person.recover("next", &current);
     person.home.clock.pass(73 * HOUR);
     person.decides(&next.device);
+    assert_eq!(person.changes_code(&next.written).0["status"], "completed");
+    let repeated = person
+        .home
+        .done(None, &["enroll", "--admit-recovery", &next.admission]);
+    let note = text(&repeated, "note");
+    assert!(note.contains("no longer") && !note.contains("make a new backup"));
     person.home.stop();
 }
 

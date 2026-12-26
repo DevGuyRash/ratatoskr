@@ -1012,6 +1012,7 @@ pub(crate) async fn install_link(
 }
 
 /// What a person is told once a recovery is in the journal: only then is the code they typed used up.
+const EARLIER_CODE: &str = "This step already succeeded. Its new recovery code is no longer confirmed as current. Keep your codes and backups until you have checked which code counts now.";
 const ANNOUNCED: &str = "The recovery is announced, and the new recovery code counts from now on. The old one still opens the backups you made with it: restore what you need, make a new backup, and then destroy the old code and those backups together.";
 
 /// Have the org's own authority admit a recovered device, where the broker reaches it. `None` where
@@ -1784,13 +1785,22 @@ pub(crate) async fn enroll_link(
             let client = runtime.sequencer().await?;
             endpoint.sync_identity(&client).await.map_err(domain)?;
             endpoint
-                .change_recovery_code(&client, rotation)
+                .change_recovery_code(&client, rotation.clone())
                 .await
                 .map_err(domain)?;
+            let note = if endpoint
+                .recovery_rotation_current(runtime.principal(), rotation)
+                .await
+                .map_err(domain)?
+            {
+                "The new recovery code counts from now on. The old one still opens the backups made with it: make a new backup with the new code first, and only then destroy the old code and the old backups."
+            } else {
+                EARLIER_CODE
+            };
             completed(
                 operation,
                 EnrollmentResult {
-                    note: Some("The new recovery code counts from now on. The old one still opens the backups made with it: make a new backup with the new code first, and only then destroy the old code and the old backups.".into()),
+                    note: Some(note.into()),
                     ..result(runtime)
                 },
             )
@@ -2005,6 +2015,7 @@ pub(crate) async fn enroll_link(
                 .decode()
                 .map_err(|_| Error::malformed("recovery admission"))?;
             let principal = admission.certificate.statement.principal;
+            let rotation = admission.rotation.clone();
             // The person's own device reads no broker, so what it needs comes with the approval.
             let own_device = admission.controllers.is_some();
             if own_device {
@@ -2048,11 +2059,20 @@ pub(crate) async fn enroll_link(
                 }
                 approval
             };
+            let announced = if endpoint
+                .recovery_rotation_current(principal, rotation)
+                .await
+                .map_err(domain)?
+            {
+                ANNOUNCED
+            } else {
+                EARLIER_CODE
+            };
             let (handover, note) = if own_device {
                 let (handover, note) = crate::recovery::admitted(runtime, &approval).await?;
-                (Some(handover), format!("{ANNOUNCED} {note}"))
+                (Some(handover), format!("{announced} {note}"))
             } else {
-                (None, ANNOUNCED.to_owned())
+                (None, announced.to_owned())
             };
             completed(
                 operation,
