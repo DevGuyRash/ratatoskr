@@ -219,6 +219,10 @@ impl Endpoint {
         space: SpaceId,
         operations: Vec<rtk_policy::Right>,
     ) -> Result<()> {
+        // Concurrent registrations must see the preceding policy acknowledgement
+        // before deciding whether to extend the same carrier owner role.
+        let lock = crate::endpoint::shared_lock(&self.inner.outbound_policy_locks, space);
+        let _guard = lock.lock().await;
         let change = self
             .run(move |ctx| {
                 let record = crate::space::load(ctx.tx, space)?;
