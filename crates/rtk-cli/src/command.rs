@@ -3175,7 +3175,9 @@ fn render_snapshot(snapshot: &rtk_links::snapshot::Snapshot) -> Vec<u8> {
     for message in &snapshot.messages {
         out.push_str(&message.author.to_string());
         if let Some(delegate) = &message.on_behalf_of {
-            out.push_str(&format!(" (written by its delegate {delegate})"));
+            out.push_str(&format!(" (link creator names delegate {delegate})"));
+        } else {
+            out.push_str(" (delegate attribution unknown)");
         }
         out.push_str(&format!(" at {:?}\n", message.at));
         match &message.payload {
@@ -5609,6 +5611,10 @@ mod tests {
             .map(|line| line.contains(&delegate.to_string()))
             .collect();
         assert_eq!(named, [false, true], "{shown}");
+        assert!(shown.contains(&format!("{author} (delegate attribution unknown)")));
+        assert!(shown.contains(&format!(
+            "{author} (link creator names delegate {delegate})"
+        )));
     }
 
     #[test]

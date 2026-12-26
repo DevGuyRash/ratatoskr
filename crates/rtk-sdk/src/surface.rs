@@ -59,6 +59,36 @@ pub struct HistoricalMessage {
     pub body: SealedBodyView,
 }
 
+impl From<crate::ArchivedMessage> for HistoricalMessage {
+    fn from(held: crate::ArchivedMessage) -> Self {
+        Self {
+            message: held.message,
+            author: held.sender,
+            on_behalf_of: held.on_behalf_of,
+            thread: held.thread,
+            kind: held.kind,
+            at: held.at,
+            host_readable: Some(held.host_readable),
+            body: held.body,
+        }
+    }
+}
+
+impl From<crate::RestoredMessage> for HistoricalMessage {
+    fn from(held: crate::RestoredMessage) -> Self {
+        Self {
+            message: held.message,
+            author: held.sender,
+            on_behalf_of: held.on_behalf_of,
+            thread: held.thread,
+            kind: held.kind,
+            at: held.at,
+            host_readable: held.host_readable,
+            body: held.body,
+        }
+    }
+}
+
 impl From<DecodedValue> for ValueView {
     fn from(value: DecodedValue) -> Self {
         match value {
@@ -123,12 +153,18 @@ impl Endpoint {
     /// A message read from this endpoint's archive of a space or from a restored backup (§7.3,
     /// §7.9). It is history: a request in it is not a request, and what only the live store can
     /// establish (how a reply resolves, who was mentioned, later edits) is not claimed.
+    /// Pass only SDK history or verified report data. This projection relies on the signed
+    /// attribution checked when reading that data and cannot verify a caller-supplied name.
     pub fn archived_view(&self, held: HistoricalMessage) -> Result<MessageView> {
         let content = content(&self.inner.registry, None, held.body.payload)?;
         Ok(MessageView {
             message: held.message,
             author: held.author,
             on_behalf_of: held.on_behalf_of,
+            copy_attribution: Some(match held.on_behalf_of {
+                Some(_) => dto::CopyAttribution::AuthorSigned,
+                None => dto::CopyAttribution::Unknown,
+            }),
             thread: held.thread,
             kind: held.kind,
             state: MessageStateView::Archived,
@@ -167,6 +203,10 @@ impl Endpoint {
             message: message.message,
             author: message.author,
             on_behalf_of: message.on_behalf_of,
+            copy_attribution: Some(match message.on_behalf_of {
+                Some(_) => dto::CopyAttribution::LinkCreator,
+                None => dto::CopyAttribution::Unknown,
+            }),
             thread: message.thread,
             kind,
             state: MessageStateView::LinkSnapshot,
@@ -409,6 +449,7 @@ fn withheld(
         message: held.reference(),
         author: held.sender,
         on_behalf_of: crate::delegate::writer(ctx, header)?,
+        copy_attribution: None,
         thread: header.thread,
         kind: header.kind.clone(),
         state,

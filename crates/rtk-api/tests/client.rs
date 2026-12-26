@@ -546,6 +546,7 @@ async fn send_then_read_preserves_the_same_json_and_typed_surface_contract() {
                                 message,
                                 author: PrincipalId::from_bytes([4; 16]),
                                 on_behalf_of: None,
+                                copy_attribution: None,
                                 thread,
                                 kind: rtk_types::Kind::Text,
                                 state: MessageStateView::Own,
