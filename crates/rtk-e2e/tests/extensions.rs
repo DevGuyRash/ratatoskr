@@ -2923,6 +2923,17 @@ impl Keyed {
             .await;
         self.e.invoke(request, grants).await
     }
+    async fn interrupt(&mut self, failpoint: &str) -> RequestId {
+        self.e.daemon.restart_with_failpoints(failpoint).await;
+        assert_eq!(up(&self.e.daemon).await.solo.space, self.e.space);
+        // Restart replaces the extension process. Grants must name the live generation.
+        self.installation = self.e.install_namespace("test.net").await;
+        let (request, grants) = self.e.network_call(&self.installation, &self.origin, 10).await;
+        assert_eq!(outcome_of(self.e.invoke(request, grants).await), Outcome::Failed);
+        self.e.daemon.restart().await;
+        assert_eq!(up(&self.e.daemon).await.solo.space, self.e.space);
+        request
+    }
     async fn result(
         &self,
         request: RequestId,
@@ -3165,17 +3176,7 @@ async fn an_e2_effect_cut_off_by_a_crash_is_settled_by_its_key_and_not_sent_agai
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_e2_effect_interrupted_after_its_outcome_only_needs_the_result() {
     let mut k = Keyed::start(KEEPS_KEYS, None, Budgets::default()).await;
-    k.e.daemon
-        .restart_with_failpoints("executor.pb4=error")
-        .await;
-    assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
-    let (request, grants) = k.e.network_call(&k.installation, &k.origin, 10).await;
-    assert!(matches!(
-        k.e.invoke(request, grants).await,
-        Reply::Reported { .. }
-    ));
-    k.e.daemon.restart().await;
-    assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
+    let request = k.interrupt("executor.pb4=error").await;
     k.result(
         request,
         rtk_proto::ResultStatus::Completed,
@@ -3193,17 +3194,7 @@ async fn an_e2_effect_interrupted_after_its_outcome_only_needs_the_result() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_e2_effect_interrupted_before_start_is_absent_on_lookup() {
     let mut k = Keyed::start(KEEPS_KEYS, None, Budgets::default()).await;
-    k.e.daemon
-        .restart_with_failpoints("executor.pb2=error")
-        .await;
-    assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
-    let (request, grants) = k.e.network_call(&k.installation, &k.origin, 10).await;
-    assert!(matches!(
-        k.e.invoke(request, grants).await,
-        Reply::Reported { .. }
-    ));
-    k.e.daemon.restart().await;
-    assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
+    let request = k.interrupt("executor.pb2=error").await;
     k.result(
         request,
         rtk_proto::ResultStatus::Failed(Outcome::Failed),
