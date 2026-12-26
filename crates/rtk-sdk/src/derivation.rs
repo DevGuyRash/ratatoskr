@@ -36,6 +36,8 @@ const COPIES: &str = "derived-copies";
 /// Ciphertext references awaiting a global burn and their removal requests afterwards.
 const FILES: &str = "projection-files";
 const REMOVE: &str = "projection-files-remove";
+const UNCONFIRMED: &str = "projection-end-unconfirmed";
+const CHECKED: &str = "projection-source-checked";
 const WATCH: &str = "projection-burn-watch";
 const POLL: &str = "projection-burn-cursor";
 const BURNS: &str = "derived-copy-burns";
@@ -1902,6 +1904,56 @@ pub(crate) fn finish_item(ctx: &Ctx<'_>, arrival: MessageRef) -> Result<()> {
     Ok(())
 }
 
+fn fresh_check(tx: &crate::store::Tx<'_>, key: &[u8], now: Timestamp) -> Result<bool> {
+    Ok(tx
+        .get::<Timestamp>(CHECKED, key)?
+        .is_some_and(|at| at.is_fresh(now, rtk_types::defaults::BURN_SYNC_MAX_STALENESS))
+        && !tx.exists(UNCONFIRMED, key)?
+        && !tx.exists(BURNS, key)?)
+}
+
+/// A destination feed alone cannot certify that the original still exists.
+/// Ordinary local reads do not renew this disclosure window (§8.5).
+pub(crate) fn source_gate(ctx: &Ctx<'_>, held: &crate::receive::MessageRecord) -> Result<()> {
+    if matches!(
+        held.header.statement.claimed_state_change,
+        Some(rtk_proto::StateChange::FollowBurn { .. })
+    ) {
+        let message = held.reference();
+        if !fresh_check(ctx.tx, &seq_key(message.space, message.seq), ctx.now)? {
+            return Err(Outcome::PolicyInputStale.into());
+        }
+    }
+    Ok(())
+}
+
+/// A source decision alone cannot establish deletion in the destination.
+/// Report only a pending state, never the name of a private destination.
+pub(crate) fn pending_deletion(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
+    let key = seq_key(message.space, message.seq);
+    if !crate::facts::proven(ctx.tx, message)? {
+        return Ok(ctx.tx.exists(UNCONFIRMED, &key)? || ctx.tx.exists(BURNS, &key)?);
+    }
+    let mut after = None;
+    loop {
+        let rows =
+            ctx.tx
+                .scan_after::<(MessageRef, MessageRef)>(COPIES, &key, after.as_deref(), 64)?;
+        if rows.is_empty() {
+            return Ok(false);
+        }
+        for (cursor, (source, copy)) in rows {
+            if source == message
+                && copy.space != source.space
+                && !crate::facts::proven(ctx.tx, copy)?
+            {
+                return Ok(true);
+            }
+            after = Some(cursor);
+        }
+    }
+}
+
 fn ask_burn(ctx: &Ctx<'_>, copy: MessageRef) -> Result<()> {
     ctx.tx.put(BURNS, &seq_key(copy.space, copy.seq), &copy)
 }
@@ -1914,6 +1966,9 @@ pub(crate) fn burn_elsewhere(ctx: &Ctx<'_>, source: MessageRef) -> Result<()> {
         return Ok(());
     }
     let prefix = seq_key(source.space, source.seq);
+    ctx.tx.delete(CHECKED, &prefix)?;
+    ctx.tx.delete(UNCONFIRMED, &prefix)?;
+    ctx.tx.delete(WATCH, &prefix)?;
     if let Some(hashes) = ctx.tx.get::<Vec<[u8; 32]>>(FILES, &prefix)? {
         let held = crate::receive::held(ctx.tx, source)?;
         if held.reference() == source
@@ -1951,6 +2006,24 @@ pub(crate) fn burn_elsewhere(ctx: &Ctx<'_>, source: MessageRef) -> Result<()> {
     }
 }
 
+/// Advance the cursor before network I/O. An interrupted pass leaves its
+/// requests intact and sees them again after wrapping.
+fn next_page<T: Serialize + serde::de::DeserializeOwned>(
+    tx: &crate::store::Tx<'_>,
+    queue: &str,
+) -> Result<Vec<(Vec<u8>, T)>> {
+    let after = tx.get::<Vec<u8>>(POLL, queue.as_bytes())?;
+    let limit = if queue == WATCH { 32 } else { 8 };
+    let mut page = tx.scan_after(queue, &[], after.as_deref(), limit)?;
+    if page.is_empty() && after.is_some() {
+        page = tx.scan_after(queue, &[], None, limit)?;
+    }
+    if let Some((key, _)) = page.last() {
+        tx.put(POLL, queue.as_bytes(), key)?;
+    }
+    Ok(page)
+}
+
 impl BrokerClient {
     async fn carry_end(&self, copy: ProjectionCopy) -> Result<bool> {
         use rtk_broker::wire::{AuthorityAck, CheckProjection, ProjectionBurn, ProjectionStatus};
@@ -1976,7 +2049,7 @@ impl BrokerClient {
             return Ok(false);
         };
         let timeout = std::time::Duration::from_secs(5);
-        let answer: ProjectionStatus = self
+        let answer: Result<ProjectionStatus> = self
             .request(
                 &CheckProjection {
                     sources: copy.sources,
@@ -1985,11 +2058,47 @@ impl BrokerClient {
                 },
                 timeout,
             )
-            .await?;
-        let Some(end) = answer.end else {
+            .await;
+        let answer = answer.and_then(|reply| {
+            reply.end.check_binding(&header)?;
+            Ok(reply.end)
+        });
+        if let Ok(end) = &answer
+            && !end.statement.burned
+        {
+            let at = end.statement.checked_at;
+            self.endpoint
+                .run(move |ctx| {
+                    let key = seq_key(target.space, target.seq);
+                    if ctx.tx.exists(WATCH, &key)?
+                        && at.is_fresh(ctx.now, rtk_types::defaults::BURN_SYNC_MAX_STALENESS)
+                        && ctx
+                            .tx
+                            .get::<Timestamp>(CHECKED, &key)?
+                            .is_none_or(|old| old <= at)
+                    {
+                        ctx.tx.put(CHECKED, &key, &at)?;
+                        ctx.tx.delete(UNCONFIRMED, &key)?;
+                    }
+                    Ok(())
+                })
+                .await?;
             return Ok(false);
-        };
-        end.authorizes(&header)?;
+        }
+        // A destination-only reader cannot vouch for a replacement signer.
+        // Keep retrying, with the gap visible until the destination feed confirms
+        // the deletion. An author who verified the new source feed can still
+        // issue the ordinary signed burn for this exact copy.
+        self.endpoint
+            .run(move |ctx| {
+                if !crate::facts::proven(ctx.tx, target)? {
+                    ctx.tx
+                        .put(UNCONFIRMED, &seq_key(target.space, target.seq), &())?;
+                }
+                Ok(())
+            })
+            .await?;
+        let end = answer?;
         let ack: AuthorityAck = self
             .request(&ProjectionBurn { target, end }, timeout)
             .await?;
@@ -2005,20 +2114,15 @@ impl BrokerClient {
         let copies = self
             .endpoint
             .run(|ctx| {
-                let cursor = ctx.tx.get::<(Timestamp, Vec<u8>)>(POLL, &[])?;
-                if let Some((at, _)) = &cursor
-                    && *at <= ctx.now
+                if let Some(at) = ctx.tx.get::<Timestamp>(POLL, &[])?
+                    && at <= ctx.now
                     && at.saturating_add(DurationMs::from_secs(2)) > ctx.now
                 {
                     return Ok(Vec::new());
                 }
-                let after = cursor.as_ref().map(|(_, key)| key.as_slice());
-                let mut batch = ctx.tx.scan_after::<ProjectionCopy>(WATCH, &[], after, 8)?;
-                if batch.is_empty() && after.is_some() {
-                    batch = ctx.tx.scan_after(WATCH, &[], None, 8)?;
-                }
-                if let Some((key, _)) = batch.last() {
-                    ctx.tx.put(POLL, &[], &(ctx.now, key))?;
+                let batch = next_page::<ProjectionCopy>(ctx.tx, WATCH)?;
+                if !batch.is_empty() {
+                    ctx.tx.put(POLL, &[], &ctx.now)?;
                 }
                 Ok(batch)
             })
@@ -2107,10 +2211,7 @@ impl BrokerClient {
         let burned = burned + self.poll_copies().await?;
         let files = self
             .endpoint
-            .run(|ctx| {
-                ctx.tx
-                    .scan_after::<rtk_broker::wire::RemoveProjectionFiles>(REMOVE, &[], None, 8)
-            })
+            .run(|ctx| next_page::<rtk_broker::wire::RemoveProjectionFiles>(ctx.tx, REMOVE))
             .await?;
         for (key, request) in files {
             let answer: Result<rtk_broker::wire::Accepted> = self
@@ -2327,6 +2428,9 @@ fn author_consent_at(
     let record = crate::space::load(ctx.tx, reference.space)?;
     let held = crate::receive::message(ctx.tx, reference.space, reference.seq)?
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    if !within_space {
+        source_gate(ctx, &held)?;
+    }
     crate::governance::derivative_narrowing_gate(
         ctx,
         &record,
@@ -2386,6 +2490,7 @@ pub(crate) fn quote_consent(
     let record = crate::space::load(ctx.tx, reference.space)?;
     let held = crate::receive::message(ctx.tx, reference.space, reference.seq)?
         .ok_or(Outcome::NotFound)?;
+    source_gate(ctx, &held)?;
     crate::governance::derivative_narrowing_gate(
         ctx,
         &record,
@@ -2404,4 +2509,53 @@ pub(crate) fn quote_consent(
         }
     }
     Ok(())
+}
+
+#[test]
+fn a_backlog_cannot_extend_a_source_check() {
+    let db =
+        crate::store::Db::new(rtk_store::EndpointStore::in_memory().unwrap(), [29; 32]).unwrap();
+    db.txn(|tx| {
+        let now = Timestamp::from_millis(1_000_000);
+        for index in 1_u64..=3608 {
+            tx.put(WATCH, &index.to_be_bytes(), &index)?;
+        }
+        let last = 3608_u64.to_be_bytes();
+        tx.put(CHECKED, &last, &Timestamp::from_millis(99_999))?;
+        assert!(!fresh_check(tx, &last, now)?);
+        for _ in 0..112 {
+            assert_eq!(next_page::<u64>(tx, WATCH)?.len(), 32);
+        }
+        assert!(!fresh_check(tx, &last, now)?);
+        assert_eq!(next_page::<u64>(tx, WATCH)?.last().unwrap().1, 3608);
+        tx.put(CHECKED, &last, &now)?;
+        assert!(fresh_check(tx, &last, now)?);
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Eight persistent refusals cannot monopolize later passes. Leave the first
+/// page intact across the transaction boundary as the worker does on refusal.
+#[test]
+fn eight_deferred_projection_deletions_do_not_starve_the_ninth() {
+    let db =
+        crate::store::Db::new(rtk_store::EndpointStore::in_memory().unwrap(), [28; 32]).unwrap();
+    db.txn(|tx| {
+        for position in 1_u64..=9 {
+            tx.put(REMOVE, &position.to_be_bytes(), &position)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let next = || {
+        db.txn(|tx| next_page::<u64>(tx, REMOVE))
+            .unwrap()
+            .into_iter()
+            .map(|(_, v)| v)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(next(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(next(), vec![9]);
+    assert_eq!(next(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
 }

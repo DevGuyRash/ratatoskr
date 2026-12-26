@@ -104,10 +104,12 @@ impl BurnAuthorization {
     }
 }
 
-/// The source sequencer attests a global burn in exactly the selection
+/// The source sequencer reports whether a global burn has occurred in the selection
 /// committed by a projector. The destination needs no source header or roster.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectionEnd {
+    pub checked_at: Timestamp,
+    pub burned: bool,
     pub copy: HeaderDigest,
     pub selection: [u8; 32],
     pub sequencer: rtk_crypto::VerifyingKey,
@@ -149,6 +151,15 @@ impl ProjectionEnd {
 impl Signed<ProjectionEnd> {
     /// Check the original author's condition, never a right held by the relay.
     pub fn authorizes(&self, header: &SignedHeader) -> Result<(), ProtoError> {
+        self.check_binding(header)?;
+        if !self.statement.burned {
+            return Err(ProtoError::Invalid("no global burn"));
+        }
+        Ok(())
+    }
+
+    /// Both positive and negative replies bind the key and selection to one copy.
+    pub fn check_binding(&self, header: &SignedHeader) -> Result<(), ProtoError> {
         let Some(crate::StateChange::FollowBurn { grant, .. }) =
             header.statement.claimed_state_change
         else {

@@ -434,7 +434,10 @@ impl Team {
     }
 
     async fn native_with_network(network: Option<rtk_net::Network>) -> Self {
-        let mut pki = common::system_pki();
+        Self::native_pki(network, common::system_pki()).await
+    }
+
+    async fn native_pki(network: Option<rtk_net::Network>, mut pki: Pki) -> Self {
         let seed = [188; 32];
         let keys = rtk_broker::BrokerKeys::from_seed(&seed, "diagnostics-test").unwrap();
         let mut signing_seed = zeroize::Zeroizing::new([0; 32]);
@@ -1744,7 +1747,13 @@ async fn a_destination_reader_can_finish_only_the_precommitted_source_burn() {
 
 async fn transparent_copy(moderator: bool, reader: bool) {
     // A burn takes the real broker: the one in memory knows none.
-    let team = Team::native().await;
+    use rtk_env::Clock;
+    let clock = Arc::new(rtk_env::ManualClock::new(rtk_env::SystemClock.now()));
+    let team = if reader {
+        Team::native_pki(None, Pki::new(clock.clone())).await
+    } else {
+        Team::native().await
+    };
     let sealed = team
         .alice
         .endpoint
@@ -2087,8 +2096,25 @@ async fn transparent_copy(moderator: bool, reader: bool) {
         })
         .await;
         owner.burn_own_copy(input.sources[0]).await.unwrap();
+        clock.advance(DurationMs::from_secs(3));
         assert_eq!(team.b.burn_copies().await.unwrap(), 0);
         assert!(team.bob.endpoint.body(copy).await.is_ok());
+        team.bob.endpoint.message_facts(copy).await.unwrap();
+        // A stale source must stop a bridge or notify disclosure even if the
+        // destination is current. Only another signed source check reopens it.
+        clock.advance(DurationMs::from_secs(901));
+        assert_eq!(
+            team.bob
+                .endpoint
+                .message_facts(copy)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyInputStale
+        );
+        assert_eq!(team.b.burn_copies().await.unwrap(), 0);
+        team.bob.endpoint.message_facts(copy).await.unwrap();
+        clock.advance(DurationMs::from_secs(3));
         team.a
             .burn(owner.request_burn(input.sources[0]).await.unwrap())
             .await
@@ -2151,6 +2177,16 @@ async fn transparent_copy(moderator: bool, reader: bool) {
         .await;
         if !moderator {
             assert_eq!(relay.burn_copies().await.unwrap(), 0);
+            assert!(
+                team.alice
+                    .endpoint
+                    .message_disclosures(input.sources[0])
+                    .await
+                    .unwrap()
+                    .limits
+                    .iter()
+                    .any(|line| line.contains("Projection deletion is pending"))
+            );
             for endpoint in [&team.alice.endpoint, &team.bob.endpoint] {
                 assert!(endpoint.body(copy).await.is_err());
                 assert_eq!(
@@ -2196,6 +2232,22 @@ async fn transparent_copy(moderator: bool, reader: bool) {
         };
         assert_eq!(end.statement.copy, copy.header_digest);
         assert!(end.authorizes(&proof.signed_header).is_ok());
+        // A new sequencer's signature alone does not prove an appointment
+        // to a reader with no access to the source quorum.
+        let replacement = rtk_crypto::SigningKey::generate(
+            &mut rtk_crypto::SeededRng::from_seed([19; 32]),
+            rtk_crypto::KeyClass::Broker,
+        );
+        let changed = rtk_proto::Signed::sign(
+            rtk_proto::ProjectionEnd {
+                sequencer: replacement.verifying_key(),
+                ..end.statement.clone()
+            },
+            &replacement,
+        )
+        .unwrap();
+        assert!(changed.verify(&replacement.verifying_key()).is_ok());
+        assert!(changed.authorizes(&proof.signed_header).is_err());
         let mut other = proof.signed_header.clone();
         other.statement.request_id = RequestId::from_bytes([211; 16]);
         assert!(end.authorizes(&other).is_err());

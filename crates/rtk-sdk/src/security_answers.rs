@@ -244,6 +244,9 @@ impl Endpoint {
                 }
             }
             let mut answer = DisclosureAnswer::new(&entries, ledger.broker_observation_views());
+            if crate::derivation::pending_deletion(ctx,message)? {
+                answer.limits.push("Projection deletion is pending. No destination burn has been verified here. After a change of source sequencer the projector can confirm the burn using its checked source history.".into());
+            }
             if unknown_link_scope {
                 answer.limits.push("It is unknown whether this message was included in a link whose source selection is unavailable here.".into());
             }

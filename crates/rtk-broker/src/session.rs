@@ -3644,7 +3644,8 @@ where
         wire::ops::CHECK_PROJECTION => {
             let query: wire::CheckProjection = frame.open()?;
             let selection = rtk_proto::ProjectionEnd::selection(query.salt, &query.sources)?;
-            let mut end = None;
+            let checked_at = shared.now();
+            let mut burned = false;
             for source in query.sources {
                 let Some(bytes) = shared
                     .journals
@@ -3662,18 +3663,21 @@ where
                     && notice.header_digest == source.header_digest
                     && notice.trigger_class != rtk_proto::BurnTriggerClass::PerPrincipal
                 {
-                    let key = shared.keys.signing();
-                    end = Some(Signed::sign(
-                        rtk_proto::ProjectionEnd {
-                            selection,
-                            copy: query.copy,
-                            sequencer: key.verifying_key(),
-                        },
-                        key,
-                    )?);
+                    burned = true;
                     break;
                 }
             }
+            let key = shared.keys.signing();
+            let end = Signed::sign(
+                rtk_proto::ProjectionEnd {
+                    selection,
+                    copy: query.copy,
+                    sequencer: key.verifying_key(),
+                    checked_at,
+                    burned,
+                },
+                key,
+            )?;
             Ok(vec![Frame::wrap(0, &wire::ProjectionStatus { end })?])
         }
         wire::ops::REMOVE_PROJECTION_FILES => {

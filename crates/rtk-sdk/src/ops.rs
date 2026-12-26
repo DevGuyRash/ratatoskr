@@ -3468,6 +3468,12 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
         // The target's own retention decision now: an elapsed trigger burns it here (and with
         // it this reply's excerpt); a hidden target lends no excerpt.
         if held_target.has_content() {
+            if body.quote.is_some()
+                && let Err(reason) =
+                    crate::receive::verdict(crate::derivation::source_gate(ctx, held_target))?
+            {
+                return Ok(ReplyState::TargetUnavailable(Some(Quoted::Hidden(reason))));
+            }
             match crate::dispatch::retention_gate(ctx, target)? {
                 Ok(()) => {}
                 Err(Outcome::TargetBurned) => return Ok(ReplyState::TargetBurned),

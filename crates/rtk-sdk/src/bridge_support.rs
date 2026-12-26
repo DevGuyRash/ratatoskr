@@ -59,7 +59,7 @@ fn outbound_gate(ctx: &crate::endpoint::Ctx<'_>, message: MessageRef) -> Result<
         {
             Err(Outcome::PolicyInputStale.into())
         }
-        Ok(()) => Ok(()),
+        Ok(()) => crate::derivation::source_gate(ctx, &crate::receive::held(ctx.tx, message)?),
     }
 }
 

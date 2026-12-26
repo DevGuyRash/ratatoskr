@@ -811,7 +811,7 @@ pub struct CheckProjection {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectionStatus {
-    pub end: Option<Signed<rtk_proto::ProjectionEnd>>,
+    pub end: Signed<rtk_proto::ProjectionEnd>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
