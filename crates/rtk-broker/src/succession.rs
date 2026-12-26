@@ -1003,7 +1003,9 @@ where
         return Err(fenced());
     }
     let refused = || {
-        tracing::info!("the appointment and current membership do not establish this device certificate");
+        tracing::info!(
+            "the appointment and current membership do not establish this device certificate"
+        );
         BrokerError::refused(Outcome::NotAdmitted)
     };
     if history.devices.get(&cert.device) != Some(&(cert.principal, cert.device_key)) {

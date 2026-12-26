@@ -248,6 +248,40 @@ pub async fn device_key(daemon: &mut Daemon) -> SigningKey {
     key
 }
 
+/// An organization-enrolled service outside every space. It needs no KT
+/// bootstrap on the original broker (§4.2).
+pub async fn outside_service(daemon: &mut Daemon) -> crate::common::Identity {
+    use rtk_crypto::{KeyClass, OsRng};
+    use rtk_proto::{Admitter, PrincipalKind};
+    drop(daemon.process.take());
+    let authority = keys(daemon.state.path())
+        .await
+        .signing_key(ORG_KEYS[1])
+        .unwrap()
+        .unwrap();
+    let identity = daemon.public_bootstrap().identity;
+    let mut credential = identity.credential.statement;
+    let mut certificate = identity.certificate.statement;
+    let principal = rtk_types::PrincipalId::from_bytes(crate::common::random16());
+    let device = rtk_types::DeviceId::from_bytes(crate::common::random16());
+    let key = SigningKey::generate(&mut OsRng, KeyClass::Device);
+    credential.principal_id = principal;
+    credential.kind = PrincipalKind::Service;
+    credential.controller_set = None;
+    certificate.principal = principal;
+    certificate.device = device;
+    certificate.device_key = key.verifying_key();
+    certificate.admitted_by = Admitter::OrgEnrollment(credential.org);
+    daemon.restart().await;
+    crate::common::Identity {
+        principal,
+        device,
+        key,
+        certificate: Signed::sign(certificate, &authority).unwrap(),
+        credential: Signed::sign(credential, &authority).unwrap(),
+    }
+}
+
 /// What a human sees of `proposal` at `daemon`, and their confirmation of it, signed elsewhere
 /// with the key of `device`.
 pub async fn confirmed(

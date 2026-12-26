@@ -1171,8 +1171,8 @@ where
 
 impl Session {
     /// Revalidate durable authority at the action boundary, even if a post-commit close was
-    /// interrupted. Raw recovery cursor reads may proceed while authority is unavailable,
-    /// but a known revocation always ends the session.
+    /// interrupted. Only a home broker may allow recovery cursor reads while
+    /// authority is unavailable. A known revocation always ends the session.
     async fn current<P, J>(&self, shared: &Shared<P, J>, recovery_read: bool) -> BrokerResult<()>
     where
         P: PrimaryStore + JournalApplier + Clone + 'static,
