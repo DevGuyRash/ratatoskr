@@ -16,6 +16,45 @@ use rtk_types::{Generation, MessageRef, Outcome, SecretHandleId, SpaceId};
 on_both! {
     burns_and_secret_revocations_are_read_incrementally_from_cursors => incremental;
     a_burn_crossing_a_key_change_goes_by_the_journal_clock => across_rotation;
+    a_member_gets_a_slow_answer_and_a_stranger_the_uniform_refusal => slow;
+}
+
+/// A store that answers late keeps no member from what it asked for. For everybody else a private
+/// space and one that does not exist stay alike, in what is said and in when (§13.9).
+async fn slow(env: Env) {
+    // Only this backend lets a test hold up the one table the answer needs.
+    let Some(pg) = &env.pg else { return };
+    let broker = env.start(Start::default()).await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut stranger = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let space = create_space(&mut alice).await;
+    send_text(&mut alice, space, 0, b"members only").await;
+
+    let pool = pg.pool(&pg.authority, 1);
+    let mut db = pool.get().await.unwrap();
+    let lock = db.transaction().await.unwrap();
+    lock.batch_execute("LOCK TABLE journal_heads IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let (key, spaces) = (broker.key, [space]);
+    let mut answer = Box::pin(feeds(&mut alice, &key, &spaces, &[]));
+    let refusals = async {
+        let mut said = Vec::new();
+        for asked in [space, SpaceId::from_bytes(random16())] {
+            let started = std::time::Instant::now();
+            said.push(feeds(&mut stranger, &key, &[asked], &[]).await.err());
+            assert!(started.elapsed() >= std::time::Duration::from_millis(250));
+        }
+        assert!(said[0].is_some());
+        assert_eq!(said[0], said[1]);
+    };
+    tokio::select! {
+        early = &mut answer => panic!("nothing could be read yet: {:?}", early.err()),
+        () = refusals => {}
+    }
+    lock.rollback().await.unwrap();
+    assert_eq!(answer.await.unwrap().logs[0].0, space);
+    broker.stop().await;
 }
 
 fn burn(by: &Identity, space: SpaceId, accepted: &SendAccepted) -> BurnSubmit {
