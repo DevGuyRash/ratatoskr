@@ -68,7 +68,7 @@ pub struct Acceptance {
 }
 
 /// Result of an acceptance attempt.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum SequencerDecision {
     /// A new message was accepted and scheduled.
     Accepted(Acceptance),
@@ -113,7 +113,7 @@ impl Default for SequencerConfig {
 }
 
 /// One row from the driver's fenced acceptance/dedup/scheduling projection.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StoredAcceptance {
     pub key: SendKey,
     pub accepted: Acceptance,
@@ -134,6 +134,27 @@ pub struct Sequencer {
 }
 
 impl Sequencer {
+    /// Snapshot the established holder's acceptance inputs before commit (§15.4).
+    pub fn trace_accept(&self, request: SendRequest) -> crate::trace::Input {
+        crate::trace::Input::Sequence {
+            space: self.space,
+            generation: self.generation,
+            holder: self.holder,
+            next: self.next_seq,
+            config: self.config,
+            rows: self
+                .dedup
+                .iter()
+                .map(|(&key, &accepted)| StoredAcceptance {
+                    key,
+                    accepted,
+                    scheduled: self.schedule.contains_key(&accepted.seq),
+                })
+                .collect(),
+            request,
+        }
+    }
+
     /// Create an empty sequencer. Sequence numbers start at one.
     pub fn new(
         space: SpaceId,
