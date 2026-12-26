@@ -1403,3 +1403,70 @@ async fn a_missing_request_header_leaves_no_unverifiable_input() {
     until(async || life.read(2, next).await.is_ok()).await;
     life.close().await;
 }
+
+/// A separate quote does not turn the text of a request input into an independent reply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quoted_aside_does_not_supply_missing_request_authority() {
+    let life = Life::new().await;
+    life.envelope(DurationMs::ZERO, None).await;
+    let request = life.ask(226, Some(life.f.members[1].principal())).await;
+    life.admit_newcomer().await;
+    let aside = life.send(0, life.message("a separate topic", None)).await;
+    until(async || life.read(2, aside).await.is_ok()).await;
+    let mut compose = rtk_sdk::Compose::new(
+        life.space(),
+        life.thread().await,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: "input that must expire".into(),
+            supersedes: None,
+        }),
+    );
+    compose.request = Some(rtk_sdk::RequestHeader {
+        request_id: request,
+        parent: None,
+        op_class: rtk_types::OpClass::Inform,
+        effect_class: None,
+        capability: None,
+        effect_key: None,
+    });
+    compose.burn = Some(rtk_proto::HeaderBurnClass {
+        triggers: rtk_types::BurnClass::new([BurnTrigger::OnOperationalClose]),
+        hide_until_floor: false,
+    });
+    compose.reply_to = Some(aside);
+    let excerpt = rtk_proto::Excerpt::Text("separate topic".into());
+    compose.quote = Some(rtk_proto::Quote {
+        excerpt_digest: rtk_retention::derivatives::excerpt_digest(&excerpt).unwrap(),
+        excerpt,
+    });
+    let id = life.f.members[0].endpoint().send(compose).await.unwrap();
+    let input = life.accepted(0, id).await;
+    assert_eq!(
+        life.host(input)
+            .await
+            .unwrap()
+            .header
+            .statement
+            .subject_request(),
+        request
+    );
+    assert!(life.read(1, input).await.is_ok());
+    let late = life.f.members[2].endpoint();
+    let status = late.history_entry(input).await.unwrap().unwrap().status;
+    life.answer(request, b"complete").await;
+    until(async || life.host(input).await.is_none()).await;
+    let next = life.send(0, life.message("still here", None)).await;
+    until(async || life.read(2, next).await.is_ok()).await;
+    late.settle_due_burns().await.unwrap();
+    let kept = life.read(2, input).await.is_ok();
+    assert!(life.read(2, aside).await.is_ok());
+    life.close().await;
+    assert!(
+        !kept,
+        "request input remained readable after closure, initial status {status:?}"
+    );
+    assert_eq!(
+        status,
+        rtk_sdk::HistoryStatus::Denied(Outcome::DependencyMissing)
+    );
+}

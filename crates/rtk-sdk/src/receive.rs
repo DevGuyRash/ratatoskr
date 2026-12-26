@@ -2818,10 +2818,7 @@ fn foreign_delivery(
     // Keep the chain position but neither plaintext nor recoverable ciphertext.
     // A quote follows the target's burn feed independently of request parties (§6.7).
     let subject = &header.statement;
-    if subject.kind != rtk_types::Kind::Request
-        && subject.op_class != OpClass::Control
-        && validated.body().quote.is_none()
-        && crate::request_close::burns_with_request(subject)
+    if crate::request_close::needs_authority(subject, validated.body())?
         && !crate::request_close::known(ctx.tx, subject.space, subject.subject_request())?
     {
         return Ok(Processed::Done(deny(

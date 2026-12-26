@@ -197,6 +197,32 @@ pub(crate) fn known(tx: &Tx<'_>, space: SpaceId, request: RequestId) -> Result<b
     tx.exists(PARTIES, &crate::request::key(space, request))
 }
 
+/// §6.7: an independent quote has no request. Bind its otherwise random ID to
+/// the sealed body (which includes a fresh franking key). A recipient can check
+/// this without exposing the target in the public header or trusting a flag.
+pub(crate) fn independent_id(body: &rtk_proto::SealedBody) -> Result<RequestId> {
+    let digest = rtk_crypto::sha256(&body.encode()?);
+    let mut id = [0; 16];
+    id.copy_from_slice(&digest[..16]);
+    Ok(RequestId::from_bytes(id))
+}
+
+pub(crate) fn needs_authority(header: &PublicHeader, body: &rtk_proto::SealedBody) -> Result<bool> {
+    if header.kind == Kind::Request || !burns_with_request(header) {
+        return Ok(false);
+    }
+    if body.quote.is_some()
+        && body.reply_to.is_some()
+        && header.parent_request.is_none()
+        && header.request_id == independent_id(body)?
+    {
+        return Ok(false);
+    }
+    Ok(body.quote.is_some()
+        || !body.attachments.is_empty()
+        || crate::outbox::carries_content(&body.payload)?)
+}
+
 pub(crate) fn burns_with_request(header: &PublicHeader) -> bool {
     waits(&header.burn_class.triggers)
 }

@@ -598,7 +598,7 @@ fn queue_again(ctx: &mut Ctx<'_>, mut entry: OutboxEntry) -> Result<()> {
 /// in it, what they may do, what they have to stop, the keys and facts that takes, and what they
 /// compare. A space whose verification is stale holds the first and lets the second pass (§7.7),
 /// so that the members can verify it again, and an administrator can change what it requires.
-fn carries_content(payload: &Payload) -> Result<bool> {
+pub(crate) fn carries_content(payload: &Payload) -> Result<bool> {
     use rtk_proto::ControlPayload;
     let Payload::Control(control) = payload else {
         return Ok(!matches!(payload, Payload::Checkpoint(_)));
@@ -960,7 +960,12 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
             )
         }
         None => {
-            let request_id = RequestId::from_bytes(ctx.random());
+            let request_id =
+                if body.quote.is_some() && crate::request_close::waits(&burn_class.triggers) {
+                    crate::request_close::independent_id(&body)?
+                } else {
+                    RequestId::from_bytes(ctx.random())
+                };
             (
                 request_id,
                 None,
