@@ -543,6 +543,13 @@ async fn people_confirm_growth_report_abuse_and_leave_a_contradicted_space() {
             json!({"message":local,"preserve_for_report":true}),
         )
         .await;
+    assert_eq!(
+        alice
+            .told(&["message", "read"], json!({"message":local}))
+            .await
+            .0,
+        Outcome::TargetBurned
+    );
     mallory
         .done(&["message", "read"], json!({"message":local}))
         .await;

@@ -1337,6 +1337,22 @@ async fn closure_redacts_a_quote_and_burns_the_edited_input() {
     for member in 0..2 {
         life.gone(member, input).await;
         life.gone(member, edit).await;
+        for removed in [input, edit] {
+            let endpoint = life.f.members[member].endpoint();
+            assert_ne!(
+                endpoint.erasure(removed).await.unwrap(),
+                rtk_sdk::Erasure::Held
+            );
+            assert_eq!(
+                endpoint
+                    .history_entry(removed)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                rtk_sdk::HistoryStatus::Burned
+            );
+        }
         for reply in [quoted, bare] {
             let view = life.read(member, reply).await.unwrap().reply.unwrap();
             assert_eq!(view.target, ReplyTargetState::TargetBurned);
