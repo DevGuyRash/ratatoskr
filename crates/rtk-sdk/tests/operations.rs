@@ -1544,6 +1544,27 @@ async fn automatic_replies_stop_at_the_depth_cap() {
         .unwrap_err();
     assert_eq!(refused.outcome(), Outcome::PolicyDenied);
     assert_eq!(p.alice.endpoint.reply_review().await.unwrap(), Some(target));
+    p.alice
+        .endpoint
+        .preview_message(
+            rtk_sdk::SendPreviewInput {
+                attachment_deadlines: Vec::new(),
+                space: p.space,
+                thread: Some(p.thread),
+                wake: rtk_types::WakeLevel::None,
+                wake_targets: Default::default(),
+                burn: None,
+                quote: None,
+            },
+            "enough".into(),
+            Vec::new(),
+            Some(target),
+            Some(false),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(p.alice.endpoint.reply_review().await.unwrap(), Some(target));
     // A human reply is still possible.
     p.alice
         .endpoint
