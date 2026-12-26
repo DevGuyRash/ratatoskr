@@ -94,6 +94,7 @@ struct Told {
     silent_kept: bool,
     kept_denial: Option<Denial>,
     silent_reads: bool,
+    report_probe: Option<(Seq, OverloadProbe<()>)>,
     read_probe: Option<OverloadProbe<rtk_proto::CursorRead>>,
     omit_next_read: bool,
     readers: BTreeSet<u64>,
@@ -890,6 +891,24 @@ where
     ) -> mpsc::Receiver<(std::time::Instant, SessionResume)> {
         let (probe, rx) = OverloadProbe::new(delay);
         *self.inner.resume_probe.lock().unwrap() = Some(probe);
+        rx
+    }
+
+    /// Refuse the first frame reporting this message, and timestamp each attempt.
+    pub fn overload_report(
+        &self,
+        space: SpaceId,
+        seq: Seq,
+        delay: DurationMs,
+    ) -> mpsc::Receiver<(std::time::Instant, ())> {
+        let (probe, rx) = OverloadProbe::new(delay);
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(space)
+            .or_default()
+            .report_probe = Some((seq, probe));
         rx
     }
 
@@ -2163,6 +2182,20 @@ where
                     }
                 });
                 let about: Vec<_> = about.collect();
+                // Several receipts for the same message in one frame are one attempt.
+                if let Some((space, _)) = about.first()
+                    && let Some((target, probe)) = self
+                        .inner
+                        .told
+                        .lock()
+                        .unwrap()
+                        .get_mut(space)
+                        .and_then(|info| info.report_probe.as_mut())
+                    && about.iter().any(|(_, reported)| *reported == *target)
+                    && let Some(overload) = probe.observe(())
+                {
+                    return Some(vec![Frame::wrap(frame.corr, &overload).ok()?]);
+                }
                 if about.iter().any(|(space, seq)| {
                     self.inner
                         .told

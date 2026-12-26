@@ -1867,22 +1867,22 @@ async fn two_partners(env: &Env) -> (TestBroker, FakePeer, FakePeer) {
 }
 
 async fn longest_delay(env: Env) {
-    async fn busy(peer: &mut FakePeer, home: SpaceId, ms: u64) {
+    async fn busy(peer: &mut FakePeer, homes: &[SpaceId], ms: u64) {
         let retry_after = rtk_types::DurationMs::from_millis(ms);
         loop {
             match peer.recv(WAIT).await.expect("partner link stays open") {
                 PeerMessage::Locate { id, space, .. } => {
                     peer.send(&PeerMessage::Located {
                         id,
-                        relays: (space == home).then_some(0),
+                        relays: homes.contains(&space).then_some(0),
                     })
                     .await;
                 }
                 PeerMessage::Request {
                     id, space, frame, ..
                 } => {
-                    assert_eq!(space, home);
-                    assert!(frame.is::<SessionResume>());
+                    assert!(homes.contains(&space));
+                    assert!(frame.is::<SessionResume>() || frame.is::<rtk_proto::Receipts>());
                     let frames =
                         vec![Frame::wrap(frame.corr, &Overloaded { retry_after }).unwrap()];
                     peer.send(&PeerMessage::Response { id, frames }).await;
@@ -1892,21 +1892,41 @@ async fn longest_delay(env: Env) {
         }
     }
     let (broker, mut a, mut b) = two_partners(&env).await;
-    let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
-    let [slow, fast] = [(); 2].map(|_| Cursor {
-        space: SpaceId::from_bytes(random16()),
+    let device = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &device).await;
+    let home = create_space(&mut owner).await;
+    let sent = send_text(&mut owner, home, 0, b"read").await;
+    let known = sent.annotation.statement.message_ref();
+    // Receipts are grouped in space order, regardless of wire order.
+    let [first, middle, last] = [1, 2, 3].map(|n| SpaceId::from_bytes([n; 16]));
+    let slow = Cursor {
+        space: middle,
         after: Seq(0),
-    });
+    };
+    let fast = Cursor {
+        space: first,
+        after: Seq(0),
+    };
     let ask = async {
+        for other in [first, last] {
+            let receipts = vec![
+                receipt_in(&device, other, known),
+                receipt_in(&device, middle, known),
+            ];
+            let answer = owner.call(&rtk_proto::Receipts { receipts }).await;
+            assert_eq!(retry_after(&answer).unwrap().as_millis(), 3_123);
+        }
         for cursors in [vec![slow, fast], vec![fast, slow]] {
             let answer = owner.call(&SessionResume { cursors }).await;
             assert_eq!(retry_after(&answer).unwrap().as_millis(), 3_123);
         }
     };
+    let slower = [middle];
+    let faster = [first, last];
     tokio::select! {
         () = ask => {}
-        () = busy(&mut a, slow.space, 3_123) => unreachable!(),
-        () = busy(&mut b, fast.space, 100) => unreachable!(),
+        () = busy(&mut a, &slower, 3_123) => unreachable!(),
+        () = busy(&mut b, &faster, 100) => unreachable!(),
     }
     owner.close().await;
     drop((a, b));

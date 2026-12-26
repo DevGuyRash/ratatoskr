@@ -1706,7 +1706,7 @@ struct Inflight {
     reports: Window<(Option<SpaceId>, Vec<ReportKey>)>,
     /// Spaces whose reports the broker did not take for now: when to send them again, and the delays
     /// between the tries.
-    report_later: BTreeMap<Option<SpaceId>, (tokio::time::Instant, Backoff)>,
+    report_later: BTreeMap<Option<SpaceId>, (tokio::time::Instant, Duration, Backoff)>,
     /// Spaces whose kept reports are to be read next, and the last of them this device has.
     kept: BTreeMap<SpaceId, u64>,
     /// The space, and the last report this device had, of each such read under way.
@@ -1770,19 +1770,20 @@ impl Inflight {
     }
 
     /// The broker did not take the reports about `space` for now.
-    fn not_reported(&mut self, space: Option<SpaceId>, draw: Option<u64>) {
-        let (due, delays) = self
+    fn not_reported(&mut self, space: Option<SpaceId>, draw: Option<u64>, minimum: Duration) {
+        let now = tokio::time::Instant::now();
+        let (start, wait, delays) = self
             .report_later
             .entry(space)
-            .or_insert_with(|| (tokio::time::Instant::now(), Backoff::new()));
-        *due = tokio::time::Instant::now() + delays.wait(draw);
+            .or_insert_with(|| (now, Duration::ZERO, Backoff::new()));
+        *start = now;
+        *wait = delays.wait(draw).max(minimum);
     }
 
     /// The spaces that no report is sent for now: earlier ones are not answered yet, or wait.
     fn unreported(&self) -> BTreeSet<Option<SpaceId>> {
-        let now = tokio::time::Instant::now();
         let later = self.report_later.iter();
-        let later = later.filter(|(_, (due, _))| *due > now);
+        let later = later.filter(|(_, (start, wait, _))| start.elapsed() < *wait);
         let sent = self.reports.values().map(|(space, _)| *space);
         later.map(|(space, _)| *space).chain(sent).collect()
     }
@@ -2142,7 +2143,7 @@ async fn run_session<T: FrameTransport>(
                 }
                 for (space, _) in inflight.reports.expired(now) {
                     // The signed receipts and denials remain in durable storage.
-                    inflight.not_reported(space, jitter(endpoint).await);
+                    inflight.not_reported(space, jitter(endpoint).await, Duration::ZERO);
                 }
                 for (space, taken) in inflight.kept_reads.expired(now) {
                     inflight.defer_kept(space, taken);
@@ -2508,7 +2509,7 @@ async fn flush_reports<T: FrameTransport>(
     Ok(more)
 }
 
-/// The broker's minimum pause on a resume or cursor read (§15.2).
+/// The broker's minimum pause on a resume, report or cursor read (§15.2).
 fn retry_minimum(frame: &Frame) -> Result<Duration> {
     if frame.is::<Overloaded>() {
         let delay = frame.open::<Overloaded>()?.retry_after;
@@ -2774,7 +2775,7 @@ async fn handle_frame(
             if report_waits(&outcome) {
                 tracing::info!(target: "rtk_sdk", %outcome, "receipts are sent again later");
                 let draw = jitter(endpoint).await;
-                inflight.not_reported(space, draw);
+                inflight.not_reported(space, draw, retry_minimum(&frame)?);
             } else {
                 reported(endpoint, keys).await?;
             }
