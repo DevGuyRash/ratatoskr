@@ -2377,6 +2377,9 @@ pub(crate) fn accept_entry(
     let mut record = space::load(ctx.tx, entry.space)?;
     record.cursor = record.cursor.max(statement.seq);
     space::store(ctx.tx, &record)?;
+    if record.state == SpaceState::Removed {
+        outbox::removed(ctx, entry.space)?;
+    }
     Ok(())
 }
 

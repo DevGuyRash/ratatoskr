@@ -463,7 +463,20 @@ pub(crate) fn entries(tx: &Tx<'_>, space: SpaceId) -> Result<Vec<OutboxEntry>> {
 /// This device is about to be a member of `space` again after it left or was removed: what it had
 /// queued was for the members of that time, and fails instead of reaching those of now.
 pub(crate) fn abandon(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    end_membership(ctx, space, false)
+}
+
+/// The removal applied in order, so earlier own deliveries have already
+/// settled. Keep unresolved signed sends for evidence until readmission.
+pub(crate) fn removed(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    end_membership(ctx, space, true)
+}
+
+fn end_membership(ctx: &mut Ctx<'_>, space: SpaceId, preserve: bool) -> Result<()> {
     for mut entry in entries(ctx.tx, space)? {
+        if preserve && !crate::transmission::can_recall(ctx, &entry)? {
+            continue;
+        }
         if matches!(
             entry.state,
             EntryState::Queued | EntryState::Prepared { .. }
@@ -1753,7 +1766,8 @@ pub(crate) fn for_release(
     ctx: &mut Ctx<'_>,
     mut entry: OutboxEntry,
 ) -> Result<Option<SendMessage>> {
-    if crate::transmission::settling(ctx.tx, entry.id)?
+    if space::load(ctx.tx, entry.space)?.state == space::SpaceState::Removed
+        || crate::transmission::settling(ctx.tx, entry.id)?
         || crate::contradiction::lost(ctx.tx, entry.space)?
         || crate::receive::waiting_at_cursor(ctx.tx, entry.space)?
     {
@@ -2397,6 +2411,9 @@ impl Endpoint {
     pub async fn outbox_status(&self, id: OutboxId) -> Result<OutboxStatus> {
         self.run(move |ctx| {
             let entry = load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            if unresolved_removal(ctx, &entry)? {
+                return Ok(OutboxStatus::Failed(Outcome::OutcomeUnknown { reason: None }));
+            }
             // The entry stands whatever became of the space's record.
             if let Ok(record) = space::load(ctx.tx, entry.space)
                 && let Some(outcome) = crate::verification::hold(ctx, &record)?
@@ -2448,6 +2465,9 @@ impl Endpoint {
     pub async fn sent_ref(&self, id: OutboxId) -> Result<MessageRef> {
         self.run(move |ctx| {
             let entry = load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            if unresolved_removal(ctx, &entry)? {
+                return Err(Outcome::OutcomeUnknown { reason: None }.into());
+            }
             match entry.state {
                 EntryState::Accepted { annotation, .. } => Ok(annotation.statement.message_ref()),
                 EntryState::Failed(outcome) => Err(SdkError::Outcome(outcome)),
@@ -2497,10 +2517,17 @@ pub(crate) fn burn_derived_draft(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
     Ok(())
 }
 
+fn unresolved_removal(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {
+    Ok(entry.waits() && space::find(ctx.tx, entry.space)?.is_some_and(|r| r.state == space::SpaceState::Removed))
+}
+
 fn redrive_entry(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<()> {
     let entry = load(ctx.tx, id)?.ok_or(Outcome::NotFound)?;
     if !matches!(entry.state, EntryState::Prepared { .. }) {
         return Err(Outcome::PolicyDenied.into());
+    }
+    if unresolved_removal(ctx, &entry)? {
+        return Err(Outcome::NotAdmitted.into());
     }
     match entry_gate(ctx, &entry)? {
         SendGate::Open => {}

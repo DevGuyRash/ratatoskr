@@ -1151,6 +1151,9 @@ async fn review_removal_behind_waiting_add_is_not_a_broker_restore() {
         .unwrap();
     common::join(pki, &alice, &a, &bob, space).await;
     b.close().await;
+    let thread = bob.endpoint.space_info(space).await.unwrap().main_thread;
+    let exported = bob.endpoint.send_text(space, thread, "already handed out".into()).await.unwrap();
+    assert!(bob.endpoint.outbox_batch(16).await.unwrap().iter().any(|(id, _)| *id == exported));
     let waiting = bob
         .endpoint
         .send_text(
@@ -1183,7 +1186,11 @@ async fn review_removal_behind_waiting_add_is_not_a_broker_restore() {
         bob.endpoint.space_info(space).await.unwrap().state == SpaceState::Removed
     }).await;
     assert_eq!(bob.endpoint.space_position(space).await.unwrap().cursor, until);
-    assert!(bob.endpoint.sent_ref(waiting).await.is_err());
+    assert_eq!(bob.endpoint.outbox_status(waiting).await.unwrap(),
+        rtk_sdk::OutboxStatus::Failed(Outcome::NotAdmitted));
+    assert_eq!(bob.endpoint.outbox_status(exported).await.unwrap(),
+        rtk_sdk::OutboxStatus::Failed(Outcome::OutcomeUnknown { reason: None }));
+    assert!(bob.endpoint.outbox_batch(16).await.unwrap().is_empty());
     for client in [a, b, c] {
         client.close().await;
     }

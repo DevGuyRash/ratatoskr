@@ -5639,7 +5639,9 @@ pub(crate) fn record_commit(
         let removes: Vec<DeviceId> = summary.removes.iter().map(|r| r.device).collect();
         crate::calls::commit_applied(ctx, space, summary.to_epoch, admitted_at, &adds, &removes)?;
     }
-    if record.state != SpaceState::Removed {
+    if record.state == SpaceState::Removed {
+        outbox::removed(ctx, space)?;
+    } else {
         let at = (seq, admitted_at);
         let removes = &summary.removes;
         crate::newcomer::epoch_started(ctx, space, at, &summary.committer, None, &adds, removes)?;
