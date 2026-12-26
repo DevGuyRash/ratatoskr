@@ -208,6 +208,7 @@ impl Life {
                     if_generation: current,
                     retention: RetentionClass::new(floor, Some(DurationMs::from_days(30))).unwrap(),
                     allowed_triggers: vec![
+                        BurnTriggerKind::ViewOnce,
                         BurnTriggerKind::AfterAck,
                         BurnTriggerKind::OnOperationalClose,
                         BurnTriggerKind::OnDisputeClose,
@@ -1469,4 +1470,36 @@ async fn a_quoted_aside_does_not_supply_missing_request_authority() {
         status,
         rtk_sdk::HistoryStatus::Denied(Outcome::DependencyMissing)
     );
+}
+
+/// §8.3–§8.4: the final view is gone immediately. Its stored copy waits
+/// for the current floor, including when nobody reads it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_consumed_view_waits_for_the_raised_floor() {
+    let life = Life::new().await;
+    life.envelope(DurationMs::ZERO, None).await;
+    let message = life
+        .send(
+            0,
+            life.message("counted text", burn(BurnTrigger::ViewOnce, false)),
+        )
+        .await;
+    let reader = life.f.members[1].endpoint();
+    life.envelope(DurationMs::from_hours(1), None).await;
+    reader.acknowledge(message).await.unwrap();
+    assert!(life.read(1, message).await.is_err());
+    assert_eq!(
+        reader.erasure(message).await.unwrap(),
+        rtk_sdk::Erasure::Held
+    );
+    assert!(reader.dispatch(message).await.is_err());
+    assert!(life.read(0, message).await.is_ok());
+    life.envelope(DurationMs::ZERO, None).await;
+    reader.settle_due_burns().await.unwrap();
+    assert_ne!(
+        reader.erasure(message).await.unwrap(),
+        rtk_sdk::Erasure::Held
+    );
+    assert!(life.read(0, message).await.is_ok());
+    life.close().await;
 }

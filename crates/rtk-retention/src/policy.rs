@@ -342,6 +342,8 @@ pub enum BurnCause {
     SecretExpiry,
     Explicit,
     OwnCopy,
+    /// The local source of a managed copy burned (§8.8).
+    SourceBurn,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -354,7 +356,7 @@ impl BurnCause {
     pub fn scope(self) -> BurnScope {
         match self {
             Self::Trigger(t) if t.is_per_principal() => BurnScope::RecipientLocal,
-            Self::OwnCopy => BurnScope::RecipientLocal,
+            Self::OwnCopy | Self::SourceBurn => BurnScope::RecipientLocal,
             _ => BurnScope::Global,
         }
     }
@@ -390,6 +392,30 @@ impl TriggerFacts {
             ..Self::default()
         }
     }
+    /// The endpoint verified the loss of a source of this local copy (§8.8).
+    pub fn source_burn(target: rtk_types::MessageRef, principal: PrincipalId) -> Self {
+        Self {
+            target: Some(target),
+            principal: Some(principal),
+            event: Some(BurnCause::SourceBurn),
+            ..Self::default()
+        }
+    }
+
+    /// The local counter or the broker confirmed that no further views remain (§8.4).
+    pub fn consumed(
+        target: rtk_types::MessageRef,
+        principal: PrincipalId,
+        class: &HeaderBurnClass,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            target: Some(target),
+            principal: Some(principal),
+            read_attempts: read_limit(class).ok_or(Error::Invalid("no per-principal trigger"))?,
+            ..Self::default()
+        })
+    }
+
     /// `principal` chose to burn its own copy (§8.2).
     pub fn own_copy(
         target: rtk_types::MessageRef,

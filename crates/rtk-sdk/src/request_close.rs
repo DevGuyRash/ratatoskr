@@ -315,6 +315,7 @@ impl Endpoint {
     /// day for the log. A driver calls this now and then.
     pub async fn settle_due_burns(&self) -> Result<()> {
         self.run_changed(|ctx| {
+            crate::dispatch::settle_local(ctx)?;
             for record in crate::space::all(ctx.tx)? {
                 let _ = crate::burn_sync::settle(ctx, record.space)?;
                 dependents(ctx, record.space, record.space.as_bytes())?;
