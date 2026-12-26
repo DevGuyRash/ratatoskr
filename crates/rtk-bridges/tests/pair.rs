@@ -163,37 +163,7 @@ async fn a_platform_user_who_starts_talking_gets_a_locked_bridged_pair_never_cal
         seen.then_some(())
     })
     .await;
-    let outbox = s
-        .bob
-        .endpoint
-        .sync_bridge_consent(
-            pair,
-            vec![rtk_sdk::BridgeCandidate {
-                registration: pair_registration.config().id,
-                platform: "slack".into(),
-                operator: world::OPERATOR.into(),
-            }],
-        )
-        .await
-        .unwrap()
-        .expect("the opt-in is published");
-    s.b.wait_accepted(outbox, sdk::WAIT).await.unwrap();
-    let thread = s.bob.endpoint.space_info(pair).await.unwrap().main_thread;
-    let mut compose = rtk_sdk::Compose::new(
-        pair,
-        thread,
-        rtk_proto::Payload::Text(rtk_proto::TextPayload {
-            text: "hello Dan".into(),
-            supersedes: None,
-        }),
-    );
-    compose.derivative_policy = rtk_proto::DerivativePolicy {
-        cross_post: rtk_proto::DerivativeValue::Allow,
-        bridge_platforms: ["slack".to_owned()].into(),
-        ..Default::default()
-    };
-    let sent = s.bob.endpoint.send(compose).await.unwrap();
-    s.b.wait_accepted(sent, sdk::WAIT).await.unwrap();
+    writes_to_dan(&s, &pair_registration, "hello Dan").await;
     let report = until(&s.member.endpoint, || async {
         let report = s.bridge.mirror_pass(&pair_registration).await.unwrap();
         (report.posted > 0).then_some(report)
@@ -212,7 +182,33 @@ async fn a_platform_user_who_starts_talking_gets_a_locked_bridged_pair_never_cal
     assert_eq!(to_dan["channel"], "U-dan");
 }
 
-/// A pair with Bob that `user` started.
+/// Bob, who lets the bridge of `pair` carry what he says, writes `text` there.
+async fn writes_to_dan(s: &Scenario, pair: &rtk_bridges::registration::Registration, text: &str) {
+    let candidate = rtk_sdk::BridgeCandidate {
+        registration: pair.config().id,
+        platform: "slack".into(),
+        operator: world::OPERATOR.into(),
+    };
+    let pair = pair.config().space;
+    let opted = s.bob.endpoint.sync_bridge_consent(pair, vec![candidate]);
+    let opted = opted.await.unwrap().expect("the opt-in is published");
+    s.b.wait_accepted(opted, sdk::WAIT).await.unwrap();
+    let thread = s.bob.endpoint.space_info(pair).await.unwrap().main_thread;
+    let words = rtk_proto::Payload::Text(rtk_proto::TextPayload {
+        text: text.into(),
+        supersedes: None,
+    });
+    let mut compose = rtk_sdk::Compose::new(pair, thread, words);
+    compose.derivative_policy = rtk_proto::DerivativePolicy {
+        cross_post: rtk_proto::DerivativeValue::Allow,
+        bridge_platforms: ["slack".to_owned()].into(),
+        ..Default::default()
+    };
+    let sent = s.bob.endpoint.send(compose).await.unwrap();
+    s.b.wait_accepted(sent, sdk::WAIT).await.unwrap();
+}
+
+/// A pair with Bob that `user` started or asked for again, by the invitation to it that counts now.
 async fn started(
     s: &Scenario,
     user: Account,
@@ -358,6 +354,120 @@ fn told_unreachable(s: &Scenario) -> usize {
         .count()
 }
 
+/// A bridge whose own news of revocations and burns is too old posts nothing about a message, not even a
+/// placeholder (PRD §8.5 synchronization rule, §17.6). The message crosses once the bridge is up to
+/// date.
+#[test]
+fn a_bridge_that_is_not_up_to_date_waits_and_loses_no_message() {
+    world::on_large_stack(a_bridge_that_is_not_up_to_date_waits_and_loses_no_message_world);
+}
+async fn a_bridge_that_is_not_up_to_date_waits_and_loses_no_message_world() {
+    let _serial = SERIAL.lock().await;
+    let clock = OffsetClock::default();
+    let s = Scenario::with_clock(std::sync::Arc::new(clock.clone())).await;
+    let (id, pair, invitation) = started(&s, dan()).await;
+    let offer = consent(&s.bob, invitation).await;
+    principal::send_pair_offer(&s.bob.endpoint, &s.b, s.space, id, pair, offer)
+        .await
+        .unwrap();
+    assert_eq!(settles(&s).await, []);
+    is_in(&s, &s.bob, pair).await;
+    let registration = s.bridge.registration(id).await.unwrap();
+    writes_to_dan(&s, &registration, "hello Dan").await;
+    let wrote = s.bob.endpoint.space_info(pair).await.unwrap().cursor;
+    until(&s.member.endpoint, || async {
+        let read = s.member.endpoint.space_info(pair).await.unwrap().cursor;
+        (read >= wrote).then_some(())
+    })
+    .await;
+    let before = s.texts().len();
+
+    clock.advance(rtk_types::DurationMs::from_mins(6));
+    let stale = s.member.endpoint.require_fresh_authority().await;
+    assert_eq!(stale.unwrap_err().outcome(), Outcome::PolicyInputStale);
+    let report = s.bridge.mirror_pass(&registration).await.unwrap();
+    assert_eq!(report.deferred, Some(Outcome::PolicyInputStale));
+    assert_eq!(s.texts().len(), before);
+    let up_to_date = rtk_types::DurationMs::from_millis(0);
+    s.pass_time(&clock, up_to_date).await;
+    let report = s.bridge.mirror_pass(&registration).await.unwrap();
+    assert_eq!(s.texts()[before..], ["hello Dan"], "{report:?}");
+    assert_eq!((report.posted, report.withheld), (1, 0));
+}
+
+/// An author's opt-in counts for an hour. A bridge that was away for longer reads the space's log to
+/// its end before it says that none counts (PRD §8.5, §12.9): the renewal may be in there. Where there
+/// is none, the platform learns that a message waits.
+#[test]
+fn a_bridge_that_was_away_for_over_an_hour_looks_for_the_renewed_opt_in() {
+    world::on_large_stack(|| async {
+        for renewed in [true, false] {
+            away_for_over_an_hour(renewed).await;
+        }
+    });
+}
+async fn away_for_over_an_hour(renewed: bool) {
+    let _serial = SERIAL.lock().await;
+    let clock = OffsetClock::default();
+    let s = Scenario::with_clock(std::sync::Arc::new(clock.clone())).await;
+    let (id, pair, invitation) = started(&s, dan()).await;
+    let offer = consent(&s.bob, invitation).await;
+    principal::send_pair_offer(&s.bob.endpoint, &s.b, s.space, id, pair, offer)
+        .await
+        .unwrap();
+    assert_eq!(settles(&s).await, []);
+    is_in(&s, &s.bob, pair).await;
+    let registration = s.bridge.registration(id).await.unwrap();
+    writes_to_dan(&s, &registration, "hello Dan").await;
+    let read_up = || async {
+        let wrote = s.bob.endpoint.space_info(pair).await.unwrap().cursor;
+        until(&s.member.endpoint, || async {
+            let read = s.member.endpoint.space_info(pair).await.unwrap().cursor;
+            (read >= wrote).then_some(())
+        })
+        .await;
+    };
+    read_up().await;
+    let before = s.texts().len();
+
+    clock.advance(rtk_types::DurationMs::from_mins(61));
+    s.pass_time(&clock, rtk_types::DurationMs::from_millis(0))
+        .await;
+    if renewed {
+        hold(&s, &[pair], false);
+        let candidate = rtk_sdk::BridgeCandidate {
+            registration: registration.config().id,
+            platform: "slack".into(),
+            operator: world::OPERATOR.into(),
+        };
+        let opted = s.bob.endpoint.sync_bridge_consent(pair, vec![candidate]);
+        let opted = opted.await.unwrap().expect("a renewal is due");
+        // Some minutes later, the bridge knows from the server only that there is more to read.
+        clock.advance(rtk_types::DurationMs::from_mins(6));
+        let deadline = tokio::time::Instant::now() + sdk::WAIT;
+        while {
+            s.pass_time(&clock, rtk_types::DurationMs::from_millis(0))
+                .await;
+            s.member.endpoint.has_read_lately(pair).await.unwrap()
+        } {
+            assert!(tokio::time::Instant::now() < deadline, "the renewal");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let report = s.bridge.mirror_pass(&registration).await.unwrap();
+        assert_eq!(report.deferred, Some(Outcome::PolicyInputStale));
+        assert_eq!(s.texts().len(), before, "not even a placeholder");
+        let_go(&s);
+        s.b.wait_accepted(opted, sdk::WAIT).await.unwrap();
+        read_up().await;
+    }
+    let report = s.bridge.mirror_pass(&registration).await.unwrap();
+    let posted = &s.texts()[before..];
+    assert_eq!(posted.len(), 1, "{report:?}");
+    assert_eq!(posted[0] == "hello Dan", renewed, "{posted:?}");
+    let counted = (usize::from(renewed), usize::from(!renewed));
+    assert_eq!((report.posted, report.withheld), counted);
+}
+
 /// The bridge judges nobody by terms of the pair it is itself about to replace. The counterpart's
 /// consent waits until that change is through and then brings them in, once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -365,6 +475,7 @@ async fn a_counterparts_consent_waits_for_the_bridges_own_change_of_the_pair() {
     let _serial = SERIAL.lock().await;
     let s = Scenario::new().await;
     let (id, pair, invitation) = started(&s, dan()).await;
+    let used = invitation.clone();
     // The bridge changes the pair's terms, and the change is on its way when the consent comes.
     hold(&s, &[pair], false);
     let changed = s
@@ -390,6 +501,88 @@ async fn a_counterparts_consent_waits_for_the_bridges_own_change_of_the_pair() {
     let after = s.bridge.serve_dialogue(&registration).await.unwrap();
     assert_eq!((after.refused, after.waiting), (vec![], vec![]));
     assert_eq!(told_unreachable(&s), 0);
+    let kept = s.member.endpoint.native_admission(&used).await.unwrap();
+    assert!(kept.is_none(), "the record of a finished admission");
+}
+
+/// The broker does not answer while the invitation goes out. Dan's request is tried again, as often
+/// as it takes, and he asks once more: Bob holds one invitation.
+#[test]
+fn a_slow_broker_does_not_make_two_invitations_of_one() {
+    world::on_large_stack(slow_broker_world);
+}
+async fn slow_broker_world() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let registration = s.adopted().await;
+    let start = async || {
+        let template = s.world.pki.template(SpaceTemplate::Team);
+        s.bridge
+            .start_talking(&registration, dan(), s.bob.principal, template, false)
+            .await
+    };
+    hold(&s, &[s.space], false);
+    assert_eq!(start().await.unwrap_err().0, Outcome::DurablyQueued);
+    let_go(&s);
+    let (id, _, invitation) = started(&s, dan()).await;
+    assert_eq!(start().await.unwrap().registration, Some(id));
+    s.says(&s.alice, &s.a, "later than any invitation").await;
+    sdk::eventually(&s.bob.endpoint, || async {
+        s.bob.endpoint.space_info(s.space).await.unwrap().cursor
+            >= s.alice.endpoint.space_info(s.space).await.unwrap().cursor
+    })
+    .await;
+    let read = dialogue::read_all(&s.bob.endpoint, s.space, rtk_types::Seq(0));
+    let sent: Vec<_> = read
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|(_, said)| match said? {
+            Dialogue::PairInvitation { invitation, .. } => Some(invitation),
+            _ => None,
+        })
+        .collect();
+    assert!(!sent.is_empty() && sent.iter().all(|sent| *sent == invitation));
+}
+
+/// Bob is taken out of the space he shares with the bridge while it brings him into the pair. Dan is
+/// told once that Bob cannot be reached. Once Bob is back he finds his Welcome.
+#[test]
+fn whoever_is_away_while_being_let_in_gets_the_welcome_once_back() {
+    world::on_large_stack(away_world);
+}
+async fn away_world() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let (id, pair, invitation) = started(&s, dan()).await;
+    let offer = consent(&s.bob, invitation).await;
+    hold(&s, &[pair], true);
+    principal::send_pair_offer(&s.bob.endpoint, &s.b, s.space, id, pair, offer)
+        .await
+        .unwrap();
+    let request = carol_asks(&s).await;
+    let (_, waiting) = serves_carol(&s, request).await;
+    assert_eq!(waiting, [Outcome::DurablyQueued]);
+    let bob = s.bob.endpoint.device();
+    s.world.remove((&s.alice, &s.a), s.space, bob).await;
+    until(&s.member.endpoint, || async {
+        let here = s.member.endpoint.space_info(s.space).await.unwrap();
+        (!here.members.contains(&s.bob.principal)).then_some(())
+    })
+    .await;
+    let_go(&s);
+    let registration = s.bridge.registration(s.id).await.unwrap();
+    until(&s.member.endpoint, || async {
+        let report = s.bridge.serve_dialogue(&registration).await.unwrap();
+        (report.waiting == [Outcome::TargetUnavailable]).then_some(())
+    })
+    .await;
+    s.bridge.serve_dialogue(&registration).await.unwrap();
+    assert_eq!(told_unreachable(&s), 1);
+    s.world.join(&s.alice, &s.a, &s.bob, s.space).await;
+    assert_eq!(settles(&s).await, []);
+    is_in(&s, &s.bob, pair).await;
+    assert_eq!(told_unreachable(&s), 1);
 }
 
 /// An admission the broker does not answer in time holds up nobody else, and nobody can end it with
@@ -482,8 +675,8 @@ enum End {
     Decline,
 }
 
-/// A kept consent that cannot bring Bob in any more ends, and Dan is told once that Bob cannot be
-/// reached.
+/// A kept consent that cannot bring Bob in any more ends. Dan is told once that Bob cannot be
+/// reached, and gets another invitation out if he asks again.
 #[test]
 fn a_kept_consent_ends_with_what_it_rests_on() {
     world::on_large_stack(a_kept_consent_ends_with_what_it_rests_on_world);
@@ -495,7 +688,7 @@ async fn a_kept_consent_ends_with_what_it_rests_on_world() {
         let mut s = Scenario::with_clock(std::sync::Arc::new(clock.clone())).await;
         let second = unlisted(&mut s).await;
         let (id, pair, invitation) = started(&s, dan()).await;
-        let offer = consent(&second, invitation).await;
+        let offer = consent(&second, invitation.clone()).await;
         principal::send_pair_offer(&s.bob.endpoint, &s.b, s.space, id, pair, offer)
             .await
             .unwrap();
@@ -534,6 +727,24 @@ async fn a_kept_consent_ends_with_what_it_rests_on_world() {
         let members = s.member.endpoint.space_info(pair).await.unwrap().members;
         assert_eq!(members, [s.member.principal].into(), "{end:?}");
         assert_eq!(told_unreachable(&s), 1, "{end:?}");
+        if matches!(end, End::Invitation | End::Hour) {
+            let again = until(&s.bob.endpoint, || async {
+                let (same, _, again) = started(&s, dan()).await;
+                assert_eq!(same, id);
+                (again != invitation).then_some(again)
+            })
+            .await;
+            // MLS reads the machine's own clock and takes no key made after the leap.
+            if end == End::Hour {
+                continue;
+            }
+            let offer = consent(&s.bob, again).await;
+            principal::send_pair_offer(&s.bob.endpoint, &s.b, s.space, id, pair, offer)
+                .await
+                .unwrap();
+            assert_eq!(settles(&s).await, [], "{end:?}");
+            is_in(&s, &s.bob, pair).await;
+        }
     }
 }
 

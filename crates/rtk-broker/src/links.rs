@@ -262,7 +262,7 @@ where
         )?;
         if !response
             .await
-            .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
+            .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))??
         {
             return Err(BrokerError::not_found());
         }

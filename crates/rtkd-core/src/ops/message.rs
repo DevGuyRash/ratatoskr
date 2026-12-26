@@ -358,16 +358,25 @@ pub(super) async fn dispatch(
             crate::api::completed(operation, super::thread::page(items, &page)?)
         }
         (OperationId::ApprovalPropose, Request::ApprovalPropose(input)) => {
-            if let Some(refusal) = super::needs_device(operation, &endpoint).await? {
-                return Ok(refusal);
-            }
             // The request's typed arguments decide what the human is shown; the ask itself may
             // have been written by anyone in the space.
             let ask = endpoint
                 .endpoint()
                 .approval_ask(input.message)
                 .await
-                .map_err(domain)?;
+                .map_err(|error| match error.outcome() {
+                    // A device of the agent's operator would not help either.
+                    outcome @ (Outcome::SeparationRequired | Outcome::PolicyDenied) => {
+                        Error::refused(
+                            outcome,
+                            "a person has to decide this who holds `approval:sign` in this space and did not ask for it",
+                        )
+                    }
+                    _ => domain(error),
+                })?;
+            if let Some(refusal) = super::needs_device(operation, &endpoint).await? {
+                return Ok(refusal);
+            }
             let expiry = rtk_env::Clock::now(&rtk_env::SystemClock)
                 .saturating_add(rtk_types::DurationMs::from_mins(10));
             match endpoint

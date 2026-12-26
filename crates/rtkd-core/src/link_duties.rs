@@ -40,7 +40,7 @@ fn intake_path(context: &DispatchContext, link: LinkId) -> PathBuf {
     context
         .state_dir
         .join("drop-boxes")
-        .join(format!("{link}.json"))
+        .join(format!("{}.json", link.to_bare_string()))
 }
 
 /// Keep `intake` durably before the box serves.
@@ -253,7 +253,7 @@ async fn clear_intakes(
         let Some(link) = path
             .file_stem()
             .and_then(|name| name.to_str())
-            .and_then(|name| name.parse::<LinkId>().ok())
+            .and_then(|name| LinkId::from_bare_str(name).ok())
         else {
             continue;
         };

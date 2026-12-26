@@ -1092,6 +1092,8 @@ frame_body!(
     ops::JOIN_REQUEST
 );
 frame_body!(Accepted, caps::SIGNATURE_BINDING, ops::ACCEPTED);
+/// How long a bridge's admission handoff waits at the broker, from its invitation on.
+pub const BRIDGE_HANDOFF_KEPT: rtk_types::DurationMs = rtk_types::DurationMs::from_hours(24);
 /// The admission handoff of a bridge attachment (PRD §17.6, §4.3). The bridge endpoint is not
 /// yet a member, so the signed invitation and the bridge's signed offer cross the broker as
 /// opaque bytes: the registrant writes the invitation for the bridge it declared, the bridge

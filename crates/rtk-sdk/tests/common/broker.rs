@@ -124,6 +124,8 @@ struct Inner<P, J> {
     withhold_evidence: AtomicBool,
     /// Whether it answers for the authority feeds, and then as if nothing had ended.
     silent_feeds: AtomicBool,
+    /// Whether what it says of the feeds leaves out the head of the burns.
+    halved_feeds: AtomicBool,
     /// The devices whose own clock dates what they are told of the feeds.
     flattered: StdMutex<BTreeMap<DeviceId, rtk_env::ManualClock>>,
     /// Whether endpoints may replay the journal in their session, and the requests a restore
@@ -141,6 +143,7 @@ struct Inner<P, J> {
     /// Whether receipts reach the sender of the message they are about, as a real broker has it.
     forward_receipts: AtomicBool,
     overload_sends: AtomicU64,
+    trouble: StdMutex<Option<Outcome>>,
     ungranted_wakes: AtomicU64,
     /// By operation.
     answers: StdMutex<BTreeMap<&'static str, Answer>>,
@@ -154,6 +157,10 @@ struct Inner<P, J> {
     unreadable: StdMutex<BTreeMap<SpaceId, u64>>,
     /// How many more resumes of a space are refused, with everything else they name.
     busy: StdMutex<BTreeMap<SpaceId, u64>>,
+    /// Reports to refuse, by the space they are about.
+    unreported: StdMutex<BTreeMap<SpaceId, (u64, Outcome)>>,
+    /// The messages whose receipts were taken.
+    reported: StdMutex<BTreeSet<(SpaceId, Seq)>>,
     send_attempts: AtomicU64,
     hold_overloads: AtomicBool,
     /// The devices no commit may say it removes, and how many such commits were refused.
@@ -246,6 +253,7 @@ where
                 unknown_next_acceptance: AtomicBool::new(false),
                 withhold_evidence: AtomicBool::new(false),
                 silent_feeds: AtomicBool::new(false),
+                halved_feeds: AtomicBool::new(false),
                 flattered: StdMutex::default(),
                 serve_evidence: AtomicBool::new(false),
                 gaps: StdMutex::new(BTreeSet::new()),
@@ -257,6 +265,7 @@ where
                 receipts: AtomicU64::new(0),
                 forward_receipts: AtomicBool::new(false),
                 overload_sends: AtomicU64::new(0),
+                trouble: StdMutex::new(None),
                 ungranted_wakes: AtomicU64::new(0),
                 answers: StdMutex::default(),
                 quorum_answers: StdMutex::default(),
@@ -265,6 +274,8 @@ where
                 told: StdMutex::default(),
                 unreadable: StdMutex::default(),
                 busy: StdMutex::default(),
+                unreported: StdMutex::default(),
+                reported: StdMutex::default(),
                 send_attempts: AtomicU64::new(0),
                 hold_overloads: AtomicBool::new(false),
                 kept: StdMutex::default(),
@@ -531,6 +542,47 @@ where
         self.inner.silent_feeds.store(true, Ordering::SeqCst);
     }
 
+    /// Leave the head of the burns out of the feeds, or put it in again.
+    #[allow(dead_code)]
+    pub fn halve_feeds(&self, halved: bool) {
+        self.inner.halved_feeds.store(halved, Ordering::SeqCst);
+    }
+
+    /// `client`'s device asks for the authority feeds of its spaces and applies the answer, by which
+    /// nothing ended. Unless this broker serves its evidence journal, a hold then goes on for want of
+    /// that.
+    pub async fn read_feeds(&self, client: &rtk_sdk::BrokerClient, spaces: &[SpaceId]) {
+        self.keep_silent_about_ends();
+        for space in spaces {
+            let through = self.read(*space, Seq(0), 100_000, None).await.1;
+            let genesis = rtk_proto::JournalHead::genesis(Scope::Space(*space));
+            let head = self.signs(rtk_retention::feed::BurnFeedHead {
+                space: *space,
+                journal: rtk_proto::FeedHead {
+                    position: genesis.position,
+                    hash: genesis.hash.0,
+                },
+                through,
+                at: self.inner.clock.now(),
+            });
+            let query = rtk_broker::burn_feed::Query {
+                space: *space,
+                after: 0,
+                nonce: [0; 32],
+            };
+            let entries = Vec::new();
+            let page = rtk_broker::burn_feed::Page {
+                query,
+                entries,
+                head,
+            };
+            self.burn_sync_page(*space, Ok(page));
+        }
+        if let Err(error) = client.refresh_use_authority().await {
+            assert_eq!(error.outcome(), Outcome::JournalUnavailable);
+        }
+    }
+
     /// Date what `device` is told of the feeds by `clock`, its own wrong one, so that it notices
     /// nothing.
     pub fn flatter(&self, device: DeviceId, clock: rtk_env::ManualClock) {
@@ -558,7 +610,7 @@ where
         let feeds = self.signs(rtk_broker::endpoint_feeds::AuthorityFeeds {
             revocation_head: head,
             revoked_tokens: Vec::new(),
-            burn_head: head,
+            burn_head: head.filter(|_| !self.inner.halved_feeds.load(Ordering::SeqCst)),
             tombstones: Vec::new(),
             kt_head: None,
             kt_at: None,
@@ -631,8 +683,15 @@ where
     }
 
     pub fn overload_sends(&self, count: u64, hold: bool) {
+        *self.inner.trouble.lock().unwrap() = None;
         self.inner.overload_sends.store(count, Ordering::SeqCst);
         self.inner.hold_overloads.store(hold, Ordering::SeqCst);
+    }
+
+    /// Answer the next `count` sends with `outcome`, and store none of them.
+    pub fn refuse_sends(&self, count: u64, outcome: Outcome) {
+        self.overload_sends(count, false);
+        *self.inner.trouble.lock().unwrap() = Some(outcome);
     }
 
     /// Refuse every commit that says it removes one of `devices`, as the broker does where its
@@ -682,6 +741,35 @@ where
     /// Refuse the next `count` resumes that name `space`, as a busy one does. Its reads are answered.
     pub fn refuse_resumes(&self, space: SpaceId, count: u64) {
         self.inner.busy.lock().unwrap().insert(space, count);
+    }
+
+    /// Refuse the next `count` frames of receipts or denials that name `space` with `outcome`.
+    pub fn refuse_reports(&self, space: SpaceId, count: u64, outcome: Outcome) {
+        let mut unreported = self.inner.unreported.lock().unwrap();
+        unreported.insert(space, (count, outcome));
+    }
+
+    /// How many more reports about `space` are to be refused.
+    pub fn reports_to_refuse(&self, space: SpaceId) -> u64 {
+        let unreported = self.inner.unreported.lock().unwrap();
+        unreported.get(&space).map_or(0, |(count, _)| *count)
+    }
+
+    /// Whether a receipt for the message at `seq` of `space` was taken.
+    pub fn reported(&self, space: SpaceId, seq: Seq) -> bool {
+        let reported = self.inner.reported.lock().unwrap();
+        reported.contains(&(space, seq))
+    }
+
+    /// The refusal of a report about `spaces`, if one of them is to be refused.
+    fn report_refused(&self, spaces: impl IntoIterator<Item = SpaceId>) -> Option<Outcome> {
+        let mut unreported = self.inner.unreported.lock().unwrap();
+        let refusal = spaces
+            .into_iter()
+            .find(|space| unreported.get(space).is_some_and(|(count, _)| *count > 0))?;
+        let (count, outcome) = unreported.get_mut(&refusal)?;
+        *count -= 1;
+        Some(outcome.clone())
     }
 
     /// Close every live session (the clients reconnect and resume).
@@ -1381,15 +1469,9 @@ where
                 if self.inner.hold_overloads.load(Ordering::SeqCst) {
                     return None;
                 }
-                return Some(vec![
-                    Frame::wrap(
-                        frame.corr,
-                        &Refused {
-                            outcome: Outcome::Overloaded,
-                        },
-                    )
-                    .unwrap(),
-                ]);
+                let trouble = self.inner.trouble.lock().unwrap().clone();
+                let outcome = trouble.unwrap_or(Outcome::Overloaded);
+                return Some(vec![Frame::wrap(frame.corr, &Refused { outcome }).unwrap()]);
             }
             {
                 let mut state = self.inner.state.lock().await;
@@ -1570,6 +1652,18 @@ where
         }
         if frame.is::<Receipts>() {
             if let Ok(receipts) = frame.open::<Receipts>() {
+                let about = receipts.receipts.iter().filter_map(|receipt| {
+                    match receipt.statement.subject() {
+                        ReceiptSubject::Message(message) => Some((message.space, message.seq)),
+                        _ => None,
+                    }
+                });
+                let about: Vec<_> = about.collect();
+                let spaces = about.iter().map(|(space, _)| *space);
+                if let Some(outcome) = self.report_refused(spaces) {
+                    return Some(vec![Frame::wrap(frame.corr, &Refused { outcome }).ok()?]);
+                }
+                self.inner.reported.lock().unwrap().extend(about);
                 self.inner
                     .receipts
                     .fetch_add(receipts.receipts.len() as u64, Ordering::SeqCst);
@@ -1595,10 +1689,17 @@ where
                     }
                 }
             }
-            return None;
+            let accepted = rtk_broker::wire::Accepted {
+                seq: None,
+                data: None,
+            };
+            return Some(vec![Frame::wrap(frame.corr, &accepted).ok()?]);
         }
         if frame.is::<Denial>() {
             let denial: Denial = frame.open().ok()?;
+            if let Some(outcome) = self.report_refused([denial.message.space]) {
+                return Some(vec![Frame::wrap(frame.corr, &Refused { outcome }).ok()?]);
+            }
             let state = self.inner.state.lock().await;
             let sender = state
                 .spaces
@@ -1612,7 +1713,11 @@ where
                     }
                 }
             }
-            return None;
+            let accepted = rtk_broker::wire::Accepted {
+                seq: None,
+                data: None,
+            };
+            return Some(vec![Frame::wrap(frame.corr, &accepted).ok()?]);
         }
         if frame.is::<AttemptAppend>() {
             if self.inner.withhold_evidence.load(Ordering::SeqCst) {

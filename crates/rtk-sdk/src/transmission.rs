@@ -139,6 +139,13 @@ pub(crate) fn definite_refusal(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
     Ok(())
 }
 
+/// Whether a try of `id` before the one the broker just answered went without an answer, so that the
+/// broker may have it. Answered tries are taken off the count again ([`definite_refusal`]).
+pub(crate) fn unanswered_before(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
+    let tries = ctx.tx.get::<Retry>(RETRY, &id.0)?;
+    Ok(tries.is_some_and(|retry| retry.attempts > 1) || ctx.tx.exists(EXHAUSTED_AT, &id.0)?)
+}
+
 /// How often the broker refused `id` since it was last sealed or given a new budget.
 pub(crate) fn refusals(tx: &Tx<'_>, id: OutboxId) -> Result<u32> {
     Ok(tx.get(REFUSALS, &id.0)?.unwrap_or(0))

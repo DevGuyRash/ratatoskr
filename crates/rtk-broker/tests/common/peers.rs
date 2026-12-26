@@ -298,7 +298,7 @@ pub struct FakePeer {
     pub checkpoints: std::collections::BTreeMap<rtk_proto::Scope, (u64, rtk_proto::EntryHash)>,
     pub checkpoint_batches: usize,
     pub id: BrokerId,
-    key: SigningKey,
+    pub key: SigningKey,
     ws: WebSocketStream<Tls>,
     pending: std::collections::VecDeque<PeerMessage>,
 }

@@ -343,6 +343,42 @@ impl Pki {
             .record_handle(certificate, handle, self.now())
     }
 
+    /// `handle` is the name of `certificate`'s principal from now on, or with `Retired` no longer. The
+    /// proof shows the principal's own entry, which says so.
+    pub fn kt_named(
+        &self,
+        certificate: rtk_proto::DeviceCertificate,
+        handle: &str,
+        status: rtk_kt::HandleStatus,
+    ) -> rtk_sdk::KtProof {
+        let binding = rtk_kt::HandleBinding {
+            handle: handle.into(),
+            principal: certificate.principal,
+            status,
+            kt_position: 1,
+            forward_until: None,
+        };
+        let named = vec![rtk_kt::KtAttribute::Handle(binding)];
+        self.kt_with_attributes(certificate, named)
+    }
+    /// What this log answers over HTTPS to a request for `path` with `body`, as a broker serves it.
+    pub fn kt_answers(&self) -> impl Fn(&str, &[u8]) -> (u16, Vec<u8>) + Send + Sync + 'static {
+        let (log, clock) = (self.kt_log.clone(), self.clock.clone());
+        move |path, body| {
+            let (log, now) = (log.lock().unwrap(), clock.now());
+            if path != rtk_sdk::KT_LOOKUP_PATH {
+                return (200, log.checkpoint(now).as_bytes().to_vec());
+            }
+            let Ok(rtk_kt::LookupIdentifier::Principal(asked)) = rtk_codec::from_slice(body) else {
+                return (404, Vec::new());
+            };
+            match log.find(asked, now) {
+                Some(proof) => (200, rtk_codec::to_vec(&proof.lookup).unwrap()),
+                None => (404, Vec::new()),
+            }
+        }
+    }
+
     pub fn kt_consistency(&self, old: &rtk_kt::LogHead) -> Vec<u8> {
         self.kt_log.lock().unwrap().consistency(old)
     }

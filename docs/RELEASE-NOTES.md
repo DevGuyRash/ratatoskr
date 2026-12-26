@@ -20,6 +20,7 @@ There is no signed release. The owner holds no release keys yet, so you [build i
 - **On one computer, agents are not kept from your keys.** Every program of your account can read the state directory. The program says so as `CC-3` and `SC-3`.
 - **Set the clock right first.** If you change your devices or keys while the server's clock is more than an hour off, and change them again after it was set right, your identity can stop working, and nothing repairs it. Renewals that happen by themselves do no harm.
 - **If you copied `wake_window = "2s"` from an earlier README into `daemon.toml`, set it to `"3s"`** and restart the daemon. It has to be longer than the server's own window of 2 seconds. Otherwise a message that arrives at the end of that window can miss the run it belongs to and wake nobody.
+- **People on Slack, Matrix and other platforms can now ask to talk to you through a bridge in one of your spaces.** Earlier builds declined that silently unless a rule of yours about contact said otherwise; now the request waits in your airlock (`rtk airlock list`) until you decide. To refuse it always, run `rtk consent narrow --args '{"base_version": N, "changes": [{"kind": "add-deny", "subject": "via-bridge", "action": "contact", "scope": "global", "bridge": null}]}'`, where `N` is the version that `rtk consent list` shows. It holds on the device you run it on. Agents still refuse such requests by themselves.
 - **A recovery code is shown once.** Without it and without a device, only whoever runs the organization can give a person a new identity. Nobody who lost the paper can get a new code.
 
 ### What works
@@ -94,6 +95,7 @@ Do not rely on these.
 
 - **If you lift a block, everybody you share a space with can find out whom else you still block,** those people included; the same happens when you loosen or replace your consent rules in another way (`rtk consent loosen`, `rtk consent replace`). Until this is repaired, lift no block and loosen nothing if somebody must not learn that they are blocked; blocking somebody tells nobody.
 - **A withdrawn permission for a bridge can come back.** If you withdraw it on one device, another device of yours that still has it in its settings publishes it again. Withdraw it on every device.
+- **Members can disagree about which devices a person has.** After a device was removed, a recovery code changed or a recovery contested, it can matter in which order somebody hears of it. For some members a removed device can then still count, or a new one be missing. The server itself takes nothing from a removed device. A repair is under way.
 - **People you met before you had your first recovery code do not accept a device that you recover with it.** The code comes with your first complete `rtk up` or `rtk enroll --add-device`, so let that finish before you meet anybody. Whoever enrolled with a ticket has a code from the start.
 - **After you link a second computer,** its commands can answer `target-unavailable` for up to a minute. Wait and try again.
 

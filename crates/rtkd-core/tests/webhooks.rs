@@ -520,6 +520,11 @@ impl Running {
     }
     async fn close(self) {
         self.stop_worker().await;
+        let state = &self.alice.context.state_dir;
+        assert_eq!(
+            rtk_testkit::unportable_names(state).unwrap(),
+            Vec::<std::path::PathBuf>::new()
+        );
         self.alice.close().await;
         self.bob.close().await;
         self.custody.close().await;
@@ -1623,6 +1628,51 @@ async fn shared_egress() {
         let text = data_encoding::BASE64.encode(raw);
         assert!(!holds(&r.alice.context.state_dir, text.as_bytes()));
     }
+    r.close().await;
+}
+
+/// A person has to approve what sends messages out. Where only an agent could answer, whoever registers
+/// a webhook hears so at once.
+#[test]
+fn an_agent_does_not_approve_an_egress_webhook() {
+    world::on_large_stack(agent_approver);
+}
+async fn agent_approver() {
+    let _serial = SERIAL.lock().await;
+    let r = Running::start("", None).await;
+    r.grant(&["webhook:register:egress"]).await;
+    let (_agent, _client) = r.base.admits_agent(9401).await;
+    let register = async |approval| {
+        let request = WebhookRegisterRequest {
+            approval,
+            stance: WebhookStance::E3AtMostOnce,
+            ..r.request(WebhookKind::Egress)
+        };
+        r.alice.call::<ops::WebhookRegister>(&request).await.reply
+    };
+    let refused = |reply: Reply<WebhookView>| {
+        let said = format!("{reply:?}");
+        assert!(said.contains("a person other than you"), "{said}");
+        assert_eq!(outcome(reply), Outcome::PolicyDenied);
+    };
+    r.base.may_approve(&r.base.bob, false).await;
+    r.base.may_approve(&r.base.carol, false).await;
+    refused(register(None).await);
+    r.base.may_approve(&r.base.bob, true).await;
+    let Reply::Reported {
+        outcome: Outcome::CeremonyRequired,
+        proposal_id: Some(proposal),
+        ..
+    } = register(None).await
+    else {
+        panic!("Bob may approve it")
+    };
+    assert_eq!(
+        outcome(register(Some(proposal)).await),
+        Outcome::CeremonyRequired
+    );
+    r.base.may_approve(&r.base.bob, false).await;
+    refused(register(Some(proposal)).await);
     r.close().await;
 }
 

@@ -38,6 +38,8 @@ use tokio_util::sync::CancellationToken;
 
 /// How often a round runs. A bridge answers an invitation or a post within this long.
 const TICK: Duration = Duration::from_secs(5);
+/// How often the bridge reads again what the log says of a few members of its spaces.
+const LOOKUPS: Duration = Duration::from_secs(10);
 /// The configured name of the app-level token that opens Slack's socket. Slack refuses it for
 /// posting and for files, and refuses the bot token, which does both, for the socket.
 const SLACK_SOCKET: &str = "slack-socket";
@@ -335,6 +337,10 @@ async fn run<G: Gate + 'static>(
     if platform == rtk_bridges::Platform::Voice {
         return crate::phone::run(context, uses, workers, role, stop).await;
     }
+    let _lookups = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(keep_lookups(
+        context.clone(),
+        role.config.spaces.clone(),
+    )));
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut callback: Option<Callback<G>> = None;
@@ -379,6 +385,29 @@ async fn run<G: Gate + 'static>(
     }
     if let Err(error) = uses.tell_rejections(true).await {
         tracing::warn!(outcome = %error.outcome(), "rejected signatures stay on the custodian's record alone");
+    }
+}
+
+/// Keep what the log says of the members of `spaces` fresh, so that somebody on the platform can ask
+/// for one of them by name (PRD §17.6 "Start talking"). It goes on beside the rounds, so that a slow
+/// log holds up no post.
+async fn keep_lookups(context: Arc<DispatchContext>, spaces: Vec<rtk_types::SpaceId>) {
+    let mut ticker = tokio::time::interval(LOOKUPS);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticker.tick().await;
+        let Ok(runtime) = context.endpoint() else {
+            continue;
+        };
+        let Ok(kt) = runtime.kt_reader().await else {
+            continue;
+        };
+        for space in &spaces {
+            // The bridge is in none of them before somebody attached it there.
+            if let Err(error) = runtime.endpoint().keep_member_lookups(&kt, *space).await {
+                tracing::debug!(%space, outcome = %error.outcome(), "members' names not read again");
+            }
+        }
     }
 }
 
@@ -655,7 +684,7 @@ pub(crate) async fn assemble<G: Gate + 'static>(
             runtime.bridge_signer()?,
             crate::ops::notify::milestones()?,
         )
-        .with_kt(runtime.kt_source().await)
+        .with_kt(runtime.kt_reader().await.ok())
         .with_media(media),
     );
     Ok(Assembled {
