@@ -684,6 +684,8 @@ pub enum GateCall {
     },
     /// Read the installed, reviewed adapter classes without planning or invoking a use.
     AdapterClasses { operations: Vec<(String, String)> },
+    /// Metadata with a page starting at this inclusive sequence.
+    ExplainPage { handle: SecretHandleId, after: u64 },
     /// Signed uses still awaiting durable enqueue by this principal.
     Unposted { principal: PrincipalId, after: u64 },
     /// The endpoint has durably queued these ledger sequence numbers.
@@ -717,6 +719,7 @@ impl GateCall {
             self,
             Self::Inventory { .. }
                 | Self::Explain { .. }
+                | Self::ExplainPage { .. }
                 | Self::Ledger { .. }
                 | Self::Unposted { .. }
                 | Self::Queued { .. }

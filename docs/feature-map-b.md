@@ -255,7 +255,7 @@ Column meanings: **owning crate** holds the feature's logic and typed outcomes; 
 | Feature ID | Name | Owning crate | Other crates touched | How an e2e or integration test proves it |
 |---|---|---|---|---|
 | DIAG-21.1-EXPLAIN | rtk explain (17 kinds) | rtk-explain | rtk-sdk, rtk-cli, rtkd-core | Integration tests exercise typed traces, including an earlier wake after edits to the sender’s role. |
-| DIAG-21.1-EXPLAIN-SECRET | Explain secret, never the value | rtk-explain | rtk-secrets, rtk-custodian | e2e: `rtk explain secret` shows class, budget, uses and labels, and a canary scan of its output finds no value. |
+| DIAG-21.1-EXPLAIN-SECRET | Explain secret, never the value | rtk-explain | rtk-secrets, rtk-custodian | e2e: `rtk explain secret` shows class, budget, uses and labels, and a canary scan of its output finds no value. Continue at `detail.observed.ledger_next` with `rtk explain secret HANDLE@SEQUENCE` until it is null. |
 | DIAG-21.1-EXPLAIN-CONSENT-REVEAL | Consent-denial disclosure limited by reveal | rtk-policy | rtk-explain | e2e: a denial by a consent rule without `reveal` reports a uniform denial with no cause, and with `reveal` names the rule. |
 | DIAG-21.1-EXPLAIN-REGISTRATIONS | Explain link/webhook/bridge/notify | rtk-explain | rtk-labels, rtk-sdk, rtkd-core, rtk-links, rtk-webhooks, rtk-bridges | Integration tests check confirmed posts and placeholders, notice acknowledgments, authenticated ingest, egress confirmations and the latest ping receipt. Missing or older history remains unknown. |
 | DIAG-21.1-EXPLAIN-REVOCATION | Explain revocation | rtk-explain | rtk-identity, rtk-kt, rtk-sdk | e2e: after revoking a device, explain shows the KT position, propagation to each space, and what was cut off. |

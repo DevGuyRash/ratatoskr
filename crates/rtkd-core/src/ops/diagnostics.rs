@@ -435,8 +435,13 @@ async fn explain(
             }
             crate::api::completed(operation, result)?
         }
-        rtk_api::dto::ExplainTarget::Secret(id) => {
-            let panel = secret_panel(context, *id).await?;
+        rtk_api::dto::ExplainTarget::Secret(id)
+        | rtk_api::dto::ExplainTarget::SecretLedger { handle: id, .. } => {
+            let after = match &input.target {
+                rtk_api::dto::ExplainTarget::SecretLedger { after, .. } => *after,
+                _ => 0,
+            };
+            let panel = secret_page(context, *id, after).await?;
             let mut result = metadata_result(input.target.clone());
             result.detail = Some(
                 serde_json::to_value(&panel).map_err(|_| Error::malformed("secret metadata"))?,
@@ -446,7 +451,7 @@ async fn explain(
                     rtk_secrets::custody::CarryMode::S2Contained => rtk_api::dto::SecretMode::Contained, rtk_secrets::custody::CarryMode::S3 => rtk_api::dto::SecretMode::Readable },
                 budget_mode: match panel.policy.budget.mode { rtk_secrets::budget::BudgetMode::None => rtk_api::dto::SecretBudgetMode::None, rtk_secrets::budget::BudgetMode::Partitioned => rtk_api::dto::SecretBudgetMode::Partitioned,
                     rtk_secrets::budget::BudgetMode::Sequenced => rtk_api::dto::SecretBudgetMode::Sequenced },
-                spending: panel.ledger.iter().filter(|entry| matches!(entry.statement.event, rtk_custodian::LedgerEvent::Use) && entry.statement.outcome.is_none()).count() as u64,
+                spending: panel.performed,
                 policy: "owner-signed use policy; structured metadata and signed use ledger are in detail".into(), uses: panel.ledger.iter().filter_map(|entry| entry.statement.use_class.map(|use_class| rtk_api::dto::SecretUseTrace {
                     attempt: entry.statement.attempt, use_class, at: entry.statement.at, outcome: entry.statement.outcome.clone(),
                 })).collect(), relays: vec![], creation_path: panel.creation, echo_records: vec![] });
@@ -894,13 +899,21 @@ pub(super) async fn secret_panel(
     context: &DispatchContext,
     handle: rtk_types::SecretHandleId,
 ) -> Result<rtk_custodian::lifecycle::Explanation> {
+    secret_page(context, handle, 0).await
+}
+
+async fn secret_page(
+    context: &DispatchContext,
+    handle: rtk_types::SecretHandleId,
+    after: u64,
+) -> Result<rtk_custodian::lifecycle::Explanation> {
     let runtime = context.endpoint()?;
     let custodian = context
         .custodian
         .as_ref()
         .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "custodian peer"))?;
     match custodian
-        .gate(rtk_custodian::protocol::GateCall::Explain { handle })
+        .gate(rtk_custodian::protocol::GateCall::ExplainPage { handle, after })
         .await?
     {
         rtk_custodian::protocol::GateAnswer::Explained(panel)
@@ -2379,7 +2392,6 @@ fn secret_item(
         rtk_labels::guarantees::evaluate(id, &rtk_labels::Bounds::ok(), &Default::default(), None)
             .map_err(domain)
     };
-    let mut spent = std::collections::BTreeMap::new();
     let mut uses = Vec::new();
     let mut echoes = Vec::new();
     for signed in &panel.ledger {
@@ -2405,16 +2417,6 @@ fn secret_item(
             },
             _ => UseCharge::Uncounted,
         };
-        if let Some(stamp) = entry.stamp {
-            spent.insert(
-                rtk_codec::to_vec(&stamp).map_err(|_| Error::malformed("secret spend stamp"))?,
-                match stamp {
-                    rtk_secrets::budget::SpendStamp::Sequenced { uses, .. } => uses,
-                    rtk_secrets::budget::SpendStamp::Partitioned { .. } => 1,
-                    _ => 0,
-                },
-            );
-        }
         uses.push(SecretUse {
             at: entry.at,
             class,
@@ -2454,7 +2456,7 @@ fn secret_item(
                 rtk_secrets::budget::BudgetMode::Sequenced => SecretBudgetMode::Sequenced,
             },
             count: policy.budget.count,
-            spent: spent.values().copied().sum(),
+            spent: panel.spent,
             remaining_as_of: now,
             rates: vec![],
             aggregate_rate: None,

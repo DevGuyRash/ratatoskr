@@ -369,7 +369,11 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
             .await
             .map_or_else(refused, |()| GateAnswer::Done),
         GateCall::Explain { handle } => custodian
-            .explain(handle)
+            .explain_page(handle, None)
+            .await
+            .map_or_else(refused, GateAnswer::Explained),
+        GateCall::ExplainPage { handle, after } => custodian
+            .explain_page(handle, Some(after))
             .await
             .map_or_else(refused, GateAnswer::Explained),
         GateCall::AdapterClasses { operations } => {
