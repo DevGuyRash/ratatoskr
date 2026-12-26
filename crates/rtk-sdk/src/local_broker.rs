@@ -438,8 +438,13 @@ pub(crate) fn project_rights(
     use rtk_broker::policy::{Departure, rights};
     let mut departures = BTreeMap::new();
     let mut expires = BTreeMap::new();
+    let mut wake_limits = BTreeMap::new();
     for principal in record.policy.rights.keys() {
         let expected = crate::space::expected_rights(&record.policy, *principal);
+        let limits = crate::authority::wake_limits(record, *principal, ctx.now);
+        if limits != rtk_broker::policy::WakeLimits::default() {
+            wake_limits.insert(*principal, limits);
+        }
         let ceiling = crate::authority::wake_restriction(record, *principal, ctx.now);
         let mut departure = Departure::default();
         for name in rights::ALL.into_iter().chain(rights::TOLD) {
@@ -492,6 +497,7 @@ pub(crate) fn project_rights(
     }
     let mut policy = base.with_departures(&departures);
     policy.expires = expires;
+    policy.wake_limits = wake_limits;
     Ok(policy)
 }
 

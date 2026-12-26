@@ -404,6 +404,7 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
         interrupt: false,
         multicast: false,
         targets: rtk_wake::WakeTargetScope::Any,
+        sender_limit: None,
         valid_from: None,
         valid_until: None,
     };

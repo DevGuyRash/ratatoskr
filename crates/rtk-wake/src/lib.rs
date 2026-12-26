@@ -244,6 +244,9 @@ pub struct WakeRights {
     pub multicast: bool,
     /// The principals this proof covers.
     pub targets: WakeTargetScope,
+    /// Per-holder cap in the existing sender window (§11.3). Never increases the operator budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_limit: Option<u32>,
     /// First sequence at which this proof is valid, inclusive.
     pub valid_from: Option<Seq>,
     /// Last sequence at which this proof is valid, inclusive.
@@ -258,6 +261,7 @@ impl WakeRights {
             interrupt: false,
             multicast: false,
             targets: WakeTargetScope::default(),
+            sender_limit: None,
             valid_from: None,
             valid_until: None,
         }
@@ -409,6 +413,7 @@ impl RoleId {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 enum BudgetKey {
     Sender(PrincipalId),
+    LocalSender(SpaceId, PrincipalId),
     Recipient(PrincipalId),
     Group(SpaceId),
     Role(RoleId),
@@ -471,11 +476,57 @@ impl WakeBudgetLedger {
         group: Option<SpaceId>,
         role: Option<&RoleId>,
     ) -> bool {
+        self.try_consume_limited(now, sender, recipient, group, role, None)
+    }
+
+    /// One endpoint shares its operator budgets across spaces. A role in one
+    /// space must not count grants from another space against its holder.
+    pub fn try_dispatch(
+        &mut self,
+        now: Timestamp,
+        space: SpaceId,
+        sender: PrincipalId,
+        recipient: PrincipalId,
+        sender_limit: Option<u32>,
+    ) -> bool {
+        let key = BudgetKey::LocalSender(space, sender);
+        let local = self
+            .buckets
+            .entry(key.clone())
+            .or_insert_with(|| WakeBudget::new(u32::MAX, self.default_sender.window));
+        local.reset_if_expired(now);
+        if sender_limit.is_some_and(|limit| local.used >= limit)
+            || !self.try_consume(now, sender, recipient, Some(space), None)
+        {
+            return false;
+        }
+        if let Some(local) = self.buckets.get_mut(&key) {
+            local.try_take(now, 1);
+        }
+        true
+    }
+
+    /// Check the current role cap against actual sender usage, including charges before
+    /// an edit or restart. A denial consumes nothing in any bucket.
+    fn try_consume_limited(
+        &mut self,
+        now: Timestamp,
+        sender: PrincipalId,
+        recipient: PrincipalId,
+        group: Option<SpaceId>,
+        role: Option<&RoleId>,
+        sender_limit: Option<u32>,
+    ) -> bool {
         let sender_key = BudgetKey::Sender(sender);
         let recipient_key = BudgetKey::Recipient(recipient);
-        self.buckets
+        let sending = self
+            .buckets
             .entry(sender_key.clone())
             .or_insert_with(|| self.default_sender.clone());
+        sending.reset_if_expired(now);
+        if sender_limit.is_some_and(|limit| sending.used >= limit) {
+            return false;
+        }
         self.buckets
             .entry(recipient_key.clone())
             .or_insert_with(|| self.default_recipient.clone());
@@ -673,7 +724,7 @@ pub fn grant_wake(input: WakeGrantInput<'_>) -> Result<WakeGrant, WakeError> {
             coalesced_level: Some(covering_level),
         });
     }
-    if !budgets.try_consume(now, sender, recipient, group, role) {
+    if !budgets.try_consume_limited(now, sender, recipient, group, role, rights.sender_limit) {
         return Ok(WakeGrant {
             requested,
             granted: WakeLevel::None,

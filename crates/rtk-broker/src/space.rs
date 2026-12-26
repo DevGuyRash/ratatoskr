@@ -3759,7 +3759,10 @@ where
             cycles: self.cycles.clone(),
             records: Vec::new(),
         };
-        let rights = wake_rights(role_rights, caller.probationary);
+        let mut rights = wake_rights(role_rights, caller.probationary);
+        if let Some(limits) = self.policy.wake_limits.get(&caller.principal) {
+            limits.apply(&mut rights);
+        }
         let members = self.roster.principals();
         let mut grants = BTreeMap::new();
         let mut joins = BTreeMap::new();

@@ -44,6 +44,7 @@ fn snapshot(now: Timestamp) -> std::result::Result<PolicySnapshot, Error> {
                 interrupt: true,
                 multicast: true,
                 targets: rtk_wake::WakeTargetScope::Any,
+                sender_limit: None,
                 valid_from: None,
                 valid_until: None,
             },

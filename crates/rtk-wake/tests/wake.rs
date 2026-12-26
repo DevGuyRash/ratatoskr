@@ -28,6 +28,7 @@ fn rights(level: WakeLevel) -> WakeRights {
         interrupt: level == WakeLevel::Interrupt,
         multicast: false,
         targets: WakeTargetScope::Any,
+        sender_limit: None,
         valid_from: None,
         valid_until: None,
     }
@@ -787,4 +788,57 @@ fn quiet_hours_follow_the_recipients_clock_and_pass_midnight() {
         assert!(!tightens(Some(&night), new), "{new:?}");
     }
     assert!(!tightens(Some(&stricter), Some(&longer)));
+}
+
+#[test]
+fn a_role_cap_counts_prior_grants_across_edits_and_checkpoint_restore() {
+    let mut ledger = WakeBudgetLedger::new(budget(3), budget(3));
+    let mut coalescer = WakeCoalescer::new(DurationMs::ZERO);
+    let mut proof = rights(WakeLevel::Normal);
+    let request = WakeRequest::new(WakeLevel::Normal, [principal(2)]).unwrap();
+    let grant =
+        |ledger: &mut WakeBudgetLedger, coalescer: &mut WakeCoalescer, proof: &WakeRights, at| {
+            let mut input = grant_input(&request, proof, ledger, coalescer);
+            input.now = time(at);
+            grant_wake(input).unwrap()
+        };
+    assert_eq!(
+        grant(&mut ledger, &mut coalescer, &proof, 1).granted,
+        WakeLevel::Normal
+    );
+    let history = WakeHistory::capture(&ledger, &coalescer, &NO_CYCLES, time(2));
+    let (mut ledger, mut coalescer, _) = history.restore(budget(3), budget(3), DurationMs::ZERO);
+    proof.sender_limit = Some(1);
+    assert_eq!(
+        grant(&mut ledger, &mut coalescer, &proof, 3).reason,
+        Some(WakeReason::RateLimit)
+    );
+    proof.sender_limit = Some(2);
+    assert_eq!(
+        grant(&mut ledger, &mut coalescer, &proof, 4).granted,
+        WakeLevel::Normal
+    );
+    proof.sender_limit = Some(1);
+    assert_eq!(
+        grant(&mut ledger, &mut coalescer, &proof, 60_001).granted,
+        WakeLevel::Normal
+    );
+}
+
+#[test]
+fn role_limits_at_dispatch_are_local_to_a_space_and_cannot_raise_operator_limits() {
+    let mut ledger = WakeBudgetLedger::new(budget(2), budget(4));
+    let mut dispatch = |space, limit| {
+        ledger.try_dispatch(
+            time(10),
+            rtk_types::SpaceId::from_bytes([space; 16]),
+            principal(1),
+            principal(2),
+            limit,
+        )
+    };
+    assert!(dispatch(1, None));
+    assert!(!dispatch(1, Some(1)));
+    assert!(dispatch(2, Some(1)));
+    assert!(!dispatch(2, Some(10)));
 }

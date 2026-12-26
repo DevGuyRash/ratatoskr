@@ -100,6 +100,7 @@ pub fn snapshot() -> PolicySnapshot {
                 interrupt: true,
                 multicast: true,
                 targets: rtk_wake::WakeTargetScope::Any,
+                sender_limit: None,
                 valid_from: None,
                 valid_until: None,
             },

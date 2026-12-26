@@ -853,15 +853,18 @@ pub(crate) fn wake_rights(ctx: &Ctx<'_>, record: &SpaceRecord, sender: Principal
     } else {
         WakeLevel::None
     };
-    WakeRights {
+    let mut rights = WakeRights {
         ceiling: held.min(ceiling),
         interrupt: ceiling == WakeLevel::Interrupt
             && (holds("interrupt") || holds("wake:interrupt")),
         multicast: holds("wake:multicast"),
         targets: WakeTargetScope::Any,
+        sender_limit: None,
         valid_from: None,
         valid_until: None,
-    }
+    };
+    crate::authority::wake_limits(record, sender, ctx.now).apply(&mut rights);
+    rights
 }
 
 /// The recipient's wake consent ceiling (§12.9).
@@ -1165,10 +1168,13 @@ fn gate(
         // Retrying the same logical message is not a new wake or a new cycle edge (§10.1).
         // Each sender and this recipient have a wake budget (§11.5): past it the message is
         // delivered without a wake (`wake-downgraded: rate-limit`).
-        if !runtime
-            .budgets
-            .try_consume(ctx.now, entry.sender, me, Some(message.space), None)
-        {
+        if !runtime.budgets.try_dispatch(
+            ctx.now,
+            message.space,
+            entry.sender,
+            me,
+            rights.sender_limit,
+        ) {
             level = WakeLevel::None;
         } else if let Ok(rtk_wake::CycleDecision::Quarantine(_)) =
             cycles.record_edge(ctx.now, entry.sender, me)

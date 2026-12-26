@@ -1143,6 +1143,15 @@ fn constraint_text(constraint: &Constraint) -> String {
         }
         Constraint::NoExternalEffects => "no-external-effects".to_owned(),
         Constraint::Named(name) => format!("named:{name}"),
+        Constraint::WakeBudget(maximum) => format!("wake-budget:{maximum}"),
+        Constraint::WakeTargets(targets) => format!(
+            "wake-targets:{}",
+            targets
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
     }
 }
 
@@ -1184,6 +1193,23 @@ fn parse_constraint(value: &str) -> Result<Constraint, PolicyError> {
             .parse()
             .map(Constraint::Target)
             .map_err(|_| PolicyError::InvalidToken);
+    }
+    if let Some(value) = value.strip_prefix("wake-budget:") {
+        return value
+            .parse()
+            .map(Constraint::WakeBudget)
+            .map_err(|_| PolicyError::InvalidToken);
+    }
+    if let Some(value) = value.strip_prefix("wake-targets:") {
+        let mut targets = BTreeSet::new();
+        if !value.is_empty() {
+            for target in value.split(',') {
+                if !targets.insert(target.parse().map_err(|_| PolicyError::InvalidToken)?) {
+                    return Err(PolicyError::InvalidToken);
+                }
+            }
+        }
+        return Ok(Constraint::WakeTargets(targets));
     }
     if let Some(value) = value.strip_prefix("wake:") {
         return value

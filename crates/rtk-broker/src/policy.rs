@@ -169,6 +169,9 @@ pub struct SpacePolicy {
     /// for everyone, and becomes readable with the card.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub awaiting_card: bool,
+    /// Effective restrictions, without the sealed role names (§11.3).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub wake_limits: BTreeMap<PrincipalId, WakeLimits>,
     /// First instant at which a published right no longer counts (§8.4, §12.2).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub expires: BTreeMap<PrincipalId, BTreeMap<Right, Timestamp>>,
@@ -242,6 +245,7 @@ impl SpacePolicy {
             webhooks: true,
             awaiting_card: false,
             expires: BTreeMap::new(),
+            wake_limits: BTreeMap::new(),
         }
     }
 
@@ -313,6 +317,7 @@ impl SpacePolicy {
     pub fn assigned(&self) -> Self {
         let mut policy = self.clone();
         policy.expires.clear();
+        policy.wake_limits.clear();
         policy.assignments = self
             .assignments
             .iter()
@@ -367,6 +372,11 @@ impl SpacePolicy {
         unchanged.generation = self.generation;
         // Extending a deadline confers authority just as adding the right does.
         self.assigned() == unchanged
+            && current.wake_limits.iter().all(|(principal, before)| {
+                self.wake_limits
+                    .get(principal)
+                    .is_some_and(|after| after.tightens(before))
+            })
             && current.expires.iter().all(|(principal, ends)| {
                 ends.iter().all(|(right, end)| {
                     self.expires
@@ -593,6 +603,32 @@ pub fn authorize(
     }
 }
 
+/// The intersection of a member's live role restrictions (§11.3).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeLimits {
+    pub targets: Option<BTreeSet<PrincipalId>>,
+    pub maximum: Option<u32>,
+}
+
+impl WakeLimits {
+    pub fn apply(&self, rights: &mut WakeRights) {
+        if let Some(allowed) = &self.targets {
+            rights.targets = WakeTargetScope::AllowList(allowed.clone());
+        }
+        rights.sender_limit = self.maximum;
+    }
+
+    fn tightens(&self, prior: &Self) -> bool {
+        prior
+            .maximum
+            .is_none_or(|old| self.maximum.is_some_and(|new| new <= old))
+            && prior
+                .targets
+                .as_ref()
+                .is_none_or(|old| self.targets.as_ref().is_some_and(|new| new.is_subset(old)))
+    }
+}
+
 /// The wake rights a principal's roles give it (§11.3): `wake:normal` and `wake:urgent` set the
 /// ordinary ceiling, `wake:interrupt` is its own right, `wake:multicast` wakes a whole role, and
 /// a probationary identity never multicasts (§13.3).
@@ -609,6 +645,7 @@ pub fn wake_rights(role_rights: &BTreeSet<Right>, probationary: bool) -> WakeRig
         interrupt: holds(role_rights, rights::WAKE_INTERRUPT),
         multicast: !probationary && holds(role_rights, rights::WAKE_MULTICAST),
         targets: WakeTargetScope::Any,
+        sender_limit: None,
         valid_from: None,
         valid_until: None,
     }

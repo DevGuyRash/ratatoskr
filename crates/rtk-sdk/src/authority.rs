@@ -347,6 +347,33 @@ fn rules_of(
     record.policy.rules(principal)
 }
 
+/// Role restrictions apply to activation, never to ordinary delivery. Intersect
+/// every live role, including inherited roles, before projecting to the broker (§11.3).
+pub(crate) fn wake_limits(
+    record: &SpaceRecord,
+    principal: PrincipalId,
+    now: Timestamp,
+) -> rtk_broker::policy::WakeLimits {
+    let mut limits = rtk_broker::policy::WakeLimits::default();
+    for constraint in record
+        .policy
+        .roles_of(principal, Some(now))
+        .flat_map(|role| &role.constraints)
+    {
+        match constraint {
+            Constraint::WakeTargets(allowed) => match &mut limits.targets {
+                None => limits.targets = Some(allowed.clone()),
+                Some(current) => current.retain(|p| allowed.contains(p)),
+            },
+            Constraint::WakeBudget(maximum) => {
+                limits.maximum = Some(limits.maximum.unwrap_or(u32::MAX).min(*maximum));
+            }
+            _ => {}
+        }
+    }
+    limits
+}
+
 /// The highest wake level the constraints on `principal` leave it (§11.2, §12.2).
 pub(crate) fn wake_restriction(
     record: &SpaceRecord,
@@ -377,7 +404,10 @@ pub(crate) fn constraints_on(
             record
                 .policy
                 .roles_of(principal, Some(now))
-                .flat_map(|role| role.constraints.iter().cloned()),
+                .flat_map(|role| &role.constraints)
+                // These govern grants above, not operations or delegated capabilities.
+                .filter(|c| !matches!(c, Constraint::WakeTargets(_) | Constraint::WakeBudget(_)))
+                .cloned(),
         )
         .collect()
 }
