@@ -413,6 +413,15 @@ impl EnrollAs {
 }
 
 impl EndpointRuntime {
+    /// Refuse an incompatible installation before any of its services start.
+    pub fn check_layout(state_dir: &Path) -> Result<()> {
+        let path = state_dir.join("endpoint.db");
+        if path.try_exists()? {
+            Endpoint::check_layout(&path).map_err(|error| assembly(error, RECORDS))?;
+        }
+        Ok(())
+    }
+
     /// Open the endpoint in `state_dir` as whoever it belongs to, or create a local agent's.
     pub async fn open(state_dir: &Path) -> Result<Self> {
         Self::open_or_enroll(state_dir, None, Arc::new(rtk_env::SystemClock)).await
@@ -453,6 +462,7 @@ impl EndpointRuntime {
         asked: Option<&EnrollAs>,
         clock: Arc<dyn Clock>,
     ) -> Result<Self> {
+        Self::check_layout(state_dir)?;
         let monitoring = crate::monitoring::load(state_dir)?;
         #[cfg(windows)]
         rtk_ipc::ensure_secure_socket_dir(state_dir)?;
@@ -1622,6 +1632,7 @@ impl EndpointRuntime {
         rtk_ipc::ensure_secure_socket_dir(state_dir)?;
         #[cfg(unix)]
         std::fs::create_dir_all(state_dir)?;
+        Self::check_layout(state_dir)?;
         let keystore = open_keystore(state_dir)?;
         for name in crate::second_device::CONTROLLER_KEYS {
             signing_key(keystore.as_ref(), name, KeyClass::Controller)?;

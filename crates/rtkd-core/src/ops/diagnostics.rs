@@ -1144,7 +1144,24 @@ async fn explain_endpoint(
         });
     }
     let receipts = endpoint.receipts(message).await.map_err(domain)?;
+    let mut device_receipts = Vec::new();
     for receipt in &receipts {
+        // §9.2. The SDK verified the broker's deletion claim. Its tombstone is
+        // in burns below, and its expiry outcomes belong alongside other denials.
+        if matches!(receipt.issuer(), rtk_proto::Issuer::Broker(_))
+            && receipt.kind() == rtk_proto::ReceiptKind::Burned
+        {
+            for (_, outcome) in receipt.expiry() {
+                denials.push(rtk_api::dto::DenialTrace {
+                    outcome: outcome.clone(),
+                    published_reason: None,
+                    retry_after: None,
+                    meaning: Some("Reported by the broker at deletion.".into()),
+                });
+            }
+            continue;
+        }
+        device_receipts.push(receipt_trace(receipt)?);
         let stage = match receipt.kind() {
             rtk_proto::ReceiptKind::DeliveredToEndpoint => rtk_api::dto::TraceStage::Delivered,
             rtk_proto::ReceiptKind::DispatchAttempted => rtk_api::dto::TraceStage::Dispatched,
@@ -1260,10 +1277,7 @@ async fn explain_endpoint(
                 outcome: trace.wake_outcome.clone(),
                 tier: receipts.iter().rev().find_map(rtk_proto::Receipt::tier),
             }),
-            receipts: receipts
-                .iter()
-                .map(receipt_trace)
-                .collect::<Result<Vec<_>>>()?,
+            receipts: device_receipts,
             denials,
             budgets: reserved
                 .map(|budget| rtk_api::dto::BudgetTrace {
