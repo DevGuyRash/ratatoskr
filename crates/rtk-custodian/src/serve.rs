@@ -316,6 +316,14 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
             .await
             .map_or_else(refused, |()| GateAnswer::Done),
         GateCall::Use(call) => GateAnswer::Use(custodian.use_secret(*call).await),
+        GateCall::ActivatedGrants {
+            space,
+            policy,
+            grants,
+        } => custodian
+            .record_activation(space, &policy, &grants)
+            .await
+            .map_or_else(refused, |()| GateAnswer::Done),
         GateCall::RecordGrant(call) => custodian
             .record_controller_grant(*call)
             .await

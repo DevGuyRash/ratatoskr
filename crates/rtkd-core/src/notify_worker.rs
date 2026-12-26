@@ -448,8 +448,8 @@ impl<G: Gate> SecretUse<G> {
         Ok((call, record))
     }
 
-    /// A reveal-equivalent use needs the controller's grant on the custodian's record before
-    /// its first use (PRD §7.11 D4); the record is published to the secret's space.
+    /// Recheck the controller grant in the current cell (§25 D4).
+    /// Only the creator publishes the grant, at activation.
     async fn grant(&self, handle: SecretHandleId, wanted: &BoundUse) -> Result<()> {
         let name = wanted.name.clone();
         let (call, record) = self.call(handle, wanted, UseEffect::Internal, None).await?;
@@ -465,8 +465,7 @@ impl<G: Gate> SecretUse<G> {
             .recipients
             .iter()
             .any(|recipient| recipient.agent && recipient.principal == me);
-        let key = (handle, name);
-        if !agent || !reveal_equivalent || self.uses.recorded(&key) {
+        if !agent || !reveal_equivalent {
             return Ok(());
         }
         match self
@@ -475,13 +474,12 @@ impl<G: Gate> SecretUse<G> {
             .await
             .map_err(|error| Error::refused(error.outcome(), "controller grant"))?
         {
-            GateAnswer::Grant(ledger) => self.publish(&ledger, verifies(&wanted.name)).await?,
+            GateAnswer::Grant(_) => {}
             GateAnswer::Refused(outcome) => {
                 return Err(Error::refused(outcome, "controller grant"));
             }
             _ => return Err(Error::malformed("controller grant reply")),
         }
-        self.uses.record(key);
         Ok(())
     }
 

@@ -107,7 +107,7 @@ impl DispatchContext {
 
 /// A lost reply leaves the same duty as a crash before enqueue. The signed
 /// scope survives revocation. Queueing is idempotent across a lost acknowledgment.
-async fn drain_uses(runtime: &EndpointRuntime, custodian: &CustodianPeer) -> Result<()> {
+pub(crate) async fn drain_uses(runtime: &EndpointRuntime, custodian: &CustodianPeer) -> Result<()> {
     let principal = runtime.principal();
     let mut after = 0;
     let mut failed = Ok(());

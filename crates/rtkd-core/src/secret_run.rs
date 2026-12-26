@@ -936,11 +936,11 @@ mod implementation {
             peer.accept_in_cell(payload, record.facts.clone(), cell).await?;
             crate::secret_state::note_held(&context.state_dir, mount.handle, record.policy.generation).await?;
             let binding = Binding { endpoint: endpoint.endpoint().clone(), peer: peer.clone(), policy_keys, principal, record, state_dir: context.state_dir.clone(), revoked, clauses, key, attestation, parameters, enforcement: report.x.class, budget, behalf, begun: begun.clone(), used: used.clone() };
-            // D4: each mounted pass-through clause's grant is recorded before any use.
+            // Recheck D4 in this cell. Only the creator publishes the grant.
             for clause in binding.clauses.iter().filter(pass_through) {
                 let grant_call = binding.call(random_id(), UseEffect::Internal, &clause.name, None, None, None).await?;
                 match peer.gate(GateCall::RecordGrant(Box::new(grant_call))).await? {
-                    GateAnswer::Grant(ledger) => binding.ledger(ledger, &client).await?,
+                    GateAnswer::Grant(_) => {},
                     GateAnswer::Refused(outcome) => return Err(peer.refusal(outcome)),
                     _ => return Err(Error::malformed("controller grant ledger")),
                 }

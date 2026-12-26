@@ -603,6 +603,88 @@ async fn an_expired_activation_proposal_activates_nothing_postgres() {
     expired_activation(common::Backend::Postgres).await;
 }
 
+/// D4: a confirmed grant is already visible before any use. Two first
+/// mounts and a restart do not create new grants. A rotation does.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pass_through_grants_follow_activation_and_rotation() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    let (handle, proposal) = fixture.import(&canary).await;
+    completed(
+        fixture
+            .daemon
+            .call::<ops::Confirm>(&fixture.confirm(&proposal).await)
+            .await,
+    );
+    let view = completed(
+        fixture
+            .daemon
+            .call::<ops::SecretGet>(&SecretRequest { handle })
+            .await,
+    );
+    let label = format!("revealed by equivalence to {}", fixture.up.principal);
+    assert!(view.handle.decode().unwrap().labels().contains(&label));
+    let grants = fixture.ledger(handle).await;
+    assert_eq!(grants.len(), 1);
+    let grant = &grants[0];
+    assert_eq!(grant.event, rtk_custodian::LedgerEvent::Grant);
+    assert!(grant.reveal_equivalent && grant.stamp.is_none());
+    assert_eq!(grant.use_name, "contained-0");
+    assert_eq!(grant.destination, fixture.api.origin());
+    let scope = grant.scope.unwrap();
+    assert_eq!(scope.generation.0, 1);
+    assert_eq!(scope.grantee, Some(fixture.up.principal));
+    fixture.restart(None).await;
+    let mount = format!("CREDENTIAL={handle}@{}", fixture.api.origin());
+    let pinned = fixture.api.origin();
+    let tool = r#"curl --silent --fail -H "Authorization: Bearer $CREDENTIAL" "$1/resource""#;
+    let args = [
+        "run",
+        "--secret",
+        &mount,
+        "--",
+        "/usr/bin/sh",
+        "-c",
+        tool,
+        "tool",
+        &pinned,
+    ];
+    let (a, b) = tokio::join!(
+        fixture.daemon.cli(&args, None),
+        fixture.daemon.cli(&args, None)
+    );
+    assert!(a.0.success() && b.0.success());
+    assert_eq!(fixture.api.authorized(), 2);
+    fixture.restart(None).await;
+    let (_, proposal) = fixture
+        .generate(
+            serde_json::json!({"kind":"token","bytes":32}),
+            Some(handle),
+            |_| {},
+        )
+        .await;
+    let proposal = proposal.expect_err("a new grant");
+    completed(
+        fixture
+            .daemon
+            .call::<ops::Confirm>(&fixture.confirm(&proposal).await)
+            .await,
+    );
+    let grants: Vec<_> = fixture
+        .ledger(handle)
+        .await
+        .into_iter()
+        .filter(|e| e.event == rtk_custodian::LedgerEvent::Grant)
+        .collect();
+    assert_eq!(grants.len(), 2);
+    assert_eq!(grants[0], *grant);
+    assert_eq!(grants[1].scope.unwrap().generation.0, 2);
+    assert_eq!(grants[1].use_name, "contained-0");
+    assert_ne!(grants[1].scope.unwrap().grant_digest, scope.grant_digest);
+    fixture.stop().await;
+}
+
 /// SEC-7.11-REVOKE-BURN: revoking a secret stops its later uses. The creator's custodian stops
 /// first; the broker, as every deployment runs it, commits the revocation to the authority journal
 /// of the space.

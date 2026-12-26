@@ -1245,7 +1245,32 @@ async fn proxy_terminates_tls_and_substitutes_only_at_the_pin_for_a_long_lived_s
         env.now(),
     );
     granting.facts.grant = Some(facts.clone());
-    let granted = custodian.record_controller_grant(granting).await.unwrap();
+    let mut again = cell.call(
+        &creator,
+        &p,
+        &clause.name,
+        &params(&[]),
+        UseEffect::Internal,
+        None,
+        env.now(),
+    );
+    again.facts.grant = Some(facts.clone());
+    let (first, second) = tokio::join!(
+        custodian.record_controller_grant(granting),
+        custodian.record_controller_grant(again)
+    );
+    let granted = first.unwrap();
+    assert_eq!(granted, second.unwrap());
+    assert_eq!(
+        custodian
+            .ledger(p.handle, 0)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|e| e.statement.event == rtk_custodian::LedgerEvent::Grant)
+            .count(),
+        1
+    );
     assert!(granted.statement.reveal_equivalent);
     let explanation = custodian.explain(p.handle).await.unwrap();
     assert!(

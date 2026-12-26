@@ -639,6 +639,13 @@ pub enum GateCall {
     Use(Box<UseCall>),
     /// Record D3/D4 controller evidence at grant time, without performing or spending a use.
     RecordGrant(Box<UseCall>),
+    /// The creator's gate checked the activation and controller threshold.
+    /// Record the grants even when no recipient ever uses the secret.
+    ActivatedGrants {
+        space: rtk_types::SpaceId,
+        policy: Box<UsePolicy>,
+        grants: Vec<GrantFacts>,
+    },
     /// `secret.relay`.
     Relay(Box<RelayCall>),
     /// A sequenced secret's relay before its transfer (§7.11: "first reserves the transferred

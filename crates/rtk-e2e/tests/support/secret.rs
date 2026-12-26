@@ -944,6 +944,7 @@ impl Fixture {
                 }
             }
         }
+        client.register_endpoint_state().await.unwrap();
         client.stop().await.unwrap();
         entries
     }

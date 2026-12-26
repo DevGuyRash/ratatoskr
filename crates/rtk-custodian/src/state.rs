@@ -246,6 +246,9 @@ pub struct LedgerScope {
     pub space: SpaceId,
     pub principal: PrincipalId,
     pub generation: rtk_types::Generation,
+    /// Only for grants. One controller statement may have several signatures.
+    pub grantee: Option<PrincipalId>,
+    pub grant_digest: Option<[u8; 32]>,
 }
 
 impl HandleRecord {
@@ -254,6 +257,8 @@ impl HandleRecord {
             space: self.space,
             principal,
             generation: self.bundle.policy.generation,
+            grantee: None,
+            grant_digest: None,
         }
     }
 }

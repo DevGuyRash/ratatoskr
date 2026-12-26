@@ -343,6 +343,7 @@ impl Custodian {
                 panel.handle.expiry(),
                 labels,
             );
+            panel.handle = record.bundle.with_grant_labels(panel.handle);
             Ok(panel)
         })
         .await

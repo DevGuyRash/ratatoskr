@@ -71,6 +71,35 @@ impl PolicyBundle {
         )
         .map_err(|_| Error::malformed("policy bundle"))
     }
+    /// §25 D4: the grant itself is the exposure, including before first use.
+    pub fn with_grant_labels(&self, handle: rtk_types::SecretHandle) -> rtk_types::SecretHandle {
+        let mut labels = handle.labels().to_vec();
+        for recipient in self.policy.recipients.iter().filter(|r| r.agent) {
+            if self.grants.iter().any(|g| {
+                g.statement.kind == rtk_secrets::policy::ControllerGrantKind::PassThrough
+                    && g.statement.handle == self.policy.handle
+                    && g.statement.generation == self.policy.generation
+                    && g.statement.recipient == recipient.principal
+            }) {
+                let label = format!("revealed by equivalence to {}", recipient.principal);
+                if !labels.contains(&label) {
+                    labels.push(label);
+                }
+            }
+        }
+        if labels == handle.labels() {
+            return handle;
+        }
+        rtk_types::SecretHandle::new(
+            handle.id(),
+            handle.display_name().to_owned(),
+            handle.kind(),
+            handle.uses().to_vec(),
+            handle.budget_remaining(),
+            handle.expiry(),
+            labels,
+        )
+    }
     /// Encode for a `secret` message.
     pub fn encode(&self) -> Result<Vec<u8>> {
         Ok(rtk_codec::to_vec(self)?)

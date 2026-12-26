@@ -2085,14 +2085,12 @@ async fn ceremony_inner(
         ));
     }
     crate::secret_ends::require_givable(&context, &endpoint, &record).await?;
-    let me = endpoint.principal();
     let activation = Activation {
         confirmation: confirmation.clone(),
         signed: grants.clone(),
-        own: grants_by_use
-            .into_iter()
-            .filter(|((_, recipient), _)| *recipient == me)
-            .map(|(_, (grant, _))| grant)
+        verified: grants_by_use
+            .into_values()
+            .map(|(grant, _)| grant)
             .collect(),
     };
     let answer = match creation::activation_decision(&record.proposal.decision)?.1 {
@@ -2160,18 +2158,43 @@ async fn install(
     };
     record.exchanging = None;
     record.grants = Vec::new();
+    let publishes_grants = activation.as_ref().is_some_and(|a| !a.verified.is_empty());
     if let Some(Activation {
         confirmation,
         signed,
-        own,
+        verified,
     }) = activation
     {
-        record.grants = own;
+        record.grants = verified
+            .iter()
+            .filter(|facts| facts.grant.statement.recipient == endpoint.principal())
+            .cloned()
+            .collect();
         // Every recipient's custodian checks the same confirmation, over the same grants.
         let mut bundle = rtk_custodian::PolicyBundle::decode(&payload.policy).map_err(domain)?;
         bundle.activation = Some(confirmation.clone());
         bundle.grants = signed;
         payload.policy = bundle.encode().map_err(domain)?;
+        if !verified.is_empty() {
+            use rtk_custodian::protocol::{GateAnswer, GateCall};
+            // The creator records the activation even for a generation it
+            // gives away entirely. No cell or recipient use is required.
+            match peer(context)?
+                .gate(GateCall::ActivatedGrants {
+                    space: record.space,
+                    policy: Box::new(record.policy.clone()),
+                    grants: verified,
+                })
+                .await?
+            {
+                GateAnswer::Done => {}
+                GateAnswer::Refused(outcome) => {
+                    return Err(Error::refused(outcome, "activation ledger"));
+                }
+                _ => return Err(Error::malformed("activation ledger")),
+            }
+            payload.handle = bundle.with_grant_labels(payload.handle);
+        }
         record.activation = Some(confirmation);
     }
     // Every member reads from it whose secret and which generation this is.
@@ -2180,6 +2203,13 @@ async fn install(
     // An activated rotation becomes the active record (§7.11 "rotate").
     crate::secret_state::save(&context.state_dir, &record)?;
     crate::secret_state::remove_rotation(&context.state_dir, record.policy.handle)?;
+    if publishes_grants {
+        // Ordered before the secret's send in the same outbox. The regular
+        // reception loop also drains this duty on restart and reconnect.
+        if let Err(error) = crate::secret_reception::drain_uses(endpoint, peer(context)?).await {
+            tracing::warn!(outcome = %error.outcome(), "activation ledger waits");
+        }
+    }
     let message = crate::secret_ends::deliver(context, endpoint, &mut record).await?;
     Ok((record, message))
 }
