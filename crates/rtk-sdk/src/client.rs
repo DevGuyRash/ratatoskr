@@ -1194,7 +1194,11 @@ async fn drive<C: Connector>(
                         space,
                         proof: BrokerProof {
                             required: &required_proven,
-                            evidence: evidence_key.and_then(|key| connector.broker_evidence(&key).map(|manifest| (key, manifest))),
+                            evidence: evidence_key.and_then(|key| {
+                                connector
+                                    .broker_evidence(&key)
+                                    .map(|manifest| (key, manifest))
+                            }),
                         },
                         native,
                         sending: &mut sending,
@@ -1471,7 +1475,9 @@ async fn handshake<T: FrameTransport>(
     let statement = challenge.verify(&broker_key)?.clone();
     statement.check(&hello)?;
     // Check the authenticated selection before signing it or sending credentials.
-    let evidence = proof.evidence.and_then(|(key, manifest)| (key == broker_key).then_some(manifest));
+    let evidence = proof
+        .evidence
+        .and_then(|(key, manifest)| (key == broker_key).then_some(manifest));
     for id in proof.required {
         if !statement.selection.contains(id)
             || rtk_labels::require_capability(id.as_str(), evidence).is_err()

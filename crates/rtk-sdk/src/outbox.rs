@@ -1887,6 +1887,9 @@ pub(crate) struct PreparationFault {
 /// What the session under way knows of the spaces it sends to.
 #[derive(Default)]
 pub(crate) struct Reading {
+    /// Scope preparation as well as admission. An unrelated connection cannot
+    /// resolve an exhausted send with its own reading of a different space.
+    subscribed: Option<BTreeSet<SpaceId>>,
     /// Spaces this device has not read up to where they stand.
     pub unread: BTreeSet<SpaceId>,
     /// Spaces this session read to their end.
@@ -1936,6 +1939,13 @@ pub(crate) fn sendable(
     let mut out = Vec::new();
     let rotating = crate::device_rotation::under_way(ctx.tx)?;
     for space in space::all(ctx.tx)? {
+        if reading
+            .subscribed
+            .as_ref()
+            .is_some_and(|set| !set.contains(&space.space))
+        {
+            continue;
+        }
         // Most spaces have nothing to do in most passes. Each step below reads the space's whole
         // record again, so tell those apart first.
         if !rotating
@@ -2228,7 +2238,7 @@ impl Endpoint {
             let prepared = (|| {
                 // Redrive intent and admission share the fence: no later pass can discard
                 // the acknowledgment of a send this pass admitted (PRD §10.1).
-                let redrives = crate::transmission::take_redrives(ctx)?;
+                let redrives = crate::transmission::take_redrives(ctx, subscribed.as_ref())?;
                 let slots = window
                     .saturating_sub(pending.iter().filter(|id| !redrives.contains(id)).count());
                 if slots == 0 {
@@ -2237,18 +2247,14 @@ impl Endpoint {
                 let mut unread = unread;
                 unread.extend(crate::sequencer::waiting(ctx)?);
                 let reading = Reading {
+                    subscribed,
                     unread,
                     read,
                     sent: ids.iter().chain(&pending).copied().collect(),
                 };
                 let candidates = sendable(ctx, limit, &at, &reading)?
                     .into_iter()
-                    .filter(|(id, message)| {
-                        subscribed
-                            .as_ref()
-                            .is_none_or(|spaces| spaces.contains(&message.header.statement.space))
-                            && (!ids.contains(id) || redrives.contains(id))
-                    })
+                    .filter(|(id, _)| !ids.contains(id) || redrives.contains(id))
                     .take(slots);
                 let mut ready = Vec::new();
                 for (id, message) in candidates {
