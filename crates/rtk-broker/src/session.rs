@@ -1901,11 +1901,7 @@ where
             biased;
             result = dispatch_inner(shared, sessions, router, session, frame, &mut held) => result,
             () = tokio::time::sleep_until(started + budget), if lookup && (partners || !cursor) => {
-                Err(if partners {
-                    BrokerError::refused(Outcome::TargetUnavailable)
-                } else {
-                    BrokerError::not_found()
-                })
+                Err(BrokerError::refused(Outcome::TargetUnavailable))
             }
             () = session.closer.closed() => {
                 Err(interrupted(session.closer.reason().unwrap_or(Outcome::Failed)))
@@ -2552,7 +2548,15 @@ where
                 .ids
                 .iter()
                 .any(|id| id.as_str() == rtk_types::capabilities::STORE_E1);
-            cursor_read(shared, &caller, read, selected, held.local_deadline, wake_joins(&session.selection)).await
+            cursor_read(
+                shared,
+                &caller,
+                read,
+                selected,
+                held.local_deadline,
+                wake_joins(&session.selection),
+            )
+            .await
         }
         (caps::SIGNATURE_BINDING, core_ops::SESSION_RESUME) => {
             let resume: SessionResume = frame.open()?;
@@ -3583,7 +3587,11 @@ where
         });
         if !allowed && (read_only || answers.iter().any(missing)) {
             available?;
-            return Err(BrokerError::not_found());
+            return Err(if answers.iter().any(missing) {
+                BrokerError::not_found()
+            } else {
+                BrokerError::refused(Outcome::TargetUnavailable)
+            });
         }
     }
     if frames.iter().any(missing) {
@@ -4286,9 +4294,17 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let check = membership_at(shared, caller, space, after);
+    // Check the stored roster before queueing at an actor. A stranger
+    // cannot distinguish a full private mailbox from an absent space.
+    // The actor still authorizes the actual read or subscription.
+    let check = async {
+        crate::space::stored_reader(&shared.journals.primary, caller, space, after).await?;
+        membership_at(shared, caller, space, after).await
+    };
     match tokio::time::timeout_at(deadline, check).await {
-        Err(_) | Ok(Err(BrokerError::Overloaded { .. })) => Err(BrokerError::not_found()),
+        Err(_) | Ok(Err(BrokerError::Overloaded { .. })) => {
+            Err(BrokerError::refused(Outcome::TargetUnavailable))
+        }
         Ok(result) => result,
     }
 }
