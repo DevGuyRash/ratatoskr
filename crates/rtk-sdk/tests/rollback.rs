@@ -1956,10 +1956,7 @@ async fn a_final_routing_refusal_survives_local_failure_without_retransmission()
         "resent before the prior reply"
     );
     // One network attempt, however many times the local write failed.
-    assert_eq!(
-        replies.sent.load(Ordering::SeqCst),
-        1
-    );
+    assert_eq!(replies.sent.load(Ordering::SeqCst), 1);
     assert_eq!(
         alice.endpoint.outbox_status(id).await.unwrap(),
         OutboxStatus::Queued

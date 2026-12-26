@@ -76,10 +76,18 @@ pub(crate) enum Decision {
 }
 
 /// Decide and, if justified, renew within the admission transaction.
-pub(crate) fn decision(ctx: &Ctx<'_>, entry: &crate::outbox::OutboxEntry, before_read: Option<u64>) -> Result<Decision> {
+pub(crate) fn decision(
+    ctx: &Ctx<'_>,
+    entry: &crate::outbox::OutboxEntry,
+    before_read: Option<u64>,
+) -> Result<Decision> {
     let id = entry.id;
-    if settling(ctx.tx, id)? { return Ok(Decision::Wait); }
-    let Some(retry) = current(ctx, id)? else { return Ok(Decision::Send) };
+    if settling(ctx.tx, id)? {
+        return Ok(Decision::Wait);
+    }
+    let Some(retry) = current(ctx, id)? else {
+        return Ok(Decision::Send);
+    };
     if retry.exhausted {
         if let Some(reason) = final_refusal(ctx, id)? {
             return Ok(Decision::Fail(reason));
@@ -89,7 +97,11 @@ pub(crate) fn decision(ctx: &Ctx<'_>, entry: &crate::outbox::OutboxEntry, before
         }
         again(ctx, id)?;
     }
-    Ok(if retry.due <= ctx.now { Decision::Send } else { Decision::Wait })
+    Ok(if retry.due <= ctx.now {
+        Decision::Send
+    } else {
+        Decision::Wait
+    })
 }
 
 /// A silent connection must eventually release its slots. Only the
@@ -131,12 +143,14 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<Option<Admission>
         attempts: 0,
         due: ctx.now,
         exhausted: false,
-            manual: false,
+        manual: false,
     });
     if retry.exhausted || retry.due > ctx.now {
         return Ok(None);
     }
-    let next = generation(ctx.tx, entry.space)?.checked_add(1).ok_or(Outcome::Overloaded)?;
+    let next = generation(ctx.tx, entry.space)?
+        .checked_add(1)
+        .ok_or(Outcome::Overloaded)?;
     ctx.tx.put(GENERATION, entry.space.as_bytes(), &next)?;
     retry.attempts += 1;
     let refused = refusals(ctx.tx, id)?;
@@ -156,8 +170,13 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<Option<Admission>
     // an ambiguous send must retain exactly these bytes until a definite refusal.
     ctx.tx.delete(crate::outbox::STALE, &id.0)?;
     Ok(Some(Admission {
-        id, space: entry.space, generation: next,
-        until: ctx.now.saturating_add(RESPONSE_LIMIT).min(retry.started.saturating_add(policy.horizon)),
+        id,
+        space: entry.space,
+        generation: next,
+        until: ctx
+            .now
+            .saturating_add(RESPONSE_LIMIT)
+            .min(retry.started.saturating_add(policy.horizon)),
     }))
 }
 
@@ -274,45 +293,53 @@ pub(crate) fn settling(tx: &Tx<'_>, id: OutboxId) -> Result<bool> {
 }
 
 pub(crate) fn unsettled(tx: &Tx<'_>) -> Result<Vec<OutboxId>> {
-    tx.scan::<Outcome>(ANSWER, &[])?.into_iter()
+    tx.scan::<Outcome>(ANSWER, &[])?
+        .into_iter()
         .map(|(key, _)| Ok(OutboxId(crate::store::exact(&key, "unsettled send")?)))
         .collect()
 }
 
-pub(crate) fn answer(ctx: &Ctx<'_>, admission: Admission, outcome: Outcome, wait: DurationMs) -> Result<bool> {
+pub(crate) fn answer(
+    ctx: &Ctx<'_>,
+    admission: Admission,
+    outcome: Outcome,
+    wait: DurationMs,
+) -> Result<bool> {
     let id = admission.id;
-            if !admission.latest(ctx.tx)? { return Ok(true); }
-            let Some(entry) = outbox::load(ctx.tx, id)?.filter(outbox::OutboxEntry::waits) else {
-                return Ok(false);
-            };
-            if matches!(outcome, Outcome::OutcomeUnknown { reason: None }) {
-                // Keep the original bytes, idempotency key and unanswered-attempt count.
+    if !admission.latest(ctx.tx)? {
+        return Ok(true);
+    }
+    let Some(entry) = outbox::load(ctx.tx, id)?.filter(outbox::OutboxEntry::waits) else {
+        return Ok(false);
+    };
+    if matches!(outcome, Outcome::OutcomeUnknown { reason: None }) {
+        // Keep the original bytes, idempotency key and unanswered-attempt count.
+        return Ok(true);
+    }
+    // A later routing failure says nothing about an earlier unanswered
+    // attempt. Overload spends time but no ambiguous-attempt allowance.
+    let retry = match outcome {
+        Outcome::TargetUnavailable => {
+            let retry = retry_unavailable(ctx, id)?;
+            if !retry && unanswered_before(ctx, id)? {
+                hold(ctx, id)?;
                 return Ok(true);
             }
-            // A later routing failure says nothing about an earlier unanswered
-            // attempt. Overload spends time but no ambiguous-attempt allowance.
-            let retry = match outcome {
-                Outcome::TargetUnavailable => {
-                    let retry = retry_unavailable(ctx, id)?;
-                    if !retry && unanswered_before(ctx, id)? {
-                        hold(ctx, id)?;
-                        return Ok(true);
-                    }
-                    retry
-                }
-                Outcome::Overloaded => true,
-                // A claim transition is fenced for good. Other sends wait for a leader.
-                Outcome::Fenced => matches!(&entry.state, EntryState::Prepared { header, .. }
+            retry
+        }
+        Outcome::Overloaded => true,
+        // A claim transition is fenced for good. Other sends wait for a leader.
+        Outcome::Fenced => matches!(&entry.state, EntryState::Prepared { header, .. }
                 if header.statement.claimed_state_change.is_none()),
-                Outcome::Failed
-                | Outcome::TimedOut
-                | Outcome::JournalUnavailable
-                | Outcome::OutcomeUnknown {
-                    reason: Some(rtk_types::UnknownReason::EvidenceGap),
-                } => unanswered_before(ctx, id)?,
-                _ => false,
-            };
-            definite_refusal(ctx, id, &outcome, wait)?;
+        Outcome::Failed
+        | Outcome::TimedOut
+        | Outcome::JournalUnavailable
+        | Outcome::OutcomeUnknown {
+            reason: Some(rtk_types::UnknownReason::EvidenceGap),
+        } => unanswered_before(ctx, id)?,
+        _ => false,
+    };
+    definite_refusal(ctx, id, &outcome, wait)?;
     if !retry {
         ctx.tx.put(ANSWER, &id.0, &outcome)?;
     }
@@ -320,29 +347,27 @@ pub(crate) fn answer(ctx: &Ctx<'_>, admission: Admission, outcome: Outcome, wait
 }
 
 pub(crate) fn settle_answer(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<bool> {
-    let Some(outcome) = ctx.tx.get::<Outcome>(ANSWER, &id.0)? else { return Ok(true); };
+    let Some(outcome) = ctx.tx.get::<Outcome>(ANSWER, &id.0)? else {
+        return Ok(true);
+    };
     ctx.tx.delete(ANSWER, &id.0)?;
-            let Some(entry) = outbox::load(ctx.tx, id)?.filter(outbox::OutboxEntry::waits) else {
-                return Ok(true);
-            };
-            if outcome == Outcome::TargetUnavailable && may_have_left(ctx, id)?
-            {
-                hold(ctx, id)?;
-                return Ok(false);
-            }
-            if outcome == Outcome::EpochStale && !matches!(entry.kind, outbox::EntryKind::Commit(_))
-            {
-                return outbox::mark_stale(ctx, entry);
-            }
-            if outcome == Outcome::PolicyInputStale
-                && (outbox::signed_before_change(ctx, &entry)?
-                    || outbox::may_hear_of_change(ctx, &entry)?)
-            {
-                return Ok(false);
-            }
-            outbox::fail_refused(ctx, entry, outcome)?;
-            Ok(true)
-
+    let Some(entry) = outbox::load(ctx.tx, id)?.filter(outbox::OutboxEntry::waits) else {
+        return Ok(true);
+    };
+    if outcome == Outcome::TargetUnavailable && may_have_left(ctx, id)? {
+        hold(ctx, id)?;
+        return Ok(false);
+    }
+    if outcome == Outcome::EpochStale && !matches!(entry.kind, outbox::EntryKind::Commit(_)) {
+        return outbox::mark_stale(ctx, entry);
+    }
+    if outcome == Outcome::PolicyInputStale
+        && (outbox::signed_before_change(ctx, &entry)? || outbox::may_hear_of_change(ctx, &entry)?)
+    {
+        return Ok(false);
+    }
+    outbox::fail_refused(ctx, entry, outcome)?;
+    Ok(true)
 }
 
 /// A signed pre-acceptance refusal proves this transmission was not ambiguous (§10.1).

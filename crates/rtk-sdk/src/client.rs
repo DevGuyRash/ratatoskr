@@ -1531,7 +1531,9 @@ pub(crate) struct AppliedReads(std::sync::Mutex<Readers>);
 
 impl AppliedReads {
     fn lock(&self) -> std::sync::MutexGuard<'_, Readers> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn update(&self, session: &Arc<()>, space: SpaceId, joined: Option<Seq>) {
@@ -1548,8 +1550,11 @@ impl AppliedReads {
     }
 
     pub fn contains(&self, space: &SpaceId, joined: Option<Seq>) -> bool {
-        self.lock().get(space).is_some_and(|owners| owners.iter()
-            .any(|(live, at)| live.strong_count() != 0 && joined.is_none_or(|start| start == *at)))
+        self.lock().get(space).is_some_and(|owners| {
+            owners.iter().any(|(live, at)| {
+                live.strong_count() != 0 && joined.is_none_or(|start| start == *at)
+            })
+        })
     }
 }
 
@@ -1767,8 +1772,14 @@ async fn run_session<T: FrameTransport>(
     });
     // A previous process may have stopped after persisting a refusal.
     // Retry only its local settlement, with the same failure bound.
-    for id in endpoint.run(|ctx| crate::transmission::unsettled(ctx.tx)).await? {
-        if let Err(error) = endpoint.run_changed(move |ctx| crate::transmission::settle_answer(ctx, id)).await {
+    for id in endpoint
+        .run(|ctx| crate::transmission::unsettled(ctx.tx))
+        .await?
+    {
+        if let Err(error) = endpoint
+            .run_changed(move |ctx| crate::transmission::settle_answer(ctx, id))
+            .await
+        {
             if let Some(end) = sends.unsettled(id, error)? {
                 return Ok(end);
             }
@@ -1821,7 +1832,10 @@ async fn run_session<T: FrameTransport>(
             // Items past a long wait were dropped, and nobody sends them again unasked.
             for (space, after) in endpoint.run(|ctx| receive::short(ctx)).await? {
                 inflight.catching_up.entry(space).or_insert(after);
-                endpoint.inner.read_to_end.update(&inflight.reader, space, None);
+                endpoint
+                    .inner
+                    .read_to_end
+                    .update(&inflight.reader, space, None);
                 inflight.read_after.insert(space, after);
                 inflight.read_next.insert(space, after);
             }
@@ -1865,7 +1879,9 @@ async fn run_session<T: FrameTransport>(
             // A fresh resume or a dropped-item repair supersedes any
             // outstanding read of the earlier prefix.
             inflight.reads.retain(|_, (asked, _)| *asked != space);
-            inflight.reads.insert(corr, (space, endpoint.now().saturating_add(RESPONSE_LIMIT)));
+            inflight
+                .reads
+                .insert(corr, (space, endpoint.now().saturating_add(RESPONSE_LIMIT)));
             reads.push(Frame::wrap(
                 corr,
                 &CursorRead {
@@ -2093,7 +2109,11 @@ async fn resume<T: FrameTransport>(
                         space: record.space,
                         after,
                     },
-                    (record.cursor, record.joined_at, crate::transmission::generation(ctx.tx, record.space)?),
+                    (
+                        record.cursor,
+                        record.joined_at,
+                        crate::transmission::generation(ctx.tx, record.space)?,
+                    ),
                     alone,
                 ));
             }
@@ -2113,7 +2133,10 @@ async fn resume<T: FrameTransport>(
     let first = !std::mem::replace(&mut inflight.resumed, true);
     for (cursor, (held, joined_at, generation), _) in &cursors {
         inflight.before_read.insert(cursor.space, *generation);
-        endpoint.inner.read_to_end.update(&inflight.reader, cursor.space, None);
+        endpoint
+            .inner
+            .read_to_end
+            .update(&inflight.reader, cursor.space, None);
         inflight.catching_up.insert(cursor.space, *held);
         inflight.subscribed.insert(cursor.space, *joined_at);
         inflight.read_after.insert(cursor.space, cursor.after);
@@ -2558,11 +2581,15 @@ async fn handle_frame(
             // A continuation past that point is not authorized. Ask from
             // the applied prefix while the admission ahead of it waits.
             let record = endpoint.run(move |ctx| space::find(ctx.tx, space)).await?;
-            let departed = record.as_ref().is_none_or(|r| {
-                matches!(r.state, SpaceState::Removed | SpaceState::Rejoining)
-            });
-            if !departed && let Some(record) = record
-                && inflight.read_after.get(&space).is_some_and(|after| *after > record.cursor)
+            let departed = record
+                .as_ref()
+                .is_none_or(|r| matches!(r.state, SpaceState::Removed | SpaceState::Rejoining));
+            if !departed
+                && let Some(record) = record
+                && inflight
+                    .read_after
+                    .get(&space)
+                    .is_some_and(|after| *after > record.cursor)
             {
                 inflight.read_after.insert(space, record.cursor);
                 inflight.unread(space, jitter(endpoint).await);
@@ -2691,7 +2718,11 @@ async fn handle_frame(
             // As long as before, and not whole: the loss stands as it was found.
             report_regression(endpoint, status, space, held, Seq(broker)).await?;
         } else {
-            endpoint.inner.read_to_end.update(&inflight.reader, space, inflight.subscribed.get(&space).copied());
+            endpoint.inner.read_to_end.update(
+                &inflight.reader,
+                space,
+                inflight.subscribed.get(&space).copied(),
+            );
         }
     } else if frame.is::<Receipts>() {
         let receipts: Receipts = frame.open()?;
@@ -2814,11 +2845,15 @@ async fn refuse(
     wait: DurationMs,
 ) -> Result<bool> {
     let id = admission.id;
-    let retry = endpoint.run(move |ctx| crate::transmission::answer(ctx, admission, outcome, wait)).await?;
+    let retry = endpoint
+        .run(move |ctx| crate::transmission::answer(ctx, admission, outcome, wait))
+        .await?;
     if retry {
         return Ok(false);
     }
-    endpoint.run_changed(move |ctx| crate::transmission::settle_answer(ctx, id)).await
+    endpoint
+        .run_changed(move |ctx| crate::transmission::settle_answer(ctx, id))
+        .await
 }
 
 impl Endpoint {

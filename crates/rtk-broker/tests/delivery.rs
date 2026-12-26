@@ -271,7 +271,11 @@ async fn removal_during_a_cursor_read_limits_the_page_and_its_head() {
     bob.close().await;
     let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
     let (entered, release) = primary.hold_before_page(space, Seq(added + 1));
-    let read = bob.frame(&rtk_proto::CursorRead { space, after: Seq(added), max: 16 });
+    let read = bob.frame(&rtk_proto::CursorRead {
+        space,
+        after: Seq(added),
+        max: 16,
+    });
     let corr = bob.send_frames(vec![read]).await[0];
     tokio::time::timeout(WAIT, entered).await.unwrap().unwrap();
     let remove = commit(&alice.id, space, 1, Generation(1), &[], &[bob_id.device]);

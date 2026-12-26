@@ -156,7 +156,14 @@ impl<S> Counting<S> {
         (seen, release)
     }
 
-    pub fn hold_before_page(&self, space: SpaceId, from: Seq) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+    pub fn hold_before_page(
+        &self,
+        space: SpaceId,
+        from: Seq,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
         let pair = self.hold_page(space, from);
         self.page_stall.lock().unwrap().as_mut().unwrap().before = true;
         pair
@@ -304,7 +311,10 @@ impl<S: PrimaryStore> PrimaryStore for Counting<S> {
             .lock()
             .unwrap()
             .push((Scope::Space(space), from.0));
-        let before = self.page_stall.lock().unwrap()
+        let before = self
+            .page_stall
+            .lock()
+            .unwrap()
             .take_if(|s| s.before && s.space == space && s.from == from);
         if let Some(stall) = before {
             let _ = stall.observed.send(());

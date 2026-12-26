@@ -2005,7 +2005,11 @@ pub(crate) fn sendable(
         // A copy can depend on another live route. Its source must
         // have been read for the same stay, including after readmission.
         for record in &spaces {
-            if !ctx.inner.read_to_end.contains(&record.space, Some(record.joined_at)) {
+            if !ctx
+                .inner
+                .read_to_end
+                .contains(&record.space, Some(record.joined_at))
+            {
                 unread.insert(record.space);
             }
         }
@@ -2061,7 +2065,8 @@ pub(crate) fn sendable(
         }
         if let Some(entry) = first_open(ctx, space.space)? {
             use crate::transmission::Decision;
-            let before_read = session.filter(|r| !r.reserved.contains(&entry.id))
+            let before_read = session
+                .filter(|r| !r.reserved.contains(&entry.id))
                 .and_then(|r| r.before_read.get(&space.space).copied());
             match crate::transmission::decision(ctx, &entry, before_read)? {
                 Decision::Send => {}
@@ -2126,7 +2131,8 @@ pub(crate) fn sendable(
 pub(crate) fn sign_again(ctx: &mut Ctx<'_>, released: Vec<OutboxEntry>) -> Result<()> {
     for entry in released {
         if matches!(entry.state, EntryState::Prepared { .. })
-            && crate::transmission::can_recall(ctx, &entry)? {
+            && crate::transmission::can_recall(ctx, &entry)?
+        {
             return queue_again(ctx, entry);
         }
     }
@@ -2225,8 +2231,8 @@ pub(crate) fn withdraw(ctx: &mut Ctx<'_>, id: OutboxId, reason: Outcome) -> Resu
     let Some(mut entry) = load(ctx.tx, id)? else {
         return Ok(false);
     };
-    let unsent = matches!(entry.kind, EntryKind::Message)
-        && crate::transmission::can_recall(ctx, &entry)?;
+    let unsent =
+        matches!(entry.kind, EntryKind::Message) && crate::transmission::can_recall(ctx, &entry)?;
     if unsent {
         unlink_refused(ctx, &entry)?;
         entry.state = EntryState::Failed(reason);
@@ -2414,7 +2420,9 @@ impl Endpoint {
         self.run(move |ctx| {
             let entry = load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
             if unresolved_removal(ctx, &entry)? {
-                return Ok(OutboxStatus::Failed(Outcome::OutcomeUnknown { reason: None }));
+                return Ok(OutboxStatus::Failed(Outcome::OutcomeUnknown {
+                    reason: None,
+                }));
             }
             // The entry stands whatever became of the space's record.
             if let Ok(record) = space::load(ctx.tx, entry.space)
@@ -2520,7 +2528,8 @@ pub(crate) fn burn_derived_draft(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
 }
 
 fn unresolved_removal(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {
-    Ok(entry.waits() && space::find(ctx.tx, entry.space)?.is_some_and(|r| r.state == space::SpaceState::Removed))
+    Ok(entry.waits()
+        && space::find(ctx.tx, entry.space)?.is_some_and(|r| r.state == space::SpaceState::Removed))
 }
 
 fn redrive_entry(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<()> {

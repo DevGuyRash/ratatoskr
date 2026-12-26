@@ -2070,7 +2070,10 @@ where
     let query = matches!(
         inner,
         Command::Member { .. }
-            | Command::MemberTransport { operation: crate::member_hook::Operation::Cursor(_), .. }
+            | Command::MemberTransport {
+                operation: crate::member_hook::Operation::Cursor(_),
+                ..
+            }
             | Command::Rights { .. }
             | Command::Reading { .. }
             | Command::Readmitters { .. }
@@ -4275,7 +4278,10 @@ where
 }
 
 fn membership_at<P, J>(
-    shared: &Arc<Shared<P, J>>, caller: &Caller, space: SpaceId, after: Seq,
+    shared: &Arc<Shared<P, J>>,
+    caller: &Caller,
+    space: SpaceId,
+    after: Seq,
 ) -> impl Future<Output = BrokerResult<Recipient>> + use<P, J>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,

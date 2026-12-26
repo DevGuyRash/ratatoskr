@@ -196,8 +196,13 @@ impl Operation {
         crate::session::ask(
             DurationMs::from_millis(shared.limits.retry_after_ms),
             crate::space::handle(shared, space),
-            |reply| crate::space::Command::MemberTransport { device, operation: self, reply },
-        ).await
+            |reply| crate::space::Command::MemberTransport {
+                device,
+                operation: self,
+                reply,
+            },
+        )
+        .await
     }
 
     // Check the prior declaration inside the actor. Another request may have

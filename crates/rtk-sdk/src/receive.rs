@@ -1697,7 +1697,9 @@ pub(crate) fn retry_early(ctx: &mut Ctx<'_>) -> Result<()> {
     for (key, (position, deadline)) in ctx.tx.scan::<(Seq, Timestamp)>(REQUEST_WAIT, &[])? {
         if deadline <= ctx.clock {
             let space = SpaceId::from_bytes(crate::store::exact(&key, "waiting request space")?);
-            if space::find(ctx.tx, space)?.is_some_and(|r| r.cursor.0.checked_add(1) == Some(position.0)) {
+            if space::find(ctx.tx, space)?
+                .is_some_and(|r| r.cursor.0.checked_add(1) == Some(position.0))
+            {
                 drain(ctx, space, &mut Vec::new())?;
             } else {
                 ctx.tx.delete(REQUEST_WAIT, &key)?;
@@ -1767,8 +1769,11 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                         .raw()
                         .execute_batch("ROLLBACK TO rtk_item; RELEASE rtk_item")?;
                     if let Processed::WaitUntil(deadline) = wait {
-                        ctx.tx
-                            .put(REQUEST_WAIT, statement.space.as_bytes(), &(statement.seq, deadline))?;
+                        ctx.tx.put(
+                            REQUEST_WAIT,
+                            statement.space.as_bytes(),
+                            &(statement.seq, deadline),
+                        )?;
                     }
                     return Ok(Step::Waiting);
                 }
@@ -2728,11 +2733,21 @@ fn foreign_delivery(
     // whether it is a feed, a replay or maintenance that wakes it.
     if let Some(deadline) = deadline
         && ctx.clock >= deadline
-        && ctx.tx.get::<(Seq, Timestamp)>(REQUEST_WAIT, record.space.as_bytes())? == Some((seq, deadline))
+        && ctx
+            .tx
+            .get::<(Seq, Timestamp)>(REQUEST_WAIT, record.space.as_bytes())?
+            == Some((seq, deadline))
     {
         return Ok(Processed::Done(deny(
-            ctx, &annotation, &header, &mls, sender.principal,
-            (!history_only).then_some(&record.policy), 4, Outcome::TimedOut, receipts,
+            ctx,
+            &annotation,
+            &header,
+            &mls,
+            sender.principal,
+            (!history_only).then_some(&record.policy),
+            4,
+            Outcome::TimedOut,
+            receipts,
         )?));
     }
     let waiting_control = matches!(&opened.body().payload,

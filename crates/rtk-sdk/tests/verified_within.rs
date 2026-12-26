@@ -259,25 +259,46 @@ async fn a_courier_can_deliver_the_original_link_after_verification_expires() {
     t.away().await;
 
     let sealed = t.say(&t.alice, "sealed in time").await;
-    let (_, original) = t.alice.endpoint.outbox_batch(16).await.unwrap()
-        .into_iter().find(|(id, _)| *id == sealed).unwrap();
+    let (_, original) = t
+        .alice
+        .endpoint
+        .outbox_batch(16)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|(id, _)| *id == sealed)
+        .unwrap();
     t.clock.advance(DurationMs::from_mins(61));
     t.witness(true, true).await;
     let change = t.require(VerifiedWithin::Within(HOUR)).await;
     let batch = t.alice.endpoint.outbox_batch(16).await.unwrap();
-    assert!(batch.iter().any(|(id, send)| *id == sealed && send.header == original.header));
+    assert!(
+        batch
+            .iter()
+            .any(|(id, send)| *id == sealed && send.header == original.header)
+    );
     assert!(!batch.iter().any(|(id, _)| *id == change));
-    let accepted = t.broker.sequence_raw(t.alice.device, original).await
-        .open::<rtk_proto::SendAccepted>().unwrap();
+    let accepted = t
+        .broker
+        .sequence_raw(t.alice.device, original)
+        .await
+        .open::<rtk_proto::SendAccepted>()
+        .unwrap();
     let sending = BrokerClient::start(t.alice.endpoint.clone(), t.broker.connector());
     std::mem::replace(&mut t.a, sending).close().await;
     t.a.connected(WAIT).await.unwrap();
     let seq = t.a.wait_accepted(change, WAIT).await.unwrap();
     assert!(seq > accepted.annotation.statement.seq);
-    assert_eq!(t.a.wait_accepted(sealed, WAIT).await.unwrap(), accepted.annotation.statement.seq);
+    assert_eq!(
+        t.a.wait_accepted(sealed, WAIT).await.unwrap(),
+        accepted.annotation.statement.seq
+    );
     assert_eq!(t.texts(&t.alice).await, 1);
     t.back().await;
-    eventually(&t.bob.endpoint, || async { t.info(&t.bob).await.cursor >= seq }).await;
+    eventually(&t.bob.endpoint, || async {
+        t.info(&t.bob).await.cursor >= seq
+    })
+    .await;
     assert_eq!(t.info(&t.bob).await.state, rtk_sdk::SpaceState::Active);
     t.close().await;
 }

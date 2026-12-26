@@ -196,9 +196,13 @@ where
         rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms),
         crate::space::handle(shared, message.space),
         |reply| crate::space::Command::ReadClaim {
-            caller: caller.clone(), message, request, reply,
+            caller: caller.clone(),
+            message,
+            request,
+            reply,
         },
-    ).await?;
+    )
+    .await?;
     let grant = Signed::sign(granted, shared.keys.signing())?;
     Ok(Frame {
         body: rtk_codec::to_vec(&grant)?,

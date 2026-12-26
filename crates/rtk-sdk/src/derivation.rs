@@ -1511,10 +1511,21 @@ pub(crate) fn track_draft(ctx: &Ctx<'_>, id: OutboxId, source: MessageRef) -> Re
 /// Transparent copies omit other spaces from their public lineage.
 /// Keep the private dependencies local to the sender (§8.8).
 pub(crate) fn source_spaces(ctx: &Ctx<'_>, body: &SealedBody) -> Result<BTreeSet<SpaceId>> {
-    let mut spaces: BTreeSet<_> = body.lineage.derived_from.iter().map(|source| source.space).collect();
+    let mut spaces: BTreeSet<_> = body
+        .lineage
+        .derived_from
+        .iter()
+        .map(|source| source.space)
+        .collect();
     if let Some(copy) = unnamed(body)? {
         let full = full_statement(ctx, &copy)?;
-        spaces.extend(full.statement.selection.sources.iter().map(|source| source.space));
+        spaces.extend(
+            full.statement
+                .selection
+                .sources
+                .iter()
+                .map(|source| source.space),
+        );
     }
     Ok(spaces)
 }

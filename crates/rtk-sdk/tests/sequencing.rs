@@ -1152,8 +1152,19 @@ async fn review_removal_behind_waiting_add_is_not_a_broker_restore() {
     common::join(pki, &alice, &a, &bob, space).await;
     b.close().await;
     let thread = bob.endpoint.space_info(space).await.unwrap().main_thread;
-    let exported = bob.endpoint.send_text(space, thread, "already handed out".into()).await.unwrap();
-    assert!(bob.endpoint.outbox_batch(16).await.unwrap().iter().any(|(id, _)| *id == exported));
+    let exported = bob
+        .endpoint
+        .send_text(space, thread, "already handed out".into())
+        .await
+        .unwrap();
+    assert!(
+        bob.endpoint
+            .outbox_batch(16)
+            .await
+            .unwrap()
+            .iter()
+            .any(|(id, _)| *id == exported)
+    );
     let waiting = bob
         .endpoint
         .send_text(
@@ -1167,29 +1178,51 @@ async fn review_removal_behind_waiting_add_is_not_a_broker_restore() {
     // that says who she is.
     alice.endpoint.admit_without_card(space).await.unwrap();
     common::join(pki, &alice, &a, &carol, space).await;
-    let remove = alice.endpoint.remove_device(space, bob.device).await.unwrap();
+    let remove = alice
+        .endpoint
+        .remove_device(space, bob.device)
+        .await
+        .unwrap();
     let until = a.wait_accepted(remove, WAIT).await.unwrap();
     broker.departed_at(space, bob.device, until);
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
     b.connected(WAIT).await.unwrap();
     // Two ordered round trips behind the driver's page and its last look.
     for _ in 0..2 {
-        let page: rtk_proto::CursorEnd = b.request(
-            &rtk_proto::CursorRead { space, after: Seq(until.0 - 1), max: 1 },
-            WAIT,
-        ).await.unwrap();
+        let page: rtk_proto::CursorEnd = b
+            .request(
+                &rtk_proto::CursorRead {
+                    space,
+                    after: Seq(until.0 - 1),
+                    max: 1,
+                },
+                WAIT,
+            )
+            .await
+            .unwrap();
         assert_eq!(page.through, until);
     }
-    bob.endpoint.record_principal(carol.facts.clone()).await.unwrap();
+    bob.endpoint
+        .record_principal(carol.facts.clone())
+        .await
+        .unwrap();
     assert!(!bob.endpoint.broker_regressed());
     eventually(&bob.endpoint, || async {
         bob.endpoint.space_info(space).await.unwrap().state == SpaceState::Removed
-    }).await;
-    assert_eq!(bob.endpoint.space_position(space).await.unwrap().cursor, until);
-    assert_eq!(bob.endpoint.outbox_status(waiting).await.unwrap(),
-        rtk_sdk::OutboxStatus::Failed(Outcome::NotAdmitted));
-    assert_eq!(bob.endpoint.outbox_status(exported).await.unwrap(),
-        rtk_sdk::OutboxStatus::Failed(Outcome::OutcomeUnknown { reason: None }));
+    })
+    .await;
+    assert_eq!(
+        bob.endpoint.space_position(space).await.unwrap().cursor,
+        until
+    );
+    assert_eq!(
+        bob.endpoint.outbox_status(waiting).await.unwrap(),
+        rtk_sdk::OutboxStatus::Failed(Outcome::NotAdmitted)
+    );
+    assert_eq!(
+        bob.endpoint.outbox_status(exported).await.unwrap(),
+        rtk_sdk::OutboxStatus::Failed(Outcome::OutcomeUnknown { reason: None })
+    );
     assert!(bob.endpoint.outbox_batch(16).await.unwrap().is_empty());
     for client in [a, b, c] {
         client.close().await;

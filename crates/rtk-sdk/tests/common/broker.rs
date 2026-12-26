@@ -854,7 +854,12 @@ where
         self.serve_route(transport, exporter, None);
     }
 
-    fn serve_route<T: FrameTransport + 'static>(&self, transport: T, exporter: Option<[u8; 32]>, except: Option<SpaceId>) {
+    fn serve_route<T: FrameTransport + 'static>(
+        &self,
+        transport: T,
+        exporter: Option<[u8; 32]>,
+        except: Option<SpaceId>,
+    ) {
         let broker = self.clone();
         let mut tasks = self.inner.tasks.lock().unwrap();
         tasks.spawn(async move {
@@ -871,16 +876,33 @@ where
     }
 
     pub fn omit_next_read(&self, space: SpaceId) {
-        self.inner.told.lock().unwrap().entry(space).or_default().omit_next_read = true;
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(space)
+            .or_default()
+            .omit_next_read = true;
     }
 
     pub fn readers(&self, space: SpaceId) -> usize {
-        self.inner.told.lock().unwrap().get(&space).map_or(0, |t| t.readers.len())
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .get(&space)
+            .map_or(0, |t| t.readers.len())
     }
 
     // Former members can read through their removal, never beyond it.
     pub fn departed_at(&self, space: SpaceId, device: DeviceId, until: Seq) {
-        self.inner.told.lock().unwrap().entry(space).or_default().departed = Some((device, until));
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(space)
+            .or_default()
+            .departed = Some((device, until));
     }
 
     pub fn append_after_page(&self, space: SpaceId, notice: Notice) {
@@ -1493,7 +1515,15 @@ where
         if frame.is::<rtk_proto::CursorRead>() {
             let read: rtk_proto::CursorRead = frame.open().ok()?;
             if except == Some(read.space) {
-                return Some(vec![Frame::wrap(frame.corr, &Refused { outcome: Outcome::TargetUnavailable }).ok()?]);
+                return Some(vec![
+                    Frame::wrap(
+                        frame.corr,
+                        &Refused {
+                            outcome: Outcome::TargetUnavailable,
+                        },
+                    )
+                    .ok()?,
+                ]);
             }
             let (principal, selected_e1) = {
                 let state = self.inner.state.lock().await;
@@ -1502,12 +1532,31 @@ where
                     .get(&session)
                     .map(|handle| (handle.principal, handle.selected_e1))
             }?;
-            self.inner.told.lock().unwrap().entry(read.space).or_default().readers.insert(session);
-            if self.inner.told.lock().unwrap().get_mut(&read.space)
-                .is_some_and(|t| std::mem::take(&mut t.omit_next_read)) {
+            self.inner
+                .told
+                .lock()
+                .unwrap()
+                .entry(read.space)
+                .or_default()
+                .readers
+                .insert(session);
+            if self
+                .inner
+                .told
+                .lock()
+                .unwrap()
+                .get_mut(&read.space)
+                .is_some_and(|t| std::mem::take(&mut t.omit_next_read))
+            {
                 return None;
             }
-            let departed = self.inner.told.lock().unwrap().get(&read.space).and_then(|t| t.departed);
+            let departed = self
+                .inner
+                .told
+                .lock()
+                .unwrap()
+                .get(&read.space)
+                .and_then(|t| t.departed);
             if departed.is_some_and(|(who, until)| who == device && read.after >= until) {
                 let outcome = Outcome::NotFound;
                 return Some(vec![Frame::wrap(frame.corr, &Refused { outcome }).ok()?]);
@@ -1661,7 +1710,11 @@ where
         }
         if frame.is::<SendMessage>() {
             let send: SendMessage = frame.open().ok()?;
-            assert_ne!(except, Some(send.header.statement.space), "send on the wrong route");
+            assert_ne!(
+                except,
+                Some(send.header.statement.space),
+                "send on the wrong route"
+            );
             self.inner.send_attempts.fetch_add(1, Ordering::SeqCst);
             if self
                 .inner
