@@ -4243,7 +4243,7 @@ pub(crate) fn check_admission(
         .policy
         .recovery
         .as_ref()
-        .is_some_and(|r| r.excluded == Some(candidate.principal))
+        .is_some_and(|r| r.excluded.contains(&candidate.principal))
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -4926,7 +4926,14 @@ pub(crate) fn remove_device(
             .map(|m| m.principal))
     })?
     .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-    let right = removal_right(ctx, &record, me, (target_principal, device))?;
+    let right = match removal_right(ctx, &record, me, (target_principal, device)) {
+        Err(SdkError::Outcome(Outcome::PolicyDenied)) => {
+            crate::departure::announce(ctx, &record, target_principal, device)?;
+            record = load(ctx.tx, space)?;
+            None
+        }
+        result => result?,
+    };
     if let Some(right) = right {
         outbox::require_lasting(ctx, &record, right)?;
     }
@@ -5550,6 +5557,7 @@ pub(crate) fn process_commit(
         consents.push(data.consent);
     }
     if removes_unasked(tx, record, summary)?
+        && !crate::departure::proved(tx, record, summary)?
         && !record
             .policy
             .holds_at(summary.committer.principal, "space:admin", at)

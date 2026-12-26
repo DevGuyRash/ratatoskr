@@ -706,7 +706,7 @@ pub(crate) fn merge_e1_state(current: Option<Vec<u8>>, restored: Vec<u8>) -> Bro
 enum Accepting<'a> {
     Preview,
     Message(&'a rtk_proto::PublicHeader),
-    Membership(&'a MembershipCommit),
+    Membership(&'a MembershipCommit, bool),
 }
 
 /// One entry per checked device, true when enrollment reports it inactive.
@@ -2365,10 +2365,6 @@ where
             let session = self.command_session.clone();
             let mut tx = self.begin(lease).await?;
             let state = self.sync(&mut tx).await?;
-            self.member(caller)?;
-            if retry {
-                self.recheck_acceptance(&mut tx, caller, lease).await?;
-            }
             let now = self.now();
             if let Some((closer, expires)) = &session
                 && let Some(reason) = crate::session::ended(closer, *expires, now)
@@ -2380,6 +2376,18 @@ where
                 .await?
                 .map(|bytes| decode(&bytes))
                 .transpose()?;
+            // A prior acceptance of this authenticated sender's exact header remains final,
+            // even after its device lost standing. No new write escapes the checks below.
+            if prior.is_some() && matches!(input, Accepting::Membership(..)) {
+                break (tx, state, prior, now);
+            }
+            self.member(caller)?;
+            if matches!(input, Accepting::Membership(_, true)) {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+            if retry {
+                self.recheck_acceptance(&mut tx, caller, lease).await?;
+            }
             let journals = &self.shared.journals;
             // With no outstanding repair or enrollment call, the fenced
             // lookups below already have everything they need.
@@ -2392,7 +2400,13 @@ where
             let mut devices = BTreeSet::new();
             match input {
                 Accepting::Preview => {}
-                Accepting::Membership(commit) => {
+                Accepting::Membership(commit, _) => {
+                    if commit.adds.is_empty()
+                        && let [device] = commit.removes.as_slice()
+                        && let Some(entry) = self.roster.members.get(device)
+                    {
+                        principals.insert(entry.principal);
+                    }
                     for cert in &commit.adds {
                         let d = &cert.statement;
                         principals.insert(d.principal);
@@ -4281,7 +4295,14 @@ where
         envelope: Envelope,
         vouched: Vouched,
     ) -> BrokerResult<SendAccepted> {
-        self.member_write(&caller).await?;
+        self.shared.journals.require_not_fail_closed()?;
+        if !self.exists() {
+            return Err(BrokerError::not_found());
+        }
+        let revoked = self
+            .shared
+            .is_revoked(caller.principal, caller.device)
+            .await?;
         let lease = self.writable().await?;
         let shared = self.shared.clone();
         let header = commit.header.statement.clone();
@@ -4303,12 +4324,18 @@ where
             enrollment,
             now,
         } = self
-            .begin_acceptance(lease, &mut caller, dedup, Accepting::Membership(&commit))
+            .begin_acceptance(
+                lease,
+                &mut caller,
+                dedup,
+                Accepting::Membership(&commit, revoked),
+            )
             .await?;
         let now = state.time(now);
         if let Some(prior) = prior {
             drop(txn);
             if prior.header_digest != digest {
+                self.member(&caller)?;
                 return Err(BrokerError::refused(Outcome::HeaderMismatch));
             }
             return self.accepted(prior.seq, true).await;
@@ -4461,10 +4488,14 @@ where
                 .as_ref()
                 .is_some_and(|guest| guest.creator == caller.principal)
                 && self.guest(caller.principal).is_none();
-            // Whoever asked to leave is taken out by any member, in a commit that does nothing else.
+            // Any member can carry out a departure or a journaled revocation alone.
             let leaves = commit.adds.is_empty()
                 && commit.removes.len() == 1
-                && self.leaves(&mut txn, *device, entry.joined_at).await?;
+                && (self.leaves(&mut txn, *device, entry.joined_at).await?
+                    || (commit.rotation.is_none()
+                        && shared
+                            .journal_revoked(Some(&mut txn), entry.principal, *device)
+                            .await?));
             // Replaced, and judged with its Add above.
             if entry.principal != caller.principal
                 && !added.contains(device)

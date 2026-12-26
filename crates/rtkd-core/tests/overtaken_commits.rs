@@ -383,6 +383,11 @@ async fn removed_and_let_in_again(
     let out = out.await.unwrap();
     let out = by.endpoint().commit_native_change(&client, out);
     out.await.unwrap();
+    let_in_again(by, whom, space).await;
+}
+
+async fn let_in_again(by: &EndpointRuntime, whom: &EndpointRuntime, space: rtk_types::SpaceId) {
+    let client = by.sequencer().await.unwrap();
     let invitation = by.endpoint().invite(space, whom.principal()).await;
     let asked = whom.endpoint().consider_invitation(invitation.unwrap());
     let rtk_sdk::JoinDecision::Offer(offer) = asked.await.unwrap() else {
@@ -426,6 +431,41 @@ async fn whoever_was_let_in_again_unheard_is_not_said_to_be_out() {
     api::completed(a.call::<ops::SpaceRemove>(&order).await);
     let info = alice.endpoint().space_info(f.space).await.unwrap();
     assert!(!info.members.contains(&order.principal));
+    // This time Alice has seen the Remove, but the Add is still on its way.
+    until(async || {
+        !bob.endpoint()
+            .space_info(f.space)
+            .await
+            .unwrap()
+            .members
+            .contains(&order.principal)
+    })
+    .await;
+    let unheard = Held::until(Held::UNHEARD, 1500);
+    let_in_again(bob, carol, f.space).await;
+    assert!(
+        !alice
+            .endpoint()
+            .space_info(f.space)
+            .await
+            .unwrap()
+            .members
+            .contains(&order.principal)
+    );
+    let answer = a.client.call::<ops::SpaceRemove>(&order, WAIT * 3).await;
+    reported(answer.unwrap(), Outcome::CasConflict);
+    drop(unheard);
+    assert!(
+        alice
+            .endpoint()
+            .space_info(f.space)
+            .await
+            .unwrap()
+            .members
+            .contains(&order.principal)
+    );
+    api::completed(a.call::<ops::SpaceRemove>(&order).await);
+    reported(a.call::<ops::SpaceRemove>(&order).await, Outcome::NotFound);
     a.close().await;
     f.close().await;
 }
@@ -467,7 +507,7 @@ async fn whoever_came_back_with_another_device_is_not_said_to_be_out() {
 }
 
 /// Bob removes Alice, who has two devices in the space. The broker does not answer about the first:
-/// his daemon goes on with that one alone and says so, and he takes the other out by asking again.
+/// his daemon finishes both original admissions without another order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_answer_says_which_removals_the_daemon_goes_on_with() {
     let _serial = FAILPOINTS.lock().await;
@@ -502,18 +542,12 @@ async fn the_answer_says_which_removals_the_daemon_goes_on_with() {
     else {
         panic!("{answer:?}");
     };
-    assert!(reason.contains("not the others"), "{reason}");
+    assert!(reason.contains("original admissions"), "{reason}");
     let maintain = async || {
         let _ = rtkd_core::identity::maintain(&f.members[1]).await;
         inside().await
     };
-    until(async || maintain().await == 1).await;
-    for _ in 0..3 {
-        assert_eq!(maintain().await, 1);
-    }
-    let answer = remove().await;
-    assert!(matches!(answer, Reply::Completed { .. }), "{answer:?}");
-    assert_eq!(inside().await, 0);
+    until(async || maintain().await == 0).await;
     b.close().await;
     lost.close().await;
 }

@@ -632,6 +632,7 @@ pub(crate) fn carries_content(payload: &Payload) -> Result<bool> {
             !(crate::state_control::of(payload).is_some()
                 || [
                     crate::verification::CONTROL,
+                    crate::departure::CONTROL,
                     space::ADMISSION_CONTROL,
                     crate::device_rotation::DEVICE_ROTATION_CONTROL,
                     crate::identity_link::DEVICE_SET_CONTROL,

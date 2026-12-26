@@ -734,6 +734,17 @@ pub(crate) fn apply_sequenced(
             crate::effect::DISCLOSURE_CONTROL => {
                 crate::effect::receive_disclosure(ctx, record.space, sender, bytes)?;
             }
+            crate::departure::CONTROL if !history_only && !own => {
+                if let Err(error) = crate::departure::receive(
+                    ctx,
+                    record,
+                    header.statement.sender_device,
+                    at,
+                    bytes,
+                ) {
+                    return Ok(Some(void(error)?));
+                }
+            }
             crate::verification::CONTROL if !history_only => {
                 crate::verification::receive(
                     ctx,

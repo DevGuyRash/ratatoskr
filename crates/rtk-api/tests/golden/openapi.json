@@ -15826,15 +15826,11 @@
             "type": "array"
           },
           "excluded": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/PrincipalId"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "The member who can't be admitted, where the evidence named one."
+            "description": "Every member barred from admission by the recovery plan.",
+            "items": {
+              "$ref": "#/components/schemas/PrincipalId"
+            },
+            "type": "array"
           },
           "source": {
             "$ref": "#/components/schemas/SpaceId"
@@ -15842,6 +15838,7 @@
         },
         "required": [
           "source",
+          "excluded",
           "agreed",
           "carried"
         ],
