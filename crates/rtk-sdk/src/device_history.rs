@@ -40,7 +40,7 @@ use std::collections::{BTreeSet, HashMap};
 /// The principals whose history here was derived from all that is held of their journal. What an
 /// earlier version kept has no such mark, and nor has a history that could not be derived: the next
 /// read of the journal tries again.
-const DERIVED: &str = "device-history-derived";
+const DERIVED: &str = "device-history-derived-v2";
 
 /// Whether what is held of `principal` was derived from all that is held of their journal.
 pub(crate) fn derived(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<bool> {

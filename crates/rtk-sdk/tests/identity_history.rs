@@ -2029,7 +2029,7 @@ async fn what_an_earlier_version_kept_is_put_right_once_the_root_is_usable() {
     );
     in_store(
         &bob.db,
-        "DELETE FROM sdk_records WHERE kind = 'device-history-derived' AND key = ?1",
+        "UPDATE sdk_records SET kind = 'device-history-derived' WHERE kind = 'device-history-derived-v2' AND key = ?1",
         &[principal.as_bytes()],
     );
     bob.reopen(&met.pki).await;
