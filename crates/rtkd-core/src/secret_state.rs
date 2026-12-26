@@ -233,7 +233,7 @@ fn load_from<T: Serialize + for<'de> Deserialize<'de>>(
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(Error::Io(error)),
+        Err(error) => return Err(Error::from(error)),
     };
     rtk_codec::from_slice_with_limits(
         &bytes,
@@ -376,7 +376,7 @@ pub(crate) fn write_durably(directory: &Path, path: &Path, bytes: &[u8]) -> Resu
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
-    file.persist(path).map_err(|error| Error::Io(error.error))?;
+    file.persist(path).map_err(|error| error.error)?;
     rtk_crypto::private_fs::sync_directory(directory)?;
     Ok(())
 }
@@ -745,7 +745,7 @@ pub(crate) fn save_public(
     file.write_all(public)?;
     file.as_file().sync_all()?;
     file.persist(directory.join(format!("{handle}.pub")))
-        .map_err(|error| Error::Io(error.error))?;
+        .map_err(|error| error.error)?;
     rtk_crypto::private_fs::sync_directory(directory)?;
     Ok(())
 }
