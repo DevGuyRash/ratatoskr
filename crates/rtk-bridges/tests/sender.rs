@@ -556,18 +556,37 @@ async fn a_crash_after_the_attempt_record_resumes_the_same_notice_without_a_dupl
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_confirmed_notice_releases_its_batch_after_the_carrier_expires() {
     let _serial = SERIAL.lock().await;
+    delayed_notice("executor.pb4").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_an_unsent_expired_notice_is_planned_again() {
+    let _serial = SERIAL.lock().await;
+    for boundary in [
+        "bridge.outbound.planned",
+        "outbound.accepted",
+        "bridge.outbound.submitted",
+        "executor.pb2",
+        "executor.pb3",
+    ] {
+        delayed_notice(boundary).await;
+    }
+}
+
+async fn delayed_notice(boundary: &'static str) {
     let time = Arc::new(rtk_env::ManualClock::new(clock().now()));
     let s = Scenario::with_clock(Platform::Slack, immediate(), true, time.clone()).await;
     s.peer_says("first batch").await;
-    rtk_env::failpoints::set("executor.pb4", rtk_env::failpoints::Action::Error);
+    rtk_env::failpoints::set(boundary, rtk_env::failpoints::Action::Error);
     let first = s
         .sender(time.clone())
         .pass(&s.registration, &s.aliases)
         .await;
-    rtk_env::failpoints::remove("executor.pb4");
+    rtk_env::failpoints::remove(boundary);
     assert!(!first.unwrap().delivered);
-    assert_eq!(s.fake.count(), 1);
-    assert!(s.registration.flight().await.unwrap().is_some());
+    let called = matches!(boundary, "executor.pb3" | "executor.pb4");
+    assert_eq!(s.fake.count(), usize::from(called));
+    let old = s.registration.flight().await.unwrap().unwrap();
     time.advance(DurationMs::from_mins(61));
     for client in [&s.a, &s.b] {
         sdk::eventually(&s.bob.endpoint, || async {
@@ -577,7 +596,16 @@ async fn a_confirmed_notice_releases_its_batch_after_the_carrier_expires() {
     }
     let later = s.sender(time);
     let recovered = later.pass(&s.registration, &s.aliases).await.unwrap();
-    assert!(recovered.delivered, "{recovered:?}");
+    if boundary == "executor.pb3" {
+        assert!(!recovered.delivered);
+        assert_eq!(
+            s.registration.flight().await.unwrap().unwrap().request,
+            old.request
+        );
+        assert_eq!(s.fake.count(), 1);
+        return;
+    }
+    assert!(recovered.delivered, "{boundary}: {recovered:?}");
     assert!(s.registration.flight().await.unwrap().is_none());
     assert!(s.registration.pending().await.unwrap().is_empty());
     assert_eq!(s.fake.count(), 1);
