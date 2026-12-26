@@ -2630,6 +2630,13 @@ async fn handle_frame(
         };
         if let Some(admission) = inflight.sends.remove(&frame.corr) {
             let id = admission.id;
+            if matches!(outcome, Outcome::OutcomeUnknown { reason: None }) {
+                inflight.ids.remove(&id);
+                if let Some((space, after)) = endpoint.run(move |ctx| admission.reconcile(ctx)).await? {
+                    inflight.repair(endpoint, space, after);
+                }
+                return Ok(None);
+            }
             let wait = if frame.is::<Overloaded>() {
                 frame.open::<Overloaded>()?.retry_after
             } else {
