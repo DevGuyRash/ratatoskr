@@ -268,7 +268,13 @@ impl<T: PlatformTransport> Bridge<T> {
         if !self.ready(id).await? {
             return Ok(report);
         }
-        let pending = self.recover_finished(registration, &mut report).await?;
+        let pending = match self.recover_finished(registration, &mut report).await {
+            Err(Error(Outcome::DurablyQueued)) => {
+                report.deferred = Some(Outcome::DurablyQueued);
+                return Ok(report);
+            }
+            result => result?,
+        };
         // Relay-sealed mail is encrypted to the key the attacher's live mail-encryption binding
         // names (PRD §17.6, §4.11), read again on every pass: a revoked, expired or stale binding
         // stops it with its typed outcome, and nothing is posted or skipped meanwhile.

@@ -480,7 +480,7 @@ impl<T: PlatformTransport> Sender<T> {
         aliases: &LocalAliases,
     ) -> Result<Pass> {
         let runner = EffectRunner::new(self.endpoint.clone());
-        if let Some(standing) = Delivery::settled(
+        let settled = Delivery::settled(
             registration,
             &runner,
             &self.client,
@@ -488,8 +488,12 @@ impl<T: PlatformTransport> Sender<T> {
             flight.request,
             flight.source,
         )
-        .await?
-        {
+        .await;
+        if matches!(settled, Err(Error(Outcome::DurablyQueued))) {
+            report.deferred = Some(Outcome::DurablyQueued);
+            return Ok(report);
+        }
+        if let Some(standing) = settled? {
             if standing == rtk_sdk::EffectStanding::NotDone {
                 registration.finish_flight(false, now).await?;
                 return self.flush(registration, aliases, now, report).await;

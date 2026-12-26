@@ -1744,6 +1744,13 @@ impl EffectRunner {
                     }
                 } else if log.is_some() {
                     return Ok(false);
+                } else if crate::outbox::entries(ctx.tx, space)?.iter().any(|entry| {
+                    entry.meta.kind == rtk_types::Kind::Request && entry.meta.request_id == request
+                }) {
+                    // The sequenced request and closure of its outbox row commit
+                    // together. Until then keep the flight and its burn watch,
+                    // even if the request deadline has already passed.
+                    return Err(Outcome::DurablyQueued.into());
                 }
                 Ok(known.iter().all(|record| {
                     log.as_ref()
