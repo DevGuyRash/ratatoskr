@@ -1832,8 +1832,8 @@ impl Endpoint {
                     .into_iter()
                     .filter(|member| member.principal == peer)
                     .peekable();
-                // While they have not joined yet, nobody is missing.
-                if theirs.peek().is_none()
+                // While they have not joined yet, nobody is missing. Once they had, everybody is.
+                if (theirs.peek().is_none() && record.paired_at.is_none())
                     || theirs.any(|member| set.active_devices().any(|id| id == member.device))
                 {
                     return Ok(Some(record.space));
