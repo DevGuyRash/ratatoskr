@@ -77,6 +77,7 @@ impl Machine {
         }
     }
     /// A machine that another ID tells apart from every other one.
+    #[cfg(target_os = "linux")]
     fn with_id(id: &str) -> Self {
         let mut machine = Self::new();
         let file = machine.disk.path().join("machine-id");

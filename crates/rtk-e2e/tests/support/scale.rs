@@ -2,8 +2,12 @@
 //! Run in release mode, one at a time, with TMPDIR on persistent storage.
 use super::{common::*, support};
 use futures::{StreamExt, stream};
-use rtk_proto::{Cursor, Frame, SendAccepted, SessionResume};
-use rtk_types::{Outcome, Seq, SpaceId, WakeLevel};
+use rtk_proto::SendAccepted;
+#[cfg(target_os = "linux")]
+use rtk_proto::{Cursor, Frame, SessionResume};
+#[cfg(target_os = "linux")]
+use rtk_types::Seq;
+use rtk_types::{Outcome, SpaceId, WakeLevel};
 use std::{net::SocketAddr, time::Duration};
 use tokio::time::{Instant, sleep_until};
 
@@ -74,6 +78,7 @@ pub(super) async fn check_hot_queues(
     );
 }
 
+#[cfg(target_os = "linux")]
 fn check_payload(item: &Item, space: SpaceId, first: u64, index: u64) {
     assert_eq!(item.space(), space);
     assert_eq!(item.seq(), first + index);

@@ -917,6 +917,10 @@ fn failed_tests(output: &str) -> String {
 
 /// Run the test programs of `part`.
 pub fn run_tests(part: Part, results: &Path, runner: &Path) -> Result<(), String> {
+    // The harness-free system_install binary has an empty main on other hosts.
+    if part == Part::Installed && !cfg!(target_os = "linux") {
+        return Err("the installed part requires Linux to prove the system install".into());
+    }
     let weights = weights(&workspace::root())?;
     let failures: Vec<String> = part_batches(part, &programs()?, &weights)
         .into_iter()
