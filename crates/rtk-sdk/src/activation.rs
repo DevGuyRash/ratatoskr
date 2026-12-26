@@ -415,6 +415,22 @@ pub(crate) fn receive_receipts(ctx: &mut Ctx<'_>, receipts: Vec<Signed<Receipt>>
         let member = roster.iter().find(|member| member.device == device);
         if issued_by_member(ctx, *message, device, member, &receipt)? {
             ctx.tx.put(RECEIPT_SEEN, &row, &receipt)?;
+            if matches!(
+                receipt.statement.kind(),
+                ReceiptKind::AcknowledgedByAgent | ReceiptKind::ActedUpon
+            ) && let Some(principal) = member
+                .map(|m| m.principal)
+                .or(crate::facts::principal_of(ctx.tx, device)?)
+                && receive::message(ctx.tx, message.space, message.seq)?
+                    .is_some_and(|held| held.has_content())
+            {
+                crate::quorum::observe(
+                    ctx,
+                    message.space,
+                    crate::QuorumTarget::Message(*message),
+                    principal,
+                )?;
+            }
             crate::contact::heard(ctx, message.space, device, message.seq)?;
         } else {
             tracing::warn!(target: "rtk_sdk", "dropped a receipt no member of its space signed");

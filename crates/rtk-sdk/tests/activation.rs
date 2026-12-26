@@ -1206,3 +1206,42 @@ async fn current_bundle_request_is_readable_without_waking_even_after_restart_an
     );
     t.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn private_request_watch_counts_a_sequenced_claim() {
+    let t = Pair::new(9960).await;
+    let (request, message) = t.asks().await;
+    t.held(message).await;
+    let watch = rtk_sdk::QuorumWakeSpec {
+        space: t.space,
+        id: RequestId::from_bytes([8; 16]),
+        target: rtk_sdk::QuorumTarget::Request(request),
+        required: 1,
+        participants: [t.bob.principal].into(),
+        deadline: t.pki.now().saturating_add(DurationMs::from_hours(1)),
+        wake_targets: [t.bob.principal].into(),
+        wake: WakeLevel::Normal,
+        text: "claimed".into(),
+    };
+    let pending = t
+        .alice
+        .endpoint
+        .arrange_private_quorum(watch)
+        .await
+        .unwrap();
+    assert_eq!(pending.progress, rtk_sdk::QuorumProgress::Pending);
+    let id = t
+        .bob
+        .endpoint
+        .claim(t.space, t.thread, request, rtk_types::Generation(1))
+        .await
+        .unwrap();
+    t.b.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&t.alice.endpoint, || async {
+        let records = t.alice.endpoint.quorums(Some(t.space)).await.unwrap();
+        records[0].arrived == [t.bob.principal].into()
+            && matches!(records[0].progress, rtk_sdk::QuorumProgress::Fired(_))
+    })
+    .await;
+    t.close().await;
+}

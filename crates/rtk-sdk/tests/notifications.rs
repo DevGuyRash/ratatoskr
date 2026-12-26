@@ -658,3 +658,57 @@ async fn repeated_and_over_budget_replies_stay_visible_without_another_badge() {
     assert!(t.alice.endpoint.replied_to(original).await.unwrap());
     t.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn private_quorum_keeps_verified_arrivals_and_expires_across_restart() {
+    let clock = ManualClock::new(SystemClock.now());
+    let mut t = Team::new(Arc::new(clock.clone()), 487).await;
+    t._broker.forward_receipts();
+    let message = t.alice_sends(text(t.space, t.thread, "confirm")).await;
+    t._broker
+        .answer_quorums([Ok(rtk_wake::QuorumDecision::Fired)]);
+    let spec = rtk_sdk::QuorumWakeSpec {
+        space: t.space,
+        id: rtk_types::RequestId::from_bytes([3; 16]),
+        target: rtk_sdk::QuorumTarget::Message(message),
+        required: 2,
+        participants: [t.alice.principal, t.bob.principal].into(),
+        deadline: clock.now().saturating_add(DurationMs::from_hours(1)),
+        wake_targets: [t.bob.principal].into(),
+        wake: WakeLevel::Normal,
+        text: "both read".into(),
+    };
+    t.alice
+        .endpoint
+        .arrange_private_quorum(spec.clone())
+        .await
+        .unwrap();
+    t.bob.endpoint.acknowledge(message).await.unwrap();
+    eventually(&t.alice.endpoint, || async {
+        t.alice.endpoint.quorums(None).await.unwrap()[0].arrived == [t.bob.principal].into()
+    })
+    .await;
+    t.a.close().await;
+    assert_eq!(t._broker.remaining_quorum_answers(), 1);
+    t.alice.reopen(&t.pki).await;
+    let mut one = spec.clone();
+    one.id = rtk_types::RequestId::from_bytes([4; 16]);
+    one.required = 1;
+    let fired = t
+        .alice
+        .endpoint
+        .arrange_private_quorum(one.clone())
+        .await
+        .unwrap();
+    assert!(matches!(fired.progress, rtk_sdk::QuorumProgress::Fired(_)));
+    clock.advance(DurationMs::from_days(2));
+    t.alice.reopen(&t.pki).await;
+    assert_eq!(
+        t.alice.endpoint.arrange_private_quorum(one).await.unwrap(),
+        fired
+    );
+    let ended = t.alice.endpoint.arrange_private_quorum(spec).await.unwrap();
+    assert_eq!(ended.arrived, [t.bob.principal].into());
+    assert_eq!(ended.progress, rtk_sdk::QuorumProgress::ExpiredUnmet);
+    t.b.close().await;
+}

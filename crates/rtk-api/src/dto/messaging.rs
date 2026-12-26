@@ -499,6 +499,9 @@ pub enum QuorumTarget {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QuorumArrangeRequest {
+    /// Evaluate locally without telling the broker the condition.
+    #[serde(default)]
+    pub private: bool,
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
     /// Chosen by the caller. Arranging the same one again reads how it stands.
@@ -522,6 +525,9 @@ pub struct QuorumArrangeRequest {
 /// A quorum wake as it stands.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct QuorumView {
+    /// Evaluate locally without telling the broker the condition.
+    #[serde(default)]
+    pub private: bool,
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
     #[schemars(with = "Via<RequestId>")]

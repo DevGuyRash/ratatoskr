@@ -1166,7 +1166,7 @@ pub(crate) fn apply_sequenced(
                 crate::quorum::touch(ctx);
             }
             crate::request::apply_claim(
-                ctx.tx,
+                ctx,
                 &header.statement,
                 sender,
                 annotation.statement.delivered_at,

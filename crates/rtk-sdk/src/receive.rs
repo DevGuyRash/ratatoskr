@@ -3012,6 +3012,7 @@ pub(crate) fn burn_copy_only(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<
         ctx.tx.put(kind::MESSAGE, &key, &record)?;
         ctx.tx.clear_secret(kind::MESSAGE, &key)?;
         crate::ops::directed(ctx, record.reference())?;
+        crate::quorum::forget(ctx, record.reference())?;
         crate::burn::derived(ctx.tx, &original, body.as_ref())?;
         crate::burn::redact_quotes_of(ctx.tx, record.reference())?;
         if original.has_content() && original.header.statement.sender_device != ctx.inner.device {

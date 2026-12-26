@@ -96,7 +96,7 @@ pub(crate) fn record(
             .iter()
             .any(|member| member.device == author.device && member.principal == sender)
     {
-        crate::request::apply_claim(ctx.tx, statement, sender, at)?;
+        crate::request::apply_claim(ctx, statement, sender, at)?;
     }
     ctx.tx.put(PARTIES, &key, &parties)?;
     let before = ctx
