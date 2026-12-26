@@ -212,7 +212,7 @@ fn credential_key(bytes: &[u8]) -> Vec<u8> {
 }
 // One budget per delegate, shared by all credentials, spaces and filter combinations.
 // Keep at least two full-size checkpoints so an interrupted page can be retried.
-const CHECKPOINTS: usize = 64;
+const CHECKPOINTS: i64 = 64;
 const CHECKPOINT_BYTES: usize = 16 * 1024 * 1024;
 
 fn checkpoints(tx: &rusqlite::Transaction<'_>) -> std::result::Result<(), StoreError> {
@@ -284,7 +284,7 @@ fn save_checkpoint(
             WINDOW recent AS (ORDER BY position DESC)
         ) WHERE rank>?2 OR bytes>?3
     )",
-        rusqlite::params![principal, CHECKPOINTS, CHECKPOINT_BYTES],
+        rusqlite::params![principal, CHECKPOINTS, CHECKPOINT_BYTES as i64],
     )
     .map_err(store_error)?;
     id.parse()
