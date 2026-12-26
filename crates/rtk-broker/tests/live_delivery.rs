@@ -1,4 +1,5 @@
 //! Live subscription lifetime and bounded cursor recovery (PRD §§8.5, 15.1–2).
+#![cfg(feature = "postgres")]
 mod common;
 
 use common::*;
@@ -9,6 +10,7 @@ use tokio::sync::oneshot;
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 on_both! {
+    a_delivery_behind_an_append_does_not_hold_other_spaces => pending_decision;
     notice_sweep_finishes_while_the_head_keeps_moving => moving_head;
     unavailable_standing_forces_cursor_recovery_on_poll => unavailable_standing;
     disconnect_before_subscription_reply_releases_the_actor => cancel_subscribe;
@@ -31,6 +33,16 @@ async fn entered(seen: oneshot::Receiver<()>) {
     tokio::time::timeout(WAIT, seen).await.unwrap().unwrap();
 }
 
+// Pump waits race a coalesced wake. Observe entry without blocking the
+// wait itself, which the pump is always allowed to cancel.
+fn idle_subscriber() -> oneshot::Receiver<()> {
+    let (tx, rx) = oneshot::channel();
+    failpoints::pause_once("broker.subscriber_idle", async move {
+        let _ = tx.send(());
+    });
+    rx
+}
+
 async fn signing_failure(env: Env) {
     let _guard = SERIAL.lock().await;
     let broker = env.start(Start::default()).await;
@@ -38,10 +50,9 @@ async fn signing_failure(env: Env) {
     let mut reader = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
     let space = create_space(&mut sender).await;
     let added = add_members(&mut sender, space, 0, &[&reader.id]).await;
-    let (idle, wake) = hold("broker.subscriber_idle");
+    let idle = idle_subscriber();
     resume(&mut reader, space, added).await;
     entered(idle).await;
-    wake.send(()).unwrap();
     let (failed, recover) = hold("broker.sign_failed");
     failpoints::set("broker.sign_item", Action::Error);
     send_text(&mut sender, space, 1, b"unsigned").await;
@@ -184,12 +195,14 @@ async fn unavailable_standing(env: Env) {
         .frames(vec![rtk_proto::Frame::wrap(1, &request).unwrap()])
         .await;
     open_or_refusal::<rtk_broker::wire::Accepted>(&replies[0]).unwrap();
-    let (idle, release) = hold("broker.subscriber_idle");
-    let (frames, ()) = tokio::join!(reader.poll(500), async {
-        entered(idle).await;
-        release.send(()).unwrap();
-    });
-    assert!(frames.is_empty());
+    let mut idle = idle_subscriber();
+    tokio::time::timeout(WAIT, async {
+        while idle.try_recv().is_err() {
+            assert!(reader.poll(250).await.is_empty());
+        }
+    })
+    .await
+    .expect("subscription reached the live channel");
     failpoints::set("broker.delivery_standing", Action::Error);
     for i in 1..=10 {
         send_text(&mut sender, space, 1, &[i]).await;
@@ -256,6 +269,113 @@ async fn moving_head(env: Env) {
         &broker.key,
         &[added + 2, added + 3, added + 4],
     );
+    reader.close().await;
+    sender.close().await;
+    broker.stop().await;
+}
+
+async fn with_journal_probe(env: &Env) -> TestBroker {
+    use counting::Counting;
+    let mut options = Start::default();
+    options.limits.catch_up_page = 1;
+    let Some(pg) = &env.pg else {
+        return counting::start(env, options).await.0;
+    };
+    let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pg.pool(&pg.primary, 4))
+        .await
+        .unwrap();
+    let authority =
+        rtk_store_pg::PostgresJournalStore::from_pool(pg.pool(&pg.authority, 4), &primary)
+            .await
+            .unwrap();
+    let evidence =
+        rtk_store_pg::PostgresJournalStore::from_pool(pg.pool(&pg.evidence, 4), &primary)
+            .await
+            .unwrap();
+    env.run(
+        primary,
+        Counting::new(authority),
+        Counting::new(evidence),
+        options,
+        true,
+        env.seed,
+        "state",
+        None,
+    )
+    .await
+    .unwrap()
+}
+
+async fn pending_decision(env: Env) {
+    let _guard = SERIAL.lock().await;
+    let broker = with_journal_probe(&env).await;
+    let id = env.org.identity();
+    let mut sender = Client::connect(broker.addr, &env.ca, &id).await;
+    let mut reader = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let slow = create_space(&mut sender).await;
+    let from = add_members(&mut sender, slow, 0, &[&reader.id]).await;
+    let fast = create_space(&mut sender).await;
+    let current = add_members(&mut sender, fast, 0, &[&reader.id]).await;
+    let other = create_space(&mut reader).await;
+    let archived = send_text(&mut reader, other, 0, b"stored").await;
+    let target = send_text(&mut sender, slow, 1, b"must not escape").await;
+    let idle = idle_subscriber();
+    resume(&mut reader, fast, current).await;
+    entered(idle).await;
+
+    // The page already contains the target. Put its burn in the journal
+    // append before allowing the final delivery check into the mailbox.
+    let (built, check) = hold("broker.content_snapshot");
+    resume(&mut reader, slow, from).await;
+    entered(built).await;
+    let (appending, commit) = hold("broker.space_journal_append");
+    let request = sender.frame(&burn(&id, &target));
+    let burning = sender.send_frames(vec![request]).await[0];
+    entered(appending).await;
+    let (queued, wait) = hold("broker.delivery_queued");
+    check.send(()).unwrap();
+    entered(queued).await;
+    wait.send(()).unwrap();
+
+    // Also pause C at subscription acknowledgement. Neither actor owns
+    // the delivery locks while B's new message crosses the socket.
+    let (accepted, ack) = hold("broker.before_subscribe_reply");
+    let subscribe = reader.frame(&rtk_proto::SessionResume {
+        cursors: vec![rtk_proto::Cursor {
+            space: other,
+            after: rtk_types::Seq(0),
+        }],
+    });
+    let following = reader.send_frames(vec![subscribe]).await[0];
+    entered(accepted).await;
+    let live = send_text(&mut sender, fast, 1, b"live").await;
+    let got = items(&mut reader, 1, WAIT).await;
+    assert_eq!(
+        got[0].annotation().statement.message_ref(),
+        live.annotation.statement.message_ref()
+    );
+    ack.send(()).unwrap();
+    open_or_refusal::<rtk_broker::wire::Accepted>(&reader.response(following).await.unwrap())
+        .unwrap();
+    let got = items(&mut reader, 1, WAIT).await;
+    assert_eq!(
+        got[0].annotation().statement.message_ref(),
+        archived.annotation.statement.message_ref()
+    );
+    commit.send(()).unwrap();
+    open_or_refusal::<rtk_broker::wire::AuthorityAck>(&sender.response(burning).await.unwrap())
+        .unwrap();
+    let next = send_text(&mut sender, slow, 1, b"after burn").await;
+    let got = items_through(&mut reader, next.annotation.statement.seq.0, WAIT).await;
+    assert!(matches!(
+        got.as_slice(),
+        [Item::Notice(_), Item::Message(_)]
+    ));
+    assert_eq!(
+        got[1].annotation().statement.message_ref(),
+        next.annotation.statement.message_ref()
+    );
+    assert!(items(&mut reader, 1, QUIET).await.is_empty());
     reader.close().await;
     sender.close().await;
     broker.stop().await;

@@ -353,7 +353,8 @@ impl<S: PrimaryStore> PrimaryStore for Counting<S> {
         let page = self.inner.read_space_from(space, from, max).await?;
         let actor = *self.generation_task.lock().unwrap();
         let stall = self.page_stall.lock().unwrap().take_if(|s| {
-            !s.before && s.space == space
+            !s.before
+                && s.space == space
                 && s.from == from
                 && actor.is_none_or(|id| Some(id) == tokio::task::try_id())
         });
@@ -543,7 +544,7 @@ impl<S: JournalStore> JournalStore for Counting<S> {
         self.inner.advance_generation(scope, generation, holder)
     }
 
-    fn append_cas(
+    async fn append_cas(
         &self,
         scope: Scope,
         position: u64,
@@ -551,9 +552,14 @@ impl<S: JournalStore> JournalStore for Counting<S> {
         prev_hash: EntryHash,
         dedup_key: DedupKey,
         body: Vec<u8>,
-    ) -> impl Future<Output = StoreResult<AppendOutcome>> + Send {
+    ) -> StoreResult<AppendOutcome> {
+        if matches!(scope, Scope::Space(_)) {
+            // The caller already owns the apply fence, including the PG row lock.
+            rtk_env::failpoints::rendezvous("broker.space_journal_append").await;
+        }
         self.inner
             .append_cas(scope, position, lease, prev_hash, dedup_key, body)
+            .await
     }
 
     fn qualification(&self) -> Qualification {

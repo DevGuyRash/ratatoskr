@@ -59,9 +59,8 @@ where
     shared.journals.require_not_fail_closed()?;
     let session = sessions.socketless(shared, certificate, credential).await?;
     let subscribed = async {
-        let mut outbox = session.outbox.lock().await;
         for cursor in cursors {
-            outbox.subscribe(shared, &session, cursor).await?;
+            session.subscribe(shared, cursor).await?;
         }
         BrokerResult::Ok(())
     }
