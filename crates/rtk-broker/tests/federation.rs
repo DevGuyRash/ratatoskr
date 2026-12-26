@@ -83,6 +83,7 @@ on_both! {
     a_late_request_of_an_earlier_session_ends_no_later_one => late_request;
     a_late_request_of_an_ended_session_shuts_no_later_one_out => late_after_the_end;
     two_routes_share_one_device_session => two_routes;
+    a_new_session_over_another_route_replaces_the_old_one => another_route;
     two_routes_end_before_a_late_lookup_returns => late_lookup;
     a_broker_in_the_middle_passes_nothing_on_for_an_ended_session => ended_in_the_middle;
     additions_leave_room_for_other_requests_at_a_partner => room_beside_additions;
@@ -2252,6 +2253,43 @@ async fn two_routes(env: Env) {
         }
     }
     q.send(&PeerMessage::Ended { device, session }).await;
+    alice.close().await;
+    drop((h, q));
+    r.stop().await;
+}
+
+/// The home server lost its direct link, which this broker has not noticed. The device connected to
+/// it anew, and its requests come through the forwarding peer from now on.
+async fn another_route(env: Env) {
+    let (r, org, mut h, mut q) = two_neighbors(&env, true).await;
+    let bob = org.identity();
+    let mut alice = Client::connect(r.addr, &env.ca, &env.org.identity()).await;
+    let space = create_space(&mut alice).await;
+    let through = Seq(add_members(&mut alice, space, 0, &[&bob]).await);
+    let home = h.id;
+    for id in 1..=2 {
+        let mut path = route(home, id);
+        let peer = if id == 2 {
+            path.path.push(q.id);
+            path.hops_left -= 1;
+            &mut q
+        } else {
+            &mut h
+        };
+        let read = CursorRead {
+            after: through,
+            ..read(space)
+        };
+        let frame = Frame::wrap(7, &read).unwrap();
+        let session = SessionId::from_bytes(random16());
+        peer.send(&forwarded(id.into(), path, space, session, &bob, frame))
+            .await;
+        let frames = response(peer, id.into()).await;
+        let end = frames[0]
+            .open::<rtk_proto::CursorEnd>()
+            .unwrap_or_else(|_| panic!("request {id}: {:?}", refused(&frames[0])));
+        assert_eq!((end.space, end.through), (space, through));
+    }
     alice.close().await;
     drop((h, q));
     r.stop().await;
