@@ -4133,7 +4133,7 @@ where
         return Ok(Reach::Here);
     }
     let _place = session.peer_slots.reserve(&shared.limits)?;
-    Ok(match locate(federation, space).await? {
+    Ok(match federation.locate(space, LOOKUP_ROUND).await? {
         Some(peer) => Reach::Peer(peer),
         None => Reach::Nowhere,
     })
@@ -4174,20 +4174,11 @@ where
     J: JournalStore + Clone + 'static,
 {
     if let Some(federation) = &shared.federation {
-        locate(federation, SpaceId::from_bytes(random())).await?;
+        federation
+            .locate(SpaceId::from_bytes(random()), LOOKUP_ROUND)
+            .await?;
     }
     Ok(())
-}
-
-/// A slow partner is unavailable for this lookup, including the independent
-/// check before a private miss. Dropping the question removes its reply slot.
-async fn locate(
-    federation: &crate::federation::Federation,
-    space: SpaceId,
-) -> BrokerResult<Option<rtk_proto::BrokerId>> {
-    tokio::time::timeout(LOOKUP_ROUND, federation.locate(space))
-        .await
-        .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
 }
 
 /// The one peer that reaches the sequencer of all of `spaces`, with the first of them. A question

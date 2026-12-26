@@ -1635,3 +1635,81 @@ async fn both_members_apply_the_same_dispute_resolution() {
     assert_eq!(proofs[0], proofs[1]);
     life.close().await;
 }
+
+/// §6.5, §8.4. What closes a request burns with it, so a member that was away gets the statements
+/// without their bodies. It still learns that the request closed, and deletes what burns then.
+async fn a_member_that_was_away_learns_the_closure(cancelled: bool) {
+    let mut life = Life::new().await;
+    life.envelope(DurationMs::ZERO, Some(BurnTrigger::OnDisputeClose))
+        .await;
+    life.admit_newcomer().await;
+    let space = life.space();
+    let request = life.ask(230, None).await;
+    let mut held = None;
+    until(async || {
+        held = life.f.members[2]
+            .endpoint()
+            .request_snapshot(space, request)
+            .await
+            .unwrap();
+        held.is_some()
+    })
+    .await;
+    let target = held.unwrap().message;
+    drop(life.api.remove(2));
+    drop(life.f.members.remove(2));
+
+    let reference = DisputeRequest {
+        space,
+        request,
+        reason: "look again".into(),
+        evidence: vec![],
+    };
+    if cancelled {
+        let cancel = CancelRequest {
+            space,
+            request,
+            reason: "work stopped".into(),
+        };
+        completed(life.api[0].call::<ops::RequestCancel>(&cancel).await);
+    } else {
+        life.answer(request, b"finished").await;
+    }
+    completed(life.api[0].call::<ops::RequestDispute>(&reference).await);
+    completed(life.api[0].call::<ops::RequestResolve>(&reference).await);
+    until(async || life.host(target).await.is_none()).await;
+
+    let runtime = support::open_runtime(life.f.dirs[2].path()).await;
+    let endpoint = runtime.endpoint();
+    assert_eq!(
+        endpoint.erasure(target).await.unwrap(),
+        rtk_sdk::Erasure::Held
+    );
+    support::connect(&runtime, &life.f.address).await;
+    until(async || {
+        let known = endpoint.request_snapshot(space, request).await.unwrap();
+        known.is_none_or(|known| known.state == rtk_delivery::RequestState::DisputeClosed)
+            && endpoint.erasure(target).await.unwrap() != rtk_sdk::Erasure::Held
+    })
+    .await;
+    assert_eq!(
+        endpoint.message_tombstones(target).await.unwrap(),
+        life.f.members[0]
+            .endpoint()
+            .message_tombstones(target)
+            .await
+            .unwrap()
+    );
+    drop(runtime);
+    life.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_was_away_learns_that_a_request_was_cancelled() {
+    a_member_that_was_away_learns_the_closure(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_was_away_learns_that_a_request_was_answered() {
+    a_member_that_was_away_learns_the_closure(false).await;
+}
