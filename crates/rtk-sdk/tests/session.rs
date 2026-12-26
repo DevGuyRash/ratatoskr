@@ -704,15 +704,22 @@ async fn a_space_that_cannot_be_read_holds_only_its_own_messages() {
 /// to copies there (§8.8). Spaces that have nothing to do with it go on meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_copy_waits_until_its_source_space_was_read() {
-    copy_waits(SpaceTemplate::Team, rtk_types::Confidentiality::Sealed).await;
+    copy_waits(SpaceTemplate::Team, rtk_types::Confidentiality::Sealed, false, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_transparent_copy_waits_for_its_private_source() {
-    copy_waits(SpaceTemplate::Forum, rtk_types::Confidentiality::Transparent).await;
+    copy_waits(SpaceTemplate::Forum, rtk_types::Confidentiality::Transparent, false, true).await;
 }
 
-async fn copy_waits(template: SpaceTemplate, confidentiality: rtk_types::Confidentiality) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_waits_for_consent_on_a_separate_live_route() {
+    for withdraw in [false, true] {
+        copy_waits(SpaceTemplate::Team, rtk_types::Confidentiality::Sealed, true, withdraw).await;
+    }
+}
+
+async fn copy_waits(template: SpaceTemplate, confidentiality: rtk_types::Confidentiality, split: bool, withdraw: bool) {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
     let alice = Member::enroll(&pki, 7585, PrincipalKind::Human).await;
@@ -777,12 +784,14 @@ async fn copy_waits(template: SpaceTemplate, confidentiality: rtk_types::Confide
     })
     .await;
     a.close().await;
+    if withdraw {
     let withdrawn = bob
         .endpoint
         .publish_derivative_consent(source, rtk_proto::DerivativeValue::Deny)
         .await
         .unwrap();
     b.wait_accepted(withdrawn, WAIT).await.unwrap();
+    }
 
     // Alice copies the message while away, and can't read its space when back.
     let destination = alice
@@ -806,7 +815,8 @@ async fn copy_waits(template: SpaceTemplate, confidentiality: rtk_types::Confide
         .await
         .unwrap();
     broker.refuse_reads(source, u64::MAX);
-    let a = BrokerClient::start_bootstrap(alice.endpoint.clone(), broker.connector());
+    let destination_route = if split { broker.connector().except(source) } else { broker.connector() };
+    let a = BrokerClient::start_bootstrap(alice.endpoint.clone(), destination_route);
     a.connected(WAIT).await.unwrap();
     let mut sent = Vec::new();
     for space in [destination, solo] {
@@ -835,8 +845,10 @@ async fn copy_waits(template: SpaceTemplate, confidentiality: rtk_types::Confide
     assert!(!copied().await);
 
     broker.refuse_reads(source, 0);
+    let source_route = split.then(|| BrokerClient::start(alice.endpoint.clone(), broker.connector().except(destination)));
     a.wait_accepted(sent[0], WAIT).await.unwrap();
-    assert!(!copied().await, "Bob no longer allows the copy");
+    assert_eq!(copied().await, !withdraw, "the source route supplied the current consent");
+    if let Some(route) = source_route { route.close().await; }
     a.close().await;
     b.close().await;
 }

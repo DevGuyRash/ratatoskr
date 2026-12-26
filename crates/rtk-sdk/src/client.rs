@@ -1522,8 +1522,40 @@ struct ControlReply {
     reply: oneshot::Sender<Result<Frame>>,
 }
 
+// Each session owns its evidence. Losing or restarting one route
+// neither certifies nor invalidates reads belonging to another route.
+type Readers = BTreeMap<SpaceId, Vec<(std::sync::Weak<()>, Seq)>>;
+
+#[derive(Default)]
+pub(crate) struct AppliedReads(std::sync::Mutex<Readers>);
+
+impl AppliedReads {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Readers> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn update(&self, session: &Arc<()>, space: SpaceId, joined: Option<Seq>) {
+        let mut reads = self.lock();
+        let owners = reads.entry(space).or_default();
+        let owner = Arc::downgrade(session);
+        owners.retain(|(live, _)| live.strong_count() != 0 && !live.ptr_eq(&owner));
+        if let Some(joined) = joined {
+            owners.push((owner, joined));
+        }
+        if owners.is_empty() {
+            reads.remove(&space);
+        }
+    }
+
+    pub fn contains(&self, space: &SpaceId, joined: Option<Seq>) -> bool {
+        self.lock().get(space).is_some_and(|owners| owners.iter()
+            .any(|(live, at)| live.strong_count() != 0 && joined.is_none_or(|start| start == *at)))
+    }
+}
+
 #[derive(Default)]
 struct Inflight {
+    reader: Arc<()>,
     sends: BTreeMap<u64, Admission>,
     ids: BTreeSet<OutboxId>,
     evidence: BTreeMap<u64, oneshot::Sender<Result<AttemptAck>>>,
@@ -1726,8 +1758,10 @@ async fn run_session<T: FrameTransport>(
         Vec::new()
     };
     // A space whose record is still short is reported once this session has read it.
-    // Whoever sees the session must not take what the last one read for what this one has.
-    endpoint.read_to_end().clear();
+    endpoint.inner.read_to_end.lock().retain(|_, owners| {
+        owners.retain(|(live, _)| live.strong_count() != 0);
+        !owners.is_empty()
+    });
     status.send_replace(ClientStatus::Connected {
         session: session.session,
     });
@@ -1787,7 +1821,7 @@ async fn run_session<T: FrameTransport>(
             // Items past a long wait were dropped, and nobody sends them again unasked.
             for (space, after) in endpoint.run(|ctx| receive::short(ctx)).await? {
                 inflight.catching_up.entry(space).or_insert(after);
-                endpoint.read_to_end().remove(&space);
+                endpoint.inner.read_to_end.update(&inflight.reader, space, None);
                 inflight.read_after.insert(space, after);
                 inflight.read_next.insert(space, after);
             }
@@ -2079,7 +2113,7 @@ async fn resume<T: FrameTransport>(
     let first = !std::mem::replace(&mut inflight.resumed, true);
     for (cursor, (held, joined_at, generation), _) in &cursors {
         inflight.before_read.insert(cursor.space, *generation);
-        endpoint.read_to_end().remove(&cursor.space);
+        endpoint.inner.read_to_end.update(&inflight.reader, cursor.space, None);
         inflight.catching_up.insert(cursor.space, *held);
         inflight.subscribed.insert(cursor.space, *joined_at);
         inflight.read_after.insert(cursor.space, cursor.after);
@@ -2657,7 +2691,7 @@ async fn handle_frame(
             // As long as before, and not whole: the loss stands as it was found.
             report_regression(endpoint, status, space, held, Seq(broker)).await?;
         } else {
-            endpoint.read_to_end().insert(space);
+            endpoint.inner.read_to_end.update(&inflight.reader, space, inflight.subscribed.get(&space).copied());
         }
     } else if frame.is::<Receipts>() {
         let receipts: Receipts = frame.open()?;
@@ -2792,15 +2826,6 @@ impl Endpoint {
         self.inner
             .regressed
             .store(regressed, std::sync::atomic::Ordering::Release);
-    }
-
-    /// The spaces that the session under way has read to where they stood when it resumed them:
-    /// what was written there while this device was away is here.
-    pub(crate) fn read_to_end(&self) -> std::sync::MutexGuard<'_, BTreeSet<SpaceId>> {
-        self.inner
-            .read_to_end
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Whether a broker this endpoint talks to was found regressed (`broker-record-regressed`).

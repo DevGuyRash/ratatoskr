@@ -1047,7 +1047,7 @@ impl Endpoint {
             })
             .await?;
         let made = changes.len();
-        changes.retain(|(space, _)| self.read_to_end().contains(space));
+        changes.retain(|(space, _)| self.inner.read_to_end.contains(space, None));
         let mut left = made - changes.len();
         for (space, change) in changes {
             let Err(error) = self.publish_managed_policy(client, space).await else {

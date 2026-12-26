@@ -2000,12 +2000,12 @@ pub(crate) fn sendable(
     let rotating = crate::device_rotation::under_way(ctx.tx)?;
     let spaces = space::all(ctx.tx)?;
     let mut unread = BTreeSet::new();
-    if let Some(reading) = session {
+    if session.is_some() {
         unread.extend(crate::sequencer::waiting(ctx)?);
-        // Include new or readmitted spaces even when their resume was
-        // deferred, or when they appeared between resume and this pass.
+        // A copy can depend on another live route. Its source must
+        // have been read for the same stay, including after readmission.
         for record in &spaces {
-            if reading.applied.get(&record.space) != Some(&record.joined_at) {
+            if !ctx.inner.read_to_end.contains(&record.space, Some(record.joined_at)) {
                 unread.insert(record.space);
             }
         }
@@ -2022,7 +2022,9 @@ pub(crate) fn sendable(
         {
             continue;
         }
-        if unread.contains(&space.space)
+        // Only the session that resumed this destination may send it.
+        if session.is_some_and(|read| read.applied.get(&space.space) != Some(&space.joined_at))
+            || unread.contains(&space.space)
             || crate::contradiction::lost(ctx.tx, space.space)?
             || crate::receive::waiting_at_cursor(ctx.tx, space.space)?
         {

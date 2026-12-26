@@ -506,7 +506,7 @@ impl Endpoint {
                 *client.status().borrow(),
                 crate::ClientStatus::Connected { .. }
             );
-            if !connected || !self.read_to_end().contains(&space) {
+            if !connected || !self.inner.read_to_end.contains(&space, None) {
                 continue;
             }
             if self.run(move |ctx| due(ctx, space)).await?.is_none() {
