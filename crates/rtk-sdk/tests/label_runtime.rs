@@ -54,6 +54,22 @@ async fn declaration(
         unknown_paths: Vec::new(),
     }
 }
+fn attest(
+    pki: &Pki,
+    managed: &EgressDeclaration,
+) -> Signed<rtk_labels::inventory::OrgEgressAttestation> {
+    Signed::sign(
+        rtk_labels::inventory::OrgEgressAttestation {
+            org: pki.org,
+            org_managed_policy: true,
+            declaration_digest: rtk_proto::tagged_digest("ratatoskr.egress-declaration", managed)
+                .unwrap(),
+        },
+        &pki.root,
+    )
+    .unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn queued_declarations_follow_the_sequenced_policy_and_report_refusals() {
     let _serial = SERIAL.lock().await;
@@ -89,16 +105,7 @@ async fn queued_declarations_follow_the_sequenced_policy_and_report_refusals() {
         .await
         .unwrap();
     let managed = declaration(&alice, space, vec![allowed.clone()]).await;
-    let attestation = Signed::sign(
-        rtk_labels::inventory::OrgEgressAttestation {
-            org: pki.org,
-            org_managed_policy: true,
-            declaration_digest: rtk_proto::tagged_digest("ratatoskr.egress-declaration", &managed)
-                .unwrap(),
-        },
-        &pki.root,
-    )
-    .unwrap();
+    let attestation = attest(&pki, &managed);
     let expired = alice
         .endpoint
         .publish_egress_declaration(managed, Some(attestation))
@@ -139,6 +146,82 @@ async fn queued_declarations_follow_the_sequenced_policy_and_report_refusals() {
         .await
         .unwrap();
     a.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn renewing_an_older_draft_preserves_the_later_declaration() {
+    queued_order(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bundle_prepares_renewed_and_later_declarations_in_order() {
+    queued_order(true).await;
+}
+
+async fn queued_order(bundle: bool) {
+    let _serial = SERIAL.lock().await;
+    let clock = Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(
+        &rtk_env::SystemClock,
+    )));
+    let pki = Pki::new(clock.clone());
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 10805, PrincipalKind::Human).await;
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let mut first = declaration(&alice, space, vec![destination("old provider")]).await;
+    first.refresh_interval = DurationMs::from_secs(2);
+    let first = alice
+        .endpoint
+        .publish_egress_declaration(first, None)
+        .await
+        .unwrap();
+    clock.advance(DurationMs::from_secs(1));
+    let latest = destination("current provider");
+    let second = declaration(&alice, space, vec![latest.clone()]).await;
+    let managed = bundle.then(|| (second.clone(), attest(&pki, &second)));
+    let second = alice
+        .endpoint
+        .publish_egress_declaration(second, None)
+        .await
+        .unwrap();
+    clock.advance(DurationMs::from_secs(2));
+    if let Some((managed, signature)) = managed {
+        // Prepare both before either has a broker sequence.
+        let exported = common::exported_messages(&alice, space).await;
+        let ids: Vec<_> = exported
+            .iter()
+            .map(|send| send.header.statement.idempotency_key.0)
+            .collect();
+        assert_eq!(ids, [first.0, second.0]);
+
+        // A second export sees an already sealed prefix. A co-signature obtained
+        // before that renewal cannot follow it under a new issue time.
+        let stale = alice
+            .endpoint
+            .publish_egress_declaration(managed, Some(signature))
+            .await
+            .unwrap();
+        let again = common::exported_messages(&alice, space).await;
+        assert_eq!(again, exported);
+        assert_eq!(
+            alice.endpoint.outbox_status(stale).await.unwrap(),
+            rtk_sdk::OutboxStatus::Failed(Outcome::PolicyInputStale)
+        );
+    }
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    a.wait_accepted(first, WAIT).await.unwrap();
+    let result = a.wait_accepted(second, WAIT).await;
+    let inventory = alice.endpoint.space_inventories(space).await.unwrap();
+    a.close().await;
+    let seq = result.unwrap();
+    assert_eq!(inventory.declarations.len(), 1);
+    let (published, signed) = &inventory.declarations[0];
+    assert_eq!(*published, seq);
+    assert_eq!(signed.statement.destinations, vec![latest]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
