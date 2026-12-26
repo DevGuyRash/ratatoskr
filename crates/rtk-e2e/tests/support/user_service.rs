@@ -376,7 +376,8 @@ async fn a_user_install_runs_as_a_service_from_login_to_removal() {
                 .as_array()
                 .unwrap()
                 .contains(&"broker".into()),
-            "{status}"
+            "{status}\n{}",
+            user.log()
         );
         let again = user.completed(&["up"]);
         assert_eq!(again["principal"], identity["principal"]);
