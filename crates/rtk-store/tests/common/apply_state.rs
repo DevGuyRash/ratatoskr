@@ -432,9 +432,26 @@ async fn transfer_at_tip<P: JournalApplier>(primary: &P) {
         tx.transfer_space(new.holder, Seq(1), vec![9]).await,
         Err(StoreError::Fenced)
     ));
+    // A transfer uses the normal sequenced commit, including its durability
+    // decision. Refusal there rolls back both registers and the fence.
+    let tx = begin().await.unwrap();
+    rtk_env::failpoints::set(
+        "sequenced.before_commit",
+        rtk_env::failpoints::Action::Error,
+    );
+    let refused = tx.transfer_space(new.holder, Seq(2), vec![9]).await;
+    rtk_env::failpoints::remove("sequenced.before_commit");
+    assert!(matches!(refused, Err(StoreError::Backend(_))));
     assert!(
         primary
             .read_register(space, pending_transfer())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        primary
+            .read_register(space, designated_broker())
             .await
             .unwrap()
             .is_none()

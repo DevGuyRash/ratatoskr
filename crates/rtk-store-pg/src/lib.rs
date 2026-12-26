@@ -202,11 +202,21 @@ impl PostgresPrimaryStore {
             )
             .await
             .map_err(pg_error)?;
-        if client.query_opt(
-            "SELECT 1 FROM registers WHERE space_id=$1 AND (key=$2 OR (key=$3 AND value<>$4)) LIMIT 1",
-            &[&space_bytes(space), &rtk_store::pending_transfer().0.as_slice(),
-              &rtk_store::designated_broker().0.as_slice(), &holder.as_bytes().as_slice()],
-        ).await.map_err(pg_error)?.is_some() {return Err(StoreError::Fenced)}
+        let blocked = client
+            .query_opt(
+                "SELECT 1 FROM registers WHERE space_id=$1 AND (key=$2 OR (key=$3 AND value<>$4)) LIMIT 1",
+                &[
+                    &space_bytes(space),
+                    &rtk_store::pending_transfer().0.as_slice(),
+                    &rtk_store::designated_broker().0.as_slice(),
+                    &holder.as_bytes().as_slice(),
+                ],
+            )
+            .await
+            .map_err(pg_error)?;
+        if blocked.is_some() {
+            return Err(StoreError::Fenced);
+        }
         if let Some(row) = row {
             let current = Generation(i64_u64(row.get::<_, i64>(0), "generation")?);
             let current_holder: Vec<u8> = row.get(1);
@@ -437,11 +447,18 @@ impl SequencedTxn for PgSequencedTxn {
         let space = self.space;
         let client = self.client.as_ref().ok_or(StoreError::Fenced)?;
         check_restore(client, true).await?;
-        let changed = client.execute(
-            "UPDATE sequencer SET generation=$2, holder_id=$3 WHERE space_id=$1 AND next_seq=$4",
-            &[&space_bytes(space), &u64_i64(generation.0,"generation")?,
-              &holder.as_bytes().as_slice(), &u64_i64(next.0,"sequence")?],
-        ).await.map_err(pg_error)?;
+        let changed = client
+            .execute(
+                "UPDATE sequencer SET generation=$2, holder_id=$3 WHERE space_id=$1 AND next_seq=$4",
+                &[
+                    &space_bytes(space),
+                    &u64_i64(generation.0, "generation")?,
+                    &holder.as_bytes().as_slice(),
+                    &u64_i64(next.0, "sequence")?,
+                ],
+            )
+            .await
+            .map_err(pg_error)?;
         if changed != 1 {
             return Err(StoreError::Fenced);
         }
