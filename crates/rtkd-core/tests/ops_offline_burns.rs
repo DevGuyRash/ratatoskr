@@ -400,9 +400,8 @@ async fn a_one_minute_space_keeps_its_own_state_for_a_member_that_was_away() {
 }
 
 /// PRD §8.1, §7.7: the ceiling takes every message, a role change among them. A member that was
-/// away for longer knows that it misses one: it says so, vouches for nothing, and once another
-/// member can readmit it, it stops in this space instead of acting on the old role.
-/// Nobody else is held up. While nobody can answer, it stays unconfirmed.
+/// away for longer knows that it misses one: it says so, vouches for nothing, holds its agents, and
+/// asks to be let in again. Its person goes on until somebody does, and nobody else is held up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_role_change_past_the_ceiling_is_missed_openly() {
     let away = Away::new().await;
@@ -459,11 +458,15 @@ async fn a_role_change_past_the_ceiling_is_missed_openly() {
         .await
         .unwrap();
     assert!(asked.is_empty());
-    assert!(away.endpoint(1).awaits_return(space).await.unwrap());
-    assert_eq!(
-        away.endpoint(0).space_info(space).await.unwrap().state,
-        rtk_sdk::SpaceState::Active
-    );
+    let inviter = away.f.members[0].principal();
+    let request = away.endpoint(1).rejoin_request(space, inviter).await;
+    request.expect("it asks to be let in again");
+    for member in 0..2 {
+        assert_eq!(
+            away.endpoint(member).space_info(space).await.unwrap().state,
+            rtk_sdk::SpaceState::Active
+        );
+    }
     client.close().await;
     owner.close().await;
     away.f.close().await;
