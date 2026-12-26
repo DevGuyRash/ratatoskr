@@ -3,7 +3,7 @@
 //! A machine path that reaches a human decision gets `ceremony-required` with a [`Proposal`]'s
 //! ID; only a conforming ceremony client completes it. That client renders the decision from the
 //! proposal's typed fields with the normative wording for its class (rendering lives in
-//! `rtk-sdk`), and the confirmation signs the digest of exactly what was rendered
+//! `rtk-sdk`, with the shared reconciliation wording in [`crate::GapResolution`]), and the confirmation signs the digest of exactly what was rendered
 //! ([`rendered_digest`]): what is shown is what is signed.
 
 use rtk_crypto::StatementClass;
@@ -90,9 +90,17 @@ pub struct Proposal {
 /// The digest of a rendered decision: the input is the proposal ID, its class, and exactly the
 /// rendered text, so a signature over one rendering never verifies for another.
 pub fn rendered_digest(proposal: &Proposal, rendered: &str) -> Result<RenderedDigest, ProtoError> {
+    digest(proposal.id, proposal.class, rendered)
+}
+
+pub(crate) fn digest(
+    id: ProposalId,
+    class: CeremonyClass,
+    rendered: &str,
+) -> Result<RenderedDigest, ProtoError> {
     Ok(RenderedDigest(tagged_digest(
         "ratatoskr.ceremony.rendered",
-        &(&proposal.id, proposal.class, rendered),
+        &(&id, class, rendered),
     )?))
 }
 

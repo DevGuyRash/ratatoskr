@@ -959,6 +959,7 @@ async fn host_sink_probe(target: String, unauthorized_retraction: bool) {
                 resolution: rtk_proto::Resolution::ConfirmedNotDone,
                 reconciler: bob.device,
                 time: pki.now(),
+                ceremony: None,
                 next_attempt_epoch: Some(1),
             },
             &bob.keystore

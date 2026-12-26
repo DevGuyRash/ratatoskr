@@ -5590,6 +5590,7 @@ where
         // A new attempt needs the live claim under the fence: held by this executor, at this
         // generation, and unexpired (§10.3, §14.2). The store's claim mirror carries no expiry.
         let mut live_claim = None;
+        let mut reconciliation = None;
         let attempt_id = match &event {
             EvidenceEvent::Attempt(attempt) => {
                 let record = &attempt.record().statement;
@@ -5620,6 +5621,21 @@ where
                     None,
                     now,
                 )?;
+                if let Some(proof) = &resolution.statement.ceremony {
+                    let confirmer = self
+                        .roster
+                        .members
+                        .get(&proof.confirmation.statement.device)
+                        .filter(|entry| entry.principal == caller.principal)
+                        .ok_or_else(|| BrokerError::refused(Outcome::PolicyDenied))?;
+                    resolution
+                        .statement
+                        .verify_ceremony(self.space, &confirmer.key())
+                        .map_err(|_| BrokerError::refused(Outcome::PolicyDenied))?;
+                } else if shared.journals.mode() != crate::ServingMode::Serving {
+                    return Err(BrokerError::refused(Outcome::PolicyDenied));
+                }
+                reconciliation = Some(resolution.statement.clone());
                 shared
                     .journals
                     .admit_reconciler(self.space, lease, caller.device, caller.key)
@@ -5650,6 +5666,10 @@ where
             .commit_evidence(self.space, lease, &event, move |tx| {
                 Box::pin(async move {
                     validate()?;
+                    if let Some(record) = reconciliation {
+                        return crate::journal::check_reconciliation(tx, &record, clock.now())
+                            .await;
+                    }
                     let Some((request, generation)) = live_claim else {
                         return Ok(());
                     };
@@ -5687,7 +5707,22 @@ where
             rtk_store::AppendOutcome::Committed(head) => (head.position, false),
             rtk_store::AppendOutcome::Deduplicated(entry) => (entry.position(), true),
         };
+        let reconciliation = if matches!(&event, EvidenceEvent::Reconciliation(_)) {
+            Some(
+                Signed::sign(
+                    rtk_proto::ReconciliationCommit {
+                        space: self.space,
+                        event: event.dedup_key()?,
+                    },
+                    shared.keys.signing(),
+                )?
+                .signature,
+            )
+        } else {
+            None
+        };
         Ok(AttemptAck {
+            reconciliation,
             attempt_id,
             position,
             deduplicated,

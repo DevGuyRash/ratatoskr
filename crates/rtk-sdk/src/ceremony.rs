@@ -304,18 +304,7 @@ pub struct EvidenceGapDecision {
     pub request: RequestId,
 }
 
-/// Settling a request that is `outcome-unknown: evidence-gap`, as its reconciler (§10.2).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GapResolution {
-    /// The space.
-    pub space: SpaceId,
-    /// The request.
-    pub request: RequestId,
-    /// The latest attempt on record, which the decision is about; `None` when there is none.
-    pub attempt: Option<rtk_types::AttemptId>,
-    /// What is recorded about it.
-    pub resolution: rtk_proto::Resolution,
-}
+pub use rtk_proto::GapResolution;
 
 /// A proposal with its rendering: exactly the text a conforming client shows and the digest its
 /// confirmation signs.
@@ -634,25 +623,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             ));
         }
         TypedDecision::ReconcileEvidenceGap(gap) => {
-            text.push_str(&format!(
-                "Request {} in space {} is outcome-unknown: evidence-gap. The record of what was \
-                 attempted for it is incomplete or was already decided about, so nobody can tell \
-                 from it whether its effect happened.\n{}\n{}\n",
-                gap.request,
-                gap.space,
-                gap.attempt.map_or_else(
-                    || "No attempt is on record here.".to_owned(),
-                    |attempt| format!("The latest attempt on record here is {attempt}."),
-                ),
-                match gap.resolution {
-                    rtk_proto::Resolution::ConfirmedDone =>
-                        "Record that it happened? It will not be run again.",
-                    rtk_proto::Resolution::ConfirmedNotDone =>
-                        "Record that it did not happen? It may then be run once more, which repeats the effect if it did happen.",
-                    rtk_proto::Resolution::Abandoned =>
-                        "Abandon it? It will not be run again, and whether it happened stays unknown.",
-                }
-            ));
+            return Ok(gap.render(proposal.id, proposal.expiry));
         }
     }
     text.push_str(&format!(
@@ -1108,8 +1079,18 @@ pub(crate) fn separated_device(
     principal: PrincipalId,
     device: DeviceId,
 ) -> Result<()> {
+    separated_device_at(ctx, principal, device, ctx.now)
+}
+
+/// A decision replayed after the posture expired was made at the confirmation time.
+pub(crate) fn separated_device_at(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    device: DeviceId,
+    at: Timestamp,
+) -> Result<()> {
     let refused = || SdkError::Outcome(Outcome::SeparationRequired);
-    let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, device, ctx.now)?
+    let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, device, at)?
         .filter(|p| p.principal == principal)
         .ok_or_else(refused)?;
     if posture.declaration.controller_separation == rtk_types::ControllerSeparation::Cc3 {

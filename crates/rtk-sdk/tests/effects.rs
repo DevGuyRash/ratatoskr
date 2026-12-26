@@ -3917,6 +3917,7 @@ async fn a_token_does_not_reverse_what_somebody_decided_who_may_not_any_more() {
             resolution: Resolution::Abandoned,
             reconciler: t.carol.device,
             time: t.carol.endpoint.now(),
+            ceremony: None,
             next_attempt_epoch: None,
         },
         &key,
@@ -4971,4 +4972,135 @@ async fn a_replacement_finishes_an_extension_for_an_offline_requester() {
     );
     a.close().await;
     c.close().await;
+}
+
+/// A valid outer signature cannot repurpose the confirmation for another request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replayed_ceremony_decides_only_the_attempt_the_person_saw() {
+    use rtk_crypto::KeyStore;
+    use rtk_proto::{EvidenceEvent, Signed};
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(4811, PrincipalKind::Human).await;
+    let (first, attempt) = unknown_effect(&t, 51).await;
+    let (second, other) = unknown_effect(&t, 52).await;
+    reconcile(&t.alice, &t.a, t.space, first, Resolution::Abandoned)
+        .await
+        .unwrap();
+    let mut decision = t
+        .broker
+        .evidence_entries(t.space)
+        .await
+        .into_iter()
+        .find_map(|entry| match EvidenceEvent::from_body(entry.body()).ok()? {
+            EvidenceEvent::Reconciliation(record) => Some(record.statement),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(decision.attempt_id, attempt);
+    let key = t
+        .alice
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    decision
+        .verify_ceremony(t.space, &key.verifying_key())
+        .unwrap();
+    let bob = EffectRunner::new(t.bob.endpoint.clone());
+    decision.attempt_id = other;
+    decision.request_id = second;
+    decision.effect_id = bob
+        .journaled_attempt(t.space, second)
+        .await
+        .unwrap()
+        .unwrap()
+        .statement
+        .effect_id;
+    assert!(
+        decision
+            .verify_ceremony(t.space, &key.verifying_key())
+            .is_err()
+    );
+    t.broker
+        .journal_evidence(
+            t.space,
+            EvidenceEvent::Reconciliation(Signed::sign(decision, &key).unwrap()),
+        )
+        .await;
+    t.broker.replay_evidence(&t.bob.endpoint, t.space).await;
+    assert!(
+        bob.unreconciled_attempt(t.space, first)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        bob.unreconciled_attempt(t.space, second)
+            .await
+            .unwrap()
+            .unwrap()
+            .statement
+            .attempt_id,
+        other
+    );
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
+}
+
+/// §19. A broker reports no gap, yet the authenticated history contains only
+/// the role's resolution. The executor's own copy cannot turn that into a complete journal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_token_alone_cannot_settle_an_attempt_absent_from_replay() {
+    use rtk_crypto::KeyStore;
+    use rtk_proto::{EvidenceEvent, ReconciliationRecord, Signed};
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(4821, PrincipalKind::Human).await;
+    let (request, attempt_id) = unknown_effect(&t, 53).await;
+    let bob = EffectRunner::new(t.bob.endpoint.clone());
+    let attempt = bob
+        .journaled_attempt(t.space, request)
+        .await
+        .unwrap()
+        .unwrap();
+    let key = t
+        .alice
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let record = Signed::sign(
+        ReconciliationRecord {
+            attempt_id,
+            effect_id: attempt.statement.effect_id,
+            request_id: request,
+            resolution: Resolution::ConfirmedDone,
+            reconciler: t.alice.device,
+            time: t.clock.now(),
+            ceremony: None,
+            next_attempt_epoch: None,
+        },
+        &key,
+    )
+    .unwrap();
+    t.broker
+        .journal_evidence(t.space, EvidenceEvent::Reconciliation(record))
+        .await;
+    let count = t.broker.evidence_entries(t.space).await.len();
+    assert!(count > 1);
+    let index = std::sync::atomic::AtomicUsize::new(0);
+    t.broker
+        .omit(t.space, |_, _| {
+            index.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 < count
+        })
+        .await;
+    t.broker.serve_evidence();
+    t.b.synchronize_evidence(t.space).await.unwrap();
+    assert_eq!(
+        bob.unreconciled_attempt(t.space, request).await.unwrap(),
+        Some(attempt)
+    );
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
 }
