@@ -4454,10 +4454,8 @@ where
         let mut roster = self.roster.clone();
         if let LogRecord::Commit(c) = &record {
             for device in &c.removes {
-                // A readmission gives a device a new leaf (§4.6): it never left.
-                if c.adds.iter().any(|cert| cert.statement.device == *device) {
-                    roster.members.remove(device);
-                } else if let Some((device, left)) = roster.remove(*device, acceptance.seq) {
+                // A readmission ends a stay as well (§4.6): a device that was away reads up to it.
+                if let Some((device, left)) = roster.remove(*device, acceptance.seq) {
                     let key = crate::wire::departure_key(device);
                     txn.put(StateTable::Registers, key, encode(&left)?).await?;
                 }

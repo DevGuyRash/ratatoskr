@@ -2025,8 +2025,8 @@ async fn readmission(env: Env) {
     let corr = read.corr;
     owner.send_frames(vec![read]).await;
     let first = owner.response(corr).await.expect("an answer");
-    let welcome: rtk_broker::wire::WelcomeDeliver = open_or_refusal(&first).unwrap();
-    assert_eq!(welcome.annotation.statement.seq, at);
+    let swap_commit: rtk_proto::Deliver = open_or_refusal(&first).unwrap();
+    assert_eq!(swap_commit.annotation.statement.seq, at);
     let end = loop {
         let frame = owner.response(corr).await.expect("the read completes");
         if let Ok(end) = frame.open::<rtk_proto::CursorEnd>() {
@@ -2034,6 +2034,25 @@ async fn readmission(env: Env) {
         }
     };
     assert!(end.through > at, "not the end of the old stay");
+    // From further back it is the old stay, which ends with that commit, whole: the old leaf judges it.
+    let read = owner.frame(&rtk_proto::CursorRead {
+        space,
+        after: Seq(at.0 - 2),
+        max: 64,
+    });
+    let corr = read.corr;
+    owner.send_frames(vec![read]).await;
+    let mut last = None;
+    let end = loop {
+        let frame = owner.response(corr).await.expect("the read completes");
+        if let Ok(end) = frame.open::<rtk_proto::CursorEnd>() {
+            break end;
+        }
+        last = frame.open::<rtk_proto::Deliver>().ok().or(last);
+    };
+    let last = last.expect("the commit");
+    assert_eq!((last.annotation.statement.seq, end.through), (at, at));
+    assert!(!last.mls.is_empty());
     open_or_refusal::<Accepted>(&owner.call(&ask(space)).await).unwrap();
     let denied = bob.call(&swap(bob_id, owner_id, 2, 2)).await;
     assert_eq!(refused(&denied), Outcome::PolicyDenied);

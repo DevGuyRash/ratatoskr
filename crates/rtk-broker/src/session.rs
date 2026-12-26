@@ -1426,7 +1426,7 @@ impl Outbox {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
-        // A device that was removed and added again subscribes anew.
+        // A device that was removed and added again, or readmitted, subscribes anew.
         if self.follows(cursor.space) {
             return Ok(());
         }
@@ -1513,7 +1513,7 @@ impl Outbox {
                     });
                 }
                 sub.delivered = item.seq;
-                if removes(&item.record, sub.recipient.device) {
+                if ends_stay(&item.record, item.seq, sub.recipient) {
                     sub.removed = true;
                 }
             }
@@ -1700,7 +1700,7 @@ impl Outbox {
             .collect();
         let removed_at = wanted
             .iter()
-            .find(|(_, _, record, _)| removes(record, recipient.device))
+            .find(|(seq, _, record, _)| ends_stay(record, *seq, recipient))
             .map(|(seq, ..)| *seq);
         // What follows the removal in the same page is not for it.
         if let Some(removal) = removed_at {
@@ -1819,11 +1819,11 @@ fn after(seq: Seq) -> Seq {
     Seq(seq.0.saturating_add(1))
 }
 
-/// Whether `record` removes `device` from the space.
-fn removes(record: &LogRecord, device: DeviceId) -> bool {
-    // A readmission replaces the device's leaf: it stays a member (§4.6).
-    matches!(record, LogRecord::Commit(c) if c.removes.contains(&device)
-        && !c.adds.iter().any(|cert| cert.statement.device == device))
+/// Whether `record` at `seq` ends the stay `recipient` follows. A readmission ends one too, and begins
+/// the next, which the device subscribes to once it took its Welcome (§4.6).
+fn ends_stay(record: &LogRecord, seq: Seq, recipient: Recipient) -> bool {
+    seq > recipient.joined_at
+        && matches!(record, LogRecord::Commit(c) if c.removes.contains(&recipient.device))
 }
 
 /// The response to a request frame: the frames to send back (each carrying the request's

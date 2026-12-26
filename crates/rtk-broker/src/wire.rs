@@ -2688,9 +2688,11 @@ pub(crate) fn classify(record: &LogRecord, seq: Seq, recipient: Recipient) -> Vi
             )
         }
         LogRecord::Commit(c) => {
-            if c.adds
-                .iter()
-                .any(|cert| cert.statement.device == recipient.device)
+            // A device whose leaf it replaces (§4.6) reads the commit: its old leaf has to judge it.
+            if !c.removes.contains(&recipient.device)
+                && c.adds
+                    .iter()
+                    .any(|cert| cert.statement.device == recipient.device)
             {
                 ViewClass::Welcome
             } else {

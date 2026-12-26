@@ -922,6 +922,16 @@ async fn a_device_removed_since_its_backup_can_give_the_space_up() {
 /// Bob rejoins with fresh state. The other space remains usable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_device_that_missed_a_change_for_good_comes_back_by_itself() {
+    comes_back_by_itself(false).await;
+}
+
+/// The same while he is away, after he asked: he reads what was written until then all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_that_is_let_in_while_it_is_away_reads_what_was_written_before() {
+    comes_back_by_itself(true).await;
+}
+
+async fn comes_back_by_itself(away: bool) {
     let world = Deployment::start().await;
     let alice = member(&world, 7201).await;
     let bob = member(&world, 7202).await;
@@ -986,7 +996,7 @@ async fn a_device_that_missed_a_change_for_good_comes_back_by_itself() {
     let d = resumed(&world, &dave).await;
     world.join(&alice, &a, &dave, group).await;
     let epoch = alice.endpoint.space_info(group).await.unwrap().epoch;
-    let b = resumed(&world, &bob).await;
+    let mut b = resumed(&world, &bob).await;
     eventually(&bob.endpoint, || async {
         bob.endpoint.space_info(group).await.unwrap().epoch >= epoch
     })
@@ -1002,16 +1012,45 @@ async fn a_device_that_missed_a_change_for_good_comes_back_by_itself() {
         "it holds up no work elsewhere: {awaited:?}"
     );
 
+    let unread = if away {
+        bob.endpoint.drive_rejoin(&b).await.unwrap();
+        close_broker_client(b).await;
+        let thread = alice.endpoint.space_info(group).await.unwrap().main_thread;
+        let text = alice.endpoint.send_text(group, thread, "before".into());
+        let text = text.await.unwrap();
+        a.wait_accepted(text, WAIT).await.unwrap();
+        let epoch = alice.endpoint.space_info(group).await.unwrap().epoch;
+        eventually(&alice.endpoint, || async {
+            for (member, client) in [(&alice, &a), (&carol, &c)] {
+                let _ = member.endpoint.drive_readmissions(client).await;
+            }
+            alice.endpoint.space_info(group).await.unwrap().epoch > epoch
+        })
+        .await;
+        judged(&alice, &a, group).await;
+        b = resumed(&world, &bob).await;
+        Some(alice.endpoint.sent_ref(text).await.unwrap())
+    } else {
+        None
+    };
+
     let back = async {
         while bob.endpoint.space_info(group).await.unwrap().agents_held {
+            // A pass that meets a step in progress is taken again.
             let _ = bob.endpoint.drive_rejoin(&b).await;
-            returned((&bob, &b), &[(&alice, &a), (&carol, &c)], &[group]).await;
+            for (member, client) in [(&alice, &a), (&carol, &c)] {
+                let _ = member.endpoint.drive_readmissions(client).await;
+            }
             bob.endpoint.request_state_confirmations().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     };
     tokio::time::timeout(WAIT * 10, back)
         .await
         .expect("somebody lets him in");
+    if let Some(unread) = unread {
+        bob.endpoint.body(unread).await.expect("he reads it");
+    }
     let view = bob.endpoint.authority_view(group, carol.principal).await;
     assert!(view.unwrap().rights.contains(&burn));
     eventually(&bob.endpoint, || async {
