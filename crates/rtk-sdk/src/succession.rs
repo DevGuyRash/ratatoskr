@@ -13,6 +13,7 @@ use crate::endpoint::Ctx;
 use crate::store::{Tx, kind};
 use crate::{Endpoint, Result, SdkError, TypedDecision, ceremony, receive, sequencer, space};
 
+const INSPECTED: &str = "succession-inspected";
 const VOTE: &str = "succession-vote";
 const OFFER: &str = "succession-review";
 const APPROVED: &str = "succession-approved";
@@ -123,6 +124,8 @@ impl Endpoint {
             {
                 return Err(Outcome::CasConflict.into());
             }
+            ctx.tx
+                .put(INSPECTED, &decision.anchor.hash, &inspection.checked_at)?;
             Ok(decision)
         })
         .await
@@ -206,7 +209,31 @@ impl Endpoint {
                 }
                 return Err(Outcome::CasConflict.into());
             }
-            require_ready(ctx, space)?;
+            // An offline ballot signs no MLS content and releases no work. Only
+            // a freshly inspected proposal can take this path. Traffic still
+            // requires the successor's nonce comparison after installation.
+            if require_ready(ctx, space).is_err() {
+                let inspected = ctx
+                    .tx
+                    .get::<rtk_types::Timestamp>(INSPECTED, &statement.anchor.hash)?;
+                let local = ctx.local()?.generation;
+                if !inspected
+                    .is_some_and(|at| at.is_fresh(ctx.now, rtk_types::DurationMs::from_mins(5)))
+                    || crate::contradiction::device_lost(ctx.tx)?
+                    || ctx.inner.keystore.state_counter() != local
+                    || crate::recovery_evidence::confirmed_generation(ctx.tx)?
+                        .is_none_or(|g| g > local)
+                    || crate::facts::device_key(
+                        ctx.tx,
+                        ctx.now,
+                        &ctx.inner.trust,
+                        ctx.principal()?,
+                        ctx.inner.device,
+                    )? != ctx.inner.keys().signing().verifying_key()
+                {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+            }
             let typed = TypedDecision::Succession {
                 previous: proposal.previous,
                 statement: statement.clone(),

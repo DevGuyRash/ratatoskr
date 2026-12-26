@@ -204,6 +204,9 @@ async fn journey(env: Env) {
     assert!(!old.wait().await.success());
     drop(old);
     fs::remove_file(state.join("broker.seed")).unwrap();
+    // No home server can answer this device's startup query. It may give a
+    // separated ballot, but may not resume ordinary work on that basis.
+    b.restart().await;
     let inspect = [
         "operator",
         "succession",
