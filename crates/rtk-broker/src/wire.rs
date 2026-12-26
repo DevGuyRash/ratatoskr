@@ -103,6 +103,8 @@ pub mod ops {
     pub const ACCEPTED: &str = "accepted";
     /// [`BurnSubmit`](super::BurnSubmit).
     pub const BURN: &str = "authority.burn";
+    pub const CHECK_PROJECTION: &str = "authority.check-projection";
+    pub const PROJECTION_BURN: &str = "authority.projection-burn";
     /// [`RevokeSubmit`](super::RevokeSubmit).
     pub const REVOKE: &str = "authority.revoke";
     /// [`PrincipalStatusSubmit`](super::PrincipalStatusSubmit).
@@ -795,6 +797,26 @@ pub struct Accepted {
     /// Optional bounded join handoff returned by a poll.
     #[serde(default, with = "serde_bytes")]
     pub data: Option<Vec<u8>>,
+}
+
+/// Possession of the exact original references permits only this one-bit
+/// question. No destination name or source header crosses the boundary.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckProjection {
+    pub sources: Vec<MessageRef>,
+    pub salt: [u8; 16],
+    pub copy: HeaderDigest,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectionStatus {
+    pub end: Option<Signed<rtk_proto::ProjectionEnd>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectionBurn {
+    pub target: MessageRef,
+    pub end: Signed<rtk_proto::ProjectionEnd>,
 }
 
 /// An explicit burn by a holder of `burn` (§8.4): the signed request names the message.
@@ -1615,6 +1637,13 @@ frame_body!(
     ops::APPROVAL_CONSUMPTION_STATUS
 );
 frame_body!(BurnSubmit, AUTHORITY_CAP, ops::BURN);
+frame_body!(CheckProjection, AUTHORITY_CAP, ops::CHECK_PROJECTION);
+frame_body!(
+    ProjectionStatus,
+    AUTHORITY_CAP,
+    "authority.projection-status"
+);
+frame_body!(ProjectionBurn, AUTHORITY_CAP, ops::PROJECTION_BURN);
 frame_body!(IdentitySubmit, AUTHORITY_CAP, ops::IDENTITY_SUBMIT);
 frame_body!(IdentityReceipt, AUTHORITY_CAP, ops::IDENTITY_RECEIPT);
 frame_body!(IdentityLogRead, AUTHORITY_CAP, ops::IDENTITY_LOG);

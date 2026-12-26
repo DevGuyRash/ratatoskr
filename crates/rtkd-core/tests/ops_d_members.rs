@@ -1729,15 +1729,20 @@ async fn approve(
 /// cannot do it at all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cross_post_into_a_transparent_space_is_declassified_and_marked_for_good() {
-    transparent_copy(false).await;
+    transparent_copy(false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_moderator_of_the_destination_carries_a_verified_burn_without_the_projector() {
-    transparent_copy(true).await;
+    transparent_copy(true, false).await;
 }
 
-async fn transparent_copy(moderator: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_destination_reader_can_finish_only_the_precommitted_source_burn() {
+    transparent_copy(true, true).await;
+}
+
+async fn transparent_copy(moderator: bool, reader: bool) {
     // A burn takes the real broker: the one in memory knows none.
     let team = Team::native().await;
     let sealed = team
@@ -1962,6 +1967,9 @@ async fn transparent_copy(moderator: bool) {
     assert!(told[0].seq > copy.seq, "there is no note before the copy");
     if moderator {
         for destination in [source, forum] {
+            if reader && destination == forum {
+                continue;
+            }
             let mut rights = team
                 .alice
                 .endpoint
@@ -2034,7 +2042,32 @@ async fn transparent_copy(moderator: bool) {
     };
     if moderator {
         team.a.stop().await.unwrap();
+        if reader {
+            use rtk_types::HasOutcome;
+            assert_eq!(
+                team.bob
+                    .endpoint
+                    .request_burn(copy)
+                    .await
+                    .unwrap_err()
+                    .outcome(),
+                Outcome::PolicyDenied
+            );
+            team.bob
+                .endpoint
+                .burn_local(input.sources[0])
+                .await
+                .unwrap();
+        }
         assert_eq!(team.b.burn_copies().await.unwrap(), 0);
+        assert!(
+            team.bob
+                .endpoint
+                .message_tombstones(copy)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         let request = team
             .bob
             .endpoint
@@ -2093,12 +2126,24 @@ async fn transparent_copy(moderator: bool) {
     })
     .await;
     let proofs = endpoint.message_tombstones(copy).await.unwrap();
-    assert!(
-        proofs
-            .iter()
-            .any(|proof| matches!(&proof.statement.burn_authorization,
-        rtk_proto::BurnAuthorization::Explicit(request) if request.statement.requester == signer))
-    );
+    if reader {
+        let proof = &proofs[0].statement;
+        let rtk_proto::BurnAuthorization::Projection(end) = &proof.burn_authorization else {
+            panic!("expected a scoped projection burn")
+        };
+        assert_eq!(end.statement.copy, copy.header_digest);
+        assert!(end.authorizes(&proof.signed_header).is_ok());
+        let mut other = proof.signed_header.clone();
+        other.statement.request_id = RequestId::from_bytes([211; 16]);
+        assert!(end.authorizes(&other).is_err());
+    } else {
+        assert!(
+            proofs
+                .iter()
+                .any(|proof| matches!(&proof.statement.burn_authorization,
+            rtk_proto::BurnAuthorization::Explicit(request) if request.statement.requester == signer))
+        );
+    }
     eventually(&team.bob.endpoint, || async {
         team.bob.endpoint.projection_manifest(copy).await.is_err()
     })

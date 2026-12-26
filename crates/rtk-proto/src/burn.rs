@@ -58,6 +58,8 @@ pub enum BurnAuthorization {
     },
     /// Explicit: a signed request from a principal holding `burn`.
     Explicit(Signed<BurnRequest>),
+    /// The author preauthorized this burn in the signed projection header (§8.8).
+    Projection(Box<Signed<ProjectionEnd>>),
     /// Ceiling: the policy generation in force.
     Ceiling {
         /// The policy generation whose ceiling applied.
@@ -87,7 +89,9 @@ impl BurnAuthorization {
             BurnAuthorization::TimeBased { .. } => BurnTriggerClass::TimeBased,
             BurnAuthorization::AcknowledgmentBased { .. } => BurnTriggerClass::AcknowledgmentBased,
             BurnAuthorization::PerPrincipal { .. } => BurnTriggerClass::PerPrincipal,
-            BurnAuthorization::Explicit(_) => BurnTriggerClass::Explicit,
+            BurnAuthorization::Explicit(_) | BurnAuthorization::Projection(_) => {
+                BurnTriggerClass::Explicit
+            }
             BurnAuthorization::Ceiling { .. } => BurnTriggerClass::Ceiling,
             BurnAuthorization::RequestClose { .. } => BurnTriggerClass::RequestClose,
             BurnAuthorization::SpaceClose { .. } => BurnTriggerClass::SpaceClose,
@@ -97,6 +101,59 @@ impl BurnAuthorization {
     /// The `authorization_ref` a burn notice carries.
     pub fn digest(&self) -> Result<[u8; 32], ProtoError> {
         tagged_digest("ratatoskr.burn-authorization", self)
+    }
+}
+
+/// The source sequencer attests a global burn in exactly the selection
+/// committed by a projector. The destination needs no source header or roster.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectionEnd {
+    pub copy: HeaderDigest,
+    pub selection: [u8; 32],
+    pub sequencer: rtk_crypto::VerifyingKey,
+}
+
+impl Statement for ProjectionEnd {
+    fn statement_class(&self) -> StatementClass {
+        classes::PROJECTION_END
+    }
+}
+
+impl ProjectionEnd {
+    pub fn selection(salt: [u8; 16], sources: &[MessageRef]) -> Result<[u8; 32], ProtoError> {
+        if sources.is_empty()
+            || sources.len() > 64
+            || sources.iter().any(|s| s.space != sources[0].space)
+        {
+            return Err(ProtoError::Invalid("projection selection"));
+        }
+        tagged_digest("ratatoskr.projection-selection", &(salt, sources))
+    }
+
+    pub fn grant(
+        sequencer: rtk_crypto::VerifyingKey,
+        selection: [u8; 32],
+    ) -> Result<[u8; 32], ProtoError> {
+        tagged_digest("ratatoskr.projection-grant", &(sequencer, selection))
+    }
+}
+
+impl Signed<ProjectionEnd> {
+    /// Check the original author's condition, never a right held by the relay.
+    pub fn authorizes(&self, header: &SignedHeader) -> Result<(), ProtoError> {
+        let Some(crate::StateChange::FollowBurn { grant, .. }) =
+            header.statement.claimed_state_change
+        else {
+            return Err(ProtoError::Invalid("no projection grant"));
+        };
+        let end = self.verify(&self.statement.sequencer)?;
+        if header.statement.kind != rtk_types::Kind::External
+            || end.copy != header.digest()?
+            || ProjectionEnd::grant(end.sequencer, end.selection)? != grant
+        {
+            return Err(ProtoError::Invalid("unbound projection burn"));
+        }
+        Ok(())
     }
 }
 

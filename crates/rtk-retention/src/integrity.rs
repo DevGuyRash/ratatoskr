@@ -333,6 +333,10 @@ fn verify_authorization(
                 BurnTrigger::AfterNReads { n: limit }
             });
         }
+        BurnAuthorization::Projection(end) => {
+            end.authorizes(&t.signed_header)?;
+            cause = BurnCause::Explicit;
+        }
         BurnAuthorization::Explicit(request) => {
             let d = c
                 .devices

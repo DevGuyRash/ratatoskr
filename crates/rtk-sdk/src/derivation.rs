@@ -34,6 +34,8 @@ const EXPORTED: &str = "derived-effect";
 const SOURCE: &str = "derived-source";
 const COPIES: &str = "derived-copies";
 /// Destination copies awaiting a signed burn by this device, if it has the right.
+const WATCH: &str = "projection-burn-watch";
+const POLL: &str = "projection-burn-cursor";
 const BURNS: &str = "derived-copy-burns";
 /// A copy or its provenance arriving after a verified source burn, until the end of this item.
 const LATE: &str = "late-copy-burn";
@@ -905,7 +907,7 @@ pub(crate) fn seed_fork(
         let burn = manifest.burn.clone();
         let copy = carry(ctx, manifest, payloads, source, destination.to_string())?;
         let mut compose = Compose::new(destination, thread, Payload::External(copy));
-        compose.derived_from.extend(plan.sources.iter().copied());
+        bind_burn(ctx, &mut compose, &plan.sources)?;
         compose.inherit(burn);
         let id = crate::outbox::queue(ctx, compose)?;
         if has_attachments {
@@ -928,6 +930,21 @@ pub(crate) fn seed_fork(
 fn unnamed_key(space: SpaceId, statement: &ProjectionManifest) -> Result<Vec<u8>> {
     let digest = rtk_proto::tagged_digest("ratatoskr.sdk.copy-provenance", statement)?;
     Ok([space.as_bytes().as_slice(), &digest].concat())
+}
+
+/// The signature on the copy itself, including its content commitment, grants
+/// permission for this one conditional deletion. The original selection remains sealed.
+fn bind_burn(ctx: &mut Ctx<'_>, compose: &mut Compose, sources: &[MessageRef]) -> Result<()> {
+    let salt = ctx.random();
+    let selection = rtk_proto::ProjectionEnd::selection(salt, sources)?;
+    let grant =
+        rtk_proto::ProjectionEnd::grant(crate::sequencer::key(ctx, sources[0].space)?, selection)?;
+    compose.state_change = Some((
+        rtk_proto::StateChange::FollowBurn { salt, grant },
+        rtk_types::Generation(0),
+    ));
+    compose.derived_from.extend(sources.iter().copied());
+    Ok(())
 }
 
 /// The payload of a copy. Everyone may read one in a transparent space (§6.2), so there it says
@@ -1100,14 +1117,15 @@ fn attribute(
             seq_key(reference.space, reference.seq),
         ]
         .concat();
-        ctx.tx.put(
-            "projection-inventory",
-            &key,
-            &ProjectionCopy {
-                message: reference,
-                sources: sources.clone(),
-            },
-        )?;
+        let copy = ProjectionCopy {
+            message: reference,
+            sources: sources.clone(),
+        };
+        ctx.tx.put("projection-inventory", &key, &copy)?;
+        // Routing metadata survives a local deletion. A device that never
+        // held the original can still get the one permitted answer.
+        ctx.tx
+            .put(WATCH, &seq_key(reference.space, reference.seq), &copy)?;
     }
     ctx.tx
         .put(MANIFEST, &seq_key(reference.space, reference.seq), manifest)
@@ -1405,7 +1423,7 @@ impl ExternalSystem for ExportSystem {
                 let copy = carry(ctx, manifest, payloads, permit.space, event)?;
                 let mut compose =
                     Compose::new(plan.destination, plan.thread, Payload::External(copy));
-                compose.derived_from.extend(plan.sources.iter().copied());
+                bind_burn(ctx, &mut compose, &plan.sources)?;
                 compose.attachments = attachments;
                 compose.retention = Some(retained);
                 // Retention ceilings become absolute inherited triggers so waiting in the outbox
@@ -1886,6 +1904,91 @@ pub(crate) fn burn_elsewhere(ctx: &Ctx<'_>, source: MessageRef) -> Result<()> {
 }
 
 impl BrokerClient {
+    async fn carry_end(&self, copy: ProjectionCopy) -> Result<bool> {
+        use rtk_broker::wire::{AuthorityAck, CheckProjection, ProjectionBurn, ProjectionStatus};
+        let target = copy.message;
+        let Some(header) = self
+            .endpoint
+            .run(move |ctx| {
+                if crate::facts::proven(ctx.tx, target)? {
+                    ctx.tx.delete(WATCH, &seq_key(target.space, target.seq))?;
+                    return Ok(None);
+                }
+                Ok(crate::receive::message(ctx.tx, target.space, target.seq)?
+                    .filter(|held| held.reference() == target)
+                    .map(|held| held.header))
+            })
+            .await?
+        else {
+            return Ok(false);
+        };
+        let Some(rtk_proto::StateChange::FollowBurn { salt, .. }) =
+            header.statement.claimed_state_change
+        else {
+            return Ok(false);
+        };
+        let timeout = std::time::Duration::from_secs(5);
+        let answer: ProjectionStatus = self
+            .request(
+                &CheckProjection {
+                    sources: copy.sources,
+                    salt,
+                    copy: target.header_digest,
+                },
+                timeout,
+            )
+            .await?;
+        let Some(end) = answer.end else {
+            return Ok(false);
+        };
+        end.authorizes(&header)?;
+        let ack: AuthorityAck = self
+            .request(&ProjectionBurn { target, end }, timeout)
+            .await?;
+        self.endpoint
+            .run(move |ctx| ctx.tx.delete(WATCH, &seq_key(target.space, target.seq)))
+            .await?;
+        Ok(!ack.deduplicated)
+    }
+
+    /// Round-robin through stored projections even without a source subscription.
+    /// Throttle ordinary polling independently of the verified local feed.
+    async fn poll_copies(&self) -> Result<usize> {
+        let copies = self
+            .endpoint
+            .run(|ctx| {
+                let cursor = ctx.tx.get::<(Timestamp, Vec<u8>)>(POLL, &[])?;
+                if let Some((at, _)) = &cursor
+                    && *at <= ctx.now
+                    && at.saturating_add(DurationMs::from_secs(2)) > ctx.now
+                {
+                    return Ok(Vec::new());
+                }
+                let after = cursor.as_ref().map(|(_, key)| key.as_slice());
+                let mut batch = ctx.tx.scan_after::<ProjectionCopy>(WATCH, &[], after, 8)?;
+                if batch.is_empty() && after.is_some() {
+                    batch = ctx.tx.scan_after(WATCH, &[], None, 8)?;
+                }
+                if let Some((key, _)) = batch.last() {
+                    ctx.tx.put(POLL, &[], &(ctx.now, key))?;
+                }
+                Ok(batch)
+            })
+            .await?;
+        let mut burned = 0;
+        for (_, copy) in copies {
+            match self.carry_end(copy).await {
+                Ok(true) => burned += 1,
+                Ok(false) => {}
+                Err(error) if crate::receive::item_error(&error) => {
+                    tracing::debug!(outcome=%error.outcome(),"projection check deferred")
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(burned)
+    }
+
     /// Burn the copies whose source burned, in the spaces they were posted to (§8.5, §8.8), and
     /// say how many. A driver calls this for as long as it has a session. A copy that its space
     /// has to keep for now is asked about again.
@@ -1905,6 +2008,25 @@ impl BrokerClient {
             } else {
                 match self.endpoint.request_burn(copy).await {
                     Ok(request) => self.burn(request).await.map(drop),
+                    Err(error) if error.outcome() == Outcome::PolicyDenied => {
+                        let watch = self
+                            .endpoint
+                            .run(move |ctx| {
+                                ctx.tx
+                                    .get::<ProjectionCopy>(WATCH, &seq_key(copy.space, copy.seq))
+                            })
+                            .await?;
+                        match watch {
+                            Some(watch) => self.carry_end(watch).await.and_then(|done| {
+                                if done {
+                                    Ok(())
+                                } else {
+                                    Err(Outcome::TargetBurned.into())
+                                }
+                            }),
+                            None => Err(error),
+                        }
+                    }
                     Err(error) => Err(error),
                 }
             };
@@ -1926,10 +2048,15 @@ impl BrokerClient {
                 Err((false, error)) => return Err(error),
             }
             self.endpoint
-                .run(move |ctx| ctx.tx.delete(BURNS, &key))
+                .run(move |ctx| {
+                    if already_burned || crate::facts::proven(ctx.tx, copy)? {
+                        ctx.tx.delete(WATCH, &key)?;
+                    }
+                    ctx.tx.delete(BURNS, &key)
+                })
                 .await?;
         }
-        Ok(burned)
+        Ok(burned + self.poll_copies().await?)
     }
 }
 

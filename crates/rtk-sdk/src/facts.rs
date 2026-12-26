@@ -2104,6 +2104,7 @@ pub(crate) fn verify_tombstone_with(
             && matches!(
                 statement.burn_authorization,
                 rtk_proto::BurnAuthorization::Ceiling { .. }
+                    | rtk_proto::BurnAuthorization::Projection(_)
                     | rtk_proto::BurnAuthorization::TimeBased { .. }
             )
         {

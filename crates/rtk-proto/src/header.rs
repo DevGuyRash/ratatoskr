@@ -201,6 +201,12 @@ pub enum StateChange {
     Cancel,
     /// Operationally close: dead-lettered.
     DeadLetter,
+    /// Conditional burn of this copy only (§8.8). A fresh salt keeps two
+    /// public headers from linking copies of the same source selection.
+    FollowBurn {
+        salt: [u8; 16],
+        grant: [u8; 32],
+    },
     /// Requester's salted commitment to its sealed acceptance appointment (§6.5).
     Appoint([u8; 32]),
     /// Appointment opening by the sequenced signer for an acceptance or resolution.

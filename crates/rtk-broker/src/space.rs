@@ -30,9 +30,9 @@ use rtk_delivery::{
     validate_header_ancestry,
 };
 use rtk_proto::{
-    AncestryDigest, AttemptAck, Audience, BurnAuthorization, BurnNotice, BurnRequest,
-    EvidenceEvent, Frame, Issuer, Receipt, ReceiptKind, ReceiptSubject, Receipts, Scope,
-    SendAccepted, SendMessage, SessionId, Signed, StateChange,
+    AncestryDigest, AttemptAck, Audience, BurnAuthorization, BurnNotice, EvidenceEvent, Frame,
+    Issuer, Receipt, ReceiptKind, ReceiptSubject, Receipts, Scope, SendAccepted, SendMessage,
+    SessionId, Signed, StateChange,
 };
 use rtk_store::{
     JournalApplier, JournalKind, JournalStore, PrimaryStore, SeqClaim, SequencedTxn,
@@ -217,7 +217,8 @@ pub(crate) enum Command {
     },
     Burn {
         caller: Caller,
-        request: Signed<BurnRequest>,
+        target: MessageRef,
+        authorization: BurnAuthorization,
         reply: oneshot::Sender<BrokerResult<AuthorityAck>>,
     },
     JoinRequest {
@@ -1784,10 +1785,11 @@ where
             }
             Command::Burn {
                 caller,
-                request,
+                target,
+                authorization,
                 reply,
             } => {
-                let result = self.burn(caller, request).await;
+                let result = self.burn(caller, target, authorization).await;
                 let result = self.fenced(result).await;
                 let _ = reply.send(result);
             }
@@ -2735,8 +2737,10 @@ where
             closed_external,
         } = if let Some(change) = header.claimed_state_change
             && !closing
-            && !matches!(change, StateChange::RaiseRetentionFloor(_))
-        {
+            && !matches!(
+                change,
+                StateChange::RaiseRetentionFloor(_) | StateChange::FollowBurn { .. }
+            ) {
             self.apply_claim(&mut txn, &caller, &header, change, now, &enrollment)
                 .await?
         } else {
@@ -3737,7 +3741,8 @@ where
                 }
                 closed = true;
             }
-            StateChange::CancelDescendants
+            StateChange::FollowBurn { .. }
+            | StateChange::CancelDescendants
             | StateChange::Appoint(_)
             | StateChange::AppointedAccept(_)
             | StateChange::AppointedResolve(_)
@@ -5767,15 +5772,20 @@ where
     async fn burn(
         &mut self,
         caller: Caller,
-        request: Signed<BurnRequest>,
+        target: MessageRef,
+        authorization: BurnAuthorization,
     ) -> BrokerResult<AuthorityAck> {
         self.member_write(&caller).await?;
         let lease = self.writable().await?;
         let shared = self.shared.clone();
         let now = self.now();
-        request.verify(&caller.key)?;
-        let target = request.statement.target;
-        if request.statement.requester != caller.device || target.space != self.space {
+        if let BurnAuthorization::Explicit(request) = &authorization {
+            let signed = request.verify(&caller.key)?;
+            if signed.requester != caller.device || signed.target != target {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+        }
+        if target.space != self.space {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
         let items = shared
@@ -5808,7 +5818,15 @@ where
                         return Err(BrokerError::refused(Outcome::PolicyDenied));
                     }
                 };
-                self.may_burn(&caller, &header.statement, now)?;
+                match &authorization {
+                    BurnAuthorization::Explicit(_) => {
+                        self.may_burn(&caller, &header.statement, now)?
+                    }
+                    BurnAuthorization::Projection(end) => end
+                        .authorizes(&header)
+                        .map_err(|_| BrokerError::refused(Outcome::PolicyDenied))?,
+                    _ => return Err(BrokerError::refused(Outcome::PolicyDenied)),
+                }
                 // The signed header carries the message's retention envelope (§6.3,
                 // §8.3). Refuse before journaling any suppression or publishing a notice.
                 let current = shared
@@ -5829,18 +5847,20 @@ where
                 {
                     return Err(BrokerError::refused(Outcome::BurnConflictsRetentionFloor));
                 }
-                if !rtk_retention::integrity::asked_in_time(
-                    &request.statement,
-                    record.accepted_at(),
-                    now,
-                ) {
+                if let BurnAuthorization::Explicit(request) = &authorization
+                    && !rtk_retention::integrity::asked_in_time(
+                        &request.statement,
+                        record.accepted_at(),
+                        now,
+                    )
+                {
                     return Err(BrokerError::refused(Outcome::PolicyInputStale));
                 }
                 let tombstone = Signed::sign(
                     rtk_proto::Tombstone {
                         seq: target.seq,
                         signed_header: header,
-                        burn_authorization: BurnAuthorization::Explicit(request),
+                        burn_authorization: authorization,
                         time: now,
                     },
                     shared.keys.signing(),

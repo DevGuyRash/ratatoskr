@@ -160,7 +160,8 @@ impl RequestParties {
             }
             StateChange::Dispute => true,
             StateChange::AppointedAccept(_) | StateChange::AppointedResolve(_) => false,
-            StateChange::Appoint(_)
+            StateChange::FollowBurn { .. }
+            | StateChange::Appoint(_)
             | StateChange::CloseSpace
             | StateChange::RaiseRetentionFloor(_) => false,
         }
