@@ -142,12 +142,12 @@ pub(crate) async fn sign(
 fn rendered(list: &PartnerList) -> Result<String> {
     if list.partners.is_empty() {
         return Ok(format!(
-            "The organization {} trusts no partner organization any more. Its people cannot share spaces with anybody of another server.",
+            "The organization {} trusts no partner organization any more. Install this list on every machine before removing the peer. This does not remove members from shared spaces.",
             list.org
         ));
     }
     let mut text = format!(
-        "The organization {} trusts these partner organizations, and no others. Compare each fingerprint with what its operator tells you in person or by phone.",
+        "The organization {} trusts these partner organizations, and no others. Compare each fingerprint with what its operator tells you in person or by phone. In each shared space the sequencer sees metadata for the entire space, including membership, who writes and when. The home and forwarding brokers see the headers of traffic they handle, including sealed controls.",
         list.org
     );
     for partner in &list.partners {

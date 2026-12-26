@@ -403,20 +403,29 @@ People of two organizations can share spaces once their servers peer and each or
    rtkd server peer add --dir /srv/ratatoskr/server --connection their-connection.toml --peering their-peering.toml --fingerprint THEIRS
    ```
 
-4. Stop your server and sign the list of all your partners. The list replaces the earlier one, so name every partner each time:
+4. Once both operators have added each other, stop your server and sign the list of all your partners. The list replaces the earlier one, so name every partner each time:
 
    ```sh
    rtkd org-root partners --state-dir /srv/ratatoskr/server/operator --out partners.rce their-connection.toml
    ```
 
-5. Start the server. On every machine of your organization, run `rtk install --partner-orgs partners.rce` and restart its daemon. A service installed with `--system` gets it as root: `rtkd install --system --partner-orgs endpoint=partners.rce`.
+5. Install the list for the operator before starting the server.
+
+   ```sh
+   rtk --state-dir /srv/ratatoskr/server/operator install --partner-orgs partners.rce
+   rtkd server run --dir /srv/ratatoskr/server
+   ```
+
+6. On every other machine of your organization, run `rtk install --partner-orgs partners.rce` and restart its daemon. A service installed with `--system` gets it as root: `rtkd install --system --partner-orgs endpoint=partners.rce`.
+
+The server of the person who creates a space sequences it. Its operator sees metadata for the entire space, including membership and who writes when. Each home or forwarding server sees headers for the traffic it handles, including sealed controls. Check the operator statements before agreeing to share a space.
 
 `rtk daemon status` then shows the partner. Your people write to somebody there by their handle or ID with `rtk dm`, and invite them with `rtk invite`. A person is always asked before they enter a space of another organization, and an agent enters none by itself.
 
 To end it, begin with the devices and take the partner's server out last:
 
 1. Sign a list without that partner, as in step 4. A list without any connection file removes them all.
-2. Install it on every machine of your organization and restart its daemon, as in step 5. From then on that daemon takes in no message of that organization's people and asks for nothing in the spaces their server runs. What it has of them stays readable. Before you go on, check that every running daemon was restarted with the new list. A sleeping laptop counts as running; a machine that is switched off can wait, as long as it gets the new list before its daemon runs again.
+2. Install it on every machine including the operator’s, as in steps 5 and 6. Restart member daemons with the new list and leave the server stopped until step 3. From then on that daemon takes in no message of that organization's people and asks for nothing in the spaces their server runs. What it has of them stays readable. Before you go on, check that every running daemon was restarted with the new list. A sleeping laptop counts as running; a machine that is switched off can wait, as long as it gets the new list before its daemon runs again.
 3. Run `rtkd server peer remove --dir /srv/ratatoskr/server --organization ORG` and restart the server. Now nothing passes between the two servers.
 
 Keep this order, also when the partner's server is gone for good. A daemon that still has the old list looks for the partner's spaces at your server. Once that one no longer peers, it answers that they do not exist, and the daemon reports that your server lost its record and starts no work with outside effects in any space until somebody has looked into it. Installing the new list afterwards does not clear that: run `rtk space recover` with the step `acknowledge-regression` for each such space on that machine ([what it does](../crates/rtk-cli/README.md#when-a-space-stops)).

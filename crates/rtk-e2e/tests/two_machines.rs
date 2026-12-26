@@ -1553,7 +1553,17 @@ fn people_of_two_servers_talk_once_their_operators_peered() {
         let (state, out) = (server.machine.state.to_str().unwrap(), list(server));
         let sign = ["org-root", "partners", "--state-dir", state, "--out"];
         let files = [out.to_str().unwrap(), theirs.to_str().unwrap()];
-        step(&server.machine, &[&sign[..], &files].concat());
+        let signed = step(&server.machine, &[&sign[..], &files].concat());
+        let prompt = signed
+            .lines()
+            .find_map(|line| {
+                let shown = serde_json::from_str::<Value>(line).ok()?;
+                shown["code"].as_str()?;
+                shown["rendered"].as_str().map(str::to_owned)
+            })
+            .expect("confirmation before signing a partner list");
+        assert!(prompt.contains("metadata for the entire space"), "{prompt}");
+        assert!(prompt.contains("home and forwarding brokers"), "{prompt}");
         let install = ["install", "--partner-orgs", files[0]];
         server.machine.done(&install);
     }
