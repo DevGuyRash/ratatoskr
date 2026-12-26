@@ -28,6 +28,7 @@
 //! its journal sequenced there, and its receipts signed with that peer's key, which this
 //! endpoint takes from the peer directory its own broker signs (§18.1).
 
+use futures::{StreamExt, stream::FuturesUnordered};
 use rtk_broker::wire::{
     AuthorityAccess, IdentityLog, IdentityLogProgress, IdentityLogRead, IdentityReceipt,
     IdentitySequenced, IdentitySubmit, PeerDirectory, PeerDirectoryRead, PeerDirectoryResult,
@@ -42,6 +43,7 @@ use rtk_proto::{
 };
 use rtk_types::{Outcome, PrincipalId, ProposalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::endpoint::Ctx;
 use crate::store::{Tx, kind};
@@ -69,6 +71,18 @@ const MAX_LOG_PAGES: usize = 64;
 const MEMBER_READ_PAGES: usize = MAX_LOG_PAGES;
 /// The principal after which the next round's member reads start.
 const MEMBER_NEXT: &[u8] = b"member-identity-next";
+/// Per principal: whether a home route existed, then (partner, space) to try next.
+const MEMBER_ROUTE: &str = "member-identity-route";
+type Route = (bool, SpaceId);
+
+struct MemberRead {
+    principal: PrincipalId,
+    route: Route,
+    successor: Route,
+    had_home: bool,
+    direct: bool,
+}
+
 /// The controller set each principal's journal put in force here.
 const IN_FORCE: &str = "controllers-in-force";
 /// The peer directory this endpoint's broker signed last.
@@ -1258,13 +1272,16 @@ pub(crate) fn receive(
 /// Record a page of `principal`'s identity journal, another principal than this endpoint's own,
 /// read after `after` from its sequencer: its progress verified ([`page_through`]), each entry
 /// authenticated by its receipt and about that principal, recorded as its broadcast notice
-/// would be, and the position read through. Returns that position.
+/// would be, and the position read through. A concurrent reader may have moved on already.
 fn record_read(
     ctx: &mut Ctx<'_>,
     principal: PrincipalId,
     after: u64,
     page: IdentityLog,
-) -> Result<u64> {
+) -> Result<Option<u64>> {
+    if read_through_in(ctx.tx, principal, false)? != after {
+        return Ok(None);
+    }
     let through = page_through(ctx, principal, after, &page)?;
     // First, because what the entries say can rest on nothing being left out before them.
     ctx.tx
@@ -1288,7 +1305,7 @@ fn record_read(
     settle_device_set(ctx, principal)?;
     keep_in_force(ctx, principal, false)?;
     crate::credential_renewal::settle_due(ctx, principal)?;
-    Ok(through)
+    Ok(Some(through))
 }
 
 /// The digest of a pending statement or open recovery event shown under `proposal`.
@@ -1391,15 +1408,65 @@ fn dry_run(ctx: &Ctx<'_>, event: &IdentityEvent) -> Result<IdentityState> {
 
 /// The order one maintenance round reads the other principals' journals in: principal order,
 /// from the first principal after `from`, the last one the previous round read, around to it.
-fn member_turns(
-    members: &std::collections::BTreeMap<PrincipalId, SpaceId>,
+fn member_turns<T>(
+    members: BTreeMap<PrincipalId, T>,
     from: Option<PrincipalId>,
-) -> std::collections::VecDeque<(PrincipalId, SpaceId)> {
+) -> VecDeque<(PrincipalId, T)> {
     let (before, after): (Vec<_>, Vec<_>) = members
-        .iter()
-        .map(|(principal, space)| (*principal, *space))
+        .into_iter()
         .partition(|(principal, _)| from.is_none_or(|from| *principal <= from));
     after.into_iter().chain(before).collect()
+}
+
+fn member_reads(ctx: &mut Ctx<'_>) -> Result<VecDeque<MemberRead>> {
+    let own = ctx.principal()?;
+    let mut members = BTreeMap::<_, BTreeSet<Route>>::new();
+    for record in crate::space::all(ctx.tx)? {
+        if !record.is_operational() {
+            continue;
+        }
+        let partner = crate::sequencer::partner(ctx.tx, record.space)?.is_some();
+        for member in crate::space::roster(ctx, record.space)? {
+            if member.principal != own {
+                members
+                    .entry(member.principal)
+                    .or_default()
+                    .insert((partner, record.space));
+            }
+        }
+    }
+    let from = ctx.tx.get(kind::SINGLETON, MEMBER_NEXT)?;
+    let mut reads = VecDeque::new();
+    for (principal, routes) in member_turns(members, from)
+        .into_iter()
+        .take(MEMBER_READ_PAGES)
+    {
+        let Some(&first) = routes.first() else {
+            continue;
+        };
+        let had_home = !first.0;
+        let hint = ctx
+            .tx
+            .get::<(bool, Route)>(MEMBER_ROUTE, principal.as_bytes())?;
+        let route = hint
+            .filter(|(local, _)| *local || !had_home)
+            .and_then(|(_, next)| routes.range(next..).next().copied())
+            .unwrap_or(first);
+        let successor = routes
+            .range((std::ops::Bound::Excluded(route), std::ops::Bound::Unbounded))
+            .next()
+            .copied()
+            .unwrap_or(first);
+        let direct = !route.0 && journal_key(ctx, principal)? == ctx.inner.trust.broker;
+        reads.push_back(MemberRead {
+            principal,
+            route,
+            successor,
+            had_home,
+            direct,
+        });
+    }
+    Ok(reads)
 }
 
 /// The result of a statement as the replay decided it.
@@ -2006,15 +2073,15 @@ impl Endpoint {
             let through = self
                 .run_changed(move |ctx| record_read(ctx, principal, after, page))
                 .await?;
-            if empty && through == after {
-                return Ok(through);
+            if empty && through == Some(after) {
+                return Ok(after);
             }
         }
         Err(Outcome::Overloaded.into())
     }
 
     /// Upgrade existing native memberships before device loss (§4.6, §18.2). Each pass
-    /// handles at most 64 spaces, isolates a refusal, and backs off that space for an hour.
+    /// handles at most eight spaces, isolates a refusal, and backs off that space for an hour.
     /// Successful upgrades need no further device traffic and are kept by the sequencer.
     async fn upgrade_journal_memberships(&self, client: &BrokerClient) -> Result<()> {
         let upgrades = self
@@ -2024,7 +2091,7 @@ impl Endpoint {
                 let after = ctx.tx.get::<Vec<u8>>(kind::SINGLETON, b"identity-membership-scan")?;
                 let page: Vec<(Vec<u8>, Vec<u8>)> = ctx.tx.raw().prepare(
                     "SELECT key,value FROM sdk_records WHERE kind=?1 AND key>?2 ORDER BY key LIMIT ?3"
-                )?.query_map(rusqlite::params![kind::SPACE, after.unwrap_or_default(), MEMBER_READ_PAGES as i64], |row| Ok((row.get(0)?, row.get(1)?)))?
+                )?.query_map(rusqlite::params![kind::SPACE, after.unwrap_or_default(), 8_i64], |row| Ok((row.get(0)?, row.get(1)?)))?
                     .collect::<std::result::Result<_, _>>()?;
                 if let Some((last, _)) = page.last() {
                     ctx.tx.put(kind::SINGLETON, b"identity-membership-scan", last)?;
@@ -2063,7 +2130,7 @@ impl Endpoint {
                 Ok(upgrades)
             })
             .await?;
-        for upgrade in upgrades {
+        let submissions = upgrades.into_iter().map(async |upgrade| {
             let space = upgrade.permission.statement.space;
             let result: Result<rtk_broker::wire::IdentityMembershipAccepted> =
                 client.request(&upgrade, SUBMIT_TIMEOUT).await;
@@ -2079,7 +2146,10 @@ impl Endpoint {
                     tracing::warn!(target: "rtk_sdk", %space, "identity membership upgrade held; retry after one hour");
                 }
                 Ok(())
-            }).await?;
+            }).await
+        });
+        for result in futures::future::join_all(submissions).await {
+            result?;
         }
         Ok(())
     }
@@ -2094,48 +2164,91 @@ impl Endpoint {
     /// rounds. A journal that cannot be read now (the principal left the space) is tried again
     /// in a later round.
     pub async fn sync_member_identities(&self, client: &BrokerClient) -> Result<()> {
+        let _reader = self
+            .inner
+            .member_reader
+            .try_lock()
+            .map_err(|_| Outcome::Overloaded)?;
         self.upgrade_journal_memberships(client).await?;
-        let (members, from) = self
-            .run(|ctx| {
-                let own = ctx.principal()?;
-                let mut members = std::collections::BTreeMap::new();
-                for record in crate::space::all(ctx.tx)? {
-                    if !record.is_operational() {
-                        continue;
-                    }
-                    for member in crate::space::roster(ctx, record.space)? {
-                        if member.principal != own {
-                            members.entry(member.principal).or_insert(record.space);
-                        }
-                    }
-                }
-                let from = ctx.tx.get::<PrincipalId>(kind::SINGLETON, MEMBER_NEXT)?;
-                Ok((members, from))
-            })
-            .await?;
-        // The broker's peer directory, for the receipts of principals its peers home; without
-        // a fresh one, the one held still serves.
+        self.read_members(client, false, || {}).await
+    }
+
+    pub(crate) async fn maintain_journals(
+        &self,
+        client: &BrokerClient,
+        news: impl Fn(),
+    ) -> Result<()> {
+        let _reader = self.inner.member_reader.lock().await;
+        let (read, upgraded) = tokio::join!(
+            self.read_members(client, true, news),
+            self.upgrade_journal_memberships(client)
+        );
+        read.and(upgraded)
+    }
+
+    async fn read_members(
+        &self,
+        client: &BrokerClient,
+        overlap: bool,
+        news: impl Fn(),
+    ) -> Result<()> {
         if let Err(error) = self.read_peer_directory(client).await {
             tracing::info!(target: "rtk_sdk", outcome = %rtk_types::HasOutcome::outcome(&error), "the broker's peer directory was not read");
         }
-        let mut turn = member_turns(&members, from);
-        let mut last = None;
-        for _ in 0..MEMBER_READ_PAGES {
-            let Some((principal, space)) = turn.pop_front() else {
+        let mut turns = self.run(member_reads).await?;
+        let mut reading = FuturesUnordered::new();
+        let width = if overlap { 7 } else { 1 };
+        let cutoff = tokio::time::Instant::now() + SUBMIT_TIMEOUT;
+        let mut issued = 0;
+        loop {
+            // Seven general places, plus one for a direct home read even behind a
+            // silent peer. Looking ahead never checkpoints across an unserved turn.
+            while issued < MEMBER_READ_PAGES
+                && (issued < width || tokio::time::Instant::now() < cutoff)
+            {
+                let index = if reading.len() < width {
+                    0
+                } else if overlap && reading.len() == width {
+                    let Some(i) = turns.iter().position(|read| read.direct) else {
+                        break;
+                    };
+                    i
+                } else {
+                    break;
+                };
+                let Some(read) = turns.remove(index) else {
+                    break;
+                };
+                let principal = read.principal;
+                if index == 0 {
+                    self.run(move |ctx| ctx.tx.put(kind::SINGLETON, MEMBER_NEXT, &principal))
+                        .await?;
+                }
+                issued += 1;
+                reading.push(self.read_member_page(client, read));
+            }
+            let Some((read, result)) = reading.next().await else {
                 break;
             };
-            last = Some(principal);
-            match self.read_member_page(client, principal, space).await {
-                Ok(true) => turn.push_back((principal, space)),
+            match result {
+                Ok(true) => {
+                    news();
+                    turns.push_back(read);
+                }
                 Ok(false) => {}
                 Err(error) => {
+                    let principal = read.principal;
                     tracing::info!(target: "rtk_sdk", %principal, outcome = %rtk_types::HasOutcome::outcome(&error), "a member's identity journal was not read");
+                    self.run(move |ctx| {
+                        ctx.tx.put(
+                            MEMBER_ROUTE,
+                            principal.as_bytes(),
+                            &(read.had_home, read.successor),
+                        )
+                    })
+                    .await?;
                 }
             }
-        }
-        if let Some(last) = last {
-            self.run(move |ctx| ctx.tx.put(kind::SINGLETON, MEMBER_NEXT, &last))
-                .await?;
         }
         Ok(())
     }
@@ -2161,39 +2274,57 @@ impl Endpoint {
     async fn read_member_page(
         &self,
         client: &BrokerClient,
-        principal: PrincipalId,
-        space: SpaceId,
-    ) -> Result<bool> {
-        let (after, org) = self
-            .run(move |ctx| {
-                Ok((
-                    ctx.tx
-                        .get::<u64>(kind::AUTHORITY_CURSOR, principal.as_bytes())?
-                        .unwrap_or(0),
-                    crate::facts::load(ctx.tx, principal)?
-                        .map(|facts| facts.credential.statement.org),
-                ))
+        read: MemberRead,
+    ) -> (MemberRead, Result<bool>) {
+        let MemberRead {
+            principal,
+            route,
+            had_home,
+            ..
+        } = read;
+        let result = async {
+            let (after, org) = self
+                .run(move |ctx| {
+                    Ok((
+                        read_through_in(ctx.tx, principal, false)?,
+                        crate::facts::load(ctx.tx, principal)?
+                            .map(|facts| facts.credential.statement.org),
+                    ))
+                })
+                .await?;
+            let page: IdentityLog = client
+                .request(
+                    &IdentityLogRead {
+                        principal,
+                        after,
+                        authority: None,
+                        space: Some(route.1),
+                        org,
+                    },
+                    std::time::Duration::from_secs(40),
+                )
+                .await?;
+            self.run_changed(move |ctx| {
+                let Some(through) = record_read(ctx, principal, after, page)? else {
+                    // The authority reader advanced it. Revisit from its committed position.
+                    return Ok(true);
+                };
+                crate::declaration::catch_up(ctx, principal)?;
+                if through == after
+                    && entries_of(ctx.tx, principal, false)?
+                        .iter()
+                        .any(|n| n.receipt.statement.position > through)
+                {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+                ctx.tx
+                    .put(MEMBER_ROUTE, principal.as_bytes(), &(had_home, route))?;
+                Ok(through > after)
             })
-            .await?;
-        let page: IdentityLog = client
-            .request(
-                &IdentityLogRead {
-                    principal,
-                    after,
-                    authority: None,
-                    space: Some(space),
-                    org,
-                },
-                SUBMIT_TIMEOUT,
-            )
-            .await?;
-        let more = !page.entries.is_empty();
-        self.run_changed(move |ctx| {
-            record_read(ctx, principal, after, page)?;
-            crate::declaration::catch_up(ctx, principal)
-        })
-        .await?;
-        Ok(more)
+            .await
+        }
+        .await;
+        (read, result)
     }
 
     /// As the org identity authority of `access`'s principal, journal its own `record` there:

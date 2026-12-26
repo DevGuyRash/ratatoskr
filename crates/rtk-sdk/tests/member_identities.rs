@@ -176,3 +176,79 @@ async fn a_page_moves_a_members_position_on_only_through_progress_its_journal_br
     assert!(reads[3..6].iter().all(|(.., after)| *after == 1));
     assert_eq!(held().await, 64);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn empty_signed_progress_is_another_turn_even_on_the_last_page() {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let (reader, client, others) = members(&pki, &broker).await;
+    broker.serve_journal_pages(JournalPage::EmptyProgress);
+    broker.take_log_requests();
+    reader
+        .endpoint
+        .sync_member_identities(&client)
+        .await
+        .unwrap();
+    let reads = broker.take_log_requests();
+    assert_eq!(reads.len(), 64);
+    for (index, read) in reads.iter().enumerate() {
+        assert_eq!(read.after, (index / others.len()) as u64);
+    }
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bad_route_costs_one_turn_and_the_next_survives_reopen() {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let mut reader = Member::enroll(&pki, 9411, PrincipalKind::Agent).await;
+    let other = Member::enroll(&pki, 9412, PrincipalKind::Agent).await;
+    introduce(&reader, &other).await;
+    let peer = BrokerClient::start(other.endpoint.clone(), broker.connector());
+    peer.connected(WAIT).await.unwrap();
+    let mut client = BrokerClient::start(reader.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let mut spaces = Vec::new();
+    for _ in 0..6 {
+        let space = reader
+            .endpoint
+            .create_space(
+                pki.template(rtk_policy::SpaceTemplate::Swarm),
+                rtk_sdk::SpaceKind::Group,
+            )
+            .await
+            .unwrap();
+        join(&pki, &reader, &client, &other, space).await;
+        spaces.push(space);
+    }
+    spaces.sort();
+    broker.take_log_requests();
+    broker.serve_journal_pages(JournalPage::Inflated { through: 9000 });
+    for space in &spaces[..2] {
+        reader
+            .endpoint
+            .sync_member_identities(&client)
+            .await
+            .unwrap();
+        let reads = broker.take_log_requests();
+        assert_eq!(reads.len(), 1);
+        assert_eq!((reads[0].space, reads[0].after), (Some(*space), 0));
+        client.close().await;
+        reader.reopen(&pki).await;
+        client = BrokerClient::start(reader.endpoint.clone(), broker.connector());
+        client.connected(WAIT).await.unwrap();
+    }
+    broker.serve_journal_pages(JournalPage::Genuine);
+    reader
+        .endpoint
+        .sync_member_identities(&client)
+        .await
+        .unwrap();
+    let reads = broker.take_log_requests();
+    assert_eq!(reads.len(), 64);
+    for (after, read) in reads.iter().enumerate() {
+        assert_eq!((read.space, read.after), (Some(spaces[2]), after as u64));
+    }
+    client.close().await;
+    peer.close().await;
+}

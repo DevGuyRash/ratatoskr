@@ -169,7 +169,7 @@ struct Inner<P, J> {
     keys: StdMutex<BTreeMap<DeviceId, VerifyingKey>>,
     /// The principals whose identity journals were read, in order, with the org each read named
     /// and the position it read after.
-    identity_reads: StdMutex<Vec<(rtk_types::PrincipalId, Option<rtk_types::OrgId>, u64)>>,
+    identity_reads: StdMutex<Vec<rtk_broker::wire::IdentityLogRead>>,
     /// The key that signs identity-journal receipts and pages, when not this broker's.
     identity_signer: StdMutex<Option<SigningKey>>,
     /// The identity-journal pages this broker answers with.
@@ -189,13 +189,20 @@ struct Inner<P, J> {
 pub enum JournalPage {
     /// The page, its progress signed.
     Genuine,
+    EmptyProgress,
     /// No entries and no progress, claiming to cover through `through`.
-    EmptyUnsigned { through: u64 },
+    EmptyUnsigned {
+        through: u64,
+    },
     /// The page claiming to cover through `through`, under its own signed progress.
-    Inflated { through: u64 },
+    Inflated {
+        through: u64,
+    },
     /// The page claiming to cover through `through`, under progress for that signed with a key
     /// nobody names.
-    Forged { through: u64 },
+    Forged {
+        through: u64,
+    },
     /// What the devices of one principal submitted, in that order. Only here this broker takes any of
     /// it, and like the shipped one it does not judge whether a change counts.
     Kept,
@@ -396,6 +403,13 @@ where
     pub fn take_identity_reads(
         &self,
     ) -> Vec<(rtk_types::PrincipalId, Option<rtk_types::OrgId>, u64)> {
+        self.take_log_requests()
+            .into_iter()
+            .map(|r| (r.principal, r.org, r.after))
+            .collect()
+    }
+
+    pub fn take_log_requests(&self) -> Vec<rtk_broker::wire::IdentityLogRead> {
         std::mem::take(&mut *self.inner.identity_reads.lock().unwrap())
     }
 
@@ -1535,6 +1549,7 @@ where
             }
             if frame.is::<rtk_broker::wire::IdentityLogRead>() {
                 let read: rtk_broker::wire::IdentityLogRead = frame.open().ok()?;
+                self.inner.identity_reads.lock().unwrap().push(read.clone());
                 let after = match pages {
                     JournalPage::Withheld => u64::MAX,
                     _ => read.after,
@@ -1547,11 +1562,7 @@ where
         // reaches: a journal that never runs out.
         if frame.is::<rtk_broker::wire::IdentityLogRead>() {
             let read: rtk_broker::wire::IdentityLogRead = frame.open().ok()?;
-            self.inner
-                .identity_reads
-                .lock()
-                .unwrap()
-                .push((read.principal, read.org, read.after));
+            self.inner.identity_reads.lock().unwrap().push(read.clone());
             let position = read.after + 1;
             let at = rtk_types::Timestamp::from_millis(position);
             let event = rtk_proto::AuthorityEvent::ControllerSetChange(
@@ -1588,7 +1599,11 @@ where
                 &signer,
             )
             .ok()?;
-            let entries = vec![rtk_broker::wire::IdentityLogEntry { receipt, event }];
+            let entries = if pages == JournalPage::EmptyProgress {
+                vec![]
+            } else {
+                vec![rtk_broker::wire::IdentityLogEntry { receipt, event }]
+            };
             let progress = |through: u64, signer: &SigningKey| {
                 Signed::sign(
                     rtk_broker::wire::IdentityLogProgress {
@@ -1605,11 +1620,13 @@ where
             let log = match pages {
                 // Answered above.
                 JournalPage::Kept | JournalPage::Withheld => return None,
-                JournalPage::Genuine => rtk_broker::wire::IdentityLog {
-                    progress: Some(progress(position, &signer)?),
-                    entries,
-                    through: position,
-                },
+                JournalPage::Genuine | JournalPage::EmptyProgress => {
+                    rtk_broker::wire::IdentityLog {
+                        progress: Some(progress(position, &signer)?),
+                        entries,
+                        through: position,
+                    }
+                }
                 JournalPage::EmptyUnsigned { through } => rtk_broker::wire::IdentityLog {
                     entries: Vec::new(),
                     through,
