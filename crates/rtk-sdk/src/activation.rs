@@ -415,13 +415,13 @@ fn issued_by_member(
     member: Option<&rtk_proto::DeviceCertificate>,
     receipt: &Signed<Receipt>,
 ) -> Result<bool> {
+    if !crate::removal::member_at(ctx.tx, message.space, device, message.seq, member.is_some())? {
+        return Ok(false);
+    }
     let principal = match member {
         Some(member) if receipt.verify(&member.device_key).is_ok() => return Ok(true),
         Some(member) => Some(member.principal),
-        None if crate::removal::left_after(ctx.tx, message.space, device, message.seq)? => {
-            crate::facts::principal_of(ctx.tx, device)?
-        }
-        None => None,
+        None => crate::facts::principal_of(ctx.tx, device)?,
     };
     let Some(principal) = principal else {
         return Ok(false);

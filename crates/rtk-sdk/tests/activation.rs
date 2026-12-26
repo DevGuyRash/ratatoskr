@@ -750,8 +750,17 @@ async fn followed_registers_follow_the_threads_the_agent_follows() {
 /// was sent after it nothing does, although the signature is his and the server passes it on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_former_member_answers_only_for_what_was_sent_before_it_left() {
-    let t = Pair::new(9190).await;
+    let mut t = Pair::new(9190).await;
     let alice = &t.alice.endpoint;
+    t.space = alice
+        .create_space(t.pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    t.thread = alice.space_info(t.space).await.unwrap().main_thread;
+    let early = alice.send(t.text("early", WakeLevel::None)).await.unwrap();
+    t.a.wait_accepted(early, WAIT).await.unwrap();
+    let early = alice.sent_ref(early).await.unwrap();
+    join(&t.pki, &t.alice, &t.a, &t.bob, t.space).await;
     let before = t.sends(t.text("before", WakeLevel::None)).await;
     let removal = alice.remove_device(t.space, t.bob.device).await.unwrap();
     t.a.wait_accepted(removal, WAIT).await.unwrap();
@@ -770,8 +779,8 @@ async fn a_former_member_answers_only_for_what_was_sent_before_it_left() {
         );
         Signed::sign(receipt.unwrap(), &key).unwrap()
     };
-    // The later one first: once the earlier one is there, both were judged.
-    let receipts = vec![signed(after), signed(before)];
+    // Send the valid one last so its arrival proves that both refusals were processed.
+    let receipts = vec![signed(early), signed(after), signed(before)];
     t.broker.hand_receipts(t.alice.device, receipts).await;
     let acted = async |message| {
         let receipts = alice.receipts(message).await.unwrap();
@@ -781,5 +790,6 @@ async fn a_former_member_answers_only_for_what_was_sent_before_it_left() {
     };
     eventually(alice, || async { acted(before).await }).await;
     assert!(!acted(after).await);
+    assert!(!acted(early).await);
     t.close().await;
 }
