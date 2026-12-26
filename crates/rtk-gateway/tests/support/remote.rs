@@ -55,6 +55,7 @@ impl Remote {
         let peer = custodian::Custodian::open(config("custody.db"))
             .await
             .unwrap();
+        peer.pin_feed(pki.broker.verifying_key()).unwrap();
         let identity = peer.identity();
         let digest = peer.statement().unwrap().statement.digest().unwrap();
         endpoint

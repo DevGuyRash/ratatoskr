@@ -614,6 +614,13 @@ pub enum GateCall {
         attempt: rtk_types::AttemptId,
         ext_key: rtk_proto::ExtKey,
     },
+    /// Obtain or repeat this delivery's challenge. Only a signed reply advances it.
+    Feed { handle: SecretHandleId },
+    ApplyFeed {
+        handle: SecretHandleId,
+        #[serde(with = "serde_bytes")]
+        snapshot: Vec<u8>,
+    },
     /// A sequenced use's checks without its use: every preceding check passes, then the passport
     /// waits for its spend-register winner (§7.11 `sequenced`). `Done` means a winner or an
     /// existing attempt is already held here; the use itself rechecks all of it.
@@ -766,7 +773,9 @@ impl GateCall {
     pub fn needs_class(&self) -> bool {
         !matches!(
             self,
-            Self::Inventory { .. }
+            Self::Feed { .. }
+                | Self::ApplyFeed { .. }
+                | Self::Inventory { .. }
                 | Self::Explain { .. }
                 | Self::ExplainPage { .. }
                 | Self::Ledger { .. }
@@ -792,6 +801,8 @@ impl GateCall {
 pub enum GateAnswer {
     CustodyBackup(Box<(rtk_proto::CustodyBackup, crate::backup::BackupCoverage)>),
     NextCustodianKey(X25519Public),
+    /// The next authority page to carry, including for an empty feed.
+    Feed(rtk_proto::endpoint_feeds::FeedQuery),
     /// Private spend-register progress, and this passport's won slot once proven.
     ReserveProgress(ReserveProgress),
     /// A reservation signed by this custodian, to publish in the creating space.

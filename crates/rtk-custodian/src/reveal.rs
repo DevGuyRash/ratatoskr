@@ -207,6 +207,7 @@ impl Custodian {
                         "the revealed secret belongs to another recipient",
                     ));
                 }
+                self.check_feed(&record, self.now())?;
                 let signers = record.signers();
                 let (credential, root) =
                     record.credential(call.token.clone(), call.recipient, &call.facts.revoked)?;

@@ -297,6 +297,11 @@ impl Custody {
         budget: BudgetPolicy,
     ) -> SecretHandleId {
         let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+        if self.custodian.statement().unwrap().statement.claimed == CustodianClass::Sc1 {
+            self.custodian
+                .pin_feed(owner.endpoint.secret_sequencer_key())
+                .unwrap();
+        }
         let identity = self.custodian.identity();
         let random = || {
             let mut bytes = [0u8; 16];

@@ -150,6 +150,9 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
     if matches!(service, Service::Bridge(_)) {
         custodian.serve_bridge();
     }
+    if let Some(key) = crate::service::feed_key(service)? {
+        custodian.pin_feed(key).map_err(super::domain)?;
+    }
     match crate::service::key_pins(service) {
         Ok(Some(pins)) => custodian.pin_keys(pins),
         Ok(None) => {}

@@ -1164,3 +1164,59 @@ pub fn pin_fixture(
     let proof = rtk_custodian::Ownership::sign(pair, ["a".into(), "b".into()], &key).unwrap();
     client.pin_ownership(&proof, &key.verifying_key()).unwrap();
 }
+
+/// A complete, signed one-space feed at the fixture clock for isolated gate tests (§7.11).
+#[cfg(feature = "remote-custodian")]
+pub async fn fixture_feed(
+    c: &Custodian,
+    handle: rtk_types::SecretHandleId,
+    broker: &SigningKey,
+    now: Timestamp,
+) {
+    use rtk_custodian::{
+        protocol::{GateAnswer, GateCall},
+        serve::answer_gate,
+    };
+    use rtk_proto::{EntryHash, FeedHead, Scope, Signed, endpoint_feeds::*};
+    let GateAnswer::Feed(q) = answer_gate(c, GateCall::Feed { handle }).await else {
+        panic!("expected feed challenge")
+    };
+    let head = FeedHead {
+        position: 1,
+        hash: [4; 32],
+    };
+    let space = q.spaces[0];
+    let snapshot = FeedSnapshot {
+        nonce: q.nonce,
+        device: q.device,
+        spaces: q.spaces,
+        after: q.cursors,
+        cursors: vec![FeedCursor {
+            scope: Scope::Space(space),
+            position: 1,
+            hash: EntryHash([3; 32]),
+        }],
+        feeds: Some(
+            Signed::sign(
+                AuthorityFeeds {
+                    revocation_head: Some((head, now)),
+                    burn_head: Some((head, now)),
+                    revoked_tokens: vec![],
+                    tombstones: vec![],
+                    kt_head: None,
+                    kt_at: None,
+                },
+                broker,
+            )
+            .unwrap(),
+        ),
+        revoked_secrets: vec![],
+        burns: vec![],
+        logs: vec![(space, rtk_types::Seq(5))],
+    };
+    let snapshot = rtk_codec::to_vec(&Signed::sign(snapshot, broker).unwrap()).unwrap();
+    assert_eq!(
+        answer_gate(c, GateCall::ApplyFeed { handle, snapshot }).await,
+        GateAnswer::Done
+    );
+}

@@ -507,6 +507,10 @@ async fn secret_get_reads_current_custodian_metadata_after_restart() {
     let actual = result.handle.decode().unwrap();
     assert_eq!(actual.id(), handle);
     assert_eq!(actual.display_name(), "metadata-only fixture");
+    let bound = |label: &str| {
+        label.contains("72 hours") && label.contains("until expiry") && label.contains("slow clock")
+    };
+    assert_eq!(actual.labels().iter().filter(|l| bound(l)).count(), 1);
     assert_eq!(actual.kind(), SecretKind::Opaque);
     assert_eq!(actual.expiry(), expiry);
     assert_eq!(actual.uses().len(), 1);
@@ -538,6 +542,15 @@ async fn secret_get_reads_current_custodian_metadata_after_restart() {
     };
     let trace = explanation.secret.as_ref().unwrap();
     assert_eq!(trace.handle.decode().unwrap().id(), handle);
+    assert!(
+        trace
+            .handle
+            .decode()
+            .unwrap()
+            .labels()
+            .iter()
+            .any(|l| bound(l))
+    );
     assert_eq!(trace.mode, SecretMode::Contained);
     assert_eq!(trace.budget_mode, SecretBudgetMode::None);
     assert_eq!(trace.spending, 0);
@@ -560,6 +573,7 @@ async fn secret_get_reads_current_custodian_metadata_after_restart() {
             .contains("never given to your agent, but not secret from it if it tries"),
         "{answer:?}"
     );
+    assert!(bound(answer.text()));
     let rtk_labels::TypedAnswer::Secret(panel) = answer.answer() else {
         panic!("UX-8")
     };

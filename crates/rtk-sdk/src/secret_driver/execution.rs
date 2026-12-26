@@ -261,6 +261,10 @@ impl Endpoint {
 
 impl<G: Gate + Send> Use<'_, G> {
     async fn perform(&self, effect: UseEffect) -> Result<Vec<u8>> {
+        super::carry_feed(self.gate, self.delivery.gift.handle, |query| {
+            self.broker.custodian_feed(query)
+        })
+        .await?;
         let gift = self.delivery.gift;
         let now = self.endpoint.now();
         if self.deadline <= now {

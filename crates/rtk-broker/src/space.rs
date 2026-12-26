@@ -5718,6 +5718,8 @@ where
         }
         drop(tx);
         let event = rtk_proto::AuthorityEvent::Burn(notice);
+        rtk_env::failpoint!("broker.before_explicit_burn")
+            .map_err(|_| BrokerError::refused(Outcome::PolicyDenied))?;
         let outcome = shared
             .journals
             .commit_authority_data(
@@ -5738,6 +5740,8 @@ where
         // Decided: no queued frame of the item is sent from now on.
         self.burns.burn(seq);
         self.publish_committed().await;
+        rtk_env::failpoint!("broker.after_explicit_burn")
+            .map_err(|_| BrokerError::refused(Outcome::OutcomeUnknown { reason: None }))?;
         Ok(ack(&outcome))
     }
 

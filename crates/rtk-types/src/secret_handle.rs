@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 /// The words every handle shows when any pass-through (MRA-4) use is allowed (§7.11).
 pub const REVEAL_EQUIVALENT_LABEL: &str = "reveal-equivalent if your agent tries.";
 
+/// What the server can still conceal about a revocation or burn (§7.11, §18.5).
+pub const SECRET_END_NOTICE: &str = "A server can hide a revocation or burn from other devices for up to 72 hours after the maker’s last confirmation (longer with a slow clock), or until expiry if it hides the end from the maker too.";
+
 /// One allowed use as the handle shows it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct HandleUse {

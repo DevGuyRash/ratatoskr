@@ -143,6 +143,7 @@ impl Custodian {
                 .handle(&request.handle)
                 .cloned()
                 .ok_or_else(|| Error::from(Outcome::NotFound))?;
+            self.check_feed(&record, self.now())?;
             let cell = durable
                 .state
                 .cells

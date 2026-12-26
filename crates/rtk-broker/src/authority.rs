@@ -613,8 +613,8 @@ where
     shared.journals.require_not_fail_closed()?;
     let AuthorityEvent::Revocation {
         target:
-            RevocationTarget::Secret { space, handle }
-            | RevocationTarget::SecretThrough { space, handle, .. },
+            event_target @ (RevocationTarget::Secret { space, handle }
+            | RevocationTarget::SecretThrough { space, handle, .. }),
         ..
     } = &event
     else {
@@ -650,7 +650,12 @@ where
         .commit_authority_data(
             lease,
             &event,
-            event.dedup_key()?,
+            // An end is permanent. A retry (also from another device) has a
+            // fresh request ID, but the same authenticated issuer and scope.
+            rtk_proto::DedupKey(rtk_proto::tagged_digest(
+                "ratatoskr.secret.revocation/1",
+                &(issuer.principal_id, &event_target),
+            )?),
             crate::journal::AuthorityData {
                 credential: Some(credential.clone()),
                 ..Default::default()

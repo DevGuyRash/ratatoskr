@@ -257,6 +257,39 @@ mod execution;
 mod reception;
 pub mod register;
 
+/// Carry the custodian's challenge verbatim. Neither carrier supplies its cursors or time.
+pub async fn carry_feed<F, Fut>(
+    gate: &impl Gate,
+    handle: rtk_types::SecretHandleId,
+    fetch: F,
+) -> Result<()>
+where
+    F: Fn(rtk_proto::endpoint_feeds::FeedQuery) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>>>,
+{
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    let mut call = GateCall::Feed { handle };
+    let mut raced = false;
+    for _ in 0..=64 {
+        match gate.ask(call).await? {
+            GateAnswer::Done => return Ok(()),
+            GateAnswer::Feed(query) => {
+                call = GateCall::ApplyFeed {
+                    handle,
+                    snapshot: fetch(query).await?,
+                }
+            }
+            GateAnswer::Refused(Outcome::PolicyInputStale) if !raced => {
+                raced = true;
+                call = GateCall::Feed { handle };
+            }
+            GateAnswer::Refused(outcome) => return Err(outcome.into()),
+            _ => return Err(Outcome::Malformed.into()),
+        }
+    }
+    Err(Outcome::PolicyInputStale.into())
+}
+
 /// Retry signed posts left by a lost use reply. Acknowledge only durable outbox entries.
 pub async fn drain_uses(
     endpoint: &Endpoint,

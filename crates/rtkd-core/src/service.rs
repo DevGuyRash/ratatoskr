@@ -237,6 +237,14 @@ pub(crate) fn monitor_channel(state: &Path) -> Result<Option<rtk_kt::channel::Mo
     Ok(Some(MonitorChannel::Database(state.join("release.db"))))
 }
 
+/// The service administrator's broker pin is independent of the user daemon and KT material.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) fn feed_key(service: Service) -> Result<Option<rtk_crypto::VerifyingKey>> {
+    configuration(service, "broker")?
+        .map(|bytes| crate::endpoint::decode_remote_provision(&bytes).map(|p| p.broker))
+        .transpose()
+}
+
 /// What the administrator pinned for the custodian of `service` to check a named key with (§7.6,
 /// §17.5): the root of its org, from the broker's connection, and the log, each as the installer
 /// put it there. `None` where the installation was given no such connection. One that runs its own

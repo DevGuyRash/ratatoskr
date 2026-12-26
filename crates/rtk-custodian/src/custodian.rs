@@ -78,7 +78,9 @@ pub(crate) struct Inner {
     /// ([`Custodian::establish_conformance`]).
     conformance_withheld: std::sync::atomic::AtomicBool,
     /// It is installed apart from its endpoint ([`Custodian::stand_apart`]).
-    apart: std::sync::atomic::AtomicBool,
+    pub(crate) apart: std::sync::atomic::AtomicBool,
+    /// Installed by the process owner before serving the daemon.
+    pub feed_key: std::sync::OnceLock<rtk_crypto::VerifyingKey>,
     bridge: std::sync::atomic::AtomicBool,
     /// Approved locally for wrapping remote custody backups.
     #[cfg(feature = "remote-custodian")]
@@ -228,6 +230,7 @@ impl Custodian {
                     #[cfg(feature = "remote-custodian")]
                     remote_backup: Default::default(),
                     pins: Default::default(),
+                    feed_key: Default::default(),
                     #[cfg(feature = "test-support")]
                     recipients_vouched: Default::default(),
                     cells,
@@ -287,6 +290,7 @@ impl Custodian {
             #[cfg(feature = "remote-custodian")]
             remote_backup: Default::default(),
             pins: Default::default(),
+            feed_key: Default::default(),
             #[cfg(feature = "test-support")]
             recipients_vouched: Default::default(),
             cells,

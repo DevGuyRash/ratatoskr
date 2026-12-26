@@ -703,6 +703,7 @@ impl Custodian {
             &value,
             &pending.bundle,
             &pending.recipients,
+            pending.space,
             &pending.display_name,
             pending.origin,
             importer,
@@ -960,6 +961,7 @@ impl Custodian {
                     device: rtk_types::DeviceId::from_bytes([0; 16]),
                     custodian_key: self.inner.keys.custodian_key(),
                 },
+                request.space,
             )?)
         } else {
             None
@@ -1053,6 +1055,7 @@ impl Custodian {
                         &value,
                         &bundle,
                         &request.recipients,
+                        request.space,
                         &request.display_name,
                         request.origin,
                         importer,
@@ -1069,11 +1072,13 @@ impl Custodian {
     }
 
     /// Seal the value to every recipient custodian and build the `secret` message payload.
+    #[allow(clippy::too_many_arguments)]
     async fn seal_payload(
         &self,
         value: &SecretValue,
         bundle: &PolicyBundle,
         recipients: &[CustodianRecipient],
+        space: rtk_types::SpaceId,
         display_name: &str,
         origin: IngestOrigin,
         importer: rtk_types::PrincipalId,
@@ -1091,7 +1096,7 @@ impl Custodian {
             {
                 recipient.custodian_key = self.inner.keys.custodian_key();
             }
-            envelopes.push(envelope::seal(value, &bundle.policy, &recipient)?);
+            envelopes.push(envelope::seal(value, &bundle.policy, &recipient, space)?);
         }
         let state = UseState::new(&bundle.policy, now)?;
         let handle = creation_handle(&bundle.policy, &state, display_name, origin, importer);

@@ -157,7 +157,6 @@ impl Custodian {
     /// installation. Expiry, replacement and departure leave later generations open.
     pub async fn retire(&self, handle: SecretHandleId, generation: Generation) -> Result<()> {
         let now = self.now();
-        let keys = &self.inner.keys;
         self.transact(|txn, durable| {
             if txn
                 .pending(&handle)
@@ -165,35 +164,12 @@ impl Custodian {
             {
                 txn.remove_pending(handle);
             }
-            if txn.handle(&handle).is_none_or(|record| {
-                record.envelope.is_none() || record.bundle.policy.generation > generation
-            }) {
-                return Ok(());
+            if txn
+                .handle(&handle)
+                .is_some_and(|r| r.bundle.policy.generation <= generation)
+            {
+                self.end_held(txn, &durable.state, handle, LedgerEvent::Rotation, now)?;
             }
-            if let Some(record) = txn.handle_mut(&handle) {
-                record.envelope = None;
-            }
-            txn.close_ended_debits(self, &durable.state)?;
-            txn.record(
-                keys,
-                UseLedgerEntry {
-                    readers: Default::default(),
-                    scope: None,
-                    seq: 0,
-                    use_class: None,
-                    handle,
-                    event: LedgerEvent::Rotation,
-                    use_name: String::new(),
-                    destination: String::new(),
-                    stamp: None,
-                    at: now,
-                    outcome: None,
-                    reveal_equivalent: false,
-                    echo_detected: false,
-                    attempt: None,
-                    on_behalf_of: None,
-                },
-            )?;
             Ok(())
         })
         .await?;
@@ -215,7 +191,7 @@ impl Custodian {
             if staged {
                 txn.remove_pending(handle);
             }
-            let Some(record) = txn.handle_mut(&handle) else {
+            if txn.handle(&handle).is_none() {
                 if txn.registry().slot_terminated(handle) {
                     return Ok(());
                 }
@@ -246,43 +222,8 @@ impl Custodian {
                     },
                 )?;
                 return Ok(());
-            };
-            match event {
-                LedgerEvent::Burn => {
-                    // Even a previously retired generation must now block all successors.
-                    record.state.burn();
-                    if record.envelope.take().is_none() {
-                        return Ok(());
-                    }
-                }
-                _ if record.revoked => return Ok(()),
-                _ => {
-                    record.state.revoke();
-                    record.revoked = true;
-                }
             }
-            txn.close_ended_debits(self, &durable.state)?;
-            txn.record(
-                keys,
-                UseLedgerEntry {
-                    readers: Default::default(),
-                    scope: None,
-                    seq: 0,
-                    use_class: None,
-                    handle,
-                    event: event.clone(),
-                    use_name: String::new(),
-                    destination: String::new(),
-                    stamp: None,
-                    at: now,
-                    outcome: None,
-                    reveal_equivalent: false,
-                    echo_detected: false,
-                    attempt: None,
-                    on_behalf_of: None,
-                },
-            )?;
-            Ok(())
+            self.end_held(txn, &durable.state, handle, event.clone(), now)
         })
         .await?;
         #[cfg(feature = "adapter-platform")]
@@ -290,6 +231,63 @@ impl Custodian {
             .platform_sessions
             .retire(handle, Generation(u64::MAX))
             .await?;
+        Ok(())
+    }
+
+    /// End a held secret and record it under the same anchored head as its feed cursor.
+    pub(crate) fn end_held(
+        &self,
+        txn: &mut crate::commit::Txn<'_>,
+        state: &crate::state::State,
+        handle: SecretHandleId,
+        event: LedgerEvent,
+        now: rtk_types::Timestamp,
+    ) -> Result<()> {
+        if !matches!(event, LedgerEvent::Rotation) && txn.pending(&handle).is_some() {
+            txn.remove_pending(handle);
+        }
+        let Some(record) = txn.handle_mut(&handle) else {
+            return Ok(());
+        };
+        match event {
+            LedgerEvent::Rotation => {
+                if record.envelope.take().is_none() {
+                    return Ok(());
+                }
+            }
+            LedgerEvent::Burn => {
+                record.state.burn();
+                if record.envelope.take().is_none() {
+                    return Ok(());
+                }
+            }
+            _ if record.revoked => return Ok(()),
+            _ => {
+                record.state.revoke();
+                record.revoked = true;
+            }
+        }
+        txn.close_ended_debits(self, state)?;
+        txn.record(
+            &self.inner.keys,
+            UseLedgerEntry {
+                readers: Default::default(),
+                scope: None,
+                seq: 0,
+                use_class: None,
+                handle,
+                event,
+                use_name: String::new(),
+                destination: String::new(),
+                stamp: None,
+                at: now,
+                outcome: None,
+                reveal_equivalent: false,
+                echo_detected: false,
+                attempt: None,
+                on_behalf_of: None,
+            },
+        )?;
         Ok(())
     }
 

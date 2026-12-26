@@ -61,6 +61,7 @@ impl Custodian {
         child_leak: SliceId,
         now: Timestamp,
     ) -> Result<Decided> {
+        self.check_feed(record, self.now())?;
         // What the policy, and so every reader of the relay certificate, calls this custodian.
         let me = self.inner.keys.named_in(&record.bundle.policy);
         if record.revoked || record.envelope.is_none() {
@@ -217,6 +218,7 @@ impl Custodian {
         let own = self.inner.keys.statement_key();
         self.transact(|txn, _| {
             let mut record = txn.handle(&handle).cloned().ok_or_else(unknown)?;
+            self.check_feed(&record, self.now())?;
             let policy = &record.bundle.policy;
             if policy.budget.mode != BudgetMode::Sequenced
                 || record.revoked
@@ -333,7 +335,7 @@ impl Custodian {
             activation: parent.activation.clone(),
             grants: parent.grants.clone(),
         };
-        let envelope = envelope::seal(&value, &child, &call.request.recipient)?;
+        let envelope = envelope::seal(&value, &child, &call.request.recipient, record.space)?;
         let payload = SecretPayload {
             handle: rtk_types::SecretHandle::new(
                 child.handle,

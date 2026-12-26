@@ -752,6 +752,8 @@ async fn remote_reveal(
     call: RevealCall,
 ) -> rtk_proto::SecretEnvelope {
     use rtk_custodian::protocol::{GateAnswer, GateCall};
+    let broker = key(KeyClass::Broker);
+    custodian.pin_feed(broker.verifying_key()).unwrap();
     let (client, stop, task) = remote_pair(env, custodian).await;
     let published = Some(custodian.statement().unwrap().statement.digest().unwrap());
     let mut missing = call.clone();
@@ -762,6 +764,12 @@ async fn remote_reveal(
         .unwrap();
     assert!(seen.checks_keys);
     assert_eq!(answer, GateAnswer::Refused(Outcome::PolicyInputStale));
+    let (stale, _) = client
+        .call(GateCall::Reveal(Box::new(call.clone())), published)
+        .await
+        .unwrap();
+    assert_eq!(stale, GateAnswer::Refused(Outcome::PolicyInputStale));
+    fixture_feed(custodian, call.handle, &broker, env.now()).await;
     let (answer, _) = client
         .call(GateCall::Reveal(Box::new(call)), published)
         .await

@@ -622,6 +622,7 @@ pub async fn serve(state: &Path, stop: impl Future<Output = ()>) -> Result<()> {
     let path = files.join("recipients.toml");
     if path.try_exists()? {
         let pins = crate::connection::read(&path)?;
+        custodian.pin_feed(pins.broker.broker).map_err(domain)?;
         custodian.pin_keys(crate::connection::recipient_pins(&pins.broker, pins.kt)?);
     }
     let key = files.join("backup-key.rce");

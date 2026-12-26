@@ -1669,7 +1669,7 @@ async fn explain(
                     operation,
                     Outcome::SecretUseDenied { reason: None },
                     None,
-                    Some(&note.text),
+                    Some(&format!("{}. {}", note.text, rtk_types::SECRET_END_NOTICE)),
                 );
             }
             // A secret this endpoint created and published that its custodian does not hold
@@ -1789,11 +1789,14 @@ async fn noted_view(
     handle: &rtk_types::SecretHandle,
     public: Option<&[u8]>,
 ) -> Result<rtk_api::dto::SecretView> {
-    let Some(note) = crate::secret_ends::note(context, endpoint, handle.id()).await? else {
-        return view(public, handle);
-    };
     let mut labels = handle.labels().to_vec();
-    labels.insert(0, note.text);
+    if let Some(note) = crate::secret_ends::note(context, endpoint, handle.id()).await? {
+        labels.insert(0, note.text);
+    }
+    // A published handle can precede its first delivery to a custodian.
+    if !labels.iter().any(|l| l == rtk_types::SECRET_END_NOTICE) {
+        labels.push(rtk_types::SECRET_END_NOTICE.to_owned());
+    }
     view(
         public,
         &rtk_types::SecretHandle::new(
@@ -2450,7 +2453,7 @@ async fn revoke(handle: SecretHandleId, context: Arc<DispatchContext>) -> Result
         }
         Ok(crate::secret_state::Published::At(_)) => (
             Outcome::DurablyQueued,
-            "The revocation is published to every other device.",
+            "The server recorded the revocation.",
         ),
         Ok(crate::secret_state::Published::NobodyThere) if outside => (
             Outcome::NotAdmitted,
@@ -2835,45 +2838,53 @@ async fn confirm_reveal(
     } else {
         None
     };
-    let answer = peer(context)?
-        .gate(rtk_custodian::protocol::GateCall::Reveal(Box::new(
-            rtk_custodian::protocol::RevealCall {
-                handle: record.policy.handle,
-                payload,
-                accept: rtk_custodian::protocol::AcceptFacts {
-                    creator_root: record.creator.root,
-                    space: record.space,
-                    sequencer: Some(sequencer),
-                    twin_of: None,
-                    origin: creation_origin(&record)?,
-                    relay_signers: record.signers.clone(),
-                    activation: None,
-                    recipient_root: None,
-                    held_before: record.held,
-                },
-                recipient: decision.recipient,
-                device: confirmed.device,
-                reveal_key: decision.reveal_key,
-                token,
-                holder,
-                facts: rtk_custodian::protocol::GateFacts {
-                    model_reservation: None,
-                    caller_is_agent: state.caller_is_agent,
-                    enforcement: context.classes.enforcement,
-                    authority_allowed: state.authority_allowed,
-                    approvals_satisfied: state.approvals_satisfied,
-                    andon_clear: state.andon_clear,
-                    revoked: state.revoked,
-                    revocation_as_of: state.revocation_as_of,
-                    grant: None,
-                },
-                grants: granted,
-                confirmation: confirmation.clone(),
-                device_key: key,
-                evidence,
+    let reveal =
+        rtk_custodian::protocol::GateCall::Reveal(Box::new(rtk_custodian::protocol::RevealCall {
+            handle: record.policy.handle,
+            payload,
+            accept: rtk_custodian::protocol::AcceptFacts {
+                creator_root: record.creator.root,
+                space: record.space,
+                sequencer: Some(sequencer),
+                twin_of: None,
+                origin: creation_origin(&record)?,
+                relay_signers: record.signers.clone(),
+                activation: None,
+                recipient_root: None,
+                held_before: record.held,
             },
-        )))
-        .await?;
+            recipient: decision.recipient,
+            device: confirmed.device,
+            reveal_key: decision.reveal_key,
+            token,
+            holder,
+            facts: rtk_custodian::protocol::GateFacts {
+                model_reservation: None,
+                caller_is_agent: state.caller_is_agent,
+                enforcement: context.classes.enforcement,
+                authority_allowed: state.authority_allowed,
+                approvals_satisfied: state.approvals_satisfied,
+                andon_clear: state.andon_clear,
+                revoked: state.revoked,
+                revocation_as_of: state.revocation_as_of,
+                grant: None,
+            },
+            grants: granted,
+            confirmation: confirmation.clone(),
+            device_key: key,
+            evidence,
+        }));
+    let peer = peer(context)?;
+    // S3 can first take custody inside Reveal, after checking the ceremony.
+    // Only an explicit stale refusal permits carrying the page and trying again.
+    let mut answer = peer.gate(reveal.clone()).await?;
+    if matches!(
+        answer,
+        rtk_custodian::protocol::GateAnswer::Refused(Outcome::PolicyInputStale)
+    ) {
+        crate::secret_reception::carry_feed(&endpoint, peer, record.policy.handle).await?;
+        answer = peer.gate(reveal).await?;
+    }
     let (envelope, ledger) = match answer {
         rtk_custodian::protocol::GateAnswer::Revealed { envelope, ledger } => (envelope, ledger),
         // A ceremony refusal keeps its proposal ID: the ceremony wrapper attaches it.

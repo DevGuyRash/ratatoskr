@@ -407,6 +407,9 @@ pub async fn run_custodian(state: PathBuf, principal: PrincipalId) -> Result<()>
     })
     .await
     .map_err(|e| Error::from(e.outcome()))?;
+    // This separate process has no independent broker provision. It
+    // provides conformance, never authority to use on a gateway timestamp.
+    service.stand_apart();
     #[cfg(unix)]
     for name in ["ingest.sock", "use.sock"] {
         let path = state.join(name);

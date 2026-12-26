@@ -81,6 +81,9 @@ impl DispatchContext {
                 if let Err(error) = refresh(&self, &endpoint).await {
                     tracing::info!(target: "rtk_service", %error, "the revocation feed waits");
                 }
+                if let Err(error) = refresh_held(&self, &endpoint, &custodian).await {
+                    tracing::info!(target:"rtk_service",outcome=%error.outcome(),"custodian feed refresh waits");
+                }
                 crate::secret_ends::next_round(&mut told);
             }
             if let Err(error) =
@@ -318,6 +321,53 @@ pub(crate) fn at_first_use(
     creator: PrincipalId,
 ) -> bool {
     creator == endpoint.principal() && matches!(custodian, CustodianPeer::Local(_))
+}
+
+async fn refresh_held(
+    context: &DispatchContext,
+    endpoint: &EndpointRuntime,
+    peer: &CustodianPeer,
+) -> Result<()> {
+    for handle in
+        secret_state::created(&context.state_dir).chain(secret_state::received(&context.state_dir))
+    {
+        let handle = match handle {
+            Ok(handle) => handle,
+            Err(error) => {
+                tracing::warn!(%error,"cannot read a secret awaiting a feed");
+                continue;
+            }
+        };
+        if let Err(error) = carry_feed(endpoint, peer, handle).await
+            && error.outcome() != Outcome::NotFound
+        {
+            tracing::info!(target:"rtk_service",outcome=%error.outcome(),"a custodian journal page waits");
+        }
+    }
+    Ok(())
+}
+
+/// Neither an endpoint's own cursors nor its observation of an empty feed
+/// count for the custodian. It supplies every continuation, including after
+/// a lost response or a restart. A racing reader may have won that page.
+pub(crate) async fn carry_feed(
+    endpoint: &EndpointRuntime,
+    peer: &impl crate::bound_use::UseGate,
+    handle: SecretHandleId,
+) -> Result<()> {
+    rtk_sdk::secret_driver::carry_feed(
+        &crate::secret_register::Transport(peer),
+        handle,
+        |query| async move {
+            let broker = endpoint
+                .sequencer()
+                .await
+                .map_err(|e| rtk_sdk::SdkError::from(e.outcome()))?;
+            broker.custodian_feed(query).await
+        },
+    )
+    .await
+    .map_err(domain)
 }
 
 /// Read the revocation feed, where a received secret still counts on it, or this device's word on one

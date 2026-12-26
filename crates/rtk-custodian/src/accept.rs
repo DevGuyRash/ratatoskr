@@ -274,7 +274,17 @@ impl Custodian {
                 },
             )?;
         }
-        let value = self.open_envelope(envelope.clone(), policy.clone()).await?;
+        let keys = self.inner.keys.clone();
+        let sealed = envelope.clone();
+        let bound = policy.clone();
+        let (space, value) = self
+            .compute(move || crate::envelope::open_scoped(&keys, &sealed, &bound))
+            .await??;
+        if space.is_some_and(|s| s != facts.space)
+            || (space.is_none() && self.feed_key()?.is_some() && !restored)
+        {
+            return Err(Outcome::DecryptFailed.into());
+        }
         if crate::entropy::recognize(value.expose())
             .is_some_and(|kinds| !kinds.contains(&policy.evidence.kind))
         {
@@ -609,6 +619,7 @@ impl Custodian {
                             // The new generation's count is its own: its private replay
                             // starts again under the new policy digest.
                             old.spend = None;
+                            old.feed = None;
                             txn.record(
                                 keys,
                                 UseLedgerEntry {
@@ -653,6 +664,7 @@ impl Custodian {
                             importer: policy.creator,
                             state: UseState::new(&policy, now)?,
                             sequencer: facts.sequencer,
+                            feed: None,
                             spend: None,
                             twin: None,
                             echoes: 0,

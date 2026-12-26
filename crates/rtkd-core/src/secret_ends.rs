@@ -75,7 +75,7 @@ pub(crate) async fn require_standing(endpoint: &EndpointRuntime, gift: SecretGif
                 .await
                 .map_err(domain)?;
             let word = match last {
-                _ if gift.creator == endpoint.principal() => String::new(),
+                _ if gift.device == endpoint.device() => String::new(),
                 Some(at) => format!(
                     " Device {}, which gave it, said last at {} that it stands. That counts for three days: if they are over, that device has to be online again, with its clock right.",
                     gift.device,
@@ -569,8 +569,8 @@ pub(crate) fn unconfirmed(gift: &SecretGift) -> String {
     )
 }
 
-/// End this principal's secret whose newest generation `message` gave, before that message is
-/// burned (§7.11): the end reaches also a holder that never read the message. Returns the secret where
+/// End this principal's secret whose newest generation `message` gave, after its burn
+/// was confirmed (§7.11): the end reaches also a holder that never read the message. Returns the secret where
 /// another device made it and has not confirmed the end.
 pub(crate) async fn burning(
     context: &DispatchContext,
@@ -592,16 +592,14 @@ pub(crate) async fn burning(
         Err(error) if error.outcome() != Outcome::NotFound => return Err(error),
         _ => {}
     }
-    end(context, gift.space, gift.handle, true)
-        .await?
-        .published
-        .map(drop)
-        .map_err(|error| {
-            Error::refused(
-                error.outcome(),
-                "the secret is stopped on this device, but its end is not published yet and its message not burned; ask again once the broker is reachable",
-            )
-        })?;
+    // The notice reader may have won the handle lock before the reply.
+    if !secret_state::load_end(&context.state_dir, gift.handle)?
+        .is_some_and(|known| known.burned && known.published.is_some())
+    {
+        end(context, gift.space, gift.handle, true)
+            .await?
+            .published?;
+    }
     // Waiting for the other device holds up nobody.
     drop(write);
     Ok((!confirmed_by_maker(endpoint, gift).await?).then_some(gift))
@@ -843,7 +841,7 @@ pub(crate) async fn note(
     let state = &context.state_dir;
     if let Some(end) = secret_state::load_end(state, handle)? {
         return Ok(Note::over(match end.published {
-            Some(_) => "ended by you, for everybody",
+            Some(_) => "ended by you here, published by the server",
             None => "ended by you on this device; not published to other devices yet",
         }));
     }
