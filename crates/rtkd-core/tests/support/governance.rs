@@ -226,11 +226,7 @@ impl Fixture {
             groups * width,
             &[],
             Arc::new(SystemClock),
-            |i, j| {
-                i == j
-                    || (i / width == j / width
-                        && (i % width <= 1 || j % width <= 1))
-            },
+            |i, j| i == j || (i / width == j / width && (i % width <= 1 || j % width <= 1)),
             TEAM,
         )
         .await
