@@ -1073,16 +1073,15 @@ impl ConfigStore {
         let executable = PathBuf::from("/proc/self/exe");
         #[cfg(not(target_os = "linux"))]
         let executable = std::env::current_exe()?;
-        let file = std::fs::File::open(executable)?;
-        if file.metadata()?.len() > 512 * 1024 * 1024 {
-            return Err(Error::malformed("running executable size"));
+        let mut file = std::fs::File::open(executable)?;
+        let mut hash = rtk_crypto::Sha256Stream::new();
+        let mut part = vec![0; 1024 * 1024];
+        loop {
+            match file.read(&mut part)? {
+                0 => return Ok(hash.finish()),
+                read => hash.update(&part[..read]),
+            }
         }
-        let mut bytes = Vec::new();
-        file.take(512 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
-        if bytes.len() > 512 * 1024 * 1024 {
-            return Err(Error::malformed("running executable size"));
-        }
-        Ok(rtk_crypto::sha256(&bytes))
     }
 
     /// Without a published artifact return only the running identity and obligations.
