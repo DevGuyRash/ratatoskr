@@ -2459,7 +2459,7 @@ mod tests {
                 .iter()
                 .map(|n| (member(*n), SpaceId::from_bytes([0; 16])))
                 .collect();
-            member_turns(&members, from.map(member))
+            member_turns(members, from.map(member))
                 .into_iter()
                 .map(|(principal, _)| principal)
                 .collect::<Vec<_>>()

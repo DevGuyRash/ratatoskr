@@ -23,7 +23,7 @@ use rtk_crypto::VerifyingKey;
 use rtk_identity::{Expulsion, IdentityAuthorityKeyCertificate, IdentityEvent, IdentityRecord};
 use rtk_proto::{DeviceCertificate, Signed};
 use rtk_types::{DeviceId, DurationMs, HasOutcome, PrincipalId, SpaceId, Timestamp};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 use tokio::sync::mpsc;
 

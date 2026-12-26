@@ -2369,7 +2369,7 @@ async fn overlap(env: Env) {
 
 /// Both peers claim the same domain. Neither one was uniquely selected to answer.
 async fn ambiguous_handle(env: Env) {
-    let (r, _, h, q) = two_neighbors(&env, false).await;
+    let (r, _, h, q, ..) = two_neighbors(&env, false).await;
     let https = Https::new(r.addr, &env.ca);
     let reply = https
         .request(
