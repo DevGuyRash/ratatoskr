@@ -344,10 +344,13 @@ impl Custodian {
         // Kept as it arrived, before any reading of it decides anything (§7.11 Tier L).
         received.keep_reply(&response.headers, &response.body);
         let status = response.status.as_u16();
-        if rtk_delivery::definite_refusal(status)
-            || plan.platform == "slack"
-                && (200..300).contains(&status)
-                && slack_response(&response.body).is_err_and(|e| e.outcome == Outcome::Failed)
+        if rtk_delivery::definite_refusal(status) {
+            if let Some(earlier) = earlier {
+                received.refusal(earlier);
+            }
+        } else if plan.platform == "slack"
+            && (200..300).contains(&status)
+            && slack_response(&response.body).is_err_and(|e| e.outcome == Outcome::Failed)
         {
             unchanged();
         }

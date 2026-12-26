@@ -191,7 +191,9 @@ pub(crate) enum AttemptStage {
         output: Vec<u8>,
         echo_detected: bool,
     },
-    /// A definite failure at the destination.
+    /// A refusal that proves no effect, distinguished from legacy failures.
+    UseRefused { outcome: Outcome },
+    /// A failure without separate proof of non-delivery.
     FailedDefinite { outcome: Outcome },
     /// The call's outcome cannot be known (`outcome-unknown`); the endpoint reconciles.
     OutcomeUnknown,

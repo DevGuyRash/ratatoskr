@@ -33,6 +33,7 @@ struct Acme {
     echo: Option<String>,
     redirect: bool,
     oversize: bool,
+    order_refusal: Option<u16>,
     hangup: bool,
     delay_ms: u64,
     /// While set, orders meet in flight: the first one's answer waits on it until the next
@@ -96,6 +97,9 @@ fn acme(state: Arc<Mutex<Acme>>) -> impl Fn(&Seen) -> Reply + Send + Sync + 'sta
                        "request_id": data_encoding::HEXLOWER.encode(&random16())}),
             )
         } else if seen.path == "/v1/orders" && seen.method == "POST" {
+            if let Some(status) = s.order_refusal {
+                return Reply::Json(status, json!({}));
+            }
             if s.hangup {
                 return Reply::Hangup;
             }
@@ -4431,4 +4435,54 @@ async fn only_an_admission_refusal_says_nothing_was_sent() {
         "{refused:?}"
     );
     assert!(refused.before_call, "an admission refusal sent nothing");
+}
+
+#[tokio::test]
+async fn only_a_proved_refusal_survives_as_evidence_of_non_delivery() {
+    let world = World::start(true).await;
+    let (policy, _) = world
+        .secret(vec![create_order(world.fake.destination())], None)
+        .await;
+    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    let mut records = Vec::new();
+    for status in [404, 408, 425, 429, 500] {
+        world.acme.lock().unwrap().order_refusal = Some(status);
+        let effect = journaled();
+        let UseEffect::Journaled { ext_key, .. } = effect else {
+            unreachable!()
+        };
+        let call = cell.call(
+            &world.creator,
+            &policy,
+            "bound:acme-http:create_order",
+            &order(1),
+            effect,
+            None,
+            world.env.now(),
+        );
+        let answer = world.custodian.use_secret(call).await;
+        let expected = if status == 404 {
+            assert_eq!(refusal(&answer), Outcome::Failed);
+            AttemptReport::Refused(Outcome::Failed)
+        } else {
+            assert!(matches!(refusal(&answer), Outcome::OutcomeUnknown { .. }));
+            AttemptReport::Unknown
+        };
+        records.push((ext_key, expected));
+    }
+    drop(world.custodian);
+    let reopened = world.env.open().await;
+    for (key, expected) in records {
+        assert_eq!(
+            reopened
+                .attempt_report(principal(AGENT), key)
+                .await
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            reopened.attempt_report(principal(7), key).await.unwrap(),
+            AttemptReport::Unknown
+        );
+    }
 }

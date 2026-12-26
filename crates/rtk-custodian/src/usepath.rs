@@ -93,6 +93,7 @@ enum Admitted {
 pub(crate) struct Bound {
     key: [u8; 32],
     attempt: AttemptId,
+    refused: bool,
 }
 
 fn bound(request: &UseRequest) -> Option<Bound> {
@@ -104,6 +105,7 @@ fn bound(request: &UseRequest) -> Option<Bound> {
         } => Some(Bound {
             key: ext_key.0,
             attempt: attempt_id,
+            refused: false,
         }),
         UseEffect::Internal => None,
     }
@@ -1036,9 +1038,8 @@ impl Custodian {
                         reserve: None,
                         before_call: false,
                     }),
-                    AttemptStage::FailedDefinite { outcome } => {
-                        Some(refused(outcome.clone(), None))
-                    }
+                    AttemptStage::FailedDefinite { outcome }
+                    | AttemptStage::UseRefused { outcome } => Some(refused(outcome.clone(), None)),
                     AttemptStage::OutcomeUnknown => {
                         Some(refused(Outcome::OutcomeUnknown { reason: None }, None))
                     }
@@ -1249,7 +1250,7 @@ impl Custodian {
         mut prepared: Prepared,
         cell_id: CellId,
         admitted: AdmittedUse,
-        attempt: Option<Bound>,
+        mut attempt: Option<Bound>,
         now: Timestamp,
     ) -> Result<UseAnswer> {
         rtk_env::failpoint!("custodian.use.after_admit")?;
@@ -1519,6 +1520,9 @@ impl Custodian {
                     &received,
                 )
                 .await;
+            if let Some(bound) = &mut attempt {
+                bound.refused = received.refused();
+            }
             let mut delivered = Ok(());
             let output = match projection {
                 Ok(projection) => {
@@ -1784,7 +1788,7 @@ impl Custodian {
                 if let Some(attempt) = attempt
                     && let Some(binding) = txn.attempt_mut(&attempt.key)
                 {
-                    binding.stage = stage(&output, echo);
+                    binding.stage = stage(&output, echo, attempt);
                 }
                 if echo && let Some(r) = txn.handle_mut(&record.bundle.policy.handle) {
                     r.state.record_echo();
@@ -1835,8 +1839,7 @@ impl Custodian {
                 if let Some(attempt) = attempt
                     && let Some(binding) = txn.attempt_mut(&attempt.key)
                 {
-                    binding.stage =
-                        AttemptStage::after(crate::net::external_result(&error), outcome.clone());
+                    binding.stage = attempt.failed(&error);
                 }
                 txn.finalize_debit(self, debit_key(request)?, Some(outcome.clone()), false)
             })
@@ -1853,7 +1856,7 @@ impl Custodian {
         request: &UseRequest,
         prepared: Prepared,
         cell: CellId,
-        bound: Bound,
+        mut bound: Bound,
         binding: AttemptBinding,
         now: Timestamp,
     ) -> Result<UseAnswer> {
@@ -1909,6 +1912,7 @@ impl Custodian {
                 )
                 .await
                 .map(|projection| projection.release(|_| true));
+            bound.refused = received.refused();
             released_projection(scrubber, output, received, request)
         };
         let release = match run.await {
@@ -1938,7 +1942,7 @@ impl Custodian {
                     Err(error) => (Err(error.clone()), false),
                 };
                 if let Some(b) = txn.attempt_mut(&bound.key) {
-                    b.stage = stage(&output, echo);
+                    b.stage = stage(&output, echo, bound);
                 }
                 if echo && let Some(r) = txn.handle_mut(&request.handle) {
                     r.state.record_echo();
@@ -2105,15 +2109,26 @@ impl Release {
 
 /// The attempt stage a decided release leaves: done with what it released, or after the
 /// failure that refused it.
-fn stage(output: &Result<Vec<u8>>, echo: bool) -> AttemptStage {
+impl Bound {
+    fn failed(self, error: &Error) -> AttemptStage {
+        let result = crate::net::external_result(error);
+        if self.refused && matches!(result, rtk_delivery::ExternalResult::FailedDefinite) {
+            AttemptStage::UseRefused {
+                outcome: error.outcome.clone(),
+            }
+        } else {
+            AttemptStage::after(result, error.outcome.clone())
+        }
+    }
+}
+
+fn stage(output: &Result<Vec<u8>>, echo: bool, bound: Bound) -> AttemptStage {
     match output {
         Ok(output) => AttemptStage::Done {
             output: output.clone(),
             echo_detected: echo,
         },
-        Err(error) => {
-            AttemptStage::after(crate::net::external_result(error), error.outcome.clone())
-        }
+        Err(error) => bound.failed(error),
     }
 }
 
@@ -2144,6 +2159,7 @@ pub(crate) struct Received {
     echo: std::sync::atomic::AtomicBool,
     /// A request was sent that may have taken effect: nothing received since proves otherwise.
     taken: std::sync::atomic::AtomicBool,
+    refused: std::sync::atomic::AtomicBool,
 }
 
 impl Received {
@@ -2155,6 +2171,7 @@ impl Received {
             kept: Default::default(),
             echo: std::sync::atomic::AtomicBool::new(false),
             taken: std::sync::atomic::AtomicBool::new(false),
+            refused: Default::default(),
         }
     }
 
@@ -2166,7 +2183,20 @@ impl Received {
     /// A request is about to leave, and may take effect from now on. Returns what
     /// [`Self::taken`] said before it, for [`Self::untaken`].
     pub(crate) fn sending(&self) -> bool {
+        self.refused
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         self.taken.swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Only an explicit refusal with no earlier unresolved write proves non-delivery.
+    pub(crate) fn refusal(&self, earlier: bool) {
+        self.untaken(earlier);
+        self.refused
+            .store(!earlier, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn refused(&self) -> bool {
+        self.refused.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The last request provably did nothing: it never left, or the destination refused it. What

@@ -166,11 +166,17 @@ async fn in_custody(
             else {
                 return Ok(Pass::Open);
             };
-            let AttemptReport::Done { .. } = custodian_report(context, &permit).await? else {
-                return Ok(Pass::Open);
+            let shown = match custodian_report(context, &permit).await? {
+                AttemptReport::Done { .. } => answered(None),
+                AttemptReport::Refused(_) if effect.operation == "secret.use" => Shown {
+                    resolution: Resolution::ConfirmedNotDone,
+                    response: None,
+                    note: "the destination refused the use without taking effect".into(),
+                },
+                _ => return Ok(Pass::Open),
             };
             runner
-                .settle_shown(&client, &permit, answered(None))
+                .settle_shown(&client, &permit, shown)
                 .await
                 .map(Pass::of)
                 .map_err(domain)

@@ -1141,7 +1141,7 @@ fn a_caller_uses_a_bound_secret_through_the_local_api() {
 async fn local_use() {
     let _serial = SERIAL.lock().await;
     let r = Running::start("", None).await;
-    r.grant(&["secret:use"]).await;
+    r.grant(&["secret:use", "reconcile"]).await;
     let origin = r.url.strip_suffix("/hook").unwrap().to_owned();
     let custody = Custody::claiming(
         rtk_types::CustodianClass::Sc1,
@@ -1476,6 +1476,39 @@ async fn local_use() {
         "the custodian's own record says the same"
     );
 
+    // Lose the endpoint's last write after each reply. Only the 404 proves non-delivery.
+    for (id, status) in [(9, 404), (10, 500)] {
+        r.sink.queue_reply(Answer::Fail(status));
+        rtk_env::failpoints::set("executor.pb3", rtk_env::failpoints::Action::Error);
+        let lost = cancel(id, id).await;
+        rtk_env::failpoints::remove("executor.pb3");
+        assert_eq!(lost, unknown);
+    }
+    context.close_joins().await;
+    context.resume_joins().await;
+    let runner = rtk_sdk::EffectRunner::new(r.base.alice.endpoint.clone());
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    while runner
+        .standing(r.base.space, rtk_types::RequestId::from_bytes([9; 16]))
+        .await
+        .unwrap()
+        != rtk_sdk::EffectStanding::NotDone
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "lost refusal was not settled"
+        );
+        tokio::time::sleep(ROUND).await;
+    }
+    assert!(matches!(
+        runner
+            .standing(r.base.space, rtk_types::RequestId::from_bytes([10; 16]))
+            .await
+            .unwrap(),
+        rtk_sdk::EffectStanding::Started | rtk_sdk::EffectStanding::AwaitsReconciler
+    ));
+    context.close_joins().await;
+
     // The secrets end. What began before that is still answered by its record, and nothing else is.
     for handle in [handle, forge] {
         rtkd_core::ops::dispatch(
@@ -1505,7 +1538,7 @@ async fn local_use() {
     tokio::time::sleep(ROUND).await;
     assert_eq!(
         r.sink.deliveries().len(),
-        4,
+        6,
         "one delivery for each request"
     );
     assert!(!holds(&context.state_dir, shared_secret(&raw).as_bytes()));

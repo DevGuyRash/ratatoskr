@@ -92,8 +92,7 @@ impl Custodian {
     /// How the call `principal` made under `ext_key` ended, by this custodian's own record. It
     /// calls nobody, spends nothing and returns nothing of what a use released.
     ///
-    /// A refusal of a use is reported as unknown: its record does not tell an answer that shows
-    /// that nothing happened from one, such as a 500, that does not.
+    /// A use needs explicit proof of non-delivery. Older failures lack it.
     pub async fn attempt_report(
         &self,
         principal: PrincipalId,
@@ -114,6 +113,9 @@ impl Custodian {
                         .then(|| rtk_codec::from_slice(output).ok().map(Box::new))
                         .flatten(),
                 },
+                AttemptStage::UseRefused { outcome } if !exchange => {
+                    AttemptReport::Refused(outcome.clone())
+                }
                 AttemptStage::FailedDefinite { outcome } if exchange => {
                     AttemptReport::Refused(outcome.clone())
                 }

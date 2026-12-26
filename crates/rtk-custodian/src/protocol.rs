@@ -184,7 +184,7 @@ pub enum AttemptReport {
         /// For an `exchange`, what it created. Of a use, nothing that it returned.
         created: Option<Box<IngestAnswer>>,
     },
-    /// The issuer of an `exchange` refused it: nothing was issued.
+    /// The destination refused a use or exchange and nothing took effect.
     Refused(Outcome),
     /// This custodian does not know, or knows no such call.
     Unknown,
