@@ -191,6 +191,11 @@ impl Reading {
         })
     }
 
+    /// Whether nothing was read, so that a read that failed leaves nothing to record.
+    fn is_empty(&self) -> bool {
+        self.through == self.after
+    }
+
     /// Record what was read: each entry as its broadcast notice would be, and the position read
     /// through. Returns that position.
     fn finish(self, ctx: &mut Ctx<'_>) -> Result<u64> {
@@ -1720,6 +1725,9 @@ impl Endpoint {
                 break;
             }
         }
+        if reading.is_empty() {
+            more = Ok(more?);
+        }
         let through = self.run_changed(|ctx| reading.finish(ctx)).await?;
         Ok((through, !more?))
     }
@@ -1922,10 +1930,11 @@ impl Endpoint {
         let more = self
             .read_page(client, &mut reading, None, Some(space))
             .await;
-        if matches!(more, Ok(true)) {
-            return Ok(Some(reading));
+        match more {
+            Ok(true) => return Ok(Some(reading)),
+            Err(error) if reading.is_empty() => return Err(error),
+            _ => self.finish_member(reading).await?,
         }
-        self.finish_member(reading).await?;
         more.map(|_| None)
     }
 
