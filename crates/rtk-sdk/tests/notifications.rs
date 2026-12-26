@@ -437,6 +437,34 @@ async fn the_author_holds_the_replied_to_flag_until_its_message_burns() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bare_reply_announces_itself_without_marking_a_burned_original() {
+    let t = Team::new(Arc::new(SystemClock), 445).await;
+    let original = t.alice_sends(text(t.space, t.thread, "ship it?")).await;
+    let alice = &t.alice.endpoint;
+    alice.burn_local(original).await.unwrap();
+
+    let id = t
+        .bob
+        .endpoint
+        .reply(original, t.thread, "shipped".into(), None)
+        .await
+        .unwrap();
+    let reply = t.delivered(&t.bob, &t.b, id, &t.alice).await;
+    assert!(alice.inbox_entry(reply).await.unwrap().unwrap().replied_to);
+    assert_eq!(
+        alice.dispatch(reply).await.unwrap().reply,
+        Some(rtk_sdk::ReplyState::TargetBurned)
+    );
+    assert!(!alice.replied_to(original).await.unwrap());
+    // Erasure also accounts for the separate answered marker.
+    eventually(alice, || async {
+        alice.erasure(original).await.unwrap() == rtk_sdk::Erasure::Erased
+    })
+    .await;
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_view_once_message_held_by_two_devices_of_a_principal_fails_closed() {
     let pki = Pki::new(Arc::new(SystemClock));
     let broker = pki.sqlite_broker();
