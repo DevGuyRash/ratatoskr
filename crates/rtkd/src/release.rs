@@ -141,8 +141,24 @@ pub enum Step {
         #[arg(long)]
         copy: PathBuf,
     },
+    /// Check an initial public package and write a new file only on success.
+    VerifyFirst {
+        /// Independently trusted channel with signed genesis and operator evidence.
+        #[arg(long)]
+        channel: PathBuf,
+        /// The release.rce beside the downloaded package.
+        #[arg(long)]
+        record: PathBuf,
+        #[arg(long)]
+        artifact: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Write the channel file an installation pins.
     Channel {
+        /// Public genesis list and curated members as JSON (§25 A2).
+        #[arg(long)]
+        genesis: Option<PathBuf>,
         /// The set `signers` printed.
         #[arg(long)]
         signers: PathBuf,
@@ -329,7 +345,14 @@ pub fn run(step: Step) -> Result<()> {
             let passphrase = rtk_crypto::Passphrase::new(line.trim().to_owned());
             desk::restore_log_key(&state_dir, &copy, &passphrase)
         }
+        Step::VerifyFirst {
+            channel,
+            record,
+            artifact,
+            output,
+        } => print(&desk::verify_first(&channel, &record, &artifact, &output)?),
         Step::Channel {
+            genesis,
             signers,
             origin,
             log_key,
@@ -362,17 +385,20 @@ pub fn run(step: Step) -> Result<()> {
                 version: version.saturating_sub(1),
                 digest: [0; 32],
             });
-            if let Some(path) = trust_output {
-                let trust = rtk_codec::to_vec(&trust).map_err(|_| malformed("release trust"))?;
-                std::fs::write(path, trust)?;
-            }
-            let channel = desk::channel(&ReleaseConfiguration {
+            let configuration = ReleaseConfiguration {
                 trust,
+                genesis: genesis.as_deref().map(read).transpose()?,
                 installer_artifact,
                 endpoint,
                 ca: files(&ca)?,
                 addresses,
-            })?;
+            };
+            let channel = desk::channel(&configuration)?;
+            if let Some(path) = trust_output {
+                let trust = rtk_codec::to_vec(&configuration.trust)
+                    .map_err(|_| malformed("release trust"))?;
+                std::fs::write(path, trust)?;
+            }
             std::fs::write(output, channel)?;
             Ok(())
         }

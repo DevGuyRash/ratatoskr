@@ -67,6 +67,7 @@ impl Channel {
         });
         let configuration = ReleaseConfiguration {
             trust: trust(),
+            genesis: None,
             installer_artifact: None,
             endpoint: format!("https://{address}/channel"),
             ca: vec![ca.cert_der().as_ref().to_vec()],
