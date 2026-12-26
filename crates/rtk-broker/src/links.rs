@@ -36,7 +36,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock, Weak};
 
 /// The capabilities ordinary links travel under (§4.1): one per level, so a session that did
-/// not negotiate a level cannot create or manage links of it.
+/// not negotiate a level can only end serving of links of it.
 const CAPABILITIES: [&str; 3] = ["link.l0", "link.l1", "link.l2"];
 const OPS: [&str; 11] = [
     endpoint::CREATE,

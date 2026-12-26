@@ -119,6 +119,12 @@ impl Endpoint {
         self.run(move |ctx| require_usable(ctx.tx, &ids)).await
     }
 
+    /// Check the registry name selected by a local operation (§23.4), including
+    /// operations carried in a session frame for a different capability.
+    pub async fn require_mechanism(&self, name: &'static str) -> Result<()> {
+        self.run(move |ctx| require_named(ctx.tx, name)).await
+    }
+
     /// The capabilities this endpoint offers a broker now: the ones it supports, less the
     /// withdrawn. With a mandatory one withdrawn it offers nothing: no session is established.
     pub(crate) async fn offered_capabilities(&self) -> Result<BTreeSet<CapabilityId>> {

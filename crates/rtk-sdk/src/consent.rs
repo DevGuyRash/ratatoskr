@@ -46,6 +46,7 @@ pub(crate) fn check_notify(
     record: &SpaceRecord,
     platform: String,
 ) -> Result<()> {
+    crate::withdrawal::require_named(ctx.tx, "bridge.notify.fixed")?;
     if !record.policy.policy.notify_allowed {
         return Err(SdkError::NotifyRefused(NotifyRefused::Space));
     }
@@ -86,6 +87,7 @@ impl crate::Endpoint {
     pub async fn publish_contact_consent(&self, space: SpaceId) -> Result<crate::OutboxId> {
         self.run_changed(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
+            crate::withdrawal::require_named(ctx.tx, "consent.manifest")?;
             let (mut manifest, policy) = crate::ops::consent_config(ctx.tx)?;
             if let Some(manifest) = &mut manifest {
                 manifest.rules.retain(|rule| {
@@ -128,6 +130,7 @@ impl crate::Endpoint {
             if principal != ctx.principal()? {
                 return Err(SdkError::Outcome(rtk_types::Outcome::NotVisible));
             }
+            crate::withdrawal::require_named(ctx.tx, "consent.manifest")?;
             let Some(manifest) = ctx
                 .tx
                 .get::<ConsentManifest>(kind::SINGLETON, b"consent-manifest")?
@@ -282,6 +285,7 @@ pub(crate) fn evaluate(
     action: ConsentAction,
     world: &rtk_policy::ConsentWorld,
 ) -> Result<ConsentResult> {
+    crate::withdrawal::require_named(ctx.tx, "consent.manifest")?;
     let identity = ctx.identity()?;
     let (manifest, policy) = crate::ops::consent_config(ctx.tx)?;
     Ok(rtk_policy::evaluate_private_consent(

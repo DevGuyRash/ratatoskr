@@ -669,6 +669,18 @@ pub(crate) fn check_mechanisms(
     if !record.group.required.is_empty() && carries_content(payload)? {
         crate::withdrawal::require_usable(tx, &record.group.required)?;
     }
+    if let Payload::Secret(secret) = payload
+        && let Some(authority) = &secret.authority
+        && (authority.statement.creator != ctx.principal()?
+            || authority.statement.space != record.space)
+    {
+        crate::withdrawal::require_named(tx, "secret.s1")?;
+    }
+    if matches!(payload, Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
+        if name == crate::consent::PUBLISHED_CONTROL)
+    {
+        crate::withdrawal::require_named(tx, "consent.manifest")?;
+    }
     if matches!(payload, Payload::State(_)) {
         crate::withdrawal::require_named(tx, "register")?;
     }

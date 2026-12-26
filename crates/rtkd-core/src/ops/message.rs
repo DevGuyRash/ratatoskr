@@ -1104,6 +1104,12 @@ async fn inbox_page(
     endpoint: &EndpointRuntime,
     input: &rtk_api::dto::InboxRequest,
 ) -> Result<rtk_api::dto::InboxPage> {
+    // Recheck on each long-poll pass and watch page.
+    endpoint
+        .endpoint()
+        .require_mechanism("cli.json.inbox")
+        .await
+        .map_err(domain)?;
     let offset = super::thread::offset(&input.page)?;
     let entries = endpoint.endpoint().inbox().await.map_err(domain)?;
     let mut messages = Vec::new();

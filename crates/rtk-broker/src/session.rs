@@ -3258,6 +3258,10 @@ where
             let selected = rtk_types::capabilities::lookup(&cap)
                 .is_some_and(|def| def.kind() == rtk_types::CapabilityKind::MandatorySecurity)
                 || session.selection.contains(&frame.cap);
+            // A client no longer offers a withdrawn level. The authenticated
+            // owner can still ask to end serving, including after reconnect.
+            #[cfg(feature = "gateway-links")]
+            let selected = selected || rtk_links::endpoint::ends_serving(&cap, &op);
             let service = router.route(&frame.cap, &op);
             match service {
                 Some(service) if selected => {

@@ -2008,7 +2008,7 @@ async fn preflight_other(
             )
         }
         PreflightAction::Webhook(webhook) => {
-            super::webhook::check_registration(webhook, &rights, endpoint)?;
+            super::webhook::check_registration(webhook, &rights, endpoint).await?;
             registration = Some(RegistrationPrediction {
                 level: None,
                 kind: Some(RegistrationKind::Webhook(webhook.kind.clone())),

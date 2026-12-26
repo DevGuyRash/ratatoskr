@@ -489,6 +489,7 @@ async fn dispatch_scoped(
         context
     };
     use OperationId::*;
+    withdrawal::local(&context, &request).await?;
     if matches!(operation, ProposalGet | Confirm)
         && let Some(answer) = secret::ceremony(operation, &request, context.clone()).await?
     {

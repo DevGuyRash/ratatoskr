@@ -230,6 +230,16 @@ pub(crate) fn joined(
     else {
         return Ok(None);
     };
+    // The message remains unread. A withdrawn optional join gives it
+    // no extra wake authority, even when it arrived before withdrawal.
+    if crate::receive::verdict(crate::withdrawal::require_named(
+        tx,
+        rtk_types::capabilities::WAKE_JOIN,
+    ))?
+    .is_err()
+    {
+        return Ok(None);
+    }
     let waits = at_arrival == taken(tx, message.space)?
         && tx.get::<Option<WakeTier>>(UNREAD, &key)? == Some(None)
         && !load(tx)?.is_some_and(|run| run.shown.contains(&message));

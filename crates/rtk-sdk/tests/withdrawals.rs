@@ -657,3 +657,65 @@ async fn optional_locator_withdrawal_allows_admission_without_passing_on_the_old
     a.close().await;
     b.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_mechanisms_are_checked_without_a_group_requirement() {
+    let pki = common::system_pki();
+    let member = Member::enroll(&pki, 9908, PrincipalKind::Human).await;
+    let endpoint = &member.endpoint;
+    let space = endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let withdraw = async |name: &str| {
+        let id: CapabilityId = name.parse().unwrap();
+        endpoint
+            .withdraw_capability(
+                Signed::sign(
+                    CapabilityWithdrawal {
+                        capability: id.clone(),
+                        withdrawn_at: pki.now(),
+                        reason: "retired locally".into(),
+                    },
+                    &pki.release,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        Outcome::CapabilityWithdrawn { id }
+    };
+    let refused = withdraw("bridge.notify.fixed").await;
+    assert_eq!(
+        endpoint
+            .check_notify_registration(space, "slack".into())
+            .await
+            .unwrap_err()
+            .outcome(),
+        refused
+    );
+
+    for (level, name) in [
+        (rtk_types::LinkLevel::L0, "link.l0"),
+        (rtk_types::LinkLevel::L1, "link.l1"),
+        (rtk_types::LinkLevel::L2, "link.l2"),
+        (rtk_types::LinkLevel::L3, "link.l3"),
+    ] {
+        let refused = withdraw(name).await;
+        let preview = endpoint
+            .preflight_link_inputs(
+                space,
+                Vec::new(),
+                rtk_policy::LinkRequest {
+                    level,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(preview, Err(error) if error.outcome() == refused));
+    }
+    let refused = withdraw("consent.manifest").await;
+    assert!(
+        matches!(endpoint.publish_contact_consent(space).await, Err(error) if error.outcome() == refused)
+    );
+}

@@ -631,6 +631,7 @@ async fn run<G: rtk_bridges::transport::Gate + 'static>(
         tracing::warn!(outcome = %error.outcome(), "unfinished webhook files not deleted");
     }
     let mut listener = ingest::Listener::default();
+    let mut pings_retired = false;
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -638,6 +639,15 @@ async fn run<G: rtk_bridges::transport::Gate + 'static>(
             biased;
             () = stop.cancelled() => break,
             _ = ticker.tick() => {}
+        }
+        // A withdrawal may have arrived in a sealed space, or before restart.
+        if !pings_retired {
+            match crate::ops::withdrawal::reconcile_pings(&context).await {
+                Ok(done) => pings_retired = done,
+                Err(error) => {
+                    tracing::debug!(outcome = %error.outcome(), "ping retirement pending")
+                }
+            }
         }
         listener.keep(&context, &gate, &custody).await;
         if let Err(error) = custody.tell_rejections(false).await {
