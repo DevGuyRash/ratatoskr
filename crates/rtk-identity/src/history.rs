@@ -486,14 +486,7 @@ impl<'a> History<'a> {
             let mut history = start.clone();
             let mut waiting = Waiting::default();
             for (index, entry) in read.iter().enumerate() {
-                let changed = history.tries(index, entry, &mut waiting, contested);
-                while !waiting.ready.is_empty() {
-                    let mut last = None;
-                    while let Some(next) = waiting.next(last) {
-                        history.tries(next, &read[next], &mut waiting, contested);
-                        last = Some(next);
-                    }
-                }
+                let changed = history.try_and_drain(index, read, &mut waiting, contested);
                 if history.met(index, changed, contested)? {
                     continue 'again;
                 }
@@ -543,6 +536,26 @@ impl<'a> History<'a> {
         Ok(counted.any(|(position, signer)| {
             *position > since && contested.voids(signer, *position, &self.set)
         }))
+    }
+
+    /// Finish each journal position before a later entry can replace a key
+    /// that has just become usable. Both the prefix and early notices do this.
+    fn try_and_drain(
+        &mut self,
+        index: usize,
+        journal: &[JournaledIdentity],
+        waiting: &mut Waiting,
+        contested: &ContestedDevices,
+    ) -> bool {
+        let changed = self.tries(index, &journal[index], waiting, contested);
+        while !waiting.ready.is_empty() {
+            let mut last = None;
+            while let Some(next) = waiting.next(last) {
+                self.tries(next, &journal[next], waiting, contested);
+                last = Some(next);
+            }
+        }
+        changed
     }
 
     /// Try the journal's `entry`, which has that index, behind all this. Whether it counts now. If not
@@ -619,7 +632,8 @@ impl<'a> History<'a> {
             let mut waiting = Waiting::default();
             history.take_told(&mut left, contested);
             for (index, entry) in (from..).zip(ahead) {
-                let took = !waits(entry) && history.tries(index, entry, &mut waiting, contested);
+                let took =
+                    !waits(entry) && history.try_and_drain(index, journal, &mut waiting, contested);
                 if history.met(index, took, contested)? {
                     continue 'again;
                 }
