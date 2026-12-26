@@ -1683,24 +1683,17 @@ fn partner_guest(host: &Machine, guest: &Machine, other: &Server) {
     assert_eq!(redeem(&other.machine)["outcome"], "not-found");
 }
 
-/// Two operators peer their servers and list each other's organization (§18.1), with nothing but
-/// the commands and the files they send each other. Then a person of one writes to a person of the
-/// other by their name there.
-#[test]
-fn people_of_two_servers_talk_once_their_operators_peered() {
-    let mut here = Server::set_up(rtk_testkit::free_port());
-    let there = Machine::new();
-    let mut there = Server::set_up_for(there, rtk_testkit::free_port(), "example.net");
-    let _watching = [watched(&mut here), watched(&mut there)];
+/// Each operator pins the other and installs the signed list before restarting.
+fn peer_operators(here: &Server, there: &Server) -> [Service; 2] {
     let running = [here.run(), there.run()];
-    for server in [&here, &there] {
+    for server in [here, there] {
         let dir = server.directory.to_str().unwrap();
         let place = format!("127.0.0.1:{}", rtk_testkit::free_port());
         let open = ["server", "peer", "open", "--dir", dir];
         let at = ["--listen", &place, "--address", &place];
         step(&server.machine, &[&open[..], &at].concat());
     }
-    for (server, partner) in [(&here, &there), (&there, &here)] {
+    for (server, partner) in [(here, there), (there, here)] {
         let dir = server.directory.to_str().unwrap();
         let sent = |file: &str| {
             let name = format!("their-{file}");
@@ -1718,10 +1711,12 @@ fn people_of_two_servers_talk_once_their_operators_peered() {
     for service in running {
         service.stop();
     }
-    let list = |server: &Server| server.machine.disk.path().join("partners.rce");
-    for server in [&here, &there] {
+    for server in [here, there] {
         let theirs = server.machine.disk.path().join("their-connection.toml");
-        let (state, out) = (server.machine.state.to_str().unwrap(), list(server));
+        let (state, out) = (
+            server.machine.state.to_str().unwrap(),
+            server.machine.disk.path().join("partners.rce"),
+        );
         let sign = ["org-root", "partners", "--state-dir", state, "--out"];
         let files = [out.to_str().unwrap(), theirs.to_str().unwrap()];
         let signed = step(&server.machine, &[&sign[..], &files].concat());
@@ -1740,18 +1735,33 @@ fn people_of_two_servers_talk_once_their_operators_peered() {
         let install = ["install", "--partner-orgs", files[0]];
         server.machine.done(&install);
     }
-    let running = [here.run(), there.run()];
+    [here.run(), there.run()]
+}
 
-    let person = |server: &Server| {
-        let (machine, daemon, principal, _) = server.enroll_person();
-        daemon.stop();
-        let list = machine.receive(&list(server), "partners.rce");
-        machine.done(&["install", "--partner-orgs", &list]);
-        let (daemon, _) = machine.up();
-        (machine, daemon, principal)
-    };
-    let (petra, petra_daemon, petra_id) = person(&here);
-    let (nils, nils_daemon, nils_id) = person(&there);
+fn partner_member(server: &Server) -> (Machine, Service, String) {
+    let (machine, daemon, principal, _) = server.enroll_person();
+    daemon.stop();
+    let list = machine.receive(
+        &server.machine.disk.path().join("partners.rce"),
+        "partners.rce",
+    );
+    machine.done(&["install", "--partner-orgs", &list]);
+    let (daemon, _) = machine.up();
+    (machine, daemon, principal)
+}
+
+/// Two operators peer their servers and list each other's organization (§18.1), with nothing but
+/// the commands and the files they send each other. Then a person of one writes to a person of the
+/// other by their name there.
+#[test]
+fn people_of_two_servers_talk_once_their_operators_peered() {
+    let mut here = Server::set_up(rtk_testkit::free_port());
+    let there = Machine::new();
+    let mut there = Server::set_up_for(there, rtk_testkit::free_port(), "example.net");
+    let _watching = [watched(&mut here), watched(&mut there)];
+    let running = peer_operators(&here, &there);
+    let (petra, petra_daemon, petra_id) = partner_member(&here);
+    let (nils, nils_daemon, nils_id) = partner_member(&there);
     let status = petra.done(&["daemon", "status"]);
     let there_org = status["partners"][0]["org"].as_str().unwrap().to_owned();
     let here_org = nils.done(&["daemon", "status"])["partners"][0]["org"]
