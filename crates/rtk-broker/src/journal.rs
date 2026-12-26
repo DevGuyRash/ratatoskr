@@ -259,6 +259,18 @@ impl WitnessedHeads {
         {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
+        self.check_positions(old, now)
+    }
+
+    /// The caller verified the owner's signed succession. Each set of inclusion proofs
+    /// must still verify under its own origin, with the same signing key and witnesses.
+    pub(crate) fn check_after_succession(&self, old: &Self, now: Timestamp) -> BrokerResult<()> {
+        if old.log_key != self.log_key || old.policy != self.policy {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        self.check_positions(Some(old), now)
+    }
+    fn check_positions(&self, old: Option<&Self>, now: Timestamp) -> BrokerResult<()> {
         for (current, previous) in [
             (&self.authority, old.map(|old| &old.authority)),
             (&self.evidence, old.map(|old| &old.evidence)),
@@ -285,7 +297,7 @@ impl WitnessedHeads {
                     prior,
                     &next.journal_head,
                     &self.policy,
-                    &self.origin,
+                    old.map_or(&self.origin, |prior| &prior.origin),
                     &self.log_key,
                     now,
                 )?;

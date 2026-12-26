@@ -405,6 +405,8 @@ pub enum PeerMessage {
     Ping,
     /// The retained checkpoint is durable. This does not acknowledge any entries.
     JournalStored([u8; 32]),
+    /// Authenticated owner fetching its own sealed journal on a recovery-only connection.
+    FetchJournals(Signed<PeerHello>),
     /// Ask for one committed successor, never beyond the advertised head.
     JournalNext {
         evidence: bool,
@@ -412,6 +414,7 @@ pub enum PeerMessage {
     },
     /// Part of one signed, sealed entry. A new first part discards a partial retry.
     JournalPart {
+        checkpoint: bool,
         first: bool,
         last: bool,
         #[serde(with = "serde_bytes")]
@@ -1704,13 +1707,22 @@ where
     .await;
     let mut wire = Wire::In(Box::new(ws));
     let hello = within(cancel, deadline, "peer hello deadline", wire.recv()).await?;
-    let Some(PeerMessage::Hello(hello)) = hello else {
-        return Err(BrokerError::refused(Outcome::SignatureInvalid));
+    let (hello, fetch) = match hello {
+        Some(PeerMessage::Hello(hello)) => (hello, false),
+        Some(PeerMessage::FetchJournals(hello)) => (hello, true),
+        _ => return Err(BrokerError::refused(Outcome::SignatureInvalid)),
     };
     let peer = hello.statement.from;
     check_hello(&shared, &federation, &hello, exporter)?;
     wire.send(&PeerMessage::Hello(sign_hello(&shared, peer, exporter)?))
         .await?;
+    if fetch {
+        let file = crate::mirror::path(&shared.mirror_directory, peer);
+        return tokio::select! {
+            result=serve_copy(&federation,peer,file,wire)=>result,
+            ()=cancel.cancelled()=>Ok(()),
+        };
+    }
     run_link(shared, peer, wire).await;
     Ok(())
 }
@@ -1760,22 +1772,35 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    verify_hello(
+        federation,
+        hello,
+        exporter,
+        shared.broker_id(),
+        shared.now(),
+        shared.limits.replay_window_ms,
+    )
+}
+fn verify_hello(
+    federation: &Federation,
+    hello: &Signed<PeerHello>,
+    exporter: [u8; 32],
+    local: BrokerId,
+    now: rtk_types::Timestamp,
+    window: u64,
+) -> BrokerResult<()> {
     let refused = || BrokerError::refused(Outcome::SignatureInvalid);
     let peer = federation
         .peers
         .get(&hello.statement.from)
         .ok_or_else(refused)?;
     let statement = hello.verify(&peer.key).map_err(|_| refused())?;
-    let now = shared.now();
     let skew = if statement.at > now {
         statement.at.saturating_since(now)
     } else {
         now.saturating_since(statement.at)
     };
-    if statement.to != shared.broker_id()
-        || statement.exporter != exporter
-        || skew.as_millis() > shared.limits.replay_window_ms
-    {
+    if statement.to != local || statement.exporter != exporter || skew.as_millis() > window {
         return Err(refused());
     }
     federation.require_trust(hello.statement.from)
@@ -2050,7 +2075,10 @@ where
         }
     });
     let (mirror_tx, mirror_rx) = mpsc::channel(2);
-    let mut parts = crate::mirror::Parts::default();
+    let mut parts = [
+        crate::mirror::Parts::default(),
+        crate::mirror::Parts::default(),
+    ];
     let (out, mut mirrored) = mpsc::channel(1);
     let broker = shared.clone();
     let links = federation.clone();
@@ -2096,9 +2124,9 @@ where
                     if sender.send(positions).is_err() { break; }
                     continue;
                 }
-                if let PeerMessage::JournalPart{first,last,bytes}=message {
-                    match parts.add(first,last,bytes) {
-                        Ok(Some(bytes))=>{let _=mirror_tx.try_send(PeerMessage::JournalPart{first:true,last:true,bytes});}
+                if let PeerMessage::JournalPart{checkpoint,first,last,bytes}=message {
+                    match parts[usize::from(checkpoint)].add(first,last,bytes,checkpoint) {
+                        Ok(Some(bytes))=>{let _=mirror_tx.try_send(PeerMessage::JournalPart{checkpoint,first:true,last:true,bytes});}
                         Ok(None)=>{},
                         Err(_)=>break,
                     }
@@ -2224,7 +2252,7 @@ where
         return false;
     }
     match message {
-        PeerMessage::AuthorityResume { .. } => return false,
+        PeerMessage::FetchJournals(_) | PeerMessage::AuthorityResume { .. } => return false,
         PeerMessage::AuthorityPosition { positions } => {
             return authority
                 .send(ForeignEvent::Position(positions))
@@ -3065,6 +3093,20 @@ where
             message=incoming.recv()=>Some(message.ok_or(BrokerError::Failed("mirror link ended"))?),
         };
         federation.require_trust(peer)?;
+        let mut history = Vec::new();
+        let message = if let Some(PeerMessage::JournalPart {
+            checkpoint: true,
+            bytes,
+            ..
+        }) = message
+        {
+            let (heads, steps): (crate::WitnessedHeads, Vec<Signed<mirror::Succession>>) =
+                crate::wire::decode(&bytes)?;
+            history = steps;
+            Some(PeerMessage::JournalHeads(Box::new(heads)))
+        } else {
+            message
+        };
         match message {
             None => {
                 let Some(source) = shared.publisher.clone() else {
@@ -3082,15 +3124,31 @@ where
                         }
                     };
                 let bytes = crate::wire::encode(&heads)?;
-                if bytes.len() + 64 > MAX_MESSAGE {
-                    tracing::warn!(?peer, "journal checkpoint exceeds federation frame");
-                    continue;
-                }
+
                 offered = mirror::streams(&heads)
                     .map(|(kind, h)| ((kind, h.scope), h.position))
                     .collect();
                 waiting = Some(rtk_crypto::sha256(&bytes));
-                if out
+                let state = shared
+                    .mirror_directory
+                    .parent()
+                    .ok_or(BrokerError::Failed("broker directory"))?
+                    .to_owned();
+                let steps = tokio::task::spawn_blocking(move || mirror::steps(&state))
+                    .await
+                    .map_err(|_| BrokerError::Failed("journal history"))??;
+                if !steps.is_empty() || bytes.len() > mirror::PART {
+                    let bundle = crate::wire::encode(&(&heads, steps))?;
+                    if bundle.len() > mirror::MAX_HEADS {
+                        tracing::warn!(?peer, "journal checkpoint exceeds mirror allocation");
+                        continue;
+                    }
+                    for part in mirror::fragments(&bundle, true) {
+                        if out.send(part).await.is_err() {
+                            return Ok(());
+                        }
+                    }
+                } else if out
                     .send(PeerMessage::JournalHeads(Box::new(heads)))
                     .await
                     .is_err()
@@ -3115,7 +3173,7 @@ where
                 let now = shared.now();
                 let digest = rtk_crypto::sha256(&crate::wire::encode(&heads)?);
                 let (state, result) = tokio::task::spawn_blocking(move || {
-                    let result = replica.begin(&heads, now);
+                    let result = replica.begin(&heads, &history, now);
                     (replica, result)
                 })
                 .await
@@ -3159,7 +3217,7 @@ where
                     tokio::task::spawn_blocking(move || mirror::seal(&keys, evidence, &entry))
                         .await
                         .map_err(|_| BrokerError::Failed("mirror sealing worker"))??;
-                for part in mirror::fragments(&sealed) {
+                for part in mirror::fragments(&sealed, false) {
                     if out.send(part).await.is_err() {
                         return Ok(());
                     }
@@ -3198,4 +3256,137 @@ where
             }
         }
     }
+}
+
+/// An offline owner uses the same pinned transport but never joins the running routes.
+pub(crate) struct Fetch(Wire);
+
+impl Fetch {
+    pub(crate) async fn connect(
+        config: &crate::BrokerConfig,
+        name: &str,
+        keys: &crate::BrokerKeys,
+    ) -> BrokerResult<(Self, crate::WitnessedHeads)> {
+        use rtk_env::Clock;
+        let mut settings = crate::launch::federation(config)?.ok_or_else(BrokerError::not_found)?;
+        settings.peers.retain(|peer| peer.name == name);
+        let [pin] = settings.peers.as_slice() else {
+            return Err(BrokerError::Config(
+                "name one pinned federation partner".into(),
+            ));
+        };
+        let peer = pin.id();
+        let url = pin.url();
+        let clock = Arc::new(rtk_env::SystemClock);
+        let links = Federation::new(
+            keys.broker_id(),
+            settings,
+            clock.clone(),
+            Arc::new(Sessions::new(1)),
+            Arc::new(Router::default()),
+        )?;
+        if links.require_trust(peer).is_err() {
+            for (_, org, source, network) in &links.logs {
+                let (mut pin, old) = links.checkpoint_input(peer, *org)?;
+                let (note, proof) = source.head_after(network, old.head()).await?;
+                pin.checkpoint = note;
+                let fresh = pin.verify(Some(&old), &proof, clock.now())?;
+                links.update_checkpoint(peer, *org, &old, fresh)?;
+            }
+            links.require_trust(peer)?;
+        }
+        let destination =
+            rtk_net::Destination::parse(&url).map_err(|_| BrokerError::Failed("mirror address"))?;
+        let ws = links
+            .network
+            .connect_websocket(destination, link_limits(), rtk_net::SendProgress::default())
+            .await
+            .map_err(|_| BrokerError::Failed("mirror connection"))?;
+        let mut exporter = [0; 32];
+        ws.export_keying_material(&mut exporter, crate::server::EXPORTER_LABEL, None)
+            .map_err(|_| BrokerError::Failed("mirror TLS"))?;
+        let mut wire = Wire::Out(Box::new(ws));
+        let hello = PeerHello {
+            from: keys.broker_id(),
+            to: peer,
+            exporter,
+            at: clock.now(),
+        };
+        wire.send(&PeerMessage::FetchJournals(Signed::sign(
+            hello,
+            keys.signing(),
+        )?))
+        .await?;
+        let Some(PeerMessage::Hello(reply)) = wire.recv().await else {
+            return Err(BrokerError::refused(Outcome::SignatureInvalid));
+        };
+        verify_hello(
+            &links,
+            &reply,
+            exporter,
+            keys.broker_id(),
+            clock.now(),
+            config.limits.replay_window_ms,
+        )?;
+        let mut reader = Self(wire);
+        let bytes = reader.parts(true).await?;
+        Ok((reader, crate::wire::decode(&bytes)?))
+    }
+
+    pub(crate) async fn parts(&mut self, heads: bool) -> BrokerResult<Vec<u8>> {
+        let mut parts = crate::mirror::Parts::default();
+        while let Some(PeerMessage::JournalPart {
+            checkpoint,
+            first,
+            last,
+            bytes,
+        }) = self.0.recv().await
+        {
+            if checkpoint != heads {
+                break;
+            }
+            if let Some(entry) = parts.add(first, last, bytes, heads)? {
+                return Ok(entry);
+            }
+        }
+        Err(BrokerError::refused(Outcome::JournalUnavailable))
+    }
+}
+
+async fn serve_copy(
+    federation: &Federation,
+    peer: BrokerId,
+    file: std::path::PathBuf,
+    mut wire: Wire,
+) -> BrokerResult<()> {
+    use crate::mirror;
+    let (heads, mut reader) = tokio::task::spawn_blocking(move || mirror::reader(&file))
+        .await
+        .map_err(|_| BrokerError::Failed("open partner copy"))??;
+    let heads = Box::new(heads);
+    let streams: Vec<_> = mirror::streams(&heads).collect();
+    let send = async {
+        for part in mirror::fragments(&crate::wire::encode(&heads)?, true) {
+            wire.send(&part).await?;
+        }
+        for (kind, end) in streams {
+            for position in 1..=end.position {
+                federation.require_trust(peer)?;
+                let bytes;
+                (reader, bytes) = tokio::task::spawn_blocking(move || {
+                    let bytes = reader.read(kind, end.scope, position)?;
+                    Ok::<_, BrokerError>((reader, bytes))
+                })
+                .await
+                .map_err(|_| BrokerError::Failed("read partner copy"))??;
+                for part in mirror::fragments(&bytes, false) {
+                    wire.send(&part).await?;
+                }
+            }
+        }
+        Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(3600), send)
+        .await
+        .map_err(|_| BrokerError::Failed("partner copy deadline"))?
 }

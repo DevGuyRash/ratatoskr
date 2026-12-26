@@ -65,7 +65,10 @@ pub async fn resume(layout: &Layout) -> Result<Resumed> {
             .map_err(domain)?
     };
     if let Some(mut witnessing) = layout.witnessing()? {
-        (witnessing.origin, witnessing.retained_heads) = journals::next_log(&witnessing)?;
+        let (origin, heads) = journals::next_log(&witnessing)?;
+        rtk_broker::mirror::record_succession(&layout.broker(), &witnessing.origin, &origin)
+            .map_err(domain)?;
+        (witnessing.origin, witnessing.retained_heads) = (origin, heads);
         replace(
             &layout.broker(),
             journals::WITNESSING,
