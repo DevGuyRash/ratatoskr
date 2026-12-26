@@ -535,8 +535,11 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
         "{:?}",
         left_there.reply
     );
+    // B hears of the noted end or of the removal first: the one closes the secret, the other
+    // deletes it.
     eventually("the end of the secret in the other space", || async {
-        b_custodian.explain(taken).await.unwrap().burned
+        let held = b_custodian.explain(taken).await.unwrap();
+        held.revoked || held.burned
     })
     .await;
 
