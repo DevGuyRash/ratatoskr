@@ -25,6 +25,7 @@ use rtk_types::{Discoverability, DurationMs, Generation, Outcome, Seq, SpaceId, 
 
 on_both! {
     the_directory_lists_only_what_a_right_holder_listed => directory;
+    principal_and_space_publication_share_identity_and_org_limits => card_limits;
     operator_suppression_survives_edits_and_replay => moderation;
     principals_list_themselves_with_declared_availability => availability;
     principal_cards_are_rebuilt_from_journals_without_the_primary => card_restore;
@@ -366,6 +367,62 @@ async fn directory(env: Env) {
         BTreeSet::from(["Tea Room".into()]),
         "listings are rebuilt from the journal at start"
     );
+    broker.stop().await;
+}
+
+async fn card_limits(env: Env) {
+    let other = Org::new(false);
+    let broker = env
+        .start(Start {
+            trust: Some(vec![env.org.anchor.clone(), other.anchor.clone()]),
+            rates: RateLimits {
+                card_creation: Rate {
+                    count: 1,
+                    per_ms: 3_600_000,
+                },
+                org_multiplier: 2,
+                ..RateLimits::default()
+            },
+            ..Start::default()
+        })
+        .await;
+    let owner = env.org.identity();
+    let mut client = Client::connect(broker.addr, &env.ca, &owner).await;
+    let space = SpaceId::from_bytes(random16());
+    let mut policy = SpacePolicy::new_private(owner.principal);
+    policy.visibility = Discoverability::Listed;
+    policy.join_mode = JoinMode::RequestToJoin;
+    policy.card = Some(space_card(&owner, space, "forum", "public"));
+    let create = SpaceCreate {
+        space,
+        epoch: 0,
+        policy,
+    };
+    for _ in 0..2 {
+        open_or_refusal::<rtk_broker::wire::SpaceCreated>(&client.call(&create).await).unwrap();
+    }
+    let publish = |id: &Identity| CardPublish {
+        card: principal_card(id, 1, WakeTier::B, "reviewer"),
+    };
+    assert_eq!(
+        refused(&client.call(&publish(&owner)).await),
+        Outcome::Overloaded
+    );
+    client.close().await;
+    for (identity, allowed) in [
+        (env.org.identity(), true),
+        (env.org.identity(), false),
+        (other.identity(), true),
+    ] {
+        let mut client = Client::connect(broker.addr, &env.ca, &identity).await;
+        let reply = client.call(&publish(&identity)).await;
+        if allowed {
+            open_or_refusal::<CardAck>(&reply).unwrap();
+        } else {
+            assert_eq!(refused(&reply), Outcome::Overloaded);
+        }
+        client.close().await;
+    }
     broker.stop().await;
 }
 

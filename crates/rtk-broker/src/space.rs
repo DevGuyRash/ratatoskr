@@ -1796,6 +1796,7 @@ where
         }
         if let Some(card) = &policy.card {
             card.verify(&caller.key)?;
+            shared.charge_card(&caller, now)?;
         }
         let lease = self.writable().await?;
         let event = rtk_proto::AuthorityEvent::PolicyGeneration {
@@ -4127,18 +4128,8 @@ where
             // What a published card says follows the space's policy and its label. Only a card
             // that is new, or shown to others than before, counts as created (§13.3).
             let created = current.card.is_none() || current.visibility != policy.visibility;
-            if created
-                && !shared.limiter.allow_identity(
-                    "card-creation",
-                    &caller,
-                    shared.rates.card_creation,
-                    &shared.rates,
-                    now,
-                )
-            {
-                return Err(BrokerError::Overloaded {
-                    retry_after: DurationMs::from_millis(shared.rates.card_creation.per_ms),
-                });
+            if created {
+                shared.charge_card(&caller, now)?;
             }
             if let Some(card) = &policy.card {
                 card.verify(&caller.key)?;
