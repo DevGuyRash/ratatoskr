@@ -828,9 +828,13 @@ async fn hidden_late(f: &Fixture, a: &api::Api, needed: &[&str]) {
     let before = alice.space_info(f.space).await.unwrap().policy_generation;
     let mut hide = listed_as(f, before, "private");
     hide.required_capabilities = Some(needed.iter().map(|cap| cap.parse().unwrap()).collect());
+    interrupted_update(a, &hide).await;
+}
+
+async fn interrupted_update(a: &api::Api, hide: &SpaceUpdateRequest) {
     let failing = Held::failing();
     let unknown = Outcome::OutcomeUnknown { reason: None };
-    reported(a.call::<ops::SpaceUpdate>(&hide).await, unknown);
+    reported(a.call::<ops::SpaceUpdate>(hide).await, unknown);
     drop(failing);
 }
 /// Whether `who` reads that the broker shows the space as its members decided.
@@ -855,12 +859,27 @@ async fn a_change_that_is_finished_later_reaches_what_the_broker_shows() {
             .await,
     );
     assert!(shown_as_decided(&f, 0, Unlisted).await);
-    hidden_late(&f, &a, &["link.l2"]).await;
+    let held = alice.managed_policy(f.space).await.unwrap();
+    let mut hide = listed_as(&f, held.generation, "private");
+    hide.required_capabilities = Some(vec!["link.l2".parse().unwrap()]);
+    let mut policy = held.policy;
+    policy.webhooks_allowed = false;
+    hide.policy = Some(policy);
+    let floor = rtk_types::DurationMs::from_millis(42);
+    hide.retention = rtk_types::RetentionClass::new(floor, None);
+    interrupted_update(&a, &hide).await;
     until(async || {
         let _ = rtkd_core::identity::maintain(&f.members[0]).await;
         shown_as_decided(&f, 0, Private).await && shown_as_decided(&f, 1, Private).await
     })
     .await;
+    let client = f.members[0].sequencer().await.unwrap();
+    let current: rtk_broker::retention_policy::Current = client
+        .request(&rtk_broker::retention_policy::Read { space: f.space }, WAIT)
+        .await
+        .unwrap();
+    assert_eq!(current.retention.unwrap().floor(), floor);
+    assert!(!current.policy.webhooks);
     a.close().await;
     f.close().await;
 }
