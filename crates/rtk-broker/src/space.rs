@@ -615,12 +615,21 @@ pub(crate) fn merge_e1_state(current: Option<Vec<u8>>, restored: Vec<u8>) -> Bro
 
 enum Accepting<'a> {
     Preview,
-    Message(&'a rtk_proto::PublicHeader, Timestamp),
+    Message(&'a rtk_proto::PublicHeader),
     Membership(&'a MembershipCommit),
 }
 
 /// One entry per checked device, true when enrollment reports it inactive.
 type EnrollmentChecks = BTreeMap<(PrincipalId, DeviceId), bool>;
+
+/// Inputs from the same acquisition of the fence used for acceptance.
+struct AcceptanceFence<T> {
+    txn: T,
+    state: SpaceState,
+    prior: Option<Acceptance>,
+    enrollment: EnrollmentChecks,
+    now: Timestamp,
+}
 
 #[derive(Default)]
 struct ClaimChange {
@@ -1219,8 +1228,9 @@ where
         Ok(lease)
     }
 
-    /// The cancellation boundary is fence acquisition, before any transaction writes.
-    /// Once acquired, the actor owns the operation through publication even if its caller ends.
+    /// The cancellation boundary is acquisition of the fence used to write.
+    /// A discarded discovery transaction does not admit the operation. Once
+    /// admitted, the actor owns it through publication even if its caller ends.
     async fn begin(&mut self, lease: SequencerLease) -> BrokerResult<P::Txn> {
         let primary = self.shared.journals.primary.clone();
         let Some((closer, expires)) = self.command_session.take() else {
@@ -2176,6 +2186,58 @@ where
         Ok(())
     }
 
+    async fn require_open_at(&mut self, txn: &mut P::Txn) -> BrokerResult<()> {
+        self.closure = txn
+            .get(StateTable::Registers, crate::closure::key())
+            .await?
+            .map(|bytes| decode(&bytes))
+            .transpose()?;
+        self.require_open()
+    }
+
+    /// The actor could not hold the writer during repair. Recheck the caller
+    /// against the applied records on the new connection, keeping any stricter
+    /// restriction supplied by its home. The roster and policy are synced by
+    /// version, but the retention deadline can change without either version.
+    async fn recheck_acceptance(
+        &mut self,
+        tx: &mut P::Txn,
+        caller: &mut Caller,
+        lease: SequencerLease,
+    ) -> BrokerResult<()> {
+        let scope = Scope::Space(self.space);
+        let shared = &self.shared;
+        shared.journals.require_not_fail_closed()?;
+        if shared.leases.held(scope) != Some(lease) {
+            return Err(BrokerError::refused(Outcome::Fenced));
+        }
+        if shared
+            .journal_revoked(Some(tx), caller.principal, caller.device)
+            .await?
+        {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        caller.probationary |= shared
+            .probationary_at(Some(tx), caller.org, caller.principal)
+            .await?;
+        self.retention_policy = shared
+            .journals
+            .authority_at(Some(tx), scope, crate::retention_policy::key())
+            .await?
+            .map(|bytes| decode(&bytes))
+            .transpose()?;
+        if let Some(bytes) = tx
+            .get(
+                StateTable::Registers,
+                crate::retention_policy::deadline_key(),
+            )
+            .await?
+        {
+            self.retention_next = decode(&bytes)?;
+        }
+        Ok(())
+    }
+
     /// Discover the authority dependencies under the fence, after deduplication and
     /// before charging a budget or changing any state. Repair and enrollment calls
     /// need their own writers. If any are needed, drop this transaction and repeat
@@ -2183,23 +2245,38 @@ where
     async fn begin_acceptance(
         &mut self,
         lease: SequencerLease,
-        caller: &Caller,
+        caller: &mut Caller,
         dedup: rtk_proto::DedupKey,
         input: Accepting<'_>,
-    ) -> BrokerResult<(P::Txn, SpaceState, Option<Acceptance>, EnrollmentChecks)> {
+    ) -> BrokerResult<AcceptanceFence<P::Txn>> {
         let mut enrollment = EnrollmentChecks::new();
-        loop {
+        let mut retry = false;
+        let (txn, state, prior, now) = loop {
+            let session = self.command_session.clone();
             let mut tx = self.begin(lease).await?;
             let state = self.sync(&mut tx).await?;
             self.member(caller)?;
-            if let Some(bytes) = tx.get_dedup(dedup).await? {
-                return Ok((tx, state, Some(decode(&bytes)?), enrollment));
+            if retry {
+                self.recheck_acceptance(&mut tx, caller, lease).await?;
             }
+            let now = self.now();
+            if let Some((closer, expires)) = &session
+                && let Some(reason) = crate::session::ended(closer, *expires, now)
+            {
+                return Err(BrokerError::refused(reason));
+            }
+            let prior = tx
+                .get_dedup(dedup)
+                .await?
+                .map(|bytes| decode(&bytes))
+                .transpose()?;
             let journals = &self.shared.journals;
             // With no outstanding repair or enrollment call, the fenced
             // lookups below already have everything they need.
-            if self.shared.enrollment.is_none() && !journals.has_blocked_scope() {
-                return Ok((tx, state, None, enrollment));
+            if prior.is_some()
+                || (self.shared.enrollment.is_none() && !journals.has_blocked_scope())
+            {
+                break (tx, state, prior, now);
             }
             let mut principals = BTreeSet::new();
             let mut devices = BTreeSet::new();
@@ -2218,7 +2295,7 @@ where
                         }
                     }
                 }
-                Accepting::Message(header, now) => {
+                Accepting::Message(header) => {
                     if header.kind == Kind::Request
                         && let Audience::Principals(targets) = &header.audience
                     {
@@ -2265,22 +2342,43 @@ where
             }
             principals.extend(devices.iter().map(|&(p, _)| p));
             principals.retain(|p| journals.needs_repair(Scope::Principal(*p)));
-            devices
-                .retain(|pair| self.shared.enrollment.is_some() && !enrollment.contains_key(pair));
-            if principals.is_empty() && devices.is_empty() {
-                return Ok((tx, state, None, enrollment));
+            let need_enrollment = self.shared.enrollment.is_some()
+                && devices.iter().any(|pair| !enrollment.contains_key(pair));
+            if principals.is_empty() && !need_enrollment {
+                break (tx, state, None, now);
             }
             drop(tx);
+            self.command_session = session;
+            retry = true;
             for principal in principals {
                 journals.settle(Scope::Principal(principal)).await?;
             }
+            if self.shared.enrollment.is_none() {
+                continue;
+            }
+            // No earlier enrollment answer spans another repair wait.
+            if self
+                .shared
+                .inactive(caller.principal, caller.device)
+                .await?
+            {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+            enrollment.clear();
             for (principal, device) in devices {
                 enrollment.insert(
                     (principal, device),
                     self.shared.inactive(principal, device).await?,
                 );
             }
-        }
+        };
+        Ok(AcceptanceFence {
+            txn,
+            state,
+            prior,
+            enrollment,
+            now,
+        })
     }
 
     /// Enrollment was checked before this transaction. Re-read the monotonic
@@ -2307,7 +2405,7 @@ where
     /// Accept, deduplicate, schedule and fan out one application message (§10.1, §6.4).
     async fn send(
         &mut self,
-        caller: Caller,
+        mut caller: Caller,
         message: SendMessage,
         proven_parent: Option<ParentAncestry>,
         decision: Option<crate::metadata::Decision>,
@@ -2317,8 +2415,6 @@ where
         let shared = self.shared.clone();
         let header = message.header.statement.clone();
         let digest = message.header.digest()?;
-        let now = self.now();
-        let mut retention_next = self.retention_deadline(&header, now)?;
         let (epoch, body) = self.read_content(&caller, &message).await?;
         let key = SendKey {
             sender_device: caller.device,
@@ -2328,12 +2424,19 @@ where
         };
         let dedup = send_dedup_key(&key)?;
         let input = if decision.is_some() {
-            Accepting::Message(&header, now)
+            Accepting::Message(&header)
         } else {
             Accepting::Preview
         };
-        let (mut txn, mut state, prior, enrollment) =
-            self.begin_acceptance(lease, &caller, dedup, input).await?;
+        let AcceptanceFence {
+            mut txn,
+            mut state,
+            prior,
+            enrollment,
+            now,
+        } = self
+            .begin_acceptance(lease, &mut caller, dedup, input)
+            .await?;
         if let Some(prior) = prior {
             drop(txn);
             if prior.header_digest != digest {
@@ -2341,6 +2444,7 @@ where
             }
             return self.accepted(prior.seq, true).await.map(Some);
         }
+        let mut retention_next = self.retention_deadline(&header, now)?;
         let Some(policy_decision) = decision else {
             // Release both the actor and its writer while the caller runs
             // the guest. The commit pass repeats all checks under the fence.
@@ -2353,12 +2457,7 @@ where
         if header.effect_class == Some(EffectClass::E1) || header.budget_claim.is_some() {
             txn.require_e1().await?;
         }
-        self.closure = txn
-            .get(StateTable::Registers, crate::closure::key())
-            .await?
-            .map(|bytes| decode(&bytes))
-            .transpose()?;
-        self.require_open()?;
+        self.require_open_at(&mut txn).await?;
         crate::mls::check_epoch(epoch, state.epoch)?;
         if header.policy_generation != self.policy.generation {
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
@@ -4063,7 +4162,7 @@ where
     /// Sequence an MLS commit with its roster delta (one commit per epoch, §7, APX-A-MLS-DS).
     async fn commit(
         &mut self,
-        caller: Caller,
+        mut caller: Caller,
         commit: MembershipCommit,
         envelope: Envelope,
         vouched: Vouched,
@@ -4073,7 +4172,6 @@ where
         let shared = self.shared.clone();
         let header = commit.header.statement.clone();
         let digest = commit.header.digest()?;
-        let now = self.now();
         if header.op_class != OpClass::Membership || envelope.content_type != ContentType::Commit {
             return Err(BrokerError::refused(Outcome::HeaderMismatch));
         }
@@ -4084,8 +4182,14 @@ where
             idempotency_key: header.idempotency_key,
         };
         let dedup = send_dedup_key(&key)?;
-        let (mut txn, state, prior, enrollment) = self
-            .begin_acceptance(lease, &caller, dedup, Accepting::Membership(&commit))
+        let AcceptanceFence {
+            mut txn,
+            state,
+            prior,
+            enrollment,
+            now,
+        } = self
+            .begin_acceptance(lease, &mut caller, dedup, Accepting::Membership(&commit))
             .await?;
         if let Some(prior) = prior {
             drop(txn);
@@ -4095,7 +4199,7 @@ where
             return self.accepted(prior.seq, true).await;
         }
         if !commit.adds.is_empty() {
-            self.require_open()?;
+            self.require_open_at(&mut txn).await?;
         }
         crate::mls::check_epoch(envelope.epoch, state.epoch)?;
         // Something sequenced since, or the time, may have taken the right this commit rests on. What
