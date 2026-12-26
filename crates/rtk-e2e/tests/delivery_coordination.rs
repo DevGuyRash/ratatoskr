@@ -1095,7 +1095,8 @@ async fn cli_claims_expire_at_the_sequencers_deadline_and_cannot_be_revived() {
 
 fn scan_symbol(image: &std::path::Path) -> Vec<u8> {
     let scan = std::process::Command::new("zbarimg")
-        .args(["--quiet", "--raw"])
+        // A dense QR can also look like a linear barcode to a multi-format scanner.
+        .args(["--quiet", "--raw", "-Sdisable", "-Sqrcode.enable"])
         .arg(image)
         .output()
         .expect("QR integration test requires zbarimg (zbar-tools)");
