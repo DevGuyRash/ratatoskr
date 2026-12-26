@@ -1,0 +1,745 @@
+//! Sealed partner copies of the authority and execution-evidence journals (§19, AT-JNL-9).
+//! The partner verifies the owner's signed chain links against witnessed heads. Only the
+//! originating deployment can open the entries and recompute their plaintext hashes.
+use crate::{
+    BrokerError, BrokerKeys, BrokerResult, WitnessedHeads,
+    wire::{decode, encode},
+};
+use rtk_crypto::{AeadNonce, KeyClass, OsRng, StatementClass, VerifyingKey};
+use rtk_proto::{BrokerId, EntryHash, JournalEntry, JournalHead, Scope, Signed, Statement};
+use rtk_types::{Outcome, Timestamp};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+};
+use zeroize::Zeroizing;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Sealed {
+    evidence: bool,
+    head: JournalHead,
+    previous: EntryHash,
+    nonce: [u8; 12],
+    #[serde(with = "serde_bytes")]
+    ciphertext: Vec<u8>,
+}
+impl Statement for Sealed {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.broker.journal-mirror/1", KeyClass::Broker)
+    }
+}
+fn invalid() -> BrokerError {
+    BrokerError::refused(Outcome::JournalUnavailable)
+}
+fn storage(e: rusqlite::Error) -> BrokerError {
+    tracing::warn!(%e,"partner journal storage unavailable");
+    BrokerError::Failed("partner journal storage or quota")
+}
+pub(crate) fn seal(
+    keys: &BrokerKeys,
+    evidence: bool,
+    entry: &JournalEntry,
+) -> BrokerResult<Vec<u8>> {
+    let head = entry.head();
+    let previous = entry.prev_hash();
+    let nonce = AeadNonce::random(&mut OsRng);
+    let plain = Zeroizing::new(encode(entry)?);
+    let ciphertext = keys
+        .mirror
+        .seal(&nonce, &encode(&(evidence, head, previous))?, &plain)?;
+    encode(&Signed::sign(
+        Sealed {
+            evidence,
+            head,
+            previous,
+            nonce: nonce.0,
+            ciphertext,
+        },
+        keys.signing(),
+    )?)
+}
+
+pub(crate) fn streams(heads: &WitnessedHeads) -> impl Iterator<Item = (bool, JournalHead)> + '_ {
+    [(false, &heads.authority), (true, &heads.evidence)]
+        .into_iter()
+        .flat_map(|(kind, list)| list.iter().map(move |w| (kind, w.journal_head)))
+}
+fn follows(
+    key: &VerifyingKey,
+    evidence: bool,
+    before: JournalHead,
+    end: JournalHead,
+    bytes: &[u8],
+) -> BrokerResult<Sealed> {
+    let signed: Signed<Sealed> = decode(bytes)?;
+    let item = signed.verify(key)?;
+    let next = item.head;
+    if item.evidence != evidence
+        || next.scope != end.scope
+        || before.scope != next.scope
+        || next.position != before.position.checked_add(1).ok_or_else(invalid)?
+        || next.generation < before.generation
+        || next.generation > end.generation
+        || item.previous != before.hash
+        || next.position > end.position
+        || (next.position == end.position && next.hash != end.hash)
+    {
+        return Err(invalid());
+    }
+    Ok(signed.statement)
+}
+
+pub(crate) fn path(directory: &Path, id: BrokerId) -> PathBuf {
+    directory.join(format!(
+        "{}.rce",
+        data_encoding::HEXLOWER.encode(id.as_bytes())
+    ))
+}
+
+pub(crate) fn read_heads(file: &Path) -> BrokerResult<WitnessedHeads> {
+    decode(&std::fs::read(file).map_err(|_| invalid())?)
+}
+
+// Each pinned peer has its own SQLite allocation ceiling (1 GiB with 4096-byte pages).
+// Rollback journaling bounds temporary storage too. No existing prefix is evicted to fit.
+fn database(file: &Path) -> BrokerResult<Connection> {
+    let db = Connection::open(file.with_extension("sqlite")).map_err(storage)?;
+    db.execute_batch(
+        "PRAGMA page_size=4096; PRAGMA max_page_count=262144;
+        PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;
+        CREATE TABLE IF NOT EXISTS entries(stream BLOB NOT NULL, pos INTEGER NOT NULL,
+        sealed BLOB NOT NULL, PRIMARY KEY(stream,pos)) WITHOUT ROWID;",
+    )
+    .map_err(storage)?;
+    Ok(db)
+}
+fn lookup(db: &Connection, evidence: bool, scope: Scope, position: u64) -> BrokerResult<Vec<u8>> {
+    db.query_row(
+        "SELECT sealed FROM entries WHERE stream=? AND pos=?",
+        params![encode(&(evidence, scope))?, position],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(storage)?
+    .ok_or_else(invalid)
+}
+
+/// Verify every retained signature and link up to both advertised heads. Counts are
+/// authority then evidence. Missing records never count as a completed mirror.
+pub fn inspect(state: &Path, key: &VerifyingKey) -> BrokerResult<[u64; 2]> {
+    walk(state, key, |_| Ok(()))
+}
+
+/// Check a configured owner's retained copy or write a portable sealed stream. No
+/// SQLite file from a partner is ever opened by the recovering operator.
+pub fn export(config: &crate::BrokerConfig, name: &str, target: &Path) -> BrokerResult<[u64; 2]> {
+    use std::io::Write;
+    let key = pinned(config, name)?;
+    let mut out = rtk_crypto::private_fs::create(target)
+        .map_err(|_| BrokerError::Failed("create new mirror file"))?;
+    let counts = walk(&config.state.dir, &key, |bytes| {
+        let len = u32::try_from(bytes.len()).map_err(|_| invalid())?;
+        out.write_all(&len.to_be_bytes())
+            .and_then(|()| out.write_all(bytes))
+            .map_err(|_| invalid())
+    })?;
+    out.sync_all().map_err(|_| invalid())?;
+    Ok(counts)
+}
+
+/// The signature and chain check for the operator of the holding broker.
+pub fn status(config: &crate::BrokerConfig, name: &str) -> BrokerResult<[u64; 2]> {
+    inspect(&config.state.dir, &pinned(config, name)?)
+}
+
+fn pinned(config: &crate::BrokerConfig, name: &str) -> BrokerResult<VerifyingKey> {
+    let mut pins = config
+        .federation
+        .iter()
+        .flat_map(|f| &f.peers)
+        .filter(|p| p.name == name);
+    let (Some(pin), None) = (pins.next(), pins.next()) else {
+        return Err(BrokerError::not_found());
+    };
+    crate::launch::peer_key(&pin.key)
+}
+
+fn walk(
+    state: &Path,
+    key: &VerifyingKey,
+    mut visit: impl FnMut(&[u8]) -> BrokerResult<()>,
+) -> BrokerResult<[u64; 2]> {
+    use rtk_env::Clock;
+    let file = path(&state.join("peer-heads"), BrokerId::from_key(key));
+    let heads = read_heads(&file)?;
+    heads.check_extension(None, rtk_env::SystemClock.now())?;
+    visit(&encode(&heads)?)?;
+    let db = Connection::open_with_flags(
+        file.with_extension("sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(storage)?;
+    let mut counts = [0u64; 2];
+    for (evidence, end) in streams(&heads) {
+        let mut before = JournalHead::genesis(end.scope);
+        for pos in 1..=end.position {
+            let bytes = lookup(&db, evidence, end.scope, pos)?;
+            before = follows(key, evidence, before, end, &bytes)?.head;
+            visit(&bytes)?;
+        }
+        if before.hash != end.hash {
+            return Err(invalid());
+        }
+        let count = &mut counts[usize::from(evidence)];
+        *count = count.checked_add(end.position).ok_or_else(invalid)?;
+    }
+    Ok(counts)
+}
+
+pub(crate) struct Replica {
+    file: PathBuf,
+    key: VerifyingKey,
+    // Each scope occurs once per kind in a verified checkpoint.
+    pending: VecDeque<(bool, JournalHead, JournalHead)>,
+}
+impl Replica {
+    pub(crate) fn new(directory: &Path, key: VerifyingKey) -> Self {
+        Self {
+            file: path(directory, BrokerId::from_key(&key)),
+            key,
+            pending: VecDeque::new(),
+        }
+    }
+    // A blocking disk job can outlive the connection and even a broker restart.
+    // Serialize commits on a stable inode, never on the file replaced by persist().
+    fn writer(&self) -> BrokerResult<std::fs::File> {
+        let unavailable = |_| BrokerError::Failed("partner journal lock");
+        std::fs::create_dir_all(self.file.parent().ok_or_else(invalid)?).map_err(unavailable)?;
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.file.with_extension("lock"))
+            .map_err(unavailable)?;
+        lock.lock().map_err(unavailable)?;
+        Ok(lock)
+    }
+    fn prior(&self) -> BrokerResult<Option<WitnessedHeads>> {
+        self.file
+            .try_exists()
+            .map_err(|_| invalid())?
+            .then(|| read_heads(&self.file))
+            .transpose()
+    }
+    pub(crate) fn begin(
+        &mut self,
+        heads: &WitnessedHeads,
+        steps: &[Signed<Succession>],
+        now: Timestamp,
+    ) -> BrokerResult<()> {
+        let prior = self.prior()?;
+        if let Some(old) = &prior
+            && heads.origin != old.origin
+        {
+            let mut origin = &old.origin;
+            for signed in steps {
+                let step = signed.verify(&self.key)?;
+                if step.log_key != heads.log_key {
+                    return Err(invalid());
+                }
+                if step.from == *origin {
+                    origin = &step.to;
+                }
+            }
+            if origin != &heads.origin {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+            heads.check_after_succession(old, now)?;
+        } else {
+            heads.check_extension(prior.as_ref(), now)?;
+        }
+        let id = data_encoding::HEXLOWER.encode(BrokerId::from_key(&self.key).as_bytes());
+        rtk_env::failpoint!(&format!("mirror.verified.{id}")).map_err(|_| invalid())?;
+        let _writer = self.writer()?;
+        if self.prior()? != prior {
+            rtk_env::failpoint!(&format!("mirror.superseded.{id}")).map_err(|_| invalid())?;
+            return Err(BrokerError::Failed("concurrent partner checkpoint; retry"));
+        }
+        if prior.as_ref() != Some(heads) {
+            crate::witnessing::persist(&self.file, &encode(heads)?)?;
+        }
+        let db = database(&self.file)?;
+        let mut pending = VecDeque::new();
+        for (kind, end) in streams(heads) {
+            let stream = encode(&(kind, end.scope))?;
+            let last: Option<Vec<u8>> = db
+                .query_row(
+                    "SELECT sealed FROM entries WHERE stream=? ORDER BY pos DESC LIMIT 1",
+                    [stream],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(storage)?;
+            let before = if let Some(bytes) = last {
+                let item: Signed<Sealed> = decode(&bytes)?;
+                let item = item.verify(&self.key)?;
+                if item.evidence != kind
+                    || item.head.scope != end.scope
+                    || item.head.position > end.position
+                    || item.head.generation > end.generation
+                {
+                    return Err(invalid());
+                }
+                item.head
+            } else {
+                JournalHead::genesis(end.scope)
+            };
+            if before.position < end.position {
+                pending.push_back((kind, before, end));
+            } else if before.hash != end.hash {
+                return Err(invalid());
+            }
+        }
+        self.pending = pending;
+        Ok(())
+    }
+    pub(crate) fn want(&self) -> Option<(bool, JournalHead)> {
+        self.pending.front().map(|(kind, head, _)| (*kind, *head))
+    }
+    pub(crate) fn keep(&mut self, bytes: &[u8]) -> BrokerResult<()> {
+        let Some(&(kind, before, end)) = self.pending.front() else {
+            return Ok(());
+        };
+        let next = follows(&self.key, kind, before, end, bytes)?.head;
+        let _writer = self.writer()?;
+        let db = database(&self.file)?;
+        if db
+            .execute(
+                "INSERT INTO entries VALUES(?,?,?) ON CONFLICT(stream,pos) DO NOTHING",
+                params![encode(&(kind, next.scope))?, next.position, bytes],
+            )
+            .map_err(storage)?
+            == 0
+        {
+            let existing = lookup(&db, kind, next.scope, next.position)?;
+            if follows(&self.key, kind, before, end, &existing)?.head != next {
+                return Err(invalid());
+            }
+        }
+        self.pending.pop_front();
+        if next.position < end.position {
+            self.pending.push_back((kind, next, end));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) const PART: usize = 128 * 1024;
+pub(crate) const MAX_SEALED: usize = 32 * 1024 * 1024;
+
+pub(crate) fn fragments(
+    bytes: &[u8],
+    checkpoint: bool,
+) -> impl Iterator<Item = crate::federation::PeerMessage> + '_ {
+    bytes.chunks(PART).enumerate().map(move |(i, part)| {
+        crate::federation::PeerMessage::JournalPart {
+            checkpoint,
+            first: i == 0,
+            last: (i + 1) * PART >= bytes.len(),
+            bytes: part.to_vec(),
+        }
+    })
+}
+
+#[derive(Default)]
+pub(crate) struct Parts(Option<Vec<u8>>);
+impl Parts {
+    pub(crate) fn add(
+        &mut self,
+        first: bool,
+        last: bool,
+        bytes: Vec<u8>,
+        checkpoint: bool,
+    ) -> BrokerResult<Option<Vec<u8>>> {
+        if first {
+            self.0 = Some(Vec::new());
+        }
+        let buffer = self.0.as_mut().ok_or_else(invalid)?;
+        if bytes.is_empty()
+            || bytes.len() > PART
+            || (!last && bytes.len() != PART)
+            || buffer.len() + bytes.len() > if checkpoint { MAX_HEADS } else { MAX_SEALED }
+        {
+            return Err(invalid());
+        }
+        buffer.extend(bytes);
+        Ok(if last { self.0.take() } else { None })
+    }
+}
+
+pub(crate) struct Reader(Connection);
+impl Reader {
+    pub(crate) fn read(&self, kind: bool, scope: Scope, position: u64) -> BrokerResult<Vec<u8>> {
+        lookup(&self.0, kind, scope, position)
+    }
+}
+pub(crate) fn reader(file: &Path) -> BrokerResult<(WitnessedHeads, Reader)> {
+    let heads = read_heads(file)?;
+    let db = Connection::open_with_flags(
+        file.with_extension("sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(storage)?;
+    Ok((heads, Reader(db)))
+}
+
+fn opened(
+    keys: &BrokerKeys,
+    kind: bool,
+    before: JournalHead,
+    end: JournalHead,
+    bytes: &[u8],
+) -> BrokerResult<JournalEntry> {
+    let item = follows(&keys.verifying_key(), kind, before, end, bytes)?;
+    let plain = keys.mirror.open(
+        &AeadNonce(item.nonce),
+        &encode(&(kind, item.head, item.previous))?,
+        &item.ciphertext,
+    )?;
+    // JournalEntry's decoder recomputes the hash including the body and dedup key.
+    let entry: JournalEntry = decode(&plain)?;
+    if entry.head() != item.head || entry.prev_hash() != item.previous {
+        return Err(invalid());
+    }
+    Ok(entry)
+}
+
+/// Where a stopped copy obtains its sealed journals.
+#[derive(Clone, Copy)]
+pub enum Source<'a> {
+    /// DNS name of a pinned live federation peer.
+    Partner(&'a str),
+    /// File returned out of band, including when live peer trust has expired.
+    File(&'a Path),
+}
+
+enum Transfer {
+    Link(Box<crate::federation::Fetch>),
+    File(std::fs::File),
+}
+fn record(input: &mut std::fs::File, bound: usize) -> BrokerResult<Vec<u8>> {
+    use std::io::Read;
+    let mut length = [0; 4];
+    input.read_exact(&mut length).map_err(|_| invalid())?;
+    let n = u32::from_be_bytes(length) as usize;
+    if n == 0 || n > bound {
+        return Err(invalid());
+    }
+    let mut data = vec![0; n];
+    input.read_exact(&mut data).map_err(|_| invalid())?;
+    Ok(data)
+}
+
+/// Recover the two journals into the configured stores without starting the broker or
+/// claiming its state. The normal restore path still decides whether it can serve (§19).
+/// A partial or incorrect peer response never modifies either destination.
+pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> BrokerResult<[u64; 2]> {
+    use crate::config::{JournalTarget, JournalTargets};
+    use rtk_env::{Clock, SystemClock};
+    use std::{sync::Arc, time::Duration};
+    let _held = crate::launch::hold(&config.state.dir).await?;
+    config.check_primary_layout().await?;
+    if matches!(
+        crate::place::standing(&config.state.dir).map_err(|_| invalid())?,
+        crate::place::Standing::Moved(_) | crate::place::Standing::Here
+    ) {
+        return Err(BrokerError::Config(
+            "recover only into a stopped backup copy".into(),
+        ));
+    }
+    let file = config.journal.witnessing.as_ref().ok_or_else(|| {
+        BrokerError::Config(
+            "restore requires independently retained journal heads and witness policy".into(),
+        )
+    })?;
+    let pins = crate::launch::witnessing(&config.state_path(file))?;
+    let expected = read_heads(&pins.retained_heads)?;
+    let seed =
+        crate::keys::read_seed(&config.state.dir.join("broker.seed")).map_err(|_| invalid())?;
+    let keys = BrokerKeys::from_seed(&seed, crate::KT_KEY_NAME)?;
+    if pins.policy != expected.policy
+        || pins.origin != expected.origin
+        || keys.transparency_key() != expected.log_key
+        || streams(&expected).next().is_none()
+    {
+        return Err(invalid());
+    }
+    expected.check_extension(None, SystemClock.now())?;
+    let (mut peer, heads) = match source {
+        Source::Partner(name) => {
+            let (link, heads) = tokio::time::timeout(
+                Duration::from_secs(60),
+                crate::federation::Fetch::connect(config, name, &keys),
+            )
+            .await
+            .map_err(|_| invalid())??;
+            (Transfer::Link(Box::new(link)), heads)
+        }
+        Source::File(path) => {
+            let mut input = std::fs::File::open(path).map_err(|_| invalid())?;
+            let heads = decode(&record(&mut input, MAX_HEADS)?)?;
+            (Transfer::File(input), heads)
+        }
+    };
+    let positions: std::collections::BTreeMap<_, _> = streams(&heads)
+        .map(|(kind, h)| ((kind, h.scope), h.position))
+        .collect();
+    for (kind, end) in streams(&expected) {
+        let claimed = positions.get(&(kind, end.scope)).copied().unwrap_or(0);
+        if claimed < end.position {
+            return Err(BrokerError::MirrorGap {
+                kind: if kind { "evidence" } else { "authority" },
+                scope: end.scope,
+                position: claimed + 1,
+                end: end.position,
+            });
+        }
+    }
+    heads.check_extension(Some(&expected), SystemClock.now())?;
+    // Do not silently stop at an earlier checkpoint, or let a partner select the recovery point.
+    if !streams(&heads).eq(streams(&expected)) {
+        return Err(BrokerError::Config("the partner and the independent journal heads differ; obtain the latest witnessed heads".into()));
+    }
+    let dir = tempfile::tempdir_in(&config.state.dir).map_err(|_| invalid())?;
+    let staging = database(&dir.path().join("download"))?;
+    let mut counts = [0u64; 2];
+    for (kind, end) in streams(&expected) {
+        let mut before = JournalHead::genesis(end.scope);
+        let stream = encode(&(kind, end.scope))?;
+        for position in 1..=end.position {
+            let gap = || BrokerError::MirrorGap {
+                kind: if kind { "evidence" } else { "authority" },
+                scope: end.scope,
+                position,
+                end: end.position,
+            };
+            let bytes = match &mut peer {
+                Transfer::Link(link) => {
+                    tokio::time::timeout(Duration::from_secs(60), link.parts(false))
+                        .await
+                        .map_err(|_| gap())?
+                }
+                Transfer::File(input) => record(input, MAX_SEALED),
+            }
+            .map_err(|_| gap())?;
+            before = opened(&keys, kind, before, end, &bytes)
+                .map_err(|_| gap())?
+                .head();
+            staging
+                .execute(
+                    "INSERT INTO entries VALUES(?,?,?)",
+                    params![stream, position, bytes],
+                )
+                .map_err(storage)?;
+            counts[usize::from(kind)] += 1;
+        }
+        if before.hash != end.hash {
+            return Err(invalid());
+        }
+    }
+    if let Transfer::File(input) = &mut peer {
+        use std::io::Read;
+        if input.read(&mut [0]).map_err(|_| invalid())? != 0 {
+            return Err(invalid());
+        }
+    }
+    drop(peer);
+    if crate::place::standing(&config.state.dir).map_err(|_| invalid())?
+        == crate::place::Standing::Unclaimed
+    {
+        crate::place::declare_copy(&config.state.dir).map_err(|_| invalid())?;
+    }
+    let source = Reader(staging);
+    match config.journal.targets()? {
+        JournalTargets::ObjectStore(store) => {
+            let journals =
+                crate::object_store::journals(config, store, true, Arc::new(SystemClock)).await?;
+            restore(&keys, &expected, source, journals).await?;
+        }
+        JournalTargets::Separate {
+            authority: JournalTarget::Sqlite { path: a },
+            evidence: JournalTarget::Sqlite { path: e },
+        } => {
+            let journals = crate::launch::sqlite_journals(config, a, e).await?;
+            restore(&keys, &expected, source, journals).await?;
+        }
+        #[cfg(feature = "postgres")]
+        JournalTargets::Separate {
+            authority: a @ JournalTarget::Postgres { .. },
+            evidence: e @ JournalTarget::Postgres { .. },
+        } => {
+            let crate::config::StoreConfig::Postgres { conninfo, ca } = &config.store else {
+                return Err(invalid());
+            };
+            let pool = crate::pg::pool(conninfo, &config.state_path(ca), 16)?;
+            let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pool).await?;
+            let (a, e) = crate::launch::pg_journals(config, [a, e], &primary).await?;
+            restore(&keys, &expected, source, [a, e]).await?;
+        }
+        _ => return Err(BrokerError::refused(Outcome::CapabilityAbsent)),
+    }
+    Ok(counts)
+}
+
+async fn restore<J: rtk_store::JournalStore>(
+    keys: &BrokerKeys,
+    heads: &WitnessedHeads,
+    source: Reader,
+    journals: [J; 2],
+) -> BrokerResult<()> {
+    let holder = keys.broker_id();
+    for (kind, end) in streams(heads) {
+        let db = &journals[usize::from(kind)];
+        let mut current = db.head(end.scope).await?;
+        if current.position > end.position || current.generation > end.generation {
+            return Err(invalid());
+        }
+        if current.position > 0 {
+            let sealed: Signed<Sealed> =
+                decode(&source.read(kind, end.scope, current.position)?)?;
+            if sealed.verify(&keys.verifying_key())?.head.hash != current.hash {
+                return Err(invalid());
+            }
+        }
+        while current.position < end.position {
+            let next = current.position + 1;
+            let entry = opened(
+                keys,
+                kind,
+                current,
+                end,
+                &source.read(kind, end.scope, next)?,
+            )?;
+            let lease = rtk_store::SequencerLease::new(entry.generation(), holder);
+            if current.generation != lease.generation || current.position == 0 {
+                db.advance_generation(end.scope, lease.generation, holder)
+                    .await?;
+            }
+            let result = db
+                .append_cas(
+                    end.scope,
+                    next,
+                    lease,
+                    current.hash,
+                    entry.dedup_key(),
+                    entry.body().to_vec(),
+                )
+                .await?;
+            current = match result {
+                rtk_store::AppendOutcome::Committed(head) => head,
+                rtk_store::AppendOutcome::Deduplicated(prior) => prior.head(),
+            };
+            if current != entry.head() {
+                return Err(invalid());
+            }
+        }
+        if current.generation < end.generation || end.position == 0 {
+            db.advance_generation(end.scope, end.generation, holder)
+                .await?;
+        }
+        if db.head(end.scope).await? != end {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+/// One authenticated log change after a verified restore (§19). Journal chains do not reset.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Succession {
+    pub from: String,
+    pub to: String,
+    pub log_key: rtk_kt::TransparencyPublicKey,
+}
+impl Statement for Succession {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.broker.journal-succession/1", KeyClass::Broker)
+    }
+}
+const STEPS: &str = "journal-successions.rce";
+pub(crate) const MAX_HEADS: usize = 256 * 1024 * 1024;
+pub(crate) fn steps(state: &Path) -> BrokerResult<Vec<Signed<Succession>>> {
+    let path = state.join(STEPS);
+    if !path.try_exists().map_err(|_| invalid())? {
+        return Ok(Vec::new());
+    }
+    decode(&crate::launch::read(&path)?)
+}
+/// Called under the stopped server's restore lock only after the ordinary restore
+/// checks succeed. Persist before switching origins, so a retry after a crash is safe.
+pub fn record_succession(state: &Path, from: &str, to: &str) -> BrokerResult<()> {
+    let seed = crate::keys::read_seed(&state.join("broker.seed")).map_err(|_| invalid())?;
+    let keys = BrokerKeys::from_seed(&seed, crate::KT_KEY_NAME)?;
+    let mut history = steps(state)?;
+    let step = Signed::sign(
+        Succession {
+            from: from.to_owned(),
+            to: to.to_owned(),
+            log_key: keys.transparency_key(),
+        },
+        keys.signing(),
+    )?;
+    if history.last() == Some(&step) {
+        return Ok(());
+    }
+    if history
+        .last()
+        .is_some_and(|prior| prior.statement.to != from)
+    {
+        return Err(invalid());
+    }
+    history.push(step);
+    crate::witnessing::persist(&state.join(STEPS), &encode(&history)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::federation::PeerMessage;
+
+    #[test]
+    fn many_scope_checkpoint_crosses_the_link_in_bounded_parts() {
+        let heads: Vec<_> = (0u128..200_000)
+            .map(|n| {
+                JournalHead::genesis(Scope::Space(rtk_types::SpaceId::from_bytes(
+                    n.to_le_bytes(),
+                )))
+            })
+            .collect();
+        let bytes = encode(&heads).unwrap();
+        assert!(bytes.len() > 8 << 20);
+        let mut receiver = Parts::default();
+        let mut complete = None;
+        for frame in fragments(&bytes, true) {
+            let encoded = frame.encode().unwrap();
+            assert!(encoded.len() < PART + 64);
+            let PeerMessage::JournalPart {
+                checkpoint: true,
+                first,
+                last,
+                bytes,
+            } = PeerMessage::decode(&encoded).unwrap()
+            else {
+                panic!("checkpoint fragment")
+            };
+            assert!(complete.is_none());
+            complete = receiver.add(first, last, bytes, true).unwrap();
+        }
+        assert_eq!(
+            decode::<Vec<JournalHead>>(&complete.unwrap()).unwrap(),
+            heads
+        );
+    }
+}

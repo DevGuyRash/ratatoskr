@@ -2025,9 +2025,17 @@ impl Endpoint {
     /// [`admit`](Self::admit) and [`bind_native_admission`](Self::bind_native_admission) in one step,
     /// kept by the invitation: whoever stops right after it finds the admission again.
     pub async fn admit_native(&self, offer: crate::JoinOffer) -> Result<crate::PendingAdmission> {
+        self.admit_native_for(offer, None).await
+    }
+    /// Like [`Self::admit_native`], binding an Add made for a bridge to that registration.
+    pub async fn admit_native_for(
+        &self,
+        offer: crate::JoinOffer,
+        bridge: Option<rtk_types::RegistrationId>,
+    ) -> Result<crate::PendingAdmission> {
         self.run_changed(move |ctx| {
             let invitation = space::invitation_digest(&offer.invitation)?;
-            let pending = space::admit(ctx, offer)?;
+            let pending = space::admit_device(ctx, offer, false, bridge)?;
             bind_admission(ctx, pending)?;
             ctx.tx.put(NATIVE_ADMISSION, &invitation, &pending)?;
             Ok(pending)

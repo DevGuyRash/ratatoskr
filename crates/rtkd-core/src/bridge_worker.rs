@@ -74,6 +74,9 @@ pub async fn pass(context: &Arc<DispatchContext>, stop: &CancellationToken) -> R
         if stop.is_cancelled() {
             break;
         }
+        if let Err(error) = client.confirm_bridge_messages(space).await {
+            tracing::debug!(outcome = %error.outcome(), "bridge attribution awaits current journals");
+        }
         let views = match enabled::visible(&runtime, Some(space)).await {
             Ok(views) => views,
             Err(error) => {

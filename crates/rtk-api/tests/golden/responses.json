@@ -10295,7 +10295,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.recovery/1"
+    "schema": "cli.json.space.recovery/2"
   },
   "space.remove": {
     "operation": "space.remove",

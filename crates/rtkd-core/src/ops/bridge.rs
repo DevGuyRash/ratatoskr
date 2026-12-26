@@ -799,11 +799,13 @@ pub(crate) mod enabled {
         });
         let mut any = false;
         for departure in ended {
-            any = true;
-            let commit = endpoint
-                .queue_native_removal(space, departure.device)
-                .await?;
-            endpoint.commit_native_change(client, commit).await?;
+            if let Some(commit) = endpoint
+                .queue_bridge_removal(space, departure.device)
+                .await?
+            {
+                any = true;
+                endpoint.commit_native_change(client, commit).await?;
+            }
         }
         Ok(any)
     }
@@ -824,7 +826,7 @@ pub(crate) mod enabled {
                 "The bridge is still a member and can read the space, because it is attached there a second time, or because the space has not yet taken note that this attachment ended. `rtk bridge list` shows which.".to_owned()
             }
             Ok(Out::Waits) => {
-                format!("The bridge carries nothing any more, but it is still a member and can read the space. It should leave once its service is online, or the device of a space administrator who was there when it came in. If it does not, any administrator takes it out with `rtk space remove {space} {bridge}`.")
+                format!("The bridge carries nothing any more, but it is still a member and can read the space. It should leave once its service is online or a space administrator processes the departure. If it does not, any administrator takes it out with `rtk space remove {space} {bridge}`.")
             }
             Ok(Out::Stays) => {
                 format!("The bridge carries nothing any more. It was a member before this attachment, so it stays a member and can read the space. If it should go, any administrator takes it out with `rtk space remove {space} {bridge}`.")
@@ -848,7 +850,7 @@ pub(crate) mod enabled {
         /// It was in the space before this attachment, and none that ended is known to have let it in.
         Stays,
         /// This device does not know that the attachment let it in: it was a member before, or came
-        /// in before this device did. It was given the time to leave by itself.
+        /// in without a recorded binding. It was given time to leave by itself.
         Unknown,
     }
     async fn taken_out(

@@ -556,7 +556,7 @@ impl Publisher {
         })
         .await?;
         if changed && let Some(federation) = &shared.federation {
-            federation.mirror_heads(&retained);
+            federation.mirror_heads();
         }
         let kt = shared.kt.clone();
         let keys = shared.keys.clone();
