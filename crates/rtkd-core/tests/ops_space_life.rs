@@ -46,7 +46,7 @@ impl Life {
         let next = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         RequestId::from_bytes([next; 16])
     }
-    fn message(&self, text: &str, burn: Option<BurnChoice>) -> MessageSendRequest {
+    fn message(&self, text: &str, burn: Option<MessageBurnChoice>) -> MessageSendRequest {
         MessageSendRequest {
             automatic: None,
             role_mentions: Vec::new(),
@@ -272,8 +272,8 @@ impl Life {
     }
 }
 
-fn burn(trigger: BurnTrigger, hide_until_floor: bool) -> Option<BurnChoice> {
-    Some(BurnChoice {
+fn burn(trigger: BurnTrigger, hide_until_floor: bool) -> Option<MessageBurnChoice> {
+    Some(MessageBurnChoice {
         request: None,
         triggers: vec![trigger],
         hide_until_floor,
@@ -519,7 +519,10 @@ async fn thread_default_replaces_space_default_and_messages_can_tighten_it() {
                 space: life.space(),
                 title: "updates".into(),
                 retention: None,
-                default_burn: burn(trigger, false),
+                default_burn: Some(BurnChoice {
+                    triggers: vec![trigger],
+                    hide_until_floor: false,
+                }),
             })
             .await,
     )
@@ -837,6 +840,15 @@ async fn a_message_names_the_request_whose_end_burns_it() {
     let mut send = life.message("instructions", burn(BurnTrigger::OnOperationalClose, false));
     let mut unknown = send.clone();
     unknown.burn.as_mut().unwrap().request = Some(RequestId::from_bytes([197; 16]));
+    assert_outcome(
+        &life.api[0]
+            .call::<ops::Preflight>(&PreflightRequest {
+                action: PreflightAction::Send(unknown.clone()),
+                cached_only: true,
+            })
+            .await,
+        Outcome::DependencyMissing,
+    );
     assert_outcome(
         &life.api[0].call::<ops::MessageSend>(&unknown).await,
         Outcome::DependencyMissing,

@@ -8107,27 +8107,6 @@
             }
           ]
         },
-        "BurnChoice": {
-          "additionalProperties": false,
-          "description": "When a message burns (PRD §8.3, §8.4), on top of what the space's default already requires.",
-          "properties": {
-            "hide_until_floor": {
-              "default": false,
-              "description": "Accept a trigger that may fire before the space's retention floor: the message is then\nhidden from every view at once and deleted at the floor. Without this such a send is\nrefused.",
-              "type": "boolean"
-            },
-            "triggers": {
-              "items": {
-                "$ref": "#/$defs/BurnTrigger"
-              },
-              "type": "array"
-            }
-          },
-          "required": [
-            "triggers"
-          ],
-          "type": "object"
-        },
         "BurnTrigger": {
           "oneOf": [
             {
@@ -8354,6 +8333,38 @@
             }
           ]
         },
+        "MessageBurnChoice": {
+          "additionalProperties": false,
+          "description": "When a message burns (PRD §8.3, §8.4), on top of what the space's default already requires.",
+          "properties": {
+            "hide_until_floor": {
+              "default": false,
+              "description": "Accept a trigger that may fire before the space's retention floor: the message is then\nhidden from every view at once and deleted at the floor. Without this such a send is\nrefused.",
+              "type": "boolean"
+            },
+            "request": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RequestId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Same-space request for a message's operational or dispute close trigger."
+            },
+            "triggers": {
+              "items": {
+                "$ref": "#/$defs/BurnTrigger"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "triggers"
+          ],
+          "type": "object"
+        },
         "MessageRef": {
           "properties": {
             "header_digest": {
@@ -8395,7 +8406,7 @@
             "burn": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/BurnChoice"
+                  "$ref": "#/$defs/MessageBurnChoice"
                 },
                 {
                   "type": "null"
@@ -8645,7 +8656,7 @@
         "burn": {
           "anyOf": [
             {
-              "$ref": "#/$defs/BurnChoice"
+              "$ref": "#/$defs/MessageBurnChoice"
             },
             {
               "type": "null"
@@ -15364,27 +15375,6 @@
             "relay-sealed"
           ]
         },
-        "BurnChoice": {
-          "additionalProperties": false,
-          "description": "When a message burns (PRD §8.3, §8.4), on top of what the space's default already requires.",
-          "properties": {
-            "hide_until_floor": {
-              "default": false,
-              "description": "Accept a trigger that may fire before the space's retention floor: the message is then\nhidden from every view at once and deleted at the floor. Without this such a send is\nrefused.",
-              "type": "boolean"
-            },
-            "triggers": {
-              "items": {
-                "$ref": "#/$defs/BurnTrigger"
-              },
-              "type": "array"
-            }
-          },
-          "required": [
-            "triggers"
-          ],
-          "type": "object"
-        },
         "BurnTrigger": {
           "oneOf": [
             {
@@ -16142,6 +16132,38 @@
             }
           ]
         },
+        "MessageBurnChoice": {
+          "additionalProperties": false,
+          "description": "When a message burns (PRD §8.3, §8.4), on top of what the space's default already requires.",
+          "properties": {
+            "hide_until_floor": {
+              "default": false,
+              "description": "Accept a trigger that may fire before the space's retention floor: the message is then\nhidden from every view at once and deleted at the floor. Without this such a send is\nrefused.",
+              "type": "boolean"
+            },
+            "request": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RequestId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Same-space request for a message's operational or dispute close trigger."
+            },
+            "triggers": {
+              "items": {
+                "$ref": "#/$defs/BurnTrigger"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "triggers"
+          ],
+          "type": "object"
+        },
         "MessageRef": {
           "properties": {
             "header_digest": {
@@ -16183,7 +16205,7 @@
             "burn": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/BurnChoice"
+                  "$ref": "#/$defs/MessageBurnChoice"
                 },
                 {
                   "type": "null"
@@ -18166,7 +18188,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.preflight/15:request",
+      "$id": "urn:ratatoskr:cli.json.preflight/16:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Full arguments of a proposed action; the daemon evaluates them without executing it.",

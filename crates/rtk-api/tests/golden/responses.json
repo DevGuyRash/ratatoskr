@@ -9158,7 +9158,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.preflight/15"
+    "schema": "cli.json.preflight/16"
   },
   "progress.send": {
     "operation": "progress.send",

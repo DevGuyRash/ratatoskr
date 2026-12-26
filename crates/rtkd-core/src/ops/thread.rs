@@ -8,13 +8,6 @@ pub(super) async fn dispatch(
     let endpoint = context.endpoint()?;
     match (operation, request) {
         (OperationId::ThreadCreate, Request::ThreadCreate(input)) => {
-            if input
-                .default_burn
-                .as_ref()
-                .is_some_and(|burn| burn.request.is_some())
-            {
-                return Err(Error::malformed("thread default cannot name a request"));
-            }
             let thread = endpoint
                 .endpoint()
                 .create_thread_with_policy(
