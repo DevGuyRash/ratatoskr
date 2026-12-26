@@ -290,7 +290,11 @@ async fn explain(
                     view.principal, view.platform
                 ),
                 deliveries: posts.iter().map(|(_, at, _)| delivered(*at)).collect(),
-                notices: posts.iter().filter(|(_, _, placeholder)| *placeholder).map(|(_, at, _)| delivered(*at)).collect(),
+                notices: posts
+                    .iter()
+                    .filter(|(_, _, placeholder)| *placeholder)
+                    .map(|(_, at, _)| delivered(*at))
+                    .collect(),
                 redemptions: 0,
                 fetches: 0,
                 coarse_ip_classes: vec![],
@@ -382,7 +386,8 @@ async fn explain(
         rtk_api::dto::ExplainTarget::Notify(id) => {
             let (view, revoked) = super::notify::diagnostic(context, *id).await?;
             let mut result = metadata_result(input.target.clone());
-            let delivery = super::notify::delivery(context, &view).await;
+            let (delivery, times) = super::notify::delivery(context, &view).await;
+            let notices: Vec<_> = times.into_iter().map(delivered).collect();
             result.detail =
                 Some(serde_json::json!({"notify": view, "revoked": revoked, "delivery": delivery}));
             result
@@ -393,8 +398,8 @@ async fn explain(
                 kind: Some(rtk_api::dto::RegistrationKind::Notify),
                 mode: Some(rtk_api::dto::RegistrationMode::Notify(view.cadence)),
                 declaration: "recipient-owned fixed schema activity notices".into(),
-                deliveries: vec![],
-                notices: vec![],
+                deliveries: notices.clone(),
+                notices,
                 redemptions: 0,
                 fetches: 0,
                 coarse_ip_classes: vec![],
@@ -484,6 +489,7 @@ async fn explain(
         }
         rtk_api::dto::ExplainTarget::Webhook(id) => {
             let super::webhook::Observed {
+                mut deliveries,
                 message,
                 view,
                 origin,
@@ -492,9 +498,33 @@ async fn explain(
                 ..
             } = super::webhook::get(context, *id).await?;
             let kind = view.kind;
+            let mut stance = view.stance;
+            if let rtk_api::dto::WebhookStance::E2 { outcome_lookup_url, .. } = &mut stance {
+                *outcome_lookup_url = rtk_net::Destination::parse(outcome_lookup_url)
+                    .map_err(domain)?.origin().as_str().to_owned();
+            }
+            if let Some(receipt) = &view.last_ping_delivery {
+                deliveries.push(delivered(
+                    receipt.decode().map_err(domain)?.statement.observed_at(),
+                ));
+            }
+            if kind == rtk_api::dto::WebhookKind::Ingest && view.callback_url.is_some() {
+                deliveries.extend(
+                    endpoint
+                        .ingest_acceptances(*id, view.space)
+                        .await
+                        .map_err(domain)?
+                        .into_iter()
+                        .map(|at| rtk_api::dto::TraceStep {
+                            stage: rtk_api::dto::TraceStage::Accepted,
+                            at,
+                            outcome: None,
+                        }),
+                );
+            }
             let mut result = metadata_result(input.target.clone());
             result.detail = Some(
-                serde_json::json!({"registration": id, "kind": kind, "declared_at": message, "origin": origin, "expiry": expires, "revoked": revoked}),
+                serde_json::json!({"registration": id, "kind": kind, "declared_at": message, "origin": origin, "expiry": expires, "revoked": revoked, "undelivered": view.undelivered.iter().rev().take(128).map(|job| serde_json::json!({"state": job.state, "at": job.at})).collect::<Vec<_>>()}),
             );
             result
                 .unknown
@@ -502,10 +532,14 @@ async fn explain(
             result.registration = Some(rtk_api::dto::RegistrationTrace {
                 level: None,
                 kind: Some(rtk_api::dto::RegistrationKind::Webhook(kind.clone())),
-                mode: None,
+                mode: Some(rtk_api::dto::RegistrationMode::Webhook(stance)),
                 declaration: origin,
-                deliveries: vec![],
-                notices: vec![],
+                notices: if kind == rtk_api::dto::WebhookKind::Ping {
+                    deliveries.clone()
+                } else {
+                    Vec::new()
+                },
+                deliveries,
                 redemptions: 0,
                 fetches: 0,
                 coarse_ip_classes: vec![],
@@ -704,29 +738,48 @@ async fn read_execution_evidence(
             .collect(),
     })
 }
-fn delivered(at: rtk_types::Timestamp) -> rtk_api::dto::TraceStep {
-    rtk_api::dto::TraceStep { stage: rtk_api::dto::TraceStage::Delivered, at, outcome: None }
+pub(super) fn delivered(at: rtk_types::Timestamp) -> rtk_api::dto::TraceStep {
+    rtk_api::dto::TraceStep {
+        stage: rtk_api::dto::TraceStage::Delivered,
+        at,
+        outcome: None,
+    }
 }
 
 /// Only the attached principal can attest to a post. Keep the newest 128 reports.
 #[cfg(feature = "notify")]
-async fn mirror_history(endpoint: &rtk_sdk::Endpoint, view: &rtk_api::dto::BridgeView) -> Result<Vec<(rtk_types::MessageRef, rtk_types::Timestamp, bool)>> {
+async fn mirror_history(
+    endpoint: &rtk_sdk::Endpoint,
+    view: &rtk_api::dto::BridgeView,
+) -> Result<Vec<(rtk_types::MessageRef, rtk_types::Timestamp, bool)>> {
     let mut posts = std::collections::VecDeque::new();
     let mut after = rtk_types::Seq(0);
     loop {
-        let page = rtk_bridges::dialogue::read(endpoint, view.space, after, 128).await.map_err(domain)?;
+        let page = rtk_bridges::dialogue::read(endpoint, view.space, after, 128)
+            .await
+            .map_err(domain)?;
         let full = page.len() == 128;
         for (record, dialogue) in page {
             after = record.message.seq;
             if record.sender == view.principal
-                && let Some(rtk_bridges::dialogue::Dialogue::Mirrored { registration, message, placeholder }) = dialogue
-                && registration == view.registration && message.space == view.space && message.seq < after
+                && let Some(rtk_bridges::dialogue::Dialogue::Mirrored {
+                    registration,
+                    message,
+                    placeholder,
+                }) = dialogue
+                && registration == view.registration
+                && message.space == view.space
+                && message.seq < after
             {
-                if posts.len() == 128 { posts.pop_front(); }
+                if posts.len() == 128 {
+                    posts.pop_front();
+                }
                 posts.push_back((message, record.delivered_at, placeholder));
             }
         }
-        if !full { return Ok(posts.into()); }
+        if !full {
+            return Ok(posts.into());
+        }
     }
 }
 
@@ -1181,7 +1234,11 @@ async fn explain_endpoint(
                 if trace.roles.is_none() {
                     missing.push("role version at sequencing".into());
                 }
-                if trace.roles.as_ref().is_none_or(|roles| roles.iter().any(|role| role.binding_seq.is_none())) {
+                if trace
+                    .roles
+                    .as_ref()
+                    .is_none_or(|roles| roles.iter().any(|role| role.binding_seq.is_none()))
+                {
                     missing.push("role binding authority entry".into());
                 }
                 if cached {

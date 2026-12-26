@@ -52,6 +52,12 @@ pub(super) async fn fill(
     match webhooks::load(&context.state_dir, id)? {
         Some(Hook::Egress(hook)) => {
             let now = runtime.endpoint().now();
+            entry.deliveries = hook
+                .delivered
+                .iter()
+                .copied()
+                .map(super::super::diagnostics::delivered)
+                .collect();
             let view = &mut entry.view;
             view.generation = hook
                 .keys
@@ -576,6 +582,7 @@ async fn register_egress(
                 cursor: rtk_types::Seq(0),
                 spent: 0,
                 jobs: Vec::new(),
+                delivered: Vec::new(),
                 authored: Vec::new(),
                 told: Default::default(),
             },

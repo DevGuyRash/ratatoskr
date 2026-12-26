@@ -13,6 +13,7 @@ use std::time::Duration;
 pub(super) struct Observed {
     pub message: Option<MessageRef>,
     pub view: WebhookView,
+    pub deliveries: Vec<rtk_api::dto::TraceStep>,
     pub origin: String,
     pub expires: Timestamp,
     pub revoked: bool,
@@ -202,6 +203,7 @@ async fn declarations(
                 origin: destination.origin().as_str().to_owned(),
                 expires: config.expires,
                 revoked: false,
+                deliveries: Vec::new(),
                 own_transport: false,
             },
         );
@@ -336,6 +338,7 @@ fn transport(space: SpaceId, status: MemberHookStatus) -> Result<Observed> {
         origin,
         expires: status.expires,
         revoked: false,
+        deliveries: Vec::new(),
         own_transport: true,
     })
 }

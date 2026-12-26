@@ -94,6 +94,9 @@ pub(crate) struct Egress {
     /// Messages of the approval's reach already used.
     pub spent: u64,
     pub jobs: Vec<Job>,
+    /// When a delivery was confirmed, including by reconciliation (§21.1).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delivered: Vec<Timestamp>,
     /// Every request authored for a delivery and when, until its words are known to be gone. One
     /// that was queued while the broker was away is sequenced after its delivery let go of it.
     pub authored: Vec<(RequestId, Timestamp)>,
@@ -464,6 +467,12 @@ fn path(sink: &rtk_net::Destination) -> &str {
 }
 
 impl Egress {
+    fn delivered(&mut self, at: Timestamp) {
+        self.delivered.push(at);
+        self.delivered
+            .drain(..self.delivered.len().saturating_sub(REPORTED));
+    }
+
     /// The key deliveries are signed with. A sink that verifies several signatures gets one of
     /// each generation. A custodian signs with one secret at a time, so a rotated `compat-hmac`
     /// secret takes over once the origin has proven itself again, which its owner does after the
@@ -876,7 +885,7 @@ pub(crate) async fn retire(
     let mut unknown = Vec::new();
     for mut job in std::mem::take(&mut hook.jobs) {
         if job.state != JobState::Unknown || job.kept {
-            let ended = let_go(context, runtime, &hook, job, Outcome::NotFound).await?;
+            let ended = let_go(context, runtime, &mut hook, job, Outcome::NotFound).await?;
             let Some(left) = ended.filter(|job| job.state == JobState::Unknown) else {
                 continue;
             };
@@ -943,7 +952,7 @@ async fn drop_request(endpoint: &Endpoint, carrier: SpaceId, request: RequestId)
 async fn let_go(
     context: &DispatchContext,
     runtime: &EndpointRuntime,
-    hook: &Egress,
+    hook: &mut Egress,
     mut job: Job,
     reason: Outcome,
 ) -> Result<Option<Job>> {
@@ -957,7 +966,10 @@ async fn let_go(
     job.kept = false;
     job.at = endpoint.now();
     match settle(&runner, carrier, &mut job).await? {
-        EffectStanding::Done => return Ok(None),
+        EffectStanding::Done => {
+            hook.delivered(endpoint.now());
+            return Ok(None);
+        }
         EffectStanding::Started | EffectStanding::AwaitsReconciler => {
             job.state = JobState::Unknown;
             job.reason = Some(Outcome::OutcomeUnknown { reason: None });
@@ -991,6 +1003,7 @@ async fn tidy(
                         changed |= job.request != held;
                     }
                     EffectStanding::Done => {
+                        hook.delivered(endpoint.now());
                         changed = true;
                         continue;
                     }
@@ -1398,6 +1411,7 @@ impl Round<'_> {
             | (_, EffectStanding::Done) => {
                 tracing::debug!(registration = %id, "webhook-delivered");
                 forget(self.context, self.endpoint(), self.carrier, hook, &job).await?;
+                hook.delivered(self.endpoint().now());
                 hook.jobs.remove(index);
                 store(state, hook)
             }
