@@ -239,11 +239,6 @@ async fn a_device_that_was_objected_to_stays_out_of_the_note_to_self() {
         .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
         .await
         .unwrap();
-    let key_of = |member: &Member| {
-        rtk_crypto::KeyStore::signing_key(&*member.keystore, rtk_sdk::DEVICE_KEY)
-            .unwrap()
-            .unwrap()
-    };
     let take = async |notice| {
         for member in [&alice, &phone] {
             let notices = vec![Clone::clone(&notice)];

@@ -68,7 +68,7 @@ const MAX_LOG_PAGES: usize = 64;
 /// device's spaces together: the bound one round has for this device's own principal's journal.
 /// Each page holds at most the broker's page of entries (128), and each request has its own
 /// timeout, so a round's member reads stay within this many requests whatever the membership.
-const MEMBER_READ_PAGES: usize = MAX_LOG_PAGES;
+pub(crate) const MEMBER_READ_PAGES: usize = MAX_LOG_PAGES;
 /// The principal after which the next round's member reads start.
 const MEMBER_NEXT: &[u8] = b"member-identity-next";
 /// Per principal: whether a home route existed, then (partner, space) to try next.
@@ -81,6 +81,7 @@ struct MemberRead {
     successor: Route,
     had_home: bool,
     direct: bool,
+    spaces: crate::departure::Affected,
 }
 
 /// The controller set each principal's journal put in force here.
@@ -1464,6 +1465,7 @@ fn member_reads(ctx: &mut Ctx<'_>) -> Result<VecDeque<MemberRead>> {
             successor,
             had_home,
             direct,
+            spaces: routes.into_iter().map(|(_, space)| space).collect(),
         });
     }
     Ok(reads)
@@ -2162,7 +2164,7 @@ impl Endpoint {
     /// together, one page of each in turn, in principal order from where the last round stopped,
     /// so every principal is reached in turn however many there are; the rest is read in later
     /// rounds. A journal that cannot be read now (the principal left the space) is tried again
-    /// in a later round.
+    /// in a later round. Returns `overloaded` if another pass holds this endpoint's reader.
     pub async fn sync_member_identities(&self, client: &BrokerClient) -> Result<()> {
         let _reader = self
             .inner
@@ -2170,17 +2172,17 @@ impl Endpoint {
             .try_lock()
             .map_err(|_| Outcome::Overloaded)?;
         self.upgrade_journal_memberships(client).await?;
-        self.read_members(client, false, || {}).await
+        self.read_members(client, None).await
     }
 
     pub(crate) async fn maintain_journals(
         &self,
         client: &BrokerClient,
-        news: impl Fn(),
+        news: &tokio::sync::mpsc::Sender<crate::departure::Affected>,
     ) -> Result<()> {
         let _reader = self.inner.member_reader.lock().await;
         let (read, upgraded) = tokio::join!(
-            self.read_members(client, true, news),
+            self.read_members(client, Some(news)),
             self.upgrade_journal_memberships(client)
         );
         read.and(upgraded)
@@ -2189,15 +2191,14 @@ impl Endpoint {
     async fn read_members(
         &self,
         client: &BrokerClient,
-        overlap: bool,
-        news: impl Fn(),
+        news: Option<&tokio::sync::mpsc::Sender<crate::departure::Affected>>,
     ) -> Result<()> {
         if let Err(error) = self.read_peer_directory(client).await {
             tracing::info!(target: "rtk_sdk", outcome = %rtk_types::HasOutcome::outcome(&error), "the broker's peer directory was not read");
         }
         let mut turns = self.run(member_reads).await?;
         let mut reading = FuturesUnordered::new();
-        let width = if overlap { 7 } else { 1 };
+        let width = if news.is_some() { 7 } else { 1 };
         let cutoff = tokio::time::Instant::now() + SUBMIT_TIMEOUT;
         let mut issued = 0;
         loop {
@@ -2208,7 +2209,7 @@ impl Endpoint {
             {
                 let index = if reading.len() < width {
                     0
-                } else if overlap && reading.len() == width {
+                } else if news.is_some() && reading.len() == width {
                     let Some(i) = turns.iter().position(|read| read.direct) else {
                         break;
                     };
@@ -2232,7 +2233,9 @@ impl Endpoint {
             };
             match result {
                 Ok(true) => {
-                    news();
+                    if let Some(news) = news {
+                        let _ = news.send(read.spaces.clone()).await;
+                    }
                     turns.push_back(read);
                 }
                 Ok(false) => {}

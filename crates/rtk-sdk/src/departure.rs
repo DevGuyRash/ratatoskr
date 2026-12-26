@@ -25,7 +25,11 @@ use rtk_proto::{DeviceCertificate, Signed};
 use rtk_types::{DeviceId, DurationMs, HasOutcome, PrincipalId, SpaceId, Timestamp};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::mpsc;
+
+/// A journal advance concerns all spaces shared with that principal. A
+/// settled native order concerns just its own space.
+pub(crate) type Affected = std::sync::Arc<[SpaceId]>;
 
 /// When this device first knew that a device has to leave a space, by `space ‖ device`.
 const KNOWN: &str = "departure-known";
@@ -424,7 +428,7 @@ impl Endpoint {
     /// Check every space once, then follow accepted removals for up to one round.
     /// Neither a queued commit nor a timeout means the member has left.
     pub async fn remove_departed(&self, client: &BrokerClient) -> Result<()> {
-        let (_, changes) = watch::channel(());
+        let (_, changes) = mpsc::channel(1);
         self.drive_departures(client, changes).await
     }
 
@@ -434,10 +438,13 @@ impl Endpoint {
         let Ok(_pass) = self.inner.member_maintenance.try_lock() else {
             return Ok(());
         };
-        let (news, changes) = watch::channel(());
+        // Every writer can finish even while the initial sweep is underway.
+        let (news, changes) = mpsc::channel(
+            crate::identity_journal::MEMBER_READ_PAGES + crate::space_management::NATIVE_RETRIES,
+        );
         let writers = async move {
             let (read, retried) = tokio::join!(
-                self.maintain_journals(client, || news.send_replace(())),
+                self.maintain_journals(client, &news),
                 self.finish_pending(client, Some(&news))
             );
             drop(news);
@@ -467,14 +474,15 @@ impl Endpoint {
     async fn drive_departures(
         &self,
         client: &BrokerClient,
-        mut news: watch::Receiver<()>,
+        mut news: mpsc::Receiver<Affected>,
     ) -> Result<()> {
         let mut active = BTreeMap::new();
         let mut check = self.spaces().await?;
         let turn_wait = Duration::from_millis(TURN.as_millis());
         let mut due = tokio::time::interval_at(tokio::time::Instant::now() + turn_wait, turn_wait);
         due.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut end = None;
+        let mut end =
+            (news.is_closed() && news.is_empty()).then(|| tokio::time::Instant::now() + ROUND);
         loop {
             for space in check.drain(..) {
                 if active.contains_key(&space) {
@@ -497,13 +505,19 @@ impl Endpoint {
                 return Ok(());
             }
             tokio::select! {
-                // changed consumes the generation before the sweep. A racing
-                // update stays pending, including the last one before close.
-                changed = news.changed(), if end.is_none() => {
-                    if changed.is_err() {
+                // Drain the marks already waiting before checking. A mark
+                // arriving during the check remains queued, even on close.
+                changed = news.recv(), if end.is_none() => {
+                    if let Some(spaces) = changed {
+                        let mut dirty: BTreeSet<_> = spaces.iter().copied().collect();
+                        while let Ok(more) = news.try_recv() {
+                            dirty.extend(more.iter().copied());
+                        }
+                        check.extend(dirty);
+                    } else {
                         end = Some(tokio::time::Instant::now() + ROUND);
+                        check = self.spaces().await?;
                     }
-                    check = self.spaces().await?;
                 }
                 _ = due.tick(), if end.is_none() => check = self.spaces().await?,
                 () = tokio::time::sleep(Duration::from_millis(200)), if !active.is_empty() => {

@@ -22,6 +22,8 @@ const NATIVE_COMMIT: &str = "native-space-commit";
 const UNPUBLISHED: &str = "unpublished-space-policy";
 /// How long one round takes at most over the commits that were cut off.
 const FINISHING: std::time::Duration = std::time::Duration::from_secs(30);
+/// Pending commits the daemon retries concurrently per pass.
+pub(crate) const NATIVE_RETRIES: usize = 8;
 /// How long the removal of a device from its spaces keeps whoever decided it waiting, in all of them
 /// together. Whoever asked the daemon gives up after a minute, and the revocation came before this.
 const TAKING_OUT: std::time::Duration = std::time::Duration::from_secs(20);
@@ -1417,7 +1419,7 @@ impl Endpoint {
     pub(crate) async fn finish_pending(
         &self,
         client: &crate::BrokerClient,
-        news: Option<&tokio::sync::watch::Sender<()>>,
+        news: Option<&tokio::sync::mpsc::Sender<crate::departure::Affected>>,
     ) -> Result<()> {
         let limited = news.is_some();
         let left = self
@@ -1430,11 +1432,11 @@ impl Endpoint {
                         left.push((record.space, id));
                     }
                 }
-                if limited && left.len() > 8 {
+                if limited && left.len() > NATIVE_RETRIES {
                     const LAST: &[u8] = b"native-retry-last";
                     let after = ctx.tx.get::<SpaceId>(crate::store::kind::SINGLETON, LAST)?;
                     left.sort_by_key(|(space, _)| (Some(*space) <= after, *space));
-                    left.truncate(8);
+                    left.truncate(NATIVE_RETRIES);
                     if let Some((space, _)) = left.last() {
                         ctx.tx.put(crate::store::kind::SINGLETON, LAST, space)?;
                     }
@@ -1455,7 +1457,7 @@ impl Endpoint {
                 }
             }
             if let Some(news) = news {
-                news.send_replace(());
+                let _ = news.send([space].into()).await;
             }
         });
         let _ = tokio::time::timeout(FINISHING, futures::future::join_all(finished)).await;
