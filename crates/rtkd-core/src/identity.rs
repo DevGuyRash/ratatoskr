@@ -1348,6 +1348,9 @@ fn artifact<T: serde::Serialize + serde::de::DeserializeOwned>(
     Rce::new(value).map_err(|_| Error::malformed(name))
 }
 
+/// TLS gave no authenticated server time. A wrong date is one possibility.
+pub const ENROLL_TLS: &str = "The secure connection to the enrollment server failed. Check this machine's date and clock and the server certificate before retrying.";
+
 /// Ask this device's org authority, before it has an identity to open a session with (§4.2, §4.6):
 /// the broker relays the request and its answer, which prove themselves.
 pub(crate) async fn ask_authority(runtime: &EndpointRuntime, step: &EnrollLink) -> Result<Value> {
@@ -1388,7 +1391,11 @@ pub(crate) async fn ask_authority(runtime: &EndpointRuntime, step: &EnrollLink) 
             rtk_net::SendProgress::default(),
         )
         .await
-        .map_err(|_| unavailable())?;
+        .map_err(|error| match error.kind {
+            rtk_net::ErrorKind::Tls => Error::refused(Outcome::TargetUnavailable, ENROLL_TLS),
+            rtk_net::ErrorKind::Deadline => Error::refused(Outcome::TimedOut, "The enrollment server did not answer in time. Repeat the same command on this machine."),
+            _ => unavailable(),
+        })?;
     if response.status != http::StatusCode::OK {
         return Err(unavailable());
     }

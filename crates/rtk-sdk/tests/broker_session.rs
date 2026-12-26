@@ -840,6 +840,10 @@ async fn news_too_old_from_the_start_names_the_clocks() {
         his.set(minutes * 60_000);
         let read = b.refresh_authority().await;
         assert!(read.is_ok(), "{minutes} minutes ahead: {read:?}");
+        assert_eq!(
+            bob.endpoint.clock_difference().map(|(_, ahead)| ahead),
+            (minutes != 0).then_some(true)
+        );
         bob.endpoint.require_fresh_authority().await.unwrap();
     }
     for minutes in [6, 24 * 60] {
@@ -850,6 +854,7 @@ async fn news_too_old_from_the_start_names_the_clocks() {
     }
     his.set(0);
     b.refresh_authority().await.unwrap();
+    assert_eq!(bob.endpoint.clock_difference(), None);
     bob.endpoint.require_fresh_authority().await.unwrap();
     close_broker_client(b).await;
 }

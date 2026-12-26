@@ -391,6 +391,7 @@ impl BrokerClient {
                         return Err(Outcome::SignatureInvalid.into());
                     }
                     let head = page.head.verify(&sequencer)?;
+                    ctx.inner.observe_clock(&sequencer, head.at);
                     let mut feed: rtk_retention::feed::BurnFeed = ctx
                         .tx
                         .get(kind::BURN_FEED, space.as_bytes())?

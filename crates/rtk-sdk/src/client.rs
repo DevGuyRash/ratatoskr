@@ -1468,12 +1468,9 @@ async fn handshake<T: FrameTransport>(
             }));
         }
     }
-    let (own, broker) = (endpoint.now().as_millis(), statement.issued_at.as_millis());
-    let ahead = i64::try_from(own).unwrap_or(i64::MAX) - i64::try_from(broker).unwrap_or(i64::MAX);
     endpoint
         .inner
-        .clock_ahead
-        .store(ahead, std::sync::atomic::Ordering::Relaxed);
+        .observe_clock(&endpoint.inner.trust.broker, statement.issued_at);
     let proof = SessionProof {
         device: endpoint.device(),
         session: statement.session,

@@ -443,7 +443,8 @@ async fn work_begins_at_the_first_try_though_the_clock_is_behind() {
         used.unwrap();
         // The same work a second time is refused by any clock: it has begun.
         let again = bob.begin_handling(room.space, request).await.unwrap_err();
-        assert_eq!(again.outcome(), Outcome::PolicyDenied);
+        assert_eq!(again.outcome(), Outcome::CasConflict);
+        assert!(again.explanation().unwrap().contains("rtk handling get"));
 
         let (message, _) = room.asks().await;
         let given = bob.next_dispatch().await.unwrap().expect("work to do");
