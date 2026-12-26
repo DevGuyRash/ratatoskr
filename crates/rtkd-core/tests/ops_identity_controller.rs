@@ -4412,11 +4412,11 @@ async fn what_a_device_queued_is_journaled_before_its_next_key() {
     confirmed.await.unwrap();
     // Whoever is not connected can send nothing.
     let nobody = rtk_sdk::BrokerClient::start(own.clone(), Unreachable);
-    nobody.close().await;
     let next = SigningKey::generate(&mut SeededRng::from_u64(84), KeyClass::RecoverySigner);
     let next = next.verifying_key();
     let unsent = own.replace_unreleased_code(&nobody, next).await;
     unsent.unwrap_err();
+    nobody.close().await;
 
     let device = f.members[0].device();
     let proposal = proposed(
