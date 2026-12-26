@@ -336,14 +336,23 @@ pub(super) async fn confirm(
         TypedDecision::AcknowledgeRegression(decision) => decision.space,
         TypedDecision::Reinitialize(decision) => Some(decision.plan.source),
         TypedDecision::Succession { statement, .. } => {
-            endpoint.confirm_succession(proposal.id,confirmation.clone()).await.map_err(|error|{
-                let reason=match error.outcome(){
-                    Outcome::SeparationRequired=>"Use rtkd device confirm on your own separate device and give its answer to rtk confirm --args @FILE. A shared shell cannot approve a takeover.",
-                    Outcome::DeclinedByRecipientPolicy=>"You declined the takeover. Your vote was not issued.",
-                    _=>"The checkpoint or this device changed. Ask the operator for a current offer and review it again on a separate device.",
-                };
-                Error::refused(error.outcome(),reason)
-            })?;
+            endpoint
+                .confirm_succession(proposal.id, confirmation.clone())
+                .await
+                .map_err(|error| {
+                    let reason = match error.outcome() {
+                        Outcome::SeparationRequired => {
+                            "Use rtkd device confirm on your own separate device and give its answer to rtk confirm --args @FILE. A shared shell cannot approve a takeover."
+                        }
+                        Outcome::DeclinedByRecipientPolicy => {
+                            "You declined the takeover. Your vote was not issued."
+                        }
+                        _ => {
+                            "The checkpoint or this device changed. Ask the operator for a current offer and review it again on a separate device."
+                        }
+                    };
+                    Error::refused(error.outcome(), reason)
+                })?;
             let info = endpoint.space_info(statement.space).await.map_err(domain)?;
             return crate::api::completed(
                 operation,

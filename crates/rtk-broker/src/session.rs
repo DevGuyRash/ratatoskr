@@ -2029,11 +2029,23 @@ where
     if let Some(only) = shared.appointed {
         // A replacement serves this conversation only, including the compound
         // frames that the ordinary local/remote dispatcher splits by space.
-        let allowed=match (frame.cap.as_str(),frame.op.as_str()) {
-            (caps::SIGNATURE_BINDING,core_ops::SESSION_CLOSE)=>true,
-            (caps::SIGNATURE_BINDING,core_ops::SESSION_RESUME)=>frame.open::<SessionResume>()?.cursors.iter().all(|c|c.space==only),
-            (caps::SIGNATURE_BINDING,core_ops::RECEIPTS)=>frame.open::<Receipts>()?.receipts.iter().all(|r|matches!(r.statement.subject(),rtk_proto::ReceiptSubject::Message(m) if m.space==only)),
-            _=>spaces_of(&frame).is_some_and(|ids|!ids.is_empty() && ids.iter().all(|s|*s==only)),
+        let allowed = match (frame.cap.as_str(), frame.op.as_str()) {
+            (caps::SIGNATURE_BINDING, core_ops::SESSION_CLOSE) => true,
+            (caps::SIGNATURE_BINDING, core_ops::SESSION_RESUME) => frame
+                .open::<SessionResume>()?
+                .cursors
+                .iter()
+                .all(|c| c.space == only),
+            (caps::SIGNATURE_BINDING, core_ops::RECEIPTS) => {
+                frame.open::<Receipts>()?.receipts.iter().all(|r| {
+                    matches!(
+                        r.statement.subject(),
+                        rtk_proto::ReceiptSubject::Message(m) if m.space == only
+                    )
+                })
+            }
+            _ => spaces_of(&frame)
+                .is_some_and(|ids| !ids.is_empty() && ids.iter().all(|s| *s == only)),
         };
         if !allowed {
             return Err(BrokerError::refused(Outcome::Fenced));

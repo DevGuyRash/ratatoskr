@@ -1349,9 +1349,9 @@ impl EndpointRuntime {
                 }
             }
             tokio::select! {
-                ()=stop.cancelled()=>break,
-                _=changes.changed()=>{},
-                ()=tokio::time::sleep(std::time::Duration::from_secs(30))=>{},
+                () = stop.cancelled() => break,
+                _ = changes.changed() => {},
+                () = tokio::time::sleep(std::time::Duration::from_secs(30)) => {},
             }
         }
         let clients = std::mem::take(&mut *self.successors.lock().await);

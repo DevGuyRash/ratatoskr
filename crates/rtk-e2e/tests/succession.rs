@@ -484,6 +484,21 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
         }),
     );
     compose.attachments.push(file);
+    // This file stays in place even when the other live file is withheld.
+    // Merely finding a populated directory cannot prove completeness.
+    compose.attachments.push(
+        owner
+            .prepare_attachment(
+                space,
+                std::io::Cursor::new(b"still here".to_vec()),
+                "second.txt".into(),
+                "text/plain".into(),
+                4096,
+                &a.client,
+            )
+            .await
+            .unwrap(),
+    );
     let id = owner.send(compose).await.unwrap();
     let one = a.client.wait_accepted(id, sdk::WAIT).await.unwrap();
     let attached = owner.sent_ref(id).await.unwrap();
@@ -754,6 +769,15 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
             .unwrap()
             .as_slice(),
         b"before the move"
+    );
+    assert_eq!(
+        b.member
+            .endpoint
+            .read_attachment(attached, 1, 4096, &b.client)
+            .await
+            .unwrap()
+            .as_slice(),
+        b"still here"
     );
     assert!(
         b.client
