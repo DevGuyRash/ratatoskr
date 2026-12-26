@@ -1958,10 +1958,13 @@ async fn a_cross_post_into_a_transparent_space_is_declassified_and_marked_for_go
         })
         .await,
     );
-    // The copy's broker is asked as well: it would go on showing the words, and members who are
-    // not in the source's space would keep them.
-    assert_eq!(team.a.burn_copies().await.unwrap(), 1);
-    assert_eq!(team.a.burn_copies().await.unwrap(), 0);
+    // The running daemon asks the copy's broker as well: it would go on showing the words, and
+    // members who are not in the source's space would keep them.
+    eventually(&team.bob.endpoint, || async {
+        let burned = team.bob.endpoint.message_tombstones(copy).await;
+        !burned.unwrap().is_empty()
+    })
+    .await;
     eventually(&team.bob.endpoint, || async {
         team.bob.endpoint.projection_manifest(copy).await.is_err()
     })
