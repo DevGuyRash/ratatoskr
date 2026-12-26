@@ -214,8 +214,24 @@ impl World {
 #[derive(Clone, Default)]
 struct Observed {
     silent: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<SpaceId>>>,
-    waiting: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<SpaceId>>>,
+    waiting: std::sync::Arc<std::sync::Mutex<Outstanding>>,
     unknown: std::sync::Arc<tokio::sync::Notify>,
+}
+
+#[derive(Default)]
+struct Outstanding {
+    session: Option<rtk_proto::SessionId>,
+    sends: std::collections::BTreeMap<SpaceId, std::time::Instant>,
+}
+
+impl Outstanding {
+    fn recent(&self) -> usize {
+        // Leave the full ten-second delivery deadline inside the 30s reply budget.
+        self.sends
+            .values()
+            .filter(|at| at.elapsed() < std::time::Duration::from_secs(20))
+            .count()
+    }
 }
 
 struct Observe<C>(C, Observed);
@@ -228,6 +244,7 @@ impl<C: rtk_sdk::Connector> rtk_sdk::Connector for Observe<C> {
     type Transport = Link<C::Transport>;
     async fn connect(&mut self) -> rtk_sdk::Result<(Self::Transport, Option<[u8; 32]>)> {
         let (link, exporter) = self.0.connect().await?;
+        *self.1.waiting.lock().unwrap() = Outstanding::default();
         Ok((
             Link {
                 link,
@@ -268,7 +285,12 @@ impl<T: rtk_proto::FrameTransport> rtk_proto::FrameTransport for Link<T> {
                     batch.statement.frames.len(),
                     "never drop a mixed batch"
                 );
-                self.observed.waiting.lock().unwrap().extend(held);
+                let mut waiting = self.observed.waiting.lock().unwrap();
+                waiting.session = Some(batch.statement.session);
+                let now = std::time::Instant::now();
+                waiting
+                    .sends
+                    .extend(held.into_iter().map(|space| (space, now)));
                 return Ok(());
             }
         }
@@ -1303,28 +1325,34 @@ async fn forty_sends_to_a_silent_partner_and_another_leave_room_at_home() {
             .await
             .unwrap();
     }
+    let mut previous = None;
     for round in 0..2 {
         if round == 1 {
-            world.observed.waiting.lock().unwrap().clear();
             bob.client.reconnect();
         }
         bob.client.flush();
         // Let all the subscriptions and retry timers settle before timing the home send.
         let pressure = async {
             loop {
-                let count = world.observed.waiting.lock().unwrap().len();
-                if count >= 31 {
-                    break;
+                {
+                    let waiting = world.observed.waiting.lock().unwrap();
+                    if waiting.session != previous && waiting.recent() >= 31 {
+                        break waiting.session.unwrap();
+                    }
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
         };
-        assert!(
-            tokio::time::timeout(PATIENCE, pressure).await.is_ok(),
-            "round {round}: {} distinct foreign spaces sent, client {:?}",
-            world.observed.waiting.lock().unwrap().len(),
-            bob.client.status().borrow()
-        );
+        let session = tokio::time::timeout(PATIENCE, pressure)
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "round {round}: {} recent foreign sends, client {:?}",
+                    world.observed.waiting.lock().unwrap().recent(),
+                    bob.client.status().borrow()
+                );
+            });
+        previous = Some(session);
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             say(&bob.member, &bob.client, home, "still here").await;
             if round == 1 {
@@ -1346,6 +1374,10 @@ async fn forty_sends_to_a_silent_partner_and_another_leave_room_at_home() {
         })
         .await
         .expect("home sends while both partners are silent");
+        assert_eq!(
+            world.observed.waiting.lock().unwrap().session,
+            Some(session)
+        );
     }
     assert_eq!(
         texts(&bob.member, home).await,
