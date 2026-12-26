@@ -1167,7 +1167,11 @@ impl Session {
     /// Revalidate durable authority at the action boundary, even if a post-commit close was
     /// interrupted. Raw recovery cursor reads may proceed while authority is unavailable,
     /// but a known revocation always ends the session.
-    async fn current<P, J>(&self, shared: &Shared<P, J>, recovery_read: bool) -> BrokerResult<()>
+    pub(crate) async fn current<P, J>(
+        &self,
+        shared: &Shared<P, J>,
+        recovery_read: bool,
+    ) -> BrokerResult<()>
     where
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
@@ -2120,7 +2124,7 @@ where
     }
 }
 
-async fn delivery_allowed<P, J>(
+pub(crate) async fn delivery_allowed<P, J>(
     shared: &Arc<Shared<P, J>>,
     space: SpaceId,
     seqs: Vec<Seq>,
