@@ -31,7 +31,7 @@ use std::{collections::BTreeMap, future::Future, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 /// All registrations belong to one principal. Admit no more than its transport limit.
-const PER_REGISTRANT: usize = 4;
+const PER_REGISTRANT: usize = crate::supervisor::PLATFORM_LIMIT;
 /// How often to look for more work when the previous scan has been admitted.
 const TICK: Duration = Duration::from_secs(5);
 const CLAUSE: &str = "bound:bridge-platform:";
@@ -39,10 +39,50 @@ const CLAUSE: &str = "bound:bridge-platform:";
 /// The managed custodian child as the gate a platform transport reaches.
 impl Gate for CustodianPeer {
     async fn call(&self, call: GateCall) -> rtk_bridges::Result<GateAnswer> {
-        self.gate(call)
-            .await
-            .map_err(|error| rtk_bridges::Error(error.outcome()))
+        let answer = async {
+            if let (Self::Local(role), GateCall::Use(use_call)) = (self, &call)
+                && let Some(destination) = platform_destination(use_call)?
+            {
+                let bytes = role
+                    .platform_call(
+                        destination,
+                        rtk_codec::to_vec(&call).map_err(crate::custody::domain)?,
+                    )
+                    .await?;
+                return crate::custody::decode(&bytes);
+            }
+            self.gate(call).await
+        }
+        .await;
+        answer.map_err(|error| rtk_bridges::Error(error.outcome()))
     }
+}
+
+// A target belongs to its platform account, independently of the registration,
+// credential version and notice body. Other operations stay on the control stream.
+fn platform_destination(call: &UseCall) -> Result<Option<[u8; 32]>> {
+    if !call.passport.statement.use_name.starts_with(CLAUSE) {
+        return Ok(None);
+    }
+    let Some(content) = &call.content else {
+        return Ok(None);
+    };
+    let target = match Request::decode(content).map_err(crate::custody::domain)? {
+        Request::Notify { target, .. }
+        | Request::Post { target, .. }
+        | Request::PostMedia { target, .. }
+        | Request::Upload { target, .. }
+        | Request::Delete { target, .. }
+        | Request::Mail { to: target, .. } => target,
+        _ => return Ok(None),
+    };
+    let params: rtk_custodian::adapter::ParamMap =
+        rtk_codec::from_slice(&call.passport.statement.parameters)
+            .map_err(crate::custody::domain)?;
+    let name = (params.get("platform"), params.get("account"), target);
+    Ok(Some(rtk_crypto::sha256(
+        &rtk_codec::to_vec(&name).map_err(crate::custody::domain)?,
+    )))
 }
 
 pub struct NotifyWorker {

@@ -712,7 +712,7 @@ pub(crate) fn domain(error: impl HasOutcome) -> Error {
 fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     rtk_codec::to_vec(value).map_err(domain)
 }
-fn decode<T: for<'a> Deserialize<'a> + Serialize>(bytes: &[u8]) -> Result<T> {
+pub(crate) fn decode<T: for<'a> Deserialize<'a> + Serialize>(bytes: &[u8]) -> Result<T> {
     rtk_codec::from_slice_with_limits(
         bytes,
         rtk_codec::Limits {
@@ -2199,6 +2199,20 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
     };
     context.ready()?;
     let result = {
+        let platforms =
+            futures::future::try_join_all(context.platforms.into_iter().map(|mut stream| {
+                let custodian = custodian.clone();
+                async move {
+                    loop {
+                        let frame = stream.recv_secret(rtk_ipc::MAX_FRAME_SIZE).await?;
+                        let GateCall::Use(call) = decode(&frame)? else {
+                            return Err::<(), _>(Error::malformed("platform use"));
+                        };
+                        let answer = GateAnswer::Use(custodian.use_secret(*call).await);
+                        stream.send(&encode(&answer)?).await?;
+                    }
+                }
+            }));
         let work = async {
             loop {
                 let bytes = tokio::select! {
@@ -2216,7 +2230,10 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
         let monitor = custodian.run_authority_monitor(context.cancellation.cancelled());
         tokio::pin!(monitor);
         tokio::select! {
+            // Each branch owns its streams until incarnation shutdown. As on
+            // monitor loss, an interrupted attempt is recovered from custody.
             result = &mut work => result,
+            result = platforms => result.map(drop),
             () = &mut monitor => Ok(()),
         }
     };
