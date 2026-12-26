@@ -388,7 +388,8 @@ fn cursors_of(at: Option<&Partner>) -> Vec<u8> {
 fn feed_spaces(ctx: &Ctx<'_>, at: Option<&Partner>) -> Result<Vec<SpaceId>> {
     let mut spaces = Vec::new();
     for record in crate::space::all(ctx.tx)? {
-        if crate::sequencer::partner(ctx.tx, record.space)?.as_ref() == at
+        if crate::succession::current(ctx.tx, record.space)?.is_none()
+            && crate::sequencer::partner(ctx.tx, record.space)?.as_ref() == at
             && crate::rejoin::reads_feeds(ctx, &record)?
         {
             spaces.push(record.space);

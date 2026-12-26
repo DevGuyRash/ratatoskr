@@ -553,7 +553,7 @@ fn revalidate_at(
     };
     let opened = open(
         unopened,
-        &crate::sequencer::key(ctx, message.space)?,
+        &crate::sequencer::key_at(ctx, message.space, message.seq)?,
         &sender.device_key,
         &aad,
         &plaintext,
@@ -1798,18 +1798,18 @@ pub(crate) fn receipt_space(receipt: &Signed<rtk_proto::Receipt>) -> Option<Spac
 }
 
 /// Up to `limit` receipts and as many typed denials waiting to be reported to the broker, none of them
-/// about a `busy` space.
+/// from a space excluded by this session.
 pub(crate) fn pending_reports(
     tx: &Tx<'_>,
     limit: usize,
-    busy: &std::collections::BTreeSet<Option<SpaceId>>,
+    wanted: impl Fn(Option<SpaceId>) -> bool,
 ) -> Result<PendingReports> {
     Ok((
         queued(tx, kind::RECEIPT_OUT, limit, |receipt| {
-            !busy.contains(&receipt_space(receipt))
+            wanted(receipt_space(receipt))
         })?,
         queued(tx, kind::DENIAL_OUT, limit, |denial: &rtk_proto::Denial| {
-            !busy.contains(&Some(denial.message.space))
+            wanted(Some(denial.message.space))
         })?,
     ))
 }

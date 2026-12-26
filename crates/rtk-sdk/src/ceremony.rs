@@ -78,6 +78,11 @@ pub enum TypedDecision {
     /// CER-7c: acknowledging a contradiction.
     AcknowledgeContradiction(ContradictionDecision),
     Reinitialize(crate::ReinitializationDecision),
+    /// CER-7c. Appoint a replacement at the verified tip (§18.4).
+    Succession {
+        previous: rtk_proto::BrokerId,
+        statement: rtk_delivery::SuccessionStatement,
+    },
     /// CER-7d: acknowledging an evidence-gap decision.
     AcknowledgeEvidenceGap(EvidenceGapDecision),
     /// CER-7d: what is recorded about a request whose evidence has a gap.
@@ -175,9 +180,9 @@ impl TypedDecision {
             TypedDecision::DestinationGrowth(_) => CeremonyClass::DestinationGrowth,
             TypedDecision::AirlockAsk(_) => CeremonyClass::AirlockAsk,
             TypedDecision::IntroductionAccept(_) => CeremonyClass::IntroductionAccept,
-            TypedDecision::AcknowledgeContradiction(_) | TypedDecision::Reinitialize(_) => {
-                CeremonyClass::AcknowledgeContradiction
-            }
+            TypedDecision::AcknowledgeContradiction(_)
+            | TypedDecision::Reinitialize(_)
+            | TypedDecision::Succession { .. } => CeremonyClass::AcknowledgeContradiction,
             TypedDecision::AcknowledgeEvidenceGap(_) | TypedDecision::ReconcileEvidenceGap(_) => {
                 CeremonyClass::AcknowledgeEvidenceGap
             }
@@ -561,6 +566,16 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 "Who asks: {}.\nThey share no space with you, and propose a direct space {} with \
                  you, locked to you and them.\nAccept the introduction?\n",
                 intro.sender, intro.space
+            ));
+        }
+        TypedDecision::Succession {
+            previous,
+            statement,
+        } => {
+            text.push_str(&format!(
+                "Appoint broker {} to sequence space {} in place of broker {} at generation {}.\nKeep history through position {} (hash {}). This device can approve no other appointment for this generation.\nAppoint it?\n",
+                hex(statement.new_broker.as_bytes()), statement.space, hex(previous.as_bytes()),
+                statement.generation.0, statement.anchor.seq.0, hex(&statement.anchor.hash),
             ));
         }
         TypedDecision::Reinitialize(recovery) => {

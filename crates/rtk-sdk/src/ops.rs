@@ -3300,7 +3300,7 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
         }),
         _ => None,
     };
-    let sequencer = crate::sequencer::key(ctx, target.space)?;
+    let sequencer = crate::sequencer::key_at(ctx, target.space, target.seq)?;
     let rendering = rtk_retention::derivatives::render_quote(
         rtk_retention::derivatives::QuoteContext {
             reply: &reply_class,

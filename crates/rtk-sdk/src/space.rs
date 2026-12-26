@@ -261,6 +261,8 @@ pub struct SpacePolicy {
     pub issuers: BTreeMap<DeviceId, Signed<crate::capability::IssuerKey>>,
     /// The space's open join links and the guests that came by one (§13.5, `join_link`).
     pub join_links: crate::JoinLinks,
+    /// The broker identities this direct space can move to (§18.4).
+    pub succession: Option<rtk_broker::succession::Plan>,
     /// Who may write a register, where not every member that may send does (§6.13), by name.
     pub register_writers: BTreeMap<String, RegisterWriters>,
     /// What the space's directory card says beside what follows from its state (§13.1).
@@ -348,6 +350,8 @@ struct SpacePolicyFieldsV2 {
     join_links: crate::JoinLinks,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     register_writers: BTreeMap<String, RegisterWriters>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    succession: Option<rtk_broker::succession::Plan>,
     #[serde(default, skip_serializing_if = "crate::directory::SpaceCard::is_empty")]
     card: crate::directory::SpaceCard,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2579,6 +2583,7 @@ fn initial_policy(
         issuers: BTreeMap::new(),
         join_links: Default::default(),
         reporting: None,
+        succession: None,
     };
     crate::transparent::require(&policy, &mut group)?;
     for principal in principals {

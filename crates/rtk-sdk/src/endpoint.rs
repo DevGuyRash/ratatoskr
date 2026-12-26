@@ -125,6 +125,7 @@ pub(crate) struct Inner {
     pub registry: OperationRegistry,
     pub trust: TrustAnchors,
     pub changes: watch::Sender<u64>,
+    pub route_change: watch::Sender<()>,
     pub startup: Mutex<StartupState>,
     /// Set when a broker's record was found behind this endpoint's state.
     pub regressed: std::sync::atomic::AtomicBool,
@@ -620,6 +621,7 @@ impl Endpoint {
                 registry: config.operations,
                 trust: config.trust,
                 changes,
+                route_change: watch::channel(()).0,
                 startup: Mutex::new(startup),
                 retirement_overdue: std::sync::atomic::AtomicBool::new(false),
                 verified_egress: Mutex::new(BTreeMap::new()),

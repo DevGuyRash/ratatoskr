@@ -85,6 +85,8 @@ pub struct CreationOptions {
 }
 #[derive(Clone, Debug, Default)]
 pub struct PolicyChange {
+    /// Replace the eligible brokers of a direct space. An empty set clears the policy.
+    pub successors: Option<BTreeSet<rtk_proto::BrokerId>>,
     pub labels: Option<rtk_labels::labels::SpaceLabelPolicy>,
     pub policy: Option<TemplatePolicy>,
     pub confidentiality: Option<rtk_types::Confidentiality>,
@@ -132,6 +134,10 @@ pub(crate) fn policy_shape(policy: &SpacePolicy, group: &GroupPolicy) -> Result<
         .map_err(|e| SdkError::from(rtk_types::HasOutcome::outcome(&e)))?;
     policy.policy.floor.check()?;
     crate::auto_admit::check_shape(policy)?;
+    if let Some(plan) = &policy.succession {
+        plan.validate(&space::admission_lock(group))
+            .map_err(|e| SdkError::from(rtk_types::HasOutcome::outcome(&e)))?;
+    }
     crate::transparent::check_agreement(policy, group)?;
     // The policy says what newcomers and later members see, and the group does it (§7.3).
     if policy.kind == SpaceKind::Group
@@ -220,7 +226,8 @@ fn listed_join_mode(current: rtk_proto::JoinMode) -> rtk_proto::JoinMode {
 
 /// Whether `author` may change the space from `record` to `next`. Every step into or out of
 /// Listed, and every edit of a listed card, takes `list` (§13.9). A change of that and nothing
-/// else takes no more; any other takes administration of the space.
+/// else takes no more. A direct space's creator may name its eligible successors.
+/// Other changes take administration of the space.
 fn require_author(
     record: &SpaceRecord,
     next: &SpacePolicy,
@@ -242,6 +249,20 @@ fn require_author(
     expected.generation = next.generation;
     expected.policy.discoverability = to;
     expected.card = next.card.clone();
+    // Neither principal has general administrative rights in a direct space.
+    // Its creator can publish the eligible list. Both still have to sign a move.
+    if current.creator == author
+        && matches!(current.kind, SpaceKind::Direct { .. })
+        && next.succession != current.succession
+        && *group == record.group
+    {
+        let mut named = current.clone();
+        named.generation = next.generation;
+        named.succession.clone_from(&next.succession);
+        if named == *next {
+            return Ok(());
+        }
+    }
     let step = to == Listed || (from, to) == (Listed, Unlisted);
     if listing && step && *group == record.group && *next == expected {
         return Ok(());
@@ -539,6 +560,12 @@ impl Endpoint {
             next.generation = base
                 .next()
                 .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+            if let Some(brokers) = options.successors {
+                next.succession = (!brokers.is_empty()).then_some(rtk_broker::succession::Plan {
+                    origin: crate::sequencer::id(ctx, space)?,
+                    brokers,
+                });
+            }
             if let Some(buckets) = options.size_buckets {
                 next.buckets = buckets;
             }
@@ -871,6 +898,7 @@ impl Endpoint {
                 policy.visibility = record.policy.policy.discoverability;
                 policy.confidentiality = record.policy.policy.confidentiality;
                 policy.webhooks = record.policy.policy.webhooks_allowed;
+                policy.succession = record.policy.succession.clone();
                 let departures = crate::local_broker::departures(ctx, &record)?;
                 let mut policy = policy.with_departures(&departures);
                 crate::join::apply_listing(ctx, &record, stored.as_ref(), &mut policy)?;
