@@ -299,6 +299,7 @@ async fn equal_platform_names_keep_their_organizations_at_confirmation() {
             .await
             .unwrap();
         let decision = rtk_sdk::TypedDecision::AirlockAsk(Box::new(rtk_sdk::AirlockDecision {
+            foreign_sequencer: invitation.statement.sequencer,
             space,
             inviter: alice.endpoint.who(bridge.principal).await.unwrap(),
             direct: false,

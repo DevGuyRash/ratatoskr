@@ -2,6 +2,10 @@
 //! (PRD §18.1). Their people share spaces once each organization's administrator installed a signed
 //! list that names the other. Without it they are refused, in words, and nobody is left waiting.
 #![cfg(target_os = "linux")]
+#![allow(
+    clippy::duplicate_mod,
+    reason = "both support files bring the same key transparency fixture"
+)]
 #[allow(dead_code)]
 #[path = "support/authority.rs"]
 mod authority;
