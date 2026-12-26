@@ -7,9 +7,8 @@
 //!
 //! 1. The entries that were read, in their order, from the principal's first device on. An entry that
 //!    does not check is tried again once a later one brought what it waits for ([`Awaits`]), in the order
-//!    they have in the journal. What a device that came through a
-//!    contested recovery signs after the objection counts for nothing. Everybody who read as far has
-//!    this alike.
+//!    they have in the journal. What a device that came through a contested recovery signs after the
+//!    objection counts for nothing. Everybody who read as far has this alike.
 //! 2. Behind that, as if the journal had it next, what this endpoint was told and no entry says: by a
 //!    card, by a space, or by this device itself. It counts as long as it checks there. It never makes
 //!    an entry count that the journal alone refuses. With it come the entries heard of ahead of what
@@ -18,9 +17,9 @@
 //! What was told is no record of its own: it is what is held and stands in no entry. What does not fit
 //! any more is dropped, and counts once the journal has it.
 //!
-//! Anybody can fill the journal of their own identity, and everybody they talk to derives it. So nothing
-//! here goes through all of it again for one entry, and there is a limit to what counts
-//! ([`PrincipalFacts::has_room`]).
+//! Anybody can fill the journal of their own identity, and everybody they talk to derives it, all of it
+//! whenever it has more. So the steps this takes grow with the entries and not faster, and there is a
+//! limit to what counts ([`PrincipalFacts::has_room`]).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
