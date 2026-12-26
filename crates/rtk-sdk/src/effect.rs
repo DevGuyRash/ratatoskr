@@ -3578,7 +3578,8 @@ impl Endpoint {
                         if ctx.tx.exists("attempt-position", &key)?
                             && (!replayed
                                 || crate::evidence::holds(ctx, id, attempt)?
-                                || (own.contains(&attempt) && !crate::evidence::omits(ctx, id, attempt)?))
+                                || (own.contains(&attempt)
+                                    && !crate::evidence::omits(ctx, id, attempt)?))
                         {
                             ordered.push(record);
                         } else {

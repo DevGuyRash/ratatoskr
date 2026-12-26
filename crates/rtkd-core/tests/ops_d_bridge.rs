@@ -1032,19 +1032,24 @@ async fn unnamed_operator() {
     let mut decisions = Vec::new();
     for item in &foretold.unavailable {
         match &item.outcome {
-            Outcome::BoundViolated { parameter: rtk_types::Param::KtWitnessK } => {
+            Outcome::BoundViolated {
+                parameter: rtk_types::Param::KtWitnessK,
+            } => {
                 witnesses.push(item.capability.as_str());
             }
             other => decisions.push(other.clone()),
         }
     }
     witnesses.sort_unstable();
-    assert_eq!(witnesses, [
-        "core.admission-validation",
-        "core.admission-validation",
-        "core.security-bounds",
-        "core.signature-binding",
-    ]);
+    assert_eq!(
+        witnesses,
+        [
+            "core.admission-validation",
+            "core.admission-validation",
+            "core.security-bounds",
+            "core.signature-binding",
+        ]
+    );
     assert_eq!(decisions, [Outcome::CeremonyRequired]);
     let view = sdk_until(&base, || async {
         match daemon.call::<ops::BridgeAttach>(&request).await.reply {
