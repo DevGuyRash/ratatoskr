@@ -253,12 +253,57 @@ impl PostgresPrimaryStore {
             .collect()
     }
 
+    /// Check compatibility before a launcher changes its state directory.
+    pub async fn check_layout(pool: &Pool) -> StoreResult<()> {
+        let client = checked_client(pool).await?;
+        Self::has_layout(&client).await?;
+        Ok(())
+    }
+
+    async fn has_layout(client: &deadpool_postgres::Client) -> StoreResult<bool> {
+        let tables = client.query_one(
+            "SELECT to_regclass('rtk_primary_layout') IS NOT NULL, to_regclass('space_log') IS NOT NULL", &[]
+        ).await.map_err(pg_error)?;
+        if tables.get::<_, bool>(0) {
+            let row = client
+                .query_one(
+                    "SELECT count(*)=1 AND min(version)=$1 FROM rtk_primary_layout",
+                    &[&rtk_store::PRIMARY_LAYOUT],
+                )
+                .await
+                .map_err(pg_error)?;
+            if !row.get::<_, bool>(0) {
+                return Err(StoreError::IncompatiblePrimary);
+            }
+        } else {
+            if tables.get::<_, bool>(1) {
+                return Err(StoreError::IncompatiblePrimary);
+            }
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     async fn migrate(client: deadpool_postgres::Client) -> StoreResult<Durability> {
         let client = TransactionClient::begin(client).await?;
         client
             .batch_execute("SELECT pg_advisory_xact_lock(hashtext('rtk-store-pg-schema'))")
             .await
             .map_err(pg_error)?;
+        // Check again under the schema lock before making any changes.
+        if !Self::has_layout(&client).await? {
+            client
+                .batch_execute("CREATE TABLE rtk_primary_layout(version INTEGER NOT NULL)")
+                .await
+                .map_err(pg_error)?;
+            client
+                .execute(
+                    "INSERT INTO rtk_primary_layout VALUES ($1)",
+                    &[&rtk_store::PRIMARY_LAYOUT],
+                )
+                .await
+                .map_err(pg_error)?;
+        }
         client.batch_execute("SET default_transaction_isolation = 'read committed';
             CREATE TABLE IF NOT EXISTS restore_gate(id INTEGER PRIMARY KEY CHECK(id=1),refusal TEXT CHECK(refusal IN ('journal-unavailable','outcome-unknown: evidence-gap')));
             ALTER TABLE restore_gate ADD COLUMN IF NOT EXISTS local_only BOOLEAN NOT NULL DEFAULT false;

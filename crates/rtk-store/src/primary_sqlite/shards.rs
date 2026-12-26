@@ -234,6 +234,7 @@ impl SqliteShardRouter {
         }
         let location = path.clone();
         let shard = tokio::task::spawn_blocking(move || {
+            SqlitePrimaryStore::check_layout(&location)?;
             let database = Database::open_existing(&location, migrate)?;
             Ok::<_, StoreError>(SqlitePrimaryStore {
                 database,
