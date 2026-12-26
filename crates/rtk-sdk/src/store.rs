@@ -25,8 +25,8 @@ use zeroize::Zeroizing;
 use crate::error::{Result, SdkError};
 
 // Includes files beside the database. Revision 3 uses bare IDs in filenames.
-// Individual RCE payloads have their own, unchanged codec version.
-const ENDPOINT_LAYOUT: u32 = 0x5254_4b03;
+// Revision 4 requires the signed retention-floor control in stored messages.
+const ENDPOINT_LAYOUT: u32 = 0x5254_4b04;
 pub(crate) const RECORD_VERSION_KEY: &[u8] = b"sdk-record-version";
 pub(crate) const LABEL_INPUT_CACHE: &str = "label-input-cache";
 
