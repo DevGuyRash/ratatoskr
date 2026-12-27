@@ -43,6 +43,24 @@ pub(super) async fn dispatch(
         (OperationId::Rehearse, Request::Rehearse(_)) => {
             unavailable(operation, "rehearsal harness is linked by the CLI surface")
         }
+        (OperationId::StateList, Request::StateList(input)) => {
+            let offset = super::thread::offset(&input)?;
+            let (rows, more) = context
+                .endpoint()?
+                .endpoint()
+                .followed_register_slice(input.space, offset, input.limit as usize)
+                .await
+                .map_err(domain)?;
+            let next_cursor = (more > 0).then(|| offset.saturating_add(rows.len()).to_string());
+            let items = rows
+                .into_iter()
+                .map(|row| rtk_api::dto::FollowedRegisterRef {
+                    space: row.space,
+                    register: row.register,
+                })
+                .collect();
+            crate::api::completed(operation, rtk_api::dto::Page { items, next_cursor })
+        }
         (OperationId::StateRead, Request::StateRead(input))
         | (OperationId::StateWatch, Request::StateWatch(input)) => {
             let endpoint = context.endpoint()?;

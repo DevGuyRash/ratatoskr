@@ -803,14 +803,14 @@ catalogue! {
     ApprovalReject: "approval.reject", 1, MessageRequest => ProposalView, Write, false, "Prepare a refusal of a human approval request. Confirm the proposal in a separate ceremony.";
     ApprovalDecide: "approval.decide", 1, ApprovalDecisionRequest => SendResult, Send, false, "Sign and queue an approval or rejection for a question that needs no human ceremony.";
     SpacePolicySetThreshold: "space.policy.set_threshold", 1, ApprovalThresholdRequest => Committed, Identity, false, "Set the number of distinct approvers required in this space at the given policy generation.";
-    ApprovalList: "approval.list", 1, PageRequest => Page<ApprovalAskView>, Read, false, "List pending human approval ceremonies. For other questions read the approval-request message and use approval.decide.";
+    ApprovalList: "approval.list", 2, PageRequest => Page<ApprovalAskView>, Read, false, "List pending human approval ceremonies and controller reply reviews. For other questions read the approval-request message and use approval.decide.";
     ApprovalPropose: "approval.propose", 1, MessageRequest => ProposalView, Write, false, "Prepare agreement to a human approval request. Confirm the proposal in a separate ceremony.";
     ApprovalRevoke: "approval.revoke", 2, MessageRequest => ApprovalRevocationResult, Write, false, "Revoke an approval before its commit point, reporting when the operation can no longer be stopped.";
     MentionResults: "mention.results", 1, MessageRequest => Vec<MentionReport>, Read, false, "Read how each mention in one of the caller's messages ended, with the subscription offer a member that does not follow the thread can be sent.";
     MentionPull: "mention.pull", 1, MentionPullRequest => Empty, Identity, false, "Allow a member's mentions to reach the caller in threads it does not follow, through a ceremony and for 30 days, or stop that at once.";
     SubscriptionList: "subscription.list", 1, PageRequest => Page<SubscriptionOffer>, Read, false, "List the open offers to follow a thread; following or unfollowing it settles one.";
-    QuorumArrange: "quorum.arrange", 1, QuorumArrangeRequest => QuorumView, Request, false, "Send a message that wakes its targets once k of n members have acknowledged a message or claimed a request; the broker evaluates the condition and learns it.";
-    QuorumList: "quorum.list", 1, PageRequest => Page<QuorumView>, Read, false, "List the quorum wakes arranged here with who has been counted and whether each fired or expired unmet.";
+    QuorumArrange: "quorum.arrange", 2, QuorumArrangeRequest => QuorumView, Request, false, "Send a message that wakes its targets once k of n members have acknowledged a message or claimed a request; set private to evaluate on this endpoint alone. Otherwise the broker learns the condition.";
+    QuorumList: "quorum.list", 2, PageRequest => Page<QuorumView>, Read, false, "List the quorum wakes arranged here with who has been counted and whether each fired or expired unmet.";
     QuietHoursSet: "wake.set-quiet-hours", 1, QuietHoursRequest => QuietHoursView, Identity, false, "Set the daily hours in which wakes are held back, or clear them; the broker applies them, so they are disclosed to host. An agent may lengthen its own; shortening or clearing them takes the owner of the installation.";
     QuietHoursGet: "wake.quiet-hours", 1, Empty => QuietHoursView, Read, false, "Read the quiet hours this device applies and the ones the broker applies, which any of the caller's devices may have chosen.";
     SubscriptionRequest: "subscription.request", 3, crate::dto::SubscriptionRequest => SendResult, Send, false, "Offer a thread subscription to a principal; expands delivery audience and grants no authority.";
@@ -828,7 +828,7 @@ catalogue! {
     Run: "run", 4, RunRequest => RunResult, Secret, false, "Run a tool confined, with scoped per-process secret mounts; return its exit status and scrubbed output.";
     SpaceCreate: "space.create", 8, SpaceCreateRequest => SpaceView, Identity, false, "Create a space from a template and explicit policy.";
     SpaceList: "space.list", 7, PageRequest => Page<SpaceView>, Read, false, "List spaces visible to the caller.";
-    SpaceGet: "space.get", 7, SpaceRequest => SpaceView, Read, false, "Read space policy and label. For your effective rights use authority_get with space and your principal, then preflight the action.";
+    SpaceGet: "space.get", 7, SpaceRequest => SpaceView, Read, false, "Read space policy, label and member endpoint classes. Null declarations are unknown. For your effective rights use authority_get with space and your principal, then preflight the action.";
     SpaceUpdate: "space.update", 9, SpaceUpdateRequest => SpaceView, Identity, false, "Sequence a space policy change under its generation.";
     SpaceLeave: "space.leave", 4, SpaceLeaveRequest => Departure, Identity, false, "Leave a space, reporting pending removal honestly and how many secrets you shared there end for everybody. Its only administrator is told so first, and hands the space over or says to leave it without one.";
     SpaceClose: "space.close", 1, SpaceRequest => Committed, Identity, false, "Close a space for good with a signed statement: nothing new is sent or admitted, and messages that burn with the space burn.";
@@ -952,6 +952,7 @@ catalogue! {
     Locate: "locate", 2, LocateRequest => LocateResult, Read, false, "Create a non-authorizing locator for a visible object.";
     LocatorRotate: "locator.rotate", 1, SpaceRequest => Empty, Identity, false, "Rotate a space's locator key under space:admin; new locators use the new key and old ones keep resolving.";
     LocatorResolve: "locator.resolve", 7, LocatorResolveRequest => LocatorView, Read, false, "Open the message, thread or space a locator names, with uniform not-visible for private or unknown targets.";
+    StateList: "state.list", 1, PageRequest => Page<FollowedRegisterRef>, Read, false, "List followed registers in briefing order. Pass each space and register to state.read.";
     StateRead: "state.read", 3, StateReadRequest => StateValue, Read, false, "Read a current register value.";
     StateWrite: "state.write", 3, StateWriteRequest => StateValue, State, false, "Write a register with compare-and-set semantics.";
     StateWriters: "state.writers", 1, SpaceRequest => std::collections::BTreeMap<String, RegisterWriters>, Read, false, "Read which registers only some members may write, and who.";

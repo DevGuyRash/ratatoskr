@@ -805,13 +805,7 @@ impl Endpoint {
                 if preview.is_none()
                     && let Err(crate::SdkError::ReplyStopped(target)) = &result
                 {
-                    inner.transaction(None, |ctx| {
-                        ctx.tx.put(
-                            crate::store::kind::SINGLETON,
-                            crate::ops::REPLY_REVIEW,
-                            target,
-                        )
-                    })?;
+                    inner.transaction(None, |ctx| crate::ops::ask_controller(ctx, *target))?;
                 }
                 result
             })?

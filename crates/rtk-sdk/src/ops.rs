@@ -1184,7 +1184,7 @@ pub(crate) fn apply_sequenced(
                 crate::quorum::touch(ctx);
             }
             crate::request::apply_claim(
-                ctx.tx,
+                ctx,
                 &header.statement,
                 sender,
                 annotation.statement.delivered_at,
@@ -1545,14 +1545,35 @@ fn replies_automatically(ctx: &mut Ctx<'_>, author: PrincipalId) -> Result<bool>
             .is_none_or(|facts| facts.credential.statement.kind != Human))
 }
 
-pub(crate) const REPLY_REVIEW: &[u8] = b"controller-reply-review";
+const REVIEWS: &str = "controller-reply-reviews";
+const REVIEW_ORDER: &[u8] = b"controller-reply-order";
 
-fn directed(ctx: &Ctx<'_>, target: MessageRef) -> Result<()> {
-    if ctx.preview.is_some() {
+fn reviews(ctx: &Ctx<'_>) -> Result<Vec<MessageRef>> {
+    let mut rows = ctx.tx.scan::<(u64, MessageRef)>(REVIEWS, &[])?;
+    rows.sort_unstable_by_key(|(_, (order, _))| *order);
+    Ok(rows.into_iter().map(|(_, (_, target))| target).collect())
+}
+
+pub(crate) fn ask_controller(ctx: &Ctx<'_>, target: MessageRef) -> Result<()> {
+    let key = rtk_codec::to_vec(&target)?;
+    if ctx.tx.exists(REVIEWS, &key)?
+        || !receive::message(ctx.tx, target.space, target.seq)?
+            .is_some_and(|held| held.reference() == target && held.has_content())
+    {
         return Ok(());
     }
-    if ctx.tx.get::<MessageRef>(kind::SINGLETON, REPLY_REVIEW)? == Some(target) {
-        ctx.tx.delete(kind::SINGLETON, REPLY_REVIEW)?;
+    let order = ctx
+        .tx
+        .get::<u64>(kind::SINGLETON, REVIEW_ORDER)?
+        .unwrap_or_default()
+        .saturating_add(1);
+    ctx.tx.put(kind::SINGLETON, REVIEW_ORDER, &order)?;
+    ctx.tx.put(REVIEWS, &key, &(order, target))
+}
+
+pub(crate) fn directed(ctx: &Ctx<'_>, target: MessageRef) -> Result<()> {
+    if ctx.preview.is_none() {
+        ctx.tx.delete(REVIEWS, &rtk_codec::to_vec(&target)?)?;
     }
     Ok(())
 }
@@ -1592,8 +1613,12 @@ fn automatic_reply(
 impl Endpoint {
     /// Latest automatic reply awaiting the local controller's direction (§6.7).
     pub async fn reply_review(&self) -> Result<Option<MessageRef>> {
-        self.run(|ctx| ctx.tx.get(kind::SINGLETON, REPLY_REVIEW))
-            .await
+        Ok(self.reply_reviews().await?.pop())
+    }
+
+    /// Distinct stopped chains waiting for direction, oldest first.
+    pub async fn reply_reviews(&self) -> Result<Vec<MessageRef>> {
+        self.run(|ctx| reviews(ctx)).await
     }
 
     /// Configure this principal's consent manifest and operator allow-lists (§12.9, F3). A

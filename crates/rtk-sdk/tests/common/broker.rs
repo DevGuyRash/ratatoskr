@@ -784,6 +784,10 @@ where
         self.inner.fence_next.store(count, Ordering::SeqCst);
     }
 
+    pub fn remaining_quorum_answers(&self) -> usize {
+        self.inner.quorum_answers.lock().unwrap().len()
+    }
+
     pub fn answer_quorums(
         &self,
         answers: impl IntoIterator<Item = Result<rtk_broker::quorum::QuorumDecision, Outcome>>,

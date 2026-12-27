@@ -70,9 +70,28 @@ pub enum VerifiedWithinPolicy {
     Within(#[schemars(with = "Via<DurationMs>")] DurationMs),
 }
 
+/// One device of a member. Null declarations are unknown. Signatures authenticate
+/// the declaration and do not establish the remote platform or its current availability.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MemberClassView {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    #[schemars(with = "Via<DeviceId>")]
+    pub device: DeviceId,
+    /// Established by MLS membership for this endpoint alone, never for its delegates.
+    #[schemars(with = "Via<ReachClass>")]
+    pub endpoint_reach: ReachClass,
+    #[schemars(with = "Option<Via<EnforcementClass>>")]
+    pub declared_enforcement: Option<EnforcementClass>,
+    #[schemars(with = "Option<Via<WakeTier>>")]
+    pub declared_wake_tier: Option<WakeTier>,
+}
+
 /// Current visible space and its earned label.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SpaceView {
+    #[serde(default)]
+    pub member_classes: Vec<MemberClassView>,
     /// Full applied template policy (§6.15). Older daemons omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(serialize_with = "super::messaging::visible_policy")]
@@ -499,6 +518,9 @@ pub enum QuorumTarget {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QuorumArrangeRequest {
+    /// Evaluate locally without telling the broker the condition.
+    #[serde(default)]
+    pub private: bool,
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
     /// Chosen by the caller. Arranging the same one again reads how it stands.
@@ -522,6 +544,9 @@ pub struct QuorumArrangeRequest {
 /// A quorum wake as it stands.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct QuorumView {
+    /// Evaluate locally without telling the broker the condition.
+    #[serde(default)]
+    pub private: bool,
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
     #[schemars(with = "Via<RequestId>")]
@@ -1106,6 +1131,14 @@ pub struct StateReadRequest {
     #[serde(deserialize_with = "page_limit")]
     #[schemars(range(min = 1, max = 256))]
     pub limit: u32,
+}
+
+/// A followed register to read with state.read (§6.13, §11.7).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FollowedRegisterRef {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    pub register: String,
 }
 
 /// Compare-and-set register write; the wire record owns the value and CAS token.

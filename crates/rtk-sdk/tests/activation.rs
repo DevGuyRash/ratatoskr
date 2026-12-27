@@ -211,6 +211,41 @@ fn messages(wakes: &[rtk_sdk::WokenMessage]) -> Vec<MessageRef> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_omitted_request_accounts_for_its_constraints() {
+    let t = Pair::new(9961).await;
+    let (request, message) = t.asks().await;
+    t.held(message).await;
+    let id = t
+        .alice
+        .endpoint
+        .add_request_constraints(
+            t.space,
+            request,
+            [rtk_policy::Constraint::NoExternalEffects].into(),
+        )
+        .await
+        .unwrap();
+    t.a.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&t.bob.endpoint, || async {
+        t.bob
+            .endpoint
+            .inherited_constraints(t.space, request)
+            .await
+            .unwrap()
+            .as_set()
+            .contains(&rtk_policy::Constraint::NoExternalEffects)
+    })
+    .await;
+    let page = t.bob.endpoint.open_request_page(0).await.unwrap();
+    assert!(page.items.is_empty());
+    assert_eq!(
+        (page.omitted, page.omitted_constraints, page.unreadable),
+        (1, 1, 0)
+    );
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn slot_pressure_leaves_a_request_pending_and_never_reports_quiet_mail() {
     let t = Pair::new(9500).await;
     let quiet = t.sends(t.text("quiet", WakeLevel::None)).await;
@@ -421,6 +456,10 @@ async fn a_request_handled_by_a_run_is_settled_by_that_run_alone_after_a_restart
     let (request, message) = t.asks().await;
     t.held(message).await;
     let open = t.bob.endpoint.open_requests(16).await.unwrap();
+    assert_eq!(
+        t.bob.endpoint.open_request_page(0).await.unwrap().omitted,
+        1
+    );
     assert_eq!(open.len(), 1);
     assert_eq!((open[0].request, open[0].op.as_str()), (request, "send"));
 
@@ -837,6 +876,7 @@ async fn followed_registers_follow_the_threads_the_agent_follows() {
         ("side-plan".to_owned(), b"elsewhere".to_vec()),
     ];
     eventually(bob, || async { values().await == both }).await;
+    assert_eq!(bob.followed_register_page(1).await.unwrap().1, 1);
     bob.set_subscription(t.space, other, false).await.unwrap();
     assert_eq!(values().await, both[..1]);
     t.close().await;
@@ -1189,5 +1229,44 @@ async fn current_bundle_request_is_readable_without_waking_even_after_restart_an
         t.bob.endpoint.dispatch(message).await.unwrap().level,
         WakeLevel::None
     );
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn private_request_watch_counts_a_sequenced_claim() {
+    let t = Pair::new(9960).await;
+    let (request, message) = t.asks().await;
+    t.held(message).await;
+    let watch = rtk_sdk::QuorumWakeSpec {
+        space: t.space,
+        id: RequestId::from_bytes([8; 16]),
+        target: rtk_sdk::QuorumTarget::Request(request),
+        required: 1,
+        participants: [t.bob.principal].into(),
+        deadline: t.pki.now().saturating_add(DurationMs::from_hours(1)),
+        wake_targets: [t.bob.principal].into(),
+        wake: WakeLevel::Normal,
+        text: "claimed".into(),
+    };
+    let pending = t
+        .alice
+        .endpoint
+        .arrange_private_quorum(watch)
+        .await
+        .unwrap();
+    assert_eq!(pending.progress, rtk_sdk::QuorumProgress::Pending);
+    let id = t
+        .bob
+        .endpoint
+        .claim(t.space, t.thread, request, rtk_types::Generation(1))
+        .await
+        .unwrap();
+    t.b.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&t.alice.endpoint, || async {
+        let records = t.alice.endpoint.quorums(Some(t.space)).await.unwrap();
+        records[0].arrived == [t.bob.principal].into()
+            && matches!(records[0].progress, rtk_sdk::QuorumProgress::Fired(_))
+    })
+    .await;
     t.close().await;
 }

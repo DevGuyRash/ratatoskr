@@ -501,6 +501,16 @@ async fn only_the_named_writers_write_a_restricted_register() {
             .await;
         }
     }
+    let mut query = page(p.space);
+    query.limit = 1;
+    for name in ["plan", "status"] {
+        let listed = completed(p.bob.call::<ops::StateList>(&query).await);
+        assert_eq!(listed.items.len(), 1);
+        assert_eq!(listed.items[0].space, p.space);
+        assert_eq!(listed.items[0].register, name);
+        query.cursor = listed.next_cursor;
+    }
+    assert!(query.cursor.is_none());
     p.role(1, "planner", &[], vec![bob]).await;
     assert_eq!(
         outcome(
@@ -631,6 +641,7 @@ async fn a_quorum_wake_fires_once_and_an_unmet_one_expires() {
     let first = p.send(&p.message(p.main, "please read")).await;
     let second = p.send(&p.message(p.main, "please read too")).await;
     let arrange = |quorum: u8, message, required, wait: DurationMs| QuorumArrangeRequest {
+        private: quorum == 1,
         space: p.space,
         quorum: RequestId::from_bytes([quorum; 16]),
         target: QuorumTarget::Message(message),
@@ -645,6 +656,7 @@ async fn a_quorum_wake_fires_once_and_an_unmet_one_expires() {
     let unmet = arrange(2, second, 2, DurationMs::from_secs(2));
     for quorum in [&met, &unmet] {
         let view = completed(p.alice.call::<ops::QuorumArrange>(quorum).await);
+        assert_eq!(view.private, quorum.private);
         assert_eq!((view.outcome, view.arrived), (None, Vec::new()));
     }
     let acknowledge = AckRequest {

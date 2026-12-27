@@ -1085,6 +1085,18 @@ async fn daemons_deliver_over_wss_long_poll_and_events() {
             Outcome::DurablyQueued
         );
         pair.reads(&pair.alice, "an answer").await;
+        for viewer in [&pair.alice, &pair.bob] {
+            let view = pair.view(viewer).await;
+            for (principal, device) in pair.people {
+                let member = view
+                    .member_classes
+                    .iter()
+                    .find(|row| row.device == device)
+                    .unwrap();
+                assert_eq!(member.principal, principal);
+                assert_eq!(member.endpoint_reach, rtk_types::ReachClass::R3);
+            }
+        }
     }
 }
 

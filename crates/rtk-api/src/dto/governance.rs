@@ -945,6 +945,9 @@ pub struct ConfirmRequest {
 /// made. Use `approval.propose` for agreement or `approval.reject` for refusal.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ApprovalAskView {
+    /// A local controller question. Resolve by directed reply, never by signing an approval.
+    #[serde(default)]
+    pub reply_review: bool,
     #[schemars(with = "Via<MessageRef>")]
     pub message: MessageRef,
     #[schemars(with = "Via<PrincipalId>")]

@@ -2509,7 +2509,7 @@ async fn read_quorums<T: FrameTransport>(
     let mut frames = Vec::new();
     // Each is asked about anew, so an answer that never came is not waited for.
     inflight.quorums.clear();
-    for watch in endpoint.run(crate::quorum::due).await? {
+    for watch in endpoint.run_changed(crate::quorum::due).await? {
         let corr = session.corr();
         inflight.quorums.insert(corr, watch.id);
         frames.push(Frame::wrap(corr, &watch)?);

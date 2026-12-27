@@ -87,7 +87,8 @@ mod acceptance;
 mod acknowledgment;
 mod activation;
 pub use activation::{
-    ActivationEnd, ActivationRun, FollowedRegister, OpenRequest, Unread, UnreadPage, WokenMessage,
+    ActivationEnd, ActivationRun, FollowedRegister, OpenRequest, OpenRequestPage, Unread,
+    UnreadPage, WokenMessage,
 };
 mod admission_key;
 pub use acceptance::{AcceptanceView, EvidenceCitation};
@@ -403,7 +404,7 @@ pub use secret_gate::SecretGateState;
 pub use secret_standing::{GivenSecret, SecretEnd, SecretGift, SecretStanding};
 pub use secret_word::SECRET_WORD_LASTS;
 pub use space::{
-    AirlockItem, DirectSpace, IncomingDirect, Invitation, JoinDecision, JoinOffer,
+    AirlockItem, DirectSpace, IncomingDirect, Invitation, JoinDecision, JoinOffer, MemberClasses,
     MembershipChanges, PendingAdmission, PolicyStatement, RegisterWriters, SpaceInfo, SpaceKind,
     SpacePolicy, SpacePosition, SpaceState, Welcome,
 };
