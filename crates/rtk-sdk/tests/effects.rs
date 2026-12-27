@@ -5275,6 +5275,7 @@ async fn second_holder_with_the_answer_finishes_after_the_third_disappears() {
 enum End {
     BeforeCopy,
     LocalOnly,
+    RetryRefused,
     ReservedLast,
     Resume,
     Interrupted,
@@ -5346,6 +5347,11 @@ async fn extension_replay_after_local_reservation_reopens_on_restart() {
     extension_handover(End::LocalOnly).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn extension_replay_fresh_invocation_after_pb1_keeps_prior_send_open() {
+    extension_handover(End::RetryRefused).await;
+}
+
 fn replay_rows(member: &Member) -> i64 {
     rusqlite::Connection::open(&member.db)
         .unwrap()
@@ -5368,7 +5374,7 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
         End::Abandoned => ResultStatus::Failed(Outcome::OutcomeUnknown { reason: None }),
         End::ReservedLast
         | End::BeforeCopy
-        | End::LocalOnly
+        | End::LocalOnly | End::RetryRefused
         | End::Resume
         | End::Interrupted
         | End::Settled
@@ -5483,7 +5489,7 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
             End::Resume
         } else if matches!(
             end,
-            End::Resume | End::ReservedLast | End::BeforeCopy | End::LocalOnly
+            End::Resume | End::ReservedLast | End::BeforeCopy | End::LocalOnly | End::RetryRefused
         ) {
             End::Interrupted
         } else {
@@ -5506,7 +5512,7 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
         End::Resume
             | End::ReservedLast
             | End::BeforeCopy
-            | End::LocalOnly
+            | End::LocalOnly | End::RetryRefused
             | End::NotDone
             | End::Abandoned
     ) {
@@ -5707,7 +5713,7 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
     if !marked
         && !matches!(
             end,
-            End::Interrupted | End::Resume | End::ReservedLast | End::BeforeCopy | End::LocalOnly
+            End::Interrupted | End::Resume | End::ReservedLast | End::BeforeCopy | End::LocalOnly | End::RetryRefused
         )
     {
         t.c.synchronize_evidence(space).await.unwrap();
@@ -5745,7 +5751,7 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
         .unwrap();
     if matches!(
         end,
-        End::Resume | End::ReservedLast | End::BeforeCopy | End::LocalOnly
+        End::Resume | End::ReservedLast | End::BeforeCopy | End::LocalOnly | End::RetryRefused
     ) {
         let permit = question.unwrap();
         let saved = replacement
@@ -5759,7 +5765,7 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
         if end != End::Resume {
             assert_eq!(replay_rows(&t.carol), 1);
             let boundary = match end {
-                End::LocalOnly => "executor.pb1",
+                End::LocalOnly | End::RetryRefused => "executor.pb1",
                 End::BeforeCopy => "executor.before_attempt_copy",
                 _ => "executor.pb2",
             };
@@ -5796,7 +5802,7 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
                 a.close().await;
                 return;
             }
-            if end == End::LocalOnly {
+            if matches!(end,End::LocalOnly | End::RetryRefused) {
                 drop(replacement);
                 t.c.close().await;
                 t.carol.reopen(&t.pki).await;
@@ -5804,6 +5810,15 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
                 c.connected(WAIT).await.unwrap();
                 c.synchronize_evidence(space).await.unwrap();
                 let runner = EffectRunner::new(t.carol.endpoint.clone());
+                if end == End::RetryRefused {
+                    fake.queue(Disposition::FailBefore(422));
+                    fake.set_lookup_outage(true);
+                    let result = runner.run(&c,space,request,&system).await.unwrap();
+                    assert_eq!(fake.counts().requests,2);
+                    assert!(matches!(result,EffectOutcome::OutcomeUnknown{..}),"{result:?}");
+                    c.close().await;
+                    return;
+                }
                 let permit = runner
                     .open_extension_question(&c, space, request, &prefix, retention)
                     .await
