@@ -686,3 +686,65 @@ async fn repeated_and_over_budget_replies_stay_visible_without_another_badge() {
     assert!(t.alice.endpoint.replied_to(original).await.unwrap());
     t.close().await;
 }
+
+/// PRD §23.4: withdrawing the consent mechanism takes away what consent permits. It must not
+/// refuse the message itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reply_still_arrives_after_consent_manifests_are_withdrawn() {
+    let t = Team::new(Arc::new(SystemClock), 491).await;
+    let original = t.bob_sends(text(t.space, t.thread, "question")).await;
+    let withdrawal = rtk_policy::CapabilityWithdrawal {
+        capability: "consent.manifest".parse().unwrap(),
+        withdrawn_at: t.pki.now(),
+        reason: "retired locally".into(),
+    };
+    t.bob
+        .endpoint
+        .withdraw_capability(rtk_proto::Signed::sign(withdrawal, &t.pki.release).unwrap())
+        .await
+        .unwrap();
+    let id = t
+        .alice
+        .endpoint
+        .reply(original, t.thread, "answer".into(), None)
+        .await
+        .unwrap();
+    t.a.wait_accepted(id, WAIT).await.unwrap();
+    let reply = t.alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&t.bob.endpoint, || async {
+        t.bob.endpoint.inbox_entry(reply).await.unwrap().is_some()
+    })
+    .await;
+    assert!(
+        !t.bob
+            .endpoint
+            .inbox_entry(reply)
+            .await
+            .unwrap()
+            .unwrap()
+            .replied_to
+    );
+    assert!(!t.bob.endpoint.replied_to(original).await.unwrap());
+    let (id, _) = t
+        .alice
+        .endpoint
+        .send_mentions(
+            t.space,
+            t.thread,
+            "hey bob".into(),
+            vec![(t.bob.principal, 4, 7)],
+        )
+        .await
+        .unwrap();
+    let mention = t.delivered(&t.alice, &t.a, id, &t.bob).await;
+    assert!(
+        !t.bob
+            .endpoint
+            .inbox_entry(mention)
+            .await
+            .unwrap()
+            .unwrap()
+            .mentioned
+    );
+    t.close().await;
+}

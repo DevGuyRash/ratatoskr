@@ -285,7 +285,16 @@ pub(crate) fn evaluate(
     action: ConsentAction,
     world: &rtk_policy::ConsentWorld,
 ) -> Result<ConsentResult> {
-    crate::withdrawal::require_named(ctx.tx, "consent.manifest")?;
+    // Withdrawing the optional mechanism takes away permission, not
+    // delivery. A typed item error here would discard the whole message.
+    match crate::withdrawal::require_named(ctx.tx, "consent.manifest") {
+        Err(SdkError::Outcome(Outcome::CapabilityWithdrawn { .. })) => {
+            return Ok(ConsentResult::Deny {
+                revealed_rule: None,
+            });
+        }
+        result => result?,
+    }
     let identity = ctx.identity()?;
     let (manifest, policy) = crate::ops::consent_config(ctx.tx)?;
     Ok(rtk_policy::evaluate_private_consent(
