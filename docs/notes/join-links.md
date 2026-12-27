@@ -62,7 +62,7 @@ One reservation has a record at each of three places. The **broker** holds `tick
 | An earlier request of the device arrives after a later one, whether the broker ever saw it or not | not-found, for good. No record, and nothing moves: the later one keeps its place. One that was consumed answers as above | nothing: its earlier one is over | hears nothing of it |
 | Consume | reserved, before T, link and right stand → consumed. Otherwise → over, and the creator hears `not-admitted` | nothing | use asked → admits it: the Add, then the Welcome. Otherwise → over |
 | Consume again | consumed: yes again. Over: `not-admitted` again | nothing | as before |
-| The Add fails, or comes after the guest's consent ran out | consumed stays, and its place is spent | accepted → over, by the exchange | use asked → over, without a bar. A no from then on still bars, until the redeemer was told |
+| The Add fails, or comes after the guest's consent ran out | consumed stays, and its place is spent | accepted → over, by the exchange | use asked → over, without a bar. A no from then on still bars, until the broker has let the device go |
 | The person cancels | not told: reserved until T, or until the device redeems anew | asks, waits, invited → over at once. Accepted: `cas-conflict`. An answer still under way changes nothing | hears nothing: its yes ends at T |
 | The person or a rule of theirs declines the invitation | carries the word to the creator, which frees the place | invited → over | yes → over, without a bar |
 | A no, of the creator or of a rule | reserved → over. Consumed stays, and its place is spent. The device is barred in every case | → over, by the exchange, however far it is | undecided, yes, use asked → over, also when an answer is under way. In: `cas-conflict`, and only a removal helps |
@@ -74,7 +74,7 @@ One reservation has a record at each of three places. The **broker** holds `tick
 | Restart, at any point | everything is stored | goes on from its stored step | goes on from its stored step |
 | The answer is lost, or the look-up took too long | the same request gets the same answer | asks again | asks for the use, and says its yes or its no, again |
 
-A look of the redeemer that overlaps the consume which takes its use hears nothing new. Before T it never hears that its reservation is over. The broker can judge a consume just before T and store it just after. A look between the two, at T or later, still finds the use reserved and hears that it is over: the redeemer stops, and the place is spent.
+Before T, a look of the redeemer that overlaps the consume which takes its use never hears that its reservation is over. The broker can judge a consume just before T and store it just after. A look between the two, at T or later, still finds the use reserved and hears that it is over: the redeemer stops, and the place is spent.
 
 One place can know more than another for a while. These four states are reached without anybody doing anything unusual, by a stop, a lost answer or a person who takes their time:
 
