@@ -14994,6 +14994,60 @@
         ],
         "type": "object"
       },
+      "PreparedRecovery": {
+        "properties": {
+          "approval_threshold": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer",
+            "maximum": 18446744073709551615
+          },
+          "creator": {
+            "$ref": "#/components/schemas/PrincipalId"
+          },
+          "guidance": {
+            "type": "string"
+          },
+          "invitation_only": {
+            "type": "boolean"
+          },
+          "members": {
+            "items": {
+              "$ref": "#/components/schemas/PrincipalId"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "role_holders": {
+            "additionalProperties": {
+              "items": {
+                "$ref": "#/components/schemas/PrincipalId"
+              },
+              "type": "array"
+            },
+            "type": "object"
+          },
+          "roles": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "members",
+          "roles",
+          "role_holders",
+          "creator",
+          "invitation_only",
+          "approval_threshold",
+          "guidance"
+        ],
+        "type": "object"
+      },
       "PrincipalId": {
         "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
         "type": "string"
@@ -32753,6 +32807,284 @@
         "oneOf": [
           {
             "additionalProperties": false,
+            "description": "Sign the continuous history checked here for the chosen operator's inspection.",
+            "properties": {
+              "offer": {
+                "type": "string"
+              },
+              "step": {
+                "const": "history",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "offer"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Review the last common checkpoint. After confirmation return this person's ballot.",
+            "properties": {
+              "members": {
+                "default": null,
+                "description": "The old members continuing together. Omit for everyone. Both people continue in a direct space.",
+                "items": {
+                  "$ref": "#/components/schemas/PrincipalId"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "offer": {
+                "type": "string"
+              },
+              "reports": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "step": {
+                "const": "appoint",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "offer",
+              "reports"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Check the whole quorum and retain the same appointment on retry.",
+            "properties": {
+              "ballots": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "offer": {
+                "type": "string"
+              },
+              "step": {
+                "const": "certify",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "offer",
+              "ballots"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Ask the original executor for positive evidence. Never repeat the call.",
+            "properties": {
+              "request": {
+                "$ref": "#/components/schemas/RequestId"
+              },
+              "space": {
+                "$ref": "#/components/schemas/SpaceId"
+              },
+              "step": {
+                "const": "reconcile",
+                "type": "string"
+              },
+              "work": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "space",
+              "request",
+              "work"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Retrieve the quorum certificate kept on this device after a restart.",
+            "properties": {
+              "space": {
+                "$ref": "#/components/schemas/SpaceId"
+              },
+              "step": {
+                "const": "appointed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "space"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Review this person's participation in exactly the certified group.",
+            "properties": {
+              "certificate": {
+                "type": "string"
+              },
+              "step": {
+                "const": "agree",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "certificate"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Confirm all the members' separate agreements and prepare their archive.",
+            "properties": {
+              "agreements": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "certificate": {
+                "type": "string"
+              },
+              "step": {
+                "const": "assemble",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "certificate",
+              "agreements"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Issue the agreed group's invitations on the elected organizer's consenting device.",
+            "properties": {
+              "space": {
+                "$ref": "#/components/schemas/SpaceId"
+              },
+              "step": {
+                "const": "invitations",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "space"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Sign the agreed opening for the operator after issuing invitations.",
+            "properties": {
+              "space": {
+                "$ref": "#/components/schemas/SpaceId"
+              },
+              "step": {
+                "const": "opening",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "space"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Install the operator receipt and open the group on the organizer's device.",
+            "properties": {
+              "receipt": {
+                "type": "string"
+              },
+              "step": {
+                "const": "activate",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "receipt"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Commit the consenting member once. Repeat to retrieve the same Welcome.",
+            "properties": {
+              "offer": {
+                "type": "string"
+              },
+              "step": {
+                "const": "admit",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "offer"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Join on the device that consented and retire the original space.",
+            "properties": {
+              "receipt": {
+                "type": "string"
+              },
+              "step": {
+                "const": "enter",
+                "type": "string"
+              },
+              "welcome": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "receipt",
+              "welcome"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Answer just this member's invitation with an ordinary signed admission offer.",
+            "properties": {
+              "invitation": {
+                "type": "string"
+              },
+              "step": {
+                "const": "consent",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "invitation"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
             "description": "Record that the human knows the space is contradicted. It stays stopped.",
             "properties": {
               "space": {
@@ -32939,7 +33271,7 @@
           },
           "space": {
             "$ref": "#/components/schemas/SpaceId",
-            "description": "The new space."
+            "description": "The destination for a move, the original space for reconciliation."
           }
         },
         "required": [
@@ -32974,6 +33306,17 @@
               "$ref": "#/components/schemas/EvidenceGapView"
             },
             "type": "array"
+          },
+          "prepared": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PreparedRecovery"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Where the members have agreed but the new space is not serving."
           },
           "recovered_from": {
             "anyOf": [
@@ -73729,7 +74072,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.recover/1"
+                          "const": "cli.json.space.recover/2"
                         }
                       }
                     }
@@ -73752,9 +74095,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Take one step of a recovery: acknowledge what happened, or go on in a new space without the member the evidence names.",
+        "summary": "Acknowledge a loss, agree on a fresh destination or recover without the member the evidence names.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.recover/1",
+        "x-rtk-json-capability": "cli.json.space.recover/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -73763,11 +74106,13 @@
           "cas-conflict",
           "ceremony-required",
           "declined-by-recipient-policy",
+          "dependency-missing",
           "device-duplicate",
           "failed",
           "fenced",
           "handle-retired",
           "handle-unavailable",
+          "header-mismatch",
           "journal-unavailable",
           "leave-pending",
           "malformed",
@@ -73883,7 +74228,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.recovery/1"
+                          "const": "cli.json.space.recovery/2"
                         }
                       }
                     }
@@ -73908,7 +74253,7 @@
         },
         "summary": "Show what stops work in a space, whose evidence says so, and how its members can go on.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.recovery/1",
+        "x-rtk-json-capability": "cli.json.space.recovery/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",

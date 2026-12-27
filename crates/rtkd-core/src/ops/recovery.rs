@@ -78,7 +78,7 @@ async fn status(
         role_holders:a.role_holders.clone(),
         creator:a.creator,
         invitation_only:true,
-        approval_threshold:a.approval_threshold,
+        approval_threshold:a.approval_threshold as u64,
         guidance: "The members agreed. The new group is not serving yet. Read each message with its original space ID. Old links and drop boxes do not move. Ask their creators to review them. Keep unfinished actions and withdrawals with the old space.".into(),
     });
     let recovered_from = if let Some(a) = archive {

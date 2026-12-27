@@ -36,7 +36,7 @@ pub struct PreparedRecovery {
     #[schemars(with = "Via<PrincipalId>")]
     pub creator: PrincipalId,
     pub invitation_only: bool,
-    pub approval_threshold: usize,
+    pub approval_threshold: u64,
     pub guidance: String,
 }
 

@@ -1476,16 +1476,16 @@
     "schema": "cli.json.space.policy.set_threshold/1"
   },
   "space.recover": {
-    "outcomes": "ad866ab7b114293a484dca248af184241fcf22f4fc2cf8002d7b53dd09ffcb6f",
-    "request": "5c1a37d22177b80a3edb4536bb2ae1c657f6b2c077bd8f323526b9077331c7eb",
-    "response": "6cf0d43a66fc965117bc44683b8366f59b6763306f803cbd4c46a8f7338ec42a",
-    "schema": "cli.json.space.recover/1"
+    "outcomes": "d7340dc7bcee63f72547b93784f4f83f7f2ff3e42d978f6176ac7ce772ee560f",
+    "request": "41410226f0a7080535dad6ca66f0a4a100059dc74ba5a6be43dccc3990cf88b4",
+    "response": "092cf697d6cd4d59763eef41420a742df641207ea7ed63a2a47c114659277235",
+    "schema": "cli.json.space.recover/2"
   },
   "space.recovery": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
-    "request": "c7a683a70c3c7645e0e442a5c07fbce964124786d4e8839ebc6a870709187ff6",
-    "response": "3ffe3c7b0ba539940e727f5e0ac477b23db84b05e08753c535cd6627c7cafaca",
-    "schema": "cli.json.space.recovery/1"
+    "request": "0560b6569f6e796cfe37937731144b4e979267c4a25ba9dd537063a91990d5d8",
+    "response": "621d2c171609c4d86e9956d4616b63acf1c8ecee0ca1982853ba1db3427c1297",
+    "schema": "cli.json.space.recovery/2"
   },
   "space.remove": {
     "outcomes": "d82725ac15bd420066b3b05902b471b55711b5fe4636f04eca9d03f3bd9c334f",
