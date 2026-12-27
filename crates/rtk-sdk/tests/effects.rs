@@ -850,6 +850,9 @@ async fn takeover_at<P, J>(
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
     J: rtk_store::JournalStore + Send + Sync + 'static,
 {
+    if op == CHARGE_E2 {
+        broker.serve_evidence();
+    }
     let ca = TestCa::new();
     let fake = ExternalFake::start(&ca, mode).await;
     let port = broker.listen_wss(&ca).await;
@@ -1059,6 +1062,7 @@ async fn a_third_executor_reports_both_possible_e2_duplicates() {
     use rtk_testkit::ExternalRequest::{Lookup, Send};
     let _serial = FAILPOINTS.lock().await;
     let t = team(3181, PrincipalKind::Agent).await;
+    t.broker.serve_evidence();
     let ca = TestCa::new();
     let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
     let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
@@ -3010,6 +3014,89 @@ async fn effect_retention_classification_consumes_the_configured_retry_and_redri
     assert_eq!(system.uses.lock().unwrap().len(), 1);
     p.a.close().await;
     p.b.close().await;
+}
+
+/// §10.2. Two interrupted calls, then a fresh runner with the second
+/// in its local log. Use a signed history with the first attempt dated
+/// across the retention boundary so the live request's grant stays valid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_interrupted_e2_call_cannot_renew_the_providers_window() {
+    use rtk_crypto::KeyStore;
+    use rtk_proto::{AttemptEvent, EvidenceEvent, JournalEntry, JournalHead, Scope, Signed};
+    let _serial = FAILPOINTS.lock().await;
+    for days in [29, 31] {
+        let p = pair(CHARGE_E2, 3270 + days).await;
+        let ca = TestCa::new();
+        let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+        let network = loopback_network(&ca, p.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+        let system = HttpSystem::new(network, Limits::default(), e2_target(&fake));
+        let (space, request) = (p.space, p.request);
+        let endpoint = &p.bob.endpoint;
+        let runner = EffectRunner::new(endpoint.clone());
+        for count in 1..=2 {
+            failpoints::set("executor.pb3", Action::Error);
+            let interrupted = runner.run(&p.b, space, request, &system).await;
+            failpoints::remove("executor.pb3");
+            assert!(interrupted.is_err());
+            assert_eq!(fake.counts().performed, count);
+        }
+        let mut entries = p.broker.evidence_entries(space).await;
+        assert_eq!(entries.len(), 2);
+        let EvidenceEvent::Attempt(first) = EvidenceEvent::from_body(entries[0].body()).unwrap()
+        else {
+            panic!("missing first attempt")
+        };
+        let key = p
+            .bob
+            .keystore
+            .signing_key(rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap();
+        let mut first = first.record().statement.clone();
+        first.time = p
+            .pki
+            .now()
+            .checked_sub(DurationMs::from_days(days))
+            .unwrap();
+        let earlier = EvidenceEvent::Attempt(Box::new(
+            AttemptEvent::new(Signed::sign(first, &key).unwrap(), None, BTreeSet::new()).unwrap(),
+        ));
+        entries[0] = JournalEntry::after(
+            &JournalHead::genesis(Scope::Space(space)),
+            entries[0].generation(),
+            earlier.dedup_key().unwrap(),
+            earlier.to_body().unwrap(),
+        )
+        .unwrap();
+        entries[1] = JournalEntry::after(
+            &entries[0].head(),
+            entries[1].generation(),
+            entries[1].dedup_key(),
+            entries[1].body().to_vec(),
+        )
+        .unwrap();
+        let nonce = endpoint.begin_evidence_replay(space).await.unwrap();
+        let head = endpoint.replay_evidence(space, entries).await.unwrap();
+        let proof = p.broker.signs(rtk_sdk::EvidenceHead {
+            space,
+            nonce,
+            head,
+            at: p.pki.now(),
+            claims: [(request, Generation(1))].into(),
+        });
+        endpoint.finish_evidence_replay(proof, None).await.unwrap();
+        let fresh = EffectRunner::new(endpoint.clone());
+        let outcome = fresh.run(&p.b, space, request, &system).await.unwrap();
+        if days == 29 {
+            assert!(matches!(outcome, EffectOutcome::Done { .. }));
+            assert_eq!(fake.counts().requests, 3);
+        } else {
+            assert!(matches!(outcome, EffectOutcome::OutcomeUnknown { .. }));
+            assert_eq!(fake.counts().requests, 2);
+        }
+        p.a.close().await;
+        p.b.close().await;
+    }
 }
 
 // A retired reconciler's authentic records must not block replay, but forged ones must.

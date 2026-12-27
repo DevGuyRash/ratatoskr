@@ -548,7 +548,7 @@ impl EffectRunner {
             let known = self.attempt_copies(log.effect, true).await?;
             self.endpoint
                 .run(move |ctx| {
-                    inherit_duplicates(ctx, &mut log, &known)?;
+                    inherit_e2_history(ctx, &mut log, &known)?;
                     log.disclosure = None;
                     log.approvals.clear();
                     journaled_elsewhere(ctx, &mut log, record)?;

@@ -333,6 +333,11 @@ impl EffectMachine {
     pub fn record(&self) -> Option<&Signed<AttemptRecord>> {
         self.record.as_ref()
     }
+    /// Bound recovery of the current key by the first attempt already
+    /// stored for this epoch (§10.2). A later retry cannot renew it.
+    pub fn limit_key_window(&mut self, first: Timestamp) {
+        self.first_attempt_at = Some(self.first_attempt_at.map_or(first, |at| at.min(first)));
+    }
     pub fn external_key(&self, key: &EffectKey) -> ExtKey {
         ExtKey(rtk_crypto::ext_key(key, &self.effect, self.epoch))
     }

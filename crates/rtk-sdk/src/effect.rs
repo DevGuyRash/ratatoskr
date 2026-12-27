@@ -444,6 +444,9 @@ struct AttemptLog {
     extension: Option<settlement::ExtensionLookup>,
     /// The result message.
     result: Option<OutboxId>,
+    /// First attempt under this key, including an earlier holder's (§10.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_started: Option<Timestamp>,
     /// Possible and reported duplicates (§10.2 duplicate accounting).
     duplicates: u64,
     /// The evidence of earlier attempts is incomplete: never executed again until reconciled.
@@ -956,6 +959,7 @@ impl EffectRunner {
                         response: None,
                         extension: None,
                         result: None,
+                        key_started: None,
                         duplicates: 0,
                         evidence_gap: false,
                         resolutions: Vec::new(),
@@ -1271,7 +1275,7 @@ impl EffectRunner {
                 (log, records) = self
                     .endpoint
                     .run(move |ctx| {
-                        inherit_duplicates(ctx, &mut log, &records)?;
+                        inherit_e2_history(ctx, &mut log, &records)?;
                         Ok((log, records))
                     })
                     .await?;
@@ -1440,6 +1444,12 @@ impl EffectRunner {
             }
         }
 
+        if classification.class() == EffectClass::E2
+            && deciding(&log).is_none()
+            && let Some(first) = log.key_started
+        {
+            machine.limit_key_window(first);
+        }
         let mut run = Run {
             runner: self,
             client,
@@ -1475,6 +1485,7 @@ impl EffectRunner {
                         // One deliberate re-run under the next attempt epoch (§10.2): the resolved
                         // attempt and its evidence gap are settled by the reconciler's record.
                         log.record = None;
+                        log.key_started = None;
                         log.disclosure = None;
                         log.approvals.clear();
                         log.record_acked = false;
@@ -1546,6 +1557,15 @@ impl EffectRunner {
                 copies.retain(|record| record.statement.args_commitment.0 == expected);
             }
             if !copies.is_empty() {
+                let copies = self
+                    .endpoint
+                    .run(move |ctx| {
+                        Ok(ordered_attempts(ctx, space, request, &copies)?
+                            .into_iter()
+                            .cloned()
+                            .collect::<Vec<_>>())
+                    })
+                    .await?;
                 let args = self.args(space, request).await?;
                 let mut action = RecoveryAction::Reconcile;
                 for record in &copies {
@@ -1703,9 +1723,7 @@ impl EffectRunner {
                     // Authenticated journal records supersede non-authoritative copies.
                     all.insert(key, copy);
                 }
-                let mut verified: Vec<_> = all.into_values().collect();
-                verified.sort_by_key(|record| record.statement.time);
-                Ok(verified)
+                Ok(all.into_values().collect())
             })
             .await
     }
@@ -2369,6 +2387,15 @@ fn latest_of<'a>(
     request: RequestId,
     records: impl IntoIterator<Item = &'a Signed<AttemptRecord>>,
 ) -> Result<Option<&'a Signed<AttemptRecord>>> {
+    Ok(ordered_attempts(ctx, space, request, records)?.pop())
+}
+
+fn ordered_attempts<'a>(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    records: impl IntoIterator<Item = &'a Signed<AttemptRecord>>,
+) -> Result<Vec<&'a Signed<AttemptRecord>>> {
     let settled: BTreeSet<AttemptId> = resolutions(ctx, space, request)?
         .iter()
         .map(|resolution| resolution.attempt_id)
@@ -2390,7 +2417,7 @@ fn latest_of<'a>(
         ordered.push((order, record));
     }
     ordered.sort_by_key(|(order, _)| *order);
-    Ok(ordered.pop().map(|(_, record)| record))
+    Ok(ordered.into_iter().map(|(_, record)| record).collect())
 }
 
 fn holds_reconcile(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
@@ -2784,7 +2811,7 @@ fn take_over_latest(
 /// permits were unused. Within one key epoch, every attempt after the
 /// first may have duplicated an earlier send. Keep a local count when
 /// the latest attempt is still our own (we know our unused permits).
-fn inherit_duplicates(
+fn inherit_e2_history(
     ctx: &Ctx<'_>,
     log: &mut AttemptLog,
     records: &[Signed<AttemptRecord>],
@@ -2792,7 +2819,7 @@ fn inherit_duplicates(
     let Some(latest) = latest_of(ctx, log.space, log.request, records)? else {
         return Ok(());
     };
-    if latest.statement.effect_class != EffectClass::E2 || log.record.as_ref() == Some(latest) {
+    if latest.statement.effect_class != EffectClass::E2 {
         return Ok(());
     }
     let position = |attempt| {
@@ -2808,17 +2835,26 @@ fn inherit_duplicates(
         }
     }
     let mut sends = 0_u64;
+    let mut first = None;
     for record in records {
         let attempt = &record.statement;
         if attempt.request_id == log.request
             && attempt.effect_id == log.effect
             && attempt.effect_class == EffectClass::E2
-            && position(attempt.attempt_id)? > last_closed
+            && let Some(seq) = position(attempt.attempt_id)?
+            && Some(seq) > last_closed
         {
+            let start = (seq, attempt.time);
+            first = Some(first.map_or(start, |old| start.min(old)));
             sends += 1;
         }
     }
-    log.duplicates = log.duplicates.max(sends.saturating_sub(1));
+    if let Some((_, at)) = first {
+        log.key_started = Some(log.key_started.map_or(at, |prior| prior.min(at)));
+    }
+    if log.record.as_ref() != Some(latest) {
+        log.duplicates = log.duplicates.max(sends.saturating_sub(1));
+    }
     Ok(())
 }
 
@@ -2895,7 +2931,7 @@ pub(crate) fn adopt_journaled_attempts(ctx: &Ctx<'_>, only: Option<SpaceId>) -> 
             }
         }
         if !same {
-            inherit_duplicates(ctx, &mut log, &journaled)?;
+            inherit_e2_history(ctx, &mut log, &journaled)?;
             log.disclosure = None;
             log.approvals.clear();
         }
@@ -3165,6 +3201,10 @@ impl<S: ExternalSystem> Run<'_, S> {
             // Recreating a machine or resending this attempt after PB1 must not reset or
             // increment the durable total (§10.2).
             log.duplicates = log.duplicates.saturating_add(1);
+        }
+        if machine.classification().class() == EffectClass::E2 {
+            log.key_started
+                .get_or_insert_with(|| log.record.as_ref().map_or(now, |r| r.statement.time));
         }
         log.extension = self.extension.clone();
         log.record = Some(signed);
@@ -3610,7 +3650,6 @@ impl<S: ExternalSystem> Run<'_, S> {
         mut machine: EffectMachine,
         ext_key: ExtKey,
     ) -> Result<RunStep> {
-        let now = self.endpoint().now();
         let permit = match log.record.as_ref() {
             Some(_) => permit_of(&log, ext_key)?,
             None => EffectPermit {
@@ -3625,7 +3664,9 @@ impl<S: ExternalSystem> Run<'_, S> {
                 disclosure: None,
             },
         };
-        match self.system.lookup(&permit).await {
+        let answer = self.system.lookup(&permit).await;
+        let now = self.endpoint().now();
+        match answer {
             LookupAnswer::Found(response) if log.record.is_some() => {
                 let attempt = permit.attempt;
                 let details = self.seal_details(&log, attempt, &response).await?;
