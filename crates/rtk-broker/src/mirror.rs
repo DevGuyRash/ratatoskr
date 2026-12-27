@@ -501,7 +501,7 @@ impl Reader {
     }
 }
 pub(crate) fn reader(file: &Path) -> BrokerResult<(WitnessedHeads, Reader)> {
-    let heads = read_heads(&file.with_extension("complete"))?;
+    let heads = read_heads(file)?;
     Ok((heads, Reader::open(file)?))
 }
 
@@ -629,15 +629,58 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
     heads.check_extension(Some(&expected), SystemClock.now())?;
     // A larger position alone proves no extension. Check each old anchor
     // against the decrypted entry at exactly that position in the returned chain.
-    let mut anchors: std::collections::BTreeMap<_, _> = streams(&expected)
-        .map(|(kind, h)| ((kind, h.scope), h))
-        .collect();
+    let mut anchors = std::collections::BTreeMap::new();
+    let mut include = |snapshot: &WitnessedHeads| -> BrokerResult<()> {
+        for (kind, head) in streams(snapshot) {
+            if let Some(hash) = anchors.insert((kind, head.scope, head.position), head.hash)
+                && hash != head.hash
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    };
+    include(&expected)?;
     let pending = config.state.dir.join(PENDING);
     if pending.try_exists().map_err(|_| invalid())? {
         let interrupted = read_heads(&pending)?;
         interrupted.check_extension(Some(&expected), SystemClock.now())?;
         heads.check_extension(Some(&interrupted), SystemClock.now())?;
-        anchors.extend(streams(&interrupted).map(|(kind, h)| ((kind, h.scope), h)));
+        include(&interrupted)?;
+    }
+    let mut unchecked = Vec::new();
+    for pin in config.federation.iter().flat_map(|f| &f.peers) {
+        if matches!(source, Source::Partner(name) if name==pin.name) {
+            continue;
+        }
+        let Ok(Ok((_, other))) = tokio::time::timeout(
+            Duration::from_secs(15),
+            crate::federation::Fetch::connect(config, &pin.name, &keys),
+        )
+        .await
+        else {
+            unchecked.push(pin.name.clone());
+            continue;
+        };
+        if other.policy != expected.policy || other.log_key != expected.log_key {
+            return Err(invalid());
+        }
+        other.check_extension(None, SystemClock.now())?;
+        if let Some((kind, h)) = streams(&other).find(|(kind, h)| {
+            positions
+                .get(&(*kind, h.scope))
+                .is_none_or(|pos| *pos < h.position)
+        }) {
+            return Err(BrokerError::Config(format!(
+                "{} is ahead. Preserve its copy and recover through {} {:?} position {}",
+                pin.name,
+                if kind { "evidence" } else { "authority" },
+                h.scope,
+                h.position
+            )));
+        }
+        heads.check_extension(Some(&other), SystemClock.now())?;
+        include(&other)?;
     }
     let dir = tempfile::tempdir_in(&config.state.dir).map_err(|_| invalid())?;
     let staging = database(&dir.path().join("download"))?;
@@ -655,19 +698,24 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
             };
             let bytes = match &mut peer {
                 Transfer::Link(link) => {
+                    let missing = || {
+                        BrokerError::Config(format!(
+                            "partner transfer stopped at position {position} of {} in {:?}. The entry may be missing or the connection interrupted",
+                            end.position, end.scope
+                        ))
+                    };
                     tokio::time::timeout(Duration::from_secs(60), link.parts(false))
                         .await
-                        .map_err(|_| gap())?
+                        .map_err(|_| missing())?
+                        .map_err(|_| missing())?
                 }
-                Transfer::File(input) => record(input, MAX_SEALED),
-            }
-            .map_err(|_| gap())?;
+                Transfer::File(input) => record(input, MAX_SEALED).map_err(|_| gap())?,
+            };
             before = opened(&keys, kind, before, end, &bytes)
                 .map_err(|_| gap())?
                 .head();
-            if let Some(anchor) = anchors.get(&(kind, end.scope))
-                && anchor.position == position
-                && anchor.hash != before.hash
+            if let Some(hash) = anchors.get(&(kind, end.scope, position))
+                && *hash != before.hash
             {
                 return Err(gap());
             }
@@ -724,10 +772,16 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
     let additional = streams(&expected).fold(counts.iter().sum::<u64>(), |n, (_, head)| {
         n.saturating_sub(head.position)
     });
-    let report = format!(
+    let mut report = format!(
         "Independent heads were {} seconds old at recovery (oldest witness time). The partner supplied {additional} additional entries. Nobody can vouch for activity after the returned heads.",
         now.saturating_sub(signed)
     );
+    if !unchecked.is_empty() {
+        report.push_str(&format!(
+            " Could not compare with {}. Preserve any later evidence.",
+            unchecked.join(", ")
+        ));
+    }
     crate::witnessing::persist(&config.state.dir.join(RETURN_REPORT), report.as_bytes())?;
     boundary("prepared")?;
     let source = Reader(staging);
@@ -774,7 +828,7 @@ async fn restore<J: rtk_store::JournalStore>(
         let db = &journals[usize::from(kind)];
         let mut current = db.head(end.scope).await?;
         if current.position > end.position || current.generation > end.generation {
-            return Err(invalid());
+            return Err(BrokerError::Config("the store has advanced. If an earlier resume was interrupted after filling the journals, retry plain resume without --from-peer or --from-mirror".into()));
         }
         if current.position > 0 {
             let sealed: Signed<Sealed> =
@@ -849,6 +903,24 @@ pub(crate) fn steps(state: &Path) -> BrokerResult<Vec<Signed<Succession>>> {
     }
     decode(&crate::launch::read(&path)?)
 }
+/// Record a standalone broker's change of journal origin after a successful restore.
+pub async fn continue_log(config: &crate::BrokerConfig, to: &str) -> BrokerResult<()> {
+    let state = &config.state.dir;
+    let _held = crate::launch::hold(state).await?;
+    if crate::place::standing(state).map_err(|_| invalid())? != crate::place::Standing::Here {
+        return Err(BrokerError::Config(
+            "restore successfully first, then stop the broker".into(),
+        ));
+    }
+    let file = config.journal.witnessing.as_ref().ok_or_else(invalid)?;
+    let old = crate::launch::witnessing(&config.state_path(file))?;
+    rtk_kt::LogHead::empty(to)?;
+    if old.origin == to {
+        return Err(invalid());
+    }
+    record_succession(state, &old.origin, to)
+}
+
 /// Called under the stopped server's restore lock only after the ordinary restore
 /// checks succeed. Persist before switching origins, so a retry after a crash is safe.
 pub fn record_succession(state: &Path, from: &str, to: &str) -> BrokerResult<()> {

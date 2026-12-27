@@ -195,9 +195,17 @@ async fn lost_attempt_is_marked_and_cannot_repeat() {
         format!("{}\n{secret}\n", rtk_testkit::credential_api::S3_ACCESS_KEY).as_bytes(),
     );
     assert_ne!(older, latest);
+    let earlier = independent.path().join("earlier");
+    std::fs::write(
+        &earlier,
+        [&(older.len() as u32).to_be_bytes()[..], &older].concat(),
+    )
+    .unwrap();
     std::fs::write(&configuration.retained_heads, older).unwrap();
     let config = rtk_broker::BrokerConfig::load(&path).unwrap();
     let holder = remote.start(&env, pins, options()).await;
+    let error = recover(&config, Source::File(&earlier)).await.unwrap_err();
+    assert!(error.to_string().contains("ahead"), "{error}");
     assert_eq!(
         recover(&config, Source::Partner(&remote.name))
             .await
@@ -229,6 +237,24 @@ async fn lost_attempt_is_marked_and_cannot_repeat() {
     assert!(again.is_err());
     bob.close().await;
     launched.shutdown().await;
+    let standalone =
+        tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtk-broker", "rtk-broker"))
+            .await
+            .unwrap();
+    let output = tokio::process::Command::new(standalone)
+        .args(["--continue-journal-log", "owner.example/journals/2"])
+        .arg(&path)
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let steps: Vec<rtk_proto::Signed<rtk_broker::mirror::Succession>> =
+        rtk_codec::from_slice(&std::fs::read(directory.join("journal-successions.rce")).unwrap())
+            .unwrap();
+    assert_eq!(
+        steps[0].verify(&home.key).unwrap().to,
+        "owner.example/journals/2"
+    );
     holder.stop().await;
     s1.shutdown().await.unwrap();
     s2.shutdown().await.unwrap();

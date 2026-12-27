@@ -601,7 +601,7 @@ async fn resume(
          \nNot brought back: messages, attachments and new spaces from after the backup.{unwitnessed}{unknown}\n\
          \nNext:\n\
          1. Start it: rtkd server run --dir {dir}. The address in the connection file has to lead here.\n\
-         2. Compare the members and devices you removed in the last minutes before the loss with your own list, and repeat what is missing.\n\
+         2. Check your last removals, revocations and deletions, including burns. Repeat any missing from the restored state.\n\
          3. Every open invitation has ended. Issue new ones.\n\
          4. A member whose daemon starts again may have to confirm once that the server lost part of its record: `rtk space recover` with acknowledge-regression. A space in which somebody wrote after the backup stops, and its members start a new one.\n\
          5. Make a new backup now, and copy the heads again: rtkd server heads --dir {dir} --to PLACE",
