@@ -23,7 +23,31 @@ fn golden(name: &str, value: &impl serde::Serialize) {
 
 #[test]
 fn openapi_and_mcp_golden() {
-    golden("openapi.json", &openapi());
+    // Keep the changed public records visible on a remote schema failure.
+    let api = openapi();
+    for name in [
+        "SpaceRecoverRequest",
+        "SpaceRecoveryView",
+        "PreparedRecovery",
+    ] {
+        eprintln!("component {name} {}", api["components"]["schemas"][name]);
+    }
+    for id in ["space.recover", "space.recovery"] {
+        eprintln!(
+            "route {id} {}",
+            api["paths"][format!("/v1/operations/{id}")]
+        );
+    }
+    for tool in mcp_tools() {
+        if matches!(tool.name.as_str(), "space_recover" | "space_recovery") {
+            eprintln!(
+                "tool {} {}",
+                tool.name,
+                serde_json::to_value(&tool).unwrap()
+            );
+        }
+    }
+    golden("openapi.json", &api);
     golden("mcp.json", &mcp_tools());
     golden("exit-codes.json", &rtk_api::outcomes::exit_code_table());
     assert_eq!(openapi(), openapi());
@@ -513,6 +537,9 @@ fn compact_per_operation_schema_digests() {
     let rows: std::collections::BTreeMap<_, _> = operations().iter().map(|spec| {
         (spec.id.as_str(), json!({"schema":spec.schema_id(),"request":digest(&spec.request_schema()),"response":digest(&spec.response_schema()),"outcomes":digest(&json!(spec.outcomes().iter().map(rtk_api::outcomes::family).collect::<Vec<_>>()))}))
     }).collect();
+    for id in ["space.recover", "space.recovery"] {
+        eprintln!("digest {id} {}", rows[id]);
+    }
     golden("operation-digests.json", &rows);
 }
 
