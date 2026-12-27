@@ -808,17 +808,29 @@ async fn an_object_the_broker_did_not_write_closes_it_at_the_next_start() {
     // Nor did the burn. While the space's journal could not be read, nothing showed that, and
     // the message was withheld.
     let mut bob = Client::connect(process.addr, &env.ca, &bob_id).await;
-    let read = bob
-        .call(&rtk_proto::CursorRead {
-            space,
-            after: rtk_types::Seq(seq.0 - 1),
-            max: 1,
-        })
-        .await;
-    assert_eq!(
-        Item::from_frame(&read).and_then(|item| item.body()),
-        Some(b"not burned".to_vec())
-    );
+    let request = rtk_proto::CursorRead {
+        space,
+        after: rtk_types::Seq(seq.0 - 1),
+        max: 1,
+    };
+    // A cold membership lookup can exceed the broker's short read
+    // deadline. Retry only that refusal, never a missing or burned row.
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let item = loop {
+        let read = bob.call(&request).await;
+        if let Some(item) = Item::from_frame(&read) {
+            break item;
+        }
+        assert_eq!(refused(&read), Outcome::TargetUnavailable);
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "membership lookup stayed unavailable"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(item.space(), space);
+    assert_eq!(item.seq(), seq.0);
+    assert_eq!(item.body(), Some(b"not burned".to_vec()));
     bob.close().await;
     process.stop().await;
 }
