@@ -1026,7 +1026,7 @@ async fn finish_enrollment() {
         let world = connect_world(pki, alice).await;
         let authority = &world.pki.authority;
         let space = bare_space(&world).await;
-        let (bob, bob_client) = second_member(&world, space, seed).await;
+        let (bob, mut bob_client) = second_member(&world, space, seed).await;
         let made = ["read", "send", "invite", "declassify", "link:create:L1"];
         empower(&world, space, &bob, &made).await;
         let mut input = enrollment(&world, space);
@@ -1049,6 +1049,8 @@ async fn finish_enrollment() {
         bob.endpoint.drive_pending_joins(&bob_client).await.unwrap();
         let taken = bob_client.approved_enrollments(authority).await.unwrap();
         assert_eq!(taken.len(), 1, "{what}");
+        // Revoking the grant or removing its holder happens after the use.
+        clock.advance(DurationMs::from_secs(5));
 
         match what {
             "taken back" => {
@@ -1059,7 +1061,14 @@ async fn finish_enrollment() {
                 restate(&world, space, &bob, &["read", "send"]).await;
                 bob_client.enforce_links().await.unwrap();
             }
-            "expired" => drop(clock.advance(DurationMs::from_days(8))),
+            "expired" => {
+                // The broker session lasts only twelve hours. Come back on a
+                // new connection after the link expires, as the daemon does.
+                common::stopped(&bob_client).await;
+                clock.advance(DurationMs::from_days(8));
+                bob_client = connect(&world, &bob);
+                bob_client.connected(WAIT).await.unwrap();
+            }
             _ => {
                 let alice = &world.alice.endpoint;
                 let removed = alice.remove_device(space, bob.device).await.unwrap();
@@ -1079,7 +1088,10 @@ async fn finish_enrollment() {
         }
         let made = bob.endpoint.enroll_redeemer(&taken[0], authority.clone());
         let approval = made.await.unwrap();
-        bob_client.answer_enrollment(link, approval).await.unwrap();
+        bob_client
+            .answer_enrollment(link, approval)
+            .await
+            .expect(what);
         bob.endpoint.drive_pending_joins(&bob_client).await.unwrap();
         let left = bob_client.approved_enrollments(authority).await.unwrap();
         assert!(left.is_empty(), "{what}: done");
