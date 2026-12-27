@@ -135,16 +135,19 @@ impl OpenPgpCert {
         // so a damaged binding cannot silently disappear from the certificate.
         let mut rest = bytes;
         let mut checked = Vec::with_capacity(bytes.len());
-        let mut primary = false;
+        let mut primary = None;
         while let Some(mut body) = next_packet(rest)? {
             let start = rest;
             let header = body.packet_header();
             rest = match header.tag() {
-                Tag::PublicKey if !primary => {
-                    primary = true;
-                    body.skip()
+                Tag::PublicKey if primary.is_none() => {
+                    primary = Some(
+                        PublicKey::try_from_reader(header, &mut body)
+                            .map_err(|_| CryptoError::Malformed)?,
+                    );
+                    body.into_inner()
                 }
-                Tag::PublicSubkey if primary => {
+                Tag::PublicSubkey if primary.is_some() => {
                     let version = *body
                         .fill_buf()
                         .map_err(|_| CryptoError::Malformed)?
@@ -158,17 +161,17 @@ impl OpenPgpCert {
                         // every following signature, even a primary revocation.
                         rest = body.skip().map_err(|_| CryptoError::Malformed)?;
                         continue;
-                    } else {
-                        PublicSubkey::try_from_reader(header, &mut body)
-                            .map_err(|_| CryptoError::Malformed)?;
-                        body.into_inner()
                     }
+                    PublicSubkey::try_from_reader(header, &mut body)
+                        .map_err(|_| CryptoError::Malformed)?;
+                    body.into_inner()
                 }
-                Tag::Signature if primary => {
-                    let (_, tail) = read_signature(body)?;
+                Tag::Signature => {
+                    let (sig, tail) = read_signature(body)?;
+                    check_primary_digest(primary.as_ref().ok_or(CryptoError::Malformed)?, &sig)?;
                     Ok(tail)
                 }
-                Tag::UserId | Tag::UserAttribute | Tag::Trust if primary => body.skip(),
+                Tag::UserId | Tag::UserAttribute | Tag::Trust if primary.is_some() => body.skip(),
                 Tag::Padding => body.skip(),
                 _ => return Err(CryptoError::Malformed),
             }
@@ -209,6 +212,7 @@ impl OpenPgpCert {
         // GnuPG also emits PUBLIC KEY BLOCK armor for standalone revocation signatures.
         let (_, bytes) = decode_armor(armored)?;
         let signature = one_signature(&bytes)?.signature;
+        check_primary_digest(&cert.primary_key, &signature)?;
         let verified = match signature.typ() {
             Some(SignatureType::KeyRevocation) => signature.verify_key(&cert.primary_key).is_ok(),
             Some(SignatureType::SubkeyRevocation) => cert.public_subkeys.iter().any(|subkey| {
@@ -470,6 +474,47 @@ fn check_encryption(params: &PublicParams) -> Result<(), CryptoError> {
         PublicParams::RSA(rsa) if rsa.key.n().bit_width() >= MIN_RSA_BITS => Ok(()),
         _ => Err(CryptoError::UnsupportedAlgorithm),
     }
+}
+
+// rPGP 0.21 could verify these signatures. Dropping one as invalid in
+// 0.23 can restore a revoked key or an older, less restrictive binding.
+fn check_primary_digest(primary: &PublicKey, sig: &Signature) -> Result<(), CryptoError> {
+    let (PublicParams::ECDSA(curve), Some(config)) = (primary.public_params(), sig.config()) else {
+        return Ok(());
+    };
+    // RFC 9580 §5.2.3.2 caps the P-521 requirement at 512 bits.
+    if config.pub_alg != primary.algorithm()
+        || !matches!(
+            config.typ,
+            SignatureType::Key
+                | SignatureType::KeyRevocation
+                | SignatureType::CertGeneric
+                | SignatureType::CertPersona
+                | SignatureType::CertCasual
+                | SignatureType::CertPositive
+                | SignatureType::CertRevocation
+                | SignatureType::SubkeyBinding
+                | SignatureType::SubkeyRevocation
+        )
+        || config
+            .hash_alg
+            .digest_size()
+            .zip(curve.field_size())
+            .is_none_or(|(digest, field)| digest >= field.min(64))
+    {
+        return Ok(());
+    }
+    // Mirror rPGP's issuer candidates, including signatures without a hint.
+    // A match only causes rejection. It never authenticates the issuer.
+    let ids = sig.issuer_key_id();
+    let fingerprints = sig.issuer_fingerprint();
+    if (ids.is_empty() && fingerprints.is_empty())
+        || ids.contains(&&primary.legacy_key_id())
+        || fingerprints.contains(&&primary.fingerprint())
+    {
+        return Err(CryptoError::OpenPgpDigestTooShort);
+    }
+    Ok(())
 }
 
 fn primary_revoked(key: &SignedPublicKey) -> bool {
