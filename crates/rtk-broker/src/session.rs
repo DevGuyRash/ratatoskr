@@ -2685,6 +2685,8 @@ where
         Some((Reach::Here, space)) => Some((caller.clone(), space)),
         Some((Reach::Nowhere, _)) | None => None,
     };
+    // Asking the peers may have taken a whole round.
+    held.local_deadline = tokio::time::Instant::now() + LOOKUP_ROUND;
     // Keep the two large dispatch tables out of the per-connection future. Only the
     // selected table is allocated, and its poll frame excludes the other table.
     let result = if frame.cap.as_str() == AUTHORITY_CAP {
