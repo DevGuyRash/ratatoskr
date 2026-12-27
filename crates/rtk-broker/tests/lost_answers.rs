@@ -353,13 +353,7 @@ async fn lose_log_answer(env: &Env, sender: &mut Client, space: SpaceId, frame: 
     let before = held(env, space).await;
     let pause = failpoints::pause(POINT);
     let corr = sender.send_frames(vec![frame]).await[0];
-    tokio::time::timeout(WAIT, async {
-        while !pause.entered() {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+    paused(&pause).await;
     assert_eq!(held(env, space).await, before + 1);
     pause.fail();
     sender.response(corr).await.unwrap()
