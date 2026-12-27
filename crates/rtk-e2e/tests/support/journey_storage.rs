@@ -117,7 +117,13 @@ pub async fn backup(env: &Env, address: SocketAddr) -> PathBuf {
     let path = state.join("broker.toml");
     let old = fs::read_to_string(&path).unwrap();
     assert!(old.contains("127.0.0.1:0"));
-    let config = old.replace("127.0.0.1:0", &address.to_string());
+    // Enrollment updated the hosted KT log. Its original seed files are
+    // first-boot inputs and cannot describe the newer device sets.
+    let config: String = old
+        .split_inclusive('\n')
+        .filter(|line| !line.starts_with("bootstrap_kt = "))
+        .collect();
+    let config = config.replace("127.0.0.1:0", &address.to_string());
     fs::write(&path, &config).unwrap();
     let backup = env.path("backup");
     objects::copy_directory(&state, &backup);
