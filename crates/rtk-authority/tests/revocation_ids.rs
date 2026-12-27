@@ -456,11 +456,3 @@ async fn assert_unique_feed_ids<P: JournalApplier, J: JournalStore>(
     }
     assert!(system_count > 0);
 }
-
-#[test]
-fn repeat_device_veto() {
-    for run in 1..=20 {
-        operator_cannot_consume_device_veto_id();
-        eprintln!("device veto passed {run}/20");
-    }
-}
