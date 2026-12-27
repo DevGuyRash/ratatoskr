@@ -413,6 +413,11 @@ async fn the_author_holds_the_replied_to_flag_until_its_message_burns() {
     // The flag goes with the message it marks.
     t.alice.endpoint.burn_local(original).await.unwrap();
     assert!(!t.alice.endpoint.replied_to(original).await.unwrap());
+    let after = t.alice.endpoint.inbox_entry(reply).await.unwrap().unwrap();
+    assert!(
+        !after.replied_to,
+        "the inbox must not advertise a deleted target"
+    );
 
     // Under consent that refuses Bob's reply notifications, a reply sets nothing.
     t.alice
