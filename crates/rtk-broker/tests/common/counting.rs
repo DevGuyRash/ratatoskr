@@ -651,6 +651,18 @@ impl<S: JournalStore> JournalStore for Counting<S> {
         self.inner.scopes().await
     }
 
+    async fn pending_applications(
+        &self,
+        after: Option<Scope>,
+        limit: usize,
+    ) -> StoreResult<Vec<(Scope, u64)>> {
+        self.inner.pending_applications(after, limit).await
+    }
+
+    async fn acknowledge_applications(&self, applied: &[(Scope, u64)]) -> StoreResult<()> {
+        self.inner.acknowledge_applications(applied).await
+    }
+
     async fn head(&self, scope: Scope) -> StoreResult<JournalHead> {
         let stall = self
             .head_stall

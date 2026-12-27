@@ -864,7 +864,7 @@ impl PostgresJournalStore {
             .batch_execute("SELECT pg_advisory_xact_lock(hashtext('rtk-store-pg-schema'))")
             .await
             .map_err(journal_error)?;
-        client.batch_execute("CREATE TABLE IF NOT EXISTS journal_heads(scope BYTEA PRIMARY KEY,position BIGINT NOT NULL,generation BIGINT NOT NULL,hash BYTEA NOT NULL,holder_id BYTEA); CREATE TABLE IF NOT EXISTS journal_entries(scope BYTEA NOT NULL,position BIGINT NOT NULL,generation BIGINT NOT NULL,prev_hash BYTEA NOT NULL,dedup_key BYTEA NOT NULL,body BYTEA NOT NULL,hash BYTEA NOT NULL,PRIMARY KEY(scope,position),UNIQUE(scope,dedup_key));").await.map_err(journal_error)?;
+        client.batch_execute("CREATE TABLE IF NOT EXISTS journal_pending(scope BYTEA PRIMARY KEY,position BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS journal_heads(scope BYTEA PRIMARY KEY,position BIGINT NOT NULL,generation BIGINT NOT NULL,hash BYTEA NOT NULL,holder_id BYTEA); CREATE TABLE IF NOT EXISTS journal_entries(scope BYTEA NOT NULL,position BIGINT NOT NULL,generation BIGINT NOT NULL,prev_hash BYTEA NOT NULL,dedup_key BYTEA NOT NULL,body BYTEA NOT NULL,hash BYTEA NOT NULL,PRIMARY KEY(scope,position),UNIQUE(scope,dedup_key));").await.map_err(journal_error)?;
         client.commit().await.map_err(journal_failure)
     }
     async fn client(&self) -> StoreResult<deadpool_postgres::Client> {
@@ -947,6 +947,31 @@ impl JournalStore for PostgresJournalStore {
                     .map_err(|e| StoreError::Invalid(e.to_string()))
             })
             .collect()
+    }
+
+    async fn pending_applications(
+        &self,
+        after: Option<Scope>,
+        limit: usize,
+    ) -> StoreResult<Vec<(Scope, u64)>> {
+        let start = after.map(scope_bytes).transpose()?.unwrap_or_default();
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.client().await?.query("SELECT scope,position FROM journal_pending WHERE scope > $1 ORDER BY scope LIMIT $2", &[&start, &limit]).await.map_err(journal_error)?
+            .into_iter().map(|r| {
+                let scope = rtk_codec::from_slice(&r.get::<_, Vec<u8>>(0)).map_err(|e| StoreError::Invalid(e.to_string()))?;
+                Ok((scope, i64_u64(r.get(1),"journal position")?))
+            }).collect()
+    }
+
+    async fn acknowledge_applications(&self, applied: &[(Scope, u64)]) -> StoreResult<()> {
+        let mut keys = Vec::with_capacity(applied.len());
+        let mut positions = Vec::with_capacity(applied.len());
+        for &(scope, position) in applied {
+            keys.push(scope_bytes(scope)?);
+            positions.push(u64_i64(position, "journal position")?);
+        }
+        self.client().await?.execute("DELETE FROM journal_pending p USING unnest($1::bytea[], $2::bigint[]) AS a(scope,position) WHERE p.scope=a.scope AND p.position <= a.position", &[&keys, &positions]).await.map_err(journal_error)?;
+        Ok(())
     }
 
     async fn head(&self, scope: Scope) -> StoreResult<JournalHead> {
@@ -1061,7 +1086,12 @@ impl JournalStore for PostgresJournalStore {
             .map_err(|e| StoreError::Invalid(e.to_string()))?;
         rtk_env::failpoint!("journal.append").map_err(|_| StoreError::Unavailable)?;
         client.execute("INSERT INTO journal_entries(scope,position,generation,prev_hash,dedup_key,body,hash) VALUES ($1,$2,$3,$4,$5,$6,$7)", &[&key,&u64_i64(position, "storage integer")?,&u64_i64(generation.0, "storage integer")?,&entry.prev_hash().0.as_slice(),&entry.dedup_key().0.as_slice(),&entry.body(),&entry.hash().0.as_slice()]).await.map_err(journal_error)?;
-        client.execute("INSERT INTO journal_heads(scope,position,generation,hash) VALUES ($1,$2,$3,$4) ON CONFLICT(scope) DO UPDATE SET position=excluded.position,generation=excluded.generation,hash=excluded.hash", &[&key,&u64_i64(position, "storage integer")?,&u64_i64(generation.0, "storage integer")?,&entry.hash().0.as_slice()]).await.map_err(journal_error)?;
+        client.execute("WITH advanced AS (
+            INSERT INTO journal_heads(scope,position,generation,hash) VALUES ($1,$2,$3,$4)
+            ON CONFLICT(scope) DO UPDATE SET position=excluded.position,generation=excluded.generation,hash=excluded.hash
+            RETURNING scope,position)
+            INSERT INTO journal_pending SELECT scope,position FROM advanced
+            ON CONFLICT(scope) DO UPDATE SET position=excluded.position", &[&key,&u64_i64(position, "storage integer")?,&u64_i64(generation.0, "storage integer")?,&entry.hash().0.as_slice()]).await.map_err(journal_error)?;
         client.commit().await.map_err(journal_failure)?;
         Ok(AppendOutcome::Committed(entry.head()))
     }
