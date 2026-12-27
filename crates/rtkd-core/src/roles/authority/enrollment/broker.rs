@@ -493,6 +493,6 @@ mod tests {
                 .send(protocol::reply_frame(&done, None).unwrap())
                 .is_ok()
         );
-        assert!(again.await.unwrap());
+        assert_eq!(again.await.unwrap(), Some(true));
     }
 }
