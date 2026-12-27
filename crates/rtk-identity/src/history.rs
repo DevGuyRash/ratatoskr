@@ -202,13 +202,12 @@ pub struct OfRemoved {
     /// The last one, and its date.
     pub last: VerifyingKey,
     since: Timestamp,
-    all: HashSet<VerifyingKey>,
 }
 
 /// Whether `rotation` gives a removed device a new key as it could have before: signed with the last
-/// key of that device, dated after it, and to a key that the device never had.
+/// key of that device, dated after it, and to a key unused in this set.
 pub fn check_of_removed(
-    set: &DeviceSet,
+    set: &mut DeviceSet,
     of_removed: &mut KeysOfRemoved,
     rotation: &DeviceKeyRotation,
 ) -> Result<()> {
@@ -221,19 +220,14 @@ pub fn check_of_removed(
         .or_insert_with(|| OfRemoved {
             last: device.current_key(),
             since: device.keyed_at(),
-            all: HashSet::new(),
         });
-    if rotation.old_key != keys.last
-        || rotation.rotated_at <= keys.since
-        || set.had(rotation.device, &rotation.new_key)
-        || keys.all.contains(&rotation.new_key)
-    {
+    if rotation.old_key != keys.last || rotation.rotated_at <= keys.since {
         return Err(IdentityError::NotAdmitted);
     }
     rotation.verify()?;
+    set.claim(rotation.device, rotation.new_key)?;
     keys.last = rotation.new_key;
     keys.since = rotation.rotated_at;
-    keys.all.insert(rotation.new_key);
     Ok(())
 }
 /// The certificate of the device that the journaled recovery `record` brings, and how it uses the code
@@ -929,6 +923,13 @@ impl<'a> History<'a> {
         if self.set.device(certificate.statement.device).is_some() {
             return Err(never("the identity has that device already"));
         }
+        if self
+            .set
+            .device_with(&certificate.statement.device_key)
+            .is_some()
+        {
+            return Err(never("the identity has used that device key already"));
+        }
         let signer = self.set.recovery_key().ok_or(None)?;
         if self.contradicted {
             return Err(never(
@@ -1139,7 +1140,7 @@ impl<'a> History<'a> {
                 let checks = if active {
                     self.set.apply_device_key_rotation(rotation.clone()).is_ok()
                 } else {
-                    check_of_removed(&self.set, &mut self.of_removed, rotation).is_ok()
+                    check_of_removed(&mut self.set, &mut self.of_removed, rotation).is_ok()
                 };
                 if !checks {
                     return Tried::Never;
@@ -1170,8 +1171,7 @@ impl<'a> History<'a> {
 
     /// What `device`, which does not have `key` now, signed with it: it may get it, but never again.
     fn key_awaited(&self, device: DeviceId, key: VerifyingKey) -> Tried {
-        let had_since = |keys: &OfRemoved| keys.all.contains(&key);
-        if self.set.had(device, &key) || self.of_removed.get(&device).is_some_and(had_since) {
+        if self.set.device_with(&key).is_some() {
             return Tried::Never;
         }
         Tried::Awaits(Awaits::KeyOf(device, key))

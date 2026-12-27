@@ -2865,3 +2865,56 @@ proptest::proptest! {
         let _ = normalize_handle(&input);
     }
 }
+
+#[test]
+fn a_removed_device_keeps_every_key_it_owned() {
+    let mut rng = SeededRng::from_u64(430);
+    let (principal, first, _) = ids(1);
+    let owner = SigningKey::generate(&mut rng, KeyClass::Device);
+    let signer = owner.verifying_key();
+    let by = Admitter::Device(first);
+    let issue =
+        |id, key: &SigningKey| Signed::sign(certificate(principal, id, key, by), &owner).unwrap();
+    let mut set = DeviceSet::from_initial(issue(first, &owner), &signer, None).unwrap();
+    let second = ids(2).1;
+    let old = SigningKey::generate(&mut rng, KeyClass::Device);
+    let new = SigningKey::generate(&mut rng, KeyClass::Device);
+    let at = Timestamp::from_millis;
+    let admitted = issue(second, &old);
+    set.admit_certificate(admitted.clone(), &signer, at(2))
+        .unwrap();
+    let change = DeviceKeyRotation::sign(second, &old, new.verifying_key(), at(3)).unwrap();
+    set.apply_device_key_rotation(change).unwrap();
+    assert_eq!(
+        set.validate_certificate(&admitted, &signer, at(4))
+            .unwrap()
+            .device_key,
+        new.verifying_key()
+    );
+    let removal = DeviceSetRemoval {
+        principal,
+        device: second,
+        removed_at: at(5),
+    };
+    set.remove(Signed::sign(removal, &owner).unwrap(), &signer)
+        .unwrap();
+    for key in [&old, &new] {
+        let candidate = issue(ids(3).1, key);
+        assert_eq!(
+            set.validate_certificate(&candidate, &signer, at(6)),
+            Err(IdentityError::DeviceSetConflict)
+        );
+        assert_eq!(
+            set.admit_certificate(candidate, &signer, at(6)),
+            Err(IdentityError::DeviceSetConflict)
+        );
+        let rotation = DeviceKeyRotation::sign(first, &owner, key.verifying_key(), at(6)).unwrap();
+        assert_eq!(
+            set.apply_device_key_rotation(rotation),
+            Err(IdentityError::DeviceSetConflict)
+        );
+        assert_eq!(set.active_with(&key.verifying_key()), None);
+        assert!(set.had(second, &key.verifying_key()));
+    }
+    assert_eq!(set.entries().len(), 4);
+}

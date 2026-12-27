@@ -4198,7 +4198,7 @@ impl Journal {
             // not reached the journal. Only card readers can attach that removal.
             for entry in card {
                 let id = entry.certificate.statement.device;
-                if !journaled.contains(&id) {
+                if !journaled.contains(&id) && devices(&held).contains(&id) {
                     assert!(gone(&held).contains(&id));
                     held.chain.retain(|e| e.certificate.statement.device != id);
                     held.removals.retain(|r| r.removal.statement.device != id);
@@ -4674,4 +4674,37 @@ async fn order_review_legacy_change_does_not_wait_for_an_unnamed_code() {
     assert_eq!(early.1, Some(a.verifying_key()));
     let current = j.agreed_on(vec![first, legacy]).await;
     assert_eq!(current.1, Some(other_code(31_172).verifying_key()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_eligible_entry_owns_the_key_even_after_removal() {
+    let mut j = Journal::new(31_120, |_| vec![]).await;
+    let first = j.met.alice.device;
+    let parent = Device::new(126);
+    let waiting = Device::new(127);
+    let early = Device::new(128);
+    let later = Device::new(129);
+    let by = (first, &j.key);
+    let card = j.linked(&early, by, 1);
+    let change = j.rekeyed(j.phone.id, &j.phone.key, 127, 3);
+    let entries = j.entries(vec![
+        admitted(j.linked(&waiting, (parent.id, &parent.key), 2)),
+        change.clone(),
+        change,
+        admitted(j.linked(&parent, by, 4)),
+        j.removed(&j.phone, &j.key, 6),
+        j.rekeyed(j.phone.id, &waiting.key, 128, 5),
+        admitted(card.clone()),
+        j.rekeyed(j.tablet.id, &j.tablet.key, 128, 7),
+        admitted(j.linked(&later, by, 8)),
+    ]);
+    let expected = BTreeSet::from([first, parent.id, j.tablet.id, later.id]);
+    assert_eq!(j.agreed(&entries, &[card]).await, (expected, None));
+    let facts = j.met.read_by(0).await;
+    assert_eq!(facts.rotations.len(), 2);
+    assert_eq!(facts.rotations[1].rotation.device, j.phone.id);
+    assert_eq!(
+        facts.rotations[1].rotation.new_key,
+        early.key.verifying_key()
+    );
 }
