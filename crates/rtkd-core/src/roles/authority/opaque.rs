@@ -90,7 +90,7 @@ fn check_purpose(operation: &OpaqueOperation) -> rtk_authority::Result<()> {
 #[derive(Default)]
 pub(super) struct Sessions {
     #[cfg(feature = "opaque")]
-    logins: std::collections::BTreeMap<OpaqueLoginId, Pending>,
+    logins: std::collections::VecDeque<(OpaqueLoginId, Pending)>,
     #[cfg(feature = "opaque")]
     web: std::collections::BTreeMap<[u8; 32], WebSession>,
 }
@@ -101,7 +101,27 @@ const MAX_LOGINS: usize = 32;
 const MAX_WEB_SESSIONS: usize = 128;
 
 #[cfg(feature = "opaque")]
+fn eviction(
+    held: impl ExactSizeIterator<Item = rtk_authority::RequesterKey>,
+    requester: rtk_authority::RequesterKey,
+) -> Option<usize> {
+    // Only unfinished exchanges are evictable. The authority charges the
+    // account and requester independently before a login reaches this queue.
+    const PER_REQUESTER: usize = 4;
+    let full = held.len() >= MAX_LOGINS;
+    let mut own = held
+        .enumerate()
+        .filter_map(|(i, k)| (k == requester).then_some(i));
+    let first = own.next();
+    if first.is_some() && own.count() + 1 >= PER_REQUESTER {
+        first
+    } else {
+        full.then_some(0)
+    }
+}
+#[cfg(feature = "opaque")]
 struct Pending {
+    requester: rtk_authority::RequesterKey,
     login: rtk_authority::OpaqueLogin,
     purpose: OpaquePurpose,
     expiry: Timestamp,
@@ -130,7 +150,7 @@ fn require_live_human(
 impl Sessions {
     #[cfg(feature = "opaque")]
     fn prune(&mut self, now: Timestamp) {
-        self.logins.retain(|_, login| now < login.expiry);
+        self.logins.retain(|(_, login)| now < login.expiry);
         self.web.retain(|_, session| now < session.expiry);
     }
 
@@ -197,25 +217,27 @@ impl Sessions {
                     if secret.is_some() {
                         return Err(Error::Refused(Outcome::Malformed));
                     }
-                    if self.logins.len() >= MAX_LOGINS {
-                        return Err(Error::Overloaded {
-                            retry_after: DurationMs::from_mins(1),
-                        });
-                    }
                     let mut id = [0; 16];
                     OsRng.fill_bytes(&mut id);
                     let id = OpaqueLoginId(id);
                     let (login, response) = authority
                         .opaque_login(requester, principal, purpose, request, &mut OsRng)
                         .await?;
-                    self.logins.insert(
+                    if let Some(index) = eviction(
+                        self.logins.iter().map(|(_, held)| held.requester),
+                        requester,
+                    ) {
+                        self.logins.remove(index);
+                    }
+                    self.logins.push_back((
                         id,
                         Pending {
+                            requester,
                             login,
                             purpose,
                             expiry,
                         },
-                    );
+                    ));
                     AuthorityResponse::OpaqueMessage {
                         login: Some(id),
                         response,
@@ -225,9 +247,11 @@ impl Sessions {
                 OpaqueOperation::Finish(id)
                 | OpaqueOperation::FinishBridge(id)
                 | OpaqueOperation::FinishBackup(id) => {
-                    let pending = self
+                    let (index, (_, pending)) = self
                         .logins
-                        .get(&id)
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (held, _))| *held == id)
                         .ok_or(Error::Refused(Outcome::NotAdmitted))?;
                     if matches!(operation, OpaqueOperation::FinishBackup(_))
                         && pending.purpose != OpaquePurpose::BackupRetrieval
@@ -247,9 +271,9 @@ impl Sessions {
                         });
                     }
                     // Only a finalization attempt consumes the exchange.
-                    let pending = self
+                    let (_, pending) = self
                         .logins
-                        .remove(&id)
+                        .remove(index)
                         .ok_or(Error::Refused(Outcome::NotAdmitted))?;
                     let finalization = secret.ok_or(Error::Refused(Outcome::Malformed))?;
                     let access = authority
@@ -331,6 +355,18 @@ mod tests {
     use super::*;
     use rtk_crypto::{KeyClass, SigningKey};
     use rtk_types::{DeviceId, DurationMs, HasOutcome};
+
+    #[cfg(feature = "opaque")]
+    #[test]
+    fn pending_logins_evict_in_arrival_order_and_isolate_requesters() {
+        let key = |n| rtk_authority::RequesterKey::from_bytes([n; 32]);
+        let mut held = vec![key(0), key(1), key(2), key(1), key(1), key(1)];
+        assert_eq!(eviction(held.iter().copied(), key(1)), Some(1));
+        assert_eq!(eviction(held.iter().copied(), key(2)), None);
+        held.extend((6..32).map(key));
+        assert_eq!(eviction(held.iter().copied(), key(32)), Some(0));
+        assert_eq!(eviction(held.iter().copied(), key(1)), Some(1));
+    }
 
     #[cfg(feature = "opaque")]
     #[test]

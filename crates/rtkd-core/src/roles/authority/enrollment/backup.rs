@@ -30,11 +30,21 @@ async fn exchange(client: &Client, op: Op, private: Option<&[u8]>) -> Result<Res
     match client.call(op, private).await {
         Ok((reply, None)) => Ok(reply),
         Ok(_) => Err(Error::malformed("unexpected private backup reply")),
-        Err(failure) => Err(Error::refused(
-            failure.outcome,
-            "the organization's OPAQUE backup service",
-        )),
+        Err(failure) => Err(backup_failure(failure)),
     }
+}
+
+fn backup_failure(failure: super::AuthorityFailure) -> Error {
+    if let Some(wait) = failure.retry_after {
+        let seconds = wait.as_millis().div_ceil(1000);
+        return Error::Explained {
+            outcome: failure.outcome,
+            reason: format!(
+                "The organization's backup service is busy. Try again in {seconds} seconds."
+            ),
+        };
+    }
+    Error::refused(failure.outcome, "the organization's OPAQUE backup service")
 }
 
 pub(crate) async fn store(
@@ -175,4 +185,16 @@ pub(crate) async fn fetch(
         .open(&AeadNonce(*nonce), principal.as_bytes(), ciphertext)
         .map_err(domain)?;
     Ok((file, phrase))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_backup_refusal_reports_the_remaining_account_wait() {
+        let mut failure = super::super::AuthorityFailure::of(Outcome::Overloaded);
+        failure.retry_after = Some(DurationMs::from_millis(12_001));
+        let err = backup_failure(failure);
+        assert!(err.to_string().contains("13 seconds"));
+    }
 }
