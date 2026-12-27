@@ -4872,6 +4872,78 @@ async fn file_repair_restore_preserves_expired_bytes() {
     broker.stop().await;
 }
 
+#[cfg(unix)]
+async fn pipe_writer(path: std::path::PathBuf) -> std::fs::File {
+    tokio::task::spawn_blocking(move || std::fs::OpenOptions::new().write(true).open(path).unwrap())
+        .await
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn file_repair_seal_rechecks_the_upload_even_for_the_same_device() {
+    use std::io::Write;
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let broker = env
+        .start(Start {
+            clock: Some(std::sync::Arc::new(rtk_env::ManualClock::new(now()))),
+            ..Default::default()
+        })
+        .await;
+    let mut a = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let space = create_space(&mut a).await;
+    let blob = rtk_crypto::sha256(b"actual");
+    let dir = env
+        .path("state")
+        .join("blobs")
+        .join(data_encoding::HEXLOWER.encode(space.as_bytes()))
+        .join(data_encoding::HEXLOWER.encode(&blob));
+    // Stage a second real upload from this device in the same clock tick.
+    // Swap it in at the filesystem boundary while the first read is open.
+    let replacement = env.path("replacement");
+    let put = BlobPut {
+        space,
+        blob,
+        index: 0,
+        chunk: b"other".to_vec(),
+    };
+    open_or_refusal::<Accepted>(&a.call(&put).await).unwrap();
+    std::fs::rename(&dir, &replacement).unwrap();
+    open_or_refusal::<Accepted>(
+        &a.call(&BlobPut {
+            chunk: b"actual".to_vec(),
+            ..put
+        })
+        .await,
+    )
+    .unwrap();
+    let chunk = dir.join("0");
+    std::fs::remove_file(&chunk).unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&chunk)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let swap = async {
+        let mut writer = pipe_writer(chunk).await;
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::rename(replacement, &dir).unwrap();
+        writer.write_all(b"actual").unwrap();
+    };
+    let seal = BlobSeal {
+        space,
+        blob,
+        chunks: 1,
+    };
+    let (reply, ()) = tokio::join!(a.call(&seal), swap);
+    assert_eq!(refused(&reply), Outcome::NotFound);
+    assert_eq!(refused(&a.call(&seal).await), Outcome::HeaderMismatch);
+    a.close().await;
+    broker.stop().await;
+}
+
 // A pipe in place of the last chunk makes a long disk read deterministic.
 #[cfg(unix)]
 #[tokio::test]
@@ -4917,11 +4989,7 @@ async fn file_repair_sending_during_good_and_repeated_bad_seals() {
             };
             let during = async {
                 let path = chunk.clone();
-                let mut writer = tokio::task::spawn_blocking(move || {
-                    std::fs::OpenOptions::new().write(true).open(path).unwrap()
-                })
-                .await
-                .unwrap();
+                let mut writer = pipe_writer(path).await;
                 let mut send = message(&b.id, space, 1, &Spec::text(), b"concurrent");
                 send.ordinary_blobs.push(other);
                 open_or_refusal::<SendAccepted>(&b.call(&send).await).unwrap();
@@ -4966,11 +5034,7 @@ async fn file_repair_live_sweep_does_not_block_upload() {
             .success()
     );
     let broker = env.start(Start::default()).await;
-    let mut writer = tokio::task::spawn_blocking(move || {
-        std::fs::OpenOptions::new().write(true).open(path).unwrap()
-    })
-    .await
-    .unwrap();
+    let mut writer = pipe_writer(path).await;
     let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
     let sent = tokio::time::timeout(WAIT, upload_file(&mut a, space)).await;
     writer.write_all(&u64::MAX.to_be_bytes()).unwrap();
