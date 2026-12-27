@@ -173,9 +173,11 @@ async fn resume(
     if sends == 0 || sends >= E2_SENDS {
         return Ok(());
     }
-    let (call, original): (EffectCall, OperationDescriptor) =
-        rtk_codec::from_slice(&input).map_err(|_| Outcome::Malformed)?;
-    let scope = &call.context.scope;
+    let (scope, network_call, original): (
+        InvocationScope,
+        rtk_wasm::NetworkRequest,
+        OperationDescriptor,
+    ) = rtk_codec::from_slice(&input).map_err(|_| Outcome::Malformed)?;
     let verified = endpoint
         .verified_request(permit.space, permit.request)
         .await
@@ -195,8 +197,6 @@ async fn resume(
         || verified.operation != operation.name.to_string()
         || verified.effect_class != EffectClass::E2
         || held.operation != "ext:grant:network"
-        || grant.instance != call.context.instance
-        || grant.generation != call.context.generation
         || grant.space != scope.space
         || grant.principal != scope.principal
         || grant.operation != scope.operation
@@ -204,10 +204,22 @@ async fn resume(
     {
         return Err(Outcome::PolicyDenied);
     }
+    // The request and exact network call survive a change of executor.
+    // Instance and generation belong to the signed grant, not the target.
+    let call = EffectCall {
+        context: rtk_wasm::EffectContext {
+            instance: grant.instance,
+            generation: grant.generation,
+            scope: scope.clone(),
+            class: original.effective_class(),
+            stance: original.effective_stance(),
+        },
+        network: network_call,
+    };
     let admitted = Admitted {
         instance: grant.instance,
         generation: grant.generation,
-        scope: scope.clone(),
+        scope,
         message: verified.message,
         operation: original,
         grants: vec![AdmittedGrant {
@@ -455,7 +467,8 @@ async fn run(
             && endpoint.now() < g.expires_at).ok_or(Outcome::PolicyDenied)?.source;
         Some((
             Zeroizing::new(
-                rtk_codec::to_vec(&(&call, &admitted.operation)).map_err(|_| Outcome::Malformed)?,
+                rtk_codec::to_vec(&(&call.context.scope, &call.network, &admitted.operation))
+                    .map_err(|_| Outcome::Malformed)?,
             ),
             source,
             sends,

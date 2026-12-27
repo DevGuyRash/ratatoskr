@@ -223,7 +223,11 @@ impl EffectRunner {
         };
         // Where an effect may be repeated, what became of its last attempt says nothing about the
         // ones before it.
-        let Some(record) = log.record.clone().filter(|_| log.duplicates == 0) else {
+        let Some(record) = log
+            .record
+            .clone()
+            .filter(|r| log.duplicates == 0 || r.statement.effect_class == EffectClass::E2)
+        else {
             return Ok(None);
         };
         let attempt = record.statement.attempt_id;
@@ -648,6 +652,14 @@ impl EffectRunner {
             return Ok(());
         };
         log.result = None;
+        // A final negative covers the entire key, including earlier sends.
+        if log
+            .extension
+            .as_ref()
+            .is_some_and(|c| c.shown == Some(Resolution::ConfirmedNotDone))
+        {
+            log.duplicates = 0;
+        }
         if let Some(outcome) = log
             .outcome
             .clone()

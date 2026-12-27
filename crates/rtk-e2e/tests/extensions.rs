@@ -2929,6 +2929,16 @@ impl Keyed {
         expected: rtk_proto::ResultStatus,
         body: &[u8],
     ) -> rtk_types::MessageRef {
+        self.result_with_duplicates(request, expected, body, 0)
+            .await
+    }
+    async fn result_with_duplicates(
+        &self,
+        request: RequestId,
+        expected: rtk_proto::ResultStatus,
+        body: &[u8],
+        duplicates: u64,
+    ) -> rtk_types::MessageRef {
         use std::time::Duration;
         let query = RequestRef {
             space: self.e.space,
@@ -2952,7 +2962,7 @@ impl Keyed {
                     };
                     assert_eq!(original, request);
                     assert_eq!(status, expected);
-                    assert_eq!(possible_duplicates, 0);
+                    assert_eq!(possible_duplicates, duplicates);
                     assert_eq!(bytes, body);
                     break message.message;
                 }
@@ -3249,10 +3259,11 @@ async fn interrupted_e2_resumes_the_original_post_under_the_same_key() {
     ));
     k.e.daemon.restart().await;
     assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
-    k.result(
+    k.result_with_duplicates(
         request,
         rtk_proto::ResultStatus::Completed,
         br#"{"outcome":1}"#,
+        1,
     )
     .await;
     assert_redrive(&k.fake.requests());
@@ -3260,6 +3271,48 @@ async fn interrupted_e2_resumes_the_original_post_under_the_same_key() {
         (k.fake.counts().requests, k.fake.counts().performed),
         (2, 1)
     );
+}
+
+/// §10.4 and §21.3. A new guest gets its own generation and grants.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fresh_invocation_can_look_up_the_same_call_and_reports_a_forgotten_key() {
+    let mut k = Keyed::start(
+        rtk_testkit::ExternalMode::NonConforming,
+        None,
+        Budgets::default(),
+    )
+    .await;
+    k.e.daemon
+        .restart_with_failpoints("executor.pb3=error")
+        .await;
+    assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
+    let first = k.e.install_namespace("test.net").await;
+    let (request, grants) = k.e.network_call(&first, &k.origin, 10).await;
+    assert!(matches!(
+        k.e.invoke(request, grants).await,
+        Reply::Reported { .. }
+    ));
+    assert_eq!(k.fake.counts().performed, 1);
+    let args = serde_json::json!({"space": k.e.space, "namespace": "test.net"}).to_string();
+    let (status, removed) =
+        k.e.daemon
+            .cli(&["ext", "remove", "--args", &args], None)
+            .await;
+    assert!(status.success(), "{removed}");
+    k.e.daemon.restart().await;
+    assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
+    let next = k.e.install_namespace("test.net").await;
+    assert!(next.generation > first.generation);
+    let grants = k.e.network_grants(&next, &k.origin, 20, request).await;
+    completed_invocation(k.e.invoke(request, grants).await);
+    assert_eq!(k.fake.counts().duplicates, 1);
+    k.result_with_duplicates(
+        request,
+        rtk_proto::ResultStatus::Completed,
+        br#"{"outcome":2}"#,
+        1,
+    )
+    .await;
 }
 
 /// §16.4. A removed instance may still be asked about, but a miss

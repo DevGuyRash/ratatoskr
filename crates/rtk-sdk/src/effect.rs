@@ -1241,14 +1241,27 @@ impl EffectRunner {
         if held.history_only {
             return Err(SdkError::Outcome(Outcome::BundleStale));
         }
+        let classification = self.classification(&held.op, system.declaration()).await?;
+        if !matches!(classification.class(), EffectClass::E2 | EffectClass::E3) {
+            return Err(SdkError::Outcome(Outcome::PolicyDenied));
+        }
         let mut log = self.log(space, request).await?;
-        let complete = self
-            .endpoint
-            .run({
-                let log = log.clone();
-                move |ctx| covered(ctx, &log)
-            })
-            .await?;
+        // A replacement needs the independent journal under its own
+        // claim before a negative E2 lookup can authorize another send.
+        let synchronized = log.claim_generation == Generation(1)
+            || classification.class() != EffectClass::E2
+            || client.evidence_is_whole(space, request).await;
+        if !synchronized {
+            log.evidence_gap = true;
+        }
+        let complete = synchronized
+            && self
+                .endpoint
+                .run({
+                    let log = log.clone();
+                    move |ctx| covered(ctx, &log)
+                })
+                .await?;
         if complete {
             log.evidence_gap = false;
             for record in self.attempt_copies(log.effect, true).await? {
@@ -1301,10 +1314,6 @@ impl EffectRunner {
             }
         }
         self.adopt_resolutions(&mut log).await?;
-        let classification = self.classification(&held.op, system.declaration()).await?;
-        if !matches!(classification.class(), EffectClass::E2 | EffectClass::E3) {
-            return Err(SdkError::Outcome(Outcome::PolicyDenied));
-        }
         let mut machine = self.machine(&log, classification).await?;
         let effect_key = self.effect_key(space, request).await?;
         // Bind the exact guest input and its prepaid allowance, including for
@@ -3079,13 +3088,23 @@ impl<S: ExternalSystem> Run<'_, S> {
             &checks,
             now,
         )?;
-        if machine.classification().class() == EffectClass::E3
-            && machine.classification().stance() == E3Stance::AtLeastOnce
-            && log.record_acked
-            && log
-                .record
-                .as_ref()
-                .is_some_and(|previous| log.not_sent != Some(previous.statement.attempt_id))
+        if log.record_acked
+            && log.record.as_ref().is_some_and(|previous| {
+                let previous = &previous.statement;
+                log.not_sent != Some(previous.attempt_id)
+                    && match machine.classification().class() {
+                        // Another holder cannot exclude a POST, even on a miss.
+                        // Only our own durable PB2 state proves we never started.
+                        EffectClass::E2 => {
+                            previous.executor != self.endpoint().device()
+                                || log.call_started == Some(previous.attempt_id)
+                        }
+                        EffectClass::E3 => {
+                            machine.classification().stance() == E3Stance::AtLeastOnce
+                        }
+                        EffectClass::E1 => false,
+                    }
+            })
         {
             // Count each possible duplicate with the new attempt's CAS, exactly once.
             // Recreating a machine or resending this attempt after PB1 must not reset or

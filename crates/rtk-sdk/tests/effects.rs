@@ -952,7 +952,9 @@ async fn takeover_at<P, J>(
         replacement = EffectRunner::new(carol.endpoint.clone());
     }
     let outcome = replacement.run(&c, space, request, &system).await.unwrap();
-    assert_eq!(fake.counts().performed, 1, "the effect is not duplicated");
+    let repeated = op == CHARGE_E2 && mode == ExternalMode::NonConforming;
+    assert_eq!(fake.counts().performed, 1 + u64::from(repeated));
+    assert_eq!(fake.counts().duplicates, u64::from(repeated));
     match op {
         CHARGE_E2 => {
             // E2: the same `ext_key` finds the outcome by lookup, and Carol completes it.
@@ -971,6 +973,32 @@ async fn takeover_at<P, J>(
                     == Some(ResultStatus::Completed)
             })
             .await;
+            // Neither claimant asked for an explanation before running.
+            // The result delivered to the sender carries the same count as
+            // the replacement's durable log, including after a negative GET.
+            assert_eq!(
+                replacement.duplicates(space, request).await.unwrap(),
+                u64::from(repeated)
+            );
+            let message = alice.endpoint.request_trace_message(request).await.unwrap();
+            let report = alice
+                .endpoint
+                .explain_message(message, false, Some(request))
+                .await
+                .unwrap();
+            let Some(rtk_explain::explain::Item::Request(detail)) = report.detail() else {
+                panic!("request detail missing")
+            };
+            assert_eq!(detail.possible_duplicates, u64::from(repeated));
+            if repeated {
+                use rtk_testkit::ExternalRequest::{Lookup, Send};
+                assert!(
+                    matches!(fake.requests().as_slice(), [Send(Some(a)), Lookup(b), Send(Some(c))] if a == b && b == c)
+                );
+                a.close().await;
+                c.close().await;
+                return;
+            }
             broker.replay_evidence(&carol.endpoint, space).await;
             let attempts = replacement.attempt_records(space, request).await.unwrap();
             let outcomes = replacement.outcome_records(space, request).await.unwrap();
@@ -1016,6 +1044,12 @@ async fn a_replacement_executor_finds_an_e2_outcome_by_lookup_without_duplicatin
         },
     )
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_reports_the_duplicate_when_the_provider_forgot_its_key() {
+    let _serial = FAILPOINTS.lock().await;
+    takeover(CHARGE_E2, e2_target, ExternalMode::NonConforming).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
