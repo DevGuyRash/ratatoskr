@@ -142,6 +142,7 @@ pub(super) fn run(
             join_request_retention: "1d".into(),
             call_metadata_retention: "none".into(),
             roles: BTreeSet::from([OperatorRole::Gateway]),
+            encryption_layer: None,
             at_rest_encryption: "volume encryption".into(),
             backup_retention_ms: Some(DurationMs::from_days(7).as_millis()),
             legal_demand_policy: "publish permitted requests".into(),

@@ -49,52 +49,79 @@ pub struct OperatorStatement {
     pub join_request_retention: String,
     pub call_metadata_retention: String,
     pub roles: BTreeSet<OperatorRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encryption_layer: Option<EncryptionLayer>,
     pub at_rest_encryption: String,
     pub backup_retention_ms: Option<u64>,
     pub legal_demand_policy: String,
     pub transparency_report_cadence: String,
     pub gateway_configs: Vec<GatewayKeyConfig>,
 }
-/// The storage part of an operator statement (§3.8, §19). The layer is explicit so arbitrary
-/// prose, including legacy descriptions, never silently becomes an affirmative claim.
+/// Which layer the operator says encrypts metadata (§19). Omission means unknown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EncryptionLayer {
+    Volume,
+    StorageLayer,
+    None,
+}
+
+impl EncryptionLayer {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Volume => "volume",
+            Self::StorageLayer => "storage-layer",
+            Self::None => "none",
+        }
+    }
+}
+
+impl std::str::FromStr for EncryptionLayer {
+    type Err = &'static str;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        [Self::Volume, Self::StorageLayer, Self::None]
+            .into_iter()
+            .find(|layer| layer.name() == value)
+            .ok_or("expected volume, storage-layer or none")
+    }
+}
+
+/// Signed operator statements describe practice. They do not attest to disk encryption.
 pub struct StorageDeclaration<'a> {
+    layer: Option<EncryptionLayer>,
     method: &'a str,
     retention_ms: Option<u64>,
 }
 
 impl<'a> StorageDeclaration<'a> {
-    pub fn new(method: &'a str, retention_ms: Option<u64>) -> Self {
-        let method = if method.len() > 512 || method.chars().any(char::is_control) {
-            "unknown"
-        } else {
-            match method.trim() {
-                "" | "not declared by the operator" | "operating system storage" => "unknown",
-                value => value,
-            }
-        };
+    pub const MAX_DAYS: u64 = 36_525;
+
+    pub fn new(layer: Option<EncryptionLayer>, method: &'a str, retention_ms: Option<u64>) -> Self {
         Self {
+            layer,
             method,
             retention_ms,
         }
     }
 
-    /// Qualification of the declaration alone. No attestation of disks or journal independence.
     pub fn qualified(&self) -> bool {
-        let Some(("volume" | "storage-layer", name)) = self.method.split_once(':') else {
-            return false;
-        };
-        self.retention_ms.is_some()
-            && !matches!(
-                name.trim().to_ascii_lowercase().as_str(),
-                "" | "none"
-                    | "unknown"
-                    | "unspecified"
-                    | "unencrypted"
-                    | "no"
-                    | "off"
-                    | "not declared by the operator"
-                    | "operating system storage"
-            )
+        matches!(
+            self.layer,
+            Some(EncryptionLayer::Volume | EncryptionLayer::StorageLayer)
+        ) && self
+            .retention_ms
+            .is_some_and(|ms| ms <= Self::MAX_DAYS * 86_400_000)
+            && self.method.len() <= 512
+            && !self.method.chars().any(char::is_control)
+            && !self.method.trim().is_empty()
+            && !self
+                .method
+                .trim()
+                .rsplit(':')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .eq_ignore_ascii_case("METHOD")
     }
 }
 
@@ -107,7 +134,8 @@ impl std::fmt::Display for StorageDeclaration<'_> {
         };
         write!(
             f,
-            "§19 storage: {status}. metadata encryption at rest: {}. ",
+            "§19 storage: {status}. operator reports encryption layer {}, method {:?}. ",
+            self.layer.map_or("unknown", EncryptionLayer::name),
             self.method
         )?;
         match self.retention_ms {
@@ -133,7 +161,11 @@ impl Statement for OperatorStatement {
 }
 impl OperatorStatement {
     pub fn storage(&self) -> StorageDeclaration<'_> {
-        StorageDeclaration::new(&self.at_rest_encryption, self.backup_retention_ms)
+        StorageDeclaration::new(
+            self.encryption_layer,
+            &self.at_rest_encryption,
+            self.backup_retention_ms,
+        )
     }
 
     pub fn digest(&self) -> Result<[u8; 32], KtError> {

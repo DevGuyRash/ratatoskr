@@ -466,7 +466,9 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
         "example.org",
         &[
             "--at-rest-encryption",
-            "volume: LUKS2 on both volumes",
+            "LUKS2 on both volumes",
+            "--encryption-layer",
+            "volume",
             "--backup-retention-days",
             "13",
         ],

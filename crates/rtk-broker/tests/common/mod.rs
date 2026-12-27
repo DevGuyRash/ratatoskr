@@ -772,6 +772,7 @@ pub fn operator() -> OperatorConfig {
         link_webhook_log_retention: "30 days".into(),
         join_request_retention: "14 days".into(),
         call_metadata_retention: "7 days".into(),
+        encryption_layer: None,
         at_rest_encryption: "LUKS2 full-volume encryption on every broker and database host".into(),
         backup_retention_days: Some(30),
         legal_demand_policy: "published at example.org/legal".into(),

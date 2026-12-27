@@ -81,6 +81,7 @@ pub fn operator_statement(config: &OperatorConfig) -> OperatorStatement {
         join_request_retention: config.join_request_retention.clone(),
         call_metadata_retention: config.call_metadata_retention.clone(),
         roles: config.roles.iter().copied().collect(),
+        encryption_layer: config.encryption_layer,
         at_rest_encryption: config.at_rest_encryption.clone(),
         backup_retention_ms: config
             .backup_retention_days

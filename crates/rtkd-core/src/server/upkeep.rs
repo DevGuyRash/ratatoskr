@@ -197,7 +197,7 @@ pub async fn check(layout: &Layout) -> Result<(Connection, Vec<Finding>)> {
         found(
             State::Notable,
             format!(
-                "{storage} To claim §19 storage protection, name the method as 'volume: METHOD' or 'storage-layer: METHOD' in at_rest_encryption and set backup_retention_days."
+                "{storage} To claim §19 storage protection, set encryption_layer to volume or storage-layer, specify the actual method in at_rest_encryption and set backup_retention_days. Use none for no encryption."
             ),
         );
     }

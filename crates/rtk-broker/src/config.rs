@@ -76,10 +76,10 @@ impl BrokerConfig {
         if self
             .operator
             .backup_retention_days
-            .is_some_and(|days| days.checked_mul(86_400_000).is_none())
+            .is_some_and(|days| days > rtk_kt::StorageDeclaration::MAX_DAYS)
         {
             return Err(BrokerError::Config(
-                "operator.backup_retention_days does not fit in milliseconds".into(),
+                "operator.backup_retention_days must be between 0 and 36525".into(),
             ));
         }
         rtk_kt::validate_gateway_configs(&self.operator.gateway_configs)
@@ -687,6 +687,8 @@ pub struct OperatorConfig {
     pub join_request_retention: String,
     /// Retention of call metadata.
     pub call_metadata_retention: String,
+    /// Explicit operator declaration, independent of the method text.
+    pub encryption_layer: Option<rtk_kt::EncryptionLayer>,
     /// Storage encryption at rest, as the operator declares it (§19).
     #[serde(default)]
     pub at_rest_encryption: String,
@@ -792,6 +794,23 @@ backup_retention_days = 30
 legal_demand_policy = "published"
 transparency_report_cadence = "yearly"
 "#;
+
+    #[test]
+    fn storage_settings_have_fixed_layers_and_bounded_days() {
+        assert!(BrokerConfig::parse(&BASE.replace("days = 30", "days = 36526")).is_err());
+        let with_layer =
+            |layer: &str| BrokerConfig::parse(&format!("{BASE}\nencryption_layer = \"{layer}\""));
+        assert!(with_layer("disk").is_err());
+        for layer in ["volume", "storage-layer", "none"] {
+            let config = with_layer(layer).unwrap();
+            assert_eq!(
+                crate::operator_statement(&config.operator)
+                    .storage()
+                    .qualified(),
+                layer != "none"
+            );
+        }
+    }
 
     #[test]
     fn parses_a_minimal_configuration_with_bounded_defaults() {

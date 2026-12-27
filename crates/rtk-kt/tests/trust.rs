@@ -865,6 +865,7 @@ fn operator_statement(configs: Vec<GatewayKeyConfig>) -> SignedOperatorStatement
             roles: [OperatorRole::Gateway, OperatorRole::ObliviousRelay]
                 .into_iter()
                 .collect(),
+            encryption_layer: None,
             at_rest_encryption: "volume encryption".into(),
             backup_retention_ms: Some(DurationMs::from_days(7).as_millis()),
             legal_demand_policy: "publish permitted requests".into(),

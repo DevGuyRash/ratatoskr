@@ -80,6 +80,7 @@ async fn operator_changes_need_exact_logged_statements_and_cannot_erase_adverse_
         join_request_retention: "none".into(),
         call_metadata_retention: "none".into(),
         roles: [OperatorRole::Custodian].into(),
+        encryption_layer: None,
         at_rest_encryption: "volume encryption".into(),
         backup_retention_ms: None,
         legal_demand_policy: "published policy".into(),

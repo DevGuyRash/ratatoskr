@@ -439,9 +439,13 @@ pub(crate) fn remember_storage(
     statement: &rtk_kt::OperatorStatement,
 ) -> Result<()> {
     ctx.tx.put(
-        "broker-storage",
+        "broker-storage-v2",
         &ctx.inner.trust.broker.to_bytes(),
-        &(&statement.at_rest_encryption, statement.backup_retention_ms),
+        &(
+            statement.encryption_layer,
+            &statement.at_rest_encryption,
+            statement.backup_retention_ms,
+        ),
     )
 }
 
@@ -451,7 +455,10 @@ pub(crate) fn storage_facts(ctx: &crate::endpoint::Ctx<'_>, space: SpaceId) -> R
     let sequencer = crate::sequencer::key(ctx, space)?;
     let direct = ctx
         .tx
-        .get::<(String, Option<u64>)>("broker-storage", &home.to_bytes())?;
+        .get::<(Option<rtk_kt::EncryptionLayer>, String, Option<u64>)>(
+            "broker-storage-v2",
+            &home.to_bytes(),
+        )?;
     let mut facts = Vec::new();
     let brokers = if home == sequencer {
         vec![("home broker and sequencer", home)]
@@ -461,9 +468,9 @@ pub(crate) fn storage_facts(ctx: &crate::endpoint::Ctx<'_>, space: SpaceId) -> R
     for (role, key) in brokers {
         let observed;
         let statement = if key == home
-            && let Some((method, retention)) = &direct
+            && let Some((layer, method, retention)) = &direct
         {
-            Some((method.as_str(), *retention))
+            Some((*layer, method.as_str(), *retention))
         } else {
             // No ordering is authenticated for relayed statements. A conflict is unknown.
             observed = observations(ctx, space)?;
@@ -471,13 +478,14 @@ pub(crate) fn storage_facts(ctx: &crate::endpoint::Ctx<'_>, space: SpaceId) -> R
             let first = statements.next();
             first.filter(|_| statements.next().is_none()).map(|s| {
                 (
+                    s.statement.encryption_layer,
                     s.statement.at_rest_encryption.as_str(),
                     s.statement.backup_retention_ms,
                 )
             })
         };
-        let (method, retention) = statement.unwrap_or_default();
-        let storage = rtk_kt::StorageDeclaration::new(method, retention);
+        let (layer, method, retention) = statement.unwrap_or_default();
+        let storage = rtk_kt::StorageDeclaration::new(layer, method, retention);
         let source = if statement.is_some() {
             "last known signed declaration, advisory"
         } else {

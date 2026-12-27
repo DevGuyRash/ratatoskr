@@ -106,6 +106,7 @@ pub fn prepare(directory: &Path, anchor: TrustAnchor, port: u16) -> Result<()> {
     #[derive(Default, serde::Deserialize, serde::Serialize)]
     #[serde(deny_unknown_fields)]
     struct Storage {
+        encryption_layer: Option<rtk_kt::EncryptionLayer>,
         at_rest_encryption: Option<String>,
         backup_retention_days: Option<u64>,
     }
