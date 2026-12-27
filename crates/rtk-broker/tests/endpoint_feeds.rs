@@ -342,7 +342,8 @@ async fn a_refresh_in_flight_at_removal_cannot_disclose_a_later_burn() {
         .await
         .unwrap();
     let removed = member.id.device;
-    let (seen, release) = primary.hold_next_register_read(space);
+    // The first read is of the space's time, and comes before any head.
+    let (seen, release) = primary.hold_register_read(space, 1);
     let change = async {
         seen.await.unwrap();
         let removal = commit(

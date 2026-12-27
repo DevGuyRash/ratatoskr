@@ -2301,10 +2301,15 @@ where
             // Give a completed self-revocation its acknowledgment before reporting closure.
             biased;
             result = dispatch_inner(shared, sessions, router, session, frame, &mut held) => result,
-            () = overdue(shared, session.caller.device, asked, started, started + budget),
+            stranger = overdue(shared, session.caller.device, asked, started, started + budget),
                 if lookup && (partners || !cursor) =>
             {
-                Err(BrokerError::refused(Outcome::TargetUnavailable))
+                // A space that does not exist is found missing before its slow part is reached.
+                Err(if stranger && !partners {
+                    BrokerError::not_found()
+                } else {
+                    BrokerError::refused(Outcome::TargetUnavailable)
+                })
             }
             () = session.closer.closed() => {
                 Err(interrupted(session.closer.reason().unwrap_or(Outcome::Failed)))
@@ -2363,26 +2368,41 @@ where
 /// Wait until a look-up about `spaces` has taken too long: until `deadline`, or for good if `device`
 /// turns out before it to be a member of them all. How long an answer takes tells a member nothing it
 /// may not know, and a long page, a cold space or a slow store must not keep it from its answer.
+/// Says whether `device` was found to be no member of one of them, which holds alike for a space
+/// that does not exist.
 async fn overdue<P, J>(
     shared: &Shared<P, J>,
     device: DeviceId,
     spaces: Vec<SpaceId>,
     started: tokio::time::Instant,
     deadline: tokio::time::Instant,
-) where
+) -> bool
+where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     // Most answers are there before this is worth asking.
     tokio::time::sleep_until(started + NOT_FOUND_FLOOR).await;
-    let members = futures::stream::iter(spaces)
+    let mut asked = futures::stream::iter(spaces)
         .map(|space| crate::endpoint_feeds::is_member(shared, space, device))
-        .buffer_unordered(RESUMES)
-        .all(|member| std::future::ready(matches!(member, Ok(true))));
-    if matches!(tokio::time::timeout_at(deadline, members).await, Ok(true)) {
+        .buffer_unordered(RESUMES);
+    let member = async {
+        let mut unknown = false;
+        while let Some(member) = asked.next().await {
+            match member {
+                Ok(true) => {}
+                Ok(false) => return Some(false),
+                Err(_) => unknown = true,
+            }
+        }
+        (!unknown).then_some(true)
+    };
+    let member = tokio::time::timeout_at(deadline, member).await;
+    if matches!(member, Ok(Some(true))) {
         std::future::pending::<()>().await;
     }
     tokio::time::sleep_until(deadline).await;
+    matches!(member, Ok(Some(false)))
 }
 
 /// Every answer that says no more than not-found is held until at least this long after the request
