@@ -1022,3 +1022,143 @@ async fn revoke(env: &Env, address: SocketAddr) -> common::Identity {
     drop(broker);
     phone
 }
+
+// Each device counts the generations of its own installation. Equal counts are the control.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn continuation_generations_equal() {
+    Box::pin(continued_by_another_device(1, 1)).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn continuation_generations_first_ahead() {
+    Box::pin(continued_by_another_device(2, 1)).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn continuation_generations_replacement_ahead() {
+    Box::pin(continued_by_another_device(1, 2)).await;
+}
+
+/// §10.4, §16.4. A's only send did not act and A never returns. B holds the module, the saved call
+/// and an unexpired grant, and nobody invokes anything on B.
+async fn continued_by_another_device(first: u32, replacement: u32) {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let journals = storage::Journals::start(&env).await;
+    let (mut agents, _broker, remote) =
+        provisioned::journal_team(&env, false, &|path| journals.configure(path)).await;
+    let address: SocketAddr = remote
+        .strip_prefix("wss://")
+        .unwrap()
+        .strip_suffix("/v1/ws")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let keyed = ExternalFake::start(
+        &env.ca,
+        ExternalMode::Conforming {
+            retention: Duration::from_secs(30 * 86400),
+        },
+    )
+    .await;
+    let plain = ExternalFake::start(&env.ca, ExternalMode::NonConforming).await;
+    let origins = [
+        origin_of(&keyed.effect_url()),
+        origin_of(&plain.effect_url()),
+    ];
+    let module = operations(&keyed, &plain, &origins, E3Stance::AtMostOnce);
+    for agent in &mut agents {
+        provision_with_network(
+            agent.state.path(),
+            vec![module.clone()],
+            unhurried(),
+            rtkd_core::extension::NetworkProvision {
+                ca: vec![env.ca.cert_der().to_vec()],
+                internal: origins
+                    .iter()
+                    .map(|s| (s.clone(), vec![address.ip()]))
+                    .collect(),
+            },
+        );
+        agent.restart().await;
+    }
+    let b = agents.pop().unwrap();
+    let a = agents.pop().unwrap();
+    let b_id = attach(&b, &remote).await;
+    let a_id = attach(&a, &remote).await;
+    let space = join::space(&b, vec![]).await;
+    join::admit(&b, &a, space).await;
+    let thread = main_thread(&b, space).await;
+    let mut b = Endpoint {
+        daemon: b,
+        space,
+        thread,
+        principal: b_id.principal,
+    };
+    let mut a = Endpoint {
+        daemon: a,
+        space,
+        thread,
+        principal: a_id.principal,
+    };
+    for principal in [b.principal, a.principal] {
+        completed(
+            b.daemon
+                .call::<ops::ExtAuthorize>(&ExtensionAuthorizeRequest {
+                    space,
+                    principal,
+                    rights: [
+                        "test:run",
+                        "ext:install",
+                        "ext:grant:network",
+                        "ext:grant:output",
+                    ]
+                    .into_iter()
+                    .map(|right| right.parse().unwrap())
+                    .collect(),
+                })
+                .await,
+        );
+    }
+    let mut held = Generation(0);
+    for i in 0..replacement {
+        if i > 0 {
+            b.daemon.restart().await;
+            attach(&b.daemon, &remote).await;
+        }
+        held = b.install_namespace("test.net").await.generation;
+        assert_eq!(held.0 as u64, u64::from(i + 1));
+    }
+    let request = b
+        .submit_to(KEYED, 10, serde_json::json!({"order": ARGUMENT}))
+        .await;
+    a.daemon.restart_with_failpoints("executor.pb3=crash").await;
+    attach(&a.daemon, &remote).await;
+    // `prepare` installs once more, and its grants name that generation.
+    for _ in 1..first {
+        a.install_namespace("test.net").await;
+        a.daemon.restart_with_failpoints("executor.pb3=crash").await;
+        attach(&a.daemon, &remote).await;
+    }
+    let grants = prepare(&a, &b, request, KEYED, &origins[0]).await;
+    eprintln!("A installed {first} times, B {replacement} times, B's generation {held:?}");
+    claim(&a, &b, request, 1).await;
+    keyed.queue(rtk_testkit::Disposition::FailBefore(503));
+    crash(&mut a, request, grants, 3).await;
+    assert_eq!(
+        (keyed.counts().requests, keyed.counts().performed),
+        (1, 0),
+        "A sent once and nothing happened"
+    );
+    let mut waited = 0;
+    while keyed.counts().performed == 0 && waited < 100 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        waited += 1;
+    }
+    let history = keyed.requests();
+    eprintln!("after {waited} s the provider saw {history:?}");
+    assert!(keyed.counts().lookups > 0, "B never asked: {history:?}");
+    assert_eq!(
+        keyed.counts().performed,
+        1,
+        "B asked and did not send: {history:?}"
+    );
+    check_result(&b, request, 1).await;
+}
