@@ -1030,7 +1030,12 @@ async fn a_stop_between_two_writes_loses_no_unproven_revocation() {
     wait_peered(&broker, fake.id).await;
     let failed = primary.fail_next_apply(Scope::Deployment);
     fake.send(&entries[1].message).await;
+    let behind = (entries[1].position, EntryHash([1; 32]));
+    let positions = [(scope, behind)].into();
+    fake.send(&PeerMessage::AuthorityPosition { positions })
+        .await;
     reached(failed, "putting it aside failed").await;
+    wait_unpeered(&broker, fake.id).await;
     drop(fake);
     let fake = partner.replay(&broker, &entries).await;
     assert_eq!(has(&fake, unproven), None, "it is asked for again");
