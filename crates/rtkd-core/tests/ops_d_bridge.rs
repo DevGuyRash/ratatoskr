@@ -1532,10 +1532,17 @@ fn a_late_member_sees_a_quiet_bridge_as_joined() {
 
         let (late, client) = base.late_member(space).await;
         held_by(&late, space, &[id]).await;
-        assert_eq!(late.endpoint.heard_from(space, bridge).await.unwrap(), before);
+        assert_eq!(
+            late.endpoint.heard_from(space, bridge).await.unwrap(),
+            before
+        );
         let daemon = Daemon::start_for(&base, &late, client).await;
         let list = completed(daemon.call::<ops::BridgeList>(&page()).await);
-        let item = list.items.iter().find(|item| item.registration == id).unwrap();
+        let item = list
+            .items
+            .iter()
+            .find(|item| item.registration == id)
+            .unwrap();
         assert_eq!(item.state, Some(BridgeState::Joined));
         daemon.close().await;
     });

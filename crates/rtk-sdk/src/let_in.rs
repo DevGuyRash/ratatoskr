@@ -115,16 +115,6 @@ pub(crate) fn joined(ctx: &Ctx<'_>, space: SpaceId, readmitted: bool) -> Result<
     };
     tx.delete_prefix(BOUND, space.as_bytes())?;
     tx.delete_prefix(LET_IN, space.as_bytes())?;
-    // A checkpoint we received on joining can include earlier stays too.
-    for head in crate::chain::heads(tx, space)? {
-        if head.sender != me {
-            let entry = LetIn {
-                heard_before: head.position,
-                ..LetIn::default()
-            };
-            tx.put(LET_IN, &key(space, head.sender), &entry)?;
-        }
-    }
     own.map_or(Ok(()), |own| tx.put(LET_IN, &key(space, me), &own))
 }
 
@@ -158,8 +148,9 @@ pub(crate) fn is_person(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Option<
 }
 
 impl Endpoint {
-    /// Whether this device heard a current device of the bridge speak during
-    /// its present stay in the space (§17.6).
+    /// Whether a current bridge device has spoken since its observed admission
+    /// (§17.6). A later member also counts speech in its Welcome checkpoint:
+    /// its own arrival says nothing about when the bridge arrived.
     pub async fn heard_bridge_this_stay(
         &self,
         space: SpaceId,
