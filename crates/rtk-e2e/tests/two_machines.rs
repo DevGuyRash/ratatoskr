@@ -882,6 +882,11 @@ fn a_person_enrolls_their_computer_and_writes_to_an_agent() {
     let stranger = server.join();
     let refused = stranger.rtk(&["--start-daemon", "enroll", "--ticket", &invitation]);
     assert_eq!(refused["reply"]["outcome"], "not-admitted", "{refused}");
+    assert!(
+        refused["reply"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("repeat the re-issue request"))
+    );
 
     // The operator expels Petra: whatever they send after that reaches nobody.
     let petra_id = petra.done(&["up"])["principal"]
