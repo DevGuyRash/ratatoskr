@@ -858,7 +858,15 @@ async fn a_reset_waits_for_the_brokers_window_on_both_sides_of_clock_skew() {
 #[tokio::test]
 async fn an_agents_first_local_manifest_cannot_opt_in_to_a_bridge() {
     let pki = Pki::new(Arc::new(SystemClock));
-    let agent = Member::enroll(&pki, 8_851, PrincipalKind::Agent).await;
+    let agent = Member::enroll_undecided(
+        &pki,
+        8_851,
+        PrincipalKind::Agent,
+        pki.feeds(1),
+        KeyCustody::PrincipalHeld,
+        false,
+    )
+    .await;
     let rule = ConsentRule::new(
         rtk_proto::ConsentSubject::ViaBridge,
         rtk_proto::ConsentAction::Derivatives,

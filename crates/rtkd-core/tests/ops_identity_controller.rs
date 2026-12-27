@@ -976,6 +976,8 @@ async fn an_opt_in_that_was_taken_back_does_not_return_with_a_repeated_statement
     rtkd_core::consent::apply(&daemon.runtime, &daemon.runtime, &lists)
         .await
         .unwrap();
+    // The initial agent opt-in requires a separated signer (§12.9).
+    daemon.declare_separated().await;
     let both = [&daemon.working, &daemon.recovery];
     let expiry = daemon
         .runtime
