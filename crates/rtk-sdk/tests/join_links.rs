@@ -302,13 +302,18 @@ async fn restart_join() {
     let (mut carol, mut carol_client) = stranger(&world, 333).await;
     let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
     let redemption = redeem(&world, &carol, &url).await.unwrap();
+    let waits = |at: Endpoint| async move {
+        let exchange = at.join_progress(redemption.request).await.unwrap();
+        exchange.is_some_and(|exchange| exchange.waiting.is_some())
+    };
     let mut decided = false;
+    let mut cut_off = false;
     let mut steps = 0;
     while status(&carol.endpoint, &redemption).await != JoinStatus::Admitted {
         steps += 1;
         assert!(steps < 40, "the join does not end");
-        // What a restart cut off while it was being sent goes again after five seconds at most, and
-        // the broker takes 30 sessions of a device in a minute.
+        // What a restart cut off once while it was being sent goes again after ten seconds at most,
+        // and the broker takes 30 sessions of a device in a minute.
         clock.advance(DurationMs::from_secs(5));
         common::stopped(&carol_client).await;
         carol.reopen(&world.pki).await;
@@ -320,7 +325,7 @@ async fn restart_join() {
             .await
             .unwrap();
 
-        world.client.stop().await.ok();
+        common::stopped(&world.client).await;
         world.alice.reopen(&world.pki).await;
         world.client = connect(&world, &world.alice);
         world.client.connected(WAIT).await.unwrap();
@@ -329,6 +334,17 @@ async fn restart_join() {
         if !decided && !alice.link_redeemers(link).await.unwrap().is_empty() {
             decide(&world, link, &redemption, CeremonyDecision::Confirm).await;
             decided = true;
+        }
+        // Each time it is cut off, the Add waits longer before it goes again (§10.1), and restarts
+        // that come faster than the broker answers keep it back for good. So only one cuts it off.
+        if waits(alice.clone()).await && std::mem::replace(&mut cut_off, true) {
+            let deadline = tokio::time::Instant::now() + WAIT;
+            while waits(alice.clone()).await {
+                assert!(tokio::time::Instant::now() < deadline, "the Add goes again");
+                clock.advance(DurationMs::from_secs(5));
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                alice.drive_pending_joins(&world.client).await.unwrap();
+            }
         }
     }
     let alice = &world.alice.endpoint;
@@ -1017,7 +1033,8 @@ async fn finish_enrollment() {
         (413, "expired"),
         (414, "removed"),
     ] {
-        let clock = rtk_env::ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
+        // Epoch changes can put an earlier control into send backoff during enrollment.
+        let clock = common::OffClock::default();
         let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
         let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
         let world = connect_world(pki, alice).await;
@@ -1056,7 +1073,7 @@ async fn finish_enrollment() {
                 restate(&world, space, &bob, &["read", "send"]).await;
                 bob_client.enforce_links().await.unwrap();
             }
-            "expired" => drop(clock.advance(DurationMs::from_days(8))),
+            "expired" => clock.advance(DurationMs::from_days(8)),
             _ => {
                 let alice = &world.alice.endpoint;
                 let removed = alice.remove_device(space, bob.device).await.unwrap();
@@ -1074,9 +1091,22 @@ async fn finish_enrollment() {
                 principal
             );
         }
-        let made = bob.endpoint.enroll_redeemer(&taken[0], authority.clone());
-        let approval = made.await.unwrap();
-        bob_client.answer_enrollment(link, approval).await.unwrap();
+        // Days end the creator's session as well, and with it the answer on its way. The daemon
+        // gives the same answer again in its next pass.
+        let answered = async {
+            loop {
+                let made = bob.endpoint.enroll_redeemer(&taken[0], authority.clone());
+                let approval = made.await.unwrap();
+                match bob_client.answer_enrollment(link, approval).await {
+                    Err(rtk_sdk::SdkError::Outcome(
+                        Outcome::OutcomeUnknown { .. } | Outcome::TargetUnavailable,
+                    )) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                    answered => break answered,
+                }
+            }
+        };
+        let answered = tokio::time::timeout(WAIT, answered).await;
+        answered.expect(what).unwrap();
         bob.endpoint.drive_pending_joins(&bob_client).await.unwrap();
         let left = bob_client.approved_enrollments(authority).await.unwrap();
         assert!(left.is_empty(), "{what}: done");
