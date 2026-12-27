@@ -613,8 +613,8 @@ pub fn guest() {
     };
     report.write(false);
     let passed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if name == "base" {
-            large_runtime(Box::pin(base(&mut report)));
+        if name == "base" || name == "personal" {
+            large_runtime(Box::pin(base(&mut report, name == "personal")));
         } else {
             large_runtime(Box::pin(part(&name, &mut report)));
         }
@@ -676,7 +676,7 @@ async fn part(name: &str, report: &mut Report) {
 }
 
 /// The installation, from nothing to services that earn SC-2.
-async fn base(report: &mut Report) {
+async fn base(report: &mut Report, personal: bool) {
     for (name, id) in [("operator", OPERATOR), ("other", OTHER), ("phone", PHONE)] {
         must(Command::new("/usr/bin/useradd").args([
             "--create-home",
@@ -758,29 +758,39 @@ async fn base(report: &mut Report) {
     );
     let endpoint_state = Service::Endpoint.state();
     let slack = Service::parse("bridge-slack").unwrap();
-    // Before provisioning a remote broker, exercise the real ProtectSystem=strict mount.
-    for service in [Service::Endpoint, slack] {
-        let name = service.name();
-        eventually("the installed personal broker", || {
-            let up = rtk(OPERATOR, &["--service", &name, "up"], b"");
-            let state = service.state();
-            let listening = fs::read_to_string(state.join("broker/port"))
-                .ok()
-                .and_then(|port| port.trim().parse::<u16>().ok())
-                .is_some_and(|port| {
-                    std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).is_ok()
+    // Starting a personal broker creates real solo history. A new remote broker
+    // cannot replace that history, so exercise the two installations in separate guests.
+    if personal {
+        for service in [Service::Endpoint, slack] {
+            let name = service.name();
+            eventually("the installed personal broker", || {
+                let up = rtk(OPERATOR, &["--service", &name, "up"], b"");
+                let state = service.state();
+                let listening = fs::read_to_string(state.join("broker/port"))
+                    .ok()
+                    .and_then(|port| port.trim().parse::<u16>().ok())
+                    .is_some_and(|port| {
+                        std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).is_ok()
+                    });
+                let observed = fs::read_dir(state).unwrap().flatten().any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".ratatoskr-progress-")
+                        && entry.path().join("primary").is_file()
                 });
-            let observed = fs::read_dir(state).unwrap().flatten().any(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(".ratatoskr-progress-")
-                    && entry.path().join("primary").is_file()
+                let ready = if service == Service::Endpoint {
+                    up["reply"]["status"] == "completed"
+                } else {
+                    up["reply"]["outcome"] == "separation-required"
+                };
+                (ready && listening && observed)
+                    .then_some(())
+                    .ok_or_else(|| format!("{name}: {up}"))
             });
-            (listening && observed)
-                .then_some(())
-                .ok_or_else(|| format!("{name}: {up}"))
-        });
+        }
+        report.step("the endpoint and bridge run their own brokers under ProtectSystem=strict, with counters in their writable state directories");
+        return;
     }
     let bootstrap = |directory: &Path| -> rtkd_core::endpoint::PublicBootstrap {
         rtk_codec::from_slice(&fs::read(directory.join("endpoint-bootstrap.rce")).unwrap()).unwrap()

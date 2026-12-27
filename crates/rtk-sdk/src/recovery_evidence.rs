@@ -102,31 +102,16 @@ pub(crate) fn require_ready(ctx: &Ctx<'_>) -> Result<()> {
     Ok(())
 }
 
-/// Each pinned broker can only have lost what it confirmed itself (§4.6).
-const CONFIRMED: &str = "broker-confirmed-generation";
-
-pub(crate) fn confirmed(ctx: &Ctx<'_>, generation: u64) -> Result<()> {
-    let broker = ctx.inner.trust.broker.to_bytes();
-    let known: Option<u64> = ctx.tx.get(CONFIRMED, &broker)?;
+/// The highest state generation of this device the broker has confirmed.
+const CONFIRMED: &[u8] = b"broker-confirmed-generation";
+/// The broker has this device's state `generation` on record.
+pub(crate) fn confirmed(tx: &crate::store::Tx<'_>, generation: u64) -> Result<()> {
+    let known: Option<u64> = tx.get(kind::SINGLETON, CONFIRMED)?;
     if known.is_none_or(|known| known < generation) {
-        ctx.tx.put(CONFIRMED, &broker, &generation)?;
+        tx.put(kind::SINGLETON, CONFIRMED, &generation)?;
     }
     Ok(())
 }
-
-fn confirmed_before(ctx: &Ctx<'_>, no_home_spaces: bool) -> Result<Option<u64>> {
-    if let Some(known) = ctx.tx.get(CONFIRMED, &ctx.inner.trust.broker.to_bytes())? {
-        return Ok(Some(known));
-    }
-    // A legacy record cannot be attributed. Preserve the old comparison in that case.
-    let legacy = ctx.tx.get(kind::SINGLETON, CONFIRMED.as_bytes())?;
-    if legacy.is_none() && no_home_spaces && ctx.tx.any_with_prefix(CONFIRMED, &[])? {
-        // First contact with a different pinned broker before joining any home spaces.
-        return Ok(Some(0));
-    }
-    Ok(legacy)
-}
-
 /// Refuse what a server answered to this device's own nonce, dated `at`, where its clock and this
 /// device's are too far apart. The nonce already keeps an old answer out, and which copy is older
 /// is decided by generations and epochs.
@@ -294,7 +279,7 @@ impl Endpoint {
             // The device's own counter also runs ahead of the broker's record by what it did since
             // the broker last heard of it: a commit made offline, a backup. That is no loss of the
             // broker's while it still has all it confirmed and all that others saw.
-            let confirmed_before = confirmed_before(ctx, local.epochs.is_empty())?;
+            let confirmed_before: Option<u64> = ctx.tx.get(kind::SINGLETON, CONFIRMED)?;
             if decision == rtk_identity::SafeRejoinDecision::BrokerRegressed
                 && confirmed_before.is_some_and(|known| known <= value.generation)
                 && peer_generation.is_none_or(|seen| seen <= value.generation)
@@ -304,10 +289,6 @@ impl Endpoint {
             // The broker's record of this device is older than its own state. Its human may have
             // taken that loss already.
             if decision == rtk_identity::SafeRejoinDecision::BrokerRegressed {
-                let prior = ctx.tx.any_with_prefix(CONFIRMED,&[])?;
-                let scoped = ctx.tx.exists(CONFIRMED,&ctx.inner.trust.broker.to_bytes())?;
-                let spaces = local.epochs.iter().map(|(space,_)| crate::space::load(ctx.tx,*space).map(|s| (s.policy.kind,s.cursor.0,s.chain_position))).collect::<Result<Vec<_>>>()?;
-                tracing::warn!(target:"rtk_service", prior, scoped, ?spaces, ?confirmed_before, local=local.generation, broker=value.generation, "startup comparison");
                 let of = crate::Regression {
                     space: None,
                     held: local.generation,
@@ -318,7 +299,7 @@ impl Endpoint {
                 }
             } else if decision == rtk_identity::SafeRejoinDecision::Normal {
                 crate::contradiction::caught_up(ctx, None)?;
-                confirmed(ctx, value.generation)?;
+                confirmed(ctx.tx, value.generation)?;
             }
             ctx.inner.regressed.store(
                 crate::contradiction::held(ctx.tx)?,

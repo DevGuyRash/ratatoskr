@@ -340,38 +340,6 @@ async fn work_done_offline_is_no_loss_of_the_brokers() {
     let endpoint = open(14_473).await;
     assert_eq!(compare(&endpoint, known).await, StartupState::Normal);
     drop(endpoint);
-    // As in a system installation, replace the personal server with a freshly
-    // provisioned one, then switch back. Neither inherits the other's confirmations.
-    let other = rtk_crypto::SigningKey::generate(
-        &mut rtk_crypto::SeededRng::from_u64(14_475),
-        rtk_crypto::KeyClass::Broker,
-    );
-    let mut config = pki.config(member.keystore.clone(), 14_476);
-    config.trust.broker = other.verifying_key();
-    let endpoint =
-        rtk_sdk::Endpoint::open(rtk_store::EndpointStore::open(&member.db).unwrap(), config)
-            .await
-            .unwrap();
-    let challenge = endpoint.startup_challenge().await.unwrap();
-    let evidence = rtk_proto::Signed::sign(
-        rtk_sdk::StartupEvidence {
-            device: endpoint.device(),
-            nonce: challenge.nonce,
-            generation: 0,
-            at: pki.now(),
-            epochs: Vec::new(),
-        },
-        &other,
-    )
-    .unwrap();
-    assert_eq!(
-        endpoint
-            .synchronize_startup(evidence, Vec::new())
-            .await
-            .unwrap(),
-        StartupState::Normal
-    );
-    drop(endpoint);
     let endpoint = open(14_474).await;
     let lost = compare(&endpoint, known - 1).await;
     assert_eq!(lost, StartupState::Synchronizing);

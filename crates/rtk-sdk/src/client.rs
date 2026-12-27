@@ -628,7 +628,7 @@ impl BrokerClient {
             .await?;
         let () = rtk_codec::from_slice(&frame.body)?;
         self.endpoint
-            .run(move |ctx| crate::recovery_evidence::confirmed(ctx, generation))
+            .run(move |ctx| crate::recovery_evidence::confirmed(ctx.tx, generation))
             .await
     }
 
