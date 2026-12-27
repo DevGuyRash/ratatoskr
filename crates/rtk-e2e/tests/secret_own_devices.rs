@@ -382,21 +382,32 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
         desk.endpoint().visible_message(message).await,
         Err(rtk_sdk::SdkError::Outcome(Outcome::TargetBurned))
     ));
+    // A failed read is no evidence that the laptop has stopped using it.
+    let end_reason = async |device: &Party| match device
+        .daemon
+        .call::<ops::SecretGet>(&SecretRequest { handle: late })
+        .await
+        .reply
+    {
+        Reply::Reported {
+            outcome: Outcome::SecretUseDenied { .. },
+            reason,
+            ..
+        } => reason,
+        _ => None,
+    };
     eventually("the burn on the laptop", || async {
-        !has(&laptop, late).await
+        end_reason(&laptop).await.is_some_and(|why| {
+            why.contains("its message was burned") || why.contains("its creator revoked it")
+        })
     })
     .await;
     failpoints::remove("secret.end.before_publication");
     // The next round must publish the end without a second burn request.
     eventually("the server's confirmation of the end", || async {
-        matches!(
-            desk.daemon.call::<ops::SecretGet>(&SecretRequest { handle: late }).await.reply,
-            Reply::Reported {
-                outcome: Outcome::SecretUseDenied { .. },
-                reason: Some(reason),
-                ..
-            } if reason.contains("published by the server")
-        )
+        end_reason(&desk)
+            .await
+            .is_some_and(|why| why.contains("published by the server"))
     })
     .await;
 
