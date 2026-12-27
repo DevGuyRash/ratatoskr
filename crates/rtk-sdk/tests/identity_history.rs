@@ -4272,9 +4272,9 @@ async fn changes_that_never_count_do_not_multiply_the_work() {
     logged();
     let mut j = Journal::new(30_200, |_| vec![]).await;
     let foreign = |n: u64| other_code(70_000 + n);
-    let desk = device_key(97);
+    let desks: Vec<_> = (120..180).map(Device::new).collect();
     let mut records = Vec::new();
-    for n in 0..300 {
+    for (n, desk) in (0..300).zip(desks.iter().cycle()) {
         let named = j.recoded(&foreign(n), 80_000 + n, &j.key, 60_000);
         let mut unnamed = named.clone();
         if let DeviceSetChange::RecoveryRotated {
@@ -4289,21 +4289,15 @@ async fn changes_that_never_count_do_not_multiply_the_work() {
                 .unwrap();
             *rotation = signed(rotation.statement.clone(), &foreign(n));
         }
-        // It would be signed by a key that several devices bring, each to be removed at once.
-        let waits = j.recoded(&j.code, 85_000 + n, &desk, 60_000);
+        // Each desk signs five changes and is removed as soon as it arrives.
+        let waits = j.recoded(&j.code, 85_000 + n, &desk.key, 60_000);
         records.extend([named, unnamed, waits].map(IdentityRecord::DeviceSet));
         if n % 10 == 0 {
             records.push(j.settled(&j.tablet, &j.key, (&foreign(n), 90_000 + n), 60_000));
         }
     }
-    let desks: Vec<_> = (0..60)
-        .map(|n| Device {
-            id: DeviceId::from_bytes([120 + n; 16]),
-            key: desk.clone(),
-        })
-        .collect();
-    // These stand before what waits for the same key.
-    let removed = |device| IdentityRecord::DeviceSet(j.removed(device, &desk, 50));
+    // Each removal stands before the changes waiting for its signer.
+    let removed = |device: &Device| IdentityRecord::DeviceSet(j.removed(device, &device.key, 50));
     records.splice(0..0, desks.iter().map(removed));
     for (n, device) in (0..).zip(&desks) {
         let entry = j.linked(device, (j.met.alice.device, &j.key), 100 + n);
@@ -4328,7 +4322,7 @@ async fn changes_that_never_count_do_not_multiply_the_work() {
         entries.len()
     );
     assert_eq!(held.1, previous.map(|code| code.verifying_key()));
-    assert!(held.0.is_superset(&j.own().into()));
+    assert_eq!(held.0, j.own().into());
 
     // In parts, with a part that ends amid what waits.
     for read in [3, 500, entries.len() - 200, entries.len()] {
