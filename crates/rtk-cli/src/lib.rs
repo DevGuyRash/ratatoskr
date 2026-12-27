@@ -90,6 +90,7 @@ pub(crate) struct Deposit {
 
 mod adapter;
 pub mod command;
+mod computer;
 mod connect;
 mod delegate;
 mod invite_link;
