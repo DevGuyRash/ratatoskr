@@ -150,6 +150,10 @@ fn own(ctx: &Ctx<'_>) -> Result<Option<Availability>> {
 
 /// Pass on to somebody just admitted to `space` what its members declared there before.
 pub(crate) fn pass_on(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    // A new member has never received these details. Do not republish a withdrawn grant.
+    if !crate::consent::usable(ctx)? {
+        return Ok(());
+    }
     let mut held: Vec<_> = ctx
         .tx
         .scan::<Signed<MemberAvailability>>(DECLARED, space.as_bytes())?

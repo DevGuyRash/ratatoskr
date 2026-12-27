@@ -306,7 +306,7 @@ pub(crate) fn evaluate(
     for_decision(ctx)?.evaluate(ctx, action, world, own)
 }
 
-fn usable(ctx: &Ctx<'_>) -> Result<bool> {
+pub(crate) fn usable(ctx: &Ctx<'_>) -> Result<bool> {
     match crate::withdrawal::require_named(ctx.tx, "consent.manifest") {
         Ok(()) => Ok(true),
         Err(SdkError::Outcome(Outcome::CapabilityWithdrawn { .. })) => Ok(false),
