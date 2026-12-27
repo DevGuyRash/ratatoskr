@@ -618,6 +618,13 @@ async fn giving_and_ending() {
         b.remaining(passed).await == Some(8)
     })
     .await;
+    let fault = "secret.message.before_release";
+    rtk_env::failpoints::set(fault, rtk_env::failpoints::Action::Error);
+    let failed = b.relay(passed, who(&d), 3, 12).await;
+    rtk_env::failpoints::remove(fault);
+    assert_eq!(failed, Err(Outcome::PolicyDenied));
+    assert_eq!(d.remaining(passed).await, None);
+    assert_eq!(b.remaining(passed).await, Some(5));
     assert_eq!(b.relay(passed, who(&d), 3, 12).await, Ok(3));
     eventually("the transferred partition", || async {
         b.remaining(passed).await == Some(5) && d.remaining(passed).await == Some(3)

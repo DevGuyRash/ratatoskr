@@ -487,14 +487,8 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
                 for seq in &sequences {
                     if txn.unposted(seq) == Some(&principal) {
                         txn.remove_unposted(*seq);
-                        if let Some(copy) = txn
-                            .issuance_mut()
-                            .relays
-                            .values_mut()
-                            .find(|r| r.seq == *seq)
-                        {
-                            copy.payload = None;
-                        }
+                        // Ledger publication says nothing about delivery of
+                        // the separate relay message. Keep its retry payload.
                     }
                 }
                 Ok(())
