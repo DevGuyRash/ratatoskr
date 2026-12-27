@@ -73,6 +73,27 @@ mod implementation {
         rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
         RequestId::from_bytes(bytes)
     }
+    fn approval_deadline(
+        now: rtk_types::Timestamp,
+        expires: rtk_types::Timestamp,
+    ) -> rtk_types::Timestamp {
+        // The sequencer can date the request ahead of this clock (§3.9).
+        now.saturating_add(DurationMs::from_secs(30))
+            .saturating_add(rtk_types::defaults::CLOCK_LEAD)
+            .min(expires)
+    }
+
+    #[test]
+    fn intercepted_approval_outlives_the_tool_wait() {
+        let now = rtk_types::Timestamp::from_millis(1_700_000_000_000);
+        let expires = now.saturating_add(DurationMs::from_mins(20));
+        let after_wait = now
+            .saturating_add(rtk_types::defaults::CLOCK_LEAD)
+            .saturating_add(DurationMs::from_secs(31));
+        assert!(approval_deadline(now, expires) > after_wait);
+        assert_eq!(approval_deadline(now, after_wait), after_wait);
+    }
+
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
     }
@@ -665,14 +686,7 @@ mod implementation {
             .space_position(binding.record.space)
             .await
             .map_err(domain)?;
-        // The request is judged no earlier than the sequencer dated it, whose clock may be ahead of
-        // this one (§3.9).
-        let mut deadline = binding
-            .endpoint
-            .now()
-            .saturating_add(DurationMs::from_secs(30))
-            .saturating_add(rtk_types::defaults::CLOCK_LEAD)
-            .min(binding.record.policy.expires);
+        let mut deadline = approval_deadline(binding.endpoint.now(), binding.record.policy.expires);
         let mut thread = position.main_thread;
         if let Some(live) = &binding.behalf {
             deadline = deadline.min(live.delegate.scope.expires);
