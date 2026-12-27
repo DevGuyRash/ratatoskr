@@ -18,16 +18,25 @@ const BOUND: &str = "bridge-admission";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Binding {
     registration: RegistrationId,
+    // Sender chains continue across stays. The Add, not a later observer's
+    // Welcome, determines which positions belong to the previous stay.
+    heard_before: u64,
     // Once announced, absence from the current attachments also proves expiry to a newcomer.
     announced: bool,
 }
 
 impl Binding {
-    pub(crate) fn new(registration: RegistrationId) -> Self {
-        Self {
+    pub(crate) fn at_add(
+        tx: &Tx<'_>,
+        space: SpaceId,
+        device: DeviceId,
+        registration: RegistrationId,
+    ) -> Result<Self> {
+        Ok(Self {
             registration,
+            heard_before: crate::chain::load(tx, space, device)?.map_or(0, |head| head.position),
             announced: false,
-        }
+        })
     }
 }
 
@@ -51,9 +60,6 @@ const LET_IN: &str = "member-device-let-in";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct LetIn {
-    /// The device continues its chain across stays. Earlier positions do not
-    /// show it collected this Welcome.
-    heard_before: u64,
     /// Who committed it, and where, if this endpoint saw the admission.
     committed: Option<(DeviceId, Seq)>,
     /// The attachment it was let in for.
@@ -96,7 +102,6 @@ pub(crate) fn members_changed(
     for device in adds.iter().filter(|device| !removed(device)) {
         let let_in = LetIn {
             committed: Some((committer, seq)),
-            heard_before: crate::chain::load(tx, space, *device)?.map_or(0, |head| head.position),
             ..LetIn::default()
         };
         tx.put(LET_IN, &key(space, *device), &let_in)?;
@@ -148,9 +153,8 @@ pub(crate) fn is_person(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Option<
 }
 
 impl Endpoint {
-    /// Whether a current bridge device has spoken since its observed admission
-    /// (§17.6). A later member also counts speech in its Welcome checkpoint:
-    /// its own arrival says nothing about when the bridge arrived.
+    /// Whether a current device of the bridge has spoken since its admission
+    /// for the bridge (§17.6). For an existing member, earlier speech counts.
     pub async fn heard_bridge_this_stay(
         &self,
         space: SpaceId,
@@ -161,9 +165,10 @@ impl Endpoint {
                 if member.principal != bridge {
                     continue;
                 }
-                let before = of(ctx.tx, space, member.device)?
-                    .unwrap_or_default()
-                    .heard_before;
+                let before = ctx
+                    .tx
+                    .get::<Binding>(BOUND, &key(space, member.device))?
+                    .map_or(0, |binding| binding.heard_before);
                 if crate::chain::load(ctx.tx, space, member.device)?
                     .is_some_and(|head| head.position > before)
                 {

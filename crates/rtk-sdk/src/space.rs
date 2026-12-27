@@ -5445,12 +5445,9 @@ pub(crate) fn commit_accepted(
             if let Some(id) = data.bridge
                 && replaces.is_none()
             {
-                crate::let_in::bind(
-                    ctx.tx,
-                    space,
-                    data.certificate.statement.device,
-                    crate::let_in::Binding::new(id),
-                )?;
+                let device = data.certificate.statement.device;
+                let binding = crate::let_in::Binding::at_add(ctx.tx, space, device, id)?;
+                crate::let_in::bind(ctx.tx, space, device, binding)?;
             }
             crate::governance::arrived(&mut record.policy, *candidate, data.redemption.as_ref());
             for certificate in &snapshot.members {
@@ -5721,12 +5718,9 @@ pub(crate) fn record_commit(
             if let Some(id) = data.bridge
                 && !readmitted.contains(&added.certificate.device)
             {
-                crate::let_in::bind(
-                    ctx.tx,
-                    space,
-                    added.certificate.device,
-                    crate::let_in::Binding::new(id),
-                )?;
+                let device = added.certificate.device;
+                let binding = crate::let_in::Binding::at_add(ctx.tx, space, device, id)?;
+                crate::let_in::bind(ctx.tx, space, device, binding)?;
             }
             crate::governance::arrived(
                 &mut record.policy,

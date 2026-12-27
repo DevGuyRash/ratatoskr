@@ -593,9 +593,10 @@ pub(crate) fn projected_size(
     let mut state = capture(ctx, space)?;
     let candidate = &admission.certificate.statement;
     if let Some(id) = admission.bridge {
-        state
-            .bridge_admissions
-            .insert(candidate.device, crate::let_in::Binding::new(id));
+        state.bridge_admissions.insert(
+            candidate.device,
+            crate::let_in::Binding::at_add(ctx.tx, space, candidate.device, id)?,
+        );
     }
     let mut roster = space::roster(ctx, space)?;
     roster.retain(|member| member.device != candidate.device);
