@@ -91,7 +91,41 @@ async fn a_rotated_root_is_relayed_and_a_compromised_one_makes_admissions_stale(
             .await
             .unwrap()
     );
-    assert!(!alice.endpoint.relay_org_root(statement).await.unwrap());
+    assert!(
+        !alice
+            .endpoint
+            .relay_org_root(statement.clone())
+            .await
+            .unwrap()
+    );
+    // A broker installed ahead can have filled a generation's historical
+    // slots. The very same refusal must still stop a necessary successor.
+    use rtk_broker::wire::{OrgRoots, ops};
+    broker.answer(
+        ops::ORG_ROOT_SUBMIT,
+        Box::new(|_, _, _| Err(Outcome::CasConflict)),
+    );
+    for generation in [0, 1] {
+        let reply = OrgRoots {
+            root: new_root.verifying_key(),
+            generation,
+            statements: vec![],
+            compromised: false,
+        };
+        broker.answer(
+            ops::ORG_ROOT_READ,
+            Box::new(move |_, _, _| Ok(rtk_codec::to_vec(&reply).unwrap())),
+        );
+        let result = alice
+            .endpoint
+            .sync_org_roots_with(&a, std::slice::from_ref(&statement))
+            .await;
+        if generation == 0 {
+            assert_eq!(result.unwrap_err().outcome(), Outcome::CasConflict);
+        } else {
+            assert!(result.unwrap().is_empty());
+        }
+    }
     let rotated = alice.endpoint.org_root(pki.org).await.unwrap();
     assert_eq!(rotated.key(), new_root.verifying_key());
     assert_eq!(rotated.generation(), 1);

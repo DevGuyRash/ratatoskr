@@ -531,7 +531,12 @@ impl Endpoint {
                     }
                 }
                 if !earlier.is_empty() || !later.is_empty() {
-                    for step in earlier.into_iter().rev().chain(later) {
+                    for step in earlier.into_iter().rev() {
+                        if let Err(error) = self.publish_org_root(client, step.clone()).await {
+                            tracing::warn!(target:"rtk_sdk",%org,outcome=%error.outcome(),"the broker did not keep an earlier root rotation. Members still on that root may need to repin");
+                        }
+                    }
+                    for step in later {
                         self.publish_org_root(client, step.clone()).await?;
                     }
                     held = client
