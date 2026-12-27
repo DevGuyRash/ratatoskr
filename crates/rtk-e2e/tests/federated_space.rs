@@ -2197,7 +2197,7 @@ async fn replaced_route() {
         .unwrap();
     assert_eq!(
         settled(&bob, seen.request).await,
-        rtk_sdk::JoinStatus::NotAdmitted
+        rtk_sdk::JoinStatus::Failed(Outcome::TargetMismatch)
     );
     assert!(host.link_redeemers(link).await.unwrap().is_empty());
     let [_, restored] = world.partners();
