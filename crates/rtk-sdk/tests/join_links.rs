@@ -716,46 +716,6 @@ async fn the_ticket_behind_a_link_is_not_redeemed_past_the_code() {
     shutdown(world).await;
 }
 
-/// Redeem the link at `url` as `count` devices that somebody who found it made up, one after another.
-/// The link admits one at a time, so the next one gets its place only once the last was let go.
-async fn made_up_redeemers(world: &World, link: LinkId, url: &str, count: u8) {
-    let alice = &world.alice.endpoint;
-    let boxed = world.fetch(url, true).await.unwrap();
-    let open = rtk_links::urls::OpenUrl::parse(url).unwrap();
-    let certificate = alice.identity().await.unwrap().certificate.statement;
-    let opened =
-        rtk_links::ticket::open_box(&boxed, &open.fragment, None, &certificate, link).unwrap();
-    for n in 1..=count {
-        let key = rtk_crypto::SigningKey::generate(
-            &mut rtk_crypto::SeededRng::from_u64(n.into()),
-            rtk_crypto::KeyClass::Device,
-        );
-        let redemption = rtk_links::ticket::Redemption::sign(
-            link,
-            world.alice.principal,
-            rtk_types::DeviceId::from_bytes([n; 16]),
-            Some(rtk_proto::KeyPackageRef([n; 32])),
-            alice.now(),
-            &key,
-        )
-        .unwrap();
-        let exchange = redemption.statement.exchange().unwrap();
-        let submission = rtk_links::tickets::TicketSubmission::new(
-            &opened.credential,
-            redemption,
-            b"nobody".to_vec(),
-        );
-        let body = submission.encode().unwrap();
-        let public = url.split('#').next().unwrap();
-        rtk_links::client::redeem_ticket(&world.holder(), public, body)
-            .await
-            .unwrap();
-        alice.drive_pending_joins(&world.client).await.unwrap();
-        assert!(alice.join_progress(exchange).await.unwrap().is_none());
-        assert!(alice.link_redeemers(link).await.unwrap().is_empty());
-    }
-}
-
 /// Whoever found the URL can redeem it as somebody they made up. The creator keeps nothing about
 /// that and asks its human nothing, and the use is free again for a device that proves who it is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

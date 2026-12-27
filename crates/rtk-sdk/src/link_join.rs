@@ -755,6 +755,7 @@ impl BrokerClient {
                     continue;
                 }
             };
+            rtk_env::failpoint!("link.after_collection")?;
             for task in tasks {
                 let redemption = task.redemption.statement.clone();
                 let Some(declaration) = tickets
@@ -863,6 +864,7 @@ impl BrokerClient {
             .domain_request(capability, tickets::REFUSE.into(), refuse)
             .await?;
         if !rtk_codec::from_slice::<bool>(&answer.body)? {
+            rtk_env::failpoint!("link.before_auto_revoke")?;
             self.end_leaked(space, link).await?;
         }
         rtk_env::failpoint!("link.after_refusal")?;
