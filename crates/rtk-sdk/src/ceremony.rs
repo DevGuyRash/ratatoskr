@@ -252,6 +252,9 @@ pub struct GrowthDecision {
 /// Joining a space whose invitation waits in the airlock.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AirlockDecision {
+    /// A partner is already present according to the signed invitation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_with_partner: bool,
     /// Pinned from the signed invitation, absent for home and older proposals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foreign_sequencer: Option<rtk_proto::BrokerId>,
@@ -361,11 +364,19 @@ fn render_disputed(members: &BTreeSet<PrincipalId>) -> String {
     text
 }
 
-fn invitation_route(text: &mut String, inviter: &crate::Who, foreign: Option<rtk_proto::BrokerId>) {
+fn invitation_route(
+    text: &mut String,
+    shared: bool,
+    inviter: &crate::Who,
+    foreign: Option<rtk_proto::BrokerId>,
+) {
     if let Some(id) = foreign {
         text.push_str(&crate::operator_labels::exposure(true, id));
         text.push('\n');
-    } else if !inviter.same_org && inviter.credential.is_some() {
+    } else if shared || (!inviter.same_org && inviter.credential.is_some()) {
+        if shared {
+            text.push_str("The inviter shares this space with a partner organization. ");
+        }
         // The inviter can live across the link even when this server
         // sequences the space. Two organizations can also share one server.
         text.push_str("When sharing across servers, both operators handle traffic. ");
@@ -524,7 +535,12 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             }
         }
         TypedDecision::AirlockAsk(airlock) => {
-            invitation_route(&mut text, &airlock.inviter, airlock.foreign_sequencer);
+            invitation_route(
+                &mut text,
+                airlock.shared_with_partner,
+                &airlock.inviter,
+                airlock.foreign_sequencer,
+            );
             if let crate::SpaceKind::BridgedPair {
                 bridge,
                 platform,
@@ -574,7 +590,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             text.push_str(&format!("Invitation digest: {}\nConfidentiality: {:?}; visibility: {:?}; minimum label: {:?}. Retention floor: {} milliseconds; ceiling: {:?}; auditor: {:?}.\n", hex(&airlock.invitation_digest), airlock.policy.policy.confidentiality, airlock.policy.policy.discoverability, airlock.policy.policy.min_label, airlock.policy.retention_floor.as_millis(), airlock.policy.retention_ceiling, airlock.policy.auditor));
         }
         TypedDecision::IntroductionAccept(intro) => {
-            invitation_route(&mut text, &intro.sender, intro.foreign_sequencer);
+            invitation_route(&mut text, false, &intro.sender, intro.foreign_sequencer);
             text.push_str(&format!(
                 "Who asks: {}.\nThey share no space with you, and propose a direct space {} with \
                  you, locked to you and them.\nAccept the introduction?\n",

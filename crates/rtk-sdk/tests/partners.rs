@@ -333,6 +333,7 @@ async fn equal_platform_names_keep_their_organizations_at_confirmation() {
             space,
             // The rendering must also cover a foreign inviter at the
             // recipient's own sequencer (no foreign broker ID).
+            shared_with_partner: false,
             foreign_sequencer: (seed == 2).then_some(invitation.statement.sequencer.unwrap()),
             inviter: alice.endpoint.who(bridge.principal).await.unwrap(),
             direct: false,

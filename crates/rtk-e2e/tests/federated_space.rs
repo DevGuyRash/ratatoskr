@@ -2026,3 +2026,40 @@ async fn a_slow_server_leaves_no_space_waiting() {
     assert!(!endpoint.partners_due().await.unwrap());
     world.close([alice, bob]).await;
 }
+
+#[test]
+fn a_colleague_sees_the_partner_before_accepting() {
+    on_stack(colleague_invitation);
+}
+
+async fn colleague_invitation() {
+    logged();
+    let world = World::peered().await;
+    let (alice, bob, space) = together(&world, true).await;
+    let dora = seat_in(&world, false, 9104).await;
+    let [list, _] = world.partners();
+    dora.member
+        .endpoint
+        .trust_partners(Some(list))
+        .await
+        .unwrap();
+    sdk::introduce(&alice.member, &dora.member).await;
+    let host = &alice.member.endpoint;
+    let label = host.space_info(space).await.unwrap().label_text;
+    assert!(label.contains("Member home broker"), "control: {label}");
+    let invitation = host.invite(space, dora.member.principal).await.unwrap();
+    let endpoint = &dora.member.endpoint;
+    let decision = endpoint.consider_invitation(invitation).await.unwrap();
+    assert!(
+        matches!(decision, rtk_sdk::JoinDecision::Held { .. }),
+        "{decision:?}"
+    );
+    let held = endpoint.airlock().await.unwrap();
+    let held = held.iter().find(|held| held.space == space).unwrap();
+    let text = endpoint.proposal(held.proposal).await.unwrap().text;
+    assert!(
+        text.contains("partner organization") && text.contains(rtk_sdk::PARTNER_EXPOSURE),
+        "{text}"
+    );
+    world.close([alice, bob, dora]).await;
+}

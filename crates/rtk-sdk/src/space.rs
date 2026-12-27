@@ -1085,6 +1085,8 @@ pub(crate) fn check_policy(
 /// consent manifest is evaluated against.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Invitation {
+    /// The inviter already shares the space with another organization (§18.7).
+    pub shared_with_partner: bool,
     /// Legacy invitation-time inputs. New invitations hand them over only with the Welcome.
     pub label_snapshot: crate::LabelStateSnapshot,
     /// The space.
@@ -1127,6 +1129,8 @@ pub struct Invitation {
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "Invitation")]
 struct InvitationFieldsV2 {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    shared_with_partner: bool,
     label_snapshot: crate::LabelStateSnapshot,
 
     space: SpaceId,
@@ -3205,6 +3209,7 @@ fn invite_by(
         .get(LEGACY_LABELS, space.as_bytes())?
         .unwrap_or(label_snapshot);
     let invitation = Invitation {
+        shared_with_partner: !crate::partner::orgs_in(ctx, space)?.is_empty(),
         label_snapshot,
         space,
         inviter: me,
@@ -3261,6 +3266,7 @@ pub(crate) fn invite_planned(
         .entry(invitee)
         .or_insert_with(|| expected_rights(&planned.policy, invitee));
     let invitation = Invitation {
+        shared_with_partner: false,
         label_snapshot: Default::default(),
         space: planned.space,
         inviter: ctx.principal()?,
@@ -3801,6 +3807,7 @@ fn consider_by(
             } else {
                 crate::ceremony::TypedDecision::AirlockAsk(Box::new(
                     crate::ceremony::AirlockDecision {
+                        shared_with_partner: statement.shared_with_partner,
                         foreign_sequencer,
                         space: statement.space,
                         inviter: who.clone(),
