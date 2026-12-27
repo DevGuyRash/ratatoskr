@@ -765,28 +765,34 @@ where
         Ok(self.appended(scope, 0, key).await?.is_some())
     }
 
-    /// The entry of `scope` after position `after` carrying `key`, if the journal holds one.
+    /// A durable append alone is not yet permission to act (§19 steps 3–5).
+    pub(crate) async fn applied(
+        &self,
+        scope: Scope,
+        key: rtk_proto::DedupKey,
+    ) -> BrokerResult<bool> {
+        let Some(entry) = self.appended(scope, 0, key).await? else {
+            return Ok(false);
+        };
+        let head = self
+            .primary
+            .applied_head(JournalKind::Authority, scope)
+            .await?;
+        Ok(entry.position() <= head.position)
+    }
+
     async fn appended(
         &self,
         scope: Scope,
         after: u64,
         key: rtk_proto::DedupKey,
     ) -> BrokerResult<Option<JournalEntry>> {
-        let mut from = after.saturating_add(1);
-        loop {
-            let entries = self
-                .authority
-                .read_from(scope, from, 128)
-                .await
-                .map_err(journal_error)?;
-            let Some(last) = entries.last().map(JournalEntry::position) else {
-                return Ok(None);
-            };
-            if let Some(entry) = entries.into_iter().find(|entry| entry.dedup_key() == key) {
-                return Ok(Some(entry));
-            }
-            from = last.saturating_add(1);
-        }
+        Ok(self
+            .authority
+            .find_dedup(scope, key)
+            .await
+            .map_err(journal_error)?
+            .filter(|entry| entry.position() > after))
     }
 
     /// Settle any durable E1 append before another writer can use its sequence or ledger state.

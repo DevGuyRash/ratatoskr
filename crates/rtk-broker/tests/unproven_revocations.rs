@@ -717,27 +717,19 @@ async fn what_is_kept_is_not_judged_over_and_over() {
     let entries = partner.unproven();
     drop(partner.replay(&broker, &entries).await);
 
-    // Without a proof, a judgement looks from the start of the person's journal whether the
-    // revocation is in force already.
-    let judged = (Scope::Principal(entries[0].principal), 1);
-    authority.take_reads();
+    // Give the first periodic look time to judge the changed set. Neither an unchanged
+    // link nor a reconnect should make us search again with the same keys.
+    let judged = Scope::Principal(entries[0].principal);
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    authority.take_lookups();
     let mut fake = partner.replay(&broker, &[]).await;
-    tokio::time::timeout(WAIT, async {
-        while !authority.take_reads().contains(&judged) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the new link has it judged");
     // Longer than the time between two looks at the keys.
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    authority.take_reads();
     for _ in 0..12 {
         fake.send(&PeerMessage::Ping).await;
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     assert!(broker.running.peered(fake.id));
-    assert!(!authority.take_reads().contains(&judged));
+    assert!(!authority.take_lookups().contains(&judged));
     drop(fake);
     broker.stop().await;
 }
@@ -875,17 +867,44 @@ async fn what_waits_is_looked_at_again_without_a_change() {
     };
     let (broker, _, authority) = counting::start_with(&env, options, Some(settings)).await;
     let entries: Vec<_> = (0..=KEPT).flat_map(|_| partner.unproven()).collect();
-    let fake = partner.replay(&broker, &entries).await;
-    // Two times as long as it takes to see a change.
-    tokio::time::sleep(Duration::from_secs(20)).await;
-    assert!(broker.running.peered(fake.id), "nothing has changed");
-    let judged = (Scope::Principal(entries[0].principal), 1);
-    authority.take_reads();
-
+    let mut fake = FakePeer::connect_unsynced(
+        &partner.site,
+        &partner.ca,
+        &partner.cert,
+        partner.key.clone(),
+    )
+    .await;
+    for entry in &entries {
+        fake.send(&entry.message).await;
+    }
+    // A committed marker puts us strictly past the first overflow, still in replay.
+    let marker = partner.proven();
+    fake.send(&marker.message).await;
+    talk_until(&mut fake, "past overflow", async || {
+        in_force(&broker, marker.principal).await
+    })
+    .await;
+    let judged = Scope::Principal(entries[0].principal);
+    authority.take_lookups();
     clock.advance(rtk_types::DurationMs::from_mins(5));
+    talk_until(&mut fake, "judged during replay", async || {
+        authority.take_lookups().contains(&judged)
+    })
+    .await;
+    let tail = partner.proven();
+    fake.send(&tail.message).await;
+    talk_until(&mut fake, "the same replay reached its tail", async || {
+        in_force(&broker, tail.principal).await
+    })
+    .await;
+    fake.send(&PeerMessage::AuthoritySynced).await;
+    fake.finish_sync().await.expect("the replay handshake");
+    wait_peered(&broker, fake.id).await;
     wait_unpeered(&broker, fake.id).await;
-    assert!(authority.take_reads().contains(&judged));
     drop(fake);
+    let retry = partner.replay(&broker, &entries[2 * KEPT..]).await;
+    assert_eq!(has(&retry, entries[2 * KEPT].principal), None);
+    drop(retry);
     broker.stop().await;
 }
 
@@ -994,6 +1013,7 @@ async fn a_proven_revocation_outlasts_a_failure_of_the_store() {
     let failed = primary.fail_next_apply(Scope::Principal(person.principal));
     fake.send(&person.message).await;
     reached(failed, "applying it failed").await;
+    wait_unpeered(&broker, fake.id).await;
     drop(fake);
     wait_in_force(&broker, person.principal).await;
     wait_kept(&primary, place("proven-revocations", &[]), false).await;

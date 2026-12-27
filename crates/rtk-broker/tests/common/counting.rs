@@ -61,6 +61,7 @@ struct RegisterStall {
 pub struct Counting<S> {
     inner: S,
     reads: Arc<Mutex<Vec<(Scope, u64)>>>,
+    lookups: Arc<Mutex<Vec<Scope>>>,
     apply_failure: Arc<Mutex<Option<ApplyFailure>>>,
     apply_calls: Arc<Mutex<std::collections::BTreeMap<Scope, usize>>>,
     scopes_before_failure: Arc<Mutex<Option<usize>>>,
@@ -83,6 +84,7 @@ impl<S> Counting<S> {
         Self {
             inner,
             reads: Arc::default(),
+            lookups: Arc::default(),
             apply_failure: Arc::default(),
             apply_calls: Arc::default(),
             scopes_before_failure: Arc::default(),
@@ -132,6 +134,10 @@ impl<S> Counting<S> {
         tokio::sync::oneshot::Sender<()>,
     ) {
         hold_scope(&self.head_stall, scope)
+    }
+
+    pub fn take_lookups(&self) -> Vec<Scope> {
+        std::mem::take(&mut *self.lookups.lock().unwrap())
     }
 
     pub fn take_reads(&self) -> Vec<(Scope, u64)> {
@@ -644,6 +650,7 @@ impl<S: JournalStore> JournalStore for Counting<S> {
         scope: Scope,
         key: DedupKey,
     ) -> impl Future<Output = StoreResult<Option<JournalEntry>>> + Send {
+        self.lookups.lock().unwrap().push(scope);
         self.inner.find_dedup(scope, key)
     }
 

@@ -1283,15 +1283,20 @@ impl Federation {
 
     /// How things stood when the link to `peer` turned revocations away, if it did.
     pub(crate) fn turned_away(&self, peer: BrokerId) -> Option<crate::unproven::Look> {
-        // Also of a link that still takes the replay, which `link` leaves out.
+        // Even a very long replay gets to finish before a periodic look asks for it again.
         let links = self.links.lock().unwrap_or_else(|e| e.into_inner());
-        links.get(&peer)?.ready.turned_away.get().copied()
+        let ready = &links.get(&peer)?.ready;
+        if !ready.incoming.load(Ordering::Acquire) {
+            return None;
+        }
+        ready.turned_away.get().copied()
     }
 
     /// A link that turned revocations away starts over, which brings them again.
     pub(crate) fn fetch_turned_away(&self, peer: BrokerId) {
         let links = self.links.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(link) = links.get(&peer)
+            && link.ready.incoming.load(Ordering::Acquire)
             && link.ready.turned_away.get().is_some()
         {
             link.reset.cancel();

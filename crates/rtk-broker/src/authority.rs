@@ -625,7 +625,7 @@ where
             // compromised and vouches for nothing until the operator pins another.
             Err(BrokerError::Refused(Outcome::NotAdmitted | Outcome::PolicyInputStale)) => {
                 // A repeat of one in force needs no proof again: the key that gave it may be gone.
-                let known = shared.journals.holds(event.scope(), event.dedup_key()?);
+                let known = shared.journals.applied(event.scope(), event.dedup_key()?);
                 return Ok(if known.await? {
                     Foreign::Applied
                 } else {
@@ -678,7 +678,7 @@ where
     let applied = match committed {
         // Another node writes this scope. It may have applied the same entry.
         Err(BrokerError::Refused(Outcome::Fenced)) => {
-            shared.journals.holds(scope, event.dedup_key()?).await?
+            shared.journals.applied(scope, event.dedup_key()?).await?
         }
         committed => {
             committed?;
@@ -686,8 +686,9 @@ where
             true
         }
     };
-    // It is proven, so the sessions here need not wait for the other node.
-    enforce(shared, sessions, target);
+    if applied {
+        enforce(shared, sessions, target);
+    }
     Ok(applied)
 }
 

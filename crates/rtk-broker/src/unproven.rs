@@ -160,14 +160,14 @@ where
         if kept.iter().any(|held| held.repeats(&entry)) {
             return Ok(false);
         }
-        let bytes = encode(kept)?.len() + encode(&entry)?.len();
-        if kept.len() >= KEPT || bytes > KEPT_BYTES {
+        kept.push(entry.clone());
+        if kept.len() > KEPT || encode(kept)?.len() > KEPT_BYTES {
+            kept.pop();
             full = Some(Look::new(&known, kept, shared.now())?);
             return Ok(false);
         }
         let claimed = &entry.credential.statement;
-        tracing::warn!(?peer, principal = %claimed.principal_id, org = %claimed.org, waiting = kept.len() + 1, "a peer's revocation is not in force: no authority key this server holds for the organization proves it; kept until those keys change");
-        kept.push(entry.clone());
+        tracing::warn!(?peer, principal = %claimed.principal_id, org = %claimed.org, waiting = kept.len(), "a peer's revocation is not in force: no authority key this server holds for the organization proves it; kept until those keys change");
         Ok(true)
     })
     .await?;
@@ -304,9 +304,6 @@ where
         }
     }
     forget(shared, unproven(peer), &settled).await?;
-    if !settled.is_empty() {
-        federation.fetch_turned_away(peer);
-    }
     failed
 }
 
@@ -385,7 +382,7 @@ where
         }
         tokio::select! {
             () = shared.cancel.cancelled() => return,
-            () = federation.keys_changed.notified() => judged.clear(),
+            () = federation.keys_changed.notified() => {},
             () = tokio::time::sleep(RETRY) => {}
         }
     }
