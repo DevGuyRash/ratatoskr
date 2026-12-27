@@ -288,6 +288,8 @@ pub(crate) struct Sessions {
     pending: Mutex<HashMap<SessionId, Pending>>,
     live: Mutex<HashMap<SessionId, Arc<Session>>>,
     admission: Arc<tokio::sync::Semaphore>,
+    revocation_page: AtomicU64,
+    recheck: Mutex<BTreeSet<PrincipalId>>,
 }
 
 fn random<const N: usize>() -> [u8; N] {
@@ -328,6 +330,8 @@ impl Sessions {
             pending: Mutex::default(),
             live: Mutex::default(),
             admission: Arc::new(tokio::sync::Semaphore::new(capacity)),
+            revocation_page: AtomicU64::new(0),
+            recheck: Mutex::default(),
         }
     }
 
@@ -482,6 +486,7 @@ impl Sessions {
         let asker = crate::limits::Subject::Address(address);
         enlist(shared, asker, &certificate).await?;
         verify_certificate(shared, &prove.certificate, &credential, now, false).await?;
+        let page = self.revocation_page.load(Ordering::Acquire);
         if shared
             .is_revoked(certificate.principal, certificate.device)
             .await?
@@ -567,6 +572,7 @@ impl Sessions {
             .map_err(BrokerError::refused)?;
         let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
         live.insert(session.id, session.clone());
+        self.registered(page, caller.principal);
         tracing::info!(device = %caller.device, "session established");
         Ok(session)
     }
@@ -623,6 +629,7 @@ impl Sessions {
         J: JournalStore + Clone + 'static,
     {
         let now = shared.now();
+        let page = self.revocation_page.load(Ordering::Acquire);
         let verified =
             verify_origin(shared, &certificate, &credential, now, origin.is_some()).await?;
         let presented = credential.statement.clone();
@@ -688,6 +695,7 @@ impl Sessions {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(session.id, session.clone());
+        self.registered(page, caller.principal);
         tracing::info!(device = %caller.device, ?origin, "server-side session established");
         Ok(session)
     }
@@ -750,6 +758,94 @@ impl Sessions {
         }
     }
 
+    /// The watcher publishes a page before taking its live snapshot. Either
+    /// that snapshot includes this session or we see the change after insertion.
+    fn registered(&self, page: u64, principal: PrincipalId) {
+        if self.revocation_page.load(Ordering::Acquire) != page {
+            self.recheck
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(principal);
+        }
+    }
+
+    /// Follow every applied page in order, including changes during admission.
+    /// Directory checks have an independent schedule.
+    pub(crate) async fn watch_revocations<P, J>(
+        self: Arc<Self>,
+        shared: Arc<Shared<P, J>>,
+        mut cursor: u64,
+    ) where
+        P: PrimaryStore + JournalApplier + Clone + 'static,
+        J: JournalStore + Clone + 'static,
+    {
+        let follow = async {
+            loop {
+                let page = shared
+                    .journals
+                    .primary
+                    .revocations(Some(cursor), shared.limits.catch_up_page)
+                    .await;
+                let mut changed =
+                    std::mem::take(&mut *self.recheck.lock().unwrap_or_else(|e| e.into_inner()));
+                let mut caught_up = true;
+                match page {
+                    Ok(rows) => {
+                        caught_up = rows.len() < shared.limits.catch_up_page;
+                        if let Some(last) = rows.last() {
+                            cursor = last.0;
+                            self.revocation_page.store(cursor, Ordering::Release);
+                        }
+                        for (_, scope, _) in rows {
+                            if let rtk_proto::Scope::Principal(principal) = scope {
+                                changed.insert(principal);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "could not read applied revocations, retrying this page")
+                    }
+                }
+                if !changed.is_empty() {
+                    let affected: Vec<_> = self
+                        .live
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .values()
+                        .filter(|s| changed.contains(&s.caller.principal))
+                        .cloned()
+                        .collect();
+                    for session in affected {
+                        if session.ended(shared.now()).is_some() {
+                            continue;
+                        }
+                        let principal = session.caller.principal;
+                        match shared
+                            .journal_revoked(None, principal, session.caller.device)
+                            .await
+                        {
+                            Ok(true) => session.closer.close(Outcome::PolicyDenied),
+                            Ok(false) => {}
+                            Err(_) => {
+                                self.recheck
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(principal);
+                            }
+                        }
+                    }
+                }
+                if caught_up {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+            }
+        };
+        tokio::select! {
+            () = shared.cancel.cancelled() => {}
+            () = follow => {}
+        }
+    }
+
     /// Action checks consult the authority directly. Idle connections also end
     /// on revocation, without waiting for the remote device to send another frame.
     pub(crate) async fn watch_authority<P, J>(self: Arc<Self>, shared: Arc<Shared<P, J>>)
@@ -794,12 +890,16 @@ impl Sessions {
                     if session.ended(shared.now()).is_some() {
                         continue;
                     }
-                    match service
-                        .active(session.caller.principal, session.caller.device)
+                    match shared
+                        .inactive(
+                            session.caller.principal,
+                            session.caller.device,
+                            Some(session.caller.org),
+                        )
                         .await
                     {
-                        Ok(true) => continue,
-                        Ok(false) => session.closer.close(Outcome::PolicyDenied),
+                        Ok(false) => continue,
+                        Ok(true) => session.closer.close(Outcome::PolicyDenied),
                         // Too many questions at once say nothing about this one's standing. The
                         // next round asks again, and every action still asks for itself.
                         Err(BrokerError::Overloaded { .. }) => continue,
@@ -939,10 +1039,14 @@ where
         verified.require_home().map_err(BrokerError::refused)?;
     }
     verify_certificate(shared, certificate, &verified, now, remote).await?;
-    if shared
-        .is_revoked(statement.principal, statement.device)
-        .await?
-    {
+    let revoked = shared
+        .revoked_in(
+            statement.principal,
+            statement.device,
+            remote.then_some(verified.org),
+        )
+        .await?;
+    if revoked {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
     Ok(verified)
@@ -1194,10 +1298,7 @@ impl Session {
         rtk_env::failpoint!("broker.session_standing")
             .map_err(|_| BrokerError::refused(Outcome::JournalUnavailable))?;
         crate::device_sessions::check(shared, self).await?;
-        match shared
-            .is_revoked(self.caller.principal, self.caller.device)
-            .await
-        {
+        match shared.caller_revoked(&self.caller).await {
             Ok(true) => {
                 self.closer.close(Outcome::PolicyDenied);
                 Err(BrokerError::refused(Outcome::PolicyDenied))

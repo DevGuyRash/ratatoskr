@@ -245,18 +245,22 @@ impl Org {
         held["space"].as_str().unwrap().to_owned()
     }
 
-    async fn is_in(&self, space: &str) {
+    /// The person is in `space`, which the broker of `host` runs, and is told whose broker that is.
+    async fn is_in(&self, space: &str, host: &Org) {
         let ask = json!({ "space": space }).to_string();
-        eventually("the space opens", || async {
+        let last = std::sync::Mutex::new(Value::Null);
+        let opened = in_time(|| async {
             let reply = self.reply(&["space", "get", "--args", &ask]).await;
             if reply["status"] != "completed" {
+                *last.lock().unwrap() = reply;
                 return None;
             }
             let label = reply["result"]["label_text"].as_str().unwrap();
-            assert!(
-                label.contains("Another organization's broker runs this space"),
-                "{label}"
-            );
+            let runs = match host.org == self.org {
+                true => "Your home broker runs this space",
+                false => "Another organization's broker runs this space",
+            };
+            assert!(label.contains(runs), "{label}");
             assert!(label.contains("metadata for the entire space"), "{label}");
             assert!(
                 label.contains("https://") && label.contains("/v1/operator-statement"),
@@ -265,11 +269,26 @@ impl Org {
             Some(())
         })
         .await;
+        let last = last.into_inner().unwrap();
+        assert!(
+            opened.is_some(),
+            "{space} does not open for {}: {last}",
+            self.principal
+        );
     }
 }
 
 /// What `look` finds, which has to be there within two minutes.
 async fn eventually<T, F, Fut>(what: &str, look: F) -> T
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Option<T>>,
+{
+    in_time(look).await.unwrap_or_else(|| panic!("{what}"))
+}
+
+/// What `look` finds within two minutes.
+async fn in_time<T, F, Fut>(look: F) -> Option<T>
 where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Option<T>>,
@@ -283,7 +302,7 @@ where
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("{what}"))
+    .ok()
 }
 
 /// What an operator writes down to peer a broker with another.
@@ -640,8 +659,8 @@ async fn two_partners(backend: Backend) {
     bob.start().await;
     // No second dm command. Maintenance retries the original request.
     let direct = bob.accepts(&alice, None).await;
-    bob.is_in(&direct).await;
-    alice.is_in(&direct).await;
+    bob.is_in(&direct, &alice).await;
+    alice.is_in(&direct, &alice).await;
     bob.says(&direct, "the original introduction reached me")
         .await;
     alice.hears("the original introduction reached me").await;
@@ -675,7 +694,7 @@ async fn two_partners(backend: Backend) {
         assert_eq!(item["org"], other.org.as_str());
         assert_eq!(item["sender"], other.principal.as_str());
         alice.accepts(other, Some(group)).await;
-        alice.is_in(group).await;
+        alice.is_in(group, other).await;
         other.says(group, message).await;
         alice.hears(message).await;
     }
@@ -800,7 +819,7 @@ async fn people_of_two_servers_share_a_direct_space_and_a_group() {
     let asked = alice.reply(&["dm", &bob.principal]).await;
     assert_eq!(asked["outcome"], "ceremony-required", "{asked}");
     let direct = bob.accepts(&alice, None).await;
-    bob.is_in(&direct).await;
+    bob.is_in(&direct, &alice).await;
     let opened = eventually("the direct space opens for Alice", || async {
         let mut reply = alice.reply(&["dm", &bob.principal]).await;
         (reply["status"] == "completed").then(|| reply["result"].take())
@@ -816,7 +835,7 @@ async fn people_of_two_servers_share_a_direct_space_and_a_group() {
     let group = open_space(&alice).await.to_string();
     alice.done(&["invite", &group, &bob.principal]).await;
     bob.accepts(&alice, Some(&group)).await;
-    bob.is_in(&group).await;
+    bob.is_in(&group, &alice).await;
     alice.says(&group, "welcome to the team").await;
     bob.hears("welcome to the team").await;
     bob.says(&group, "glad to be here").await;
@@ -913,7 +932,7 @@ async fn somebody_of_another_server_asks_to_join() {
     }
     let accepted = &said["result"]["status"]["accepted"];
     assert_eq!(accepted, true, "the newcomer is admitted: {said}");
-    bob.is_in(&space).await;
+    bob.is_in(&space, &alice).await;
     alice.says(&space, "you found us").await;
     bob.hears("you found us").await;
     bob.says(&space, "from the other side").await;

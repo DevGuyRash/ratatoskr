@@ -5173,11 +5173,25 @@ async fn revocation_propagation(env: Env) {
     let mut phone = Client::connect(pair.b.addr, &env.ca, &phone_id).await;
     let (_space, _) = space_with(&mut alice, &mut [&mut laptop, &mut phone]).await;
 
+    let started = tokio::time::Instant::now();
     let ack: AuthorityAck =
         open_or_refusal(&laptop.call(&revoke_device(&laptop_id, &phone_id)).await).unwrap();
     assert!(!ack.deduplicated);
     assert_eq!(phone.ended(WAIT).await, Some(Some(Outcome::PolicyDenied)));
-    let took = await_events(&env, &pair.a_site.stores, &laptop_id, 1).await;
+    await_events(&env, &pair.a_site.stores, &laptop_id, 1).await;
+    let remote = pair.a.running.authority();
+    let target = RevocationTarget::Device {
+        principal: laptop_id.principal,
+        device: phone_id.device,
+    };
+    while !remote.revoked(target.clone()).await.unwrap() {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "peer did not apply the removal"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let took = started.elapsed();
     assert!(
         took < Duration::from_secs(5)
             && took.as_millis()
@@ -6368,6 +6382,28 @@ async fn relay_routes(env: Env) {
             "nothing for a pairing that ended: {message:?}"
         );
     }
+
+    // A learns that the root of Dave's org is declared stolen, so it cannot check him for now. That is
+    // no word about his request.
+    let declared = rtk_identity::RootCompromiseStatement {
+        org: f_org.id,
+        root: f_org.root.verifying_key(),
+        compromised_since: rtk_types::Timestamp::UNIX_EPOCH,
+    };
+    let declared = Signed::sign(declared, &f_org.root).unwrap();
+    let statement = rtk_identity::OrgRootStatement::Compromise(declared);
+    let mut alice = Client::connect(a.addr, &env.ca, &env.org.identity()).await;
+    let taken = alice.call(&OrgRootSubmit { statement }).await;
+    let _: AuthorityAck = open_or_refusal(&taken).unwrap();
+    let later = SessionId::from_bytes(random16());
+    let frame = Frame::wrap(15, &read(space)).unwrap();
+    fake.send(&forwarded(6, route(fake.id, 6), space, later, &dave, frame))
+        .await;
+    assert_eq!(
+        refused(&response_keeping(&mut fake, 6, &mut deliveries).await[0]),
+        Outcome::TargetUnavailable
+    );
+    alice.close().await;
     bob.close().await;
     drop(fake);
     a.stop().await;

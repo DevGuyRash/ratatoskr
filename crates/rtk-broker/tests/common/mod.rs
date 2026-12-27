@@ -514,6 +514,8 @@ pub struct Start {
     pub restored: bool,
     /// Inside a member's own daemon, and not a server for others.
     pub embedded: bool,
+    /// One node of several over the same PostgreSQL stores, with the leases they share.
+    pub node: bool,
     pub push: Option<Arc<dyn PushDispatcher>>,
     pub trust: Option<Vec<TrustAnchor>>,
     /// The broker's clock (the system clock when `None`).
@@ -552,6 +554,7 @@ impl Default for Start {
             rates: RateLimits::default(),
             restored: false,
             embedded: false,
+            node: false,
             push: None,
             trust: None,
             clock: None,
@@ -948,12 +951,18 @@ impl Env {
         J: JournalStore + Clone + 'static,
     {
         let keys = BrokerKeys::from_seed(&seed, "rtk.broker.kt").unwrap();
-        let leases = match options.lease_pool {
-            Some((pool, ttl)) => {
-                Leases::postgres(keys.broker_id(), options.clock.clone().unwrap(), pool, ttl)
-                    .await?
-            }
-            None => Leases::single(keys.broker_id()),
+        let clock = match &options.clock {
+            Some(clock) => clock.clone() as Arc<dyn rtk_env::Clock>,
+            None => Arc::new(rtk_env::SystemClock),
+        };
+        let leases = if let Some((pool, ttl)) = options.lease_pool {
+            Leases::postgres(keys.broker_id(), clock.clone(), pool, ttl).await?
+        } else if options.node {
+            let pg = self.pg.as_ref().unwrap();
+            let ttl = rtk_types::DurationMs::from_millis(10_000);
+            Leases::postgres(keys.broker_id(), clock.clone(), pg.pool(&pg.leases, 4), ttl).await?
+        } else {
+            Leases::single(keys.broker_id())
         };
         let push: Arc<dyn PushDispatcher> = match &options.push {
             Some(push) => push.clone(),
@@ -965,10 +974,7 @@ impl Env {
             evidence,
             keys,
             leases,
-            match &options.clock {
-                Some(clock) => clock.clone() as Arc<dyn rtk_env::Clock>,
-                None => Arc::new(rtk_env::SystemClock),
-            },
+            clock,
             self.tls(),
             options
                 .listen
@@ -2997,6 +3003,46 @@ async fn send(
 /// stores; `extra` is appended verbatim. Returns the configuration's path.
 pub fn write_config(env: &Env, state: &Path, extra: &str) -> PathBuf {
     write_config_for(env, state, &Stores::main(env), &[&env.org.anchor], extra)
+}
+
+/// One `endpoint.feeds` exchange: the verified snapshot, or the refusal.
+pub async fn feeds(
+    client: &mut Client,
+    broker: &rtk_crypto::VerifyingKey,
+    spaces: &[SpaceId],
+    cursors: &[rtk_broker::endpoint_feeds::FeedCursor],
+) -> Result<rtk_broker::endpoint_feeds::FeedSnapshot, Outcome> {
+    let query = rtk_broker::endpoint_feeds::FeedQuery {
+        nonce: [random16(), random16()].concat().try_into().unwrap(),
+        device: client.id.device,
+        spaces: spaces.to_vec(),
+        cursors: cursors.to_vec(),
+    };
+    let frame = client.corr_frame(Frame {
+        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: "endpoint.feeds".into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&Signed::sign(query.clone(), &client.id.key).unwrap()).unwrap(),
+    });
+    let reply = client.call_frame(frame).await;
+    let Ok(signed) =
+        rtk_codec::from_slice::<Signed<rtk_broker::endpoint_feeds::FeedSnapshot>>(&reply.body)
+    else {
+        return Err(refused(&reply));
+    };
+    signed.verify(broker).unwrap();
+    let snapshot = signed.statement;
+    assert_eq!(
+        (
+            snapshot.nonce,
+            snapshot.device,
+            &snapshot.spaces,
+            &snapshot.after
+        ),
+        (query.nonce, query.device, &query.spaces, &query.cursors),
+        "the snapshot answers exactly this query"
+    );
+    Ok(snapshot)
 }
 
 /// [`write_config`] for a broker over `stores` trusting `anchors`.

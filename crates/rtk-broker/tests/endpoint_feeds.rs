@@ -6,7 +6,7 @@
 mod common;
 
 use common::*;
-use rtk_broker::endpoint_feeds::{FeedCursor, FeedQuery, FeedSnapshot, RevokedSecret};
+use rtk_broker::endpoint_feeds::{FeedCursor, FeedSnapshot, RevokedSecret};
 use rtk_broker::wire::{AuthorityAck, BurnSubmit, RevokeSubmit, SecretRevocationAck};
 use rtk_proto::{
     BurnRequest, EntryHash, Frame, RevocationId, RevocationTarget, Scope, SendAccepted, Signed,
@@ -103,44 +103,6 @@ fn burn(by: &Identity, space: SpaceId, accepted: &SendAccepted) -> BurnSubmit {
         )
         .unwrap(),
     }
-}
-
-/// One `endpoint.feeds` exchange: the verified snapshot, or the refusal.
-async fn feeds(
-    client: &mut Client,
-    broker: &rtk_crypto::VerifyingKey,
-    spaces: &[SpaceId],
-    cursors: &[FeedCursor],
-) -> Result<FeedSnapshot, Outcome> {
-    let query = FeedQuery {
-        nonce: [random16(), random16()].concat().try_into().unwrap(),
-        device: client.id.device,
-        spaces: spaces.to_vec(),
-        cursors: cursors.to_vec(),
-    };
-    let frame = client.corr_frame(Frame {
-        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
-        op: "endpoint.feeds".into(),
-        corr: 0,
-        body: rtk_codec::to_vec(&Signed::sign(query.clone(), &client.id.key).unwrap()).unwrap(),
-    });
-    let reply = client.call_frame(frame).await;
-    let Ok(signed) = rtk_codec::from_slice::<Signed<FeedSnapshot>>(&reply.body) else {
-        return Err(refused(&reply));
-    };
-    signed.verify(broker).unwrap();
-    let snapshot = signed.statement;
-    assert_eq!(
-        (
-            snapshot.nonce,
-            snapshot.device,
-            &snapshot.spaces,
-            &snapshot.after
-        ),
-        (query.nonce, query.device, &query.spaces, &query.cursors),
-        "the snapshot answers exactly this query"
-    );
-    Ok(snapshot)
 }
 
 fn space_cursor(snapshot: &FeedSnapshot, space: SpaceId) -> FeedCursor {

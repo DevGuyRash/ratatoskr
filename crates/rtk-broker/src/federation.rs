@@ -35,9 +35,11 @@
 //!   link comes up after a partition. Each carries the principal's credential, so a peer checks
 //!   under the org's pinned root that the principal belongs to an org the sender speaks for; it
 //!   then commits the revocation journal-first to its own authority journal, enforces it like
-//!   its own (§18.6), and relays it to its other peers along the same route rules, so a
+//!   its own (§18.6), and sends it from that journal to its other peers, so a
 //!   sequencer behind a forwarding broker gets it too. A link coming up carries every revocation
-//!   the broker holds for the orgs the peer does not speak for.
+//!   the broker holds for the orgs the peer does not speak for. One that no authority key held here
+//!   proves takes no effect and holds up none behind it: it is kept until those keys change
+//!   (`crate::unproven`).
 //!   Space-scoped secret ends use signed member notices on their own
 //!   bounded lane behind revocations. They replay by member cursor before ordinary
 //!   items, without giving a nonmember peer a copy of the journal.
@@ -83,10 +85,12 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
+use crate::authority::Foreign;
 use crate::context::Shared;
 use crate::error::{BrokerError, BrokerResult};
 use crate::router::Router;
 use crate::session::{Session, Sessions};
+use crate::unproven::ForeignRevocation;
 
 /// The hop limit a forwarded message starts with: a home broker, at most three forwarding
 /// brokers, and the sequencer.
@@ -463,7 +467,6 @@ fn message_id(label: &str, parts: &[&[u8]]) -> [u8; 32] {
 #[derive(Clone)]
 struct Link {
     ready: Arc<LinkReady>,
-    priority: mpsc::Sender<PeerMessage>,
     ends: mpsc::Sender<PeerMessage>,
     normal: mpsc::Sender<PeerMessage>,
     /// Ends the link. A revocation that cannot be handed over, or that the peer's side could
@@ -494,6 +497,9 @@ struct LinkReady {
     offer: tokio::sync::Notify,
     incoming: std::sync::atomic::AtomicBool,
     outgoing: std::sync::atomic::AtomicBool,
+    /// One of the peer's revocations could neither be applied nor kept as things stood here. For the
+    /// rest of this link no checkpoint moves, so the next one brings it again.
+    turned_away: OnceLock<crate::unproven::Look>,
 }
 
 impl LinkReady {
@@ -627,6 +633,10 @@ pub(crate) struct Federation {
     homes: Mutex<HashMap<BrokerId, HashMap<DeviceAddress, Homes>>>,
     /// Only requests for the same device wait for its proxy's standing checks.
     creating: Mutex<HashMap<DeviceAddress, Weak<tokio::sync::Mutex<()>>>>,
+    /// Wakes links following the applied revocation index.
+    pub(crate) revocations: tokio::sync::Notify,
+    /// Asks for the kept ones to be judged again.
+    pub(crate) keys_changed: tokio::sync::Notify,
     /// The peers each homed device's session forwarded to, with that session.
     forwarded: Mutex<HashMap<DeviceAddress, BTreeMap<BrokerId, SessionId>>>,
     seen: Mutex<Seen>,
@@ -786,6 +796,8 @@ impl Federation {
             proxied: Mutex::new(HashMap::new()),
             homes: Mutex::new(HashMap::new()),
             creating: Mutex::default(),
+            revocations: tokio::sync::Notify::new(),
+            keys_changed: tokio::sync::Notify::new(),
             forwarded: Mutex::new(HashMap::new()),
             seen: Mutex::new(Seen::default()),
             cluster: OnceLock::new(),
@@ -1258,36 +1270,36 @@ impl Federation {
         others
     }
 
-    /// Relay a peer's authority event to every other connected peer not on its route, on the
-    /// priority lane; a lane with no room resets its link, which replays every revocation when
-    /// it comes back up.
-    fn relay_authority(&self, route: &Route, message: impl Fn(Route) -> PeerMessage) {
-        if route.hops_left <= 1 {
-            return;
+    pub(crate) fn pinned(&self) -> impl Iterator<Item = BrokerId> + '_ {
+        self.peers.keys().copied()
+    }
+
+    /// Judge the peers' revocations that wait for a proof again, soon: an org's authority keys may
+    /// have changed here.
+    pub(crate) fn judge_unproven(&self) {
+        self.keys_changed.notify_waiters();
+    }
+
+    /// Only a fully synchronized link may restart to recover from overflow.
+    /// Capture its cancellation token so a later look cannot reset a replacement link.
+    pub(crate) fn turned_away(
+        &self,
+        peer: BrokerId,
+    ) -> Option<(crate::unproven::Look, tokio_util::sync::CancellationToken)> {
+        let links = self.links.lock().unwrap_or_else(|e| e.into_inner());
+        let link = links.get(&peer)?;
+        if !link.ready.complete() {
+            return None;
         }
-        let mut path = route.path.clone();
-        path.push(self.id);
-        let onward = Route {
-            message: route.message,
-            path,
-            hops_left: route.hops_left - 1,
-        };
-        let links: Vec<(BrokerId, Link)> = self
-            .links
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter(|(peer, _)| !route.path.contains(peer))
-            .map(|(peer, link)| (*peer, link.clone()))
-            .collect();
-        for (_, link) in links {
-            if let Err(mpsc::error::TrySendError::Full(_)) =
-                link.priority.try_send(message(onward.clone()))
-            {
-                tracing::warn!("federation priority lane full; link reset to replay revocations");
-                link.reset.cancel();
-            }
-        }
+        Some((*link.ready.turned_away.get()?, link.reset.clone()))
+    }
+
+    /// The orgs that `peer` speaks for.
+    pub(crate) fn orgs_of(&self, peer: BrokerId) -> impl Iterator<Item = OrgId> + '_ {
+        let pinned = self.peers.get(&peer);
+        pinned
+            .into_iter()
+            .flat_map(|peer| peer.orgs.iter().copied())
     }
 
     /// A homed device's session ended: its proxied sessions at peers end too.
@@ -1442,36 +1454,6 @@ impl Federation {
         {
             Ok(PeerMessage::Found { response, .. }) => Ok(response),
             _ => Err(BrokerError::refused(Outcome::TargetUnavailable)),
-        }
-    }
-
-    /// Send a homed principal's authority event to every connected peer, on the priority lane.
-    pub(crate) fn broadcast(
-        &self,
-        credential: &Signed<PrincipalCredential>,
-        event: &AuthorityEvent,
-    ) {
-        let Ok(key) = event.dedup_key() else { return };
-        let message = PeerMessage::Authority {
-            route: Route::new(self.id, key.0),
-            credential: Box::new(credential.clone()),
-            event: Box::new(event.clone()),
-        };
-        let links: Vec<Link> = self
-            .links
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .cloned()
-            .collect();
-        for link in links {
-            if let Err(mpsc::error::TrySendError::Full(_)) = link.priority.try_send(message.clone())
-            {
-                // A full priority lane: reset the link, which replays every revocation when it
-                // comes back up.
-                tracing::warn!("federation priority lane full; link reset to replay revocations");
-                link.reset.cancel();
-            }
         }
     }
 }
@@ -1655,6 +1637,13 @@ where
         return;
     };
     shared.tracker.spawn(accept(shared.clone(), listener));
+    for peer in federation.pinned() {
+        shared.tracker.spawn(crate::unproven::run(
+            shared.clone(),
+            federation.clone(),
+            peer,
+        ));
+    }
     for (peer, org, source, network) in &federation.logs {
         shared.tracker.spawn(crate::peer_trust::watch(
             shared.clone(),
@@ -1978,11 +1967,51 @@ where
     }
 }
 
-/// A peer's authority event and its route, waiting for this broker to apply it.
+/// Authority events and barriers, in order on one link.
 enum ForeignEvent {
-    Change(Box<Signed<PrincipalCredential>>, Box<AuthorityEvent>, Route),
+    Change(ForeignRevocation),
     Synced,
     Position(BTreeMap<rtk_proto::Scope, (u64, rtk_proto::EntryHash)>),
+}
+
+/// Judge a peer's revocation, without applying it. An error is a passing one.
+pub(crate) async fn judge<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    federation: &Arc<Federation>,
+    peer: BrokerId,
+    entry: &ForeignRevocation,
+) -> BrokerResult<Foreign>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let claimed = &entry.credential.statement;
+    // One that was kept outlasts a change of the peer's pinned orgs. The peer may get this org back,
+    // and with it a checkpoint that lies behind the entry.
+    if !federation.speaks_for(peer, claimed.org) {
+        return Ok(Foreign::Unproven);
+    }
+    if crate::identity::of_another_org(shared, claimed.principal_id, claimed.org).await? {
+        // Neither kept nor passed on. The link stands: the peer may only relay what another
+        // org made up.
+        tracing::warn!(?peer, principal = %claimed.principal_id, org = %claimed.org, "a peer's revocation names somebody of another org; ignored");
+        return Ok(Foreign::Ignored);
+    }
+    match claimed.require_home() {
+        Ok(()) => {}
+        Err(Outcome::SignatureInvalid) => {
+            tracing::warn!(?peer, principal = %claimed.principal_id, org = %claimed.org, "forged home on a peer revocation");
+            return Ok(Foreign::Ignored);
+        }
+        Err(_) => {
+            // Replay returns the same immutable credential. Both proxy sessions and
+            // foreign admissions require the home opening, so this legacy identity
+            // cannot have either here. Let the batch reach its replay checkpoint.
+            tracing::warn!(?peer, principal = %claimed.principal_id, "peer revocation lacks a home binding; ignored");
+            return Ok(Foreign::Ignored);
+        }
+    }
+    crate::authority::prove_foreign(shared, &entry.credential, &entry.event).await
 }
 
 /// Serve an authenticated link until it ends: the authority first, then secret ends and ordinary
@@ -2066,7 +2095,6 @@ where
             peer,
             Link {
                 ready: ready.clone(),
-                priority: priority.clone(),
                 ends,
                 normal,
                 reset: reset.clone(),
@@ -2092,6 +2120,7 @@ where
         .map(|pinned| pinned.orgs.clone())
         .unwrap_or_default();
     let replay_reset = reset.clone();
+    let source = federation.clone();
     let worker_priority = priority.clone();
     shared.tracker.spawn(async move {
         let positions = tokio::select! {
@@ -2099,19 +2128,18 @@ where
             () = replay_reset.cancelled() => return,
         };
         let replayed = tokio::select! {
-            result = crate::authority::replay_revocations(&replay, &excluded, &positions, &priority) => result,
+            result = crate::authority::replay_revocations(&replay, &source.revocations, &excluded, &positions, &priority) => result,
             () = replay_reset.cancelled() => return,
         };
-        if replayed.is_err() || priority.send(PeerMessage::AuthoritySynced).await.is_err() {
+        if let Err(error) = replayed {
+            tracing::warn!(%error, ?peer, "revocation delivery interrupted; resuming on the next link");
             replay_reset.cancel();
         }
     });
-    // The peer's authority events are applied in order, one at a time, and each one applied is
-    // relayed to the other peers (the first time its route's message ID is seen).
+    // Checkpoints and changes from this peer are processed in wire order.
     let (authority, mut authority_rx) = mpsc::channel::<ForeignEvent>(LANE);
     let worker = shared.clone();
     let worker_federation = federation.clone();
-    let sessions = federation.sessions.clone();
     let worker_reset = reset.clone();
     let worker_ready = ready.clone();
     shared.tracker.spawn(async move {
@@ -2120,11 +2148,16 @@ where
                 next = authority_rx.recv() => next,
                 () = worker_reset.cancelled() => None,
             };
-            let (credential, event, route) = match next {
-                Some(ForeignEvent::Change(credential, event, route)) => (credential, *event, route),
+            let entry = match next {
+                Some(ForeignEvent::Change(entry)) => entry,
                 Some(ForeignEvent::Position(positions)) => {
                     // The checkpoint follows every preceding durable application. Losing a
-                    // checkpoint may replay a batch; it can never skip an unapplied event.
+                    // checkpoint may replay a batch; it can never skip an unapplied event. One that
+                    // cannot be proven yet was kept before; one that found no room there must come
+                    // again, so nothing behind it is checkpointed.
+                    if worker_ready.turned_away.get().is_some() {
+                        continue;
+                    }
                     let persisted: BrokerResult<()> = async {
                         let mut tx = worker
                             .journals
@@ -2163,55 +2196,17 @@ where
                 }
                 None => break,
             };
-            let claimed = &credential.statement;
-            match crate::identity::of_another_org(&worker, claimed.principal_id, claimed.org).await
-            {
-                Ok(false) => {}
-                // Neither kept nor passed on. The link stands: the peer may only relay what another
-                // org made up.
-                Ok(true) => {
-                    tracing::warn!(?peer, principal = %claimed.principal_id, org = %claimed.org, "a peer's revocation names somebody of another org; ignored");
-                    continue;
-                }
-                Err(error) => {
-                    tracing::warn!(%error, ?peer, "a peer's revocation could not be judged; link reset");
-                    worker_reset.cancel();
-                    break;
-                }
-            }
-            match claimed.require_home() {
-                Ok(()) => {}
-                Err(Outcome::SignatureInvalid) => {
-                    tracing::warn!(?peer, principal = %claimed.principal_id, org = %claimed.org, "forged home on a peer revocation");
-                    continue;
-                }
-                Err(_) => {
-                    // Replay returns the same immutable credential. Both proxy sessions and
-                    // foreign admissions require the home opening, so this legacy identity
-                    // cannot have either here. Let the batch reach its replay checkpoint.
-                    tracing::warn!(?peer, principal = %claimed.principal_id, "peer revocation lacks a home binding; ignored");
-                    continue;
-                }
-            }
-            let relayed = (credential.clone(), event.clone());
-            let applied =
-                crate::authority::apply_foreign(&worker, &sessions, &credential, event).await;
-            if applied.is_ok() {
-                let first = worker_federation
-                    .seen
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .check(route.message)
-                    .is_none();
-                if first {
-                    worker_federation.relay_authority(&route, |route| PeerMessage::Authority {
-                        route,
-                        credential: relayed.0.clone(),
-                        event: Box::new(relayed.1.clone()),
-                    });
-                }
-            }
-            if let Err(error) = applied {
+            let taken = tokio::select! {
+                () = worker_reset.cancelled() => break,
+                result = crate::unproven::take(
+                    &worker,
+                    &worker_federation,
+                    peer,
+                    &worker_ready.turned_away,
+                    entry,
+                ) => result,
+            };
+            if let Err(error) = taken {
                 tracing::warn!(%error, ?peer, "a peer's revocation was not applied; link reset");
                 worker_reset.cancel();
                 break;
@@ -2221,9 +2216,6 @@ where
     let (mirror_tx, mirror_rx) = mpsc::channel(2);
     let mut parts = crate::mirror::Parts::default();
     let mut assembling = None;
-    let Some(room) = federation.rooms.get(&peer) else {
-        return;
-    };
     let (out, mut mirrored) = mpsc::channel(1);
     let broker = shared.clone();
     let links = federation.clone();
@@ -2306,6 +2298,9 @@ where
                 let handled = tokio::select! {
                     result = handle(&shared, &federation, peer, message, &budget, &authority, &ready) => result,
                     () = reset.cancelled() => break,
+                    // A full inbound queue can hide a disconnected socket
+                    // from the heartbeat loop. Limit only a single stalled send.
+                    () = tokio::time::sleep(HEARTBEAT * 4) => break,
                 };
                 if !handled {
                     tracing::warn!(?peer, "peer protocol refused; link reset");
@@ -2756,7 +2751,10 @@ where
                 return true;
             }
             return authority
-                .send(ForeignEvent::Change(credential, event, route))
+                .send(ForeignEvent::Change(ForeignRevocation {
+                    credential,
+                    event,
+                }))
                 .await
                 .is_ok();
         }
@@ -2844,6 +2842,18 @@ where
     true
 }
 
+/// What a peer's device hears when its request was refused with `error` before anything began. What
+/// is only for now is no word about the request (§10.1).
+fn unless_passing(error: BrokerError) -> BrokerError {
+    match rtk_types::HasOutcome::outcome(&error) {
+        Outcome::PolicyInputStale
+        | Outcome::Failed
+        | Outcome::TimedOut
+        | Outcome::JournalUnavailable => BrokerError::refused(Outcome::TargetUnavailable),
+        _ => error,
+    }
+}
+
 /// Relay a device's request for a space this broker does not sequence to the next broker
 /// toward its sequencer, which must not be on the request's route, with the route extended and
 /// a hop spent; the answer that comes back. The sender must be pinned to speak for the device's
@@ -2879,7 +2889,7 @@ where
     }
     for authority in &origin.authorities {
         if let Err(error) = shared.renew_authority(authority.clone()).await {
-            return refused(error);
+            return refused(unless_passing(error));
         }
     }
     if let Err(error) = crate::session::verify_origin(
@@ -2891,7 +2901,7 @@ where
     )
     .await
     {
-        return refused(error);
+        return refused(unless_passing(error));
     }
     // The next broker, and each forwarding broker beyond it, must get a hop to spend.
     if route.hops_left <= 1 {
@@ -3013,18 +3023,7 @@ where
     let session = match proxied_session(shared, federation, peer, home, over, origin).await {
         Ok(session) => session,
         Err(error) => {
-            // Nothing began. What is only for now is no word about the request (§10.1).
-            let passing = matches!(
-                rtk_types::HasOutcome::outcome(&error),
-                Outcome::PolicyInputStale
-                    | Outcome::Failed
-                    | Outcome::TimedOut
-                    | Outcome::JournalUnavailable
-            );
-            let error = match passing {
-                true => BrokerError::refused(Outcome::TargetUnavailable),
-                false => error,
-            };
+            let error = unless_passing(error);
             let error = match space {
                 Some(space) => to_members(shared, space, origin, error).await,
                 None => error,

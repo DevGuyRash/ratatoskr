@@ -19,7 +19,7 @@ use rtk_proto::{Admitter, AuthorityEvent, DeviceCertificate, PrincipalKind, Sign
 use rtk_types::{
     ClientClass, DeviceId, DurationMs, KeyCustody, Outcome, PrincipalId, SpaceId, Timestamp,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -33,6 +33,8 @@ on_both! {
     an_authority_publishes_a_recovered_device_only_once_it_is_announced => published_after;
     a_device_heard_of_through_somebody_else_is_listed => relayed_first;
     a_busy_authority_ends_no_session => busy_authority;
+    the_feeds_state_the_head_of_the_log_people_pinned => log_of_the_authority;
+    a_partners_member_needs_no_word_of_the_authority => partners_member;
     who_lost_their_standing_goes_though_a_journal_is_away => standing_apart;
     the_authority_is_handed_every_change_of_a_journal => handed_over;
     a_failed_expulsion_does_not_block_later_pages_after_restart => later_pages;
@@ -475,20 +477,25 @@ struct Beside {
     journals: Mutex<BTreeMap<PrincipalId, (u64, Vec<AuthorityEvent>)>>,
     /// Whom it revoked, with what it says of them.
     revoked: Mutex<Option<(rtk_kt::KtEntry, rtk_broker::Expelled)>>,
+    /// The checkpoint of its log, while it states one.
+    checkpoint: Mutex<Option<rtk_kt::CheckpointNote>>,
+    /// Whom it did not enroll.
+    strangers: Mutex<BTreeSet<PrincipalId>>,
 }
 impl rtk_broker::DeviceCodeService for Beside {
     fn active(
         &self,
-        _: PrincipalId,
+        principal: PrincipalId,
         _: DeviceId,
-    ) -> rtk_broker::Pending<'_, rtk_broker::BrokerResult<bool>> {
-        Box::pin(async {
+    ) -> rtk_broker::Pending<'_, rtk_broker::BrokerResult<Option<bool>>> {
+        let stranger = self.strangers.lock().unwrap().contains(&principal);
+        Box::pin(async move {
             if self.busy.load(Ordering::SeqCst) {
                 Err(rtk_broker::BrokerError::Overloaded {
                     retry_after: DurationMs::from_secs(1),
                 })
             } else {
-                Ok(!self.gone.load(Ordering::SeqCst))
+                Ok((!stranger).then(|| !self.gone.load(Ordering::SeqCst)))
             }
         })
     }
@@ -558,6 +565,20 @@ impl rtk_broker::DeviceCodeService for Beside {
         });
         Box::pin(async move { Ok(followed) })
     }
+    fn transparency(
+        &self,
+        query: rtk_broker::TransparencyQuery,
+    ) -> rtk_broker::Pending<'_, rtk_broker::BrokerResult<Option<Vec<u8>>>> {
+        let note = self.checkpoint.lock().unwrap().clone();
+        Box::pin(async move {
+            match (query, note) {
+                (rtk_broker::TransparencyQuery::Checkpoint, Some(note)) => {
+                    Ok(Some(note.as_bytes().to_vec()))
+                }
+                _ => Err(rtk_broker::BrokerError::refused(Outcome::TargetUnavailable)),
+            }
+        })
+    }
     fn revoked(
         &self,
         from: u64,
@@ -611,6 +632,33 @@ async fn started_beside(
         .unwrap();
     let address = broker.local_addr;
     (address, Box::pin(async { broker.shutdown().await }))
+}
+
+/// §5.1: people beside an authority pinned its log. The broker has another one of its own, whose head
+/// would look to them like a step back, so their feeds name that of the authority or none.
+async fn log_of_the_authority(env: Env) {
+    let state = env.path("beside");
+    broker_directory(&state);
+    private_file(&state.join("broker.seed"), &env.seed);
+    let key = rtk_broker::BrokerKeys::from_seed(&env.seed, "rtk.broker.kt").unwrap();
+    let (address, stop, beside) = with_authority(&env).await;
+    let mut client = Client::connect(address, &env.ca, &env.org.identity()).await;
+    let leaves = [b"one".to_vec(), b"two".to_vec()];
+    let note = cosigned_log("rtk.authority.test/kt/1", &leaves, &log_key(3)).note;
+    for stated in [Some(note), None] {
+        *beside.checkpoint.lock().unwrap() = stated.clone();
+        let read = feeds(&mut client, &key.verifying_key(), &[], &[])
+            .await
+            .unwrap();
+        let feeds = read.feeds.expect("everything was read").statement;
+        assert!(feeds.revocation_head.is_some() && feeds.burn_head.is_some());
+        let head = feeds.kt_head.map(|head| (head.tree_size, head.root_hash));
+        let pinned = stated.map(|note| (note.head().size, note.head().root));
+        assert_eq!(head, pinned);
+        assert_eq!(feeds.kt_at.is_some(), pinned.is_some());
+    }
+    drop(client);
+    stop.await;
 }
 
 /// The announcements in the journal of `client`'s principal, by device.
@@ -774,6 +822,63 @@ async fn busy_authority(env: Env) {
     assert!(kept(&mut client, &env).await.is_empty());
     drop(client);
     stop.await;
+}
+
+/// §18.1: the authority of the org beside the broker enrolled nobody of a partner's, and that says
+/// nothing against them. Of its own org it has to know whoever connects.
+async fn partners_member(env: Env) {
+    let ca = peers::PeerCa::new();
+    let partner = Org::new(false);
+    let site = peers::Site::main(&env, &ca, "a.peers.test", env.org.id, "a.example");
+    let there = peers::Site::other(&env, &ca, "b.peers.test", partner.id, "b.example").await;
+    let anchors = [&env.org.anchor, &partner.anchor];
+    let path = site.config(&env, &ca, &[there.as_peer(&ca)], &anchors, "");
+    let config = rtk_broker::BrokerConfig::load(&path).unwrap();
+    let beside = Arc::new(Beside::default());
+    *beside.authority.lock().unwrap() = Some(env.org.anchor.authorities[0].clone());
+    let (alice, bob, unknown) = (env.org.identity(), partner.identity(), env.org.identity());
+    *beside.strangers.lock().unwrap() = [bob.principal, unknown.principal].into();
+    let here = rtk_broker::launch_with_enrollment(&config, false, Some(beside.clone()))
+        .await
+        .unwrap();
+    let options = Start {
+        trust: Some(anchors.map(Clone::clone).into()),
+        ..Start::default()
+    };
+    let away = there.start(&env, vec![site.as_peer(&ca)], options).await;
+    peers::wait_peered(&away, site.id()).await;
+
+    let mut alice = Client::connect(here.local_addr, &env.ca, &alice).await;
+    let mut bob = Client::connect(away.addr, &env.ca, &bob).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    send_text(&mut bob, space, 1, b"at once").await;
+    // The broker looks at everybody who is connected each second.
+    tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
+    send_text(&mut bob, space, 1, b"later").await;
+
+    // space_with adds the device without a journal permission. The admission
+    // has no home to consult. A directory miss must not let us take its claim.
+    let request = request_and_claim(&mut bob, space, rtk_types::EffectClass::E3).await;
+    let takeover = Spec::claim(
+        request,
+        rtk_proto::StateChange::Claim,
+        rtk_types::Generation(2),
+    );
+    let reply = alice
+        .call(&message(&alice.id, space, 1, &takeover, b"take over"))
+        .await;
+    assert_eq!(refused(&reply), Outcome::Fenced);
+
+    let refused = Client::establish(here.local_addr, &env.ca, &unknown, Binding::Exporter).await;
+    assert_eq!(refused.err(), Some(Outcome::PolicyDenied));
+    // Alice was accepted here as a local agent. Her directory now reports no record.
+    beside.strangers.lock().unwrap().insert(alice.id.principal);
+    let ended = alice.ended(std::time::Duration::from_secs(7)).await;
+    assert_eq!(ended, Some(Some(Outcome::PolicyDenied)));
+    drop(alice);
+    bob.close().await;
+    away.stop().await;
+    here.shutdown().await;
 }
 
 /// Putting out whom the authority revoked takes the journals, which may be somebody else's and away.

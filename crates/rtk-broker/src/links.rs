@@ -255,7 +255,7 @@ where
         let shared = self.shared()?;
         shared.journals.require_not_fail_closed()?;
         let caller = &request.caller;
-        if shared.is_revoked(caller.principal, caller.device).await? {
+        if shared.caller_revoked(caller).await? {
             return Err(BrokerError::not_found());
         }
         let level = level_of(request.frame.cap.as_str())?;

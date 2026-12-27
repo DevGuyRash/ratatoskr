@@ -67,6 +67,27 @@ where
     }))
 }
 
+/// How long the identity authority beside this broker may take to state the head of its log.
+const HEAD_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The head of the log that members pinned (§5.1), which with an identity authority beside this broker is
+/// the authority's. The log of this broker is another one then, and its head would look to every
+/// endpoint like a step back of the one it follows. `None` while the head cannot be stated.
+async fn pinned_log_head<P, J>(shared: &Shared<P, J>) -> Option<rtk_kt::LogHead>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let Some(service) = &shared.enrollment else {
+        shared.kt.require_complete().ok()?;
+        return Some(shared.kt.head());
+    };
+    let asked = service.transparency(crate::TransparencyQuery::Checkpoint);
+    let note = tokio::time::timeout(HEAD_WAIT, asked).await.ok()?.ok()??;
+    let note = rtk_kt::CheckpointNote::from_note(note).ok()?;
+    Some(note.head().clone())
+}
+
 pub(crate) async fn handle<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &crate::Caller,
@@ -85,7 +106,7 @@ where
     {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
-    if shared.is_revoked(caller.principal, caller.device).await? {
+    if shared.caller_revoked(caller).await? {
         return Err(BrokerError::refused(Outcome::NotAdmitted));
     }
     // The timestamp precedes all observations: later concurrent commits remain within the
@@ -234,11 +255,7 @@ where
             position,
             hash: rtk_proto::tagged_digest("ratatoskr.sdk.authority-head-set-private/2", &heads)?,
         };
-        let kt = shared
-            .kt
-            .require_complete()
-            .is_ok()
-            .then(|| shared.kt.head());
+        let kt = pinned_log_head(shared).await;
         Some(Signed::sign(
             AuthorityFeeds {
                 revocation_head: Some((head, at)),

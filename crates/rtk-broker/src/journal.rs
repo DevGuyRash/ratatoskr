@@ -808,28 +808,34 @@ where
         Ok(self.appended(scope, 0, key).await?.is_some())
     }
 
-    /// The entry of `scope` after position `after` carrying `key`, if the journal holds one.
+    /// A durable append alone is not yet permission to act (§19 steps 3–5).
+    pub(crate) async fn applied(
+        &self,
+        scope: Scope,
+        key: rtk_proto::DedupKey,
+    ) -> BrokerResult<bool> {
+        let Some(entry) = self.appended(scope, 0, key).await? else {
+            return Ok(false);
+        };
+        let head = self
+            .primary
+            .applied_head(JournalKind::Authority, scope)
+            .await?;
+        Ok(entry.position() <= head.position)
+    }
+
     async fn appended(
         &self,
         scope: Scope,
         after: u64,
         key: rtk_proto::DedupKey,
     ) -> BrokerResult<Option<JournalEntry>> {
-        let mut from = after.saturating_add(1);
-        loop {
-            let entries = self
-                .authority
-                .read_from(scope, from, 128)
-                .await
-                .map_err(journal_error)?;
-            let Some(last) = entries.last().map(JournalEntry::position) else {
-                return Ok(None);
-            };
-            if let Some(entry) = entries.into_iter().find(|entry| entry.dedup_key() == key) {
-                return Ok(Some(entry));
-            }
-            from = last.saturating_add(1);
-        }
+        Ok(self
+            .authority
+            .find_dedup(scope, key)
+            .await
+            .map_err(journal_error)?
+            .filter(|entry| entry.position() > after))
     }
 
     /// Settle any durable E1 append before another writer can use its sequence or ledger state.
@@ -1410,6 +1416,100 @@ where
     }
 }
 
+/// PRD §19 steps 3–4. A running node can inherit committed work without a
+/// new request. The hint is never a decision: compare actual primary progress,
+/// and go through the ordinary lease and replay path before acting.
+pub(crate) async fn recover_pending<P, J>(
+    shared: Arc<crate::context::Shared<P, J>>,
+    kind: JournalKind,
+) where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let follow = async {
+        let mut after = None;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            if shared.journals.mode() != ServingMode::Serving {
+                continue;
+            }
+            match recover_page(&shared, kind, after).await {
+                Ok(next) => after = next,
+                Err(error) => {
+                    tracing::warn!(%error, ?kind, "pending journal applications could not be checked")
+                }
+            }
+        }
+    };
+    tokio::select! {
+        () = shared.cancel.cancelled() => {}
+        () = follow => {}
+    }
+}
+
+async fn recover_page<P, J>(
+    shared: &Arc<crate::context::Shared<P, J>>,
+    kind: JournalKind,
+    after: Option<Scope>,
+) -> BrokerResult<Option<Scope>>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    const PAGE: usize = 128;
+    let journals = &shared.journals;
+    let journal = journals.journal(kind);
+    let page = journal.pending_applications(after, PAGE).await?;
+    if page.is_empty() {
+        return Ok(None);
+    }
+    let available = shared
+        .leases
+        .available(page.iter().map(|row| row.0).collect())
+        .await?;
+    let mut done = Vec::new();
+    for &(scope, position) in &page {
+        if !available.contains(&scope) {
+            continue;
+        }
+        let check = async {
+            let position = match position {
+                Some(position) => position,
+                None => journal.head(scope).await?.position,
+            };
+            if journals.primary.applied_head(kind, scope).await?.position >= position {
+                done.push((scope, position));
+            } else if let Scope::Space(space) = scope {
+                // Only the actor can advance the space fences and reload its view.
+                // A busy actor need not stop unrelated repairs. Until application
+                // is observed on a later pass the scope remains in the index.
+                crate::space::handle(shared, space).submit(
+                    crate::space::Command::Repair,
+                    rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms),
+                )?;
+            } else if kind == JournalKind::Authority {
+                let lock = shared.scope_lock(scope);
+                if let Ok(_guard) = lock.try_lock() {
+                    crate::authority::scope_lease(shared, scope).await?;
+                    journals.repair(scope).await?;
+                }
+            }
+            Ok::<_, BrokerError>(())
+        };
+        if let Err(error) = check.await {
+            tracing::warn!(%error, ?kind, ?scope, "journal application will be retried");
+        }
+    }
+    if !done.is_empty() {
+        journal.acknowledge_applications(&done).await?;
+    }
+    Ok(if page.len() == PAGE {
+        page.last().map(|row| row.0)
+    } else {
+        None
+    })
+}
+
 fn journal_error(error: StoreError) -> BrokerError {
     match error {
         StoreError::Invalid(_)
@@ -1785,6 +1885,7 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                 && let Ok(rtk_identity::IdentityRecord::Expulsion { expulsion, .. }) =
                     rtk_identity::IdentityRecord::decode(record)
             {
+                tx.index_revocation(entry.position()).await?;
                 let (_, key) = revocation_state(&expulsion.statement.target());
                 tx.put(key, store_encode(&expulsion.statement.at)?).await?;
             }
@@ -1862,6 +1963,9 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                 .await
             }
             AuthorityEvent::Revocation { target, at, .. } => {
+                if matches!(event.scope(), Scope::Principal(_)) {
+                    tx.index_revocation(entry.position()).await?;
+                }
                 let (_, key) = revocation_state(target);
                 tx.put(key, store_encode(at)?).await
             }
@@ -1975,6 +2079,8 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
             // submitter may remove the device was decided before it was journaled.
             AuthorityEvent::IdentityRecord { .. } => match removal_in(&event) {
                 Some(removal) => {
+                    // Even without a relay credential this closes local sessions.
+                    tx.index_revocation(entry.position()).await?;
                     let removal = &removal.statement;
                     tx.put(removed_device_key(removal.device), Vec::new())
                         .await?;

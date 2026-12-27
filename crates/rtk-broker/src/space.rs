@@ -50,7 +50,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::acknowledgment::Acknowledgments;
 use crate::closure::Closure;
-use crate::context::{Caller, Shared};
+use crate::context::{Caller, Shared, Standing};
 use crate::error::{BrokerError, BrokerResult};
 use crate::hub::{LiveItem, Subscriber};
 use crate::identity_admission::Vouched;
@@ -273,6 +273,8 @@ pub(crate) enum Command {
         event: rtk_proto::AuthorityEvent,
         reply: oneshot::Sender<BrokerResult<AuthorityAck>>,
     },
+    /// Recover an inherited journal suffix without a new client command.
+    Repair,
     /// The lease coordinator lost this space's lease: stop sequencing.
     LeaseLost,
 }
@@ -680,7 +682,7 @@ fn refuse(command: Command, error: BrokerError) {
         Command::BridgeHandoff { reply, .. } => drop(reply.send(Err(error))),
         Command::BridgeHandoffs { reply, .. } => drop(reply.send(Err(error))),
         Command::Evidence { reply, .. } => drop(reply.send(Err(error))),
-        Command::LeaseLost => {}
+        Command::Repair | Command::LeaseLost => {}
     }
 }
 
@@ -730,8 +732,8 @@ enum Accepting<'a> {
     Membership(&'a MembershipCommit, bool),
 }
 
-/// One entry per checked device, true when enrollment reports it inactive.
-type EnrollmentChecks = BTreeMap<(PrincipalId, DeviceId), bool>;
+/// One entry per checked device.
+type EnrollmentChecks = BTreeMap<(PrincipalId, DeviceId), Standing>;
 
 /// Inputs from the same acquisition of the fence used for acceptance.
 struct AcceptanceFence<T> {
@@ -1495,6 +1497,7 @@ where
             Command::Member { .. }
                 | Command::Subscribe { .. }
                 | Command::Exists { .. }
+                | Command::Repair
                 | Command::LeaseLost
         );
         if !reads && self.shared.journals.needs_repair(Scope::Space(self.space)) {
@@ -1915,6 +1918,20 @@ where
                 let result = self.fenced(result).await;
                 let _ = reply.send(result);
             }
+            Command::Repair => {
+                let result = async {
+                    self.writable().await?;
+                    self.shared
+                        .journals
+                        .repair_evidence(self.space, true)
+                        .await?;
+                    self.refresh().await
+                }
+                .await;
+                if let Err(error) = self.fenced(result).await {
+                    tracing::warn!(%error, space = %self.space, "space journal repair will be retried");
+                }
+            }
             Command::LeaseLost => {
                 // A delayed notification can reach a replacement actor.
                 if self.shared.leases.held(Scope::Space(self.space)).is_none() {
@@ -2037,11 +2054,7 @@ where
     async fn member_write(&self, caller: &Caller) -> BrokerResult<()> {
         self.shared.journals.require_not_fail_closed()?;
         self.member(caller)?;
-        if self
-            .shared
-            .is_revoked(caller.principal, caller.device)
-            .await?
-        {
+        if self.shared.caller_revoked(caller).await? {
             // The broker denies a revoked party's sends until its Removes land (§4.7).
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
@@ -2534,16 +2547,36 @@ where
             // No earlier enrollment answer spans another repair wait.
             if self
                 .shared
-                .inactive(caller.principal, caller.device)
+                .inactive(caller.principal, caller.device, Some(caller.org))
                 .await?
             {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
             enrollment.clear();
             for (principal, device) in devices {
+                let org = if principal == caller.principal {
+                    Some(caller.org)
+                } else {
+                    self.roster.members.get(&device).and_then(|member| {
+                        let crate::wire::JournalAdmission::Admitted(receipt) =
+                            member.journal_admission.as_ref()?
+                        else {
+                            return None;
+                        };
+                        Some(
+                            receipt
+                                .statement
+                                .validation
+                                .statement
+                                .permission
+                                .statement
+                                .org,
+                        )
+                    })
+                };
                 enrollment.insert(
                     (principal, device),
-                    self.shared.inactive(principal, device).await?,
+                    self.shared.standing(principal, device, org).await?,
                 );
             }
         };
@@ -2558,23 +2591,29 @@ where
 
     /// Enrollment was checked before this transaction. Re-read the monotonic
     /// revocation markers on the fenced connection even after a positive standing.
-    async fn revoked_at(
+    async fn standing_at(
         &self,
         tx: &mut P::Txn,
         enrollment: &EnrollmentChecks,
         principal: PrincipalId,
         device: DeviceId,
-    ) -> BrokerResult<bool> {
-        if self.shared.enrollment.is_some()
-            && *enrollment
+    ) -> BrokerResult<Standing> {
+        let standing = if self.shared.enrollment.is_some() {
+            *enrollment
                 .get(&(principal, device))
                 .ok_or_else(|| BrokerError::refused(Outcome::Fenced))?
+        } else {
+            Standing::Eligible
+        };
+        if standing == Standing::Inactive
+            || self
+                .shared
+                .journal_revoked(Some(tx), principal, device)
+                .await?
         {
-            return Ok(true);
+            return Ok(Standing::Inactive);
         }
-        self.shared
-            .journal_revoked(Some(tx), principal, device)
-            .await
+        Ok(standing)
     }
 
     /// Accept, deduplicate, schedule and fan out one application message (§10.1, §6.4).
@@ -3289,7 +3328,7 @@ where
             && holds(&self.rights_of(entry.principal), rights::READ)
             && !self
                 .shared
-                .is_revoked(caller.principal, caller.device)
+                .caller_revoked(caller)
                 .await?
         {
             member = Some(entry);
@@ -3331,10 +3370,7 @@ where
         if !self.exists()
             || self.policy.confidentiality != rtk_types::Confidentiality::Transparent
             || !self.shared.moderators.contains(&caller.principal)
-            || self
-                .shared
-                .is_revoked(caller.principal, caller.device)
-                .await?
+            || self.shared.caller_revoked(caller).await?
         {
             return Err(BrokerError::not_found());
         }
@@ -3556,8 +3592,9 @@ where
             let lapsed = match holder {
                 None => true,
                 Some(principal) => {
-                    self.revoked_at(txn, enrollment, principal, claim.holder)
+                    self.standing_at(txn, enrollment, principal, claim.holder)
                         .await?
+                        == Standing::Inactive
                 }
             };
             if lapsed {
@@ -3585,9 +3622,10 @@ where
                     let active = match self.roster.members.get(device) {
                         Some(entry) => {
                             self.authorize_claim(entry.principal, now).is_ok()
-                                && !self
-                                    .revoked_at(txn, enrollment, entry.principal, *device)
+                                && self
+                                    .standing_at(txn, enrollment, entry.principal, *device)
                                     .await?
+                                    != Standing::Inactive
                         }
                         None => false,
                     };
@@ -4386,10 +4424,7 @@ where
         if !self.exists() {
             return Err(BrokerError::not_found());
         }
-        let revoked = self
-            .shared
-            .is_revoked(caller.principal, caller.device)
-            .await?;
+        let revoked = self.shared.caller_revoked(&caller).await?;
         let lease = self.writable().await?;
         let shared = self.shared.clone();
         let header = commit.header.statement.clone();
@@ -4468,14 +4503,15 @@ where
                         .map(|bytes| decode::<Readmission>(&bytes))
                         .transpose()?
                         .is_some_and(|open| open.until > now)
-                        && !self
-                            .revoked_at(
+                        && self
+                            .standing_at(
                                 &mut txn,
                                 &enrollment,
                                 statement.principal,
                                 statement.device,
                             )
                             .await?
+                            == Standing::Eligible
                 }
                 Some(_) => false,
                 None => !replaces,
@@ -6215,11 +6251,7 @@ where
             return Err(BrokerError::not_found());
         }
         if response.is_none() && sealed.is_empty() {
-            if self
-                .shared
-                .is_revoked(caller.principal, caller.device)
-                .await?
-            {
+            if self.shared.caller_revoked(&caller).await? {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
             let Some(value) = open.filter(|open| self.exchange_open(open, now)) else {
@@ -6584,11 +6616,7 @@ where
         if !self.exists() {
             return Err(BrokerError::not_found());
         }
-        if self
-            .shared
-            .is_revoked(caller.principal, caller.device)
-            .await?
-        {
+        if self.shared.caller_revoked(caller).await? {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
         let now = self.now();

@@ -59,7 +59,7 @@ where
     J: JournalStore + Clone + 'static,
 {
     shared.journals.require_not_fail_closed()?;
-    if shared.is_revoked(caller.principal, caller.device).await? {
+    if shared.caller_revoked(caller).await? {
         return Err(BrokerError::refused(Outcome::NotAdmitted));
     }
     let state_key = crate::wire::state_key("sdk-device-state", caller.device.as_bytes());

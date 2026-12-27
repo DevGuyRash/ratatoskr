@@ -136,6 +136,8 @@ pub trait ApplyTxn: Send {
         value: Vec<u8>,
     ) -> impl Future<Output = StoreResult<()>> + Send;
     fn delete(&mut self, key: DedupKey) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Index a principal revocation in the same transaction as its application (§19).
+    fn index_revocation(&mut self, position: u64) -> impl Future<Output = StoreResult<()>> + Send;
     fn record_applied(
         &mut self,
         entry: &JournalEntry,
@@ -153,6 +155,13 @@ pub trait JournalApplier: PrimaryStore {
         scope: Scope,
         lease: Option<SequencerLease>,
     ) -> impl Future<Output = StoreResult<Self::ApplyTxn>> + Send;
+    /// Applied revocations in commit order (cursor, authority scope, journal position).
+    /// With no cursor, return only the newest row to establish a replay boundary.
+    fn revocations(
+        &self,
+        after: Option<u64>,
+        limit: usize,
+    ) -> impl Future<Output = StoreResult<Vec<(u64, Scope, u64)>>> + Send;
     fn applied_head(
         &self,
         kind: JournalKind,

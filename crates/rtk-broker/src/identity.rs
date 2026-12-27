@@ -994,7 +994,7 @@ where
 {
     shared.journals.require_not_fail_closed()?;
     let principal = principal_of(&submit.event)?;
-    if shared.is_revoked(caller.principal, caller.device).await? {
+    if shared.caller_revoked(caller).await? {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
     let record = match rtk_identity::IdentityEvent::from_authority(&submit.event) {
@@ -1161,6 +1161,7 @@ where
         }
         _ => None,
     };
+    let revoking = revokes.is_some();
     let outcome = shared
         .journals
         .commit_authority_data(
@@ -1170,20 +1171,18 @@ where
             crate::journal::AuthorityData {
                 sequenced_at: Some(now),
                 present,
-                credential: revokes.clone(),
+                credential: revokes,
                 ..Default::default()
             },
             |_| Box::pin(async { Ok(()) }),
         )
         .await?;
-    if let Some(credential) = revokes {
+    if revoking {
         if let Some(removal) = crate::journal::removal_in(event) {
             crate::authority::end_device(shared, principal, removal.statement.device);
         }
-        if let Some(federation) = &shared.federation
-            && let Some(revocation) = crate::journal::identity_revocation(event)?
-        {
-            federation.broadcast(&credential, &revocation);
+        if let Some(federation) = &shared.federation {
+            federation.revocations.notify_waiters();
         }
     }
     let (position, sequenced_at) = match outcome {

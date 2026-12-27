@@ -390,6 +390,16 @@ impl JournalApplier for SqliteShardRouter {
         })
         .await
     }
+    async fn revocations(
+        &self,
+        after: Option<u64>,
+        limit: usize,
+    ) -> StoreResult<Vec<(u64, Scope, u64)>> {
+        self.at(Scope::Deployment, |shard| async move {
+            shard.revocations(after, limit).await
+        })
+        .await
+    }
     async fn applied_head(&self, kind: JournalKind, scope: Scope) -> StoreResult<JournalHead> {
         self.at(scope, |shard| async move {
             shard.applied_head(kind, scope).await

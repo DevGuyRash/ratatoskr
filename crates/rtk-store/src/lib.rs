@@ -202,6 +202,34 @@ pub type StoreResult<T> = Result<T, StoreError>;
 pub trait JournalStore: Send + Sync {
     /// Enumerates every recorded scope, including those created after a primary backup.
     fn scopes(&self) -> impl Future<Output = StoreResult<Vec<Scope>>> + Send;
+    /// One page of scopes to compare with primary progress (§19). The cursor is
+    /// exclusive and local to this store. SQL journals coalesce hints on append.
+    /// A registry without hints returns `None` for each position. Read each such
+    /// head separately so an unavailable scope cannot hide the rest of a page.
+    fn pending_applications(
+        &self,
+        after: Option<Scope>,
+        limit: usize,
+    ) -> impl Future<Output = StoreResult<Vec<(Scope, Option<u64>)>>> + Send {
+        async move {
+            let mut scopes = self.scopes().await?;
+            scopes.sort_unstable();
+            Ok(scopes
+                .into_iter()
+                .filter(|s| after.is_none_or(|a| *s > a))
+                .take(limit)
+                .map(|scope| (scope, None))
+                .collect())
+        }
+    }
+    /// Retire only hints covered by observed primary progress. Startup recovery
+    /// always uses the journal itself, including after restoring an older primary.
+    fn acknowledge_applications(
+        &self,
+        _applied: &[(Scope, u64)],
+    ) -> impl Future<Output = StoreResult<()>> + Send {
+        std::future::ready(Ok(()))
+    }
     /// Reads the current head, including the fenced generation for an empty journal.
     fn head(&self, scope: Scope) -> impl Future<Output = StoreResult<JournalHead>> + Send;
     /// Reads entries at positions `position..position + max`, inclusive of `position`.
