@@ -3188,12 +3188,7 @@ where
         }
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_GET) => {
             let get: crate::blob::BlobGet = frame.open()?;
-            member_of(shared, &caller, get.space).await?;
-            let _guard = shared.blobs.deadlines(get.space).lock_owned().await;
-            shared
-                .journals
-                .settle(rtk_proto::Scope::Space(get.space))
-                .await?;
+            let (_guard, _) = file_access(shared, &caller, get.space).await?;
             let chunk = shared
                 .blobs
                 .get(&shared.journals.primary, &get, caller.device, shared.now())
@@ -3202,12 +3197,7 @@ where
         }
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_EXPIRE) => {
             let expire: crate::blob::BlobExpire = frame.open()?;
-            member_of(shared, &caller, expire.space).await?;
-            let _guard = shared.blobs.deadlines(expire.space).lock_owned().await;
-            shared
-                .journals
-                .settle(rtk_proto::Scope::Space(expire.space))
-                .await?;
+            let (_guard, _) = file_access(shared, &caller, expire.space).await?;
             shared
                 .blobs
                 .expire(
@@ -3227,12 +3217,7 @@ where
         }
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_DELETE) => {
             let delete: crate::blob::BlobDelete = frame.open()?;
-            let rights = member_of(shared, &caller, delete.space).await?;
-            let _guard = shared.blobs.deadlines(delete.space).lock_owned().await;
-            shared
-                .journals
-                .settle(rtk_proto::Scope::Space(delete.space))
-                .await?;
+            let (_guard, rights) = file_access(shared, &caller, delete.space).await?;
             shared
                 .blobs
                 .delete(
@@ -4492,6 +4477,29 @@ where
         reply,
     })
     .await
+}
+
+/// Rights repairs journal gaps through the actor. If a hold began
+/// between that check and the lock, let the actor refresh again.
+async fn file_access<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    caller: &Caller,
+    space: SpaceId,
+) -> BrokerResult<(
+    tokio::sync::OwnedMutexGuard<()>,
+    BTreeSet<rtk_policy::Right>,
+)>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    loop {
+        let rights = member_of(shared, caller, space).await?;
+        let guard = shared.blobs.deadlines(space).lock_owned().await;
+        if !shared.journals.needs_repair(rtk_proto::Scope::Space(space)) {
+            return Ok((guard, rights));
+        }
+    }
 }
 
 /// Check a child request's proof of its parent sequenced by another broker (§6.4: across

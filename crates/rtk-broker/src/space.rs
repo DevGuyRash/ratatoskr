@@ -69,6 +69,11 @@ pub(crate) use retention::start as start_retention;
 /// What a space actor is asked to do.
 pub(crate) enum Command {
     RetentionTick,
+    /// A sweep must settle pending policy changes through the actor so
+    /// the in-memory policy and the database advance together.
+    SettleFiles {
+        reply: oneshot::Sender<BrokerResult<()>>,
+    },
     Observe {
         at: Timestamp,
         reply: oneshot::Sender<BrokerResult<(Seq, Timestamp)>>,
@@ -646,6 +651,7 @@ fn refuse(command: Command, error: BrokerError) {
         Command::Floor { reply, .. } => drop(reply.send(Err(error))),
         Command::Quorum { reply, .. } => drop(reply.send(Err(error))),
         Command::RetentionTick => {}
+        Command::SettleFiles { reply } => drop(reply.send(Err(error))),
         Command::Observe { reply, .. } => drop(reply.send(Err(error))),
         Command::BudgetSettle { reply, .. } => drop(reply.send(Err(error))),
         Command::Deliver { reply, .. } => drop(reply.send(Err(error))),
@@ -1517,6 +1523,7 @@ where
                 let _ = reply.send(self.fenced(result).await);
             }
             Command::RetentionTick => self.maintain_retention().await,
+            Command::SettleFiles { reply } => drop(reply.send(Ok(()))),
             Command::SecretRevocation {
                 credential,
                 event,

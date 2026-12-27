@@ -265,7 +265,7 @@ where
             () = shared.cancel.cancelled() => return,
             _ = interval.tick() => {}
         }
-        if let Err(error) = shared.blobs.sweep(&shared.journals, shared.now()).await {
+        if let Err(error) = shared.blobs.sweep(&shared, shared.now()).await {
             tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "ended blobs not deleted");
         }
     }
@@ -605,13 +605,14 @@ impl BlobStore {
     /// Delete the blobs that have ended, in every space.
     async fn sweep<P, J>(
         &self,
-        journals: &crate::journal::Journals<P, J>,
+        shared: &Arc<crate::context::Shared<P, J>>,
         now: Timestamp,
     ) -> BrokerResult<()>
     where
         P: PrimaryStore + rtk_store::JournalApplier + Clone + 'static,
         J: rtk_store::JournalStore + Clone + 'static,
     {
+        let journals = &shared.journals;
         if journals.mode() != crate::ServingMode::Serving {
             return Ok(());
         }
@@ -639,11 +640,26 @@ impl BlobStore {
                 // Don't queue every later space behind a stalled journal.
                 // Reads enforce expiry even if physical cleanup must wait
                 // for the next sweep in this space.
+                let scope = rtk_proto::Scope::Space(id);
+                if journals.needs_repair(scope) {
+                    if deadlines.try_lock().is_err() {
+                        continue;
+                    }
+                    let retry = rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms);
+                    if let Err(error) =
+                        crate::session::ask(retry, crate::space::handle(shared, id), |reply| {
+                            crate::space::Command::SettleFiles { reply }
+                        })
+                        .await
+                    {
+                        failure = Some(error);
+                        continue;
+                    }
+                }
                 let Ok(_guard) = deadlines.try_lock() else {
                     continue;
                 };
-                if let Err(error) = journals.settle(rtk_proto::Scope::Space(id)).await {
-                    failure = Some(error);
+                if journals.needs_repair(scope) {
                     continue;
                 }
                 if journals.mode() != crate::ServingMode::Serving {
