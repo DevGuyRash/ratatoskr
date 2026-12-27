@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
-# Runs one entry of the workflow's `tests`, on Linux and on Windows: `ci PART`, or arguments of `cargo test`
-# with NAME=value before them for the environment. Keeps the output in $RUNNER_TEMP/output.log.
+# Runs one entry of the workflow's `tests` on Linux, Windows or macOS.
+# Accepts ci PART or cargo test arguments with optional NAME=value settings. Keeps $RUNNER_TEMP/output.log.
 set -euo pipefail
 read -ra words <<< "$TESTS"
-settings=()
+# Keep the array nonempty under nounset, including in the Bash shipped with macOS.
+settings=(env)
 while [[ "${words[0]:-}" =~ ^[A-Z][A-Z0-9_]*= ]]; do settings+=("${words[0]}"); words=("${words[@]:1}"); done
 status=0
 if [[ "${words[0]:-}" == ci ]]; then
   cargo xtask "${words[@]}" 2>&1 | tee "$RUNNER_TEMP/output.log"
   exit
 fi
-env "${settings[@]}" cargo test --locked --no-fail-fast "${words[@]}" 2>&1 | tee "$RUNNER_TEMP/output.log" || status=$?
+"${settings[@]}" cargo test --locked --no-fail-fast "${words[@]}" 2>&1 | tee "$RUNNER_TEMP/output.log" || status=$?
 # A misspelled name runs nothing, and Cargo calls that a success.
 ran="$(awk '/^test result:/ { sum += $4 + $6 } END { print sum + 0 }' "$RUNNER_TEMP/output.log")"
 echo "$ran tests ran; cargo ended with $status" | tee -a "$GITHUB_STEP_SUMMARY"
