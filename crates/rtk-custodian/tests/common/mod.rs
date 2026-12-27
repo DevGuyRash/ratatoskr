@@ -987,14 +987,18 @@ pub async fn run_child() {
     let custodian = Custodian::open(config).await.unwrap();
     #[cfg(feature = "test-support")]
     custodian.vouch_for_recipients();
-    #[cfg(feature = "adapter-reference")]
-    review_read(&custodian, &origin);
     let call: ChildCall = rtk_codec::from_slice(&std::fs::read(dir.join("call")).unwrap()).unwrap();
     let answer = match call {
         ChildCall::Generate(args) => {
             rtk_codec::to_vec(&custodian.generate(&args.0, args.1, args.2).await)
         }
-        ChildCall::Use(call) => rtk_codec::to_vec(&custodian.use_secret(*call).await),
+        ChildCall::Use(call) => {
+            #[cfg(feature = "adapter-reference")]
+            if call.passport.statement.use_name == "bound:acme-http:get_order" {
+                review_read(&custodian, &origin);
+            }
+            rtk_codec::to_vec(&custodian.use_secret(*call).await)
+        }
         ChildCall::Exchange(call) => {
             let (creator, request, spec) = *call;
             rtk_codec::to_vec(&custodian.exchange(&creator, request, spec).await)
