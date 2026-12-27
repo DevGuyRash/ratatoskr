@@ -1829,6 +1829,18 @@ async fn withdrawn(when: Withdrawal) {
         })
         .await;
         common::stopped(&world.client).await;
+        // Read through the creator's last controls after the Add. They can
+        // invalidate the authority on which a removal would otherwise rest.
+        let marker = bob
+            .endpoint
+            .send(text(space, thread, "before removal"))
+            .await
+            .unwrap();
+        let seq = bob_client.wait_accepted(marker, WAIT).await.unwrap();
+        common::eventually(&bob.endpoint, || async {
+            bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+        })
+        .await;
         let removed = bob
             .endpoint
             .remove_device(space, guest.device)
