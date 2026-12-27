@@ -346,12 +346,74 @@ fn objects(record: &IdentityRecord) -> bool {
     )
 }
 
+/// The code in force and each handover, shared by members and the broker (§4.6).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CodeHistory {
+    pub(crate) first: Option<VerifyingKey>,
+    current: Option<VerifyingKey>,
+    changed_at: Option<Timestamp>,
+    pub(crate) entries: HashMap<VerifyingKey, usize>,
+}
+
+/// Whether a change can be judged now, must wait, or has missed its turn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Predecessor {
+    Current,
+    Future(VerifyingKey),
+    Past,
+}
+
+impl CodeHistory {
+    pub fn new(first: Option<VerifyingKey>) -> Self {
+        Self {
+            first,
+            current: first,
+            ..Self::default()
+        }
+    }
+
+    pub fn current(&self) -> Option<VerifyingKey> {
+        self.current
+    }
+
+    pub(crate) fn had(&self, key: &VerifyingKey) -> bool {
+        self.first == Some(*key) || self.entries.contains_key(key)
+    }
+
+    pub fn predecessor(&self, rotation: &crate::RecoveryKeyRotation) -> Predecessor {
+        match rotation.old_key {
+            Some(old) if Some(old) != self.current && self.had(&old) => Predecessor::Past,
+            Some(old) if Some(old) != self.current => Predecessor::Future(old),
+            _ if self.current.is_some() => Predecessor::Current,
+            _ => Predecessor::Past,
+        }
+    }
+
+    pub fn may_follow(&self, rotation: &crate::RecoveryKeyRotation) -> bool {
+        !self.had(&rotation.new_key)
+            && self
+                .changed_at
+                .is_none_or(|last| last < rotation.rotated_at)
+    }
+
+    /// Record a verified handover at its index in the caller's history.
+    pub fn record(&mut self, rotation: &crate::RecoveryKeyRotation, index: usize) {
+        self.current = Some(rotation.new_key);
+        self.changed_at = Some(rotation.rotated_at);
+        self.entries.insert(rotation.new_key, index);
+    }
+
+    pub fn has_room(&self, recoveries: usize) -> bool {
+        check_codes(self.entries.len() + 1, recoveries).is_ok()
+    }
+}
+
 /// What has to come before a change that does not check yet can count.
 ///
 /// A change is tried again only then, and each of these comes once. Whoever fills a journal with
 /// changes that never count would otherwise have every one of them tried after each that does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Awaits {
+pub enum Awaits {
     /// A device has this as its current key.
     Key(VerifyingKey),
     /// The same for a device that no recovery brought.
@@ -379,18 +441,23 @@ enum Tried {
 
 /// The entries of a journal that did not count when they were tried, by their index in it.
 #[derive(Default)]
-struct Waiting {
+pub struct Waiting {
     by: HashMap<Awaits, Vec<usize>>,
     /// Those that what they awaited came for, with that.
     ready: BTreeMap<usize, Awaits>,
 }
 
 impl Waiting {
-    fn put(&mut self, index: usize, awaits: Awaits) {
+    /// A newly ready entry can stand before the one that just ran.
+    pub fn pop(&mut self) -> Option<(usize, Awaits)> {
+        self.ready.pop_first()
+    }
+
+    pub fn put(&mut self, index: usize, awaits: Awaits) {
         self.by.entry(awaits).or_default().push(index);
     }
 
-    fn wake(&mut self, came: impl IntoIterator<Item = Awaits>) {
+    pub fn wake(&mut self, came: impl IntoIterator<Item = Awaits>) {
         for came in came {
             let waited = self.by.remove(&came).into_iter().flatten();
             self.ready.extend(waited.map(|index| (index, came)));
@@ -602,7 +669,7 @@ impl<'a> History<'a> {
         self.position = journal[index].position;
         let changed = self.tries((index, None), journal, waiting, contested);
         // Each change can wake an earlier entry. Always take the first ready one.
-        while let Some((next, came)) = waiting.ready.pop_first() {
+        while let Some((next, came)) = waiting.pop() {
             self.tries((next, Some(came)), journal, waiting, contested);
         }
         changed
@@ -675,7 +742,7 @@ impl<'a> History<'a> {
             loop {
                 let mut changed = history.take_told(&mut left, contested);
                 waiting.wake(history.came.drain(..));
-                while let Some((next, came)) = waiting.ready.pop_first() {
+                while let Some((next, came)) = waiting.pop() {
                     if history.tries((next, Some(came)), journal, &mut waiting, contested) {
                         changed = true;
                         if history.met(next, true, contested) {
@@ -793,16 +860,11 @@ impl<'a> History<'a> {
         self.void_since.is_some_and(|since| since < self.position)
     }
 
-    /// Why a change of the code by `rotation` cannot count yet, where that is so before any signature
-    /// is checked.
     fn code_awaited(&self, rotation: &crate::RecoveryKeyRotation) -> Option<Tried> {
-        let Some(code) = self.set.recovery_key() else {
-            return Some(Tried::Never);
-        };
-        match rotation.old_key {
-            Some(old) if old != code && self.set.had_code(&old) => Some(Tried::Never),
-            Some(old) if old != code => Some(Tried::Awaits(Awaits::Code(old))),
-            _ => None,
+        match self.set.codes.predecessor(rotation) {
+            Predecessor::Current => None,
+            Predecessor::Future(key) => Some(Tried::Awaits(Awaits::Code(key))),
+            Predecessor::Past => Some(Tried::Never),
         }
     }
 

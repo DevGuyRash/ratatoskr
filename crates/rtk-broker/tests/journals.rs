@@ -32,6 +32,7 @@ on_both! {
     an_objection_reaches_the_next_recovery_with_a_stolen_code => recovered_again;
     only_the_authority_announces_a_recovery => recovery_by_a_device;
     each_recovery_takes_the_code_the_last_one_brought => recovery_codes;
+    order_review_recovery_after_reversed_changes => reversed_changes;
     a_settled_code_stays_in_force_without_the_device_that_settled => recovery_settled;
     a_recovery_is_contested_also_once_the_log_drops_its_device => recovery_dropped;
     an_entry_that_no_reader_can_read_is_not_journaled => unreadable;
@@ -2672,4 +2673,46 @@ async fn a_device_removed_after_the_backup_fetches_no_attachment_after_the_resto
     );
     phone.close().await;
     broker.stop().await;
+}
+
+/// §4.6. Two changes reached the journal in reverse order. After both arrived
+/// the next recovery uses the same code as a member reading that journal.
+async fn reversed_changes(env: Env) {
+    use rtk_identity::{DEVICE_SET_RECOVERY_KEY_ROTATION, DeviceSetChange, IdentityRecord};
+    let broker = env.start(Start::default()).await;
+    let founder = env.org.identity();
+    let mut session = Client::connect(broker.addr, &env.ca, &founder).await;
+    listed(&env, &mut session, &[&founder], None, 0)
+        .await
+        .unwrap();
+    let fresh = || env.org.device_of(founder.principal);
+    let (record, first) = recovery(&mut fresh(), &founder, &recovery_code());
+    journaled(&env, &mut session, record).await;
+    let change = |from: &rtk_crypto::SigningKey, to: &rtk_crypto::SigningKey| {
+        let rotation = rtk_identity::RecoveryKeyRotation {
+            principal: founder.principal,
+            old_key: Some(from.verifying_key()),
+            new_key: to.verifying_key(),
+            rotated_at: now(),
+        };
+        IdentityRecord::DeviceSet(DeviceSetChange::RecoveryRotated {
+            device_signature: founder
+                .key
+                .sign(DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation)
+                .unwrap(),
+            rotation: rtk_proto::Signed::sign(rotation, from).unwrap(),
+            signer: founder.key.verifying_key(),
+        })
+    };
+    let (second, third) = (recovery_code(), recovery_code());
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let earlier = change(&first, &second);
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let later = change(&second, &third);
+    for record in [later, earlier] {
+        offered(&env, &mut session, record, false).await.unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let (record, _) = recovery(&mut fresh(), &founder, &third);
+    offered(&env, &mut session, record, true).await.unwrap();
 }
