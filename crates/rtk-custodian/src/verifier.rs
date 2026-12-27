@@ -62,7 +62,7 @@ pub struct VerifierEndpoint {
 /// never resets stored authorization history: a configuration mismatch returns epoch-stale.
 pub struct VerifierConfig {
     pub(crate) set: rtk_secrets::epoch::VerifierSet,
-    client: VClient,
+    pub(crate) client: VClient,
     pub(crate) installed: bool,
 }
 impl VerifierConfig {
@@ -119,7 +119,7 @@ impl VClient {
         self.collect(request, state, None).await
     }
 
-    async fn collect(
+    pub(crate) async fn collect(
         &self,
         request: Signed<AuthorizeRequest>,
         state: &mut VerifierState,
@@ -386,7 +386,8 @@ impl Installation {
 impl crate::Custodian {
     /// Fresh, non-redeemable online probe. Never persists a test authorization.
     pub async fn check_verifiers(&self) -> Result<(Epoch, usize)> {
-        let durable = self.inner.durable.lock().await;
+        let mut durable = self.inner.durable.lock().await;
+        self.refresh_deployment(&mut durable).await?;
         if let Some(outcome) = &durable.halted {
             return Err(outcome.clone().into());
         }

@@ -94,7 +94,8 @@ impl Custodian {
         &self,
         successor: VerifierSet,
     ) -> Result<(Signed<Barrier>, Certificate)> {
-        let durable = self.inner.durable.lock().await;
+        let mut durable = self.inner.durable.lock().await;
+        self.refresh_deployment(&mut durable).await?;
         if let Some(reason) = &durable.halted {
             return Err(reason.clone().into());
         }
@@ -170,9 +171,10 @@ impl Custodian {
         verifier.adopt(&digest, &signers, true)?;
         let counter = self.next_counter(&durable);
         let write = Write {
-            expected: Some((b.head.sequence.0, b.head.fencing)),
+            expected: Some(durable.head_record()),
             head: HeadRecord {
                 anchored: b.genesis()?,
+                pending: None,
                 counter,
                 certificate: Vec::new(),
             },

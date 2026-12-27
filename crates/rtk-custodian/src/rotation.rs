@@ -115,6 +115,8 @@ impl Custodian {
     /// a restart.
     pub async fn next_key(&self) -> Result<X25519Public> {
         let mut staged = self.inner.next_recipient.lock().await;
+        let mut durable = self.inner.durable.lock().await;
+        self.refresh_deployment(&mut durable).await?;
         let next = self
             .inner
             .keys
@@ -135,9 +137,11 @@ impl Custodian {
             .0
             .public();
         let keys = &self.inner.keys;
-        rotation.check(keys.custodian_key(), next)?;
+
         // Every commit waits from here on, so no value is accepted under the old key meanwhile.
         let mut durable = self.inner.durable.lock().await;
+        self.refresh_deployment(&mut durable).await?;
+        rotation.check(keys.custodian_key(), next)?;
         if durable.state.meta.certifier
             != Some((rotation.old.statement.device, rotation.device_key))
         {

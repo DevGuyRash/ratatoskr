@@ -257,6 +257,7 @@ impl Custodian {
     /// [`Custodian::resume_without_restore`] when the restore could not be kept.
     pub async fn stop_for_restore(&self) -> Result<()> {
         let mut durable = self.inner.durable.lock().await;
+        self.refresh_deployment(&mut durable).await?;
         if let Some(outcome) = &durable.halted {
             return Err(Error::new(outcome.clone(), "custodian halted"));
         }

@@ -269,7 +269,8 @@ impl Custodian {
             return Err(Outcome::EpochStale.into());
         }
         let restored = durable.counter < known_counter;
-        if restored && keys.shared_deployment() {
+        if restored && (keys.shared_deployment() || verifier.as_ref().is_some_and(|v| v.installed))
+        {
             durable.halted = Some(Outcome::PolicyDenied);
         }
         let halted = durable.halted.is_some();
@@ -307,6 +308,11 @@ impl Custodian {
             rng: Mutex::new(rng),
         });
         let custodian = Self { inner };
+        if !halted {
+            let mut current = custodian.inner.durable.lock().await;
+            custodian.refresh_deployment(&mut current).await?;
+            custodian.keys().destroy_replaced(custodian.key_store())?;
+        }
         if restored && !halted {
             // The database is older than the key store's counter: it was restored from an
             // earlier state. Every partitioned slice held here may already be spent: they are
@@ -658,6 +664,9 @@ impl Custodian {
     /// the next value. After this, every commit the previous holder attempts is `fenced`.
     pub async fn take_over(&self) -> Result<u64> {
         let mut durable = self.inner.durable.lock().await;
+        if self.installed() {
+            self.refresh_deployment(&mut durable).await?;
+        }
         // Re-read the head and records another holder may have written.
         let loaded = self.inner.store.load().await?;
         let head = loaded
@@ -912,8 +921,8 @@ impl Custodian {
     /// All members read the single anchored deployment register before deciding.
     /// A losing CAS published nothing and can be retried from the new head; a
     /// takeover or rollback still fences/halts the member permanently.
-    async fn refresh_deployment(&self, durable: &mut Durable) -> Result<()> {
-        if !self.inner.keys.shared_deployment() {
+    pub(crate) async fn refresh_deployment(&self, durable: &mut Durable) -> Result<()> {
+        if !self.inner.keys.shared_deployment() && !self.installed() {
             return Ok(());
         }
         if durable
@@ -926,40 +935,66 @@ impl Custodian {
                 "custodian halted",
             ));
         }
-        let counter = self.inner.key_store.state_counter();
-        let head = self
-            .inner
-            .store
-            .head()
-            .await?
-            .ok_or_else(|| Error::malformed("deployment head missing"))?;
+        for _ in 0..64 {
+            let counter = self.inner.key_store.state_counter();
+            let head = self
+                .inner
+                .store
+                .head()
+                .await?
+                .ok_or_else(|| Error::malformed("deployment head missing"))?;
+            if head.counter >= counter && head == durable.head_record() {
+                return Ok(());
+            }
+            // Never authorize an intent against unchecked records, even if
+            // its predecessor is the head already in memory.
+            let loaded = self.inner.store.load().await?;
+            let head = loaded
+                .head
+                .clone()
+                .ok_or_else(|| Error::malformed("deployment head missing"))?;
+            if let Err(error) = self.replace_snapshot(durable, counter, head.clone(), loaded) {
+                durable.halted = Some(error.outcome.clone());
+                return Err(error);
+            }
+            if head.pending.is_none() {
+                return Ok(());
+            }
+            match self.finish_pending(durable, head).await {
+                Ok(()) => {}
+                Err(error) if matches!(error.outcome, Outcome::OutcomeUnknown { .. }) => {
+                    // A peer may have completed it. A new snapshot is authoritative.
+                    if self
+                        .inner
+                        .store
+                        .head()
+                        .await?
+                        .is_none_or(|h| h.anchored == *durable.anchor.head())
+                    {
+                        return Err(Error::new(
+                            Outcome::Overloaded,
+                            "prepared commit awaiting confirmation",
+                        ));
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(Error::new(
+            Outcome::Overloaded,
+            "deployment write contention",
+        ))
+    }
+
+    fn replace_snapshot(
+        &self,
+        durable: &mut Durable,
+        counter: u64,
+        head: crate::store::HeadRecord,
+        loaded: crate::store::Loaded,
+    ) -> Result<()> {
         let known = durable.anchor.head();
-        if head.counter < durable.counter
-            || head.counter < counter
-            || head.anchored.sequence < known.sequence
-            || head.anchored.epoch < known.epoch
-            || (head.anchored.sequence == known.sequence && head.anchored != *known)
-        {
-            durable.halted = Some(Outcome::PolicyDenied);
-            return Err(Error::new(
-                Outcome::PolicyDenied,
-                "deployment register rollback",
-            ));
-        }
         if head.anchored.fencing != known.fencing {
-            durable.halted = Some(Outcome::Fenced);
-            return Err(Outcome::Fenced.into());
-        }
-        if head.anchored == *known && head.counter == durable.counter {
-            return Ok(());
-        }
-        let loaded = self.inner.store.load().await?;
-        let head = loaded
-            .head
-            .ok_or_else(|| Error::malformed("deployment head missing"))?;
-        // The snapshot may be newer than the head probe. Validate it independently.
-        if head.anchored.fencing != known.fencing {
-            durable.halted = Some(Outcome::Fenced);
             return Err(Outcome::Fenced.into());
         }
         if head.counter < durable.counter
@@ -968,11 +1003,10 @@ impl Custodian {
             || head.anchored.epoch < known.epoch
             || (head.anchored.sequence == known.sequence && head.anchored != *known)
         {
-            durable.halted = Some(Outcome::PolicyDenied);
             return Err(Error::policy("deployment register rollback"));
         }
         let fresh = Durable::load(
-            &self.inner.keys,
+            self.keys(),
             head,
             loaded.records,
             loaded
@@ -980,9 +1014,28 @@ impl Custodian {
                 .ok_or_else(|| Error::malformed("deployment V missing"))?,
         )?;
         if let Some(outcome) = fresh.halted.clone() {
-            durable.halted = Some(outcome.clone());
             return Err(outcome.into());
         }
+        if fresh.verifier.epoch() != fresh.anchor.head().epoch
+            || fresh.verifier.epoch().config != durable.verifier.epoch().config
+        {
+            return Err(Outcome::EpochStale.into());
+        }
+        if fresh.state.meta.custodian != self.keys().custodian_key() {
+            let bytes = loaded
+                .seeds
+                .ok_or_else(|| Error::malformed("missing rotated seeds"))?;
+            let wrapped = rtk_codec::from_slice(&bytes).map_err(Error::unreadable)?;
+            let keys = CustodianKeys::unwrap(&wrapped, self.key_store(), self.rng().as_mut())?;
+            if keys.custodian_key() != fresh.state.meta.custodian
+                || keys.statement_key() != self.keys().statement_key()
+            {
+                return Err(Error::policy("rotated keys disagree with anchored state"));
+            }
+            self.keys().recover_recipient(&keys);
+            self.keys().destroy_replaced(self.key_store())?;
+        }
+        self.advance_key_store(fresh.counter);
         *durable = fresh;
         Ok(())
     }
