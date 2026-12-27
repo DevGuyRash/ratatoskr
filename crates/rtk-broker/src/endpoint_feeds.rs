@@ -103,7 +103,7 @@ impl Statement for FeedSnapshot {
 pub(crate) async fn member_head<P, J>(
     shared: &Shared<P, J>,
     space: SpaceId,
-    device: DeviceId,
+    device: crate::DeviceAddress,
 ) -> BrokerResult<rtk_store::JournalHead>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -121,7 +121,7 @@ where
 pub(crate) async fn is_member<P, J>(
     shared: &Shared<P, J>,
     space: SpaceId,
-    device: DeviceId,
+    device: crate::DeviceAddress,
 ) -> BrokerResult<bool>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -137,7 +137,10 @@ where
         return Ok(false);
     };
     let roster: crate::wire::Roster = crate::wire::decode(&bytes)?;
-    Ok(roster.members.contains_key(&device))
+    Ok(roster
+        .members
+        .get(&device.1)
+        .is_some_and(|member| member.principal == device.0))
 }
 
 pub(crate) async fn handle<P, J>(
@@ -186,7 +189,7 @@ where
         at = state.time(at);
     }
     for space in &query.spaces {
-        let head = member_head(shared, *space, caller.device).await?;
+        let head = member_head(shared, *space, caller.address()).await?;
         let (through, _) = crate::space::observe(shared, *space, at).await?;
         logs.push((*space, through));
         scopes.insert(Scope::Space(*space), Some(head));

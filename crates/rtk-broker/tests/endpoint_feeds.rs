@@ -14,8 +14,33 @@ use rtk_proto::{
 use rtk_types::{Generation, MessageRef, Outcome, SecretHandleId, SpaceId};
 
 on_both! {
+    a_feed_checks_both_the_principal_and_its_device => same_number;
     burns_and_secret_revocations_are_read_incrementally_from_cursors => incremental;
     a_member_gets_a_slow_answer_and_a_stranger_the_uniform_refusal => slow;
+}
+
+async fn same_number(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let owner = env.org.identity();
+    let mut other = env.org.identity();
+    other.device = owner.device;
+    other.certificate = env.org.enrolled(
+        other.principal,
+        other.device,
+        &other.key,
+        other.certificate.statement.client_class,
+    );
+    let mut member = Client::connect(broker.addr, &env.ca, &owner).await;
+    let space = create_space(&mut member).await;
+    let mut stranger = Client::connect(broker.addr, &env.ca, &other).await;
+    assert_eq!(
+        feeds(&mut stranger, &broker.key, &[space], &[]).await.err(),
+        Some(Outcome::NotFound)
+    );
+    feeds(&mut member, &broker.key, &[space], &[])
+        .await
+        .unwrap();
+    broker.stop().await;
 }
 
 /// A store that answers late keeps no member from what it asked for. For everybody else a private

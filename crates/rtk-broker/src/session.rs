@@ -2301,7 +2301,7 @@ where
             // Give a completed self-revocation its acknowledgment before reporting closure.
             biased;
             result = dispatch_inner(shared, sessions, router, session, frame, &mut held) => result,
-            stranger = overdue(shared, session.caller.device, asked, started, started + budget),
+            stranger = overdue(shared, session.caller.address(), asked, started, started + budget),
                 if lookup && (partners || !cursor) =>
             {
                 // A space that does not exist is found missing before its slow part is reached.
@@ -2372,7 +2372,7 @@ where
 /// that does not exist.
 async fn overdue<P, J>(
     shared: &Shared<P, J>,
-    device: DeviceId,
+    device: crate::DeviceAddress,
     spaces: Vec<SpaceId>,
     started: tokio::time::Instant,
     deadline: tokio::time::Instant,
