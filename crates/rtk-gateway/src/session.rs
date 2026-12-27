@@ -169,13 +169,26 @@ pub(crate) async fn attach(
     }
     // A root that rotated or was declared compromised meanwhile decides whom to believe.
     root(endpoint, &client).await?;
-    client
-        .refresh_authority()
-        .await
-        .map_err(|error| match error {
-            SdkError::ClocksApart => error.into(),
-            _ => Error::new(error.outcome(), "revocation and burn feeds unavailable"),
-        })?;
+    // A broker connection can close between synchronization and this
+    // read. The SDK reports target-unavailable for an offline command.
+    // Wait once for the driver's new session and read fresh signed heads
+    // before registering or serving. No effect is submitted by this read.
+    let feeds = match client.refresh_authority().await {
+        Err(SdkError::Outcome(Outcome::TargetUnavailable)) => {
+            client.connected(CONNECT).await.map_err(|error| {
+                Error::new(
+                    error.outcome(),
+                    "broker session unavailable during feed refresh",
+                )
+            })?;
+            client.refresh_authority().await
+        }
+        other => other,
+    };
+    feeds.map_err(|error| match error {
+        SdkError::ClocksApart => error.into(),
+        _ => Error::new(error.outcome(), "revocation and burn feeds unavailable"),
+    })?;
     client.register_endpoint_state().await?;
     // What its members and approvers were told has to hold here (§3.5). A gateway that was moved
     // to the host's side goes before it fetches what the space said while it was stopped.
