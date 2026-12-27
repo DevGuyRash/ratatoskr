@@ -396,7 +396,14 @@ where
                 self.clock.now(),
             )
             .await?;
-        if partner_return || self.restored && !report.evidence_gaps.is_empty() {
+        let gap_report = self.state_dir.join(crate::mirror::GAP_REPORT);
+        if partner_return
+            || !report.evidence_gaps.is_empty()
+                && (self.restored
+                    || gap_report
+                        .try_exists()
+                        .map_err(|e| BrokerError::Config(e.to_string()))?)
+        {
             let mut list = String::new();
             for (space, gap) in &report.evidence_gaps {
                 list.push_str(&format!(
@@ -404,10 +411,7 @@ where
                     gap.request_id, gap.outcome
                 ));
             }
-            crate::witnessing::persist(
-                &self.state_dir.join(crate::mirror::GAP_REPORT),
-                list.as_bytes(),
-            )?;
+            crate::witnessing::persist(&gap_report, list.as_bytes())?;
         }
         for (kind, scope, failure) in &report.failures {
             tracing::warn!(?kind, ?scope, ?failure, "journal check failed");

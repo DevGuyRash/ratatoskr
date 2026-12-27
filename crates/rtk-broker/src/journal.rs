@@ -1214,6 +1214,11 @@ where
                         failures.push((kind, Scope::Deployment, failure.clone()));
                     }
                     healths.push((kind, health));
+                    // Keep the registry and witnessed scopes for reporting even
+                    // when this inspection cannot enumerate the store itself.
+                    if kind == JournalKind::Evidence {
+                        evidence.extend(scopes.into_iter().map(|scope| (scope, false)));
+                    }
                     continue;
                 }
             }
@@ -1318,12 +1323,7 @@ where
                 .any(|(kind, _)| *kind == JournalKind::Evidence),
         };
         let mut spaces = BTreeSet::new();
-        for scope in evidence
-            .keys()
-            .chain(registry.iter().filter_map(|(kind, scope)| {
-                (*kind == kind_tag(JournalKind::Evidence)).then_some(scope)
-            }))
-        {
+        for scope in evidence.keys() {
             if let Scope::Space(space) = scope {
                 spaces.insert(*space);
             }
