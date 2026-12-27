@@ -375,13 +375,10 @@ async fn a_recovered_device_comes_in_with_its_announcement_alone() {
 
     let new = Device::new(21);
     let certificate = new.recovered(alice.principal, &code, pki.now());
-    let entry = {
-        let certificate = certificate.clone();
-        ChainEntry {
-            proof: rtk_identity::DeviceProof::direct(&certificate, &new.key).unwrap(),
-            certificate,
-            signer: code.verifying_key(),
-        }
+    let entry = ChainEntry {
+        proof: rtk_identity::DeviceProof::direct(&certificate, &new.key).unwrap(),
+        certificate: certificate.clone(),
+        signer: code.verifying_key(),
     };
     let notice = rtk_codec::to_vec(&DeviceSetNotice { entry }).unwrap();
     let held = tell("rtk-sdk.device-set", notice).await;
@@ -2058,13 +2055,10 @@ async fn what_an_earlier_version_kept_is_put_right_once_the_root_is_usable() {
     let (mut bob, client) = met.others.pop().unwrap();
     client.close().await;
     let mut kept = right.clone();
-    kept.chain.push({
-        let certificate = certificate;
-        ChainEntry {
-            proof: rtk_identity::DeviceProof::direct(&certificate, &thief.key).unwrap(),
-            certificate,
-            signer: told.verifying_key(),
-        }
+    kept.chain.push(ChainEntry {
+        proof: rtk_identity::DeviceProof::direct(&certificate, &thief.key).unwrap(),
+        certificate,
+        signer: told.verifying_key(),
     });
     let kept = rtk_codec::to_vec(&kept).unwrap();
     let in_store = |db: &std::path::Path, statement: &str, values: &[&[u8]]| {
@@ -2146,13 +2140,10 @@ async fn a_recovered_device_counts_while_the_journal_is_read_up_to_it() {
     let journal: Vec<_> = journal
         .map(|(at, record)| journaled(&met.pki, at, met.pki.now(), record))
         .collect();
-    met.alice.facts.chain.push({
-        let certificate = certificate;
-        ChainEntry {
-            proof: rtk_identity::DeviceProof::direct(&certificate, &new.key).unwrap(),
-            certificate,
-            signer: code.verifying_key(),
-        }
+    met.alice.facts.chain.push(ChainEntry {
+        proof: rtk_identity::DeviceProof::direct(&certificate, &new.key).unwrap(),
+        certificate,
+        signer: code.verifying_key(),
     });
     let space = met.told(9_912, &code).await;
     let there = [met.alice.device, new.id];
