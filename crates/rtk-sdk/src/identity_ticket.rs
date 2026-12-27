@@ -326,6 +326,31 @@ struct PendingReissue {
     claim_key: X25519Public,
 }
 
+/// Leave the replacement and its announcement, never a usable delivery from the copy.
+pub(crate) fn resume_reissues(
+    ctx: &Ctx<'_>,
+    logged: &std::collections::BTreeSet<PrincipalId>,
+) -> Result<()> {
+    for (previous, pending) in ctx.tx.scan::<PendingReissue>(kind::PENDING_REISSUE, &[])? {
+        // The invitation may have been redeemed since this copy was made. A principal
+        // already in the complete log must never be handed out to a second claimant.
+        if logged.contains(&pending.ticket.principal.ok_or_else(not_usable)?) {
+            ctx.tx.delete(kind::PENDING_REISSUE, &previous)?;
+        } else {
+            pending.cancel_delivery(ctx, &previous)?;
+        }
+    }
+    Ok(())
+}
+
+impl PendingReissue {
+    fn cancel_delivery(mut self, ctx: &Ctx<'_>, previous: &[u8]) -> Result<()> {
+        self.recipient = None;
+        ctx.tx
+            .put_with_secret(kind::PENDING_REISSUE, previous, &self, None)
+    }
+}
+
 /// Only a verified veto of this exact announcement ends delivery.
 pub(crate) fn discard_vetoed_grant(
     ctx: &Ctx<'_>,
@@ -701,14 +726,8 @@ impl Endpoint {
             if crate::link_enroll::in_use(ctx, id)? {
                 return Err(Outcome::CasConflict.into());
             }
-            if let Some((previous, mut pending)) = reserved_for(ctx, id)? {
-                pending.recipient = None;
-                ctx.tx.put_with_secret(
-                    kind::PENDING_REISSUE,
-                    previous.as_bytes(),
-                    &pending,
-                    None,
-                )?;
+            if let Some((previous, pending)) = reserved_for(ctx, id)? {
+                pending.cancel_delivery(ctx, previous.as_bytes())?;
             }
             ctx.tx.delete(kind::ENROLLMENT_TICKET, &id.0)?;
             Ok(None)

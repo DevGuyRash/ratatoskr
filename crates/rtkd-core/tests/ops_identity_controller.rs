@@ -3613,10 +3613,16 @@ async fn reissue_survives_restoring_the_authority_during_the_window() {
     reissue(Reissue::Restore).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reissue_does_not_enroll_a_replacement_already_logged_since_the_copy() {
+    reissue(Reissue::AlreadyLogged).await;
+}
+
 enum Reissue {
     Open,
     LostReply,
     Restore,
+    AlreadyLogged,
 }
 
 async fn reissue(case: Reissue) {
@@ -3753,6 +3759,26 @@ async fn reissue(case: Reissue) {
     // A mistaken kind or a lost recipient must not cost the replacement its marking.
     let (_new_dir, new) = daemon.device(94).await;
     let old_claim = enroll_with(&new, &grant, &operator, 103).await;
+    if matches!(case, Reissue::AlreadyLogged) {
+        // The copy predates redemption but the complete transparency log does not.
+        daemon.clock.advance(DurationMs::from_hours(73));
+        daemon
+            .runtime
+            .endpoint()
+            .resume_from_copy([previous, principal].into())
+            .await
+            .unwrap();
+        daemon.read_feeds().await;
+        reported(a.call::<ops::Enroll>(&request).await, Outcome::PolicyDenied);
+        reported(
+            a.call::<ops::Enroll>(&old_claim).await,
+            Outcome::NotAdmitted,
+        );
+        a.close().await;
+        drop(daemon.runtime);
+        daemon.broker.shutdown().await;
+        return;
+    }
     if matches!(case, Reissue::Restore) {
         daemon
             .runtime
