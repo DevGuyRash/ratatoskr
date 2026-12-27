@@ -3099,6 +3099,11 @@ async fn another_device_comes_after_the_day_and_before_the_creator() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn withdrawing_here_also_ends_the_open_link_invitation() {
     let _turn = turn().await;
+    withdraw_here(true).await;
+    withdraw_here(false).await;
+}
+
+async fn withdraw_here(sent: bool) {
     let world = world().await;
     let space = bare_space_of(&world, rtk_policy::SpaceTemplate::Community).await;
     let alice = &world.alice.endpoint;
@@ -3110,15 +3115,25 @@ async fn withdrawing_here_also_ends_the_open_link_invitation() {
     alice.drive_pending_joins(&world.client).await.unwrap();
     assert_eq!(status(alice, &seen).await, JoinStatus::Pending);
 
-    alice
-        .invite_member(space, carol.principal, None)
-        .await
-        .unwrap();
+    let invitation = if sent {
+        alice
+            .invite_member(space, carol.principal, None)
+            .await
+            .unwrap();
+        None
+    } else {
+        let invitation = alice.invite(space, carol.principal).await.unwrap();
+        assert!(alice.invitation_is_open(&invitation).await.unwrap());
+        Some(invitation)
+    };
     let withdrawn = alice
         .withdraw_invitation(space, carol.principal)
         .await
         .unwrap();
     assert_eq!(withdrawn, rtk_sdk::Withdrawn::Here);
+    if let Some(invitation) = invitation {
+        assert!(!alice.invitation_is_open(&invitation).await.unwrap());
+    }
     assert!(
         !alice
             .sent_introductions()
