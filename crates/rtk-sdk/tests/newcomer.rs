@@ -6,6 +6,9 @@
 //! are those of `docs/notes/newcomer-state.md`.
 
 mod common;
+use common as sdk;
+#[path = "common/bridge_case.rs"]
+mod bridge_case;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -2024,57 +2027,14 @@ impl Team {
             expires: self.pki.now().saturating_add(DurationMs::from_days(1)),
             approval_text: "Slack".into(),
         };
-        let attachment = rtk_sdk::attachment_of(&declaration, bridge.principal, 100).unwrap();
-        let bob = &self.bob.endpoint;
-        let request = bob
-            .bridge_attach_request(self.space, &attachment)
-            .await
-            .unwrap();
-        let until = bob.now().saturating_add(DurationMs::from_mins(10));
-        let asked = bob.approve(request, rtk_proto::ApprovalDecision::Approve, until);
-        let Err(SdkError::CeremonyRequired(proposal)) = asked.await else {
-            panic!("an attachment is a human decision");
-        };
-        let rendered = bob.proposal(proposal).await.unwrap();
-        bob.verify_client_release(
-            common::release::trust(),
-            common::release::update(3, bob.now(), &[1, 2]),
-            0,
-        )
-        .await
-        .unwrap();
-        let confirmed = bob
-            .confirm_proposal(
-                rendered.proposal,
-                rtk_proto::CeremonyDecision::Confirm,
-                rtk_proto::CeremonyChannel::SeparateDevice,
-            )
-            .await
-            .unwrap();
-        let sent = bob
-            .approve_with_ceremony(proposal, confirmed)
-            .await
-            .unwrap();
-        let b = self.b.as_ref().unwrap();
-        b.wait_accepted(sent, WAIT).await.unwrap();
-        let alice = &self.alice.endpoint;
-        eventually(alice, || async {
-            alice.bridge_approval(self.space, &attachment).await.is_ok()
-        })
-        .await;
-        let approval = alice
-            .bridge_approval(self.space, &attachment)
-            .await
-            .unwrap();
-        let announcement = rtk_sdk::BridgeAnnouncement {
+        let announcement = bridge_case::approve(
+            &self.alice.endpoint,
+            &self.bob.endpoint,
+            self.b.as_ref().unwrap(),
             declaration,
-            bridge: bridge.principal,
-            approved: Some(rtk_sdk::BridgeApproved {
-                reach_bound: 100,
-                approval,
-                relay_certificate: None,
-            }),
-        };
+            bridge.principal,
+        )
+        .await;
         (registration, rtk_codec::to_vec(&announcement).unwrap())
     }
 

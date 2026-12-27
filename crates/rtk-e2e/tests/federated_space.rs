@@ -3,6 +3,8 @@
 //! log and a broker of its own. What lets them is the list of partners each org's administrator
 //! signed; without it the invitation is refused.
 #![cfg(unix)]
+#[path = "../../rtk-sdk/tests/common/bridge_case.rs"]
+mod bridge_case;
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
 #[path = "../../rtk-sdk/tests/common/gifts.rs"]
@@ -910,8 +912,12 @@ async fn guest_ticket(kind: rtk_proto::PrincipalKind) {
 /// A bridge operated in the partner organization answers only the
 /// admission handoff for its configured space (§17.6, §18.7). No platform
 /// transport or mirroring is needed to become a member.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_bridge_joins_from_its_own_organization() {
+#[test]
+fn a_bridge_joins_from_its_own_organization() {
+    on_stack(partner_bridge);
+}
+
+async fn partner_bridge() {
     use rtk_bridges::{
         attach,
         bridge::{Bridge, Provision},
@@ -961,6 +967,15 @@ async fn a_bridge_joins_from_its_own_organization() {
     host.publish_managed_policy(&alice.client, space)
         .await
         .unwrap();
+    let human = seat_in(&world, false, 9151).await;
+    human
+        .member
+        .endpoint
+        .trust_partners(Some(world.partners()[0].clone()))
+        .await
+        .unwrap();
+    sdk::introduce(&alice.member, &human.member).await;
+    joins(&alice, &human, space).await;
     let registration = rtk_types::RegistrationId::from_bytes([37; 16]);
     let _: rtk_broker::wire::AuthorityAck = alice
         .client
@@ -1080,8 +1095,8 @@ async fn a_bridge_joins_from_its_own_organization() {
     assert!(bridge.serve_handoffs(space).await.unwrap().joined);
     client.follow_partners().await.unwrap();
     client.flush();
-    // Membership alone never activates a mirror. Sequence a declaration without
-    // the space's approval, then read through it on both servers.
+    // Membership alone never activates a mirror. Sequence an approval without
+    // the person's confirmation, then read through it on both servers.
     use rtk_labels::inventory::{Destination, DestinationId, DestinationKind, Placement};
     let mut destination = Destination {
         id: DestinationId([0; 16]),
@@ -1108,26 +1123,45 @@ async fn a_bridge_joins_from_its_own_organization() {
             .saturating_add(rtk_types::DurationMs::from_days(1)),
         approval_text: "Slack".into(),
     };
-    let body = rtk_codec::to_vec(&rtk_sdk::BridgeAnnouncement {
-        declaration,
-        bridge: member.principal,
-        approved: None,
+    sdk::eventually(&human.member.endpoint, || async {
+        human
+            .member
+            .endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .members
+            .contains(&member.principal)
     })
-    .unwrap();
-    let payload = rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
-        name: rtk_sdk::BRIDGE_ATTACHMENT_CONTROL.into(),
-        body,
-    });
+    .await;
+    sdk::confirm_growth(&human.member, space).await;
+    let approved = bridge_case::approve(
+        host,
+        &human.member.endpoint,
+        &human.client,
+        declaration,
+        member.principal,
+    )
+    .await;
+    let mut incomplete = serde_json::to_value(&approved).unwrap();
+    let carried = &mut incomplete["approved"]["approval"]["approvals"][0];
+    assert!(carried["posture"].is_object());
+    assert!(carried["ceremony"].is_object());
+    carried["ceremony"] = serde_json::Value::Null;
+    let incomplete: rtk_sdk::BridgeAnnouncement = serde_json::from_value(incomplete).unwrap();
     let thread = host.space_info(space).await.unwrap().main_thread;
-    let sent = host
-        .send(rtk_sdk::Compose::new(space, thread, payload))
-        .await
-        .unwrap();
-    let error = alice
-        .client
-        .wait_accepted(sent, sdk::WAIT)
-        .await
-        .unwrap_err();
+    let announce = async |announcement: &rtk_sdk::BridgeAnnouncement| {
+        let payload = rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+            name: rtk_sdk::BRIDGE_ATTACHMENT_CONTROL.into(),
+            body: rtk_codec::to_vec(announcement).unwrap(),
+        });
+        let sent = host
+            .send(rtk_sdk::Compose::new(space, thread, payload))
+            .await
+            .unwrap();
+        alice.client.wait_accepted(sent, sdk::WAIT).await
+    };
+    let error = announce(&incomplete).await.unwrap_err();
     assert_eq!(error.outcome(), Outcome::CeremonyRequired);
     say(
         &alice.member,
@@ -1144,9 +1178,21 @@ async fn a_bridge_joins_from_its_own_organization() {
         assert!(endpoint.bridge_attachments(space).await.unwrap().is_empty());
     }
     assert!(bridge.adopt().await.unwrap().is_empty());
+    announce(&approved).await.unwrap();
+    for endpoint in [host, &member.endpoint] {
+        sdk::eventually(endpoint, || async {
+            endpoint
+                .bridge_attachments(space)
+                .await
+                .unwrap()
+                .iter()
+                .any(|held| held.attachment.registration == registration)
+        })
+        .await;
+    }
     drop(bridge);
     let client = Arc::into_inner(client).unwrap();
-    world.close([alice, Seat { member, client }]).await;
+    world.close([alice, human, Seat { member, client }]).await;
 }
 
 /// What the two do where one broker serves both orgs.
