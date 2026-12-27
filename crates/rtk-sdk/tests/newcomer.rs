@@ -1320,22 +1320,18 @@ async fn a_control_only_some_members_can_judge_applies_nowhere() {
         .await;
     assert_eq!(refused, Err(Outcome::PolicyDenied));
     let role = new_role(&t, "fleeting", &t.bob, &t.bob);
-    let refused = t
-        .bob_sends(
-            ROLE,
-            role,
-            |draft| {
-                draft.burn = Some(rtk_proto::HeaderBurnClass {
-                    triggers: rtk_types::BurnClass::new([rtk_types::BurnTrigger::AfterDuration {
-                        after: DurationMs::from_hours(1),
-                    }]),
-                    hide_until_floor: false,
-                });
-            },
-            |_| {},
-        )
-        .await;
-    assert_eq!(refused, Err(Outcome::HeaderMismatch));
+    let role = domain(&t, &t.bob, ROLE, role).await;
+    let sent = t.bob.endpoint.send_under(
+        role,
+        (
+            rtk_types::RetentionClass::default(),
+            burning_after(DurationMs::from_hours(1)),
+        ),
+        None,
+    );
+    let b = t.b.as_ref().unwrap();
+    let refused = b.wait_accepted(sent.await.unwrap(), WAIT).await;
+    assert_eq!(refused.unwrap_err().outcome(), Outcome::HeaderMismatch);
     // The sequencer orders commits by what the header says, so a change says that it is one.
     let role = new_role(&t, "unannounced", &t.bob, &t.bob);
     let refused = t
@@ -5243,8 +5239,7 @@ async fn harmless(t: &Team, member: &Member) -> Seq {
 }
 
 /// Everybody is honest. The host kept from Alice the control with which Bob certified his issuing key,
-/// which takes nothing from anybody. She asks for it all the same, because its header does not say that
-/// it belongs to the state. Whoever she lets in after that holds what Bob does. Where a commit came
+/// and he can restrict nobody. She asks for it all the same, because it is of the state. Whoever she lets in after that holds what Bob does. Where a commit came
 /// first, she is let in again for it: only once a copy showed that it matters, and with her agents
 /// going on all the while.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -6641,9 +6636,18 @@ async fn running_request(t: &Team) -> rtk_types::MessageRef {
 /// read. Everybody is honest. Alice lets her in again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_return_after_a_grant_whose_issuer_lost_the_right() {
-    for ran_out in [false, true] {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Right {
+        Stays,
+        RanOut,
+        WasTaken,
+    }
+    for (seed, right) in [
+        (12_011, Right::Stays),
+        (12_021, Right::RanOut),
+        (12_031, Right::WasTaken),
+    ] {
         let clock = clock_at(-3 * 60 * 60 * 1000);
-        let seed = if ran_out { 12_021 } else { 12_011 };
         let t = team_on(Pki::new(clock.clone()), seed).await;
         let (carol, c) = carol_of(&t, seed + 2).await;
         t.admit(&carol).await;
@@ -6667,7 +6671,7 @@ async fn a_return_after_a_grant_whose_issuer_lost_the_right() {
             .endpoint
             .now()
             .saturating_add(DurationMs::from_mins(10));
-        lead.expires = ran_out.then_some(end);
+        lead.expires = (right == Right::RanOut).then_some(end);
         t.role(RoleMutation::Create, lead, &all).await;
         // Bob certifies his key now, so that only the grant is missing later.
         harmless(&t, &t.bob).await;
@@ -6689,6 +6693,11 @@ async fn a_return_after_a_grant_whose_issuer_lost_the_right() {
         })
         .await;
         let missing = t.info_cursor(&t.alice).await;
+        if right == Right::WasTaken {
+            let less = write("lead", 1, &["call:start"], &[t.bob.principal]);
+            let others = [&t.alice, &t.bob, &dave];
+            t.role(RoleMutation::Edit, less, &others).await;
+        }
         deliver_altered(&t, &carol, &[missing], withhold).await;
         // Somebody joins, which takes nothing from anybody.
         let (erin, e) = person(&t, seed + 4, &[&t.alice, &t.bob, &carol, &dave]).await;
@@ -6704,13 +6713,424 @@ async fn a_return_after_a_grant_whose_issuer_lost_the_right() {
         carol.endpoint.accept_welcome(welcome).await.unwrap();
         assert_eq!(t.state(&carol).await, SpaceState::Active);
         let policy = carol.endpoint.managed_policy(t.space).await.unwrap();
-        assert_eq!(policy.grants.len(), 1);
+        // For everybody the grant goes with the right to it.
+        assert_eq!(policy.grants.len(), usize::from(right != Right::WasTaken));
         let view = carol
             .endpoint
             .authority(t.space, dave.principal, None)
             .await
             .unwrap();
-        assert_eq!(view.grants.is_empty(), ran_out);
+        assert_eq!(view.grants.is_empty(), right != Right::Stays);
         t.close(vec![c, d, e]).await;
     }
+}
+
+/// A team with Mallory, who holds the rights `names` beside what every member may. Everybody has read
+/// everything, and the clock stands far enough back that a test can let days pass.
+async fn with_mallory(seed: u64, names: &[&str]) -> (Arc<ManualClock>, Team, Member, BrokerClient) {
+    let clock = clock_at(-60 * 24 * 60 * 60 * 1000);
+    let t = team_on(Pki::new(clock.clone()), seed).await;
+    let (mallory, m) = person(&t, seed + 3, &[&t.alice, &t.bob]).await;
+    t.admit(&mallory).await;
+    t.confirmed(&mallory).await;
+    let all = [&t.alice, &t.bob, &mallory];
+    if !names.is_empty() {
+        let extra = write("extra", 0, names, &[mallory.principal]);
+        t.role(RoleMutation::Create, extra, &all).await;
+    }
+    t.caught_up(&all).await;
+    for member in all {
+        common::confirm_growth(member, t.space).await;
+    }
+    (clock, t, mallory, m)
+}
+fn at_most(ceiling: DurationMs) -> rtk_types::RetentionClass {
+    rtk_types::RetentionClass::new(DurationMs::ZERO, Some(ceiling)).unwrap()
+}
+fn burning_after(after: DurationMs) -> rtk_proto::HeaderBurnClass {
+    let trigger = rtk_types::BurnTrigger::AfterDuration { after };
+    rtk_proto::HeaderBurnClass {
+        triggers: rtk_types::BurnClass::new([trigger]),
+        hide_until_floor: false,
+    }
+}
+fn stop_body(set: bool) -> Vec<u8> {
+    let body = (AndonScope::Space, AndonControl::StopExecution, set);
+    rtk_codec::to_vec(&body).unwrap()
+}
+async fn domain(t: &Team, by: &Member, name: &str, body: Vec<u8>) -> Compose {
+    let thread = by.endpoint.space_info(t.space).await.unwrap().main_thread;
+    let name = name.into();
+    let payload = Payload::Control(ControlPayload::Domain { name, body });
+    Compose::new(t.space, thread, payload)
+}
+const STOP: &str = "rtk-sdk.andon/2";
+const MINUTE: DurationMs = DurationMs::from_mins(1);
+
+/// Whoever writes a control chooses its header. Mallory may stop agents, and makes a stop whose content
+/// goes after a minute, by a ceiling or by a burn trigger. It stops nobody, neither those who read it in
+/// time nor Alice, who came too late: the header tells her so, and she lacks nothing. However often
+/// Mallory does that, it is removed. No client of ours sends such a control.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_control_that_goes_early_is_void_for_everybody() {
+    let (clock, mut t, mallory, m) = with_mallory(13_001, &["andon"]).await;
+    let forever = rtk_types::RetentionClass::default();
+    let none = rtk_proto::HeaderBurnClass::default();
+    let shapes = [(at_most(MINUTE), none), (forever, burning_after(MINUTE))];
+    for (round, (retention, burn)) in (0..).zip(shapes) {
+        let mut asked = domain(&t, &mallory, STOP, stop_body(true)).await;
+        asked.retention = Some(retention);
+        asked.burn = (burn != Default::default()).then(|| burn.clone());
+        let refused = mallory.endpoint.send(asked).await.unwrap_err();
+        assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+
+        let spare = t.alice_away(13_011 + round).await;
+        let stop = domain(&t, &mallory, STOP, stop_body(true)).await;
+        let sent = mallory
+            .endpoint
+            .send_under(stop, (retention, burn), None)
+            .await;
+        let refused = m.wait_accepted(sent.unwrap(), WAIT).await.unwrap_err();
+        assert_eq!(refused.outcome(), Outcome::HeaderMismatch);
+        let gone = t.info_cursor(&mallory).await;
+        t.caught_up(&[&t.bob]).await;
+        clock.advance(DurationMs::from_mins(10));
+        t.sees_what_is_current(&[&t.alice, &t.bob, &mallory]).await;
+        deliver_altered(&t, &t.alice, &[gone], withhold).await;
+        t.alice_back(spare).await;
+        t.caught_up(&[&t.alice]).await;
+        for member in [&t.alice, &t.bob, &mallory] {
+            let stops = member.endpoint.andons(t.space).await.unwrap();
+            assert!(stops.is_empty(), "nobody is stopped");
+            assert!(!t.held(member).await);
+            assert!(t.is_confirmed(member).await, "nobody lacks anything");
+        }
+        let asked = t.alice.endpoint.request_state_confirmations().await;
+        assert!(asked.unwrap().is_empty());
+    }
+    let removed = t
+        .alice
+        .endpoint
+        .remove_device(t.space, mallory.device)
+        .await;
+    t.a.wait_accepted(removed.unwrap(), WAIT).await.unwrap();
+    t.close(vec![m]).await;
+}
+
+/// The space's own ceiling is no early end. A control is held to it as it was when its sender signed
+/// it: a stop under the lower one, signed just before Alice raised it, counts, and one below that does
+/// not. In a thread that keeps less than the space, a control lives as long as elsewhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_control_lives_as_long_as_the_space_lets_it() {
+    let (_clock, t, mallory, m) = with_mallory(13_101, &["andon"]).await;
+    let all = [&t.alice, &t.bob, &mallory];
+    let ceiling = async |hours: u64| {
+        let base = t.alice.endpoint.space_info(t.space).await.unwrap();
+        let change = rtk_sdk::space_management::PolicyChange {
+            retention: Some(at_most(DurationMs::from_hours(hours))),
+            ..Default::default()
+        };
+        let set = t
+            .alice
+            .endpoint
+            .change_space_policy(t.space, base.policy_generation, change);
+        let (id, _) = set.await.unwrap();
+        t.a.wait_accepted(id, WAIT).await.unwrap();
+        t.caught_up(&all).await;
+    };
+    let stops = async |set: bool| {
+        t.caught_up(&all).await;
+        for member in all {
+            let held = member.endpoint.andons(t.space).await.unwrap();
+            assert_eq!(
+                held.first().is_some_and(|(_, held)| held.stop_execution),
+                set
+            );
+        }
+    };
+    let under = async |set: bool, kept: DurationMs, generation: Option<Generation>| {
+        let compose = domain(&t, &mallory, STOP, stop_body(set)).await;
+        let burn = rtk_proto::HeaderBurnClass::default();
+        let sent = mallory
+            .endpoint
+            .send_under(compose, (at_most(kept), burn), generation);
+        let accepted = m.wait_accepted(sent.await.unwrap(), WAIT).await;
+        accepted.map(drop).map_err(|error| error.outcome())
+    };
+    ceiling(2).await;
+    let short = DurationMs::from_mins(119);
+    let void = Err(Outcome::HeaderMismatch);
+    assert_eq!(under(true, short, None).await, void);
+    let before = t.alice.endpoint.space_info(t.space).await.unwrap();
+    let before = Some(before.policy_generation);
+    ceiling(4).await;
+    assert_eq!(under(true, short, before).await, void);
+    let two = DurationMs::from_hours(2);
+    assert_eq!(under(true, two, None).await, void, "she read the change");
+    stops(false).await;
+    assert_eq!(under(true, two, before).await, Ok(()));
+    stops(true).await;
+
+    let brief =
+        mallory
+            .endpoint
+            .create_retained_thread(t.space, "brief".into(), Some(at_most(MINUTE)));
+    let brief = brief.await.unwrap();
+    let mut lift = domain(&t, &mallory, STOP, stop_body(false)).await;
+    lift.thread = brief;
+    let lift = mallory.endpoint.send(lift).await.unwrap();
+    m.wait_accepted(lift, WAIT).await.unwrap();
+    stops(false).await;
+    t.close(vec![m]).await;
+}
+
+/// Bob lacks Alice's stop and gets a copy of it. Dave, who may only send, sent a control that opens for
+/// nobody. While the stop was missing it might have been anything, and Dave might have had the right to
+/// it. Once Bob has the copy he knows that Dave had none, and his agents go on, wherever Dave's control
+/// stands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gap_after_a_hole_that_closed_holds_nobody() {
+    for (seed, after) in [(13_201, false), (13_301, true)] {
+        let (clock, mut t, dave, d) = with_mallory(seed, &[]).await;
+        t.away().await;
+        let early = if after {
+            Some(stop(&t, &t.alice, &t.a).await)
+        } else {
+            None
+        };
+        let spare = t.alice_away(seed + 11).await;
+        let sent = t.send_raw(&dave, STOP, stop_body(true)).await;
+        let garbage = d.wait_accepted(sent, WAIT).await.unwrap();
+        deliver_altered(&t, &t.alice, &[garbage], damage).await;
+        t.alice_back(spare).await;
+        let missing = match early {
+            Some(missing) => missing,
+            None => stop(&t, &t.alice, &t.a).await,
+        };
+        let lift = t.alice.endpoint.andon(
+            t.space,
+            AndonScope::Space,
+            AndonControl::StopExecution,
+            false,
+        );
+        t.a.wait_accepted(lift.await.unwrap(), WAIT).await.unwrap();
+        d.close().await;
+        assert!(!t.held(&t.alice).await, "she lacks only what Dave sent");
+        let from = t.info_cursor(&t.bob).await;
+        for mut item in t.broker.log(t.space).await {
+            let seq = item.annotation.statement.seq;
+            if seq == missing {
+                withhold(&mut item.mls);
+            } else if seq == garbage {
+                damage(&mut item.mls);
+            }
+            if seq > from {
+                t.bob.endpoint.process_delivery(item).await.unwrap();
+            }
+        }
+        assert!(t.held(&t.bob).await);
+        t.back().await;
+        t.works_it_out(&clock, &[&t.alice, &t.bob], async || !t.held(&t.bob).await)
+            .await;
+        t.close(vec![]).await;
+    }
+}
+
+/// Bob certified two keys. The first one counts, so for everybody who read both the grant under the
+/// second is void, and so is what Dave does by it: he lifts Alice's stop. The agent never got the first
+/// key. It cannot tell that the second is void, but that an earlier one of Bob's may be missing, and
+/// waits for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grant_under_the_second_key_of_an_issuer_waits_for_the_first() {
+    use rtk_policy::{CapabilityClaims, CapabilityIssuer, GrantTarget, OperationRegistry};
+    let w = Working::start(13_401, None).await;
+    let (t, agent, dave, d) = (&w.t, &w.agent, &w.dave, &w.d);
+    let (bob, space) = (&t.bob, t.space);
+    let first = harmless(t, bob).await;
+    let lead = write("lead", 0, &["grant:issue", "andon"], &[bob.principal]);
+    let others = [&t.alice, bob, dave];
+    t.role(RoleMutation::Create, lead, &others).await;
+
+    let second = CapabilityIssuer::from_bytes(&[7; 32]);
+    let root = second.root().unwrap();
+    let key = rtk_sdk::IssuerKey {
+        space,
+        principal: bob.principal,
+        device: bob.device,
+        root,
+    };
+    let key = rtk_codec::to_vec(&Signed::sign(key, &device_key(bob)).unwrap()).unwrap();
+    let void = t
+        .bob_sends("rtk-sdk.capability-issuer/1", key, |_| (), |_| ())
+        .await;
+    assert_eq!(void, Err(Outcome::CasConflict));
+    let registry = OperationRegistry::core();
+    let now = bob.endpoint.now();
+    let until = now.saturating_add(DurationMs::from_mins(30));
+    let view = bob.endpoint.authority(space, bob.principal, None).await;
+    let generation = view.unwrap().authority_generation;
+    let mut claims = CapabilityClaims::new(
+        format!("device:{}", bob.device.to_bare_string()),
+        format!("space:{}", space.to_bare_string()),
+        dave.endpoint.device_key().to_bytes(),
+        rights(&["andon"]),
+        now,
+        until,
+    );
+    claims.scopes = [format!("space:{space}")].into();
+    claims.authority_generation = generation;
+    let mut rng = rtk_crypto::SeededRng::from_u64(9);
+    let token = second.mint(&registry, now, &claims, &mut rng).unwrap();
+    let grant = rtk_sdk::GrantIssuance {
+        space,
+        issuer: bob.principal,
+        device: bob.device,
+        grants: vec![
+            rtk_policy::ScopedGrant::new(
+                &registry,
+                dave.principal,
+                Right::new("andon").unwrap(),
+                GrantTarget::Space(space),
+                now,
+                until,
+                generation,
+            )
+            .unwrap(),
+        ],
+        revocation: token.revocation_ids(root).unwrap(),
+        capability: rtk_proto::CapabilityRef(token.to_bytes()),
+        constraints: BTreeSet::new(),
+    };
+    let grant = conferral(Signed::sign(grant, &device_key(bob)).unwrap());
+    let void = t.bob_sends("rtk-sdk.grant/2", grant, |_| (), |_| ()).await;
+    void.unwrap_err();
+    stop(t, &t.alice, &t.a).await;
+    let lift = t.send_raw(dave, STOP, stop_body(false)).await;
+    let _ = d.wait_accepted(lift, WAIT).await;
+    let stopped = async |member: &Member| {
+        let stops = member.endpoint.andons(space).await.unwrap();
+        stops.first().is_some_and(|(_, held)| held.stop_execution)
+    };
+    t.caught_up(&others).await;
+    for member in others {
+        assert!(stopped(member).await, "for them Dave lifted nothing");
+    }
+
+    deliver_altered(t, agent, &[first], withhold).await;
+    assert!(t.held(agent).await);
+    assert_eq!(w.next_tool().await, Err(Outcome::PolicyDenied));
+    let c = t.connect(agent).await;
+    t.works_it_out(&w.clock, &w.all(), async || !t.held(agent).await)
+        .await;
+    assert!(stopped(agent).await, "it holds what the others hold");
+    assert_eq!(w.next_tool().await, Err(Outcome::PolicyDenied));
+    let Working { t, d, .. } = w;
+    t.close(vec![c, d]).await;
+}
+
+/// What the rule above does not cost. Bob's key is known to the agent. Dave, who may only send, sent a
+/// control before Bob's grant that opens for nobody. Only Bob's own device can have certified a key of
+/// Bob's, so the agent goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_others_sent_before_a_grant_holds_nobody() {
+    let lead = write("lead", 0, &["grant:issue", "andon"], &[]);
+    let w = Working::start(13_501, Some(lead)).await;
+    let (t, agent, dave) = (&w.t, &w.agent, &w.dave);
+    harmless(t, &t.bob).await;
+    let garbage = aside(t, dave).await;
+    let until = t.bob.endpoint.now();
+    let grant = t.bob.endpoint.issue_grant(
+        t.space,
+        t.alice.principal,
+        t.alice.endpoint.device_key(),
+        rights(&["andon"]),
+        until.saturating_add(DurationMs::from_mins(30)),
+        None,
+    );
+    grant.await.unwrap();
+    eventually(&t.alice.endpoint, || async {
+        let policy = t.alice.endpoint.managed_policy(t.space).await.unwrap();
+        policy.grants.len() == 1
+    })
+    .await;
+    deliver_altered(t, agent, &[garbage], damage).await;
+    let policy = agent.endpoint.managed_policy(t.space).await.unwrap();
+    assert_eq!(policy.grants.len(), 1);
+    assert!(!t.held(agent).await);
+    w.next_tool().await.unwrap();
+    let Working { t, d, .. } = w;
+    t.close(vec![d]).await;
+}
+
+/// Alice lacks Bob's key, which he certified as an ordinary member, and lets the agent Carol in. Carol
+/// knows of the missing key only from what Alice handed her. Bob grants Dave something under it, and
+/// Dave stops everybody. Carol cannot tell whether Dave may, and holds her work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_under_a_key_that_only_the_handoff_called_missing() {
+    let clock = clock_at(-3 * 60 * 60 * 1000);
+    let mut t = team_on(Pki::new(clock.clone()), 13_601).await;
+    let (dave, d) = person(&t, 13_603, &[&t.alice, &t.bob]).await;
+    t.admit(&dave).await;
+    t.confirmed(&dave).await;
+    let all = [&t.alice, &t.bob, &dave];
+    t.caught_up(&all).await;
+    for member in all {
+        common::confirm_growth(member, t.space).await;
+    }
+    let spare = t.alice_away(13_604).await;
+    let missing = harmless(&t, &t.bob).await;
+    t.caught_up(&[&dave]).await;
+    // Neither of the two who could give her the key is there.
+    t.away().await;
+    d.close().await;
+    deliver_altered(&t, &t.alice, &[missing], withhold).await;
+    t.alice_back(spare).await;
+    let lead = write("lead", 0, &["grant:issue", "andon"], &[t.bob.principal]);
+    t.role(RoleMutation::Create, lead, &[&t.alice]).await;
+    let carol = Member::enroll(&t.pki, 13_605, PrincipalKind::Agent).await;
+    for member in [&t.alice, &t.bob, &dave] {
+        introduce(member, &carol).await;
+    }
+    let c = t.connect(&carol).await;
+    t.admit(&carol).await;
+    t.caught_up(&[&carol]).await;
+    c.close().await;
+    let d = t.connect(&dave).await;
+    std::mem::replace(&mut t.a, d).close().await;
+    t.back().await;
+    let others = [&t.bob, &dave];
+    t.caught_up(&others).await;
+    for member in others {
+        common::confirm_growth(member, t.space).await;
+    }
+    let until = t.bob.endpoint.now();
+    let grant = t.bob.endpoint.issue_grant(
+        t.space,
+        dave.principal,
+        dave.endpoint.device_key(),
+        rights(&["andon"]),
+        until.saturating_add(DurationMs::from_mins(30)),
+        None,
+    );
+    grant.await.unwrap();
+    eventually(&dave.endpoint, || async {
+        let policy = dave.endpoint.managed_policy(t.space).await.unwrap();
+        policy.grants.len() == 1
+    })
+    .await;
+    stop(&t, &dave, &t.a).await;
+    deliver_altered(&t, &carol, &[], withhold).await;
+    let stopped = async || {
+        let stops = carol.endpoint.andons(t.space).await.unwrap();
+        stops.first().is_some_and(|(_, held)| held.stop_execution)
+    };
+    assert!(!stopped().await, "she cannot tell that he may");
+    assert!(t.held(&carol).await);
+
+    // Bob contradicts what Alice handed her, and she stops altogether.
+    let c = t.connect(&carol).await;
+    t.contradicted(&carol).await;
+    let reasons = carol.endpoint.contradictions(t.space).await.unwrap();
+    assert_eq!(reasons, ["missing-control"]);
+    t.close(vec![c]).await;
 }

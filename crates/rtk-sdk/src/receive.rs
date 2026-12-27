@@ -2039,7 +2039,6 @@ fn header_only(
         return Ok(Processed::Wait);
     }
     crate::secret_word::unread(ctx, &header.statement)?;
-    // The space's state is sent without a burn trigger, so what carries one and burned was none.
     let burned = facts::proven(ctx.tx, message)?;
     // A notice counts here only with the proof that names this very message: anybody at the
     // broker can say that something burned.
@@ -2053,12 +2052,7 @@ fn header_only(
         Some(sender) => sender_signed(ctx, header, sender, device, None)?,
         None => false,
     };
-    if !(burned || proven)
-        || !signed
-        || header.statement.burn_class == rtk_proto::HeaderBurnClass::default()
-    {
-        unread(ctx, header)?;
-    }
+    unread(ctx, header)?;
     let sender =
         facts::principal_of(ctx.tx, device)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, sender, device)?;
@@ -2625,6 +2619,7 @@ fn foreign_delivery(
                 ctx,
                 space_id,
                 &summary,
+                header.statement.policy_generation,
                 seq,
                 annotation.statement.delivered_at,
             )?;
@@ -3001,7 +2996,12 @@ fn take_opened(
         return Ok(Processed::Done(refused));
     }
     ctx.tx.raw().execute_batch("RELEASE received_apply")?;
-    ctx.unjudged.set(false);
+    // A grant that applies here may be void for the others ([`crate::missed::lacks_key_of`]).
+    if crate::state_control::of(&validated.body().payload)
+        .is_none_or(|(name, _)| name != crate::governance::GRANT_CONTROL)
+    {
+        ctx.unjudged.set(false);
+    }
     receipts.push(device_receipt(ctx, ReceiptKind::Validated, message)?);
     crate::dispatch::enqueue(ctx, record, &validated, sender.principal, bundle_state)?;
     Ok(Processed::Done(DeliveryReport {

@@ -99,12 +99,14 @@ struct Gap {
     sender: Option<PrincipalId>,
     /// Whether it may have taken something away.
     takes_away: bool,
-    /// Whether it may have taken something from somebody else than its sender gave it to.
+    /// Whether its sender could restrict others there, by what this device knows of the state before it.
+    restricts: bool,
+    /// Whether it may have taken something from somebody else than its sender gave it to: it takes away,
+    /// and its sender restricts others, or got the right to by an earlier hole ([`settle`]).
     hole: bool,
-    /// Whether its content reached this device, which could not open or judge it. Whoever may send
-    /// can seal a control that opens for nobody, and nobody can make one that arrives without its
-    /// content everywhere.
-    received: bool,
+    /// Whether its sender alone may have kept it from everybody: its content came and did not open or
+    /// could not be judged, or its header lets the content go early. Whoever may send can do either.
+    by_sender: bool,
     /// When this device noticed, by its own clock.
     since: Timestamp,
     /// No copy can close it any more: the state at this position can no longer be reconstructed, or
@@ -230,11 +232,37 @@ pub(crate) fn hole(tx: &Tx<'_>, space: SpaceId) -> Result<Option<Seq>> {
 pub(crate) fn any(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
     Ok(gaps(tx, space)?.values().any(|gap| !gap.agreed))
 }
-/// Whether the control at `seq` may rest on one this device lacks, which then stands before it. That
-/// a member stated the same state since does not count: it is one member's word.
-pub(crate) fn any_before(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<bool> {
-    let gaps = gaps(tx, space)?;
-    Ok(tx.exists(MORE, space.as_bytes())? || gaps.range(..seq).next().is_some())
+/// Whether this device went on without the control at `seq`.
+pub(crate) fn lacks(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<bool> {
+    tx.exists(MISSED, &seq_key(space, seq))
+}
+/// Whether this device may lack a certificate of `issuer`'s key from before `seq`. Only that device sends
+/// one, so what others sent says nothing about it.
+///
+/// Where the issuer's key is `known` here, an earlier certificate may be missing, and the first one holds.
+/// There a gap that a handoff named does not count, because it does not say whose it is, nor one that a
+/// holder who lacks nothing has settled: a member who may only send could otherwise hold the agents of
+/// every newcomer. Under a key that nobody certified here both count.
+pub(crate) fn lacks_key_of(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    (issuer, known): (DeviceId, bool),
+    seq: Seq,
+) -> Result<bool> {
+    if !known && tx.exists(MORE, space.as_bytes())? {
+        return Ok(true);
+    }
+    for (at, gap) in gaps(tx, space)?.range(..seq) {
+        if known && (gap.agreed || gap.epoch == 0) {
+            continue;
+        }
+        let sent =
+            receive::message(tx, space, *at)?.map(|held| held.header.statement.sender_device);
+        if gap.sender.is_none() || sent == Some(issuer) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 /// A holder that lacks nothing stated the state this device held at the start of `epoch`. What was
 /// missing before that made no difference, unless it is a hole: that one ends by its content alone.
@@ -343,7 +371,7 @@ pub(crate) fn require_rights_known(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> 
     if hole(ctx.tx, space)?.is_some()
         && gaps(ctx.tx, space)?
             .values()
-            .any(|gap| !gap.received && !gap.waited(ctx.now))
+            .any(|gap| !gap.by_sender && !gap.waited(ctx.now))
     {
         return Err(SdkError::MayBeBehind);
     }
@@ -374,6 +402,15 @@ pub(crate) fn note(
         true => crate::facts::principal_of(ctx.tx, header.statement.sender_device)?,
         false => None,
     };
+    // What an earlier hole changed may have given its sender the right.
+    let behind = hole(ctx.tx, space)?.is_some();
+    // The header shows that it was void for everybody. By a ceiling, this device can tell only where it
+    // knows the space's.
+    let short =
+        sender.is_some() && state_control::is_short_lived(&record.policy, &header.statement);
+    if short && (!behind || header.statement.burn_class != Default::default()) {
+        return Ok(());
+    }
     let takes_away = sender.is_none() || header.statement.op_class == OpClass::Control;
     // What is of the space's state goes to every member, though it may name each of them.
     if !takes_away
@@ -381,16 +418,16 @@ pub(crate) fn note(
     {
         return Ok(());
     }
-    // What an earlier hole changed may have given its sender the right.
-    let behind = hole(ctx.tx, space)?.is_some();
-    let hole = takes_away
-        && (behind || sender.is_none_or(|sender| record.policy.may_restrict_others(sender, at)));
+    let restricts = restricts(&record, header, sender, at);
+    let hole = takes_away && (behind || restricts);
+    let by_sender = received || short;
     let gap = Gap {
         epoch: with_mls_read(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?.epoch))?,
         sender,
         takes_away,
+        restricts,
         hole,
-        received,
+        by_sender,
         since: ctx.now,
         overtaken: false,
         agreed: false,
@@ -404,25 +441,55 @@ pub(crate) fn note(
     if hole && !behind {
         ctx.tx.put(HOLE, space.as_bytes(), &seq)?;
     }
-    if hole || !received {
+    if hole || !by_sender {
         // Something new to ask about.
         ctx.tx.delete(SEARCH, space.as_bytes())?;
     }
     Ok(())
 }
 
+/// Whether `sender` of `header`, sequenced `at`, could restrict others by the state in `record`. A
+/// header nobody signed counts as such a member's, and one that shows its control to be void as nobody's.
+fn restricts(
+    record: &SpaceRecord,
+    header: &SignedHeader,
+    sender: Option<PrincipalId>,
+    at: Timestamp,
+) -> bool {
+    sender.is_none_or(|sender| {
+        record.policy.may_restrict_others(sender, at)
+            && !state_control::is_short_lived(&record.policy, &header.statement)
+    })
+}
+
 /// The gap at `seq` is closed.
 fn close(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
     tx.delete(MISSED, &seq_key(space, seq))?;
+    tx.delete(SEARCH, space.as_bytes())?;
+    settle(tx, space)
+}
+/// Say of each gap of `space` whether it is a hole. One that was only because of a hole before it is none
+/// once that one is closed.
+fn settle(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
     let left = gaps(tx, space)?;
-    match left.iter().find(|(_, gap)| gap.hole) {
-        Some((seq, _)) => tx.put(HOLE, space.as_bytes(), seq)?,
-        None => tx.delete(HOLE, space.as_bytes())?,
-    }
     if left.is_empty() {
         tx.delete(BEFORE, space.as_bytes())?;
     }
-    tx.delete(SEARCH, space.as_bytes())
+    let mut first = None;
+    for (seq, mut gap) in left {
+        let hole = gap.takes_away && (gap.restricts || first.is_some());
+        if hole != gap.hole {
+            gap.hole = hole;
+            tx.put(MISSED, &seq_key(space, seq), &gap)?;
+        }
+        if hole {
+            first.get_or_insert(seq);
+        }
+    }
+    match first {
+        Some(seq) => tx.put(HOLE, space.as_bytes(), &seq),
+        None => tx.delete(HOLE, space.as_bytes()),
+    }
 }
 
 /// Never restore an earlier state across a change whose body has since burned.
@@ -534,8 +601,9 @@ pub(crate) fn replace(
             epoch: 0,
             sender: None,
             takes_away: hole,
+            restricts: hole,
             hole,
-            received: true,
+            by_sender: true,
             since: ctx.now,
             overtaken: true,
             agreed: false,
@@ -623,7 +691,7 @@ pub(crate) fn due(
         }
         wanted.insert((!gap.hole, *seq));
         // Whatever opens for nobody is missed by everybody, and not all have to ask at once.
-        let turn = if gap.received && !gap.hole {
+        let turn = if gap.by_sender && !gap.hole {
             let turn = u64::from(ctx.inner.device.as_bytes()[15]);
             PATIENCE.saturating_add(DurationMs::from_secs(5 * turn))
         } else {
@@ -824,11 +892,9 @@ pub(crate) fn given(ctx: &mut Ctx<'_>, space: SpaceId, bytes: &[u8]) -> Result<(
         // What follows no longer waits for it.
         close(ctx.tx, space, seq)?;
         let last = space::load(ctx.tx, space)?.cursor;
-        return judge_again(
-            ctx,
-            space,
-            seq.0.saturating_add(1)..last.0.saturating_add(1),
-        );
+        let rest = seq.0.saturating_add(1)..last.0.saturating_add(1);
+        judge_again(ctx, space, rest)?;
+        return settle(ctx.tx, space);
     }
     if !receive::take_copy(ctx, copy)? {
         return Err(Outcome::PolicyInputStale.into());
@@ -838,19 +904,26 @@ pub(crate) fn given(ctx: &mut Ctx<'_>, space: SpaceId, bytes: &[u8]) -> Result<(
 
 /// Judge the controls of the space's state at `positions` once more, in their order and at their
 /// times, on the state as it is now. No commit lies among them. One that this device read and could not
-/// judge before is a gap no longer if it can now.
+/// judge before is a gap no longer if it can now. Of one that it still lacks it is asked again whether
+/// its sender could restrict others there ([`settle`]).
 fn judge_again(ctx: &mut Ctx<'_>, space: SpaceId, positions: std::ops::Range<u64>) -> Result<()> {
     for position in positions {
         let key = seq_key(space, Seq(position));
         let Some(mut held) = ctx.tx.get::<MessageRecord>(kind::MESSAGE, &key)? else {
             continue;
         };
+        if let Some(mut gap) = ctx.tx.get::<Gap>(MISSED, &key)? {
+            let record = space::load(ctx.tx, space)?;
+            let at = held.annotation.statement.delivered_at;
+            gap.restricts = restricts(&record, &held.header, gap.sender, at);
+            ctx.tx.put(MISSED, &key, &gap)?;
+        }
         if held.header.statement.kind != Kind::Control
             || matches!(held.status, MessageStatus::Commit | MessageStatus::Burned)
         {
             continue;
         }
-        let missed = ctx.tx.exists(MISSED, &key)?;
+        let missed = lacks(ctx.tx, space, Seq(position))?;
         let Some(plaintext) = receive::message_body(ctx.tx, space, Seq(position))? else {
             if held.has_content() && !missed {
                 return Err(Outcome::PolicyInputStale.into());
@@ -865,10 +938,12 @@ fn judge_again(ctx: &mut Ctx<'_>, space: SpaceId, positions: std::ops::Range<u64
         }
         let judged = receive::judge_again(ctx, &held.annotation, &held.header, &body)?;
         match (ctx.unjudged.take(), missed) {
-            (true, true) => continue,
-            (true, false) => return Err(Outcome::PolicyInputStale.into()),
+            // A grant that applies all the same keeps its gap.
+            (true, true) if judged.is_err() => continue,
+            (true, true) => {}
+            (true, false) if judged.is_err() => return Err(Outcome::PolicyInputStale.into()),
             (false, true) => close(ctx.tx, space, Seq(position))?,
-            (false, false) => {}
+            (_, false) => {}
         }
         if held.status == MessageStatus::Own {
             continue;

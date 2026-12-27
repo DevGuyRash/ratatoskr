@@ -1351,11 +1351,13 @@ pub(crate) fn apply_grant_issuance(
     author.made(&signed, issuance.issuer, issuance.device)?;
     let roster = space::roster(ctx, space)?;
     let issuer = crate::capability::certified(&record, &capability_of(issuance)?);
-    // The certificate of the key may be what this device went on without. Where the issuer may not grant
-    // this, it is void whoever certified the key.
-    if issuer.is_err()
+    // The certificate of the key may be what this device went on without, or that of an earlier key of
+    // the same device: then this one was void for the others. Nothing certifies the space's own key.
+    // Where the issuer may not grant this, it is void whoever certified the key.
+    let known = issuer.is_ok();
+    if !matches!(issuer, Ok(crate::capability::Issuer { member: None, .. }))
         && record.policy.stands_behind(issuance, ctx.now)
-        && crate::missed::any_before(ctx.tx, space, seq)?
+        && crate::missed::lacks_key_of(ctx.tx, space, (issuance.device, known), seq)?
     {
         ctx.unjudged.set(true);
     }

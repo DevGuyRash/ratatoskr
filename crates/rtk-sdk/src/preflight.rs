@@ -305,7 +305,7 @@ fn send_in(
     crate::ops::prepare_reply(ctx, &compose)?;
     crate::mention::prepare(ctx, &mut compose)?;
     let (class, _) = crate::outbox::inherited_burn(ctx, &record, &compose)?;
-    let envelope = crate::outbox::send_envelope(ctx, &record, to, compose.retention)?;
+    let envelope = crate::outbox::send_envelope(ctx.tx, &record, to, compose.retention)?;
     let delivery = Delivery {
         mentions: compose.mentions,
         reply_to: compose.reply_to,
@@ -700,7 +700,7 @@ fn evaluate_in(
         recipients,
         kind,
         burn: Some(BurnInput {
-            envelope: crate::outbox::send_envelope(ctx, &record, thread, delivery.retention)?,
+            envelope: crate::outbox::send_envelope(ctx.tx, &record, thread, delivery.retention)?,
             class: delivery
                 .burn
                 .unwrap_or(crate::space_management::default_burn(
