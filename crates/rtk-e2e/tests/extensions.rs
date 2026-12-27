@@ -3625,16 +3625,41 @@ async fn interrupted_extension(
     assert_eq!(installed["installed"], true, "{installed}");
     let (_replacement, _, _) =
         support::Process::broker(&config, &env.path("captures"), None, false).await;
+    succession::until("the executor verifies the installed signer", async || {
+        k.e.daemon
+            .cli(&["space", "successors", &name], None)
+            .await
+            .1["reply"]["result"]["current"]
+            == broker
+    })
+    .await;
     // The old route can already have put the reconciler into backoff
     // during voting. Distinguish the first positive lookup from publishing
     // its fenced result. The test service must still have seen one send.
-    tokio::time::timeout(Duration::from_secs(240), async {
+    let seen = tokio::time::timeout(Duration::from_secs(240), async {
         while k.fake.counts().lookups == 0 {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     })
-    .await
-    .expect("the executor looked up the existing key on the intact route");
+    .await;
+    if seen.is_err() {
+        let inbox = k.unknown().await;
+        let detail = completed(
+            k.e.daemon
+                .call::<ops::RequestGet>(&RequestRef { space, request })
+                .await,
+        );
+        panic!(
+            "the executor did not look up the existing key. State {:?}, open calls {}, gap and permission {:?}",
+            detail.status.state,
+            inbox.effects.len(),
+            inbox
+                .effects
+                .iter()
+                .map(|e| (e.evidence_gap, e.may_reconcile, e.call_started))
+                .collect::<Vec<_>>()
+        );
+    }
     assert_eq!(k.fake.counts().requests, 1);
     let status = rtk_proto::ResultStatus::Completed;
     let result = k.result(request, status.clone(), br#"{"outcome":1}"#).await;

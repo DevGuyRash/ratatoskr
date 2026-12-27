@@ -851,11 +851,20 @@ async fn interrupted_posts() {
             // reaches the old box but no new box can be created.
             world.clock.set(6 * 60 * 1000);
             a.client.refresh_authority().await.unwrap();
-            assert!(
-                e.prepare_link(input.clone(), origin.clone(), None)
-                    .await
-                    .is_err_and(|e| e.outcome() == Outcome::PolicyInputStale)
-            );
+            // Repeating the original intent retrieves its durable result.
+            let same = e
+                .prepare_link(input.clone(), origin.clone(), None)
+                .await
+                .unwrap();
+            assert_eq!(same.link, link);
+            let mut another = input.clone();
+            another.expiry = e.now().saturating_add(rtk_types::DurationMs::from_hours(1));
+            let error = e
+                .prepare_link(another, origin.clone(), None)
+                .await
+                .err()
+                .expect("a new box requires home authority");
+            assert_eq!(error.outcome(), Outcome::PolicyInputStale);
         }
         let summary = a
             .client
@@ -2331,7 +2340,16 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     // A second burn commits before the predecessor stops. Its notice
     // has not reached the log, so inspection must use the journal itself.
     for seat in [&a, &b] {
-        seat.client.read_through(space, sdk::WAIT).await.unwrap();
+        // A burn can force an epoch update and reconnect. Resume the
+        // read from the applied cursor without issuing another burn.
+        sdk::eventually(&seat.member.endpoint, || async {
+            match seat.client.read_through(space, sdk::WAIT).await {
+                Ok(()) => true,
+                Err(e) if e.outcome() == Outcome::TargetUnavailable => false,
+                Err(e) => panic!("reading the final positions: {e}"),
+            }
+        })
+        .await;
     }
     let target = b
         .member
