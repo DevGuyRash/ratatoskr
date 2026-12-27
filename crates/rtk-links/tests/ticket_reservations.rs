@@ -80,12 +80,24 @@ impl Ticket {
         redemption: &Signed<ticket::Redemption>,
         from: (DeviceId, &SigningKey),
     ) -> Result<(), Outcome> {
-        self.consume_while(store, redemption, from, facts()).await
+        self.consume_while(store, (redemption, 0), from, facts())
+            .await
+    }
+    /// The answer to the creator, whose request is about the reservation `turn` of `redemption`.
+    async fn use_turn(
+        &self,
+        store: &Store<'_>,
+        redemption: &Signed<ticket::Redemption>,
+        turn: u64,
+    ) -> Result<(), Outcome> {
+        let from = (device(), &signer());
+        self.consume_while(store, (redemption, turn), from, facts())
+            .await
     }
     async fn consume_while(
         &self,
         store: &Store<'_>,
-        redemption: &Signed<ticket::Redemption>,
+        (redemption, turn): (&Signed<ticket::Redemption>, u64),
         from: (DeviceId, &SigningKey),
         facts: ActionFacts,
     ) -> Result<(), Outcome> {
@@ -102,6 +114,7 @@ impl Ticket {
             expiry: self.0.expiry,
             declaration_digest: rtk_proto::tagged_digest("ratatoskr.link.grant/1", &self.0)
                 .unwrap(),
+            turn,
         };
         let consume = Signed::sign(consume, from.1).unwrap();
         let certificate = rtk_proto::DeviceCertificate {
@@ -158,16 +171,25 @@ async fn a_reservation_nobody_consumed_ends_after_a_day() {
         let [first, second] = [90, 91].map(|n| Guest::new(n).redemption(id(70), Some(n)));
         let me = signer();
         let held = link.reserve(&store, &first).await.unwrap();
-        assert_eq!(held.until, NOW.saturating_add(tickets::PATIENCE));
+        let until = NOW.saturating_add(tickets::PATIENCE);
+        assert_eq!(held.until, until);
+        assert_eq!(held.answer, tickets::TicketAnswer::Reserved { until });
+        let tasks = store.waiting_tickets(device(), None).await.unwrap();
+        assert_eq!((tasks[0].until, tasks[0].turn), (until, 0));
         clock.advance(HOUR);
         assert_eq!(link.reserve(&store, &first).await.unwrap(), held);
         assert_eq!(link.reserve(&store, &second).await, Err(Outcome::NotFound));
         let exchange = first.statement.exchange().unwrap();
-        let ended = |now| tickets::reservation_ended(store.primary, space(), exchange, now);
+        let hears =
+            |device, now| tickets::reservation_ended(store.primary, space(), exchange, device, now);
+        let ended = |now| hears(first.statement.device, now);
         assert!(!ended(clock.now()).await.unwrap());
 
         clock.set(held.until);
         assert!(ended(held.until).await.unwrap());
+        // Nobody but the device that held it.
+        let another = hears(second.statement.device, held.until).await;
+        assert!(!another.unwrap());
         assert!(
             store
                 .waiting_tickets(device(), None)
@@ -256,7 +278,7 @@ async fn a_no_to_the_creator_stands_when_its_right_returns() {
             creator_authorized: false,
             ..facts()
         };
-        let asked = link.consume_while(&store, &first, (device(), &me), without);
+        let asked = link.consume_while(&store, (&first, 0), (device(), &me), without);
         assert_eq!(asked.await, Err(Outcome::NotAdmitted));
         clock.advance(HOUR);
         let copy = link.consume(&store, &first, (device(), &me)).await;
@@ -279,10 +301,102 @@ async fn an_enrolling_device_that_comes_back_holds_the_link_again() {
         clock.advance(DurationMs::from_hours(25));
         let again = link.reserve(&store, &device_back).await.unwrap();
         assert_eq!(again.until, clock.now().saturating_add(tickets::PATIENCE));
-        let me = signer();
-        link.consume(&store, &device_back, (device(), &me))
+        let task = store
+            .waiting_tickets(device(), None)
             .await
-            .unwrap();
+            .unwrap()
+            .remove(0);
+        assert_eq!((task.until, task.turn), (again.until, 1));
+
+        // What is late from the first day says nothing about the second.
+        let copy = link.use_turn(&store, &device_back, 0).await;
+        assert_eq!(copy, Err(Outcome::NotAdmitted));
+        let mut let_go = refusal(&device_back, false);
+        store.refuse_ticket(&let_go, device()).await.unwrap();
+        assert_eq!(link.reserve(&store, &device_back).await.unwrap(), again);
+        // The same about the second one does.
+        let_go.turn = 1;
+        store.refuse_ticket(&let_go, device()).await.unwrap();
+        let used = link.use_turn(&store, &device_back, 1).await;
+        assert_eq!(used, Err(Outcome::NotAdmitted));
+
+        link.reserve(&store, &device_back).await.unwrap();
+        let copy = link.use_turn(&store, &device_back, 1).await;
+        assert_eq!(copy, Err(Outcome::NotAdmitted));
+        link.use_turn(&store, &device_back, 2).await.unwrap();
+        // Used up, it stays used up, and the creator is told so whatever else it asks.
+        let_go.turn = 2;
+        store.refuse_ticket(&let_go, device()).await.unwrap();
+        link.use_turn(&store, &device_back, 2).await.unwrap();
+        let answer = link.reserve(&store, &device_back).await.unwrap().answer;
+        assert_eq!(answer, tickets::TicketAnswer::Consumed { reply: None });
+    });
+}
+
+/// The creator lets the device of `redemption` go, for good if `bar`.
+fn refusal(redemption: &Signed<ticket::Redemption>, bar: bool) -> tickets::TicketRefuse {
+    tickets::TicketRefuse {
+        bar,
+        space: space(),
+        redemption: redemption.statement.clone(),
+        turn: 0,
+    }
+}
+
+/// A join's reservation that is over stays so, however it ended. A copy of its redemption that comes
+/// late gets nothing and takes nothing from the redemption its device made since.
+#[tokio::test]
+async fn a_late_copy_of_a_redemption_takes_nothing_from_the_next_one() {
+    with_store!(|store, clock| {
+        for (n, how) in [(77, "anew"), (78, "let go"), (79, "its day")] {
+            let link = ticket(&store, n, LinkVerb::JoinGuest).await;
+            let guest = Guest::new(n);
+            let [a, b] = [1, 2].map(|k| guest.redemption(id(n), Some((n - 70) * 10 + k)));
+            link.reserve(&store, &a).await.unwrap();
+            match how {
+                "let go" => {
+                    let let_go = refusal(&a, false);
+                    store.refuse_ticket(&let_go, device()).await.unwrap();
+                }
+                "its day" => drop(clock.advance(tickets::PATIENCE)),
+                _ => {}
+            }
+            if how != "anew" {
+                assert_eq!(link.reserve(&store, &a).await, Err(Outcome::NotFound));
+            }
+            let held = link.reserve(&store, &b).await.unwrap();
+            for _ in 0..2 {
+                let used = link.use_turn(&store, &a, 0).await;
+                assert_eq!(used, Err(Outcome::NotAdmitted), "{how}");
+                let copy = link.reserve(&store, &a).await;
+                assert_eq!(copy, Err(Outcome::NotFound), "{how}");
+                let let_go = refusal(&a, false);
+                store.refuse_ticket(&let_go, device()).await.unwrap();
+            }
+            assert_eq!(link.reserve(&store, &b).await.unwrap(), held, "{how}");
+            let tasks = store.waiting_tickets(device(), None).await.unwrap();
+            assert_eq!(tasks.len(), 1);
+            assert_eq!(tasks[0].redemption, b);
+            link.use_turn(&store, &b, 0).await.unwrap();
+        }
+    });
+}
+
+/// The same for an enrollment, whose redemption may come again: only when its place is free.
+#[tokio::test]
+async fn an_enrollments_earlier_redemption_displaces_no_later_one() {
+    with_store!(|store, _clock| {
+        let link = ticket(&store, 80, LinkVerb::Enroll).await;
+        let guest = Guest::new(90);
+        let first = guest.redemption(id(80), None);
+        let mut other = first.statement.clone();
+        other.principal = PrincipalId::from_bytes([91; 16]);
+        let second = Signed::sign(other, &guest.0).unwrap();
+        link.reserve(&store, &first).await.unwrap();
+        let held = link.reserve(&store, &second).await.unwrap();
+        assert_eq!(link.reserve(&store, &first).await, Err(Outcome::NotFound));
+        assert_eq!(link.reserve(&store, &second).await.unwrap(), held);
+        link.use_turn(&store, &second, 0).await.unwrap();
     });
 }
 
@@ -304,11 +418,7 @@ async fn a_device_holds_one_use_and_a_late_no_bars_it() {
         assert_eq!(given_up, Err(Outcome::NotAdmitted));
 
         clock.advance(DurationMs::from_hours(25));
-        let refuse = tickets::TicketRefuse {
-            bar: true,
-            space: space(),
-            redemption: first.statement.clone(),
-        };
+        let refuse = refusal(&first, true);
         store.refuse_ticket(&refuse, device()).await.unwrap();
         assert_eq!(link.reserve(&store, &third).await, Err(Outcome::NotFound));
         let other = Guest::new(91).redemption(id(75), Some(4));

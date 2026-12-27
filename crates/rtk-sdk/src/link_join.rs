@@ -14,9 +14,7 @@ use crate::{BrokerClient, Endpoint, Result, SdkError};
 use rtk_links::admission::{AdmissionContext, comparison_code};
 use rtk_links::machine::Declaration;
 use rtk_links::ticket::{OpenedTicket, Redemption, TicketCredential};
-use rtk_links::tickets::{
-    self, PATIENCE, TicketAnswer, TicketRefuse, TicketSubmission, TicketTask,
-};
+use rtk_links::tickets::{self, TicketAnswer, TicketRefuse, TicketSubmission, TicketTask};
 use rtk_links::{LinkVerb, linkbox, urls::OpenUrl, urls::PublicLinkUrl};
 use rtk_mls::KeyPackage;
 use rtk_proto::{CeremonyConfirmation, Signed};
@@ -129,10 +127,24 @@ struct Redeemed {
 struct Waiting {
     declaration: Declaration,
     redemption: Signed<Redemption>,
+    /// When the exchange is over, as the broker says. A record of a build that counted a day of its
+    /// own has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    until: Option<Timestamp>,
     /// The ceremony its approval takes, where the link or the space's label asks for one.
     proposal: Option<ProposalId>,
     approval: Option<AdmissionApproval>,
     decision: Option<Decision>,
+}
+impl Waiting {
+    fn until(&self) -> Timestamp {
+        ends(&self.declaration, self.until)
+    }
+}
+/// When an exchange of the link `declaration` made is over: at the time the broker said, and with the
+/// link at the latest.
+pub(crate) fn ends(declaration: &Declaration, until: Option<Timestamp>) -> Timestamp {
+    until.map_or(declaration.expiry, |until| until.min(declaration.expiry))
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Decision {
@@ -392,7 +404,8 @@ impl Endpoint {
             .map_err(mapped)?;
             let name = Some(ticket.space_name.clone());
             let view = redemption_view(ctx, &declaration, &redemption.statement, None, name)?;
-            let expires = declaration.expiry.min(ctx.now.saturating_add(PATIENCE));
+            // The broker counts the exchange's day, and says when it ends once it took this up.
+            let expires = declaration.expiry;
             crate::join_packages::answered_by(ctx, reference, expires)?;
             let progress = join_flow::redeem(ctx, link, target, view.request, expires)?;
             private_put(ctx, CREDENTIAL, link, credential.as_bytes())?;
@@ -529,7 +542,7 @@ fn decide(ctx: &mut Ctx<'_>, mut waiting: Waiting, decision: Decision) -> Result
     ctx.tx
         .put(WAITING, &waiting_key(declaration.link, request), &waiting)?;
     let target = rtk_links::ticket::target_space(&declaration);
-    let expires = declaration.expiry.min(ctx.now.saturating_add(PATIENCE));
+    let expires = waiting.until();
     if decision != Decision::Admit {
         return join_flow::refuse(ctx, target, request, expires, redemption);
     }
@@ -608,8 +621,10 @@ fn receive(ctx: &mut Ctx<'_>, declaration: Declaration, task: TicketTask) -> Res
         .map_err(mapped)?
         .clone();
     let link = declaration.link;
-    let key = waiting_key(link, redemption.exchange().map_err(mapped)?);
-    if ctx.tx.exists(WAITING, &key)? {
+    let exchange = redemption.exchange().map_err(mapped)?;
+    let key = waiting_key(link, exchange);
+    // An exchange that is over stays so, whatever the broker still lists.
+    if ctx.tx.exists(WAITING, &key)? || join_flow::known(ctx, exchange)? {
         return Ok(true);
     }
     if redemption.link != link || !proven(ctx, &redemption, &task.claim)? {
@@ -645,6 +660,7 @@ fn receive(ctx: &mut Ctx<'_>, declaration: Declaration, task: TicketTask) -> Res
     let mut waiting = Waiting {
         declaration: declaration.clone(),
         redemption: task.redemption,
+        until: Some(task.until),
         proposal: None,
         approval: None,
         decision: None,
@@ -666,7 +682,7 @@ fn receive(ctx: &mut Ctx<'_>, declaration: Declaration, task: TicketTask) -> Res
         return Ok(true);
     }
     let decision = TypedDecision::Admission(redemption.context(&declaration));
-    let expires = declaration.expiry.min(ctx.now.saturating_add(PATIENCE));
+    let expires = waiting.until();
     let proposal = crate::ceremony::proposal(ctx.principal()?, &decision, ctx.now, expires)?;
     crate::ceremony::keep(ctx.tx, &proposal)?;
     waiting.proposal = Some(proposal.id);
@@ -704,7 +720,7 @@ impl BrokerClient {
                 else {
                     continue;
                 };
-                let level = declaration.level;
+                let (level, turn) = (declaration.level, task.turn);
                 let taken = self
                     .endpoint
                     .run_changed(move |ctx| match declaration.verb {
@@ -714,7 +730,10 @@ impl BrokerClient {
                     .await;
                 let settled = match taken {
                     Ok(true) => Ok(()),
-                    Ok(false) => self.refuse_ticket(space, level, redemption, true).await,
+                    Ok(false) => {
+                        self.refuse_ticket(space, level, redemption, turn, true)
+                            .await
+                    }
                     Err(error) => Err(error),
                 };
                 if let Err(error) = settled {
@@ -783,6 +802,7 @@ impl BrokerClient {
         space: SpaceId,
         level: LinkLevel,
         redemption: Redemption,
+        turn: u64,
         bar: bool,
     ) -> Result<()> {
         self.domain_request(
@@ -791,6 +811,7 @@ impl BrokerClient {
             TicketRefuse {
                 space,
                 redemption,
+                turn,
                 bar,
             },
         )
@@ -837,6 +858,16 @@ pub(crate) fn forget_credential(ctx: &Ctx<'_>, link: LinkId) -> Result<()> {
 pub(crate) fn link_over(ctx: &Ctx<'_>, link: LinkId, request: RequestId) -> Result<bool> {
     let expiry = load_waiting(ctx, link, request)?.declaration.expiry;
     Ok(ctx.now >= expiry || crate::links::has_ended(ctx, link)?)
+}
+/// The broker said that the exchange of this device's redemption of `link` is over at `until`.
+/// Returns when it stops.
+pub(crate) fn reserved(ctx: &Ctx<'_>, link: LinkId, until: Timestamp) -> Result<Timestamp> {
+    let held = load_redeemed(ctx, link)?;
+    let until = ends(&held.declaration, Some(until));
+    if let Some(package) = held.redemption.statement.key_package {
+        crate::join_packages::answered_by(ctx, package, until)?;
+    }
+    Ok(until)
 }
 /// The yes to the redeemer in the exchange `request` led nowhere. It ended by a decision against
 /// that device if `refused`, and otherwise nobody answered in time or the guest said no itself.

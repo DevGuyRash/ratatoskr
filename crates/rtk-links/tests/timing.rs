@@ -93,6 +93,7 @@ async fn every_get_and_post_path_includes_fact_lookup_in_the_uniform_floor() {
             redemption: redemption.statement,
             expiry: NOW,
             declaration_digest: [0; 32],
+            turn: 0,
         },
         &signer(),
     )

@@ -257,6 +257,7 @@ fn cross_process_requests_and_attestations_have_fixed_wire_vectors() {
             redemption,
             expiry: NOW.saturating_add(DurationMs::from_hours(1)),
             declaration_digest: [18; 32],
+            turn: 0,
         },
         &signer(),
     )

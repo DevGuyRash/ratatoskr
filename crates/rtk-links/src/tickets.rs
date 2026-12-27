@@ -106,8 +106,9 @@ impl TicketSubmission {
 /// What the holder of a reservation is told.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TicketAnswer {
-    /// The ticket is reserved for this device and its creator has not decided.
-    Reserved,
+    /// The ticket is reserved for this device and its creator has not decided. The broker alone
+    /// says until when: the exchange is over for both sides at that time.
+    Reserved { until: Timestamp },
     /// The creator consumed it. An enrollment gets its approval here, once it is made; a join
     /// continues in the exchange its redemption opened.
     Consumed {
@@ -139,6 +140,10 @@ pub struct TicketTask {
     pub redemption: Signed<Redemption>,
     #[serde(with = "serde_bytes")]
     pub claim: Vec<u8>,
+    /// When the exchange is over, as its redeemer is told.
+    pub until: Timestamp,
+    /// Which reservation of this redemption it is ([`ConsumeTicket::turn`]).
+    pub turn: u64,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TicketConsume {
@@ -164,11 +169,15 @@ pub struct TicketRefuse {
     /// Whether the device is kept out of the link from now on. Nobody decided about one whose
     /// creator never answered, so it may redeem again.
     pub bar: bool,
+    /// Which reservation of the redemption is let go ([`ConsumeTicket::turn`]). A bar is about the
+    /// device, and ends whatever it holds.
+    #[serde(default, skip_serializing_if = "rtk_proto::compat::is_zero")]
+    pub turn: u64,
 }
 statement!(TicketRefuse, "ratatoskr.link.ticket-refuse/1");
 
-/// How long an exchange that a redemption opened waits for its creator, on each side of it and at the
-/// broker. The use it reserved is free again afterwards, unless its creator consumed it by then.
+/// How long a use of a ticket stays reserved unless its creator consumed it by then. The broker counts
+/// it, and both sides of the exchange learn its end from there.
 pub const PATIENCE: DurationMs = DurationMs::from_days(1);
 /// For how long after the link's end its creator can rely on hearing what became of a use it asked
 /// for. The broker keeps that for as long as the space's records.
@@ -192,6 +201,11 @@ impl TicketState {
                 .reserved
                 .get(&exchange)
                 .is_none_or(|(until, _)| now < *until)
+    }
+    /// When the reservation of `exchange` ends.
+    fn until(&self, exchange: RequestId, row: &LinkRecord) -> Timestamp {
+        let held = self.reserved.get(&exchange);
+        held.map_or(row.declaration.expiry, |(until, _)| *until)
     }
     /// Free every use whose reservation is `over`. Consumed ones have none.
     fn free(&mut self, over: impl Fn(Timestamp, &[u8; 32]) -> bool) -> Vec<RequestId> {
@@ -219,6 +233,9 @@ struct Holder {
     redemption: Signed<Redemption>,
     #[serde(with = "serde_bytes")]
     claim: Vec<u8>,
+    /// How often this redemption was reserved before.
+    #[serde(default, skip_serializing_if = "rtk_proto::compat::is_zero")]
+    turn: u64,
     ip: IpClass,
     consumed: bool,
     consumed_at: Option<Timestamp>,
@@ -226,13 +243,13 @@ struct Holder {
     reply: Option<Vec<u8>>,
 }
 impl Holder {
-    fn answer(&self) -> TicketAnswer {
+    fn answer(&self, until: Timestamp) -> TicketAnswer {
         if self.consumed {
             TicketAnswer::Consumed {
                 reply: self.reply.clone(),
             }
         } else {
-            TicketAnswer::Reserved
+            TicketAnswer::Reserved { until }
         }
     }
 }
@@ -329,19 +346,21 @@ async fn write(tx: &mut impl ApplyTxn, key: DedupKey, value: &impl Serialize) ->
         .await?;
     Ok(())
 }
-/// Check an authenticated requester's unanswered exchange. Ordinary requests have no
-/// ticket. A spent reservation may already have produced an Add, so delivery continues.
+/// Whether the use that `device` reserved with the redemption of `exchange` is over. An ordinary
+/// request has no ticket. A spent reservation may already have produced an Add, so delivery
+/// continues.
 pub async fn reservation_ended(
     primary: &impl rtk_store::PrimaryStore,
     space: SpaceId,
     exchange: RequestId,
+    device: DeviceId,
     now: Timestamp,
 ) -> Result<bool> {
     let Some(bytes) = primary.read_register(space, holder_key(exchange)).await? else {
         return Ok(false);
     };
     let holder: Holder = decode(&bytes)?;
-    if holder.consumed {
+    if holder.consumed || holder.redemption.statement.device != device {
         return Ok(false);
     }
     let id = holder.redemption.statement.link;
@@ -416,10 +435,12 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         let mut state: TicketState = read(&mut tx, state_key(request.link))
             .await?
             .unwrap_or_default();
-        if let Some(holder) = read::<Holder>(&mut tx, holder_key(exchange))
-            .await?
-            // An enrollment has the same exchange however often its device comes back.
-            .filter(|_| state.holds(exchange, now) || join && state.holders.contains_key(&exchange))
+        let known = read::<Holder>(&mut tx, holder_key(exchange)).await?;
+        // A join's reservation that is over stays so: its device redeems the link with another
+        // KeyPackage. An enrollment has the same redemption however often its device comes back.
+        if let Some(holder) = known
+            .as_ref()
+            .filter(|_| join || state.holds(exchange, now))
         {
             // A consumed use still answers its own redeemer until the ticket would have expired,
             // so that a lost answer can be fetched again. A revoked ticket answers nobody, but for
@@ -432,11 +453,11 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             // redemption with its credential can recover that result.
             let enrolled = !join && holder.consumed;
             let answers = holder.redemption == submission.redemption && (served || enrolled);
-            let until = state.reserved.get(&exchange).map(|(until, _)| *until);
+            let until = state.until(exchange, &row);
             return if answers {
                 Ok(Reservation {
-                    answer: holder.answer(),
-                    until: until.unwrap_or(row.declaration.expiry),
+                    answer: holder.answer(until),
+                    until,
                 })
             } else {
                 Err(Error::hidden())
@@ -445,9 +466,11 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         row.check(facts, now)?;
         let uses = usize::try_from(row.declaration.uses.unwrap_or(1)).unwrap_or(usize::MAX);
         let device = request.public_key.to_bytes();
-        // A device redeems anew once its earlier exchange is over for it.
-        let freed = state.free(|until, key| until <= now || *key == device);
-        if state.holders.len() >= uses || state.refused.contains(&device) {
+        // A device that redeems anew gives up what it held. A redemption known already is no new one,
+        // and may be a late copy: it takes nothing from the one that came after it.
+        let freed = state.free(|until, key| until <= now || known.is_none() && *key == device);
+        let holds_another = state.reserved.values().any(|(_, key)| *key == device);
+        if state.holders.len() >= uses || state.refused.contains(&device) || holds_another {
             return Err(Error::hidden());
         }
         let mut waiting: Waiting = read(&mut tx, waiting_key(self.space))
@@ -482,6 +505,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         let holder = Holder {
             redemption: submission.redemption.clone(),
             claim,
+            turn: known.map_or(0, |held| held.turn.saturating_add(1)),
             ip,
             consumed: false,
             consumed_at: None,
@@ -496,7 +520,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         crate::serving::begin_effect();
         tx.commit().await?;
         Ok(Reservation {
-            answer: holder.answer(),
+            answer: holder.answer(until),
             until,
         })
     }
@@ -527,12 +551,17 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             let link = holder.redemption.statement.link;
             let row: Option<LinkRecord> = read(&mut tx, row_key(link)).await?;
             let state: Option<TicketState> = read(&mut tx, state_key(link)).await?;
-            if row.is_none_or(|row| row.state(now) != State::Live)
-                || state.is_none_or(|state| !state.holds(*exchange, now))
-            {
+            let (Some(row), Some(state)) = (
+                row.filter(|row| row.state(now) == State::Live),
+                state.filter(|state| state.holds(*exchange, now)),
+            ) else {
                 kept.remove(exchange);
-            } else if tasks.len() < MAX_TASKS {
+                continue;
+            };
+            if tasks.len() < MAX_TASKS {
                 tasks.push(TicketTask {
+                    until: state.until(*exchange, &row),
+                    turn: holder.turn,
                     redemption: holder.redemption,
                     claim: holder.claim,
                 });
@@ -610,7 +639,9 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         }
         let mut holder = holder
             .filter(|_| state.holders.contains_key(&exchange))
-            .filter(|holder| holder.redemption.statement == grant.redemption)
+            .filter(|holder| {
+                (&holder.redemption.statement, holder.turn) == (&grant.redemption, grant.turn)
+            })
             .ok_or_else(Error::unused)?;
         if holder.consumed {
             return Ok(());
@@ -688,7 +719,9 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
     }
 
     /// Let go a redeemer the ticket is reserved for: that use is free again, for any device, or any
-    /// but that one if it was refused. A creator that suspects the URL leaked revokes the link instead (§13.8).
+    /// but that one if it was refused. A use that was consumed stays spent. Repeating it, or
+    /// asking when there is nothing to free, is answered alike. A creator that suspects the URL
+    /// leaked revokes the link instead (§13.8).
     pub async fn refuse_ticket(&self, refuse: &TicketRefuse, device: DeviceId) -> Result<()> {
         let mut tx = self.current().await?;
         let id = refuse.redemption.link;
@@ -696,33 +729,33 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         let row: LinkRecord = read(&mut tx, row_key(id))
             .await?
             .ok_or_else(Error::hidden)?;
-        let mut state: TicketState = read(&mut tx, state_key(id))
-            .await?
-            .ok_or_else(Error::hidden)?;
-        let refused = refuse.redemption.public_key.to_bytes();
         if row.declaration.device != device {
             return Err(Error::hidden());
         }
-        match state.holders.get(&exchange) {
-            Some(false) => {}
-            None if state.refused.contains(&refused) => return Ok(()),
-            // The reservation is over, and a no of the creator's counts all the same.
-            None if refuse.bar => {}
-            _ => return Err(Error::hidden()),
+        let mut state: TicketState = read(&mut tx, state_key(id)).await?.unwrap_or_default();
+        let holder: Option<Holder> = read(&mut tx, holder_key(exchange)).await?;
+        let mut freed = Vec::new();
+        if state.holders.get(&exchange) == Some(&false)
+            && (refuse.bar || holder.is_some_and(|holder| holder.turn == refuse.turn))
+        {
+            state.holders.remove(&exchange);
+            state.reserved.remove(&exchange);
+            freed.push(exchange);
         }
-        let mut freed = vec![exchange];
-        if refuse.bar {
+        let refused = refuse.redemption.public_key.to_bytes();
+        let bars = refuse.bar && !state.refused.contains(&refused);
+        if bars {
             if state.refused.len() >= MAX_REFUSED {
                 return Err(Error::new(Outcome::Overloaded, "refused redeemers"));
             }
             state.refused.insert(refused);
             freed.extend(state.free(|_, key| *key == refused));
         }
-        state.holders.remove(&exchange);
-        state.reserved.remove(&exchange);
-        write(&mut tx, state_key(id), &state).await?;
-        settle(&mut tx, self.space, &freed).await?;
-        tx.commit().await?;
+        if bars || !freed.is_empty() {
+            write(&mut tx, state_key(id), &state).await?;
+            settle(&mut tx, self.space, &freed).await?;
+            tx.commit().await?;
+        }
         Ok(())
     }
 }

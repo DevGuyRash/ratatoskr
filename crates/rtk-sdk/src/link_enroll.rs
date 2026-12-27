@@ -24,9 +24,7 @@ use rtk_links::machine::Declaration;
 use rtk_links::ticket::{
     EnrollmentApproval, EnrollmentAuthorization, Redemption, TicketCredential,
 };
-use rtk_links::tickets::{
-    PATIENCE, SETTLED_FOR, TicketAnswer, TicketReply, TicketSubmission, TicketTask,
-};
+use rtk_links::tickets::{SETTLED_FOR, TicketAnswer, TicketReply, TicketSubmission, TicketTask};
 use rtk_links::{LinkVerb, urls::OpenUrl, urls::PublicLinkUrl};
 use rtk_proto::{CeremonyConfirmation, Signed};
 use rtk_types::*;
@@ -135,6 +133,12 @@ struct Redeemed {
 struct Waiting {
     declaration: Declaration,
     redemption: Signed<Redemption>,
+    /// When the broker's reservation for it is over, unless its use was taken by then, and which
+    /// one of this redemption it is ([`rtk_links::wire::ConsumeTicket::turn`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    until: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "rtk_proto::compat::is_zero")]
+    turn: u64,
     claim: Claim,
     proposal: Option<ProposalId>,
     approval: Option<crate::ceremony::AdmissionApproval>,
@@ -256,6 +260,9 @@ pub(crate) fn check_spec(
 }
 
 impl Waiting {
+    fn until(&self) -> Timestamp {
+        link_join::ends(&self.declaration, self.until)
+    }
     /// The creator's confirmation of this redeemer, if there was one.
     fn ceremony(&self, ctx: &Ctx<'_>) -> Result<Option<rtk_links::admission::VerifiedCeremony>> {
         self.approval
@@ -497,7 +504,7 @@ impl Endpoint {
             answer => answer,
         };
         match answer? {
-            TicketAnswer::Reserved => Ok(None),
+            TicketAnswer::Reserved { .. } => Ok(None),
             // The link is used up for this device, and its identity is being made.
             TicketAnswer::Consumed { reply: None } => Ok(None),
             TicketAnswer::Consumed { reply: Some(reply) } => match rtk_codec::from_slice(&reply)? {
@@ -656,8 +663,9 @@ pub(crate) fn receive(
         let settled = held
             .decision
             .is_some_and(|decision| decision != Decision::Admit);
-        if held.redemption != task.redemption && held.use_asked.is_none() && !settled {
-            // The broker reserves the link for somebody else once the earlier one's day is over.
+        let same = (&held.redemption, held.turn) == (&task.redemption, task.turn);
+        if !same && held.use_asked.is_none() && !settled {
+            // The broker reserves the link anew once the earlier one's day is over.
             settle(ctx, held, Decision::Lapsed)?;
         }
         // Whoever comes next is taken up after the earlier one was let go.
@@ -691,6 +699,8 @@ pub(crate) fn receive(
     let mut held = Waiting {
         declaration: declaration.clone(),
         redemption: task.redemption,
+        until: Some(task.until),
+        turn: task.turn,
         claim,
         proposal: None,
         approval: None,
@@ -699,7 +709,7 @@ pub(crate) fn receive(
     };
     if declaration.approve_on_redeem {
         let decision = TypedDecision::Admission(redemption.context(&declaration));
-        let expires = declaration.expiry.min(ctx.now.saturating_add(PATIENCE));
+        let expires = held.until();
         let proposal = crate::ceremony::proposal(ctx.principal()?, &decision, ctx.now, expires)?;
         crate::ceremony::keep(ctx.tx, &proposal)?;
         held.proposal = Some(proposal.id);
@@ -739,7 +749,7 @@ pub(crate) fn confirm(
     Ok(seen)
 }
 
-/// Let go the redeemers whose ceremony lapsed without an answer, or whose link expired.
+/// Let go the redeemers whose reservation is over, or whose ceremony lapsed without an answer.
 pub(crate) fn lapse_unanswered(ctx: &mut Ctx<'_>) -> Result<()> {
     for (_, held) in ctx.tx.scan::<Waiting>(WAITING, &[])? {
         // An unanswered consume may have committed. Retry it even after a long absence.
@@ -750,7 +760,7 @@ pub(crate) fn lapse_unanswered(ctx: &mut Ctx<'_>) -> Result<()> {
             Some(proposal) if held.decision.is_none() => !link_join::answerable(ctx, proposal)?,
             _ => false,
         };
-        if unanswered || ctx.now >= held.declaration.expiry {
+        if unanswered || ctx.now >= held.until() {
             settle(ctx, held, Decision::Lapsed)?;
         }
     }
@@ -867,7 +877,7 @@ fn ask_use(
     reply: Option<Vec<u8>>,
 ) -> Result<()> {
     let consume = grant
-        .consumption_request(ctx.inner.device, ctx.inner.keys().signing())
+        .consumption_request(ctx.inner.device, held.turn, ctx.inner.keys().signing())
         .map_err(mapped)?
         .statement;
     held.use_asked = Some(UseAsked {
@@ -961,7 +971,7 @@ impl BrokerClient {
                     .filter(|held| {
                         held.decision == Some(Decision::Admit)
                             && wanted(&held.claim)
-                            && (held.use_asked.is_some() || ctx.now < held.declaration.expiry)
+                            && (held.use_asked.is_some() || ctx.now < held.until())
                     })
                     .map(|held| held.declaration.link)
                     .collect())
@@ -1057,10 +1067,10 @@ impl BrokerClient {
             })
             .await?;
         for (key, held) in refused {
-            let d = held.declaration;
+            let (d, redemption) = (held.declaration, held.redemption.statement);
             let bar = held.decision == Some(Decision::Refuse);
             match self
-                .refuse_ticket(d.space, d.level, held.redemption.statement, bar)
+                .refuse_ticket(d.space, d.level, redemption, held.turn, bar)
                 .await
             {
                 Err(error) if error.outcome() != Outcome::NotFound => {
