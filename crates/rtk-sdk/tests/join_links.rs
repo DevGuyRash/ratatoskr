@@ -320,10 +320,13 @@ async fn restart_join() {
             .await
             .unwrap();
 
-        world.client.stop().await.ok();
+        common::stopped(&world.client).await;
         world.alice.reopen(&world.pki).await;
         world.client = connect(&world, &world.alice);
         world.client.connected(WAIT).await.unwrap();
+        // A live startup gives the broker driver a round trip to resume the
+        // previous step's durable Add before another shutdown can cut it off.
+        world.client.refresh_authority().await.unwrap();
         let alice = &world.alice.endpoint;
         alice.drive_pending_joins(&world.client).await.unwrap();
         if !decided && !alice.link_redeemers(link).await.unwrap().is_empty() {
