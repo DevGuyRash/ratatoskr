@@ -134,6 +134,7 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
     } = open_role(
         &state,
         Some(cells(&installation)),
+        None,
         |build| {
             recorded(
                 installation.conformance(),

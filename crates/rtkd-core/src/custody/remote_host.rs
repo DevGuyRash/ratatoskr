@@ -16,11 +16,13 @@
 //! statement's digest in its principal's KT entry, and the daemon runs on another machine. A
 //! virtual machine that the agent's machine runs cannot be told from a separate one: whoever
 //! controls the host controls it, and its operator must not call it separate.
+mod key_source;
 use super::{Opened, REMOTE, domain, open_role, recorded};
 use crate::{
     Error, Result,
     second_device::{parse, print, read, text},
 };
+pub use key_source::KeySource;
 use rtk_custodian::protocol::CustodianIdentity;
 use rtk_net::tls::{SpkiPin, TlsIdentity, TrustRoots};
 use rtk_sdk::installation::ConformanceRecord;
@@ -48,6 +50,7 @@ const CONFORMANCE: &str = "conformance.rce";
 /// Where the custodian is served, as its operator set it up.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Host {
+    key_source: KeySource,
     url: String,
     addresses: Vec<IpAddr>,
     listen: SocketAddr,
@@ -166,6 +169,7 @@ pub async fn init(
     listen: Option<SocketAddr>,
     release_trust: Option<&Path>,
     conformance: Option<&Path>,
+    key_source: KeySource,
 ) -> Result<()> {
     let files = directory(state);
     if state.join("endpoint.db").try_exists()? {
@@ -175,6 +179,11 @@ pub async fn init(
     }
     if files.join(HOST).try_exists()? {
         return Err(Error::denied("this custodian is already set up"));
+    }
+    if state.join("custodian").try_exists()? {
+        return Err(Error::denied(
+            "give this custodian a new directory without another key store",
+        ));
     }
     let destination = rtk_net::Destination::parse(url).map_err(domain)?;
     if destination.protocol() != rtk_net::Protocol::Https
@@ -212,8 +221,9 @@ pub async fn init(
     }
     write(&files.join(AUTHORITY), authority_certificate.der())?;
 
-    let opened = open(state, CancellationToken::new()).await?;
+    let opened = open(state, &key_source, CancellationToken::new()).await?;
     let host = Host {
+        key_source,
         url: url.to_owned(),
         listen: listen.unwrap_or_else(|| {
             // Not every platform takes IPv4 connections on the IPv6 wildcard.
@@ -267,6 +277,9 @@ pub fn status(state: &Path) -> Result<()> {
     let record = record(&files, digest);
     print(&serde_json::json!({
         "url": host.url,
+        "key_source": host.key_source.name(),
+        "basis": "declared",
+        "key_protection": "The running custodian holds decrypted keys. No hardware attestation. SC-1 requires a separate machine accessible only through the use API.",
         "custodian_key": data_encoding::HEXLOWER.encode(&host.identity.custodian_key.to_bytes()),
         "statement_key": data_encoding::HEXLOWER.encode(&host.identity.statement_key.to_bytes()),
         "daemon_admitted": files.join(CLIENT).try_exists()?,
@@ -288,11 +301,12 @@ fn record(files: &Path, build: [u8; 32]) -> Result<ConformanceRecord> {
     Ok(record)
 }
 
-async fn open(state: &Path, restart: CancellationToken) -> Result<Opened> {
+async fn open(state: &Path, source: &KeySource, restart: CancellationToken) -> Result<Opened> {
     let files = directory(state);
     open_role(
         state,
         Some(rtk_custodian::CellBackend::Unavailable),
+        source.unlock(&files).await?,
         move |build| recorded(record(&files, build), CustodianClass::Sc1, REMOTE, build),
         restart,
     )
@@ -433,7 +447,19 @@ pub async fn serve(state: &Path, stop: impl Future<Output = ()>) -> Result<()> {
     });
     let server = identity(&active.0, &active.1)?;
     let cancellation = CancellationToken::new();
-    let Opened { custodian, .. } = open(state, cancellation.clone()).await?;
+    if !state.join("custodian/keys.rce").try_exists()? {
+        return Err(Error::denied(
+            "the remote custodian's key store is missing. Restore its original state",
+        ));
+    }
+    let Opened {
+        custodian, info, ..
+    } = open(state, &host.key_source, cancellation.clone()).await?;
+    if info.identity != host.identity {
+        return Err(Error::denied(
+            "the store does not belong to this remote custodian",
+        ));
+    }
     custodian.establish_conformance(false);
     let listener = tokio::net::TcpListener::bind(host.listen).await?;
     tracing::info!(target: "rtk_service", listen = %host.listen, "serving the custodian's use API");
