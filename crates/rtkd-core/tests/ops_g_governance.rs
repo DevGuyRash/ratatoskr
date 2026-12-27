@@ -2018,9 +2018,17 @@ async fn preflight_mention(
     mentioned: Option<rtk_types::PrincipalId>,
     cached_only: bool,
 ) -> PreflightResult {
+    preview_message(api, proposed_send(space, mentioned), cached_only).await
+}
+
+async fn preview_message(
+    api: &api::Api,
+    send: MessageSendRequest,
+    cached_only: bool,
+) -> PreflightResult {
     let reply = api
         .call::<ops::Preflight>(&PreflightRequest {
-            action: PreflightAction::Send(proposed_send(space, mentioned)),
+            action: PreflightAction::Send(send),
             cached_only,
         })
         .await;
@@ -2603,6 +2611,10 @@ async fn a_role_changes_the_wakes_the_sequencer_grants() {
     use rtk_types::WakeLevel;
     let f = Fixture::new().await;
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    api::completed(
+        a.call::<ops::ConsentPublish>(&SpaceRequest { space: f.space })
+            .await,
+    );
     let bob = f.members[1].endpoint();
     let alice = f.members[0].principal();
     let thread = bob.space_info(f.space).await.unwrap().main_thread;
@@ -2681,7 +2693,33 @@ async fn a_role_changes_the_wakes_the_sequencer_grants() {
     applied(2).await;
     let shown = api::completed(b.call::<ops::RoleGet>(&read).await);
     assert_eq!(shown.constraints, capped);
-    assert_eq!(wakes_alice().await.0, WakeLevel::Normal);
+    let preview = preview_message(
+        &b,
+        MessageSendRequest {
+            text: "alice?".into(),
+            wake: WakeLevel::Urgent,
+            wake_targets: vec![alice],
+            ..proposed_send(f.space, None)
+        },
+        false,
+    )
+    .await;
+    assert!(
+        preview
+            .unavailable
+            .iter()
+            .all(|u| u.condition != "operation authority"),
+        "{:?}",
+        preview.unavailable
+    );
+    let predicted = preview
+        .recipients
+        .iter()
+        .find(|r| r.principal == alice)
+        .unwrap()
+        .wake;
+    assert_eq!(predicted, Some(WakeLevel::Normal));
+    assert_eq!(Some(wakes_alice().await.0), predicted);
     reported(
         a.call::<ops::RoleEdit>(&on_call(2, vec![], &["wake:urgent"]))
             .await,
@@ -3224,21 +3262,8 @@ async fn role_wake_expiry_releases_only_the_temporary_limit_without_republicatio
         ..proposed_send(f.space, None)
     };
     let predict = async |id| {
-        let preview = b
-            .call::<ops::Preflight>(&PreflightRequest {
-                action: PreflightAction::Send(send(id, target)),
-                cached_only: false,
-            })
-            .await;
-        let report = match preview.reply {
-            Reply::Completed { result }
-            | Reply::Reported {
-                result: Some(result),
-                ..
-            } => result,
-            other => panic!("{other:?}"),
-        };
-        report
+        preview_message(&b, send(id, target), false)
+            .await
             .recipients
             .into_iter()
             .find(|r| r.principal == target)
