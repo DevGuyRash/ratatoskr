@@ -87,6 +87,8 @@ on_both! {
     a_new_session_over_another_route_replaces_the_old_one => another_route;
     reader_an_older_request_over_another_route_tells_the_home => reader_silent_end;
     reader_the_same_session_over_another_route_ends_nothing => reader_silent_end_control;
+    reader_a_renewed_credential_over_another_route_is_a_passing_refusal => reader_renewed;
+    reader_a_renewed_credential_over_the_same_route_is_served => reader_renewed_control;
     two_routes_end_before_a_late_lookup_returns => late_lookup;
     a_broker_in_the_middle_passes_nothing_on_for_an_ended_session => ended_in_the_middle;
     additions_leave_room_for_other_requests_at_a_partner => room_beside_additions;
@@ -2478,6 +2480,54 @@ async fn reader_silent_end(env: Env) {
 
 async fn reader_silent_end_control(env: Env) {
     reader_after_a_request_of(env, false).await;
+}
+
+async fn reader_renewed_credential(env: Env, another: bool) {
+    let (r, org, mut h, mut q) = two_neighbors(&env, true).await;
+    let mut bob = org.identity();
+    let mut alice = Client::connect(r.addr, &env.ca, &env.org.identity()).await;
+    let space = create_space(&mut alice).await;
+    let through = Seq(add_members(&mut alice, space, 0, &[&bob]).await);
+    let home = h.id;
+    for id in 1..=2u8 {
+        let mut path = route(home, id);
+        let peer = if id == 2 && another {
+            path.path.push(q.id);
+            path.hops_left -= 1;
+            &mut q
+        } else {
+            &mut h
+        };
+        if id == 2 {
+            let mut renewed = bob.credential.statement.clone();
+            renewed.issued_at = rtk_types::Timestamp::from_millis(1_000);
+            bob.credential = org.sign_credential(renewed);
+        }
+        let read = CursorRead {
+            after: through,
+            ..read(space)
+        };
+        let frame = Frame::wrap(7, &read).unwrap();
+        let session = SessionId::from_bytes(random16());
+        peer.send(&forwarded(id.into(), path, space, session, &bob, frame))
+            .await;
+        let frames = response(peer, id.into()).await;
+        if frames[0].open::<Refused>().is_ok() {
+            assert_eq!(refused(&frames[0]), Outcome::TargetUnavailable);
+            assert!(id == 2 && another);
+        }
+    }
+    alice.close().await;
+    drop((h, q));
+    r.stop().await;
+}
+
+async fn reader_renewed(env: Env) {
+    reader_renewed_credential(env, true).await;
+}
+
+async fn reader_renewed_control(env: Env) {
+    reader_renewed_credential(env, false).await;
 }
 
 /// One request has reached Q and a second is looking for another space when H disconnects.

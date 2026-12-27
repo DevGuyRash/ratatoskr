@@ -2958,7 +2958,9 @@ where
                 && session.expires > shared.now()
                 && session.closer.reason().is_none()
             {
-                return Err(BrokerError::refused(Outcome::NotAdmitted));
+                // The earlier route may still own the old credential until
+                // disconnect or expiry. Retrying then is safe.
+                return Err(BrokerError::refused(Outcome::TargetUnavailable));
             }
             if existing.home != home {
                 for old_peer in &existing.peers {
