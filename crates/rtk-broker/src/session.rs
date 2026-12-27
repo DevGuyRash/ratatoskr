@@ -3220,12 +3220,13 @@ where
             let (_guard, rights) = file_access(shared, &caller, delete.space).await?;
             shared
                 .blobs
-                .delete(
-                    &shared.journals.primary,
-                    &shared.leases,
+                .remove(
+                    &shared.journals,
                     &delete,
-                    caller.device,
-                    crate::policy::holds(&rights, crate::policy::rights::BURN),
+                    Some((
+                        caller.device,
+                        crate::policy::holds(&rights, crate::policy::rights::BURN),
+                    )),
                     shared.now(),
                 )
                 .await?;

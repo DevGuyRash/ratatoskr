@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, Weak};
 use crate::wire::{decode, encode, state_key};
 use rtk_proto::FrameBody;
 use rtk_retention::policy::AttachmentFloors;
-use rtk_store::{PrimaryStore, SequencedTxn, StateTable};
+use rtk_store::{ApplyTxn, PrimaryStore, SequencedTxn, StateTable};
 use rtk_types::{DeviceId, Outcome, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 
@@ -688,64 +688,103 @@ impl BlobStore {
                 if journals.mode() != crate::ServingMode::Serving {
                     return Ok(());
                 }
-                match self.ended(primary, id, &hash, now).await {
-                    Ok(true) => {
-                        if let Err(error) = tokio::fs::remove_dir_all(blob).await {
-                            failure = Some(io(error));
-                        }
-                    }
-                    Ok(false) => {}
-                    // An unreadable policy defers this deletion alone.
-                    Err(error) => failure = Some(error),
+                let request = BlobDelete {
+                    space: id,
+                    blob: hash,
+                };
+                if let Err(error) = self.remove(journals, &request, None, now).await {
+                    failure = Some(error);
                 }
             }
         }
         failure.map_or(Ok(()), Err)
     }
 
-    /// Delete a blob's chunks.
-    pub(crate) async fn delete(
+    /// The primary's space fence serializes both journal-first changes
+    /// and message acceptance across brokers. Check the shared authority
+    /// head under that fence, including when this process knows of no gap.
+    pub(crate) async fn remove<P, J>(
         &self,
-        primary: &impl PrimaryStore,
-        leases: &crate::lease::Leases,
+        journals: &crate::journal::Journals<P, J>,
         request: &BlobDelete,
-        device: DeviceId,
-        burn: bool,
+        caller: Option<(DeviceId, bool)>,
         now: Timestamp,
-    ) -> BrokerResult<()> {
+    ) -> BrokerResult<()>
+    where
+        P: PrimaryStore + rtk_store::JournalApplier + Clone + 'static,
+        J: rtk_store::JournalStore + Clone + 'static,
+    {
         let space = request.space;
         let blob = &request.blob;
-        let owner = self
-            .owner(space, blob)
-            .await?
-            .ok_or_else(BrokerError::not_found)?;
-        if owner != device && !burn {
-            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        if let Some((device, burn)) = caller {
+            let owner = self
+                .owner(space, blob)
+                .await?
+                .ok_or_else(BrokerError::not_found)?;
+            if owner != device && !burn {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
         }
-        let (end, floor) = self.lifetime(primary, space, blob, None).await?;
+        journals.require_serving()?;
+        let scope = rtk_proto::Scope::Space(space);
+        let mut tx = journals
+            .primary
+            .begin_apply(rtk_store::JournalKind::Authority, scope, None)
+            .await?;
+        tx.release_writer().await?;
+        let head = journals.authority.head(scope).await?;
+        let applied = tx.head();
+        if applied.position != head.position
+            || applied.hash != head.hash
+            || applied.generation > head.generation
+        {
+            return Err(BrokerError::refused(Outcome::JournalUnavailable));
+        }
+        tx.reacquire_writer().await?;
+        let changes: AttachmentFloors = tx
+            .get_sequenced(StateTable::Registers, floors_key())
+            .await?
+            .as_deref()
+            .map(decode)
+            .transpose()?
+            .unwrap_or_default();
+        let key = binding_key(blob);
+        let binding = tx.get_sequenced(StateTable::Registers, key).await?;
+        let dir = self.path(space, blob);
+        let (original, introduction) = deadline(&dir).await?;
+        let (end, floor) = match binding.as_deref() {
+            Some(bytes) => decode::<Binding>(bytes)?.lifetime(&changes, original),
+            None => upload_lifetime(&dir, &changes, original, introduction).await?,
+        };
+        if caller.is_none() && end > now {
+            return Ok(());
+        }
         if floor > now {
             return Err(BrokerError::refused(Outcome::BurnConflictsRetentionFloor));
         }
-        // Remove bytes first. A failed cleanup must never expose a file
-        // without the policy that protected it. Expired bindings remain
-        // tombstones so a later upload cannot resurrect a deleted file.
-        match tokio::fs::remove_dir_all(self.path(space, blob)).await {
-            Ok(()) => {
-                let key = binding_key(blob);
-                if end > now && primary.read_register(space, key).await?.is_some() {
-                    let lease = leases
-                        .held(rtk_proto::Scope::Space(space))
-                        .ok_or_else(|| BrokerError::refused(Outcome::Fenced))?;
-                    let mut tx = primary.sequenced(space, lease).await?;
-                    tx.delete(StateTable::Registers, key).await?;
-                    tx.commit().await?;
-                }
-                Ok(())
+        journals.require_serving()?;
+        tokio::fs::remove_dir_all(dir).await.map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                BrokerError::not_found()
+            } else {
+                io(error)
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                Err(BrokerError::not_found())
+        })?;
+        if binding.is_some() {
+            if end > now {
+                tx.delete_sequenced(StateTable::Registers, key).await?;
+            } else {
+                // An empty binding is permanently ended, even after loss
+                // of the on-disk timer or a new upload of the same bytes.
+                let ended = Binding {
+                    timed_until: None,
+                    uses: Vec::new(),
+                };
+                tx.put_sequenced(StateTable::Registers, key, encode(&ended)?)
+                    .await?;
             }
-            Err(error) => Err(io(error)),
         }
+        tx.commit().await?;
+        Ok(())
     }
 }

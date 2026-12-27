@@ -478,7 +478,7 @@ where
     }
 
     /// Refuse an authority event unless both journals are complete.
-    fn require_serving(&self) -> BrokerResult<()> {
+    pub(crate) fn require_serving(&self) -> BrokerResult<()> {
         if self.mode() != ServingMode::Serving {
             return Err(BrokerError::refused(self.restore_refusal()));
         }
