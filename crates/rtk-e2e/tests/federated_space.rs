@@ -992,8 +992,12 @@ async fn a_partnership_that_ends_is_no_loss_at_home() {
     talk(&alice, &bob, space).await;
     let home = own_space(&world, &bob).await;
 
+    // A cached comparison still names the partner's log after delisting.
+    let view = alice.member.endpoint.comparison(space).await.unwrap();
+    bob.member.endpoint.compare_peer(view).await.unwrap();
     bob.client.close().await;
     bob.member.endpoint.trust_partners(None).await.unwrap();
+    bob.member.endpoint.space_info(space).await.unwrap();
     bob.client = client(&world.env, &world.b_pki, &bob.member, world.bobs().addr);
     bob.client.connected(sdk::WAIT).await.unwrap();
     bob.client.refresh_authority().await.unwrap();

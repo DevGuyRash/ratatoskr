@@ -421,7 +421,14 @@ fn compared_state(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<VerificationState
 fn judged_state(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<VerificationState> {
     match ctx.tx.get::<Compared>(VIEW, space.as_bytes())? {
         Some(pair) => {
-            let state = compare(ctx, &pair, pair.at)?;
+            // Delisting a partner withdraws the log needed to judge a
+            // saved view. Keep the comparison, but don't block other spaces.
+            let state = match compare(ctx, &pair, pair.at) {
+                Err(SdkError::Outcome(Outcome::NotAdmitted)) => {
+                    VerificationState::Stale { last_verified: None }
+                }
+                other => other?,
+            };
             if matches!(state, VerificationState::Verified { .. }) {
                 let epoch = crate::endpoint::with_mls_read(ctx, |p, v| {
                     Ok(rtk_mls::Group::from_space(space).info(p, v)?.epoch)
