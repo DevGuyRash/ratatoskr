@@ -503,25 +503,6 @@ async fn a_backup_and_a_handover_carry_what_was_decided() {
     two.close().await;
 }
 
-/// What a development installation wrote in the open before statements were sealed still counts, and
-/// what is decided after it follows from it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_statement_journaled_in_the_open_still_counts() {
-    let two = Two::new(8_461).await;
-    let [bob, carol] = [67, 68].map(person);
-    let old = as_it_reads(&two.desk, based(&two.desk, &denies(bob)).await);
-    let event = AuthorityEvent::ControllerSetChange(old.clone());
-    two.broker.keep_event(event).unwrap();
-    assert!(two.agree().await.contains(&denies(bob)[0]));
-    let last = two.desk.endpoint.last_consent_statement().await.unwrap();
-    assert_eq!(last, Some(old.digest().unwrap()));
-    let next = decided(&two.desk, based(&two.desk, &denies(carol)).await);
-    submits(&two.desk, &two.d, next.clone()).await;
-    submits(&two.phone, &two.p, next).await;
-    assert!(two.agree().await.contains(&denies(carol)[0]));
-    two.close().await;
-}
-
 /// §12.9: a loosening needs its controllers. A statement that nobody signed, or that one key signed
 /// and whose time to object is not over, changes nothing on any device.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

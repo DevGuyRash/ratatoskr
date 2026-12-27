@@ -694,13 +694,6 @@ pub(crate) fn receive_relaxation(
     // Only its author can publish this, and a receiver checks its authority
     // at use, including any veto read since it arrived.
     let prefix = rtk_proto::tagged_digest("ratatoskr.derivative-relax", &target)?;
-    // Older stores have one row at the bare digest. Move it atomically
-    // with the first subsequent publication for this message.
-    if let Some(old) = ctx.tx.get::<Relaxation>(RELAXED, &prefix)? {
-        ctx.tx
-            .put(RELAXED, &relaxation_key(&prefix, old.publication.seq), &old)?;
-        ctx.tx.delete(RELAXED, &prefix)?;
-    }
     ctx.tx.put(
         RELAXED,
         &relaxation_key(&prefix, message.seq),
@@ -720,12 +713,6 @@ pub(crate) fn relaxed(
 ) -> Result<Option<DerivativePolicy>> {
     let prefix = rtk_proto::tagged_digest("ratatoskr.derivative-relax", &reference)?;
     let mut after = before.map(|seq| relaxation_key(&prefix, seq));
-    // Until the first write after upgrade the bare digest is the sole row.
-    if before.is_some()
-        && let Some(old) = ctx.tx.get::<Relaxation>(RELAXED, &prefix)?
-    {
-        return applicable(ctx, &old, reference, author, before);
-    }
     loop {
         let rows = ctx
             .tx
