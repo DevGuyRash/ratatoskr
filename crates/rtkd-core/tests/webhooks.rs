@@ -2398,21 +2398,43 @@ async fn hidden() {
     r.base.pass_time(&r.clock, DurationMs::from_secs(10)).await;
     r.becomes(id, refused, WebhookUndeliveredState::OutcomeUnknown)
         .await;
-    // Or the next attempt, still in the same request, never leaves, and then there is none.
+    r.close().await;
+}
+
+#[test]
+fn a_later_attempt_that_never_left_does_not_hide_one_that_may_have_arrived() {
+    world::on_large_stack(unsent_retry);
+}
+async fn unsent_retry() {
+    let _serial = SERIAL.lock().await;
+    let (r, id) = repeatable().await;
+    // The next attempt, still in the same request, never leaves, and then there is none.
     let unsent = r.unanswered(id, "the seventh secret plan").await;
     r.road.is(CLOSED);
     r.base.pass_time(&r.clock, DurationMs::from_secs(10)).await;
-    awaited("an attempt that did not leave", || async {
-        r.undelivered(id, unsent)
-            .await
-            .is_some_and(|row| row.reason == Some(Outcome::TargetUnavailable))
-    })
-    .await;
+    // Either the sink is not reached, or it failed so often by now that the daemon spares it for a
+    // while and does not try.
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    loop {
+        let row = r.undelivered(id, unsent).await;
+        let reason = row.as_ref().and_then(|row| row.reason.as_ref());
+        if matches!(
+            reason,
+            Some(Outcome::TargetUnavailable | Outcome::Overloaded)
+        ) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no attempt that did not leave, but {row:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     r.withdraw().await;
     let row = r
         .becomes(id, unsent, WebhookUndeliveredState::OutcomeUnknown)
         .await;
-    // A reconciler's word settles both, as it does any other.
+    // A reconciler's word settles the earlier attempt.
     r.reconciles(&row, rtk_proto::Resolution::ConfirmedDone)
         .await;
     awaited("it to be settled", || async {
