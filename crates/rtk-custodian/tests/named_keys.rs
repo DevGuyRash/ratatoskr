@@ -746,6 +746,82 @@ async fn an_import_is_sealed_to_another_custodian_only_by_name() {
     assert_eq!(payload.envelopes.len(), 1);
     assert_eq!(payload.envelopes[0].custodian_key, successor);
     assert_eq!(payload.envelopes[0].device, desktop.id);
+    // Now the desk rotates again while the sealed copy is in flight. No new
+    // confirmation, generation, grant, or transfer can be issued by this call.
+    let id = payload.envelopes[0].delivery_id().unwrap();
+    custodian
+        .finish_import(policy.handle, policy.generation)
+        .await
+        .unwrap();
+    let next = X25519Secret::generate(&mut OsRng).public_key();
+    desktop.custodian = Some(next);
+    org.publish(me, &[&laptop, &desktop, &phone], &controller, now);
+    let proof = org.names(me, &desktop, &[], now);
+    assert_eq!(
+        custodian
+            .redeliver(id, next, Some(&proof))
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::PolicyInputStale
+    );
+    let mut entry = proof.lookup.entry;
+    entry
+        .attributes
+        .push(rtk_kt::KtAttribute::CustodianConformance {
+            custodian_key: next,
+            statement_key: desktop.key.verifying_key(),
+            earlier: vec![target, successor],
+            digest: [8; 32],
+        });
+    org.log
+        .append(LookupIdentifier::Principal(me), entry, now)
+        .unwrap();
+    let proof = org.names(me, &desktop, &[], now);
+    for _ in 0..2 {
+        let copy = custodian.redeliver(id, next, Some(&proof)).await.unwrap();
+        assert_eq!(copy.device, desktop.id);
+        assert_eq!(copy.custodian_key, next);
+    }
+    let receipt = rtk_proto::SecretReceipt {
+        delivery: id,
+        principal: me,
+        device: desktop.id,
+    };
+    assert!(
+        custodian
+            .delivered(
+                &Signed::sign(receipt.clone(), &phone.key).unwrap(),
+                Some(&proof)
+            )
+            .await
+            .is_err()
+    );
+    custodian.redeliver(id, next, Some(&proof)).await.unwrap();
+    custodian
+        .delivered(&Signed::sign(receipt, &desktop.key).unwrap(), Some(&proof))
+        .await
+        .unwrap();
+    assert_eq!(
+        custodian
+            .redeliver(id, next, Some(&proof))
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::NotFound
+    );
+    custodian
+        .retire(policy.handle, policy.generation)
+        .await
+        .unwrap();
+    assert_eq!(
+        custodian
+            .redeliver(id, next, Some(&proof))
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::NotFound
+    );
 }
 
 /// The policy the person confirms says the value is theirs, and the request beside it names another

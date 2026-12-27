@@ -870,7 +870,15 @@ impl Custodian {
                     }
                     let mut confirmed = pending.clone();
                     confirmed.activation = Some(activation);
-                    confirmed.staged = None;
+                    if let Some(staged) = confirmed.staged.take() {
+                        self.keep_delivery(
+                            txn,
+                            &confirmed.bundle.policy,
+                            confirmed.principal,
+                            &staged,
+                            &payload.envelopes,
+                        )?;
+                    }
                     confirmed.sealed = Some(payload.clone());
                     txn.put_pending(handle, confirmed);
                     Ok(())
@@ -1348,6 +1356,8 @@ impl Custodian {
                         request.origin,
                         importer,
                     )
+                    .await?;
+                self.stage_delivery(&value, request.space, &bundle.policy, &payload.envelopes)
                     .await?;
                 Ok(IngestAnswer::Sealed {
                     payload,

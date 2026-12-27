@@ -166,6 +166,17 @@ impl Custodian {
             {
                 txn.remove_deferred(handle);
             }
+            for copy in txn
+                .issuance_mut()
+                .relays
+                .values_mut()
+                .filter(|r| r.handle.id() == handle && r.generation <= generation)
+            {
+                copy.payload = None;
+            }
+            txn.issuance_mut()
+                .deliveries
+                .retain(|_, row| row.policy.handle != handle || row.policy.generation > generation);
             if txn
                 .pending(&handle)
                 .is_some_and(|pending| pending.bundle.policy.generation <= generation)
@@ -198,7 +209,18 @@ impl Custodian {
             }
             // Staging is independent of custody: a replacement can be waiting alongside a
             // held generation, even on a retry of an end already recorded for that generation.
-            let staged = txn.pending(&handle).is_some();
+            for copy in txn
+                .issuance_mut()
+                .relays
+                .values_mut()
+                .filter(|r| r.handle.id() == handle)
+            {
+                copy.payload = None;
+            }
+            let deliveries = &mut txn.issuance_mut().deliveries;
+            let before = deliveries.len();
+            deliveries.retain(|_, row| row.policy.handle != handle);
+            let staged = before != deliveries.len() || txn.pending(&handle).is_some();
             if staged {
                 txn.remove_pending(handle);
             }

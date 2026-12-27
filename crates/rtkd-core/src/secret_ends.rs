@@ -722,7 +722,7 @@ async fn drop_received(
     if let Some(ledger) = &received.disclosure.pending_ledger {
         crate::ops::secret::queue_ledger(
             context.endpoint()?.endpoint(),
-            received.gift.space,
+            received.facts.space,
             ledger,
         )
         .await?;
@@ -881,7 +881,10 @@ pub(crate) async fn note(
         Err(error) => return Err(error),
     };
     let why = match sdk.secret_standing(gift).await.map_err(domain)? {
-        SecretStanding::Ended(SecretEnd::Revoked { .. }) => "its creator revoked it",
+        SecretStanding::Ended(SecretEnd::Revoked { burned: true }) => {
+            "its creator revoked it and its message was deleted"
+        }
+        SecretStanding::Ended(SecretEnd::Revoked { burned: false }) => "its creator revoked it",
         SecretStanding::Ended(SecretEnd::Replaced) => "its creator replaced this value",
         SecretStanding::Ended(SecretEnd::Burned) => "its message was burned",
         SecretStanding::Ended(SecretEnd::Expired) => "it expired",

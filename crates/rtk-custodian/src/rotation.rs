@@ -265,6 +265,14 @@ impl Custodian {
                         }
                     }
                 }
+                for row in issuance.deliveries.values_mut() {
+                    row.staged = reseal(
+                        keys,
+                        &row.staged,
+                        &crate::ingest::staging(&row.policy),
+                        next,
+                    )?;
+                }
                 let carry = |payload: &mut rtk_proto::SecretPayload| -> Result<()> {
                     let policy = PolicyBundle::decode(&payload.policy)?.policy;
                     for envelope in &mut payload.envelopes {
@@ -322,7 +330,7 @@ impl Custodian {
             for (handle, import) in pending {
                 txn.put_pending(handle, import);
             }
-            if !issuance.pending.is_empty() {
+            if !issuance.pending.is_empty() || !issuance.deliveries.is_empty() {
                 *txn.issuance_mut() = issuance;
             }
             txn.meta_mut().custodian = next;

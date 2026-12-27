@@ -311,8 +311,30 @@ impl Custodian {
         let handle = call.request.handle;
         let leak = SliceId(self.random());
         let keys = &self.inner.keys;
-        let (record, decided, ledger) = self
-            .transact(|txn, _| {
+        let id = (call.caller, call.request.request_id);
+        let binding = rtk_proto::tagged_digest("ratatoskr.secret.relay-retry", &call.request)?;
+        let result = self
+            .transact(|txn, durable| {
+                if let Some(saved) = durable.state.issuance.relays.get(&id) {
+                    if saved.binding != binding || saved.intent != call.intent {
+                        return Err(Error::policy("relay request changed"));
+                    }
+                    let payload = saved
+                        .payload
+                        .clone()
+                        .filter(|p| p.handle.expiry() > now)
+                        .ok_or_else(unknown)?;
+                    let entry = durable
+                        .state
+                        .ledger
+                        .get(&saved.seq)
+                        .cloned()
+                        .ok_or_else(unknown)?;
+                    let LedgerEvent::Relay { transferred, .. } = &entry.statement.event else {
+                        return Err(unknown());
+                    };
+                    return Ok((payload, *transferred, entry));
+                }
                 let record = txn.handle(&handle).cloned().ok_or_else(unknown)?;
                 let decided = self.decide_relay(
                     &record,
@@ -322,6 +344,88 @@ impl Custodian {
                     leak,
                     now,
                 )?;
+                let child = decided.child;
+                let parent = &record.bundle;
+                let certificate = Signed::sign(
+                    RelayCertificate {
+                        after: call.after,
+                        source: keys.named_in(&parent.policy),
+                        parent_digest: parent.policy.digest()?,
+                        child: child.clone(),
+                        target: call.request.to.clone(),
+                        at: now,
+                    },
+                    keys.device(),
+                )?;
+                let sealed = record
+                    .envelope
+                    .clone()
+                    .ok_or_else(|| Error::denied("secret burned here"))?;
+                let value = envelope::open(keys, &sealed, &parent.policy)?;
+                let mut relays = parent.relays.clone();
+                relays.push(certificate);
+                // The creator's own statements go on unchanged: its signature of the root policy, whose
+                // issuer that is, its activation, and the pass-through grants it made to each recipient.
+                let bundle = PolicyBundle {
+                    pair: None,
+                    policy: child.clone(),
+                    root: Some(parent.root.clone().unwrap_or_else(|| parent.policy.clone())),
+                    relays,
+                    token: parent.token.clone(),
+                    grant: Some(Signed::sign(
+                        LeakGrant {
+                            child: child.digest()?,
+                            bits: decided.bits,
+                        },
+                        keys.device(),
+                    )?),
+                    activation: parent.activation.clone(),
+                    grants: parent.grants.clone(),
+                };
+                let envelope =
+                    envelope::seal(&value, &child, &call.request.recipient, record.space)?;
+                let staged = envelope::seal(
+                    &value,
+                    &crate::ingest::staging(&child),
+                    &rtk_proto::CustodianRecipient {
+                        principal: child.creator,
+                        device: rtk_types::DeviceId::from_bytes([0; 16]),
+                        custodian_key: keys.custodian_key(),
+                    },
+                    record.space,
+                )?;
+                self.keep_delivery(
+                    txn,
+                    &child,
+                    call.caller,
+                    &staged,
+                    std::slice::from_ref(&envelope),
+                )?;
+                let payload = SecretPayload {
+                    handle: rtk_types::SecretHandle::new(
+                        child.handle,
+                        record.display_name.clone(),
+                        child.evidence.kind,
+                        child
+                            .uses
+                            .iter()
+                            .map(|u| rtk_types::HandleUse {
+                                name: u.name.clone(),
+                                class: u.class,
+                                enforcement: call.recipient_enforcement,
+                            })
+                            .collect(),
+                        (child.budget.mode != BudgetMode::None).then_some(decided.transferred),
+                        child.expires,
+                        vec![
+                            rtk_secrets::labels::count_claim(child.budget.mode).to_owned(),
+                            crate::ingest::creation_label(record.origin, record.importer),
+                        ],
+                    ),
+                    envelopes: vec![envelope],
+                    policy: bundle.encode()?,
+                    authority: record.authority.clone(),
+                };
                 let stamp = match &record.spend {
                     Some(log) => log.winner(&narrowing.digest()?).map(|won| won.stamp()),
                     None => None,
@@ -360,74 +464,22 @@ impl Custodian {
                     },
                 )?;
                 txn.put_unposted(entry.statement.seq, call.caller);
-                Ok((record, decided, entry))
+                txn.issuance_mut().relays.insert(
+                    id,
+                    crate::protocol::RelayCopy {
+                        request: id.1,
+                        intent: call.intent,
+                        binding,
+                        seq: entry.statement.seq,
+                        handle: payload.handle.clone(),
+                        generation: child.generation,
+                        payload: Some(payload.clone()),
+                    },
+                );
+                Ok((payload, decided.transferred, entry))
             })
             .await?;
         rtk_env::failpoint!("custodian.relay.after_transfer")?;
-        let child = decided.child;
-        let parent = &record.bundle;
-        let certificate = Signed::sign(
-            RelayCertificate {
-                after: call.after,
-                source: keys.named_in(&parent.policy),
-                parent_digest: parent.policy.digest()?,
-                child: child.clone(),
-                target: call.request.to.clone(),
-                at: now,
-            },
-            keys.device(),
-        )?;
-        let sealed = record
-            .envelope
-            .clone()
-            .ok_or_else(|| Error::denied("secret burned here"))?;
-        let value = self.open_envelope(sealed, parent.policy.clone()).await?;
-        let mut relays = parent.relays.clone();
-        relays.push(certificate);
-        // The creator's own statements go on unchanged: its signature of the root policy, whose
-        // issuer that is, its activation, and the pass-through grants it made to each recipient.
-        let bundle = PolicyBundle {
-            pair: None,
-            policy: child.clone(),
-            root: Some(parent.root.clone().unwrap_or_else(|| parent.policy.clone())),
-            relays,
-            token: parent.token.clone(),
-            grant: Some(Signed::sign(
-                LeakGrant {
-                    child: child.digest()?,
-                    bits: decided.bits,
-                },
-                keys.device(),
-            )?),
-            activation: parent.activation.clone(),
-            grants: parent.grants.clone(),
-        };
-        let envelope = envelope::seal(&value, &child, &call.request.recipient, record.space)?;
-        let payload = SecretPayload {
-            handle: rtk_types::SecretHandle::new(
-                child.handle,
-                record.display_name.clone(),
-                child.evidence.kind,
-                child
-                    .uses
-                    .iter()
-                    .map(|u| rtk_types::HandleUse {
-                        name: u.name.clone(),
-                        class: u.class,
-                        enforcement: call.recipient_enforcement,
-                    })
-                    .collect(),
-                (child.budget.mode != BudgetMode::None).then_some(decided.transferred),
-                child.expires,
-                vec![
-                    rtk_secrets::labels::count_claim(child.budget.mode).to_owned(),
-                    crate::ingest::creation_label(record.origin, record.importer),
-                ],
-            ),
-            envelopes: vec![envelope],
-            policy: bundle.encode()?,
-            authority: record.authority.clone(),
-        };
-        Ok((payload, decided.transferred, ledger))
+        Ok(result)
     }
 }

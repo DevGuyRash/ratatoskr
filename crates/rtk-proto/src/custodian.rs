@@ -18,6 +18,20 @@ use crate::body::SecretPayload;
 use crate::effect::ExtKey;
 use crate::sign::{Statement, classes, tagged_digest};
 
+/// The device took custody of this exact seal (§4.5). Only this
+/// statement lets an installed giver discard the pending delivery.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretReceipt {
+    pub delivery: [u8; 32],
+    pub device: DeviceId,
+    pub principal: PrincipalId,
+}
+impl Statement for SecretReceipt {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.secret.receipt", rtk_crypto::KeyClass::Device)
+    }
+}
+
 /// The recipient device consents to this generation and these uses in this
 /// space (§7.11, §12.9). Only an affirmative answer makes this statement.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

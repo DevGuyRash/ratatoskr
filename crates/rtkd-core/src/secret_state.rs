@@ -675,7 +675,7 @@ impl Usable {
         if let Some(received) = load_received(state, handle)?.filter(|held| held.accepted) {
             let payload = received.payload.ok_or_else(over)?;
             return Ok(Self {
-                space: received.gift.space,
+                space: received.facts.space,
                 gift: received.gift,
                 disclosure: received.disclosure,
                 sources: if received.sources.is_empty() {

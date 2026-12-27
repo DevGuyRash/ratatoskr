@@ -863,6 +863,54 @@ fn page(space: SpaceId) -> PageRequest {
 }
 
 #[test]
+fn concurrent_registrations_can_both_use_the_same_carrier() {
+    world::on_large_stack(register_both);
+}
+
+async fn register_both() {
+    let _serial = SERIAL.lock().await;
+    let r = Running::start("", None).await;
+    r.stop_worker().await;
+    let (carrier, _) = r
+        .alice
+        .context
+        .endpoint()
+        .unwrap()
+        .ensure_solo()
+        .await
+        .unwrap();
+    let owner = &r.base.alice.endpoint;
+    let other = owner.clone();
+    let client = &r.base.a;
+    let keyed = "rtk.webhooks.egress.keyed";
+    let tolerant = "rtk.webhooks.egress.tolerant";
+    let rights = |op: &str| vec![rtk_policy::Right::new(op).unwrap()];
+    // Poll both registrations on the same task before either gets a turn
+    // to process the broker's reply and save the new owner role.
+    let (first, second) = tokio::join!(
+        owner.authorize_outbound_ops(client, carrier, rights(keyed)),
+        other.authorize_outbound_ops(client, carrier, rights(tolerant)),
+    );
+    first.unwrap();
+    second.unwrap();
+    for (id, op) in [(1, keyed), (2, tolerant)] {
+        owner
+            .submit_outbound(
+                client,
+                carrier,
+                r.base.alice.principal,
+                op.into(),
+                vec![],
+                rtk_types::RequestId::from_bytes([id; 16]),
+                owner.now(),
+            )
+            .await
+            .unwrap();
+    }
+    r.close().await;
+}
+
+#[test]
 fn a_ping_tells_a_proven_sink_that_something_happened_and_nothing_more() {
     world::on_large_stack(ping);
 }
