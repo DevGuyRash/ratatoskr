@@ -381,6 +381,7 @@ impl Endpoint {
     ) -> Result<CapabilityRef> {
         self.mint_grant(space, principal, holder, rights, expiry, thread, None)
             .await
+            .map(|(capability, _)| capability)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -393,7 +394,7 @@ impl Endpoint {
         expiry: Timestamp,
         thread: Option<rtk_types::ThreadId>,
         fence: Option<(rtk_types::Seq, Generation, u64)>,
-    ) -> Result<CapabilityRef> {
+    ) -> Result<(CapabilityRef, crate::OutboxId)> {
         self.run_changed(move |ctx| {
             let record = space::load(ctx.tx, space)?;
             let issuer = ctx.principal()?;
@@ -480,7 +481,7 @@ impl Endpoint {
                 ),
             )?;
             crate::outbox::note_change(ctx, space, id)?;
-            Ok(capability)
+            Ok((capability, id))
         })
         .await
     }
@@ -489,6 +490,17 @@ impl Endpoint {
     /// Every later authority check consults this endpoint-local set before accepting the token,
     /// and every member drops the sequenced grant it carried when the revocation reaches it.
     pub async fn revoke_grant(&self, space: SpaceId, capability: CapabilityRef) -> Result<()> {
+        self.queue_grant_revocation(space, capability)
+            .await
+            .map(|_| ())
+    }
+
+    /// Return the sequenced control's handle so the daemon can align header rights (§11.3).
+    pub async fn queue_grant_revocation(
+        &self,
+        space: SpaceId,
+        capability: CapabilityRef,
+    ) -> Result<crate::OutboxId> {
         self.run_changed(move |ctx| {
             let token = rtk_policy::CapabilityToken::from_bytes(capability.0.clone())
                 .map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
@@ -521,7 +533,7 @@ impl Endpoint {
                 ),
             )?;
             crate::outbox::note_change(ctx, space, id)?;
-            Ok(())
+            Ok(id)
         })
         .await
     }
@@ -1275,6 +1287,12 @@ fn check_grant_issuance(
     crate::authority::check_floor(ctx, record, roster, &conferred, postures)
 }
 
+fn grants_wake(rights: &BTreeSet<Right>) -> bool {
+    ["wake:normal", "wake:urgent", "wake:interrupt", "interrupt"]
+        .iter()
+        .any(|name| covers(rights, name))
+}
+
 /// A ceiling attached to a wake right must survive loosening (§12.2). Keep it
 /// on the signed grant without turning it into a restriction on unrelated sends.
 fn grant_bounds(
@@ -1283,10 +1301,7 @@ fn grant_bounds(
     rights: &BTreeSet<Right>,
     now: Timestamp,
 ) -> Option<rtk_wake::WakeBounds> {
-    if !["wake:normal", "wake:urgent", "wake:interrupt", "interrupt"]
-        .iter()
-        .any(|name| covers(rights, name))
-    {
+    if !grants_wake(rights) {
         return None;
     }
     let limits = crate::authority::role_limits(&record.policy, issuer, now);
@@ -2276,7 +2291,9 @@ impl crate::BrokerClient {
         if ack.seq != Some(applied) {
             return Err(Outcome::Fenced.into());
         }
-        self.endpoint
+        let align = thread.is_none() && grants_wake(&rights);
+        let (capability, queued) = self
+            .endpoint
             .mint_grant(
                 space,
                 principal,
@@ -2286,6 +2303,13 @@ impl crate::BrokerClient {
                 thread,
                 Some((applied, policy, membership)),
             )
-            .await
+            .await?;
+        if align {
+            self.wait_accepted(queued, std::time::Duration::from_secs(20))
+                .await?;
+            // Maintenance retries if this member cannot publish or the broker disconnects.
+            let _ = self.endpoint.align_broker_rights(self, space).await;
+        }
+        Ok(capability)
     }
 }

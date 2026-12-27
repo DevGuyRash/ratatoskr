@@ -3427,7 +3427,8 @@ async fn a_wake_grant_keeps_its_issued_ceiling_and_obeys_a_later_tightening() {
         until(async || {
             api::completed(b.call::<ops::GrantList>(&page(f.space)).await)
                 .items
-                .contains(&grant)
+                .iter()
+                .any(|item| item.capability_ref == grant.capability_ref)
         })
         .await;
     };
@@ -3449,7 +3450,7 @@ async fn a_wake_grant_keeps_its_issued_ceiling_and_obeys_a_later_tightening() {
             })
             .await,
         );
-        assert_eq!(sent.granted, expected);
+        assert_eq!(sent.granted, expected, "send {id}");
         until(async || {
             receiver
                 .endpoint()

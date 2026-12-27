@@ -592,12 +592,12 @@ pub(super) async fn dispatch(
                 .capability_ref
                 .decode()
                 .map_err(|_| Error::malformed("capability reference"))?;
-            endpoint
+            let queued = endpoint
                 .endpoint()
-                .revoke_grant(input.space, capability)
+                .queue_grant_revocation(input.space, capability)
                 .await
                 .map_err(domain)?;
-            crate::api::reported(operation, Outcome::DurablyQueued, None, None)
+            change_answer(operation, &endpoint, input.space, queued).await
         }
         (OperationId::ConsentNarrow, Request::ConsentNarrow(input)) => {
             let manifest = narrow_manifest(&endpoint, &input).await?;
