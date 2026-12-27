@@ -574,7 +574,8 @@ pub fn listed_changes(
     entries: &[JournaledIdentity],
     now: Timestamp,
 ) -> Result<Vec<(u64, DeviceSetChange)>> {
-    check_devices(listed.iter().map(|c| c.admitted_by))?;
+    check_devices(listed.iter().map(|c| c.admitted_by))
+        .map_err(|_| IdentityError::DeviceSetConflict)?;
     let mut set = DeviceSet::empty(principal, code, None);
     for cert in listed {
         set.listed(cert.clone())?;

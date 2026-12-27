@@ -514,7 +514,8 @@ impl<S: LogStore> TransparencyLog<S> {
                 return Err(KtError::SignatureInvalid);
             }
             Self::cache_map_path(&mut log.map_nodes, key, path);
-            log.remember(key, record);
+            Self::remember(&mut log.devices, &record);
+            log.latest.insert(key, record);
             let leaf = to_vec(&checkpoint)?;
             log.tree.push(leaf.clone());
             log.checkpoint = Some(leaf);
@@ -523,16 +524,15 @@ impl<S: LogStore> TransparencyLog<S> {
         Ok(log)
     }
 
-    fn remember(&mut self, key: [u8; 32], record: LogLeaf) {
+    fn remember(devices: &mut BTreeMap<PrincipalId, Listings>, record: &LogLeaf) {
         if let LookupIdentifier::Principal(principal) = &record.identifier {
-            let listed = self.devices.entry(*principal).or_default();
+            let listed = devices.entry(*principal).or_default();
             for cert in &record.entry.devices {
                 if listed.seen.insert((cert.device, cert.device_key)) {
                     listed.devices.push(cert.clone());
                 }
             }
         }
-        self.latest.insert(key, record);
     }
 
     /// Historical evidence for a principal, including devices and keys no longer current.
@@ -687,7 +687,8 @@ impl<S: LogStore> TransparencyLog<S> {
         let leaf = to_vec(&record.checkpoint)?;
         self.storage.append_leaf(&self.origin, position, &bytes)?;
         Self::cache_map_path(&mut self.map_nodes, key, path);
-        self.remember(key, record);
+        Self::remember(&mut self.devices, &record);
+        self.latest.insert(key, record);
         self.tree.push(leaf.clone());
         self.checkpoint = Some(leaf.clone());
         let index = position - 1;
