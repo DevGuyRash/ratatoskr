@@ -474,7 +474,10 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
     })
     .await;
     // More uses for somebody who has some: either they arrive or they stay, but none is lost.
-    assert_eq!(b.relay(passed, who(&d), 2, 14).await,Err(Outcome::PolicyDenied));
+    assert_eq!(
+        b.relay(passed, who(&d), 2, 14).await,
+        Err(Outcome::PolicyDenied)
+    );
     eventually("all eight uses are still with one of the two", || async {
         let (left, passed_on) = (b.remaining(passed).await, d.remaining(passed).await);
         left.zip(passed_on).is_some_and(|(left, on)| left + on == 8)

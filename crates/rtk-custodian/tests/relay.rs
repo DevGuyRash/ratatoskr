@@ -698,6 +698,32 @@ async fn a_sequenced_relay_transfers_only_what_the_register_granted() {
     );
 }
 
+/// SEC-7.11-RELAY, §3.9: two clocks never agree exactly. A transfer that a relayer dated one second
+/// ahead of the recipient's clock still arrives, since its uses are already gone from the relayer.
+#[tokio::test]
+async fn a_relayed_share_reaches_a_recipient_whose_clock_is_a_second_behind() {
+    let creator = Creator::new(1);
+    let (b, c) = (Party::new(3).await, Party::new(4).await);
+    let policy = policy_for(&creator, &[(&b, 10)], &[&c], 1);
+    let payload = seal(&creator, &policy, &[&b]).await;
+    b.custodian
+        .accept(payload, b.facts(&creator, &[]))
+        .await
+        .unwrap();
+    b.env.clock.advance(DurationMs::from_secs(1));
+    let (to_c, moved, _) = b
+        .custodian
+        .relay(b.relay(&policy, &child_of(&policy, &c, 4), &c))
+        .await
+        .unwrap();
+    assert_eq!((moved, remaining(&b, &policy).await), (4, Some(6)));
+    c.custodian
+        .accept(to_c, c.facts(&creator, &[&b]))
+        .await
+        .unwrap();
+    assert_eq!(remaining(&c, &policy).await, Some(4));
+}
+
 /// SEC-7.11-RELAY: a custodian that dies after the transfer and before the child leaves it has
 /// already given the uses up: they are gone after a restart, never spendable twice.
 #[tokio::test]

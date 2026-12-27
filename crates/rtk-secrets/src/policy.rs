@@ -658,7 +658,7 @@ impl PolicyCredential {
                 .map_err(|_| Error::from(Outcome::SignatureInvalid))?;
             if cert.parent_digest != parent.digest()?
                 || !parent.recipients.iter().any(|r| r.custodian == cert.source)
-                || cert.at > now
+                || cert.at.is_ahead_of(now)
                 || cert.child.depth
                     != parent
                         .depth
