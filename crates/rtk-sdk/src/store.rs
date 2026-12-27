@@ -25,8 +25,8 @@ use zeroize::Zeroizing;
 use crate::error::{Result, SdkError};
 
 // Includes files beside the database. Revision 3 uses bare IDs in filenames.
-// Individual RCE payloads have their own, unchanged codec version.
-const ENDPOINT_LAYOUT: u32 = 0x5254_4b03;
+// Revision 4 requires the signed retention-floor control in stored messages.
+const ENDPOINT_LAYOUT: u32 = 0x5254_4b04;
 pub(crate) const RECORD_VERSION_KEY: &[u8] = b"sdk-record-version";
 pub(crate) const LABEL_INPUT_CACHE: &str = "label-input-cache";
 
@@ -380,6 +380,7 @@ impl Db {
             match apply(&Tx {
                 tx,
                 lookup: &lookup,
+                looking: preview,
             }) {
                 Ok(value) => Ok(value),
                 Err(error) => {
@@ -405,6 +406,8 @@ impl Db {
 pub(crate) struct Tx<'a> {
     tx: &'a Transaction<'a>,
     lookup: &'a RecordLookup<'a>,
+    /// This one only looks (§21.5): nothing may be saved in it, a cache included.
+    pub(crate) looking: bool,
 }
 
 type RecordLookup<'a> = dyn Fn(&str, &[u8]) -> rusqlite::Result<Option<Vec<u8>>> + 'a;

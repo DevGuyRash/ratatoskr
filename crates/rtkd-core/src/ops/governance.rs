@@ -1220,7 +1220,7 @@ fn join_request_view(request: rtk_sdk::JoinRequestInfo) -> rtk_api::dto::JoinReq
     }
 }
 
-fn exchange_view(progress: rtk_sdk::JoinProgress) -> rtk_api::dto::RequestView {
+pub(super) fn exchange_view(progress: rtk_sdk::JoinProgress) -> rtk_api::dto::RequestView {
     use rtk_sdk::JoinStatus;
     rtk_api::dto::RequestView {
         space: progress.space,
@@ -1238,6 +1238,7 @@ fn exchange_view(progress: rtk_sdk::JoinProgress) -> rtk_api::dto::RequestView {
         },
         result: None,
         accepted: progress.status == JoinStatus::Admitted,
+        wake: None,
         waiting: progress.waiting,
     }
 }

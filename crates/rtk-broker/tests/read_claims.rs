@@ -9,6 +9,7 @@ use rtk_proto::{Frame, Issuer, Receipt, ReceiptKind, ReceiptSubject, SendAccepte
 use rtk_types::{BurnClass, BurnTrigger, MessageRef, Outcome, PrincipalId};
 
 on_both! {
+    one_bounded_journal_entry_per_attempt => individual;
     devices_of_one_principal_share_the_views => shared;
     a_claim_another_view_overtook_is_asked_again => overtaken;
     a_claim_is_refused_to_everyone_but_a_recipient => refusals;
@@ -275,5 +276,67 @@ async fn refusals(env: Env) {
     for client in [owner, reader, outsider] {
         client.close().await;
     }
+    broker.stop().await;
+}
+
+async fn individual(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let id = env.org.identity();
+    let reader = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &reader).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut member]).await;
+    let message = sent(
+        &mut owner,
+        space,
+        vec![BurnTrigger::AfterNReads { n: 12 }],
+        &mut [&mut member],
+    )
+    .await;
+    let scope = rtk_proto::Scope::Space(space);
+    let scope_key = SqlParam::Bytes(rtk_codec::to_vec(&scope).unwrap());
+    let before = env
+        .query_count(
+            Db::Authority,
+            "SELECT count(*) FROM journal_entries WHERE scope=$1",
+            std::slice::from_ref(&scope_key),
+        )
+        .await;
+    let start = now();
+    for previous in 0..12 {
+        let requested = Receipt::new(
+            ReceiptKind::DispatchAttempted,
+            ReceiptSubject::Message(message),
+            Issuer::Device(reader.device),
+            start.saturating_add(rtk_types::DurationMs::from_millis(previous)),
+        )
+        .unwrap();
+        let signed = Signed::sign(requested, &reader.key).unwrap();
+        let reply = claim(&mut member, reader.principal, signed.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            u64::from(reply.verify(&broker.key).unwrap().prior.attempts()),
+            previous
+        );
+        assert_eq!(
+            claim(&mut member, reader.principal, signed)
+                .await
+                .unwrap()
+                .statement,
+            reply.statement
+        );
+    }
+    let rows = env.query_pairs(Db::Authority,
+        "SELECT position, CAST(length(body) AS BIGINT) FROM journal_entries WHERE scope=$1 AND position>$2 ORDER BY position",
+        &[scope_key, SqlParam::Int(before)]).await;
+    assert_eq!(rows.len(), 12);
+    // Both counters fit one byte. No earlier 32-byte receipt digest can be present.
+    assert!(
+        rows.iter().all(|(_, size)| size.abs_diff(rows[0].1) < 32),
+        "{rows:?}"
+    );
+    owner.close().await;
+    member.close().await;
     broker.stop().await;
 }

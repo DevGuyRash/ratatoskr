@@ -197,13 +197,13 @@ impl Endpoint {
         intent: [u8; 32],
     ) -> Result<Option<(SendPreview, EndpointPreview)>> {
         self.inspect(move |ctx| {
+            if crate::outbox::replay_idempotent(ctx, compose.space, key, intent)?.is_some() {
+                return Ok(None);
+            }
             for (source, index) in copies {
                 crate::attachment::copy_source(ctx, source, index, compose.space, max_bytes)?
                     .map_err(SdkError::Outcome)?;
                 compose.derived_from.insert(source);
-            }
-            if crate::outbox::replay_idempotent(ctx, compose.space, key, intent)?.is_some() {
-                return Ok(None);
             }
             preview_in(ctx, compose, deadlines).map(Some)
         })

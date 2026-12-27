@@ -19,18 +19,18 @@ pub const SPACE_CONTROLS: &str = "space.controls/2";
 
 pub(super) const ENTRIES: &[CapabilityDef] = &[
     CapabilityDef {
-        id: SPACE_CONTROLS,
-        kind: SpaceRequired,
-        semantics: "Members agree on the shared space and device control vocabulary and its application rules, with call controls conditional on call.sframe. A control that may take something from somebody counts only if its signed header says so, and a member names the controls it went on without and takes copies of them (§23.4).",
-        bounds: &[],
-        withdrawn: false,
-    },
-    CapabilityDef {
         id: "space.controls/1",
         kind: SpaceRequired,
-        semantics: "Withdrawn: the first control vocabulary and its application rules, superseded by space.controls/2 (§23.4).",
+        semantics: "Members agree on the first shared space and device control vocabulary and its application rules, with call controls conditional on call.sframe (§23.4).",
         bounds: &[],
         withdrawn: true,
+    },
+    CapabilityDef {
+        id: SPACE_CONTROLS,
+        kind: SpaceRequired,
+        semantics: "Shared space controls include admission-bound bridge departures and the signed deployment declaration for replay of human reconciliation decisions, with call controls conditional on call.sframe. A control that may take something from somebody counts only if its signed header says so, and a member names the controls it went on without and takes copies of them (§23.4).",
+        bounds: &[],
+        withdrawn: false,
     },
     CapabilityDef {
         id: WAKE_JOIN,

@@ -925,6 +925,16 @@ fn proxy_statement() -> rtk_kt::OperatorStatement {
 /// §18.7. A prior partner is neither a route dependency nor an admission requirement.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_retired_operator_cannot_veto_a_local_join() {
+    retired_operator_join(false).await;
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_legacy_invitation_imports_only_the_known_operator() {
+    retired_operator_join(true).await;
+}
+
+async fn retired_operator_join(legacy: bool) {
     let pki = common::system_pki();
     let other = pki.separate_org(9);
     let broker = pki.sqlite_broker();
@@ -944,7 +954,14 @@ async fn a_retired_operator_cannot_veto_a_local_join() {
     home.trust_partners(Some(pki.partners(vec![partner])))
         .await
         .unwrap();
-    let old = rtk_kt::sign_operator_statement(proxy_statement(), &other.broker).unwrap();
+    let old = rtk_kt::sign_operator_statement(
+        rtk_kt::OperatorStatement {
+            operator: "retired operator".into(),
+            ..proxy_statement()
+        },
+        &other.broker,
+    )
+    .unwrap();
     home.record_operator_statement(space, old.clone(), None, None)
         .await
         .unwrap();
@@ -958,14 +975,26 @@ async fn a_retired_operator_cannot_veto_a_local_join() {
         &pki.broker,
     )
     .unwrap();
-    home.record_broker_operator_statement(local.clone(), None, None)
-        .await
-        .unwrap();
+    let expected = if legacy {
+        // Only the signed invitation knows the current operator. Ignoring
+        // the whole legacy snapshot would therefore lose it.
+        let snapshot = rtk_sdk::LabelStateSnapshot {
+            operator_statements: vec![old.clone(), local],
+            ..Default::default()
+        };
+        #[cfg(feature = "test-support")]
+        home.use_legacy_invitation_labels(space, snapshot.clone())
+            .await
+            .unwrap();
+        snapshot
+    } else {
+        home.record_broker_operator_statement(local, None, None)
+            .await
+            .unwrap();
+        rtk_sdk::LabelStateSnapshot::default()
+    };
     let invitation = home.invite(space, bob.principal).await.unwrap();
-    assert_eq!(
-        invitation.statement.label_snapshot.operator_statements,
-        vec![local]
-    );
+    assert_eq!(invitation.statement.label_snapshot, expected);
     let offer = match bob.endpoint.consider_invitation(invitation).await.unwrap() {
         rtk_sdk::JoinDecision::Offer(offer) => *offer,
         rtk_sdk::JoinDecision::Held { .. } => common::accept_from_airlock(&bob, space).await,
@@ -980,18 +1009,19 @@ async fn a_retired_operator_cannot_veto_a_local_join() {
         .accept_welcome(home.welcome(pending).await.unwrap())
         .await
         .unwrap();
-    for endpoint in [home, &bob.endpoint] {
+    for (endpoint, expect_current) in [(&bob.endpoint, true), (home, !legacy)] {
         let inventory = endpoint
             .space_inventories(space)
             .await
             .unwrap()
             .operator_statements
             .join(" ");
-        assert!(inventory.contains("current operator"), "{inventory}");
-        assert!(
-            !inventory.contains("broker operator statement"),
+        assert_eq!(
+            inventory.contains("current operator"),
+            expect_current,
             "{inventory}"
         );
+        assert!(!inventory.contains("retired operator"), "{inventory}");
         assert!(
             !endpoint
                 .space_info(space)

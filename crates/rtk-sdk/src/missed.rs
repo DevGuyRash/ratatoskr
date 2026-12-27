@@ -14,7 +14,9 @@
 //!   everybody then ([`state_control::names_its_end`]), so nobody can make one that only some can read.
 //! * **A control it read and cannot judge counts as one it lacks.** That is a grant where it may lack
 //!   an earlier certificate of the issuing device ([`lacks_key_of`]): one from before that member could
-//!   restrict anybody is no hole. Everything else that rights follow from is one. So as long as there
+//!   restrict anybody is no hole. Everything else that rights follow from is one. A wider consent to
+//!   derivatives counts as lacking too, where the controllers known here did not sign it: the members
+//!   may have read of others, and its author's last consent is of the state. So as long as there
 //!   is no hole, this device knows everybody's rights as the members do, but for the two cases that the
 //!   notes name under *Limits*. What somebody without a right sends is void whatever is missing, and
 //!   holds up nobody.
@@ -938,12 +940,11 @@ fn judge_again(ctx: &mut Ctx<'_>, space: SpaceId, positions: std::ops::Range<u64
             (false, true) => close(ctx.tx, space, Seq(position))?,
             (_, false) => {}
         }
-        if held.status == MessageStatus::Own {
-            continue;
-        }
+        let own = held.header.statement.sender_device == ctx.inner.device;
         (held.status, held.refused_at) = match judged {
+            Ok(()) if own => (MessageStatus::Own, None),
             Ok(()) => (MessageStatus::Validated, None),
-            Err(outcome) => (MessageStatus::Denied(outcome), Some(4)),
+            Err(outcome) => (MessageStatus::Denied(outcome), (!own).then_some(4)),
         };
         ctx.tx
             .put_with_secret(kind::MESSAGE, &key, &held, Some(plaintext.as_slice()))?;

@@ -2331,6 +2331,8 @@ struct Given {
     device: rtk_types::DeviceId,
     ceremony: Option<Ceremony>,
     devices: History,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    posture: Option<Signed<rtk_sdk::MemberPosture>>,
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Ceremony {
@@ -7272,4 +7274,66 @@ async fn whoever_missed_that_the_ceiling_was_lowered_follows_an_admission() {
     assert!(reasons.is_empty(), "{reasons:?}");
     assert_eq!(t.state(&t.bob).await, SpaceState::Active);
     t.close(vec![c]).await;
+}
+
+/// Alice's controllers let others copy more of what she writes than she said last.
+async fn loosens(t: &Team, value: rtk_proto::DerivativeValue) {
+    let alice = &t.alice.endpoint;
+    let widening = alice.derivative_widening(t.space, value).await;
+    let statement = rtk_proto::ControllerStatement {
+        principal: t.alice.principal,
+        body: widening.unwrap(),
+        signed_at: alice.now(),
+    };
+    let keys = common::controller_keys(t.alice.principal);
+    let keys: Vec<_> = keys.iter().collect();
+    let decision = rtk_proto::SignedControllerStatement::sign_ed25519(statement, &keys);
+    let widened = alice.widen_derivative_consent(decision.unwrap()).await;
+    t.a.wait_accepted(widened.unwrap(), WAIT).await.unwrap();
+}
+
+/// Alice let others copy what she writes, took that back, and lets them quote again. Bob missed that
+/// she took it back, so he could not take the last word for her own.
+async fn bob_missed_that_alice_took_it_back(seed: u64) -> (Arc<ManualClock>, Team) {
+    use rtk_proto::DerivativeValue::{Allow, Deny, WithinSpace};
+    let clock = clock_at(-3 * 60 * 60 * 1000);
+    let mut t = team_on(Pki::new(clock.clone()), seed).await;
+    decides_on_copies(&t, Allow).await;
+    t.caught_up(&[&t.alice, &t.bob]).await;
+    t.away().await;
+    decides_on_copies(&t, Deny).await;
+    let missing = t.info_cursor(&t.alice).await;
+    loosens(&t, WithinSpace).await;
+    t.caught_up(&[&t.alice]).await;
+    deliver_altered(&t, &t.bob, &[missing], withhold).await;
+    assert!(t.held(&t.bob).await);
+    assert_ne!(decision_of_alice(&t, &t.bob).await, Some(WithinSpace));
+    t.back().await;
+    (clock, t)
+}
+
+/// A copy of what he missed brings Bob to what Alice decided last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_of_a_withdrawn_consent_brings_the_last_one_with_it() {
+    let (_clock, t) = bob_missed_that_alice_took_it_back(14_031).await;
+    t.ask(&[(&t.bob, t.b.as_ref().unwrap())]).await;
+    t.released(&t.bob).await;
+    let last = Some(rtk_proto::DerivativeValue::WithinSpace);
+    assert_eq!(decision_of_alice(&t, &t.bob).await, last);
+    t.agree(&[&t.alice, &t.bob]).await;
+    t.close(vec![]).await;
+}
+
+/// Without a copy Alice lets him in again. What he kept under the number of her last decision does not
+/// stand against it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_return_after_a_missed_withdrawal_takes_the_last_consent() {
+    let (clock, t) = bob_missed_that_alice_took_it_back(14_041).await;
+    t.may_return_after(&clock, &t.bob, &t.alice).await;
+    let welcome = returning(&t, &t.bob, (&t.alice, &t.a)).await;
+    t.bob.endpoint.accept_welcome(welcome).await.unwrap();
+    assert_eq!(t.state(&t.bob).await, SpaceState::Active);
+    let last = Some(rtk_proto::DerivativeValue::WithinSpace);
+    assert_eq!(decision_of_alice(&t, &t.bob).await, last);
+    t.close(vec![]).await;
 }

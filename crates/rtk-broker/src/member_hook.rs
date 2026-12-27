@@ -759,7 +759,7 @@ where
         if header.op_class == OpClass::Membership {
             continue;
         }
-        let end = crate::space::retention_envelope(header, policy, None)?
+        let end = crate::space::retention_envelope(header, policy, None)
             .ceiling_at(*delivered_at)
             .map_err(|error| BrokerError::from_outcome(&error))?;
         first = first.into_iter().chain(end).min();
@@ -787,10 +787,7 @@ where
         .submit(shared, space, cfg.device)
         .await?;
     session
-        .outbox
-        .lock()
-        .await
-        .subscribe(shared, session, rtk_proto::Cursor { space, after })
+        .subscribe(shared, rtk_proto::Cursor { space, after })
         .await?;
     let service = &shared.member_hooks;
     let network = service.network(shared.clock.clone())?;

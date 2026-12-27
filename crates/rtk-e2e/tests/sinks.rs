@@ -649,6 +649,19 @@ async fn workload(reference: bool) {
     let (pki, anchor) = pki::broker_pki(&env);
     let owner = enrollment::enroll(&pki, 7801, PrincipalKind::Human).await;
     let executor = enrollment::enroll_bridge(&pki, 7802).await;
+    // A service executes only what its operator lists.
+    executor
+        .endpoint
+        .configure_consent(
+            None,
+            Some(rtk_policy::AgentConsentPolicy {
+                own_org: Some(pki.org),
+                operation_allow_list: ["rtk.bridges.slack.post".to_owned()].into(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
     let mut options = Start {
         trust: Some(vec![env.org.anchor.clone(), anchor]),
         ..Default::default()

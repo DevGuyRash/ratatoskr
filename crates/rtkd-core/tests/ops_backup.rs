@@ -267,6 +267,8 @@ async fn a_backup_restores_contacts_and_opted_in_history_and_never_loosens_conse
     let message = messages.iter().find(|m| m.message == kept).unwrap();
     assert_eq!(message.text.as_deref(), Some("worth keeping"));
     assert_eq!(message.author, bob.principal());
+    assert_eq!(message.on_behalf_of, None);
+    assert_eq!(message.copy_attribution, Some(CopyAttribution::Unknown));
     assert!(
         messages.iter().all(|m| m.message != burns),
         "a message with a burn class is never backed up"

@@ -1,6 +1,7 @@
 //! The shared mirror-bridge world: a real in-process broker, three humans, one bridge member and
 //! an HTTPS platform fake. Alice owns the space and attaches the bridge; Bob has opted in to it.
 #![allow(dead_code)]
+pub use super::deployment::OffsetClock;
 use super::{deployment, enrollment, platform, sdk};
 use platform::{FakeTransport, HttpsFake};
 use rtk_bridges::{
@@ -1438,26 +1439,6 @@ where
     slot.into_inner().unwrap().unwrap()
 }
 
-/// The system clock plus an offset the test can move forward: time passes as it does for the
-/// other endpoints, and a test can add more.
-#[derive(Clone, Default)]
-pub struct OffsetClock(Arc<std::sync::atomic::AtomicU64>);
-impl OffsetClock {
-    pub fn advance(&self, by: DurationMs) {
-        self.0
-            .fetch_add(by.as_millis(), std::sync::atomic::Ordering::SeqCst);
-    }
-}
-impl rtk_env::Clock for OffsetClock {
-    fn now(&self) -> Timestamp {
-        rtk_env::SystemClock
-            .now()
-            .saturating_add(DurationMs::from_millis(
-                self.0.load(std::sync::atomic::Ordering::SeqCst),
-            ))
-    }
-}
-
 impl Base {
     /// A Slack button press (an interaction payload), signed as the platform signs it.
     pub async fn slack_button(
@@ -1656,4 +1637,24 @@ pub fn on_large_stack<F: std::future::Future<Output = ()> + 'static>(journey: fn
         .unwrap()
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+/// Count replies only after the reader has caught up through the retry.
+pub async fn bridge_replies(
+    s: &Scenario,
+    reader: &rtk_sdk::Endpoint,
+    after: MessageRef,
+) -> Vec<rtk_bridges::dialogue::Dialogue> {
+    let sent = s.member.endpoint.space_info(s.space).await.unwrap().cursor;
+    sdk::eventually(reader, || async {
+        reader.space_info(s.space).await.unwrap().cursor >= sent
+    })
+    .await;
+    rtk_bridges::dialogue::read_all(reader, s.space, after.seq)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|(record, _)| record.sender == s.member.principal)
+        .filter_map(|(_, dialogue)| dialogue)
+        .collect()
 }

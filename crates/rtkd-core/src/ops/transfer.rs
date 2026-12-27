@@ -573,8 +573,11 @@ async fn import(
         .map_err(domain)?;
     let mut qr = None;
     let mut qr_failed = false;
-    let mut qr_started = None;
-    let mut qr_uploads = Vec::new();
+    let mut qr_started = std::collections::BTreeMap::new();
+    let timeout = settings
+        .bundle_reassembly_timeout
+        .min(rtk_types::defaults::BUNDLE_REASSEMBLY_TIMEOUT);
+    let mut expired_uploads = Vec::new();
     let mut result = rtk_api::dto::BundleResult {
         waiting: Vec::new(),
         accepted: 0,
@@ -584,10 +587,29 @@ async fn import(
     };
     let mut staged = Vec::new();
     for upload in input.uploads {
-        staged.push((upload, load_meta(context, upload).await?));
+        let meta = load_meta(context, upload).await?;
+        // Scan order can differ from part order. Establish every deadline
+        // before a complete sequence can reach the importer. An ordinary
+        // bundle in the same request contributes no QR receipt.
+        let small = if let Some(meta) = &meta
+            && meta.complete
+            && meta.size <= rtk_proto::MAX_QR_PART_LEN as u64
+        {
+            let (data, _) = paths(context, upload)?;
+            let bytes = tokio::fs::read(data).await?;
+            let decoded = rtk_proto::QrPart::decode(&bytes);
+            if let Ok(part) = &decoded {
+                let start = qr_started.entry(part.sequence()).or_insert(meta.created_at);
+                *start = (*start).min(meta.created_at);
+            }
+            Some((bytes, decoded))
+        } else {
+            None
+        };
+        staged.push((upload, meta, small));
     }
     let now = created_at();
-    for (upload, meta) in &staged {
+    for (upload, meta, small) in staged {
         let Some(meta) = meta else {
             result.rejected += 1;
             result.outcomes.push(Outcome::NotFound);
@@ -598,12 +620,20 @@ async fn import(
             result.outcomes.push(Outcome::PolicyDenied);
             continue;
         }
-        let (data, _) = paths(context, *upload)?;
-        let bytes = tokio::fs::read(data).await?;
-        match import_bytes(&endpoint, bytes.clone()).await {
+        let (bytes, decoded) = match small {
+            Some(pair) => pair,
+            None => {
+                let (data, _) = paths(context, upload)?;
+                let bytes = tokio::fs::read(data).await?;
+                // Above MAX_QR_PART_LEN this returns the size error without parsing.
+                let decoded = rtk_proto::QrPart::decode(&bytes);
+                (bytes, decoded)
+            }
+        };
+        match import_bytes(&endpoint, bytes).await {
             Ok(report) => merge_import(&mut result, report),
             Err(error) if error.outcome() == Outcome::Malformed => {
-                let part = match rtk_proto::QrPart::decode(&bytes) {
+                let part = match decoded {
                     Ok(part) => part,
                     Err(error) => {
                         result.rejected += 1;
@@ -611,14 +641,19 @@ async fn import(
                         continue;
                     }
                 };
-                qr_uploads.push(*upload);
+                let started = *qr_started
+                    .get(&part.sequence())
+                    .ok_or_else(|| Error::malformed("QR staging receipt"))?;
+                let expired = now.saturating_since(started) > timeout;
+                if expired {
+                    expired_uploads.push(upload);
+                }
                 if qr_failed {
                     continue;
                 }
-                let started = qr_started.get_or_insert(meta.created_at);
                 let violation = if u64::from(part.total()) > settings.bundle_max_qr_parts {
                     Some(rtk_types::Param::BundleMaxQrParts)
-                } else if now.saturating_since(*started) > settings.bundle_reassembly_timeout {
+                } else if expired {
                     Some(rtk_types::Param::BundleReassemblyTimeout)
                 } else {
                     None
@@ -631,7 +666,7 @@ async fn import(
                     continue;
                 }
                 let assembly =
-                    qr.get_or_insert_with(|| rtk_proto::QrReassembly::start(&part, *started));
+                    qr.get_or_insert_with(|| rtk_proto::QrReassembly::start(&part, started));
                 match assembly.add(&part, now) {
                     Ok(Some(bundle)) => {
                         qr = None;
@@ -658,27 +693,17 @@ async fn import(
             }
         }
     }
-    let qr_timed_out = qr_started
-        .is_some_and(|started| now.saturating_since(started) > settings.bundle_reassembly_timeout);
     if qr.is_some() {
         result.rejected += 1;
-        result.outcomes.push(if qr_timed_out {
-            Outcome::BoundViolated {
-                parameter: rtk_types::Param::BundleReassemblyTimeout,
-            }
-        } else {
-            Outcome::Malformed
-        });
+        result.outcomes.push(Outcome::Malformed);
     }
-    if qr_timed_out {
-        for upload in qr_uploads {
-            let (data, _) = paths(context, upload)?;
-            if let Some(directory) = data.parent() {
-                match tokio::fs::remove_dir_all(directory).await {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error.into()),
-                }
+    for upload in expired_uploads {
+        let (data, _) = paths(context, upload)?;
+        if let Some(directory) = data.parent() {
+            match tokio::fs::remove_dir_all(directory).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
             }
         }
     }

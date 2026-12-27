@@ -595,3 +595,55 @@ fn of_two_restores_at_once_one_makes_the_server() {
     }
     assert_eq!(whole, 1);
 }
+
+fn unmarked_primary(directory: &Path) -> PathBuf {
+    let primary = directory.join("broker/primary.db");
+    rusqlite::Connection::open(&primary)
+        .unwrap()
+        .execute_batch("DROP TABLE rtk_primary_layout")
+        .unwrap();
+    primary
+}
+
+#[test]
+fn an_old_primary_stops_the_broker_and_the_whole_server() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    server.run().stop();
+    let primary = unmarked_primary(&server.directory);
+    let before = std::fs::read(&primary).unwrap();
+    let config = server.directory.join("broker/broker.toml");
+    for arguments in [
+        &["broker", "--config", text(&config)][..],
+        &["broker", "--config", text(&config), "--restored"][..],
+        &["server", "run", "--dir", text(&server.directory)][..],
+    ] {
+        let said = refuses(&server.machine, rtkd(), arguments);
+        assert!(
+            said.contains("development build") && said.contains("Set it up anew"),
+            "{said}"
+        );
+        assert_eq!(std::fs::read(&primary).unwrap(), before);
+    }
+}
+
+#[test]
+fn an_old_primary_does_not_consume_a_final_backup() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    server.run().stop();
+    let machine = &server.machine;
+    let last = machine.disk.path().join("last");
+    succeeds(
+        machine,
+        "backup",
+        &server.directory,
+        &["--final", "--to", text(&last)],
+    );
+    let primary = unmarked_primary(&last);
+    let before = std::fs::read(&primary).unwrap();
+    let destination = machine.disk.path().join("new");
+    let (done, said) = step(machine, "restore", &destination, &["--from", text(&last)]);
+    assert!(!done && said.contains("development build"), "{said}");
+    assert!(last.join("final").is_file());
+    assert!(!destination.exists());
+    assert_eq!(std::fs::read(primary).unwrap(), before);
+}

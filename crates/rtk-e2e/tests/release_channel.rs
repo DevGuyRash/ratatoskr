@@ -930,8 +930,8 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
         "a removed signer no longer counts, nor does the old set"
     );
 
-    // The log key is stolen, and the operator of w2 gives up at the same time. The new log has a
-    // key in another directory, a name of its own, and w5 in the place of w2.
+    // The log key is stolen. A new witness has no history yet, so the existing
+    // witnesses have to carry the change to the replacement log.
     assert_eq!(update("channel.rce", "offline").unwrap(), "package bytes 4");
     let before_theft = std::fs::read(path("out/package.rce")).unwrap();
     let new_origin = "release.example/ratatoskr/test/2";
@@ -948,8 +948,8 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
             &path("log2.copy"),
         ],
     );
-    let (_w5, w5_address) = witness("w5", &[(new_origin, &new_key)]);
-    let make_channel = |origin: &str, key: &str, output: &str| {
+    let (_w5, _) = witness("w5", &[(new_origin, &new_key)]);
+    let make_channel = |origin: &str, key: &str, second: &str, output: &str| {
         run(&[
             "release",
             "channel",
@@ -962,7 +962,7 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
             "--witness",
             &path("w1.record"),
             "--witness",
-            &path("w5.record"),
+            &path(second),
             "--operator",
             &path("operator.json"),
             "--endpoint",
@@ -978,7 +978,23 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
         ])
         .unwrap();
     };
-    make_channel(new_origin, &new_key, "new.rce");
+    make_channel(new_origin, &new_key, "w5.record", "unreviewed.rce");
+    assert!(
+        run(&[
+            "release",
+            "sign-trust",
+            "--state-dir",
+            &path("s1"),
+            "--current",
+            &path("channel.rce"),
+            "--next",
+            &path("unreviewed.rce"),
+            "--signers",
+            &next,
+        ])
+        .is_err()
+    );
+    make_channel(new_origin, &new_key, "w2.record", "new.rce");
     let sign_change = |party: &str, signers: &str, current: &str, next_channel: &str| {
         save(
             &format!("{party}-{next_channel}.trust"),
@@ -1032,14 +1048,12 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
     assert!(change_trust(&[one, four_agrees], Some(&old_log)).is_err());
     witnesses.push(Witness::start(&binary, &path("w2"), address));
     change_trust(&[one, four_agrees], Some(&old_log)).unwrap();
-    // From here on nobody needs the one that gave up.
-    witnesses.pop();
 
     let publish_new = |file: &str, extra: &[&str]| {
         let (state, channel, ca, out) = (path("log2"), path(file), path("ca.der"), path("out"));
         let mut arguments = vec!["release", "publish", "--state-dir", &state];
         arguments.extend(["--channel", &channel, "--witness-ca", &ca, "--output", &out]);
-        for address in [&addresses[0], &w5_address] {
+        for address in [&addresses[0], &addresses[1]] {
             arguments.extend(["--witness-address", address]);
         }
         arguments.extend(extra);
@@ -1077,7 +1091,7 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
     assert_eq!(followed["new_trust"], new_origin);
     assert_eq!(
         followed["evidence"]["witnesses"],
-        serde_json::json!(["w1", "w5"])
+        serde_json::json!(["w1", "w2"])
     );
     for (channel, state) in [
         ("new.rce", "victim"),
@@ -1123,7 +1137,7 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
             third,
         ],
     );
-    make_channel(third, &key, "third.rce");
+    make_channel(third, &key, "w2.record", "third.rce");
     let [a, b] = ["s1", "s2"].map(|party| sign_change(party, &next, "new.rce", "third.rce"));
     run(&[
         "release",
@@ -1139,7 +1153,7 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
         "--witness-address",
         &addresses[0],
         "--witness-address",
-        &w5_address,
+        &addresses[1],
     ])
     .unwrap();
 

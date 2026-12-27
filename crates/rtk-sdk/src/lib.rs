@@ -111,10 +111,10 @@ mod bundle;
 mod burn;
 mod capability;
 pub use bridge_approval::{
-    ATTACHMENT as BRIDGE_ATTACHMENT_CONTROL, ApprovalAsk, BridgeAnnouncement, BridgeApproved,
-    BridgeAttachment, BridgeDeclaration, EgressWebhook, HeldAttachment, MIRROR_APPROVAL,
-    OP as BRIDGE_ATTACH_OP, RELAY_LABEL, StandingApproval, UNPROTECTED_FIELDS, attachment_of,
-    platform_display, platform_effect,
+    ATTACHMENT_CONTROL as BRIDGE_ATTACHMENT_CONTROL, ApprovalAsk, BridgeAnnouncement,
+    BridgeApproved, BridgeAttachment, BridgeDeclaration, EgressWebhook, HeldAttachment,
+    MIRROR_APPROVAL, OP as BRIDGE_ATTACH_OP, RELAY_LABEL, StandingApproval, UNPROTECTED_FIELDS,
+    attachment_of, platform_display, platform_effect,
 };
 pub use bridge_support::{BridgeCandidate, BridgeMessage, ControlRecord, MessageFacts};
 mod burn_sync;
@@ -199,6 +199,7 @@ mod ledger_retention;
 mod lineage;
 mod link_enroll;
 mod link_join;
+mod link_refusal;
 pub mod links;
 mod org_handles;
 pub use label_state::{LabelStateSnapshot, SpaceInventories};

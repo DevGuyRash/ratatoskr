@@ -157,7 +157,7 @@ pub(crate) fn restore(tx: &Tx<'_>, space: SpaceId, (call, mode): &Kept) -> Resul
     }
     tx.delete(crate::store::LABEL_INPUT_CACHE, space.as_bytes())
 }
-fn decode(bytes: &[u8]) -> Result<CallCommand> {
+pub(crate) fn decode(bytes: &[u8]) -> Result<CallCommand> {
     Ok(rtk_codec::from_slice_with_limits(
         bytes,
         rtk_codec::Limits {
@@ -1000,11 +1000,9 @@ pub(crate) fn confirm_recording(
     }
     let state = load(ctx.tx, decision.announcement.space)?;
     reference(&state, decision.announcement)?;
-    let existing = crate::gateway_inventory::records(ctx, state.call.space())?
-        .into_iter()
-        .find(|d| d.statement.declaration.statement.device == ctx.inner.device)
+    let existing = crate::gateway_inventory::draft(ctx, state.call.space())?
         .ok_or(Outcome::PolicyInputStale)?;
-    let mut declaration = existing.statement.declaration.statement;
+    let mut declaration = existing.declaration;
     if !declaration.destinations.contains(&decision.destination) {
         declaration.destinations.push(decision.destination.clone());
     }
@@ -1014,7 +1012,7 @@ pub(crate) fn confirm_recording(
     let inventory = Signed::sign(
         crate::GatewayInventory {
             declaration: Signed::sign(declaration, ctx.inner.keys().signing())?,
-            host_parties: existing.statement.host_parties,
+            host_parties: existing.host_parties,
             org_attestation: None,
         },
         ctx.inner.keys().signing(),

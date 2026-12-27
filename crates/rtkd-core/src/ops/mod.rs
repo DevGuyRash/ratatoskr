@@ -203,10 +203,17 @@ pub fn unavailable(operation: OperationId, reason: &'static str) -> Result<Value
 pub fn domain(error: impl HasOutcome) -> Error {
     match (error.proposal(), error.explanation()) {
         (Some(proposal), _) => Error::Ceremony(proposal),
-        (None, Some(reason)) => Error::Explained {
-            outcome: error.outcome(),
-            reason,
-        },
+        (None, Some(reason)) => {
+            let outcome = error.outcome();
+            match error.retry_after() {
+                Some(retry_after) => Error::Passing {
+                    outcome,
+                    reason,
+                    retry_after,
+                },
+                None => Error::Explained { outcome, reason },
+            }
+        }
         (None, None) => {
             let outcome = error.outcome();
             let reason = plainly(&outcome);

@@ -145,10 +145,11 @@ impl Team {
     }
     /// Bob is invited and consents, and Alice's device adds his: his Welcome waits for him.
     async fn let_bob_in(&self) {
+        let after = self.size(ALICE).await + 1;
         self.invite(ALICE, BOB).await;
         self.pass(ALICE).await.unwrap();
         self.pass(BOB).await.unwrap();
-        self.until_alone(ALICE, async || self.size(ALICE).await == 2)
+        self.until_alone(ALICE, async || self.size(ALICE).await == after)
             .await;
         self.pass(ALICE).await.unwrap();
     }
@@ -1054,27 +1055,8 @@ async fn an_invitation_made_while_a_device_that_refused_is_still_in_counts() {
 }
 
 /// The parts of a step of an invitation, as whoever carries it can put them together.
-mod forged {
-    use rtk_types::DeviceId;
-    use serde::{Deserialize, Serialize};
-    #[derive(Serialize, Deserialize)]
-    pub struct Card {
-        pub key: rtk_proto::Signed<rtk_sdk::IntroductionKey>,
-        principal: rtk_sdk::IdentityCard,
-    }
-    #[derive(Serialize)]
-    pub struct Step {
-        pub card: Card,
-        pub handoff: rtk_sdk::JoinHandoff,
-    }
-    #[derive(Serialize)]
-    pub struct Sealed {
-        pub shares: std::collections::BTreeMap<DeviceId, rtk_crypto::HpkeEnvelope>,
-        pub nonce: [u8; 12],
-        #[serde(with = "serde_bytes")]
-        pub body: Vec<u8>,
-    }
-}
+#[path = "common/introduction_wire.rs"]
+mod forged;
 
 impl Team {
     /// Whoever carries the steps of an invitation puts `handoff` in place of Bob's answer to Alice:
@@ -1352,6 +1334,344 @@ async fn whoever_joined_unnoticed_stays_when_a_later_invitation_is_withdrawn() {
     team.close().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_invitation_stops_waiting_for_a_definitively_failed_removal() {
+    let _serial = FAILPOINTS.lock().await;
+    let mut team = Team::new(7521, 4).await;
+    for who in [BOB, CAROL, DAVE] {
+        team.invite(ALICE, who).await;
+        team.until("join", async || team.is_in(who).await).await;
+        team.settled(ALICE, who).await;
+    }
+    team.pass(ALICE).await.unwrap();
+    team.give(CAROL, &["read", "send", "invite", "remove", "space:admin"])
+        .await;
+    let alice = &team.members[ALICE].endpoint;
+    let carol = &team.members[CAROL].endpoint;
+    sdk::eventually(carol, || async {
+        team.at(CAROL).await == team.at(ALICE).await
+    })
+    .await;
+    let remove = alice
+        .queue_native_removal(team.space, team.members[BOB].device)
+        .await
+        .unwrap();
+    team.invite(ALICE, BOB).await;
+    assert_eq!(
+        team.status(ALICE, BOB).await,
+        Some(IntroductionStatus::Pending)
+    );
+    // Save the original permission in the layout used before leave tracking.
+    let db = rusqlite::Connection::open(&team.members[ALICE].db).unwrap();
+    let old: Vec<u8> = db
+        .query_row(
+            "SELECT value FROM sdk_records WHERE kind='admission-permission'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    // An inconclusive attempt keeps both the commit and the wait.
+    let unavailable = Held::failing();
+    let attempt = alice
+        .commit_native_change(&team.clients[ALICE], remove)
+        .await;
+    drop(unavailable);
+    assert_eq!(attempt.unwrap_err().outcome(), Outcome::Failed);
+    assert!(alice.is_undecided(remove).await.unwrap());
+    assert_eq!(
+        team.status(ALICE, BOB).await,
+        Some(IntroductionStatus::Pending)
+    );
+    // A different change wins. No other device is trying to remove Bob.
+    let late = Held::unheard();
+    team.remove(CAROL, DAVE).await;
+    let refused = alice
+        .commit_native_change(&team.clients[ALICE], remove)
+        .await;
+    drop(late);
+    assert!(refused.is_err());
+    sdk::eventually(alice, || async {
+        matches!(
+            alice.outbox_status(remove).await.unwrap(),
+            rtk_sdk::OutboxStatus::Failed(_)
+        ) && team.size(ALICE).await == 3
+    })
+    .await;
+    assert!(team.is_in(BOB).await);
+    assert_eq!(
+        team.status(ALICE, BOB).await,
+        Some(IntroductionStatus::Accepted)
+    );
+    // Older versions left the failed commit on disk in this permission.
+    assert_eq!(
+        db.execute(
+            "UPDATE sdk_records SET value=?1 WHERE kind='admission-permission' AND value<>?1",
+            [&old]
+        )
+        .unwrap(),
+        1
+    );
+    drop(db);
+    team.restart(ALICE).await;
+    assert_eq!(team.settled(ALICE, BOB).await, IntroductionStatus::Accepted);
+    team.close().await;
+}
+
+/// A missing outbox row by itself is not proof that somebody has left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_missing_removal_needs_the_roster_to_show_the_departure() {
+    let _serial = FAILPOINTS.lock().await;
+    let mut team = Team::new(7541, 2).await;
+    team.invite(ALICE, BOB).await;
+    team.until("join", async || team.is_in(BOB).await).await;
+    team.settled(ALICE, BOB).await;
+    team.pass(ALICE).await.unwrap();
+    let alice = &team.members[ALICE].endpoint;
+    let removal = alice
+        .queue_native_removal(team.space, team.members[BOB].device)
+        .await
+        .unwrap();
+    team.invite(ALICE, BOB).await;
+    let db = rusqlite::Connection::open(&team.members[ALICE].db).unwrap();
+    let old: Vec<u8> = db
+        .query_row(
+            "SELECT value FROM sdk_records WHERE kind='admission-permission'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let hide = "UPDATE sdk_records SET kind='held-index' WHERE kind='outbox-id' AND key=?1";
+    assert_eq!(db.execute(hide, [&removal.0]).unwrap(), 1);
+    assert_eq!(
+        team.status(ALICE, BOB).await,
+        Some(IntroductionStatus::Pending)
+    );
+    // Losing the group snapshot as well is still not evidence of departure.
+    db.execute_batch(
+        "CREATE TEMP TABLE original AS SELECT k, v FROM mls_kv;
+                      UPDATE mls_kv SET v = x'7b';",
+    )
+    .unwrap();
+    let _ = team.pass(ALICE).await;
+    db.execute_batch("UPDATE mls_kv SET v = (SELECT v FROM original WHERE original.k = mls_kv.k);")
+        .unwrap();
+    assert!(!alice.sent_introductions().await.unwrap()[0].submitted);
+    assert_eq!(
+        db.execute(
+            "UPDATE sdk_records SET kind='outbox-id' WHERE kind='held-index'",
+            []
+        )
+        .unwrap(),
+        1
+    );
+    alice
+        .commit_native_change(&team.clients[ALICE], removal)
+        .await
+        .unwrap();
+    sdk::eventually(alice, || async { team.size(ALICE).await == 1 }).await;
+    assert_eq!(db.execute(hide, [&removal.0]).unwrap(), 1);
+    assert_eq!(
+        db.execute(
+            "UPDATE sdk_records SET value=?1 WHERE kind='admission-permission'",
+            [&old]
+        )
+        .unwrap(),
+        1
+    );
+    drop(db);
+    team.restart(ALICE).await;
+    team.until("the return after removal", async || {
+        team.is_in(BOB).await && team.size(ALICE).await == 2
+    })
+    .await;
+    team.close().await;
+}
+
+/// The join acknowledgment is still at the broker when the invitation to return is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_join_acknowledgment_does_not_answer_a_return_invitation() {
+    let _serial = FAILPOINTS.lock().await;
+    for leave in [false, true] {
+        let mut team = Team::new(7551, 2).await;
+        team.let_bob_in().await;
+        team.until_alone(BOB, async || team.is_in(BOB).await).await;
+        let alice = &team.members[ALICE].endpoint;
+        let bob = &team.members[BOB];
+        let held = Held::failing();
+        let removal = if leave {
+            bob.endpoint.request_space_leave(team.space).await.unwrap();
+            team.clients[BOB].flush();
+            sdk::eventually(alice, || async {
+                alice.is_departing(team.space, bob.principal).await.unwrap()
+            })
+            .await;
+            None
+        } else {
+            Some(
+                alice
+                    .queue_native_removal(team.space, bob.device)
+                    .await
+                    .unwrap(),
+            )
+        };
+        team.invite(ALICE, BOB).await;
+        assert_eq!(
+            team.status(ALICE, BOB).await,
+            Some(IntroductionStatus::Pending)
+        );
+        drop(held);
+        if let Some(id) = removal {
+            alice
+                .commit_native_change(&team.clients[ALICE], id)
+                .await
+                .unwrap();
+        }
+        sdk::eventually(alice, || async { team.size(ALICE).await == 1 }).await;
+        team.restart(ALICE).await;
+        team.until("return after the late acknowledgment", async || {
+            team.size(ALICE).await == 2 && team.is_in(BOB).await
+        })
+        .await;
+        team.close().await;
+    }
+}
+
+/// Losing a race to remove a device cannot hide its signed refusal to join.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_welcome_refusal_survives_a_failed_removal() {
+    let _serial = FAILPOINTS.lock().await;
+    let team = Team::new(7581, 4).await;
+    for whom in [CAROL, DAVE] {
+        team.invite(ALICE, whom).await;
+        team.until("a join", async || team.is_in(whom).await).await;
+        team.settled(ALICE, whom).await;
+    }
+    team.give(CAROL, &["read", "send", "invite", "remove", "space:admin"])
+        .await;
+    team.let_bob_in().await;
+    let carol = &team.members[CAROL].endpoint;
+    sdk::eventually(carol, || async {
+        team.at(CAROL).await == team.at(ALICE).await
+    })
+    .await;
+    team.answer(BOB, ConsentAction::Admission, ConsentDecision::Deny)
+        .await;
+    team.pass(BOB).await.unwrap();
+    let alice = &team.members[ALICE].endpoint;
+    let removal = alice
+        .queue_native_removal(team.space, team.members[BOB].device)
+        .await
+        .unwrap();
+    team.invite(ALICE, BOB).await;
+    let late = Held::unheard();
+    team.remove(CAROL, DAVE).await;
+    assert!(
+        alice
+            .commit_native_change(&team.clients[ALICE], removal)
+            .await
+            .is_err()
+    );
+    drop(late);
+    sdk::eventually(alice, || async { team.size(ALICE).await == 3 }).await;
+    team.until("removal of the device that refused", async || {
+        team.size(ALICE).await == 2
+    })
+    .await;
+    team.close().await;
+}
+
+/// The earlier Welcome was refused. Its answer belongs to the previous stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_welcome_refusal_does_not_end_a_return_invitation() {
+    let _serial = FAILPOINTS.lock().await;
+    let clock = earlier();
+    let mut team = Team::new_on(clock.clone(), 7571, 3).await;
+    team.let_bob_in().await;
+    team.refuse_for_an_hour(BOB).await;
+    team.pass(BOB).await.unwrap();
+    let alice = &team.members[ALICE].endpoint;
+    alice
+        .end_invitations(team.space, team.members[BOB].principal)
+        .await
+        .unwrap();
+    let removal = alice
+        .queue_native_removal(team.space, team.members[BOB].device)
+        .await
+        .unwrap();
+    team.invite(ALICE, BOB).await;
+    assert_eq!(
+        team.status(ALICE, BOB).await,
+        Some(IntroductionStatus::Pending)
+    );
+    alice
+        .commit_native_change(&team.clients[ALICE], removal)
+        .await
+        .unwrap();
+    team.restart(ALICE).await;
+    team.long_enough(&clock).await;
+    team.until("another question", async || team.is_asked(BOB).await)
+        .await;
+    sdk::accept_from_airlock(&team.members[BOB], team.space).await;
+    team.until("a new stay", async || team.is_in(BOB).await)
+        .await;
+    assert_eq!(team.settled(ALICE, BOB).await, IntroductionStatus::Accepted);
+    team.close().await;
+}
+
+/// Membership before removal does not answer a later invitation while the card is unreadable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_return_waits_for_current_device_card_after_removal() {
+    let _serial = FAILPOINTS.lock().await;
+    use rtk_broker::wire::{
+        Accepted, IntroductionCardPublish, IntroductionCardRead, IntroductionCards,
+    };
+    let team = Team::new(7561, 2).await;
+    team.invite(ALICE, BOB).await;
+    team.until("join", async || team.is_in(BOB).await).await;
+    team.settled(ALICE, BOB).await;
+    team.pass(ALICE).await.unwrap();
+    let alice = &team.members[ALICE].endpoint;
+    let removal = alice
+        .queue_native_removal(team.space, team.members[BOB].device)
+        .await
+        .unwrap();
+    team.invite(ALICE, BOB).await;
+    alice
+        .commit_native_change(&team.clients[ALICE], removal)
+        .await
+        .unwrap();
+    sdk::eventually(alice, || async { team.size(ALICE).await == 1 }).await;
+    // Only an unreadable card is available after the removal. A later publication repairs it.
+    let client = &team.clients[BOB];
+    let cards: IntroductionCards = client
+        .request(
+            &IntroductionCardRead {
+                principal: team.members[BOB].principal,
+            },
+            sdk::WAIT,
+        )
+        .await
+        .unwrap();
+    let publish = async |card| {
+        let _: Accepted = client
+            .request(&IntroductionCardPublish { card }, sdk::WAIT)
+            .await
+            .unwrap();
+    };
+    publish(vec![0]).await;
+    let _ = team.pass(ALICE).await;
+    assert_eq!(
+        team.status(ALICE, BOB).await,
+        Some(IntroductionStatus::Pending)
+    );
+    publish(cards.cards[0].1.to_vec()).await;
+    team.until("return after card publication", async || {
+        team.size(ALICE).await == 2 && team.is_in(BOB).await
+    })
+    .await;
+    team.close().await;
+}
+
 /// Alice removes Bob, and invites him again before that removal left her device: the invitation is
 /// what she decided last, so the removal does not end it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1375,6 +1695,241 @@ async fn an_invitation_made_while_a_removal_is_under_way_counts() {
     sdk::eventually(bob, || async { !team.is_in(BOB).await }).await;
     team.until("Bob's return", async || team.is_in(BOB).await)
         .await;
+    team.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_return_waits_even_when_another_device_is_already_outside() {
+    let _serial = FAILPOINTS.lock().await;
+    let mut team = Team::new(7511, 2).await;
+    team.invite(ALICE, BOB).await;
+    team.until("Bob joins", async || team.is_in(BOB).await)
+        .await;
+    team.settled(ALICE, BOB).await;
+    team.pass(ALICE).await.unwrap();
+    let phone = team.link(BOB, 7519).await;
+    team.consult_log().await;
+    let alice = &team.members[ALICE].endpoint;
+    let bob = team.members[BOB].principal;
+    let nobody = Held::failing();
+    team.members[BOB]
+        .endpoint
+        .request_space_leave(team.space)
+        .await
+        .unwrap();
+    team.clients[BOB].flush();
+    sdk::eventually(alice, || async {
+        alice.is_departing(team.space, bob).await.unwrap()
+    })
+    .await;
+    team.invite(ALICE, BOB).await;
+    team.pass(ALICE).await.unwrap();
+    let entries = alice.sent_introductions().await.unwrap();
+    let sent = entries.iter().find(|s| s.recipient == bob).unwrap();
+    assert!(!sent.submitted, "the invitation is for after Bob leaves");
+    assert_eq!(sent.status, IntroductionStatus::Pending);
+    drop(nobody);
+    sdk::eventually(alice, || async { team.size(ALICE).await == 1 }).await;
+    team.until("both devices return", async || {
+        team.is_in(BOB).await && team.is_in(phone).await
+    })
+    .await;
+    team.close().await;
+}
+
+/// Bob asks to leave with the one device he has in the space. His other one comes in by an earlier
+/// invitation before anybody took the first out, and did not ask to leave. Alice invites him again:
+/// once the first is out nothing is left to wait for, and it returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_return_does_not_wait_for_a_device_that_never_asked_to_leave() {
+    let _serial = FAILPOINTS.lock().await;
+    let clock = earlier();
+    let mut team = Team::new_on(clock.clone(), 7531, 2).await;
+    team.invite(ALICE, BOB).await;
+    team.until("Bob joins", async || team.is_in(BOB).await)
+        .await;
+    team.settled(ALICE, BOB).await;
+    team.pass(ALICE).await.unwrap();
+    let phone = team.link(BOB, 7539).await;
+    team.consult_log().await;
+    let alice = &team.members[ALICE].endpoint;
+    let bob = team.members[BOB].principal;
+    // The phone answered, and Alice's device has not read that yet.
+    team.invite(ALICE, BOB).await;
+    team.pass(ALICE).await.unwrap();
+    team.pass(phone).await.unwrap();
+    let nobody = Held::failing();
+    team.members[BOB]
+        .endpoint
+        .request_space_leave(team.space)
+        .await
+        .unwrap();
+    team.clients[BOB].flush();
+    sdk::eventually(alice, || async {
+        alice.is_departing(team.space, bob).await.unwrap()
+    })
+    .await;
+    // Wait for the recorded refusal. Keep the retry clock still until the phone is in.
+    sdk::eventually(alice, || async {
+        rusqlite::Connection::open(&team.members[ALICE].db).unwrap()
+            .query_row("SELECT EXISTS(SELECT 1 FROM sdk_records WHERE kind='incoming-space-leave-refused')", [], |row| row.get::<_, bool>(0)).unwrap()
+    }).await;
+    team.say(ALICE, &[]).await;
+    drop(nobody);
+    team.until_alone(ALICE, async || team.size(ALICE).await == 3)
+        .await;
+    let nobody = Held::failing();
+    team.until("the phone joins", async || team.is_in(phone).await)
+        .await;
+    for _ in 0..10 {
+        let _ = team.pass(phone).await;
+        let _ = team.pass(ALICE).await;
+    }
+    assert_eq!(
+        team.size(ALICE).await,
+        3,
+        "arrangement: the first is in still"
+    );
+    assert!(alice.is_departing(team.space, bob).await.unwrap());
+    team.invite(ALICE, BOB).await;
+    assert_eq!(
+        team.status(ALICE, BOB).await,
+        Some(IntroductionStatus::Pending),
+        "arrangement: the invitation is for after the leave"
+    );
+    drop(nobody);
+    clock.advance(DurationMs::from_secs(2));
+    team.clients[ALICE].flush();
+    sdk::eventually(alice, || async { team.size(ALICE).await == 2 }).await;
+    let laptop = &team.members[BOB].endpoint;
+    sdk::eventually(laptop, || async {
+        laptop.space_info(team.space).await.unwrap().state == rtk_sdk::SpaceState::Removed
+    })
+    .await;
+    assert!(
+        !laptop
+            .history(team.space)
+            .await
+            .unwrap()
+            .iter()
+            .any(|entry| entry.kind == rtk_types::Kind::Text)
+    );
+    team.until("the first device's return", async || {
+        team.is_in(BOB).await && team.size(ALICE).await == 3
+    })
+    .await;
+    team.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg(feature = "test-support")]
+async fn a_leave_lands_between_reading_the_roster_and_finishing_the_invitation() {
+    let _serial = FAILPOINTS.lock().await;
+    let team = Team::new(7501, 3).await;
+    for who in [BOB, CAROL] {
+        team.invite(ALICE, who).await;
+        team.until("the join", async || team.is_in(who).await).await;
+        team.settled(ALICE, who).await;
+    }
+    team.pass(ALICE).await.unwrap();
+    let alice = &team.members[ALICE].endpoint;
+    let bob = team.members[BOB].principal;
+    let nobody = Held::failing();
+    team.members[BOB]
+        .endpoint
+        .request_space_leave(team.space)
+        .await
+        .unwrap();
+    team.clients[BOB].flush();
+    sdk::eventually(alice, || async {
+        alice.is_departing(team.space, bob).await.unwrap()
+    })
+    .await;
+    team.invite(ALICE, BOB).await;
+    assert_eq!(
+        team.status(ALICE, BOB).await,
+        Some(IntroductionStatus::Pending)
+    );
+    {
+        let pause = Held::at("introduction.hold_empty_roster", Action::Error);
+        let pass = team.pass(ALICE);
+        tokio::pin!(pass);
+        let entered = async {
+            while failpoints::eval("introduction.read_empty_roster").is_ok() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        // A driver that defers before reading cards can finish this pass immediately.
+        let paused = tokio::select! {
+            () = entered => true,
+            result = &mut pass => { result.unwrap(); false },
+            () = tokio::time::sleep(sdk::WAIT) => panic!("no decision"),
+        };
+        drop(nobody);
+        sdk::eventually(alice, || async { team.size(ALICE).await == 2 }).await;
+        drop(pause);
+        failpoints::remove("introduction.read_empty_roster");
+        if paused {
+            pass.await.unwrap();
+        }
+    }
+    team.until("Bob returns", async || {
+        team.is_in(BOB).await && team.size(ALICE).await == 3
+    })
+    .await;
+    team.close().await;
+}
+
+/// Bob asks to leave, and Alice invites him again while her device takes him out. Carol's device
+/// carries his leave out first: it is the removal Alice's invitation came after, so Bob returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_invitation_made_while_somebody_leaves_counts_whoever_takes_them_out() {
+    let _serial = FAILPOINTS.lock().await;
+    let mut team = Team::new(7501, 3).await;
+    for who in [BOB, CAROL] {
+        team.invite(ALICE, who).await;
+        team.until("the join", async || team.is_in(who).await).await;
+        team.settled(ALICE, who).await;
+    }
+    team.pass(ALICE).await.unwrap();
+    let alice = team.members[ALICE].endpoint.clone();
+    let bob = team.members[BOB].principal;
+
+    let nobody = Held::failing();
+    let left = team.members[BOB].endpoint.request_space_leave(team.space);
+    left.await.unwrap();
+    team.clients[BOB].flush();
+    sdk::eventually(&alice, || async {
+        alice.is_departing(team.space, bob).await.unwrap()
+    })
+    .await;
+    // Her device is about to take him out, and the broker does not hear it.
+    close_broker_client(team.clients.remove(ALICE)).await;
+    sdk::eventually(&alice, || async {
+        !alice.outbox_batch(8).await.unwrap().is_empty()
+    })
+    .await;
+    team.invite(ALICE, BOB).await;
+    // He is inside still, and that is not what the invitation is about.
+    let status = team.status(ALICE, BOB).await;
+    assert_eq!(status, Some(IntroductionStatus::Pending));
+    drop(nobody);
+    let carol = &team.members[CAROL].endpoint;
+    sdk::eventually(carol, || async { team.size(CAROL).await == 2 }).await;
+
+    let client = connect(&team.world, &team.members[ALICE]).await;
+    team.clients.insert(ALICE, client);
+    team.until("Bob's return", async || {
+        assert!(
+            !matches!(
+                team.status(ALICE, BOB).await,
+                Some(IntroductionStatus::Ended(_))
+            ),
+            "nothing ended the invitation"
+        );
+        team.is_in(BOB).await && team.size(ALICE).await == 3
+    })
+    .await;
     team.close().await;
 }
 
@@ -1902,6 +2457,75 @@ async fn two_members_may_invite_the_same_person_at_once() {
     }
     assert!(carol.airlock().await.unwrap().is_empty());
     team.say(CAROL, &[ALICE, BOB, DAVE]).await;
+    team.close().await;
+}
+
+/// F1: a lowering is visible even when separation is still required.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn members_and_invitees_see_both_reduced_controller_requirements() {
+    use rtk_types::ControllerSeparation::{Cc1, Cc2};
+    let _serial = FAILPOINTS.lock().await;
+    let team = Team::new(7891, 3).await;
+    team.invite(ALICE, BOB).await;
+    assert_eq!(team.settled(ALICE, BOB).await, IntroductionStatus::Accepted);
+    team.until("Bob's join", async || team.is_in(BOB).await)
+        .await;
+    let space = team.space;
+    let alice = &team.members[ALICE].endpoint;
+    let bob = &team.members[BOB].endpoint;
+    let revise = async |class, keys| {
+        let base = alice.managed_policy(space).await.unwrap();
+        let mut policy = base.policy;
+        policy.floor.max_separation = class;
+        policy.floor.min_controller_keys = keys;
+        let (id, revision) = alice
+            .change_space_policy(
+                space,
+                base.generation,
+                rtk_sdk::space_management::PolicyChange {
+                    policy: Some(policy),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        team.clients[ALICE]
+            .wait_accepted(id, sdk::WAIT)
+            .await
+            .unwrap();
+        team.until("Bob reads the new floor", async || {
+            bob.managed_policy(space).await.unwrap().generation == revision
+        })
+        .await;
+        let applied = bob.managed_policy(space).await.unwrap();
+        assert_eq!(applied.policy.floor.max_separation, class);
+        assert_eq!(applied.policy.floor.min_controller_keys, keys);
+        bob.space_info(space).await.unwrap().label_text
+    };
+    let raised = revise(Cc1, 3).await;
+    assert!(
+        raised.contains("at least 3 controller keys and separation CC-1"),
+        "{raised}"
+    );
+    let lowered = revise(Cc2, 2).await;
+    let check = |text: &str| {
+        assert!(
+            text.contains("at least 2 controller keys and separation CC-2"),
+            "{text}"
+        );
+        assert!(text.contains("lowered from CC-1 to CC-2"), "{text}");
+        assert!(text.contains("lowered from 3 to 2"), "{text}");
+        assert!(!text.contains("without controller separation"), "{text}");
+    };
+    check(&lowered);
+    team.answer(CAROL, ConsentAction::Admission, ConsentDecision::Ask)
+        .await;
+    team.invite(ALICE, CAROL).await;
+    team.until("Carol's invitation", async || team.is_asked(CAROL).await)
+        .await;
+    let carol = &team.members[CAROL].endpoint;
+    let invitation = carol.airlock().await.unwrap().remove(0);
+    check(&carol.proposal(invitation.proposal).await.unwrap().text);
     team.close().await;
 }
 
@@ -2535,5 +3159,147 @@ async fn a_bundle_introduces_members_whose_cards_did_not_fit_the_network_welcome
     let report = bob.import_bundle(files[0].clone()).await.unwrap();
     assert_eq!(report.items[0].outcome, None);
     assert_eq!(team.size(BOB).await, 6);
+    team.close().await;
+}
+
+/// Pause Alice's first signed policy write after her read. All frames, including
+/// the stale-generation refusal, come from the real client and broker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_administrator_publishes_between_the_writers_read_and_write() {
+    use rtk_broker::retention_policy::{Current, Read};
+    use rtk_proto::{Frame, FrameTransport, TransportError};
+    use rtk_sdk::{Connector, WssConnector, WssTransport};
+    use rtk_types::Discoverability::Unlisted;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct Race {
+        ready: Notify,
+        release: Notify,
+        stale: AtomicBool,
+        reads: AtomicUsize,
+        writes: AtomicUsize,
+    }
+    struct Paused<T> {
+        inner: T,
+        race: Arc<Race>,
+        pending: Option<u64>,
+    }
+    impl Connector for Paused<WssConnector> {
+        type Transport = Paused<WssTransport>;
+        async fn connect(&mut self) -> rtk_sdk::Result<(Self::Transport, Option<[u8; 32]>)> {
+            let (inner, exporter) = self.inner.connect().await?;
+            Ok((
+                Paused {
+                    inner,
+                    race: self.race.clone(),
+                    pending: None,
+                },
+                exporter,
+            ))
+        }
+    }
+    impl FrameTransport for Paused<WssTransport> {
+        fn max_frame_len(&self) -> usize {
+            self.inner.max_frame_len()
+        }
+        async fn send(&mut self, frame: Frame) -> Result<(), TransportError> {
+            if let Ok(batch) = rtk_sdk::SessionBatch::open(&frame) {
+                for sent in batch.statement.frames {
+                    if sent.is::<Read>() {
+                        self.race.reads.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if sent.op == "retention.policy"
+                        && self.race.writes.fetch_add(1, Ordering::SeqCst) == 0
+                    {
+                        self.pending = Some(sent.corr);
+                        self.race.ready.notify_one();
+                        self.race.release.notified().await;
+                    }
+                }
+            }
+            self.inner.send(frame).await
+        }
+        async fn recv(&mut self) -> Result<Frame, TransportError> {
+            let frame = self.inner.recv().await?;
+            if self.pending == Some(frame.corr) {
+                self.pending = None;
+                let stale = frame
+                    .open::<rtk_proto::Refused>()
+                    .is_ok_and(|reply| reply.outcome == Outcome::PolicyInputStale);
+                self.race.stale.store(stale, Ordering::SeqCst);
+            }
+            Ok(frame)
+        }
+    }
+
+    let _serial = FAILPOINTS.lock().await;
+    let mut team = Team::new(7895, 2).await;
+    team.invite(ALICE, BOB).await;
+    assert_eq!(team.settled(ALICE, BOB).await, IntroductionStatus::Accepted);
+    team.until("Bob's join", async || team.is_in(BOB).await)
+        .await;
+    team.give(BOB, &["space:admin"]).await;
+    let space = team.space;
+    let alice = &team.members[ALICE].endpoint;
+    let bob = &team.members[BOB].endpoint;
+    let base = alice.managed_policy(space).await.unwrap().generation;
+    let (id, revision) = alice
+        .change_space_policy(
+            space,
+            base,
+            rtk_sdk::space_management::PolicyChange {
+                discoverability: Some(Unlisted),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    team.clients[ALICE]
+        .wait_accepted(id, sdk::WAIT)
+        .await
+        .unwrap();
+    team.until("Bob reads Alice's decision", async || {
+        bob.managed_policy(space).await.unwrap().generation == revision
+    })
+    .await;
+
+    close_broker_client(team.clients.remove(ALICE)).await;
+    let race = Arc::new(Race::default());
+    let connector = Paused {
+        inner: team.world.connector(),
+        race: race.clone(),
+        pending: None,
+    };
+    let hers = BrokerClient::start_bootstrap(alice.clone(), connector);
+    hers.connected(sdk::WAIT).await.unwrap();
+    hers.flush();
+    hers.read_through(space, sdk::WAIT).await.unwrap();
+    team.clients.insert(ALICE, Arc::new(hers));
+    let his = &team.clients[BOB];
+    let read = Read { space };
+    let before: Current = his.request(&read, sdk::WAIT).await.unwrap();
+    let competing = async {
+        race.ready.notified().await;
+        assert_eq!(race.reads.load(Ordering::SeqCst), 1);
+        bob.publish_managed_policy(his, space).await.unwrap();
+        race.release.notify_one();
+    };
+    let writer = alice.publish_managed_policy(&team.clients[ALICE], space);
+    let (answer, ()) = tokio::time::timeout(sdk::WAIT, async { tokio::join!(writer, competing) })
+        .await
+        .unwrap();
+    assert!(race.stale.load(Ordering::SeqCst));
+    answer.unwrap();
+    assert_eq!(race.reads.load(Ordering::SeqCst), 2);
+    assert_eq!(race.writes.load(Ordering::SeqCst), 1);
+    let after: Current = his.request(&read, sdk::WAIT).await.unwrap();
+    assert_eq!(
+        after.policy.generation,
+        before.policy.generation.next().unwrap()
+    );
+    assert_eq!(after.policy.visibility, Unlisted);
+    assert!(!alice.published_visibility_differs(space).await.unwrap());
     team.close().await;
 }

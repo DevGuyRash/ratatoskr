@@ -184,7 +184,10 @@ async fn a_guest_that_was_away_comes_in_after_the_links_end() {
 /// not-found, and is let in once the creator refused the first, who stays out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_single_use_link_is_held_by_one_redeemer_until_its_creator_decides() {
-    let world = world().await;
+    let clock = common::OffClock::default();
+    let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
+    let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
+    let world = connect_world(pki, alice).await;
     let (space, thread, _bob, bob_client) = room(&world).await;
     let (carol, carol_client) = stranger(&world, 323).await;
     let (dave, dave_client) = stranger(&world, 324).await;
@@ -227,16 +230,55 @@ async fn a_single_use_link_is_held_by_one_redeemer_until_its_creator_decides() {
             .contains(&carol.principal)
     );
 
-    // The use is free again, for anybody but the refused device.
+    // The use is free again, for anybody but the refused device. That one asks in vain.
+    let again = redeem(&world, &carol, &url).await.unwrap();
+    assert_ne!(again.request, first.request);
+    asks_in_vain(&world, link, (&carol, &carol_client), &again, &clock).await;
     admit(&world, link, &url, &dave, &dave_client).await;
     let guests = alice.link_guests(space, link).await.unwrap();
     assert_eq!(guests, [dave.principal]);
     let members = alice.space_info(space).await.unwrap().members;
     assert!(!members.contains(&carol.principal));
+    gives_up_at_the_deadline(&carol, &carol_client, &again, &clock).await;
     for client in [bob_client, carol_client, dave_client] {
         client.stop().await.ok();
     }
     shutdown(world).await;
+}
+
+/// The server does not say that `guest` is barred from the link, or that it ended (§13.4). The guest
+/// goes on asking, and the link's creator gets no request from it.
+async fn asks_in_vain(
+    world: &World,
+    link: LinkId,
+    (guest, client): (&Member, &rtk_sdk::BrokerClient),
+    seen: &rtk_sdk::LinkRedemption,
+    clock: &common::OffClock,
+) {
+    let alice = &world.alice.endpoint;
+    for _ in 0..4 {
+        guest.endpoint.drive_pending_joins(client).await.unwrap();
+        alice.drive_pending_joins(&world.client).await.unwrap();
+        assert!(alice.link_redeemers(link).await.unwrap().is_empty());
+        clock.advance(DurationMs::from_mins(1));
+    }
+    let progress = guest.endpoint.join_progress(seen.request).await.unwrap();
+    let progress = progress.unwrap();
+    assert_eq!(progress.status, JoinStatus::Pending);
+    let why = progress.waiting.expect("why");
+    assert!(why.contains("ask for a new one"), "{why}");
+}
+/// The exchange of `seen` ends with the link, or after a day.
+async fn gives_up_at_the_deadline(
+    guest: &Member,
+    client: &rtk_sdk::BrokerClient,
+    seen: &rtk_sdk::LinkRedemption,
+    clock: &common::OffClock,
+) {
+    clock.advance(DurationMs::from_mins(31));
+    guest.endpoint.drive_pending_joins(client).await.unwrap();
+    let now = status(&guest.endpoint, seen).await;
+    assert_eq!(now, JoinStatus::NotAdmitted);
 }
 
 /// Both sides are restarted after every step of an approved join, and it still ends with one
@@ -251,13 +293,18 @@ async fn an_approved_join_survives_a_restart_of_either_side_at_every_step() {
     let (mut carol, mut carol_client) = stranger(&world, 333).await;
     let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
     let redemption = redeem(&world, &carol, &url).await.unwrap();
+    let waits = |at: Endpoint| async move {
+        let exchange = at.join_progress(redemption.request).await.unwrap();
+        exchange.is_some_and(|exchange| exchange.waiting.is_some())
+    };
     let mut decided = false;
+    let mut cut_off = false;
     let mut steps = 0;
     while status(&carol.endpoint, &redemption).await != JoinStatus::Admitted {
         steps += 1;
         assert!(steps < 40, "the join does not end");
-        // What a restart cut off while it was being sent goes again after five seconds at most, and
-        // the broker takes 30 sessions of a device in a minute.
+        // What a restart cut off once while it was being sent goes again after ten seconds at most,
+        // and the broker takes 30 sessions of a device in a minute.
         clock.advance(DurationMs::from_secs(5));
         common::stopped(&carol_client).await;
         carol.reopen(&world.pki).await;
@@ -269,7 +316,7 @@ async fn an_approved_join_survives_a_restart_of_either_side_at_every_step() {
             .await
             .unwrap();
 
-        world.client.stop().await.ok();
+        common::stopped(&world.client).await;
         world.alice.reopen(&world.pki).await;
         world.client = connect(&world, &world.alice);
         world.client.connected(WAIT).await.unwrap();
@@ -278,6 +325,17 @@ async fn an_approved_join_survives_a_restart_of_either_side_at_every_step() {
         if !decided && !alice.link_redeemers(link).await.unwrap().is_empty() {
             decide(&world, link, &redemption, CeremonyDecision::Confirm).await;
             decided = true;
+        }
+        // Each time it is cut off, the Add waits longer before it goes again (§10.1), and restarts
+        // that come faster than the broker answers keep it back for good. So only one cuts it off.
+        if waits(alice.clone()).await && std::mem::replace(&mut cut_off, true) {
+            let deadline = tokio::time::Instant::now() + WAIT;
+            while waits(alice.clone()).await {
+                assert!(tokio::time::Instant::now() < deadline, "the Add goes again");
+                clock.advance(DurationMs::from_secs(5));
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                alice.drive_pending_joins(&world.client).await.unwrap();
+            }
         }
     }
     let alice = &world.alice.endpoint;
@@ -400,10 +458,13 @@ async fn a_link_for_several_without_approval_opens_the_label_until_it_and_its_gu
 /// opened ticket, and it cannot be declared again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_revoked_link_admits_nobody_not_even_who_redeemed_it_before() {
-    let world = world().await;
+    let clock = common::OffClock::default();
+    let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
+    let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
+    let world = connect_world(pki, alice).await;
     let (space, thread, _bob, bob_client) = room(&world).await;
     let (carol, carol_client) = stranger(&world, 353).await;
-    let (dave, _dave_client) = stranger(&world, 354).await;
+    let (dave, dave_client) = stranger(&world, 354).await;
     let alice = &world.alice.endpoint;
     let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
     let ticket = dave
@@ -423,14 +484,10 @@ async fn a_revoked_link_admits_nobody_not_even_who_redeemed_it_before() {
     })
     .await;
     let (_, late) = dave.endpoint.redeem_join_ticket(ticket).await.unwrap();
-    drive(
-        &[(&dave.endpoint, &_dave_client)],
-        "the late redeemer is not admitted",
-        || async { status(&dave.endpoint, &late).await == JoinStatus::NotAdmitted },
-    )
-    .await;
+    asks_in_vain(&world, link, (&dave, &dave_client), &late, &clock).await;
+    gives_up_at_the_deadline(&dave, &dave_client, &late, &clock).await;
     assert_eq!(alice.space_info(space).await.unwrap().members.len(), 2);
-    for client in [bob_client, carol_client] {
+    for client in [bob_client, carol_client, dave_client] {
         client.stop().await.ok();
     }
     shutdown(world).await;
@@ -666,44 +723,93 @@ async fn a_made_up_redeemer_leaves_nothing_behind() {
     let world = world().await;
     let (space, thread, _bob, bob_client) = room(&world).await;
     let (carol, carol_client) = stranger(&world, 491).await;
-    let alice = &world.alice.endpoint;
     let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
-    let boxed = world.fetch(&url, true).await.unwrap();
-    let open = rtk_links::urls::OpenUrl::parse(&url).unwrap();
-    let certificate = alice.identity().await.unwrap().certificate.statement;
-    let opened =
-        rtk_links::ticket::open_box(&boxed, &open.fragment, None, &certificate, link).unwrap();
-    for n in [1u8, 2, 3] {
-        let key = rtk_crypto::SigningKey::generate(
-            &mut rtk_crypto::SeededRng::from_u64(n.into()),
-            rtk_crypto::KeyClass::Device,
-        );
-        let redemption = rtk_links::ticket::Redemption::sign(
-            link,
-            carol.principal,
-            rtk_types::DeviceId::from_bytes([n; 16]),
-            Some(rtk_proto::KeyPackageRef([n; 32])),
-            &key,
-        )
-        .unwrap();
-        let exchange = redemption.statement.exchange().unwrap();
-        let submission = rtk_links::tickets::TicketSubmission::new(
-            &opened.credential,
-            redemption,
-            b"nobody".to_vec(),
-        );
-        let body = submission.encode().unwrap();
-        let public = url.split('#').next().unwrap();
-        rtk_links::client::redeem_ticket(&world.holder(), public, body)
-            .await
-            .unwrap();
-        // The link admits one, so the next one gets its place only once this one was let go.
-        alice.drive_pending_joins(&world.client).await.unwrap();
-        assert!(alice.join_progress(exchange).await.unwrap().is_none());
-        assert!(alice.link_redeemers(link).await.unwrap().is_empty());
-    }
+    made_up_redeemers(&world, link, &url, 3).await;
     admit(&world, link, &url, &carol, &carol_client).await;
     for client in [bob_client, carol_client] {
+        client.stop().await.ok();
+    }
+    shutdown(world).await;
+}
+
+/// When a link would have to bar a 65th device, its creator revokes it and records why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_that_turned_too_many_away_ends() {
+    let world = world().await;
+    let (space, thread, _bob, bob_client) = room(&world).await;
+    let (carol, carol_client) = stranger(&world, 496).await;
+    let (dave, dave_client) = stranger(&world, 497).await;
+    let alice = &world.alice.endpoint;
+    let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+    made_up_redeemers(&world, link, &url, 64).await;
+    let seen = redeem(&world, &carol, &url).await.unwrap();
+    let parties = [
+        (&carol.endpoint, &carol_client),
+        (&dave.endpoint, &dave_client),
+        (alice, &world.client),
+    ];
+    drive(&parties, "the redemption", || async {
+        !alice.link_redeemers(link).await.unwrap().is_empty()
+    })
+    .await;
+    assert!(!alice.link_leaked(link).await.unwrap());
+    decide(&world, link, &seen, CeremonyDecision::Decline).await;
+    drive(&parties, "the no reaches the guest", || async {
+        status(&carol.endpoint, &seen).await == JoinStatus::NotAdmitted
+            && status(alice, &seen).await == JoinStatus::NotAdmitted
+    })
+    .await;
+    assert!(alice.link_leaked(link).await.unwrap());
+    let served = world.client.link_get(space, link, world.origin()).await;
+    assert_eq!(
+        served.unwrap().state,
+        rtk_links::machine::State::Revoked,
+        "nobody comes by it any more"
+    );
+    assert!(redeem(&world, &dave, &url).await.is_err());
+    for client in [bob_client, carol_client, dave_client] {
+        client.stop().await.ok();
+    }
+    shutdown(world).await;
+}
+
+/// A device admits 128 at a time. The guest it is admitting is one of them, once: beside 127 others
+/// it comes in, and beside 128 it waits until one of those is through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guest_counts_once_among_those_being_admitted() {
+    let world = world().await;
+    let (space, thread, _bob, bob_client) = room(&world).await;
+    let alice = &world.alice.endpoint;
+    let mut clients = vec![bob_client];
+    for (seed, others) in [(494, 127), (495, 128)] {
+        let (guest, client) = stranger(&world, seed).await;
+        let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+        alice.hold_admissions(space, others).await.unwrap();
+        if others == 128 {
+            let seen = redeem(&world, &guest, &url).await.unwrap();
+            let parties = [(&guest.endpoint, &client), (alice, &world.client)];
+            drive(&parties, "the redemption", || async {
+                !alice.link_redeemers(link).await.unwrap().is_empty()
+            })
+            .await;
+            decide(&world, link, &seen, CeremonyDecision::Confirm).await;
+            drive(&parties, "the guest waits", || async {
+                let progress = alice.join_progress(seen.request).await.unwrap().unwrap();
+                assert_eq!(progress.status, JoinStatus::Pending);
+                progress.waiting.as_deref() == Some("the next try, after `overloaded`")
+            })
+            .await;
+            alice.hold_admissions(space, 127).await.unwrap();
+            drive(&parties, "the guest joins", || async {
+                status(&guest.endpoint, &seen).await == JoinStatus::Admitted
+            })
+            .await;
+        } else {
+            admit(&world, link, &url, &guest, &client).await;
+        }
+        clients.push(client);
+    }
+    for client in clients {
         client.stop().await.ok();
     }
     shutdown(world).await;
@@ -907,6 +1013,137 @@ fn enrollment(world: &World, space: SpaceId) -> LinkCreate {
     input
 }
 
+/// A way to the world's server that holds the answer to the first connection until `go` is sent. Its
+/// own port, and when that answer is there.
+///
+/// TLS ends here, so the server's first byte is the beginning of its HTTP answer: whatever the
+/// network cuts the handshake or the request into, nothing of the answer passes before `go`.
+async fn slow_way(
+    world: &World,
+    go: tokio::sync::oneshot::Receiver<()>,
+) -> (u16, tokio::sync::oneshot::Receiver<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, copy, split};
+    use tokio::net::{TcpListener, TcpStream};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let own = listener.local_addr().unwrap().port();
+    let server = world.port;
+    let serves = std::sync::Arc::new(world.ca.issue_localhost().server_config());
+    let serves = tokio_rustls::TlsAcceptor::from(serves);
+    let calls = tokio_rustls::TlsConnector::from(std::sync::Arc::new(world.ca.client_config()));
+    let (answered, answer) = tokio::sync::oneshot::channel();
+    let mut first = Some((answered, go));
+    tokio::spawn(async move {
+        while let Ok((near, _)) = listener.accept().await {
+            let (serves, calls, held) = (serves.clone(), calls.clone(), first.take());
+            tokio::spawn(async move {
+                let (mut asks, mut hears) = split(serves.accept(near).await.unwrap());
+                let far = TcpStream::connect(("127.0.0.1", server)).await.unwrap();
+                let name = "127.0.0.1".try_into().unwrap();
+                let (mut says, mut far) = split(calls.connect(name, far).await.unwrap());
+                let request = async {
+                    copy(&mut asks, &mut far).await.ok();
+                    far.shutdown().await.ok();
+                };
+                let answer = async {
+                    if let Some((answered, go)) = held {
+                        let begins = says.read_u8().await.unwrap();
+                        answered.send(()).unwrap();
+                        go.await.unwrap();
+                        hears.write_u8(begins).await.unwrap();
+                    }
+                    copy(&mut says, &mut hears).await.ok();
+                    hears.shutdown().await.ok();
+                };
+                tokio::join!(request, answer);
+            });
+        }
+    });
+    (own, answer)
+}
+
+/// A device opens its enrollment link twice at once. While the first look-up is under way the second
+/// one ends, and the device redeems the link and its use is taken. The first one changes nothing of
+/// that: the device gets its identity, also after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_open_that_ends_late_does_not_undo_an_enrollment() {
+    let world = world().await;
+    let alice = &world.alice.endpoint;
+    let space = bare_space(&world).await;
+    let (go, gate) = tokio::sync::oneshot::channel();
+    let (port, answer) = slow_way(&world, gate).await;
+    let mut input = enrollment(&world, space);
+    input.enroll.as_mut().unwrap().approve_on_redeem = false;
+    let origin = format!("https://127.0.0.1:{port}");
+    let prepared = alice.prepare_link(input, origin, None).await.unwrap();
+    let created = world.client.create_link(prepared.link).await.unwrap();
+    let link = created.summary.declaration.link;
+    let credential = LinkCredential::parse(&created.credential.unwrap()).unwrap();
+    let url = credential.share_url().unwrap().to_string();
+    let network = common::loopback_network(&world.ca, world.pki.clock.clone(), &[port]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let keystore = std::sync::Arc::new(rtk_crypto::MemoryKeyStore::new());
+    let start = |seed| {
+        let store = rtk_store::EndpointStore::open(dir.path().join("endpoint.db")).unwrap();
+        (store, world.pki.config(keystore.clone(), seed))
+    };
+    let (store, config) = start(441);
+    let device = Endpoint::create(store, config).await.unwrap();
+    let late = tokio::spawn({
+        let (device, url, network) = (device.clone(), url.clone(), network.clone());
+        async move { device.open_enrollment_link(&url, None, &network).await }
+    });
+    tokio::time::timeout(WAIT, answer).await.unwrap().unwrap();
+
+    let (_, ticket) = device
+        .open_enrollment_link(&url, None, &network)
+        .await
+        .unwrap();
+    let principal = ticket.principal.unwrap();
+    let controllers = common::controllers(principal);
+    let presented = device
+        .present_enrollment_ticket(ticket, controllers, None, None, None)
+        .await
+        .unwrap();
+    let rtk_sdk::TicketPresented::Presentation(presentation) = presented else {
+        panic!("an agent needs no ceremony of its own")
+    };
+    let seen = device
+        .redeem_enrollment_link(link, *presentation)
+        .await
+        .unwrap();
+    let answer = device.enrollment_link_answer(link, &network).await.unwrap();
+    assert!(answer.is_none());
+    alice.drive_pending_joins(&world.client).await.unwrap();
+    let authority = &world.pki.authority;
+    let taken = world.client.approved_enrollments(authority).await.unwrap();
+    let approval = alice
+        .enroll_redeemer(&taken[0], authority.clone())
+        .await
+        .unwrap();
+    world
+        .client
+        .answer_enrollment(link, approval)
+        .await
+        .unwrap();
+
+    assert!(!late.is_finished());
+    go.send(()).unwrap();
+    assert_eq!(late.await.unwrap().unwrap().1.principal, Some(principal));
+    let held = device.enrollment_link_redemption(link).await.unwrap();
+    assert_eq!(held.unwrap().request, seen.request);
+    drop(device);
+    let (store, config) = start(442);
+    let device = Endpoint::open(store, config).await.unwrap();
+    let answer = device.enrollment_link_answer(link, &network).await.unwrap();
+    let Some(rtk_sdk::LinkAnswer::Approval(approval)) = answer else {
+        panic!("the identity its creator made")
+    };
+    let identity = device.install_link(*approval).await.unwrap();
+    assert_eq!(identity.credential.statement.principal_id, principal);
+    shutdown(world).await;
+}
+
 /// Once the use of an enrollment link was taken, nothing ends the enrollment: not the link's
 /// expiry, not that its creator loses the right, takes the yes back, leaves the space or starts
 /// again. The device gets its identity, and still can the next day (§4.2, §13.8).
@@ -1102,8 +1339,7 @@ async fn a_claim_that_cannot_work_is_let_go_and_shown() {
     let problem = alice.enrollment_link_problem(second).await.unwrap();
     assert_eq!(problem, Some(Outcome::DeviceDuplicate));
     alice.drive_pending_joins(&world.client).await.unwrap();
-    let answer = device.enrollment_link_answer(second, &network).await;
-    assert_eq!(refused(answer.map(drop)), Outcome::NotFound);
+    assert!(ticket_gone(&device, second, &network).await);
 
     // Nor does a claim somebody made up use the link up: its recovery signer is not bound.
     let forger = new_device(&world, 443).await;
@@ -1118,8 +1354,7 @@ async fn a_claim_that_cannot_work_is_let_go_and_shown() {
     let problem = alice.enrollment_link_problem(second).await.unwrap();
     assert_eq!(problem, Some(Outcome::NotAdmitted));
     alice.drive_pending_joins(&world.client).await.unwrap();
-    let answer = forger.enrollment_link_answer(second, &network).await;
-    assert_eq!(refused(answer.map(drop)), Outcome::NotFound);
+    assert!(ticket_gone(&forger, second, &network).await);
 
     let other = new_device(&world, 442).await;
     redeem_enrollment(&world, &other, &url).await;
@@ -1185,8 +1420,7 @@ async fn an_orgs_tickets_are_handed_over_one_link_each() {
     alice.drive_pending_joins(&world.client).await.unwrap();
     let network = world.holder();
     let (first, link, ..) = &made[0];
-    let answer = first.enrollment_link_answer(*link, &network).await;
-    assert_eq!(refused(answer.map(drop)), Outcome::NotFound);
+    assert!(ticket_gone(first, *link, &network).await);
     let (second, link, agent, n, _) = &made[1];
     let answer = second.enrollment_link_answer(*link, &network).await;
     let Some(rtk_sdk::LinkAnswer::OrgTicket(ticket, bearer)) = answer.unwrap() else {
@@ -1228,8 +1462,7 @@ async fn a_revoked_enrollment_link_makes_nobody() {
         let approved = world.client.approved_enrollments(&world.pki.authority);
         assert!(approved.await.unwrap().is_empty());
         assert!(alice.identity_facts(principal).await.is_err());
-        let answer = device.enrollment_link_answer(link, &network).await;
-        assert_eq!(refused(answer.map(drop)), Outcome::NotFound);
+        assert!(ticket_gone(&device, link, &network).await);
         eventually(alice, || async {
             alice.drive_pending_joins(&world.client).await.unwrap();
             alice
@@ -1297,8 +1530,7 @@ async fn an_enrollment_link_does_not_return_with_its_creators_right() {
     let approved = bob_client.approved_enrollments(&world.pki.authority);
     assert!(approved.await.unwrap().is_empty());
     assert_eq!(bob_client.enforce_links().await.unwrap(), [link]);
-    let answer = device.enrollment_link_answer(link, &network).await;
-    assert_eq!(refused(answer.map(drop)), Outcome::NotFound);
+    assert!(ticket_gone(&device, link, &network).await);
     bob_client.stop().await.ok();
     shutdown(world).await;
 }
@@ -1357,10 +1589,15 @@ async fn a_link_does_not_return_with_its_creators_right() {
 /// gives by itself. Once it is in, only removing it helps, and the answer says so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_yes_is_taken_back_until_the_guest_is_in() {
-    let world = world().await;
+    // The MLS library asks the machine's own clock whether a KeyPackage is valid yet, so the minutes
+    // that the test lets pass lie before now.
+    let clock = common::OffClock::new(-5 * 60 * 1000);
+    let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
+    let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
+    let world = connect_world(pki, alice).await;
     let (space, thread, _bob, bob_client) = open_room(&world).await;
     let alice = &world.alice.endpoint;
-    for (seed, taken_back) in [(393, true), (394, false)] {
+    for (seed, taken_back) in [(394, false), (393, true)] {
         let (guest, client) = stranger(&world, seed).await;
         let (link, url) = create(&world, request(&world, space, &[thread], false)).await;
         let seen = redeem(&world, &guest, &url).await.unwrap();
@@ -1379,6 +1616,14 @@ async fn a_yes_is_taken_back_until_the_guest_is_in() {
             .await;
             let again = alice.decide_redemption(seen.request, true).await;
             assert!(again.is_err() || !again.unwrap());
+            // Who was taken back does not come in by asking again.
+            let again = redeem(&world, &guest, &url).await.unwrap();
+            assert_ne!(again.request, seen.request);
+            asks_in_vain(&world, link, (&guest, &client), &again, &clock).await;
+            let (other, other_client) = stranger(&world, 497).await;
+            admit(&world, link, &url, &other, &other_client).await;
+            gives_up_at_the_deadline(&guest, &client, &again, &clock).await;
+            other_client.stop().await.ok();
         } else {
             admit(&world, link, &url, &guest, &client).await;
             let late = alice.decide_redemption(seen.request, false).await;
@@ -1496,5 +1741,108 @@ async fn a_redeemers_card_dated_ahead_waits_for_the_creators_clock() {
     .await;
     client.stop().await.ok();
     bob_client.stop().await.ok();
+    shutdown(world).await;
+}
+
+/// The network Welcome still needs the editor's facts after the editor has left.
+/// They are part of the signed handoff, outside the blob for current members.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_departed_signer_that_cannot_fit_refuses_before_the_add_or_ticket_use() {
+    let world = world().await;
+    let (space, thread, bob, b) = room(&world).await;
+    let alice = &world.alice.endpoint;
+    let (editor, e) = stranger(&world, 9121).await;
+    common::introduce(&world.alice, &editor).await;
+    common::introduce(&bob, &editor).await;
+    common::join(&world.pki, &world.alice, &world.client, &editor, space).await;
+    empower(&world, space, &editor, &["role:create"]).await;
+    let role = rtk_sdk::RoleWrite {
+        role: "callers".into(),
+        expected: rtk_types::Generation(0),
+        rights: rights(&["call:start"]),
+        constraints: Default::default(),
+        holders: [bob.principal].into(),
+        parents: Vec::new(),
+        expires: None,
+        reason: "allow calls".into(),
+        stop: Default::default(),
+    };
+    let write = editor
+        .endpoint
+        .write_role(space, role, rtk_sdk::RoleMutation::Create)
+        .await
+        .unwrap();
+    e.wait_accepted(write, WAIT).await.unwrap();
+    eventually(alice, || async {
+        alice.role_record(space, "callers".into()).await.is_ok()
+    })
+    .await;
+    let removal = alice.remove_device(space, editor.device).await.unwrap();
+    world.client.wait_accepted(removal, WAIT).await.unwrap();
+    assert_eq!(alice.space_info(space).await.unwrap().members.len(), 2);
+    let certificate = editor.endpoint.identity().await.unwrap().certificate;
+    let attributes = (0..10_000u32)
+        .map(|n| rtk_kt::KtAttribute::IdentityAttestation {
+            peer: editor.principal,
+            digest: rtk_crypto::sha256(&n.to_be_bytes()),
+        })
+        .collect();
+    let mut facts = editor.facts.clone();
+    facts.kt = vec![
+        world
+            .pki
+            .kt_with_attributes(certificate.statement, attributes),
+    ];
+    let bytes = rtk_codec::to_vec(&facts).unwrap().len();
+    assert!(bytes > 768 * 1024 && bytes < 1024 * 1024, "{bytes}");
+    alice.record_principal(facts).await.unwrap();
+
+    let (guest, g) = stranger(&world, 9122).await;
+    let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+    let seen = redeem(&world, &guest, &url).await.unwrap();
+    let parties = [(&guest.endpoint, &g), (alice, &world.client)];
+    drive(&parties, "redeemer waiting", || async {
+        !alice.link_redeemers(link).await.unwrap().is_empty()
+    })
+    .await;
+    decide(&world, link, &seen, CeremonyDecision::Confirm).await;
+    drive(&parties, "capacity refusal", || async {
+        for held in guest.endpoint.airlock().await.unwrap() {
+            if held.space == space {
+                common::accept_from_airlock(&guest, space).await;
+            }
+        }
+        status(alice, &seen).await == JoinStatus::Failed(Outcome::CapabilityAbsent)
+            && status(&guest.endpoint, &seen).await == JoinStatus::NotAdmitted
+    })
+    .await;
+    let info = world
+        .client
+        .link_get(space, link, world.origin())
+        .await
+        .unwrap();
+    assert_eq!(info.redemptions, 0);
+    assert_eq!(info.state, rtk_links::machine::State::Live);
+    assert_eq!(alice.space_info(space).await.unwrap().members.len(), 2);
+    assert!(guest.endpoint.space_info(space).await.is_err());
+
+    let newcomer = Member::enroll(&world.pki, 9123, PrincipalKind::Human).await;
+    common::introduce(&world.alice, &newcomer).await;
+    let invitation = alice.invite(space, newcomer.principal).await.unwrap();
+    let offer = match newcomer
+        .endpoint
+        .consider_invitation(invitation)
+        .await
+        .unwrap()
+    {
+        rtk_sdk::JoinDecision::Offer(offer) => *offer,
+        rtk_sdk::JoinDecision::Held { .. } => common::accept_from_airlock(&newcomer, space).await,
+        rtk_sdk::JoinDecision::Declined => panic!("group admission allowed"),
+    };
+    assert_eq!(refused(alice.admit(offer).await), Outcome::CapabilityAbsent);
+    assert_eq!(alice.space_info(space).await.unwrap().members.len(), 2);
+    for client in [b, e, g] {
+        client.stop().await.ok();
+    }
     shutdown(world).await;
 }

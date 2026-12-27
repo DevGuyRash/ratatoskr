@@ -148,6 +148,18 @@ async fn space_with_message_of(
     endpoint.publish_space(&world.client, space).await.unwrap();
     world.client.register_endpoint_state().await.unwrap();
     world.client.flush();
+    let message = snapshot_source(world, space, text).await;
+    // The author publishes that a snapshot of its messages is allowed (§12.9).
+    let consent = endpoint
+        .publish_derivative_consent(space, rtk_proto::DerivativeValue::Allow)
+        .await
+        .unwrap();
+    world.client.wait_accepted(consent, WAIT).await.unwrap();
+    (space, message)
+}
+
+async fn snapshot_source(world: &World, space: SpaceId, text: &str) -> MessageRef {
+    let endpoint = &world.alice.endpoint;
     let info = endpoint.space_info(space).await.unwrap();
     let mut compose = rtk_sdk::Compose::new(
         space,
@@ -161,21 +173,7 @@ async fn space_with_message_of(
     compose.derivative_policy.snapshot = rtk_proto::DerivativeValue::Allow;
     let outbox = endpoint.send(compose).await.unwrap();
     world.client.wait_accepted(outbox, WAIT).await.unwrap();
-    // The author publishes that a snapshot of its messages is allowed (§12.9).
-    let consent = endpoint
-        .publish_derivative_consent(space, rtk_proto::DerivativeValue::Allow)
-        .await
-        .unwrap();
-    world.client.wait_accepted(consent, WAIT).await.unwrap();
-    let message = endpoint
-        .history(space)
-        .await
-        .unwrap()
-        .into_iter()
-        .rfind(|entry| entry.kind == rtk_types::Kind::Text)
-        .expect("the message was accepted")
-        .message;
-    (space, message)
+    endpoint.sent_ref(outbox).await.unwrap()
 }
 
 fn view(space: SpaceId, messages: Vec<MessageRef>, level: LinkLevel, world: &World) -> LinkCreate {
@@ -339,6 +337,29 @@ async fn a_snapshot_names_the_delegate_that_wrote_a_message_for_its_author() {
     };
     assert_eq!(shown.author, world.alice.principal);
     assert_eq!(shown.on_behalf_of, Some(delegate));
+    #[cfg(feature = "surface")]
+    {
+        let view = endpoint.snapshot_view(shown.clone()).unwrap();
+        assert_eq!(view.on_behalf_of, Some(delegate));
+        assert_eq!(
+            view.copy_attribution,
+            Some(rtk_api::dto::CopyAttribution::LinkCreator)
+        );
+        assert_eq!(view.trust, rtk_api::dto::TrustFloorView::External);
+
+        // A creator can leave out the name even on this same delegated message.
+        let mut omitted = snapshot;
+        omitted.messages[0].on_behalf_of = None;
+        let decoded = Snapshot::decode(&omitted.encode().unwrap()).unwrap();
+        let view = endpoint
+            .snapshot_view(decoded.messages.into_iter().next().unwrap())
+            .unwrap();
+        assert_eq!(view.on_behalf_of, None);
+        assert_eq!(
+            view.copy_attribution,
+            Some(rtk_api::dto::CopyAttribution::Unknown)
+        );
+    }
     shutdown(world).await;
 }
 
@@ -518,6 +539,64 @@ async fn an_l2_link_opens_only_with_its_passphrase() {
         .revoke_link(made.space, made.prepared.link)
         .await
         .unwrap();
+    shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_link_declarations_preserve_certainty_only_while_sources_agree() {
+    let world = world().await;
+    let endpoint = &world.alice.endpoint;
+    let (space, first) = space_with_message(&world, "first source").await;
+    let second = snapshot_source(&world, space, "second source").await;
+    common::eventually(endpoint, || async {
+        endpoint.space_info(space).await.unwrap().cursor >= second.seq
+    })
+    .await;
+    let input = view(space, vec![first, second], LinkLevel::L1, &world);
+    let prepared = endpoint
+        .prepare_link(input, world.origin(), None)
+        .await
+        .unwrap();
+    let original = world
+        .client
+        .create_link(prepared.link)
+        .await
+        .unwrap()
+        .summary
+        .declaration;
+    let thread = endpoint.space_info(space).await.unwrap().main_thread;
+    let repeat = async |declaration: &rtk_links::machine::Declaration| {
+        let control = rtk_proto::Payload::Control(declaration.control_message().unwrap());
+        let sent = endpoint
+            .send(rtk_sdk::Compose::new(space, thread, control))
+            .await
+            .unwrap();
+        let seq = world.client.wait_accepted(sent, WAIT).await.unwrap();
+        common::eventually(endpoint, || async {
+            endpoint.space_info(space).await.unwrap().cursor >= seq
+        })
+        .await;
+    };
+
+    repeat(&original).await;
+    for message in [first, second] {
+        let answer = endpoint.message_disclosures(message).await.unwrap();
+        assert_eq!(answer.declared.len(), 1);
+        assert!(answer.summary().contains("Link holders who acquired"));
+    }
+
+    let mut changed = original.clone();
+    changed.scope = rtk_proto::ApprovalScope::Resolved(Vec::new());
+    // Replaying the first version after the conflict cannot settle it either.
+    for declaration in [&changed, &original] {
+        repeat(declaration).await;
+        for message in [first, second] {
+            let answer = endpoint.message_disclosures(message).await.unwrap();
+            assert!(answer.declared.is_empty());
+            assert!(answer.summary().contains("source selection is unavailable"));
+            assert!(!answer.summary().contains("Link holders who acquired"));
+        }
+    }
     shutdown(world).await;
 }
 
@@ -2701,7 +2780,19 @@ async fn a_controller_can_withdraw_each_class_without_losing_the_listing() {
         ),
     ] {
         clock.advance(DurationMs::from_hours(1));
-        world.client.edit_listing(edit).await.unwrap();
+        // The hour ends the session as well, and with it an answer on its way. An edit sets what
+        // it names, so it can be given again.
+        let edited = async {
+            loop {
+                match world.client.edit_listing(edit.clone()).await {
+                    Err(rtk_sdk::SdkError::Outcome(
+                        Outcome::OutcomeUnknown { .. } | Outcome::TargetUnavailable,
+                    )) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                    answered => break answered,
+                }
+            }
+        };
+        tokio::time::timeout(WAIT, edited).await.unwrap().unwrap();
         let response = world
             .plain(&format!("{}/v1/directory?q=Worker", world.origin()), false)
             .await;
@@ -3698,6 +3789,64 @@ async fn community_only_lists_after_the_signed_join_key_is_available() {
         cards
     );
     shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_for_a_first_policy_is_not_a_queued_handle() {
+    let world = world().await;
+    let endpoint = &world.alice.endpoint;
+    // A local space whose publication has not reached the broker.
+    let space = endpoint
+        .create_space(world.pki.template(SpaceTemplate::Paste), SpaceKind::Group)
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(40),
+        world.client.ensure_admission_key(space),
+    )
+    .await
+    .expect("bounded wait");
+    let outcome = result.unwrap_err().outcome();
+    shutdown(world).await;
+    assert_eq!(outcome, Outcome::TimedOut);
+}
+
+/// §13.9: the daemon looks after admission keys every other second, whatever else goes on. Wherever
+/// that falls while somebody makes the first handle of a space, both work on one key, and the handle
+/// names the one that the space's card shows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handle_made_during_the_upkeep_of_the_admission_key_names_the_only_key() {
+    for moment in 0..16 {
+        let world = world().await;
+        let endpoint = &world.alice.endpoint;
+        let space = bare_space_of(&world, SpaceTemplate::Paste).await;
+        let mut changes = endpoint.changes();
+        let upkeep = async {
+            // Each step of the making changes something, and then something else falls in between.
+            for _ in 0..moment {
+                let change = changes.changed();
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(500), change).await;
+            }
+            // What it cannot do now it does at its next turn.
+            let _ = endpoint.maintain_admission_keys(&world.client).await;
+        };
+        let handle = async {
+            world.client.ensure_admission_key(space).await?;
+            let input = handle_input(space, &world);
+            let prepared = endpoint.prepare_link(input, world.origin(), None).await?;
+            world.client.create_link(prepared.link).await
+        };
+        let ((), created) = tokio::join!(upkeep, handle);
+        let created = created.unwrap_or_else(|error| panic!("after {moment} changes: {error}"));
+        let key = endpoint.admission_public_key(space).await.unwrap();
+        assert_eq!(created.summary.declaration.admission_key, Some(key.public));
+        assert_eq!(
+            key.generation,
+            rtk_types::Generation(1),
+            "one key is enough"
+        );
+        shutdown(world).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

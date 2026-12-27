@@ -57,8 +57,10 @@ fn is_named(name: &str) -> bool {
         crate::join_link::ENDED_CONTROL,
         crate::reporting::CONTROL,
         crate::permission::ENDED_CONTROL,
-        crate::bridge_approval::ATTACHMENT,
-        crate::bridge_approval::DETACHED,
+        crate::bridge_approval::ATTACHMENT_CONTROL,
+        crate::bridge_approval::DETACHED_CONTROL,
+        crate::derivation::CONSENT_CONTROL,
+        crate::derivation::WIDENING_CONTROL,
     ]
     .contains(&name)
         || is_call_control(name)
@@ -93,7 +95,7 @@ pub(crate) fn takes_away(payload: &Payload) -> bool {
             crate::andon::ANDON_CONTROL,
             crate::andon::LEGACY_ANDON_CONTROL,
             crate::approval::REVOKE_CONTROL,
-            crate::bridge_approval::DETACHED,
+            crate::bridge_approval::DETACHED_CONTROL,
             crate::capability::CONTROL,
             crate::derivation::CONSENT_CONTROL,
             crate::governance::NARROWING_CONTROL,
@@ -240,6 +242,7 @@ fn check_form(
         || !body.refs.is_empty()
         || !body.attachments.is_empty()
         || !body.lineage.derived_from.is_empty()
+        || body.bridge_only
         || body.derivative_policy != Default::default()
         || body.effect_key.is_some()
     {
@@ -296,8 +299,10 @@ pub(crate) fn apply(
         | crate::capability::CONTROL
         | crate::join_link::CREATED_CONTROL
         | crate::join_link::ENDED_CONTROL
-        | crate::bridge_approval::ATTACHMENT
-        | crate::bridge_approval::DETACHED => false,
+        | crate::bridge_approval::ATTACHMENT_CONTROL
+        | crate::bridge_approval::DETACHED_CONTROL
+        | crate::derivation::CONSENT_CONTROL
+        | crate::derivation::WIDENING_CONTROL => false,
         _ => true,
     };
     let seq = annotation.statement.seq;
@@ -351,12 +356,18 @@ pub(crate) fn apply(
             crate::reporting::apply(ctx, space, &author, &roster, bytes)?;
             Effect::Bounded
         }
-        crate::bridge_approval::ATTACHMENT => {
+        crate::bridge_approval::ATTACHMENT_CONTROL => {
             crate::bridge_approval::apply_announced(ctx, space, &roster, &author, seq, bytes)?;
             Effect::Added
         }
-        crate::bridge_approval::DETACHED => {
+        crate::bridge_approval::DETACHED_CONTROL => {
             crate::bridge_approval::apply_detached(ctx, space, &author, seq, bytes)?;
+            Effect::Bounded
+        }
+        crate::derivation::CONSENT_CONTROL | crate::derivation::WIDENING_CONTROL => {
+            crate::derivation::apply_consent(ctx, space, author.principal, name, bytes)?;
+            let message = annotation.statement.message_ref();
+            crate::governance::consent_said(ctx, message, author.principal)?;
             Effect::Bounded
         }
         _ => return Err(Outcome::Malformed.into()),

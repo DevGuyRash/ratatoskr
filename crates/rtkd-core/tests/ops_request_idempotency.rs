@@ -111,3 +111,48 @@ async fn request_retries_survive_restart_and_never_create_a_second_request() {
         "only one request message is ever sequenced"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_wake_requires_distinct_named_members_before_it_can_bind_a_retry_key() {
+    let daemon = Daemon::start().await;
+    let up = daemon.up().await;
+    let space = up.solo.space;
+    let threads = completed(
+        daemon
+            .call::<ops::ThreadList>(&support::page(Some(space), 10))
+            .await,
+    );
+    let mut input = RequestSubmitRequest {
+        independently_reproducible_evidence: false,
+        space,
+        thread: threads.items[0].thread,
+        request: RequestId::from_bytes([81; 16]),
+        operation: "send".into(),
+        args: serde_json::json!({"text": "review"}),
+        capability_ref: None,
+        parent_request: None,
+        deadline: rtk_env::Clock::now(&rtk_env::SystemClock)
+            .saturating_add(DurationMs::from_mins(5)),
+        wake: WakeLevel::Normal,
+        targets: vec![],
+        idempotency_key: RequestId::from_bytes([82; 16]),
+    };
+    let outsider = rtk_types::PrincipalId::from_bytes([83; 16]);
+    for (targets, expected) in [
+        (vec![], Outcome::HeaderMismatch),
+        (vec![up.principal, up.principal], Outcome::HeaderMismatch),
+        (vec![up.principal, outsider], Outcome::NotAdmitted),
+    ] {
+        input.targets = targets;
+        outcome(daemon.call::<ops::RequestSubmit>(&input).await, expected);
+    }
+    input.targets = vec![up.principal];
+    input.wake = WakeLevel::None;
+    let submitted = completed(daemon.call::<ops::RequestSubmit>(&input).await);
+    assert_eq!(submitted.request, input.request);
+    input.wake = WakeLevel::Normal;
+    outcome(
+        daemon.call::<ops::RequestSubmit>(&input).await,
+        Outcome::CasConflict,
+    );
+}

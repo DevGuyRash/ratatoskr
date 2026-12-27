@@ -22,33 +22,28 @@ pub fn tighten_retention(
     outer: RetentionClass,
     inner: RetentionClass,
 ) -> Result<RetentionClass, Error> {
-    let ceiling = match (outer.ceiling(), inner.ceiling()) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    };
+    let ceiling = earlier(outer.ceiling(), inner.ceiling());
     RetentionClass::new(outer.floor().max(inner.floor()), ceiling)
         .ok_or(Error::Refused(Outcome::BurnConflictsRetentionFloor))
 }
 
-/// Resolve a sent object's signed class under the current envelope. A subsequent legal hold
-/// raises an old ceiling when necessary; deleted objects are never passed to this function.
-pub fn live_retention(
-    current: RetentionClass,
-    sent: RetentionClass,
-) -> Result<RetentionClass, Error> {
+/// Resolve an existing message or thread under today's policy (§8.3). A hold raises
+/// the signed ceiling if needed. The current ceiling then caps both signed bounds.
+pub fn live_retention(current: RetentionClass, sent: RetentionClass) -> RetentionClass {
+    let held = sent.ceiling().map(|end| end.max(current.floor()));
+    let ceiling = earlier(current.ceiling(), held);
     let floor = current.floor().max(sent.floor());
-    let ceiling = match (current.ceiling(), sent.ceiling()) {
+    let floor = ceiling.map_or(floor, |end| floor.min(end));
+    RetentionClass::new(floor, ceiling)
+        .expect("floor capped at the effective ceiling")
+        .with_attachment_deadline(sent.attachment_deadline())
+}
+
+fn earlier(a: Option<DurationMs>, b: Option<DurationMs>) -> Option<DurationMs> {
+    match (a, b) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
-    };
-    let ceiling = if current.floor() > sent.floor() {
-        ceiling.map(|c| c.max(floor))
-    } else {
-        ceiling
-    };
-    RetentionClass::new(floor, ceiling)
-        .map(|class| class.with_attachment_deadline(sent.attachment_deadline()))
-        .ok_or(Error::Refused(Outcome::BurnConflictsRetentionFloor))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -348,6 +343,8 @@ pub enum BurnCause {
     SecretExpiry,
     Explicit,
     OwnCopy,
+    /// The local source of a managed copy burned (§8.8).
+    SourceBurn,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -360,7 +357,7 @@ impl BurnCause {
     pub fn scope(self) -> BurnScope {
         match self {
             Self::Trigger(t) if t.is_per_principal() => BurnScope::RecipientLocal,
-            Self::OwnCopy => BurnScope::RecipientLocal,
+            Self::OwnCopy | Self::SourceBurn => BurnScope::RecipientLocal,
             _ => BurnScope::Global,
         }
     }
@@ -396,6 +393,30 @@ impl TriggerFacts {
             ..Self::default()
         }
     }
+    /// The endpoint verified the loss of a source of this local copy (§8.8).
+    pub fn source_burn(target: rtk_types::MessageRef, principal: PrincipalId) -> Self {
+        Self {
+            target: Some(target),
+            principal: Some(principal),
+            event: Some(BurnCause::SourceBurn),
+            ..Self::default()
+        }
+    }
+
+    /// The local counter or the broker confirmed that no further views remain (§8.4).
+    pub fn consumed(
+        target: rtk_types::MessageRef,
+        principal: PrincipalId,
+        class: &HeaderBurnClass,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            target: Some(target),
+            principal: Some(principal),
+            read_attempts: read_limit(class).ok_or(Error::Invalid("no per-principal trigger"))?,
+            ..Self::default()
+        })
+    }
+
     /// `principal` chose to burn its own copy (§8.2).
     pub fn own_copy(
         target: rtk_types::MessageRef,
@@ -476,7 +497,8 @@ pub(crate) fn evaluate(
         return Ok(BurnDecision::Keep);
     };
     let floor = envelope.floor_at(sequenced_at)?;
-    if now < floor {
+    // Without a floor nothing is held, also where this clock is behind the sequencer's.
+    if envelope.retention.floor() != DurationMs::ZERO && now < floor {
         if matches!(cause, BurnCause::Explicit | BurnCause::OwnCopy) && !class.hide_until_floor {
             return Err(Error::Refused(Outcome::BurnConflictsRetentionFloor));
         }
@@ -511,23 +533,22 @@ pub fn effective_envelope(
     {
         return Err(Error::Refused(Outcome::HeaderMismatch));
     }
+    // Inherited bounds follow the current policy. Keep only the message's
+    // stricter bounds when resolving its lifetime.
     let floor = if sent.floor() == at_send.retention.floor() {
-        current.retention.floor()
+        DurationMs::ZERO
     } else {
-        current.retention.floor().max(sent.floor())
+        sent.floor()
     };
     let ceiling = if sent.ceiling() == at_send.retention.ceiling() {
-        current.retention.ceiling()
+        None
     } else {
-        match (current.retention.ceiling(), sent.ceiling()) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
-    }
-    .map(|c| c.max(floor));
+        sent.ceiling()
+    };
+    let limits = RetentionClass::new(floor, ceiling)
+        .expect("removing inherited bounds only widens a valid class");
     Ok(Envelope {
-        retention: RetentionClass::new(floor, ceiling)
-            .ok_or(Error::Invalid("effective envelope"))?,
+        retention: live_retention(current.retention, limits),
         generation: current.generation,
     })
 }

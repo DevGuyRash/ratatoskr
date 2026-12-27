@@ -31,6 +31,7 @@ rtk-sdk.comparison/2
 rtk-sdk.contact-consent
 rtk-sdk.coordination
 rtk-sdk.copy-provenance
+rtk-sdk.departure
 rtk-sdk.derivative-consent
 rtk-sdk.derivative-narrowing
 rtk-sdk.derivative-widening

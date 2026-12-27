@@ -72,7 +72,9 @@ pub struct Cli {
     /// Start an owned daemon when no API token is configured.
     #[arg(long, global = true)]
     pub start_daemon: bool,
-    /// Bound each local API exchange; watches bound setup and each idle read.
+    /// Timeout per local API exchange (watches bound setup and each idle read).
+    /// Some commands allow longer. Paste allows at least 70 seconds per exchange and
+    /// retries up to twice after a timeout.
     #[arg(long, global = true, default_value_t = 60)]
     pub timeout_seconds: u64,
     #[command(subcommand)]
@@ -2516,6 +2518,76 @@ fn join_link_invocation(
     Ok(invocation)
 }
 
+const PASTE_UNFINISHED: &str = "The content may remain encrypted on the server until it expires. This command gave nobody a link. Running rtk paste again creates a new paste.";
+
+/// Only this invocation can repeat the same intent, including its expiry,
+/// upload IDs and any generated passphrase (§13.10).
+async fn send_paste(
+    client: &mut SurfaceClient,
+    invocation: &Invocation,
+    timeout: Duration,
+    shared: Option<&(PathBuf, Option<crate::session::Agent<'_>>)>,
+) -> Result<Vec<u8>, SurfaceError> {
+    for attempt in 0..3 {
+        if attempt != 0 {
+            for upload in &invocation.uploads {
+                crate::transfer::discard(client, upload.id, timeout).await;
+            }
+            eprintln!("Waiting for the server to finish this paste…");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            // A restarted shared daemon gives this caller a new transfer namespace.
+            // Never change an explicitly configured client into an owner session.
+            if let Some((state, agent)) = shared {
+                let reconnect = async {
+                    loop {
+                        match crate::session::connect(state, *agent, None).await {
+                            Ok((next, _)) => return Ok(next),
+                            Err(SurfaceError::NoDaemon) => {
+                                tokio::time::sleep(Duration::from_millis(200)).await
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                };
+                *client = tokio::time::timeout(Duration::from_secs(15), reconnect)
+                    .await
+                    .map_err(|_| SurfaceError::TimedOut)??;
+            }
+            for upload in &invocation.uploads {
+                if let Err(outcome) = crate::transfer::upload(client, upload, timeout).await {
+                    return serde_json::to_vec(&reported(
+                        OperationId::Paste,
+                        outcome,
+                        Some(PASTE_UNFINISHED),
+                    ))
+                    .map_err(|_| SurfaceError::Malformed);
+                }
+            }
+        }
+        let response = client
+            .call(OperationId::Paste.spec(), &invocation.arguments, timeout)
+            .await;
+        match &response {
+            Err(SurfaceError::TimedOut) => {}
+            Ok(body) => {
+                let mut value: Value =
+                    serde_json::from_slice(body).map_err(|_| SurfaceError::OutcomeUnknown)?;
+                if value["reply"]["outcome"] == Outcome::TimedOut.to_string() {
+                    continue;
+                }
+                if attempt != 0 && value["reply"]["status"] == "reported" {
+                    let reason = value["reply"]["reason"].as_str().unwrap_or_default();
+                    value["reply"]["reason"] = format!("{reason} {PASTE_UNFINISHED}").into();
+                    return serde_json::to_vec(&value).map_err(|_| SurfaceError::Malformed);
+                }
+                return response;
+            }
+            _ => return response,
+        }
+    }
+    Err(SurfaceError::TimedOut)
+}
+
 /// `rtk paste [--once] [--passphrase] [--expire 1d] < file` (§13.10).
 fn paste_invocation(args: &PasteArgs) -> Result<Invocation, SurfaceError> {
     use std::io::Read;
@@ -2624,7 +2696,7 @@ async fn seal_deposit(
     invocation: &mut Invocation,
     deposit: crate::Deposit,
     state_dir: Option<&Path>,
-) -> Result<(), (Outcome, String)> {
+) -> Result<(), NativeRefusal> {
     let malformed = |what: &str| (Outcome::Malformed, what.to_owned());
     let passphrase = deposit
         .passphrase
@@ -3035,10 +3107,34 @@ async fn native_kt_checkpoint(
     })
 }
 
+/// Why a link was not opened, and after how long trying again may help.
+struct NativeRefusal {
+    outcome: Outcome,
+    reason: String,
+    retry_after: Option<rtk_types::DurationMs>,
+}
+impl NativeRefusal {
+    fn emit(self, operation: OperationId, json_mode: bool) -> i32 {
+        let mut value = reported(operation, self.outcome, Some(&self.reason));
+        value["reply"]["retry_after"] = serde_json::json!(self.retry_after);
+        emit_line(render(&value, json_mode));
+        response_exit_code(&value)
+    }
+}
+impl From<(Outcome, String)> for NativeRefusal {
+    fn from((outcome, reason): (Outcome, String)) -> Self {
+        Self {
+            outcome,
+            reason,
+            retry_after: None,
+        }
+    }
+}
+
 async fn native_open(
     native: NativeOpen,
     state_dir: Option<&Path>,
-) -> Result<rtk_links::linkbox::OpenedBox, (Outcome, String)> {
+) -> Result<rtk_links::linkbox::OpenedBox, NativeRefusal> {
     let state = state_dir
         .map(Path::to_owned)
         .unwrap_or_else(crate::default_state_dir);
@@ -3073,7 +3169,13 @@ async fn native_open(
         },
     )
     .await
-    .map_err(|error| (error.outcome(), "link box fetch".to_owned()))?;
+    .map_err(|error| NativeRefusal {
+        outcome: error.outcome(),
+        reason: error
+            .explanation()
+            .unwrap_or_else(|| "link box fetch".to_owned()),
+        retry_after: error.retry_after(),
+    })?;
     let link = rtk_links::urls::PublicLinkUrl::parse(url.destination().url())
         .map_err(|error| (error.outcome(), "link public URL".to_owned()))?
         .id();
@@ -3093,10 +3195,10 @@ async fn native_open(
     let lookup = native_kt_lookup(&fetcher, &origin, creator).await?;
     let checkpoint = native_kt_checkpoint(&fetcher, &origin).await?;
     if checkpoint.head().origin != trust.origin {
-        return Err((Outcome::PolicyInputStale, "KT origin mismatch".to_owned()));
+        return Err((Outcome::PolicyInputStale, "KT origin mismatch".to_owned()).into());
     }
     let now = rtk_env::SystemClock.now();
-    compute
+    let opened = compute
         .submit(move || {
             let freshness = rtk_kt::evaluate_freshness(
                 &checkpoint,
@@ -3113,7 +3215,8 @@ async fn native_open(
         .map_err(|error| (error.outcome(), "link provenance".to_owned()))?
         .await
         .map_err(|error| (error.outcome(), "link provenance".to_owned()))?
-        .map_err(|error| (error.outcome(), "link provenance".to_owned()))
+        .map_err(|error| (error.outcome(), "link provenance".to_owned()))?;
+    Ok(opened)
 }
 
 fn emit_native_open(
@@ -3175,7 +3278,9 @@ fn render_snapshot(snapshot: &rtk_links::snapshot::Snapshot) -> Vec<u8> {
     for message in &snapshot.messages {
         out.push_str(&message.author.to_string());
         if let Some(delegate) = &message.on_behalf_of {
-            out.push_str(&format!(" (written by its delegate {delegate})"));
+            out.push_str(&format!(" (link creator names delegate {delegate})"));
+        } else {
+            out.push_str(" (delegate attribution unknown)");
         }
         out.push_str(&format!(" at {:?}\n", message.at));
         match &message.payload {
@@ -4938,21 +5043,14 @@ where
         .clone()
         .or_else(|| daemon_state_for_socket(&socket, None, explicit_socket).ok());
     if let Some(deposit) = invocation.deposit.take()
-        && let Err((outcome, reason)) =
-            seal_deposit(&mut invocation, deposit, trusting.as_deref()).await
+        && let Err(refusal) = seal_deposit(&mut invocation, deposit, trusting.as_deref()).await
     {
-        let value = reported(operation, outcome, Some(&reason));
-        emit_line(render(&value, cli.json));
-        return response_exit_code(&value);
+        return refusal.emit(operation, cli.json);
     }
     if let Some(native) = invocation.native_open.take() {
         return match native_open(native, trusting.as_deref()).await {
             Ok(opened) => emit_native_open(operation, opened, cli.json),
-            Err((outcome, reason)) => {
-                let value = reported(operation, outcome, Some(&reason));
-                emit_line(render(&value, cli.json));
-                response_exit_code(&value)
-            }
+            Err(refusal) => refusal.emit(operation, cli.json),
         };
     }
     let authorization = if let Some(installed) = &installed {
@@ -4988,7 +5086,9 @@ where
     let service_socket = socket.clone();
     let mut lease = None;
     let mut stop = None;
-    let client = if let Some(client) = configured {
+    let paste = operation == OperationId::Paste && !invocation.uploads.is_empty();
+    let mut shared_paste = None;
+    let mut client = if let Some(client) = configured {
         if cli.agent.is_some() {
             let error = SurfaceError::TwoAgents;
             let value = reported(operation, error.outcome(), Some(&error.to_string()));
@@ -5026,7 +5126,13 @@ where
         }
         let connected =
             match daemon_state_for_socket(&socket, cli.state_dir.as_deref(), explicit_socket) {
-                Ok(state) => crate::session::connect(&state, agent, start).await,
+                Ok(state) => {
+                    let result = crate::session::connect(&state, agent, start).await;
+                    if paste && matches!(result, Ok((_, None))) {
+                        shared_paste = Some((state, agent));
+                    }
+                    result
+                }
                 Err(error) => Err(error),
             };
         match connected {
@@ -5123,7 +5229,7 @@ where
     }
     // A deposit is answered once its receiver took it, which may take most of a minute (§13.5).
     let least = match operation {
-        OperationId::LinkPost => 70,
+        OperationId::LinkPost | OperationId::Paste => 70,
         // A device whose clock is a little off waits up to a minute for the other's.
         OperationId::Enroll => ENROLL_PATIENCE,
         OperationId::Up => rtkd_core::supervisor::START_PATIENCE.as_secs(),
@@ -5156,10 +5262,22 @@ where
                 Some(EnrollLink::AdmitDevice { .. } | EnrollLink::Approve { .. })
             )
         });
+    if paste && stop.is_none() {
+        stop = crate::Stop::listen().ok();
+    }
     let begun = std::time::Instant::now();
     let bodies = loop {
-        let call = client.call(operation.spec(), &invocation.arguments, call_timeout);
         let call = async {
+            if paste {
+                return send_paste(
+                    &mut client,
+                    &invocation,
+                    call_timeout,
+                    shared_paste.as_ref(),
+                )
+                .await;
+            }
+            let call = client.call(operation.spec(), &invocation.arguments, call_timeout);
             match operation {
                 OperationId::Up => crate::patiently("The installation is being set up", call).await,
                 OperationId::Enroll if links_device => {
@@ -5174,7 +5292,15 @@ where
         };
         let result = match await_with_daemon_shutdown(&mut stop, &mut lease, call).await {
             Ok(result) => result,
-            Err(()) => return 130,
+            Err(()) => {
+                if paste {
+                    eprintln!("{PASTE_UNFINISHED}");
+                    for upload in &invocation.uploads {
+                        crate::transfer::discard(&client, upload.id, Duration::from_secs(1)).await;
+                    }
+                }
+                return 130;
+            }
         };
         // One step of it met a limit of its own. What is done is kept, and the next call goes on.
         if operation == OperationId::Up
@@ -5211,6 +5337,10 @@ where
         Err(error) => {
             let error = crate::session::unanswered(&client, &mut lease, error).await;
             let reason = match (&error, operation) {
+                (SurfaceError::TimedOut, _) if paste => {
+                    format!("The paste was not confirmed in time. {PASTE_UNFINISHED}")
+                }
+                _ if paste => format!("{error}. {PASTE_UNFINISHED}"),
                 (SurfaceError::Malformed, _) => expected_arguments(operation),
                 (SurfaceError::DaemonDied, _) => error.to_string(),
                 (_, OperationId::Up) => format!(
@@ -5381,6 +5511,9 @@ where
                     }
                 }
                 Ok(None) => {}
+                Err(outcome) if paste => {
+                    value = reported(operation, outcome, Some(PASTE_UNFINISHED))
+                }
                 Err(outcome) => value = reported(operation, outcome, Some("link handoff")),
             }
         }
@@ -5477,9 +5610,18 @@ async fn submit_claim(client: &SurfaceClient, value: &mut Value) {
         Err(_) => None,
     };
 
+    const MANUAL: &str = "Carry `claim` to the operator, who runs `rtk enroll --redeem CLAIM`, then run `rtk enroll --accept APPROVAL` here with the approval that prints.";
     let carried = match answer {
-        Some(answer) => {
-            // No authority was reached, or this machine is connected to none.
+        Some(mut answer) => {
+            // Delivery is unknown. Keep both the timeout and the exact submitted claim.
+            if answer["reply"]["outcome"] == Outcome::TimedOut.to_string() {
+                answer["reply"]["result"] = serde_json::json!({
+                    "claim": claim,
+                    "next": format!("The authority may already have acted. Repeat the same command on this machine to resume, or complete enrollment by hand. {MANUAL}"),
+                });
+                *value = answer;
+                return;
+            }
             let unsent = ["target-unavailable", "policy-input-stale"]
                 .iter()
                 .any(|outcome| answer["reply"]["outcome"] == *outcome);
@@ -5501,7 +5643,7 @@ async fn submit_claim(client: &SurfaceClient, value: &mut Value) {
         Some(rtk_sdk::CLOCKS_APART) => "Set both clocks right, then repeat the same enrollment command on this machine.".into(),
         Some(rtk_sdk::DATED_AHEAD) => "Wait a minute, then repeat the same enrollment command on this machine.".into(),
         Some(rtkd_core::identity::ENROLL_TLS) => "Check the clock and server certificate, then repeat the same enrollment command on this machine.".into(),
-        _ => "Carry `claim` to the operator, who runs `rtk enroll --redeem CLAIM`, then run `rtk enroll --accept APPROVAL` here with the approval that prints. Or run the same command again when the organization's server is reachable.".into(),
+        _ => format!("{MANUAL} Or run the same command again when the organization's server is reachable."),
     });
 }
 
@@ -5600,6 +5742,10 @@ mod tests {
             .map(|line| line.contains(&delegate.to_string()))
             .collect();
         assert_eq!(named, [false, true], "{shown}");
+        assert!(shown.contains(&format!("{author} (delegate attribution unknown)")));
+        assert!(shown.contains(&format!(
+            "{author} (link creator names delegate {delegate})"
+        )));
     }
 
     #[test]

@@ -1964,7 +1964,7 @@ async fn reconcile(
 
 struct Team {
     broker: common::SqliteBroker,
-    clock: ManualClock,
+    clock: common::OffClock,
     pki: Pki,
     alice: Member,
     bob: Member,
@@ -1976,8 +1976,9 @@ struct Team {
 }
 
 async fn team(seed: u64, carol_kind: PrincipalKind) -> Team {
-    let start = SystemClock.now().as_millis() - DurationMs::from_mins(30).as_millis();
-    let clock = ManualClock::new(Timestamp::from_millis(start));
+    // It runs: the members change the space's epoch at the same time, and a send that this refuses
+    // goes again a moment later. A test can still pass time, and stay behind the system's.
+    let clock = common::OffClock::new(-1_800_000);
     let pki = Pki::new(Arc::new(clock.clone()));
     let broker = pki.sqlite_broker();
     let alice = Member::enroll(&pki, seed, PrincipalKind::Human).await;
@@ -4363,8 +4364,8 @@ async fn a_clock_set_back_hides_no_second_unknown() {
             .is_none()
     })
     .await;
-    t.clock
-        .set(Timestamp::from_millis(first.time.as_millis() - 1));
+    // A minute behind the first attempt, which is moments ago.
+    t.clock.set(-1_860_000);
     let second = attempt().await;
     assert!(second.time < first.time && second.attempt_id != first.attempt_id);
     // Carol has only sealed copies. She must see the second attempt even
@@ -5568,5 +5569,126 @@ async fn a_token_alone_cannot_settle_an_attempt_absent_from_replay() {
     );
     t.a.close().await;
     t.b.close().await;
+    t.c.close().await;
+}
+
+/// §20.1. A later declaration on the replaying member cannot undo a human
+/// confirmation. Disconnect before settlement so only journal replay can settle it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replay_uses_the_confirming_devices_posture_at_decision_time() {
+    use rtk_proto::Signed;
+    use rtk_types::ControllerSeparation::Cc3;
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(4841, PrincipalKind::Human).await;
+    let (request, _) = unknown_effect(&t, 54).await;
+    t.b.close().await;
+    let bob = EffectRunner::new(t.bob.endpoint.clone());
+    let mut later = t
+        .bob
+        .endpoint
+        .posture(t.alice.device)
+        .await
+        .unwrap()
+        .unwrap()
+        .statement;
+    reconcile(&t.alice, &t.a, t.space, request, Resolution::Abandoned)
+        .await
+        .unwrap();
+    t.clock.advance(DurationMs::from_secs(1));
+    later.at = t.clock.now();
+    later.generation = Generation(later.generation.0 + 1);
+    later.declaration.controller_separation = Cc3;
+    for controller in &mut later.controllers {
+        controller.separation = Cc3;
+        controller.on_agent_host = true;
+    }
+    let later = Signed::sign(later, &t.pki.root).unwrap();
+    t.bob.endpoint.record_posture(later.clone()).await.unwrap();
+    assert!(
+        bob.unreconciled_attempt(t.space, request)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    t.broker.replay_evidence(&t.bob.endpoint, t.space).await;
+    assert!(
+        bob.unreconciled_attempt(t.space, request)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        t.bob.endpoint.posture(t.alice.device).await.unwrap(),
+        Some(later)
+    );
+    t.a.close().await;
+    t.c.close().await;
+}
+
+/// A valid declaration about another device proves nothing about the confirmer,
+/// even with a fresh outer signature and a locally stored valid posture.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replay_refuses_a_reconciliation_with_another_devices_posture() {
+    use rtk_crypto::KeyStore;
+    use rtk_proto::{EvidenceEvent, JournalEntry, Signed};
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(4851, PrincipalKind::Human).await;
+    let (request, _) = unknown_effect(&t, 55).await;
+    t.b.close().await;
+    reconcile(&t.alice, &t.a, t.space, request, Resolution::Abandoned)
+        .await
+        .unwrap();
+
+    let mut entries = t.broker.evidence_entries(t.space).await;
+    let last = entries.pop().unwrap();
+    let EvidenceEvent::Reconciliation(record) = EvidenceEvent::from_body(last.body()).unwrap()
+    else {
+        panic!("the final entry settles the attempt");
+    };
+    let mut decision = record.statement;
+    let other = t
+        .carol
+        .endpoint
+        .posture(t.carol.device)
+        .await
+        .unwrap()
+        .unwrap();
+    decision.ceremony.as_mut().unwrap().posture = Some(rtk_codec::to_vec(&other).unwrap().into());
+    let key = t
+        .alice
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let event = EvidenceEvent::Reconciliation(Signed::sign(decision, &key).unwrap());
+    let previous = entries.last().unwrap().head();
+    entries.push(
+        JournalEntry::after(
+            &previous,
+            last.generation(),
+            event.dedup_key().unwrap(),
+            event.to_body().unwrap(),
+        )
+        .unwrap(),
+    );
+    let endpoint = &t.bob.endpoint;
+    let nonce = endpoint.begin_evidence_replay(t.space).await.unwrap();
+    let head = endpoint.replay_evidence(t.space, entries).await.unwrap();
+    let proof = t.broker.signs(rtk_sdk::EvidenceHead {
+        space: t.space,
+        nonce,
+        head,
+        at: t.pki.now(),
+        claims: [(request, Generation(1))].into(),
+    });
+    endpoint.finish_evidence_replay(proof, None).await.unwrap();
+    assert!(
+        EffectRunner::new(endpoint.clone())
+            .unreconciled_attempt(t.space, request)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    t.a.close().await;
     t.c.close().await;
 }

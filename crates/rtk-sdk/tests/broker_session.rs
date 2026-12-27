@@ -395,7 +395,8 @@ async fn nothing_leaves_before_the_last_page_was_read() {
 
 /// Bob's machine slept for a while. What Alice asked for meanwhile counts when it wakes: his device
 /// reads the authority feeds again before it reads the request (§5.1). Carol's device never reads
-/// them. It takes the request as it did before, and reads on in the space.
+/// them. It holds the request, which feeds may still come for, and reads on in the space once the
+/// request's deadline has passed (§3.9: never judged by old facts, §6.5).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_request_sent_while_a_device_slept_counts_when_it_wakes() {
     let clock = rtk_env::ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
@@ -442,15 +443,22 @@ async fn a_request_sent_while_a_device_slept_counts_when_it_wakes() {
 
     let b = BrokerClient::start(bob.endpoint.clone(), world.connector());
     let c = BrokerClient::start(carol.endpoint.clone(), world.connector());
-    for member in [&bob, &carol] {
-        eventually(&member.endpoint, || async {
-            member.endpoint.body(after).await.is_ok()
-        })
-        .await;
-    }
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.body(after).await.is_ok()
+    })
+    .await;
     let history = bob.endpoint.history(space).await.unwrap();
     let row = history.iter().find(|row| row.message == asked).unwrap();
     assert_eq!(row.status, rtk_sdk::HistoryStatus::Validated);
+
+    let slow = &carol.endpoint;
+    c.connected(WAIT).await.unwrap();
+    assert!(slow.space_info(space).await.unwrap().cursor < asked.seq);
+    assert!(slow.refusal(asked).await.unwrap().is_none());
+    clock.advance(hour);
+    eventually(slow, || async { slow.body(after).await.is_ok() }).await;
+    let refused = slow.refusal(asked).await.unwrap().unwrap();
+    assert_eq!(refused.outcome, Outcome::TimedOut);
     close_broker_client(a).await;
     b.close().await;
     c.close().await;
@@ -995,4 +1003,83 @@ async fn sender_can_export_both_signed_deletion_claims_after_a_live_burn() {
     .await;
     close_broker_client(a).await;
     close_broker_client(b).await;
+}
+
+/// A bundle that left before the source of its summary burned can still reach the broker through
+/// another member (§5.1, §8.8). Whether or not it does, and whether or not this device has signed
+/// its later messages again meanwhile, its chain follows what the broker took and they all leave
+/// (§8.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_burned_summary_that_left_in_a_bundle_does_not_stop_its_sender() {
+    for (carried, signed_again) in [(false, false), (true, false), (true, true)] {
+        let world = Deployment::start().await;
+        let alice = member(&world, 7391).await;
+        let bob = member(&world, 7392).await;
+        introduce(&alice, &bob).await;
+        let a = world.client(&alice).await;
+        let b = world.client(&bob).await;
+        let space = world.team((&alice, &a), &[(&bob, &b)]).await;
+        a.refresh_authority().await.unwrap();
+        b.refresh_authority().await.unwrap();
+        let source = sent(&alice, &a, space).await;
+        let within = rtk_proto::DerivativeValue::WithinSpace;
+        let consent = alice.endpoint.publish_derivative_consent(space, within);
+        let consent = consent.await.unwrap();
+        a.wait_accepted(consent, WAIT).await.unwrap();
+        close_broker_client(a).await;
+
+        let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+        let say = |text: &str| alice.endpoint.send_text(space, thread, text.into());
+        let export = || async {
+            let all = Seq(u64::MAX);
+            let files = alice
+                .endpoint
+                .export_bundle(space, all, rtk_proto::MAX_BUNDLE_LEN, 128);
+            files.await.unwrap().remove(0)
+        };
+        let summary = alice
+            .endpoint
+            .summarize(space, thread, vec![source], "carried summary".into())
+            .await
+            .unwrap();
+        let beside = say("beside").await.unwrap();
+        let file = export().await;
+        alice.endpoint.burn_local(source).await.unwrap();
+        let later = say("later").await.unwrap();
+        if signed_again {
+            // The first pass takes the summary out, the second signs what follows it.
+            export().await;
+            export().await;
+        }
+        if carried {
+            let taken = b.import_bundle(file).await.unwrap();
+            assert_eq!(taken.items.len(), 2);
+            assert!(taken.items.iter().all(|item| item.outcome.is_none()));
+        }
+
+        let a = BrokerClient::start(alice.endpoint.clone(), world.connector());
+        let mut place = Seq(0);
+        for id in [beside, later, say("last").await.unwrap()] {
+            let next = a.wait_accepted(id, WAIT).await.unwrap();
+            assert!(next > place, "in the order they were written");
+            place = next;
+            let message = alice.endpoint.sent_ref(id).await.unwrap();
+            eventually(&bob.endpoint, || async {
+                bob.endpoint.body(message).await.is_ok()
+            })
+            .await;
+        }
+        let status = alice.endpoint.outbox_status(summary).await.unwrap();
+        if carried {
+            assert!(matches!(status, OutboxStatus::Accepted { .. }));
+            let kept = alice.endpoint.sent_ref(summary).await.unwrap();
+            assert!(alice.endpoint.body(kept).await.is_err(), "burned here");
+        } else {
+            assert_eq!(status, OutboxStatus::Failed(Outcome::TargetBurned));
+        }
+        let info = alice.endpoint.space_info(space).await.unwrap();
+        assert_eq!(info.state, rtk_sdk::SpaceState::Active);
+        a.close().await;
+        close_broker_client(b).await;
+    }
 }

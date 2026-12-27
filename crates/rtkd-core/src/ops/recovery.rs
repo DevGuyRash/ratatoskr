@@ -70,7 +70,7 @@ async fn status(
     {
         Some(recovery) => Some(RecoveredFromView {
             source: recovery.source,
-            excluded: recovery.excluded,
+            excluded: recovery.excluded.into_iter().collect(),
             agreed: recovery.checkpoint,
             carried: endpoint
                 .recovered_history(space)

@@ -18,6 +18,7 @@ use rtk_proto::{AttemptAck, CursorEnd, CursorRead, RevocationId, RevocationTarge
 use rtk_types::{EffectClass, Generation, Outcome, PrincipalId, Seq, UnknownReason};
 
 on_both! {
+    an_older_primary_never_serves_even_after_restore => older_layout;
     a_crash_between_append_and_apply_is_repaired_before_serving => crash_after_append;
     a_broken_authority_chain_starts_fail_closed_with_cursor_reads_only => broken_authority_chain;
     an_incomplete_evidence_journal_fails_closed_and_marks_evidence_gaps => evidence_gap;
@@ -42,6 +43,28 @@ on_both! {
     a_server_that_another_replaced_leaves_the_key_transparency_log_usable => kt_two_servers;
     a_crash_between_a_key_transparency_record_and_the_log_is_completed => kt_crash;
     a_first_lease_the_journal_did_not_take_is_tried_again => first_lease_failed;
+}
+
+async fn older_layout(env: Env) {
+    use rtk_types::HasOutcome;
+
+    let path = write_config(&env, &env.path("broker"), "");
+    let config = rtk_broker::BrokerConfig::load(&path).unwrap();
+    let broker = rtk_broker::launch(&config, false).await.unwrap();
+    broker.shutdown().await;
+    // An otherwise current primary can also carry an incompatible revision.
+    for change in [
+        "UPDATE rtk_primary_layout SET version=0",
+        "DROP TABLE rtk_primary_layout",
+    ] {
+        env.execute(Db::Primary, change, &[]).await;
+        for restored in [false, true] {
+            let error = rtk_broker::launch(&config, restored).await.err().unwrap();
+            assert_eq!(error.outcome(), Outcome::CapabilityAbsent);
+            assert!(error.to_string().contains("development build"));
+            assert!(error.to_string().contains("Set it up anew"));
+        }
+    }
 }
 
 /// A link service that serves every link, a frame service that answers every frame, and a sink
@@ -1767,6 +1790,15 @@ async fn expelled(env: Env) {
         .call(&expel(member.principal, member.principal).revocation)
         .await;
     assert_eq!(refused(&reply), Outcome::PolicyDenied);
+    // The principal about to be expelled is the only administrator.
+    let mut owner = Client::connect(broker.addr, &env.ca, &member).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut session]).await;
+    let removal = commit(&operator, space, 1, Generation(1), &[], &[member.device]);
+    assert_eq!(
+        refused(&session.call(&removal).await),
+        Outcome::PolicyDenied
+    );
+    owner.close().await;
     let still = Client::connect(broker.addr, &env.ca, &member).await;
     still.close().await;
 
@@ -1774,6 +1806,7 @@ async fn expelled(env: Env) {
         .call(&expel(member.principal, member.principal))
         .await;
     open_or_refusal::<AuthorityAck>(&reply).unwrap();
+    open_or_refusal::<rtk_proto::SendAccepted>(&session.call(&removal).await).unwrap();
     // The members of its spaces read the authority's word in its journal. The authority of another
     // access puts none there.
     let word = |access: PrincipalId| {
