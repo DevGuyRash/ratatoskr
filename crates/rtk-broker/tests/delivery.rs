@@ -42,6 +42,7 @@ on_both! {
     a_removed_device_learns_of_it_however_many_left_after_it => removed_before_many;
     what_recipients_report_waits_for_a_sender_that_is_away => reports_while_away;
     attachments_move_as_encrypted_chunks => attachments;
+    kept_files_count_from_upload_until_notified => upload_floor;
     timed_blob_holds_need_authority_and_a_live_file => timed_blob_holds;
     a_stalled_hold_leaves_other_spaces_timed_blobs_available => independent_deadlines;
     a_burst_past_the_fan_out_limit_gets_overloaded => fan_out_limit;
@@ -4229,6 +4230,17 @@ async fn upload_timed(
     space: rtk_types::SpaceId,
     until: rtk_types::Timestamp,
 ) -> [u8; 32] {
+    let blob = upload_file(a, space).await;
+    open_or_refusal::<Accepted>(
+        &a.call(&rtk_broker::blob::BlobExpire { space, blob, until })
+            .await,
+    )
+    .unwrap();
+
+    blob
+}
+
+async fn upload_file(a: &mut Client, space: rtk_types::SpaceId) -> [u8; 32] {
     let (chunks, file) =
         rtk_crypto::seal_attachment(&mut rtk_crypto::OsRng, b"timed file").unwrap();
     let blob = file.ciphertext_hash;
@@ -4251,13 +4263,49 @@ async fn upload_timed(
         .await,
     )
     .unwrap();
-    open_or_refusal::<Accepted>(
-        &a.call(&rtk_broker::blob::BlobExpire { space, blob, until })
-            .await,
-    )
-    .unwrap();
-
     blob
+}
+
+async fn upload_floor(env: Env) {
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let start = || Start {
+        clock: Some(clock.clone()),
+        ..Default::default()
+    };
+    let broker = env.start(start()).await;
+    let owner = env.org.identity();
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+    let mut b = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let (space, _) = space_with(&mut a, &mut [&mut b]).await;
+    b.close().await;
+    let floor = DurationMs::from_secs(60);
+    open_or_refusal::<AuthorityAck>(&a.call_frame(floor_frame(&owner, space, floor)).await)
+        .unwrap();
+    let blob = upload_file(&mut a, space).await;
+    a.close().await;
+    broker.stop().await;
+
+    let broker = env.start(start()).await;
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+    clock.advance(DurationMs::from_millis(59999));
+    let delete = BlobDelete { space, blob };
+    assert_eq!(
+        refused(&a.call(&delete).await),
+        Outcome::BurnConflictsRetentionFloor
+    );
+    let expire = rtk_broker::blob::BlobExpire {
+        space,
+        blob,
+        until: clock.now(),
+    };
+    assert_eq!(
+        refused(&a.call(&expire).await),
+        Outcome::BurnConflictsRetentionFloor
+    );
+    clock.advance(DurationMs::from_millis(1));
+    open_or_refusal::<Accepted>(&a.call(&delete).await).unwrap();
+    a.close().await;
+    broker.stop().await;
 }
 
 fn floor_frame(owner: &Identity, space: rtk_types::SpaceId, floor: DurationMs) -> Frame {
