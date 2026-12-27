@@ -1172,6 +1172,22 @@ pub(crate) fn message_envelope(
     Ok(envelope)
 }
 
+/// What `held` passes on to whatever is made of it: how long it lives now, which its header alone does
+/// not say (§6.6, §8.8).
+pub(crate) fn source_class(
+    tx: &crate::store::Tx<'_>,
+    record: &SpaceRecord,
+    held: &crate::receive::MessageRecord,
+) -> Result<rtk_retention::derivatives::SourceClass> {
+    let header = &held.header.statement;
+    Ok(rtk_retention::derivatives::SourceClass {
+        source: held.reference(),
+        sequenced_at: held.annotation.statement.delivered_at,
+        burn: header.burn_class.clone(),
+        retention: message_envelope(tx, record, header)?.retention,
+    })
+}
+
 pub(crate) fn apply_thread(
     ctx: &mut Ctx<'_>,
     record: &SpaceRecord,

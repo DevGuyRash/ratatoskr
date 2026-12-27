@@ -111,5 +111,9 @@ name = "newcomer"
 required-features = ["test-support"]
 
 [[test]]
+name = "server_controls"
+required-features = ["test-support"]
+
+[[test]]
 name = "calls"
 required-features = ["calls", "test-support"]

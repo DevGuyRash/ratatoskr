@@ -55,12 +55,8 @@ pub(crate) fn compose(
         let source = crate::receive::held_body(ctx.tx, &held)?;
         result.derived_from.extend(source.lineage.derived_from);
         result.trust_floor = result.trust_floor.min(source.lineage.trust_floor);
-        classes.push(rtk_retention::derivatives::SourceClass {
-            source: reference,
-            sequenced_at: held.annotation.statement.delivered_at,
-            burn: held.header.statement.burn_class,
-            retention: held.header.statement.retention_class,
-        });
+        let from = crate::space::load(ctx.tx, reference.space)?;
+        classes.push(crate::space_management::source_class(ctx.tx, &from, &held)?);
     }
     if !classes.is_empty() {
         let at = rtk_retention::derivatives::made_at(&classes, ctx.now);

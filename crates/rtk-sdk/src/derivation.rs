@@ -1272,15 +1272,9 @@ fn prepare(
                 rtk_policy::DerivativeKind::CrossPost
             },
         )?;
-        let retention =
-            crate::space_management::message_envelope(ctx.tx, &record, &held.header.statement)?
-                .retention;
-        classes.push(rtk_retention::derivatives::SourceClass {
-            source: *reference,
-            sequenced_at: held.annotation.statement.delivered_at,
-            burn: held.header.statement.burn_class,
-            retention,
-        });
+        classes.push(crate::space_management::source_class(
+            ctx.tx, &record, &held,
+        )?);
         // In the open a copy is its words. What else a payload holds names its space's messages and
         // people.
         payloads.push(if open {
