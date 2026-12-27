@@ -135,21 +135,25 @@ async fn journey(backend: Backend, pb: u8) {
         principal: a_id.principal,
     };
     if lost {
-        completed(
-            b.daemon
-                .call::<ops::RoleCreate>(&RoleWriteRequest {
-                    space,
-                    role: "settler".into(),
-                    if_generation: Generation(0),
-                    rights: vec!["reconcile".parse().unwrap()],
-                    constraints: vec![],
-                    holders: vec![a.principal],
-                    parents: vec![],
-                    expires: None,
-                    reason: "inspect the restored claims from another device".into(),
-                    stop: vec![],
-                })
-                .await,
+        let role = b
+            .daemon
+            .call::<ops::RoleCreate>(&RoleWriteRequest {
+                space,
+                role: "settler".into(),
+                if_generation: Generation(0),
+                rights: vec!["reconcile".parse().unwrap()],
+                constraints: vec![],
+                holders: vec![a.principal],
+                parents: vec![],
+                expires: None,
+                reason: "inspect the restored claims from another device".into(),
+                stop: vec![],
+            })
+            .await;
+        assert_eq!(
+            role.reply.outcome(),
+            Some(&Outcome::DurablyQueued),
+            "{role:?}"
         );
     }
     for principal in [b.principal, a.principal] {
