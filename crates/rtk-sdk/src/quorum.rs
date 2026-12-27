@@ -432,16 +432,26 @@ impl Endpoint {
 
     /// The quorum wakes arranged here, those of `space` alone when given.
     pub async fn quorums(&self, space: Option<SpaceId>) -> Result<Vec<QuorumRecord>> {
-        self.run(move |ctx| {
-            ctx.tx
-                .scan::<QuorumRecord>(QUORUM, &[])?
-                .into_iter()
-                .map(|(_, record)| record)
-                .filter(|record| space.is_none_or(|space| record.watch.space == space))
-                .map(|record| evaluate(ctx, record, false))
-                .collect()
-        })
-        .await
+        let (records, changed) = self
+            .run(move |ctx| {
+                let mut records = Vec::new();
+                let mut changed = false;
+                for (_, record) in ctx.tx.scan::<QuorumRecord>(QUORUM, &[])? {
+                    if space.is_some_and(|space| record.watch.space != space) {
+                        continue;
+                    }
+                    let pending = record.private && record.progress == QuorumProgress::Pending;
+                    let record = evaluate(ctx, record, false)?;
+                    changed |= pending && record.progress != QuorumProgress::Pending;
+                    records.push(record);
+                }
+                Ok((records, changed))
+            })
+            .await?;
+        if changed {
+            self.notify();
+        }
+        Ok(records)
     }
 
     /// Whether a pending quorum may have been decided. Read on every turn of the session loop, so

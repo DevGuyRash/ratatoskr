@@ -707,6 +707,18 @@ async fn private_quorum_keeps_verified_arrivals_and_expires_across_restart() {
         t.alice.endpoint.arrange_private_quorum(one).await.unwrap(),
         fired
     );
+    let mut changes = t.alice.endpoint.changes();
+    let listed = t.alice.endpoint.quorums(None).await.unwrap();
+    assert!(
+        changes.has_changed().unwrap(),
+        "a local decision must notify observers"
+    );
+    changes.mark_unchanged();
+    assert_eq!(t.alice.endpoint.quorums(None).await.unwrap(), listed);
+    assert!(
+        !changes.has_changed().unwrap(),
+        "unchanged reads must stay quiet"
+    );
     let ended = t.alice.endpoint.arrange_private_quorum(spec).await.unwrap();
     assert_eq!(ended.arrived, [t.bob.principal].into());
     assert_eq!(ended.progress, rtk_sdk::QuorumProgress::ExpiredUnmet);
