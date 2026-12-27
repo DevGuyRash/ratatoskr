@@ -448,3 +448,23 @@ async fn a_partner_cannot_preempt_an_introduction_with_a_longer_log() {
     let devices = dave.endpoint.space_info(space).await.unwrap().devices;
     assert!(devices.contains(&carol.device));
 }
+
+#[tokio::test]
+async fn a_signed_removal_survives_an_older_partner_list() {
+    let home = system_pki();
+    let partner = home.separate_org(9);
+    let alice = Member::enroll(&home, 1, PrincipalKind::Human).await;
+    let old = home.partners(vec![file(&partner)]);
+    let removal = home.partners(vec![]);
+    let endpoint = &alice.endpoint;
+    endpoint.trust_partners(Some(old.clone())).await.unwrap();
+    endpoint
+        .trust_partners(Some(removal.clone()))
+        .await
+        .unwrap();
+    endpoint.trust_partners(None).await.unwrap();
+    let error = endpoint.trust_partners(Some(old)).await.unwrap_err();
+    assert_eq!(error.outcome(), Outcome::PolicyInputStale);
+    endpoint.trust_partners(Some(removal)).await.unwrap();
+    assert!(endpoint.partners().await.unwrap().unwrap().is_empty());
+}

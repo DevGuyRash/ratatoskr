@@ -109,7 +109,11 @@ pub(crate) async fn sign(
     for partner in &partners {
         require_own_domain(partner, own, &partners)?;
     }
-    let list = PartnerList { org, partners };
+    let list = PartnerList {
+        org,
+        partners,
+        issued_at: rtk_env::Clock::now(&rtk_env::SystemClock),
+    };
     list.validate().map_err(domain)?;
     org_root::confirmed(input, rendered(&list)?).await?;
     let shown = list
@@ -149,7 +153,8 @@ fn rendered(list: &PartnerList) -> Result<String> {
     let mut text = format!(
         "The organization {} trusts these partner organizations, and no others. Compare each fingerprint with what its operator tells you in person or by phone. {} {}",
         list.org,
-        rtk_sdk::PARTNER_EXPOSURE, rtk_sdk::GUEST_ROUTE
+        rtk_sdk::PARTNER_EXPOSURE,
+        rtk_sdk::GUEST_ROUTE
     );
     for partner in &list.partners {
         text.push_str(&format!("\n{}", line(partner)?));
@@ -181,19 +186,63 @@ pub fn install(state: &Path, file: &Path) -> Result<()> {
     let bytes = read(file)?
         .ok_or_else(|| Error::refused(Outcome::NotFound, "list of partner organizations"))?;
     let list = decode(&bytes)?;
-    let org = crate::endpoint::own_org(state)?.ok_or_else(|| {
+    let anchor = crate::endpoint::partner_anchor(state)?.ok_or_else(|| {
         Error::refused(
             Outcome::NotFound,
             "this state directory belongs to no organization yet: connect it with `rtk connect`, or start it with `rtk up`, first",
         )
     })?;
-    if list.statement.org != org {
+    let lock = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(state.join("partner-orgs.lock"))?;
+    lock.lock()?;
+    check_install(&anchor, &list, read(&state.join(FILE))?.as_deref())?;
+    crate::connection::replace(state, FILE, &bytes)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) fn check_service(
+    broker: Option<&[u8]>,
+    bytes: &[u8],
+    previous: Option<&[u8]>,
+) -> Result<()> {
+    let list = decode(bytes)?;
+    let broker = broker.ok_or_else(|| {
+        Error::refused(
+            Outcome::NotFound,
+            "configure the service's broker before installing partner organizations",
+        )
+    })?;
+    let provision = crate::endpoint::decode_remote_provision(broker)?;
+    check_install(&provision.anchor, &list, previous)
+}
+
+fn check_install(
+    anchor: &rtk_sdk::local_broker::TrustAnchor,
+    list: &Signed<PartnerList>,
+    previous: Option<&[u8]>,
+) -> Result<()> {
+    if list.statement.org != anchor.org {
         return Err(Error::refused(
             Outcome::PolicyDenied,
             "another organization signed this list, so it says nothing about whom this one trusts",
         ));
     }
-    crate::connection::replace(state, FILE, &bytes)
+    list.verify(&anchor.root).map_err(|_| {
+        Error::refused(
+            Outcome::SignatureInvalid,
+            "partner list signature under the installed organization root",
+        )
+    })?;
+    if let Some(bytes) = previous
+        && let Ok(old) = decode(bytes)
+    {
+        list.statement
+            .check_update(&old.statement)
+            .map_err(domain)?;
+    }
+    Ok(())
 }
 
 /// The list installed in `state`. One that cannot be read trusts nobody and is told in the log: the

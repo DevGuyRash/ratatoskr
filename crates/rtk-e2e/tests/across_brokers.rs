@@ -566,6 +566,7 @@ async fn two_partners(backend: Backend) {
     let list = rtk_proto::Signed::sign(
         rtk_sdk::PartnerList {
             org: service.org,
+            issued_at: rtk_types::Timestamp::from_millis(2),
             partners: partners.into(),
         },
         &service.root,
@@ -576,6 +577,19 @@ async fn two_partners(backend: Backend) {
     drop(alice.daemon.process.take());
     let installed = alice.installs(&file).await;
     assert_eq!(installed["status"], "completed", "{installed}");
+    let mut earlier = list.statement.clone();
+    earlier.issued_at = rtk_types::Timestamp::from_millis(1);
+    earlier.partners.clear();
+    let old = rtk_proto::Signed::sign(earlier, &service.root).unwrap();
+    let rejected = alice.env.path("other-list.rce");
+    std::fs::write(&rejected, rtk_codec::to_vec(&old).unwrap()).unwrap();
+    let stale = alice.installs(&rejected).await;
+    assert_eq!(stale["outcome"], "policy-input-stale", "{stale}");
+    let mut changed = list.clone();
+    changed.statement.issued_at = rtk_types::Timestamp::from_millis(3);
+    std::fs::write(&rejected, rtk_codec::to_vec(&changed).unwrap()).unwrap();
+    let invalid = alice.installs(&rejected).await;
+    assert_eq!(invalid["outcome"], "signature-invalid", "{invalid}");
     alice.start_daemon().await;
     bob.trusts(&[&a, &c]).await;
     carol.trusts(&[&a, &b]).await;

@@ -52,6 +52,7 @@ pub const HANDLE_DOMAIN: &str = "test.example";
 
 /// The trust roots of one test deployment.
 pub struct Pki {
+    list_number: std::sync::atomic::AtomicU64,
     kt_log: Arc<std::sync::Mutex<kt::Log>>,
     /// Roots of other orgs this deployment's endpoints pin (§18.1).
     pub peers: Vec<OrgRoot>,
@@ -181,6 +182,10 @@ impl Pki {
         partners: Vec<rtk_sdk::provision::Connection>,
     ) -> Signed<rtk_sdk::PartnerList> {
         let list = rtk_sdk::PartnerList {
+            issued_at: Timestamp::from_millis(
+                self.list_number
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            ),
             org: self.org,
             partners,
         };
@@ -223,6 +228,7 @@ impl Pki {
             .unwrap(),
         );
         Pki {
+            list_number: Default::default(),
             kt_log: Arc::new(std::sync::Mutex::new(kt::Log::new())),
             peers: Vec::new(),
             org,

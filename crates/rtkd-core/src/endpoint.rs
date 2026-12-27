@@ -2273,16 +2273,25 @@ pub(crate) fn provisioned_network(
     ))
 }
 
-/// The org the endpoint in `state` belongs to: the one whose broker it pins, or the one it founded.
-pub(crate) fn own_org(state: &Path) -> Result<Option<OrgId>> {
+/// Public pin available while the daemon owns its key store.
+pub(crate) fn partner_anchor(state: &Path) -> Result<Option<rtk_sdk::local_broker::TrustAnchor>> {
     if let Some(provision) = load_remote_provision(state)? {
-        return Ok(Some(provision.anchor.org));
+        return Ok(Some(provision.anchor));
     }
-    let founded = state.join(ORG_FILE);
-    if !founded.try_exists()? {
-        return Ok(None);
+    if let Some(anchor) = crate::founded_root::replaced_anchor(state)? {
+        return Ok(Some(anchor));
     }
-    load_org(&founded).map(Some)
+    let bytes = match std::fs::read(state.join("endpoint-bootstrap.rce")) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let bootstrap: PublicBootstrap =
+        rtk_codec::from_slice(&bytes).map_err(|_| Error::malformed("endpoint bootstrap"))?;
+    if load_org(&state.join(ORG_FILE))? != bootstrap.anchor.org {
+        return Err(Error::malformed("organization of endpoint bootstrap"));
+    }
+    Ok(Some(bootstrap.anchor))
 }
 
 fn load_remote_provision(state_dir: &Path) -> Result<Option<RemoteBrokerProvision>> {

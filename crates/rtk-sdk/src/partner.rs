@@ -34,6 +34,8 @@ pub const MAX_PARTNERS: usize = 32;
 pub struct PartnerList {
     /// The org whose people trust these partners.
     pub org: OrgId,
+    /// Time the operator prepared this complete replacement, covered by the signature.
+    pub issued_at: rtk_types::Timestamp,
     pub partners: Vec<Connection>,
 }
 
@@ -44,6 +46,14 @@ impl Statement for PartnerList {
 }
 
 impl PartnerList {
+    /// An identical reinstall is harmless. Different lists require increasing dates.
+    pub fn check_update(&self, previous: &Self) -> Result<()> {
+        if self.org == previous.org && self.issued_at <= previous.issued_at && self != previous {
+            return Err(Outcome::PolicyInputStale.into());
+        }
+        Ok(())
+    }
+
     /// Check that every entry holds together, and that no org is named twice or is the own one. Nor
     /// is a domain: a name would lead to whichever of the two answers.
     /// Who signed the list is for its reader to check.
@@ -338,7 +348,8 @@ pub struct PartnerOrg {
     pub contradicted: bool,
 }
 
-/// What came of the list an endpoint was given at its start, when it did not count.
+/// Keep the signed decision even when the file is temporarily absent.
+const LATEST: &[u8] = b"latest-partner-list";
 const REFUSED: &[u8] = b"partner-list-refused";
 
 impl Endpoint {
@@ -348,7 +359,13 @@ impl Endpoint {
     pub async fn trust_partners(&self, list: Option<Signed<PartnerList>>) -> Result<()> {
         self.run_changed(move |ctx| {
             let judged = match &list {
-                Some(list) => crate::receive::verdict(accept(ctx, list))?,
+                Some(list) => crate::receive::verdict(accept(ctx, list).and_then(|()| {
+                    if let Some(previous) = ctx.tx.get::<PartnerList>(kind::SINGLETON, LATEST)? {
+                        list.statement.check_update(&previous)?;
+                    }
+                    ctx.tx.put(kind::SINGLETON, LATEST, &list.statement)?;
+                    Ok(())
+                }))?,
                 None => Ok(()),
             };
             for (key, _) in ctx.tx.scan::<Connection>(kind::PARTNER_ORG, &[])? {

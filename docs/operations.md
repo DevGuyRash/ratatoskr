@@ -497,7 +497,7 @@ People of two organizations can share spaces once their servers peer and each or
    rtkd server run --dir /srv/ratatoskr/server
    ```
 
-6. On every other machine of your organization, run `rtk install --partner-orgs partners.rce` and restart its daemon. A service installed with `--system` gets it as root: `rtkd install --system --partner-orgs endpoint=partners.rce`.
+6. On every other machine of your organization, run `rtk install --partner-orgs partners.rce` and restart its daemon. Each replacement must have a later signing date. Keep the signing machine’s clock accurate. The installer verifies the list against the installed organization root, so update that pin first after a root change. For a system service, configure its broker first or in the same command. Install the list as root: `rtkd install --system --partner-orgs endpoint=partners.rce`.
 
 The server of the person who creates a space sequences it. Its operator sees metadata for the entire space, including membership and who writes when. Each home or forwarding server sees headers for the traffic it handles, including sealed controls. Check the operator statements before agreeing to share a space.
 
