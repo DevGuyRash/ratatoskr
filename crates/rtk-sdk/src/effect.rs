@@ -1245,11 +1245,13 @@ impl EffectRunner {
         if held.history_only {
             return Err(SdkError::Outcome(Outcome::BundleStale));
         }
+        // Bind this execution plan to the log revision observed before
+        // consulting the adapter, which can block while another runner commits.
+        let mut log = self.log(space, request).await?;
         let classification = self.classification(&held.op, system.declaration()).await?;
         if !matches!(classification.class(), EffectClass::E2 | EffectClass::E3) {
             return Err(SdkError::Outcome(Outcome::PolicyDenied));
         }
-        let mut log = self.log(space, request).await?;
         // A replacement needs the independent journal under its own
         // claim before a negative E2 lookup can authorize another send.
         let synchronized = log.claim_generation == Generation(1)
