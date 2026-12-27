@@ -506,7 +506,8 @@ async fn peer(step: PeerStep) -> Result<()> {
             let layout = Layout::new(&dir)?;
             let partner = peering::add(&layout, &connection, &file, &fingerprint).await?;
             println!(
-                "This server has pinned the server of {name} ({org}). Both operators must add each other. Each partner keeps sealed authority and execution-evidence journals. Partners see scope IDs, counts, sizes, hashes, witness information and timing. See the operator guide before restarting.\n\n1. Once both operators have added the other server, stop yours. Sign the full list of partners with rtkd org-root partners --state-dir {operator} --out partners.rce CONNECTION...\n2. On this machine run rtk --state-dir {operator} install --partner-orgs partners.rce.\n3. Start the server with rtkd server run --dir {dir}.\n4. Give every member the signed list. On each machine run rtk install --partner-orgs partners.rce and restart its daemon.",
+                "This server has pinned the server of {name} ({org}). Both operators must add each other. {exposure} See the operator guide before restarting.\n\n1. Once both operators have added the other server, stop yours. Sign the full list of partners with rtkd org-root partners --state-dir {operator} --out partners.rce CONNECTION...\n2. On this machine run rtk --state-dir {operator} install --partner-orgs partners.rce.\n3. Start the server with rtkd server run --dir {dir}.\n4. Give every member the signed list. On each machine run rtk install --partner-orgs partners.rce and restart its daemon.",
+                exposure = rtkd_core::partners::PARTNER_EXPOSURE,
                 name = partner
                     .domain()
                     .unwrap_or("an organization without a domain"),

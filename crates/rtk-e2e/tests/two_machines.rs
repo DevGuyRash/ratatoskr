@@ -1774,6 +1774,14 @@ fn peer_operators(here: &Server, there: &Server) -> [Service; 2] {
         let told = ["--fingerprint", &partner.fingerprint];
         let next = step(&server.machine, &[&add[..], &files, &told].concat());
         let (before_restart, _) = next.split_once("rtkd server run").unwrap();
+        assert!(
+            before_restart.contains("With journal witnessing enabled"),
+            "{next}"
+        );
+        assert!(
+            before_restart.contains("even outside shared spaces"),
+            "{next}"
+        );
         assert!(before_restart.contains("rtkd org-root partners"), "{next}");
         assert!(before_restart.contains("install --partner-orgs"), "{next}");
     }
@@ -1801,6 +1809,10 @@ fn peer_operators(here: &Server, there: &Server) -> [Service; 2] {
         assert!(prompt.contains("home broker"), "{prompt}");
         assert!(prompt.contains("forwarding broker"), "{prompt}");
         assert!(prompt.contains("revocation identifiers"), "{prompt}");
+        assert!(
+            prompt.contains("With journal witnessing enabled"),
+            "{prompt}"
+        );
         assert!(prompt.contains("even outside shared spaces"), "{prompt}");
         let install = ["install", "--partner-orgs", files[0]];
         server.machine.done(&install);

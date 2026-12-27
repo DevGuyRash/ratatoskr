@@ -9,6 +9,7 @@
 use crate::{Error, Result, org_root, secret_confirmation::DeviceInput};
 use rtk_crypto::SigningKey;
 use rtk_proto::Signed;
+pub use rtk_sdk::PARTNER_EXPOSURE;
 use rtk_sdk::{Endpoint, PartnerList, provision::Connection};
 use rtk_types::{HasOutcome, OrgId, Outcome};
 use std::path::{Path, PathBuf};
@@ -153,7 +154,7 @@ fn rendered(list: &PartnerList) -> Result<String> {
     let mut text = format!(
         "The organization {} trusts these partner organizations, and no others. Compare each fingerprint with what its operator tells you in person or by phone. {} {}",
         list.org,
-        rtk_sdk::PARTNER_EXPOSURE,
+        PARTNER_EXPOSURE,
         rtk_sdk::GUEST_ROUTE
     );
     for partner in &list.partners {
