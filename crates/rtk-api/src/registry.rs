@@ -465,13 +465,27 @@ impl OperationSpec {
             push(&name);
             node = child;
         }
-        // Missing fields point to the closing brace. Unknown and duplicate
-        // fields point to the key, outside the corresponding value span.
-        for prefix in ["missing field `", "unknown field `", "duplicate field `"] {
-            if let Some((name, _)) = message.strip_prefix(prefix).and_then(|s| s.split_once('`')) {
-                push(name);
-                break;
-            }
+        // The decoder reports unknown names verbatim, including embedded
+        // backticks. Take the complete name from the actual object's keys.
+        if message.starts_with("unknown field `") {
+            // At a rejected key the next value in source order is its value.
+            let fields =
+                serde_json::from_str::<std::collections::BTreeMap<String, &RawValue>>(node.get())
+                    .ok()?;
+            let (name, _) = fields
+                .into_iter()
+                .filter_map(|(name, value)| {
+                    let start = value.get().as_ptr() as usize - bytes.as_ptr() as usize;
+                    (start > at).then_some((name, start))
+                })
+                .min_by_key(|(_, start)| *start)?;
+            push(&name);
+        } else if let Some((name, _)) = message
+            .strip_prefix("missing field `")
+            .or_else(|| message.strip_prefix("duplicate field `"))
+            .and_then(|s| s.split_once('`'))
+        {
+            push(name);
         }
         (!path.is_empty()).then_some(path)
     }

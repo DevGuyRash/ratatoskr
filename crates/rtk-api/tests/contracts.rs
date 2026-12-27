@@ -420,6 +420,16 @@ fn canonical_artifacts_preserve_record_version_refusals() {
 #[test]
 fn decoder_locates_bad_arguments_without_printing_values() {
     let spec = ops::MessageSearch::spec();
+    assert_eq!(
+        spec.invalid_argument_path(br#"{"query":"q","page":{"limit":2,"limit\u0060old":3}}"#)
+            .as_deref(),
+        Some("/page/limit`old")
+    );
+    assert_eq!(
+        spec.invalid_argument_path(br#"{"query":"q","page":{"~/`, expected bad":3}}"#)
+            .as_deref(),
+        Some("/page/~0~1`, expected bad")
+    );
     for bytes in [
         br#"{"query":"q","page":{"limit":"private"}}"#.as_slice(),
         b"{\n  \"query\":\"q\",\n  \"page\":{}\n}",
