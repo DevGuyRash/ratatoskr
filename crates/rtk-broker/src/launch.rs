@@ -267,7 +267,7 @@ async fn launch_with(
         }
         let pending = directory.join(crate::mirror::PENDING);
         if launched.report.kt_complete && pending.try_exists().map_err(unusable)? {
-            std::fs::remove_file(pending).map_err(unusable)?;
+            std::fs::rename(pending, directory.join("partner-verified.rce")).map_err(unusable)?;
             rtk_crypto::private_fs::sync_directory(directory).map_err(unusable)?;
         }
     }

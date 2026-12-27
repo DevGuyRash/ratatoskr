@@ -127,6 +127,7 @@ fn serve() -> ExitCode {
                 Ok([authority,evidence]) => {
                     println!("Verified through witnessed positions, authority={authority} evidence={evidence}");
                     if action == "--recover-journals" || action == "--import-journals" {
+                        if let Ok(summary) = std::fs::read_to_string(config.state.dir.join(mirror::RETURN_REPORT)) {println!("{summary}");}
                         println!("Later activity is unknown. Run the ordinary --restore checks before serving.");
                     }
                     ExitCode::SUCCESS

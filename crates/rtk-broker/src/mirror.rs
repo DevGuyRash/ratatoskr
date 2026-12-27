@@ -447,6 +447,7 @@ fn record(input: &mut std::fs::File, bound: usize) -> BrokerResult<Vec<u8>> {
 }
 
 pub(crate) const PENDING: &str = "partner-recovery.rce";
+pub const RETURN_REPORT: &str = "partner-return.txt";
 pub const GAP_REPORT: &str = "partner-gaps.txt";
 
 fn boundary(step: &str) -> BrokerResult<()> {
@@ -520,14 +521,22 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
         }
     }
     heads.check_extension(Some(&expected), SystemClock.now())?;
-    // Do not silently stop at an earlier checkpoint, or let a partner select the recovery point.
-    if !streams(&heads).eq(streams(&expected)) {
-        return Err(BrokerError::Config("the partner and the independent journal heads differ; obtain the latest witnessed heads".into()));
+    // A larger position alone proves no extension. Check each old anchor
+    // against the decrypted entry at exactly that position in the returned chain.
+    let mut anchors: std::collections::BTreeMap<_, _> = streams(&expected)
+        .map(|(kind, h)| ((kind, h.scope), h))
+        .collect();
+    let pending = config.state.dir.join(PENDING);
+    if pending.try_exists().map_err(|_| invalid())? {
+        let interrupted = read_heads(&pending)?;
+        interrupted.check_extension(Some(&expected), SystemClock.now())?;
+        heads.check_extension(Some(&interrupted), SystemClock.now())?;
+        anchors.extend(streams(&interrupted).map(|(kind, h)| ((kind, h.scope), h)));
     }
     let dir = tempfile::tempdir_in(&config.state.dir).map_err(|_| invalid())?;
     let staging = database(&dir.path().join("download"))?;
     let mut counts = [0u64; 2];
-    for (kind, end) in streams(&expected) {
+    for (kind, end) in streams(&heads) {
         let mut before = JournalHead::genesis(end.scope);
         let stream = encode(&(kind, end.scope))?;
         for position in 1..=end.position {
@@ -549,6 +558,12 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
             before = opened(&keys, kind, before, end, &bytes)
                 .map_err(|_| gap())?
                 .head();
+            if let Some(anchor) = anchors.get(&(kind, end.scope))
+                && anchor.position == position
+                && anchor.hash != before.hash
+            {
+                return Err(gap());
+            }
             staging
                 .execute(
                     "INSERT INTO entries VALUES(?,?,?)",
@@ -575,21 +590,51 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
     }
     // Survives every partial fill and ordinary restart until the broker has
     // replayed both stores and durably marked potentially lost attempts.
-    crate::witnessing::persist(&config.state.dir.join(PENDING), &encode(&expected)?)?;
+    crate::witnessing::persist(&config.state.dir.join(PENDING), &encode(&heads)?)?;
+    let now = SystemClock.now().as_millis() / 1000;
+    let signed = expected
+        .authority
+        .iter()
+        .chain(&expected.evidence)
+        .filter_map(|item| {
+            let note = &item.checkpoint;
+            note.signatures()
+                .iter()
+                .filter_map(|line| rtk_kt::Cosignature::from_note_signature(line).ok())
+                .filter(|sig| {
+                    expected
+                        .policy
+                        .witnesses
+                        .iter()
+                        .any(|w| sig.verify(note.text(), &w.public_key))
+                })
+                .map(|sig| sig.timestamp)
+                .min()
+        })
+        .min()
+        .ok_or_else(invalid)?;
+    let additional = streams(&expected).fold(counts.iter().sum::<u64>(), |n, (_, head)| {
+        n.saturating_sub(head.position)
+    });
+    let report = format!(
+        "Independent heads were {} seconds old at recovery (oldest witness time). The partner supplied {additional} additional entries. Nobody can vouch for activity after the returned heads.",
+        now.saturating_sub(signed)
+    );
+    crate::witnessing::persist(&config.state.dir.join(RETURN_REPORT), report.as_bytes())?;
     boundary("prepared")?;
     let source = Reader(staging);
     match config.journal.targets()? {
         JournalTargets::ObjectStore(store) => {
             let journals =
                 crate::object_store::journals(config, store, true, Arc::new(SystemClock)).await?;
-            restore(&keys, &expected, source, journals).await?;
+            restore(&keys, &heads, source, journals).await?;
         }
         JournalTargets::Separate {
             authority: JournalTarget::Sqlite { path: a },
             evidence: JournalTarget::Sqlite { path: e },
         } => {
             let journals = crate::launch::sqlite_journals(config, a, e).await?;
-            restore(&keys, &expected, source, journals).await?;
+            restore(&keys, &heads, source, journals).await?;
         }
         #[cfg(feature = "postgres")]
         JournalTargets::Separate {
@@ -602,7 +647,7 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
             let pool = crate::pg::pool(conninfo, &config.state_path(ca), 16)?;
             let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pool).await?;
             let (a, e) = crate::launch::pg_journals(config, [a, e], &primary).await?;
-            restore(&keys, &expected, source, [a, e]).await?;
+            restore(&keys, &heads, source, [a, e]).await?;
         }
         _ => return Err(BrokerError::refused(Outcome::CapabilityAbsent)),
     }

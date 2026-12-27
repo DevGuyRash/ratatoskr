@@ -372,6 +372,15 @@ where
         let partner_return = pending
             .try_exists()
             .map_err(|e| BrokerError::Config(e.to_string()))?;
+        if partner_return {
+            let recovered = crate::mirror::read_heads(&pending)?;
+            let old = self
+                .witnessed
+                .as_ref()
+                .ok_or_else(|| BrokerError::refused(rtk_types::Outcome::JournalUnavailable))?;
+            recovered.check_extension(Some(old), self.clock.now())?;
+            self.witnessed = Some(recovered);
+        }
         let mut report = journals
             .restore(
                 self.restored,

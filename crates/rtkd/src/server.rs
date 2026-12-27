@@ -576,6 +576,10 @@ async fn resume(
     }
     let layout = Layout::new(dir)?;
     let resumed = server::resume_with(&layout, source).await?;
+    let summary = layout.broker().join(rtk_broker::mirror::RETURN_REPORT);
+    if summary.try_exists()? {
+        println!("{}", std::fs::read_to_string(summary)?);
+    }
     let gaps = layout.broker().join(rtk_broker::mirror::GAP_REPORT);
     if gaps.try_exists()? {
         print!("{}", std::fs::read_to_string(&gaps)?);

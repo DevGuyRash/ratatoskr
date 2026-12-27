@@ -98,6 +98,7 @@ async fn lost_attempt_is_marked_and_cannot_repeat() {
     let first = request_and_claim(&mut bob, space, EffectClass::E3).await;
     let open = request_and_claim(&mut bob, space, EffectClass::E3).await;
     owner.running.checkpoint_journals().await.unwrap();
+    let older = std::fs::read(&configuration.retained_heads).unwrap();
     open_or_refusal::<rtk_proto::AttemptAck>(
         &bob.call(&attempt(
             &bob_id,
@@ -193,6 +194,8 @@ async fn lost_attempt_is_marked_and_cannot_repeat() {
         &directory.join("object-store.credentials"),
         format!("{}\n{secret}\n", rtk_testkit::credential_api::S3_ACCESS_KEY).as_bytes(),
     );
+    assert_ne!(older, latest);
+    std::fs::write(&configuration.retained_heads, older).unwrap();
     let config = rtk_broker::BrokerConfig::load(&path).unwrap();
     let holder = remote.start(&env, pins, options()).await;
     assert_eq!(
@@ -201,6 +204,8 @@ async fn lost_attempt_is_marked_and_cannot_repeat() {
             .unwrap(),
         counts
     );
+    let summary = std::fs::read_to_string(directory.join("partner-return.txt")).unwrap();
+    assert!(summary.contains("seconds old") && summary.contains("additional entries"));
     let launched = rtk_broker::launch(&config, true).await.unwrap();
     assert_eq!(launched.report.mode, rtk_broker::ServingMode::Serving);
     assert!(
