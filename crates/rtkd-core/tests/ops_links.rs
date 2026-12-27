@@ -550,7 +550,7 @@ async fn a_drop_box_takes_a_strangers_deposit_and_a_native_post_through_the_loca
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_l0_handle_is_refused_in_a_private_space_before_anything_is_published() {
+async fn an_l0_handle_requires_a_visible_space_and_its_first_broker_policy() {
     let (state, runtime, server, solo, _info) = support::broker_runtime().await;
     let api = Api::start(state.path(), runtime.clone()).await;
     let expiry = runtime
@@ -602,6 +602,53 @@ async fn an_l0_handle_is_refused_in_a_private_space_before_anything_is_published
         .await,
     );
     assert!(page.items.is_empty());
+
+    // The creator can see this space already, but its publication has
+    // not reached the broker. No handle has been prepared or queued.
+    let template = runtime
+        .release_template(rtk_policy::SpaceTemplate::Paste)
+        .unwrap();
+    let mut policy = template.policy.clone();
+    policy.floor.max_separation = rtk_types::ControllerSeparation::Cc3;
+    let options = rtk_sdk::space_management::CreationOptions {
+        name: "awaiting publication".into(),
+        confidentiality: policy.confidentiality,
+        discoverability: policy.discoverability,
+        policy: Some(policy),
+        retention: None,
+        group: Default::default(),
+        witness_k: None,
+        kt_max_staleness: None,
+        verified_within: None,
+    };
+    let space = runtime
+        .endpoint()
+        .create_named_space(template, rtk_sdk::SpaceKind::Group, options)
+        .await
+        .unwrap();
+    let input = LinkCreateRequest { space, ..request };
+    let pending = api
+        .client
+        .call::<ops::LinkCreate>(&input, Duration::from_secs(45))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            pending.reply,
+            Reply::Reported {
+                outcome: Outcome::TimedOut,
+                ..
+            }
+        ),
+        "{pending:?}"
+    );
+    assert!(
+        runtime
+            .endpoint()
+            .admission_public_key(space)
+            .await
+            .is_err()
+    );
 
     api.close().await;
     server.shutdown().await;

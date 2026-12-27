@@ -1879,9 +1879,13 @@ impl BrokerClient {
                 let _ = tokio::time::timeout(std::time::Duration::from_millis(200), read).await;
             }
         };
-        tokio::time::timeout(WAIT, steps)
-            .await
-            .unwrap_or(Err(SdkError::Outcome(Outcome::DurablyQueued)))?;
+        // A queued control is only a prerequisite. There is no link yet.
+        match tokio::time::timeout(WAIT, steps).await {
+            Err(_) | Ok(Err(SdkError::Outcome(Outcome::DurablyQueued))) => {
+                return Err(Outcome::TimedOut.into());
+            }
+            Ok(result) => result?,
+        }
         self.endpoint.admission_public_key(space).await.map(drop)
     }
 

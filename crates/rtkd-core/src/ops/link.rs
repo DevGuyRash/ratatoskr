@@ -120,7 +120,17 @@ pub(super) async fn dispatch(
             )
         }
         (OperationId::LinkCreate, Request::LinkCreate(input)) => {
-            create(operation, input, &endpoint, &context).await
+            match create(operation, input, &endpoint, &context).await {
+                // A queued request or declaration does not establish creation.
+                Err(error) if error.outcome() == Outcome::DurablyQueued => {
+                    Err(domain(Outcome::TimedOut))
+                }
+                Err(error) if !operation.spec().allows(&error.outcome()) => {
+                    tracing::warn!(outcome = %error.outcome(), "link creation did not settle");
+                    Err(domain(Outcome::OutcomeUnknown { reason: None }))
+                }
+                result => result,
+            }
         }
         (OperationId::LinkGet, Request::LinkGet(input)) => {
             let client = endpoint.sequencer().await?;

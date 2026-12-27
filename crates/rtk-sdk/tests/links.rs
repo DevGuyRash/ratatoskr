@@ -3581,6 +3581,26 @@ async fn community_only_lists_after_the_signed_join_key_is_available() {
     shutdown(world).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_for_a_first_policy_is_not_a_queued_handle() {
+    let world = world().await;
+    let endpoint = &world.alice.endpoint;
+    // A local space whose publication has not reached the broker.
+    let space = endpoint
+        .create_space(world.pki.template(SpaceTemplate::Paste), SpaceKind::Group)
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(40),
+        world.client.ensure_admission_key(space),
+    )
+    .await
+    .expect("bounded wait");
+    let outcome = result.unwrap_err().outcome();
+    shutdown(world).await;
+    assert_eq!(outcome, Outcome::TimedOut);
+}
+
 /// §13.9: the daemon looks after admission keys every other second, whatever else goes on. Wherever
 /// that falls while somebody makes the first handle of a space, both work on one key, and the handle
 /// names the one that the space's card shows.
