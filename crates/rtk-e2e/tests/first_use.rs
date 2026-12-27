@@ -2457,6 +2457,17 @@ fn readme_handover_returns_the_answer_to_the_requester() {
     let bad = machine.rtk(None, &["result", "--args", "{}"]);
     assert_eq!(bad["outcome"], "malformed");
     assert!(text(&bad, "reason").contains("--schema"));
+    for page in [json!({"limit":"private-value"}), json!({})] {
+        let args = json!({"space":null,"query":"private-query","page":page}).to_string();
+        let bad = machine.rtk(None, &["message", "search", "--args", &args]);
+        assert_eq!(bad["outcome"], "malformed");
+        let why = text(&bad, "reason");
+        assert!(
+            why.contains("/page/limit") && why.contains("--schema"),
+            "{why}"
+        );
+        assert!(!why.contains("private-"), "{why}");
+    }
     let dm = machine.done(None, &["dm", bob]);
     let space = text(&dm, "space");
     let opening = machine.done(None, &["send", "--space", space, "--text", "Hello bob"]);

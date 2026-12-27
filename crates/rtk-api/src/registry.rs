@@ -205,7 +205,7 @@ pub struct OperationSpec {
     profile: Profile,
     request: fn(&mut SchemaGenerator) -> Schema,
     response: fn(&mut SchemaGenerator) -> Schema,
-    decode: fn(&[u8]) -> Result<Request, ApiError>,
+    decode: fn(&[u8]) -> serde_json::Result<Request>,
     check_response: fn(&[u8]) -> Result<(), ApiError>,
 }
 impl OperationSpec {
@@ -417,6 +417,92 @@ impl OperationSpec {
     pub fn request_schema(&self) -> Value {
         self.standalone(false)
     }
+    /// Locate the typed decoder's error in the original JSON. Never include
+    /// its full error message, which may contain private argument values.
+    pub fn invalid_argument_path(&self, bytes: &[u8]) -> Option<String> {
+        use serde_json::value::RawValue;
+        bounded(bytes).ok()?;
+        let error = (self.decode)(bytes).err()?;
+        let mut at = error.column().checked_sub(1)?;
+        for line in bytes
+            .split_inclusive(|c| *c == b'\n')
+            .take(error.line().checked_sub(1)?)
+        {
+            at += line.len();
+        }
+        let message = error.to_string();
+        // serde_json closes the map before assigning a position to a
+        // custom field error. A missing field belongs to the map itself.
+        if !message.starts_with("missing field `") && matches!(bytes.get(at), Some(b'}' | b']')) {
+            at = at.checked_sub(1)?;
+        }
+        while bytes.get(at)?.is_ascii_whitespace() {
+            at = at.checked_sub(1)?;
+        }
+        // Preserve source order and duplicate keys. A map would discard the
+        // first occurrence even when that is where decoding stopped.
+        struct Fields;
+        impl<'de> serde::de::Visitor<'de> for Fields {
+            type Value = Vec<(String, &'de RawValue)>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<Self::Value, M::Error> {
+                let mut fields = Vec::new();
+                while let Some(field) = map.next_entry()? {
+                    fields.push(field);
+                }
+                Ok(fields)
+            }
+        }
+        let mut node: &RawValue = serde_json::from_slice(bytes).ok()?;
+        // The first value ending past the error contains it or belongs to
+        // the rejected key. RawValue borrows its exact span from the input.
+        let past = |child: &RawValue| {
+            let start = child.get().as_ptr() as usize - bytes.as_ptr() as usize;
+            start + child.get().len() > at
+        };
+        let mut path = String::new();
+        let mut push = |name: &str| {
+            path.push('/');
+            path.push_str(&name.replace('~', "~0").replace('/', "~1"));
+        };
+        loop {
+            let next = match node.get().as_bytes().first()? {
+                b'{' => serde::Deserializer::deserialize_map(
+                    &mut serde_json::Deserializer::from_str(node.get()),
+                    Fields,
+                )
+                .ok()?
+                .into_iter()
+                .find(|(_, child)| past(child)),
+                b'[' => serde_json::from_str::<Vec<&RawValue>>(node.get())
+                    .ok()?
+                    .into_iter()
+                    .enumerate()
+                    .find(|(_, child)| past(child))
+                    .map(|(i, v)| (i.to_string(), v)),
+                _ => None,
+            };
+            let Some((name, child)) = next else { break };
+            push(&name);
+            if child.get().as_ptr() as usize > bytes.as_ptr() as usize + at {
+                break;
+            }
+            node = child;
+        }
+        if let Some((name, _)) = message
+            .strip_prefix("missing field `")
+            .and_then(|s| s.split_once('`'))
+        {
+            push(name);
+        }
+        (!path.is_empty()).then_some(path)
+    }
+
     pub fn response_schema(&self) -> Value {
         self.standalone(true)
     }
@@ -473,11 +559,11 @@ impl OperationSpec {
     pub fn decode_request(&self, bytes: &[u8]) -> Result<Request, ApiError> {
         bounded(bytes)?;
         crate::exact_numbers(bytes)?;
-        (self.decode)(bytes).or_else(|error| {
+        (self.decode)(bytes).or_else(|_| {
             if let Ok(arguments) = decode::<Value>(bytes) {
                 self.check_bounds(&arguments)?;
             }
-            Err(error)
+            Err(ApiError::new(ErrorKind::InvalidInput))
         })
     }
     /// Preserve exact bound outcomes when DTO deserialization rejects a request.
@@ -656,7 +742,7 @@ macro_rules! catalogue {
             id: OperationId::$name, schema_revision: $revision, description: $description,
             streaming: $stream, profile: Profile::$profile,
             request: |g| g.subschema_for::<$req>(), response: |g| g.subschema_for::<Response<$res>>(),
-            decode: |b| decode::<$req>(b).map(Request::$name),
+            decode: |b| serde_json::from_slice::<$req>(b).map(Request::$name),
             check_response: |b| {
                 let response = decode::<Response<$res>>(b).map_err(|_| ApiError::new(ErrorKind::InvalidResponse))?;
                 validate_response(OperationId::$name.spec(), &response)
@@ -766,7 +852,7 @@ catalogue! {
     Pair: "pair", 2, PairRequest => Empty, Gated, false, "Pairing is unproven in this build; returns capability-absent.";
     Join: "join", 5, JoinRequest => JoinView, Identity, false, "Ask for admission or redeem a link. Save space and request for request_get. Keep the daemon running until status.accepted or a terminal outcome.";
     JoinApprove: "join.approve", 4, JoinDecisionRequest => Committed, Identity, false, "Decide a pending join request through the required ceremony.";
-    MessageSend: "message.send", 9, MessageSendRequest => SendResult, Send, false, "Send prose. Save idempotency_key before sending and reuse it with identical arguments on retry. For reply_to supply the full message reference. Broker acceptance alone says nothing about receipt.";
+    MessageSend: "message.send", 10, MessageSendRequest => MessageSendResult, Send, false, "Send prose. Save idempotency_key before sending and reuse it with identical arguments on retry. For reply_to supply the full message reference. Broker acceptance alone says nothing about receipt.";
     JoinList: "join.list", 1, PageRequest => Page<JoinRequestView>, Read, false, "List the join requests waiting for the caller's decision, with their untrusted notes.";
     JoinGet: "join.get", 1, JoinGetRequest => JoinRequestView, Read, false, "Inspect a pending join and its comparison code. Follow it through completion with request_get using space and request.";
     SpaceAutoAdmit: "space.auto_admit", 3, AutoAdmitRequest => SpaceView, Identity, false, "Name a member as the space's admission agent with the rule it admits by, or end auto-admission; the label the rule produces is shown before it can be chosen.";

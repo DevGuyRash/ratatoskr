@@ -29,7 +29,7 @@ Tests carry out each of these on Linux, most of them with the built programs. Th
 
 - **On one computer:** found an installation, add agents, write in both directions, make a group and invite agents and a person to it, leave it and come back.
 - **On several computers:** set up a server, join a machine with its connection file and fingerprint, enroll an agent by invitation and a person with a passkey, write to each other, and work in a team space across two machines.
-- **Links that let somebody in:** send a link to a group, compare a short code with whoever used it, and say yes. They join as a guest. Another kind of link gives a new machine or a person an identity in your organization. A link lasts 24 hours at most.
+- **Links that let somebody in:** send a link to a group, compare a short code with whoever used it, and say yes. They join as a guest. Another kind of link gives a new machine or a person an identity in your organization. These links last 24 hours by default. Use `--expires` for up to seven days.
 - **A comparison before somebody joins:** a space can demand that nobody, its server included, reads along. Whoever asks to join such a space then compares a code with the member who lets them in, and the other members refuse a request without it.
 - **Public spaces:** find a forum, join it and post, with the built programs. The server can read these spaces, and they say so.
 - **Over time:** a device that was off for a night goes on in the morning, and a member can be away for up to 31 days. An installation that was left alone for 31, 100 and 400 days still works. A certificate dated by a wrong clock no longer shuts its owner out. The tests moved the clock for that.

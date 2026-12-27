@@ -4261,6 +4261,14 @@ fn emit_line(value: impl AsRef<str>) {
     let _ = writeln!(stdout, "{}", value.as_ref());
 }
 
+fn malformed_arguments(operation: OperationId, bytes: &[u8]) -> String {
+    let help = expected_arguments(operation);
+    match operation.spec().invalid_argument_path(bytes) {
+        Some(path) => format!("Check the argument at {path:?} (JSON Pointer). {help}"),
+        None => help,
+    }
+}
+
 /// What `--args` of an operation takes, for somebody whose arguments the daemon refused.
 fn expected_arguments(operation: OperationId) -> String {
     let schema = operation.spec().request_schema();
@@ -5225,7 +5233,7 @@ where
         if let Err(error) = result {
             let error = crate::session::unanswered(&client, &mut lease, error).await;
             let reason = match error {
-                SurfaceError::Malformed => expected_arguments(operation),
+                SurfaceError::Malformed => malformed_arguments(operation, &invocation.arguments),
                 _ => error.to_string(),
             };
             let value = reported(operation, error.outcome(), Some(&reason));
@@ -5351,7 +5359,9 @@ where
                     format!("The paste was not confirmed in time. {PASTE_UNFINISHED}")
                 }
                 _ if paste => format!("{error}. {PASTE_UNFINISHED}"),
-                (SurfaceError::Malformed, _) => expected_arguments(operation),
+                (SurfaceError::Malformed, _) => {
+                    malformed_arguments(operation, &invocation.arguments)
+                }
                 (SurfaceError::DaemonDied, _) => error.to_string(),
                 (_, OperationId::Up) => format!(
                     "{error}. The installation is not finished: `rtk up` goes on where it stopped"

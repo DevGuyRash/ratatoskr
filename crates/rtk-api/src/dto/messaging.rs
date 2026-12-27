@@ -593,6 +593,17 @@ pub enum BrokerQuietHours {
     },
 }
 
+/// A message.send retry can be identified before it has a sequenced reference.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum MessageSendResult {
+    Accepted(SendResult),
+    Queued {
+        #[schemars(with = "Via<RequestId>")]
+        idempotency_key: RequestId,
+    },
+}
+
 /// Sequenced message and the separately reported wake result.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SendResult {

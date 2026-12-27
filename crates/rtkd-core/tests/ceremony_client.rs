@@ -260,6 +260,14 @@ async fn an_answer_that_came_with_the_proposal_is_not_the_persons() {
     let (printed, confirmed, said) = device.run("confirm", &carried, Some(&typed));
     assert!(confirmed, "{said}");
     assert_eq!(printed[0]["digest"], digest);
+    let canonical = rtk_sdk::render_proposal(&proposal).unwrap();
+    assert_eq!(printed[0]["rendered"], canonical.text);
+    assert_eq!(
+        printed[0]["comparison_code"],
+        data_encoding::BASE32_NOPAD
+            .encode(&canonical.digest.0[..5])
+            .to_ascii_lowercase()
+    );
     let request: rtk_api::dto::ConfirmRequest = serde_json::from_value(printed[1].clone()).unwrap();
     assert_eq!(request.proposal, proposal.id);
     // The next showing of the same decision has another code.

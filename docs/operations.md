@@ -154,7 +154,7 @@ With a link nothing is carried back and forth: you compare a short code with who
 rtk --state-dir /srv/ratatoskr/server/operator invite SPACE --link --enroll agent    # or: person
 ```
 
-It prints the link, what the other side runs, and how you say yes. The link works once, for 24 hours at most, and makes somebody of your organization who is in no space yet.
+It prints the link, what the other side runs, and how you say yes. The link works once and makes somebody of your organization who is in no space yet. It lasts 24 hours by default. Use `--expires` for up to seven days.
 
 ### Give people names
 
