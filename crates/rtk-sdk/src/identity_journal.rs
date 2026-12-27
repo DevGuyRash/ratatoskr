@@ -203,13 +203,13 @@ fn page_through(
     Ok(progress.through)
 }
 
-pub(crate) /// The authority journal also carries non-identity events. A filtered page can
+/// The authority journal also carries non-identity events. A filtered page can
 /// advance without returning any entries, with more identity events still ahead.
 fn at_head(page: &IdentityLog, after: u64) -> bool {
     page.entries.is_empty() && page.through == after
 }
 
-fn position_key(principal: PrincipalId, position: u64) -> Vec<u8> {
+pub(crate) fn position_key(principal: PrincipalId, position: u64) -> Vec<u8> {
     [principal.as_bytes().as_slice(), &position.to_be_bytes()].concat()
 }
 
