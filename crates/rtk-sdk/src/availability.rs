@@ -94,23 +94,12 @@ fn at(space: SpaceId, principal: PrincipalId) -> Vec<u8> {
 
 /// Whether this principal's observation consent lets members of `space` see the details.
 fn shown_in(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
-    let (manifest, policy) = crate::ops::consent_config(ctx.tx)?;
     let world = rtk_policy::ConsentWorld {
         space: Some(space),
         shared_space: true,
         ..Default::default()
     };
-    Ok(matches!(
-        rtk_policy::evaluate_private_consent(
-            ctx.now,
-            manifest.as_ref(),
-            rtk_proto::ConsentAction::Observation,
-            &world,
-            ctx.identity()?.credential.statement.kind,
-            policy.as_ref(),
-        ),
-        rtk_policy::ConsentResult::Allow { .. }
-    ))
+    Ok(crate::consent::evaluate(ctx, rtk_proto::ConsentAction::Observation, &world)?.is_allow())
 }
 
 fn send(

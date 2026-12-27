@@ -203,7 +203,7 @@ pub(crate) fn published(
         .tx
         .get(PUBLISHED, &rtk_codec::to_vec(&(space, principal))?)?;
     let facts = facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-    Ok(rtk_policy::evaluate_published_consent(
+    let decision = rtk_policy::evaluate_published_consent(
         ctx.now,
         projection
             .as_ref()
@@ -214,7 +214,12 @@ pub(crate) fn published(
         projection
             .as_ref()
             .and_then(|projection| projection.policy.as_ref()),
-    ))
+    );
+    // The introduction gate must still honor a published refusal.
+    if decision.is_allow() && !usable(ctx)? {
+        return Ok(ConsentResult::Unknown);
+    }
+    Ok(decision)
 }
 
 pub(crate) fn published_rules(
@@ -222,6 +227,9 @@ pub(crate) fn published_rules(
     space: SpaceId,
     principal: PrincipalId,
 ) -> Result<Option<rtk_explain::consent::PublishedRules>> {
+    if !usable(ctx)? {
+        return Ok(None);
+    }
     Ok(ctx
         .tx
         .get::<ContactProjection>(PUBLISHED, &rtk_codec::to_vec(&(space, principal))?)?
@@ -291,24 +299,65 @@ pub(crate) fn evaluate(
     action: ConsentAction,
     world: &rtk_policy::ConsentWorld,
 ) -> Result<ConsentResult> {
-    // Withdrawing the optional mechanism takes away permission, not
-    // delivery. A typed item error here would discard the whole message.
+    let own = matches!(
+        action,
+        ConsentAction::Derivatives | ConsentAction::SpacePosture
+    ) && world.sender == Some(ctx.principal()?);
+    for_decision(ctx)?.evaluate(ctx, action, world, own)
+}
+
+fn usable(ctx: &Ctx<'_>) -> Result<bool> {
     match crate::withdrawal::require_named(ctx.tx, "consent.manifest") {
-        Err(SdkError::Outcome(Outcome::CapabilityWithdrawn { .. })) => {
+        Ok(()) => Ok(true),
+        Err(SdkError::Outcome(Outcome::CapabilityWithdrawn { .. })) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Only decisions use this filtered copy. Storage, review and replication need the original
+/// version, including all its rules, for signatures and for comparison with the next version.
+pub(crate) struct DecisionRules {
+    pub manifest: Option<ConsentManifest>,
+    pub policy: Option<rtk_policy::AgentConsentPolicy>,
+    withdrawn: bool,
+}
+
+pub(crate) fn for_decision(ctx: &Ctx<'_>) -> Result<DecisionRules> {
+    let (mut manifest, policy) = crate::ops::consent_config(ctx.tx)?;
+    let withdrawn = !usable(ctx)?;
+    if withdrawn && let Some(held) = &mut manifest {
+        held.rules
+            .retain(|rule| rule.decision() != rtk_proto::ConsentDecision::Allow);
+    }
+    Ok(DecisionRules {
+        manifest,
+        policy,
+        withdrawn,
+    })
+}
+
+impl DecisionRules {
+    pub fn evaluate(
+        &self,
+        ctx: &Ctx<'_>,
+        action: ConsentAction,
+        world: &rtk_policy::ConsentWorld,
+        own: bool,
+    ) -> Result<ConsentResult> {
+        // Defaults can grant permission too. A withdrawal disables those grants without
+        // rejecting ordinary messages or excusing a principal from its own restrictions.
+        if self.withdrawn && !own {
             return Ok(ConsentResult::Deny {
                 revealed_rule: None,
             });
         }
-        result => result?,
+        Ok(rtk_policy::evaluate_private_consent(
+            ctx.now,
+            self.manifest.as_ref(),
+            action,
+            world,
+            ctx.identity()?.credential.statement.kind,
+            self.policy.as_ref(),
+        ))
     }
-    let identity = ctx.identity()?;
-    let (manifest, policy) = crate::ops::consent_config(ctx.tx)?;
-    Ok(rtk_policy::evaluate_private_consent(
-        ctx.now,
-        manifest.as_ref(),
-        action,
-        world,
-        identity.credential.statement.kind,
-        policy.as_ref(),
-    ))
 }

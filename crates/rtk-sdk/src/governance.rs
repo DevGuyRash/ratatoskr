@@ -2307,15 +2307,15 @@ pub(crate) fn derivative_narrowing_gate(
         }
         let world = crate::consent::world(ctx, record, ctx.principal()?, Some(thread))?;
         // With no matching restriction this projection adds nothing to the derivative decision.
-        let decision = rtk_policy::evaluate_private_consent(
+        let decision = rtk_policy::ruled_consent(
             ctx.now,
-            Some(&projection.statement),
+            &projection.statement,
             rtk_proto::ConsentAction::Derivatives,
             &world,
             rtk_proto::PrincipalKind::Human,
             None,
         );
-        if !decision.is_allow() {
+        if decision.is_some_and(|rule| !rule.is_allow()) {
             return Err(Outcome::DeclinedByRecipientPolicy.into());
         }
     }

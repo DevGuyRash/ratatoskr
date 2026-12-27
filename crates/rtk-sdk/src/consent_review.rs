@@ -463,7 +463,8 @@ pub(crate) fn controller_allows(
     action: rtk_proto::ConsentAction,
     world: &rtk_policy::ConsentWorld,
 ) -> Result<bool> {
-    let (Some(mut manifest), policy) = crate::ops::consent_config(ctx.tx)? else {
+    let mut rules = crate::consent::for_decision(ctx)?;
+    let Some(manifest) = &mut rules.manifest else {
         return Ok(false);
     };
     let Some(review) = review(ctx)? else {
@@ -472,16 +473,7 @@ pub(crate) fn controller_allows(
     manifest
         .rules
         .retain(|rule| rule.decision() != ConsentDecision::Allow || review.issued.contains(rule));
-    let kind = ctx.identity()?.credential.statement.kind;
-    Ok(rtk_policy::evaluate_private_consent(
-        ctx.now,
-        Some(&manifest),
-        action,
-        world,
-        kind,
-        policy.as_ref(),
-    )
-    .is_allow())
+    Ok(rules.evaluate(ctx, action, world, false)?.is_allow())
 }
 
 /// The next version of `held` with every reviewed allowance that ends soon issued again, or

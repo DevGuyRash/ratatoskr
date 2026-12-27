@@ -96,6 +96,8 @@ pub(crate) fn queue_result(
 }
 pub(crate) const LOCATOR_KEY_CONTROL: &str = "rtk-sdk.locator-key";
 
+/// Stored, unfiltered state for review, replication and restrictions. For permission
+/// decisions use [`crate::consent::for_decision`] so a withdrawn mechanism cannot grant.
 pub(crate) fn consent_config(
     tx: &Tx<'_>,
 ) -> Result<(Option<ConsentManifest>, Option<AgentConsentPolicy>)> {

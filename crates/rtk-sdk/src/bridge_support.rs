@@ -770,9 +770,8 @@ fn opted_in(
     space: SpaceId,
     candidates: Vec<BridgeCandidate>,
 ) -> Result<Vec<BridgeCandidate>> {
-    let rules = ctx
-        .tx
-        .get::<rtk_proto::ConsentManifest>(crate::store::kind::SINGLETON, b"consent-manifest")?
+    let rules = crate::consent::for_decision(ctx)?
+        .manifest
         .map_or_else(Vec::new, |manifest| manifest.rules);
     let accepted = pair_of(ctx, space)?
         .filter(|pair| pair.accepted)

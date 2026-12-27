@@ -662,7 +662,7 @@ pub(crate) fn dispatch_consent(
 ) -> Result<ConsentResult> {
     let identity = ctx.identity()?;
     let mut world = dispatch_world(ctx, record, sender, header.thread, op)?;
-    let (manifest, mut policy) = crate::ops::consent_config(ctx.tx)?;
+    let mut rules = crate::consent::for_decision(ctx)?;
     // Consent is what a principal accepts from others (§12.9), and the operator's allow-list says
     // what its endpoint executes for them. A request of its own, such as the use of a secret, a
     // notice or a link it creates, is its own act: authority, approvals and its executor's checks
@@ -674,23 +674,17 @@ pub(crate) fn dispatch_consent(
         Some(_) if header.sender_device != ctx.inner.device => true,
         Some(delegate) => !crate::local_delegate::may_use_secrets(ctx, delegate, op)?,
     };
-    if sender == ctx.principal()? && !delegated {
+    let own = sender == ctx.principal()? && !delegated;
+    if own {
         // The principal is its own org, whether or not an agent policy names one: an
         // external (E3) act of its own is not another org's.
         let own = identity.credential.statement.org;
-        let policy = policy.get_or_insert_with(Default::default);
+        let policy = rules.policy.get_or_insert_with(Default::default);
         policy.operation_allow_list.insert(op.to_owned());
         policy.own_org = Some(own);
         world.sender_org = Some(own);
     }
-    Ok(rtk_policy::evaluate_private_consent(
-        ctx.now,
-        manifest.as_ref(),
-        rtk_proto::ConsentAction::Dispatch,
-        &world,
-        identity.credential.statement.kind,
-        policy.as_ref(),
-    ))
+    rules.evaluate(ctx, rtk_proto::ConsentAction::Dispatch, &world, own)
 }
 
 /// Step 4 (§6.4): the capability token against effective authority for this operation and

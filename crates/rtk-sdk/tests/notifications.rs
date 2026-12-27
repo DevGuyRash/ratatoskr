@@ -545,6 +545,9 @@ async fn humans_can_choose_their_own_notice_destination_without_an_operator_list
         .await
         .unwrap();
     for platform in ["email", "slack"] {
+        if platform == "slack" {
+            member.withdraw_manifest(&pki).await;
+        }
         member
             .endpoint
             .check_notify_registration(space, platform.into())

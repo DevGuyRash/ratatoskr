@@ -3649,7 +3649,9 @@ fn admission_consent_at(
     if invitation.link.is_some() {
         world.sender_rights.extend(rights(&["invite"]));
     }
-    let (manifest, policy) = crate::ops::consent_config(ctx.tx)?;
+    let crate::consent::DecisionRules {
+        manifest, policy, ..
+    } = crate::consent::for_decision(ctx)?;
     if let Some(held) = &manifest
         && linked_refusal(ctx, &invitation.policy, held, &world, ctx.now)?
     {
