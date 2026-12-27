@@ -640,6 +640,17 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
+            crate::derivation::RELAX_CONTROL if !history_only => {
+                if let Err(error) = crate::derivation::receive_relaxation(
+                    ctx,
+                    message,
+                    sender,
+                    annotation.statement.delivered_at,
+                    bytes,
+                ) {
+                    return Ok(Some(void(error)?));
+                }
+            }
             crate::derivation::PROVENANCE_CONTROL => {
                 if let Err(error) =
                     crate::derivation::receive_provenance(ctx, message, sender, bytes)
@@ -822,6 +833,13 @@ pub(crate) fn apply_sequenced(
                 let heard = crate::blocks::receive(ctx, record, sender, bytes);
                 if let Err(outcome) = receive::verdict(heard)? {
                     tracing::info!(target: "rtk_sdk", %outcome, "ignored a word on blocks");
+                }
+            }
+            // What fits a commitment in the journal fits it whenever it is read.
+            crate::openings::CONTROL if !own => {
+                let heard = crate::openings::receive(ctx, record, sender, bytes);
+                if let Err(outcome) = receive::verdict(heard)? {
+                    tracing::info!(target: "rtk_sdk", %outcome, "ignored a word on consent statements");
                 }
             }
             // A withdrawal's authority is its release signature and it only ever refuses more,
@@ -1591,6 +1609,15 @@ impl Endpoint {
             if let Some(new) = &manifest {
                 if new.principal != principal {
                     return Err(SdkError::Outcome(Outcome::PolicyDenied));
+                }
+                if old.is_none()
+                    && ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Agent
+                    && new.rules.iter().any(|rule| {
+                        rule.bridge().is_some()
+                            && rule.decision() == rtk_proto::ConsentDecision::Allow
+                    })
+                {
+                    return Err(Outcome::SeparationRequired.into());
                 }
                 if let Some(old) = &old {
                     rtk_policy::validate_narrowing(old, new)?;
@@ -3499,7 +3526,12 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
         _ => None,
     };
     let sequencer = crate::sequencer::key(ctx, target.space)?;
-    let rendering = rtk_retention::derivatives::render_quote(
+    let relaxed = match &target_held {
+        Some(source) => crate::derivation::relaxed(ctx, target, source.sender, Some(reply.seq))?
+            .map(|policy| policy.quote),
+        None => None,
+    };
+    let rendering = rtk_retention::derivatives::render_quote_with_relaxation(
         rtk_retention::derivatives::QuoteContext {
             reply: &reply_class,
             target,
@@ -3512,6 +3544,7 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
             broker_key: &sequencer,
         },
         ctx.now,
+        relaxed,
     );
     let _ = record;
     let text = body.quote.as_ref().map(|q| match &q.excerpt {

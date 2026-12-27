@@ -548,6 +548,16 @@ async fn a_call_is_forwarded_by_somebody_who_is_not_in_it() {
         calls.items.len() == 1
     })
     .await;
+    let inventory = completed(
+        pair.alice
+            .call::<ops::SpaceInventory>(&SpaceRequest { space: pair.space })
+            .await,
+    );
+    assert!(
+        inventory.exported_objects.contains("call forwarding"),
+        "{}",
+        inventory.exported_objects
+    );
     // Before he joins, his inbox tells him who will see him connect.
     let told = format!("started a call that {} forwards", forwarder::OPERATOR);
     until("Bob is told who forwards it", || async {

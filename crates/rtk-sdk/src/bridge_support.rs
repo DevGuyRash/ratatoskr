@@ -133,7 +133,8 @@ impl Endpoint {
                         (index as u32, crate::AttachmentInfo::of(attachment))
                     })
                     .collect(),
-                derivative_policy: body.derivative_policy.clone(),
+                derivative_policy: crate::derivation::relaxed(ctx, message, held.sender, None)?
+                    .unwrap_or(body.derivative_policy),
             })
         })
         .await

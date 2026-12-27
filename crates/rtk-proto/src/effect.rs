@@ -520,6 +520,9 @@ pub enum DisclosurePath {
     GatewayRead,
     /// A call recording.
     CallRecording,
+    /// Metadata sent to an external media forwarder (§6.14). The nonce links this
+    /// intent to the sealed announcement, which names the operator.
+    CallForwarding([u8; 16]),
     /// A backup the user opted into.
     Backup,
 }

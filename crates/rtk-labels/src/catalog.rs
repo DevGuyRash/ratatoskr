@@ -487,6 +487,7 @@ pub fn path_for(path: &DisclosurePath) -> Result<&'static ExposurePathDef, Error
         DisclosurePath::Report => ExposureKind::Report,
         DisclosurePath::GatewayRead => ExposureKind::GatewayLink,
         DisclosurePath::CallRecording => ExposureKind::CallRecording,
+        DisclosurePath::CallForwarding(_) => ExposureKind::CallForwarding,
         DisclosurePath::Backup => ExposureKind::UserBackup,
     };
     EXPOSURE_PATHS

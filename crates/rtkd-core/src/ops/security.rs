@@ -599,6 +599,10 @@ async fn controller(runtime: &EndpointRuntime) -> Result<SecurityAnswer> {
         });
     }
     let state = endpoint.identity_state().await.map_err(domain)?;
+    let unread = endpoint.unread_consent().await.map_err(domain)?;
+    if !unread.is_empty() {
+        unknown.push(crate::consent::unread_notice(&unread));
+    }
     let pending = state
         .pending()
         .filter_map(|record| match &record.state {

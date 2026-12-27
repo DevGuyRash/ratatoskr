@@ -945,13 +945,13 @@ pub(crate) fn suspect_actions(
                 proposal: crate::identity_journal::proposal_id(&record.digest),
                 sequenced_at: record.sequenced_at,
                 compromised_since,
-                remedy: match record.statement.statement.body {
+                remedy: match record.statement.statement.body.opened() {
                     ControllerStatementBody::ControllerChange { .. } => {
                         SuspectRemedy::RevertControllerSet
                     }
-                    ControllerStatementBody::ConsentLoosen(_)
-                    | ControllerStatementBody::ConsentReplace(_)
-                    | ControllerStatementBody::BridgeOptIn { .. } => SuspectRemedy::NarrowAuthority,
+                    ControllerStatementBody::DerivativeRelax { .. }
+                    | ControllerStatementBody::DerivativeLoosen { .. } => SuspectRemedy::Quarantine,
+                    body if body.is_consent_change() => SuspectRemedy::NarrowAuthority,
                     _ => SuspectRemedy::Quarantine,
                 },
             })
@@ -1000,14 +1000,15 @@ pub(crate) fn replaced_manifests(ctx: &Ctx<'_>) -> Result<Vec<ConsentManifest>> 
 pub(crate) fn revert_suspect(ctx: &Ctx<'_>, state: &IdentityState) -> Result<()> {
     let mut since: Option<Timestamp> = None;
     for record in &state.statements {
+        let body = record.statement.statement.body.opened();
         if record.state == StatementState::Suspect
-            && matches!(
-                record.statement.statement.body,
-                ControllerStatementBody::ConsentLoosen(_)
-                    | ControllerStatementBody::ConsentReplace(_)
-                    | ControllerStatementBody::BridgeOptIn { .. }
+            && body.is_consent_change()
+            && !matches!(
+                body,
+                ControllerStatementBody::DerivativeRelax { .. }
+                    | ControllerStatementBody::DerivativeLoosen { .. }
             )
-            && ctx.tx.exists(kind::IDENTITY_EFFECT, &record.digest)?
+            && crate::identity_journal::applied_here(ctx, record)?
             && !ctx.tx.exists(kind::SUSPECT_REVERTED, &record.digest)?
         {
             since = Some(since.map_or(record.sequenced_at, |at| at.min(record.sequenced_at)));

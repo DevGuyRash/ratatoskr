@@ -2479,6 +2479,7 @@ fn applies_in_order(payload: &Payload) -> bool {
             crate::delegate::CONTROL,
             crate::derivation::CONSENT_CONTROL,
             crate::derivation::WIDENING_CONTROL,
+            crate::derivation::RELAX_CONTROL,
             crate::effect::DISCLOSURE_CONTROL,
             crate::effect::RECONCILIATION_CONTROL,
             crate::egress::LINK_CREATED_CONTROL,

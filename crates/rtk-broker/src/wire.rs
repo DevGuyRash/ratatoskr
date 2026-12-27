@@ -1896,6 +1896,10 @@ impl<'de> Deserialize<'de> for IdentityLog {
 /// does not hold.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentityLogProgress {
+    /// Sequencer time before reading the page. Only a dated, signed end
+    /// of the log establishes that the objection window has elapsed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at: Option<Timestamp>,
     /// The principal whose journal it is.
     pub principal: PrincipalId,
     /// The position the page reads after.
