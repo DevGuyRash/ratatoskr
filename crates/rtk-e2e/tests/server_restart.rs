@@ -108,19 +108,16 @@ fn the_operator_daemon_stops_when_the_server_closes_its_pipe() {
     assert!(status.success(), "{status}");
 }
 
-#[test]
-fn a_forced_server_restart_delivers_the_waiting_message_once() {
-    let disk = rtk_testkit::private_tempdir().unwrap();
-    let dir = disk.path();
-    let addr = format!("127.0.0.1:{}", rtk_testkit::free_port());
-    let server = |step: &str| {
-        let mut command = rtkd();
-        command.args(["server", step, "--dir"]).arg(dir);
-        command
-    };
-    let init = server("init")
-        .args(["--domain", "example.org", "--address", &addr])
-        .args(["--listen", &addr, "--member-address", "127.0.0.1"])
+fn server(dir: &Path, step: &str) -> Command {
+    let mut command = rtkd();
+    command.args(["server", step, "--dir"]).arg(dir);
+    command
+}
+
+fn initialize(dir: &Path, addr: &str) -> String {
+    let init = server(dir, "init")
+        .args(["--domain", "example.org", "--address", addr])
+        .args(["--listen", addr, "--member-address", "127.0.0.1"])
         .args(["--operator", "Example Org", "--jurisdiction", "NL"])
         .args(["--infrastructure", "local rack"])
         .output()
@@ -130,16 +127,50 @@ fn a_forced_server_restart_delivers_the_waiting_message_once() {
         "{}",
         String::from_utf8_lossy(&init.stderr)
     );
+    String::from_utf8(init.stdout).unwrap()
+}
+
+#[test]
+fn a_standalone_operator_is_neither_displaced_nor_reported_as_the_new_daemon() {
+    let disk = rtk_testkit::private_tempdir().unwrap();
+    let dir = disk.path();
+    initialize(dir, &format!("127.0.0.1:{}", rtk_testkit::free_port()));
+    let state = dir.join("operator");
+    let operator = Machine(&state);
+    let mut standalone = operator.daemon(&[]);
+    let refused = server(dir, "run").output().unwrap();
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(
+        refused.status.code(),
+        Some(i32::from(rtk_api::outcomes::exit_code(
+            &rtk_types::Outcome::PolicyDenied
+        ))),
+        "{said}"
+    );
+    assert!(
+        said.contains("operator's daemon is still running"),
+        "{said}"
+    );
+    assert!(!said.contains("are running"), "{said}");
+    operator.ready(&mut standalone);
+}
+
+#[test]
+fn a_forced_server_restart_delivers_the_waiting_message_once() {
+    let disk = rtk_testkit::private_tempdir().unwrap();
+    let dir = disk.path();
+    let addr = format!("127.0.0.1:{}", rtk_testkit::free_port());
+    let said = initialize(dir, &addr);
     let state = dir.join("operator");
     let operator = Machine(&state);
     let start = || {
-        let mut service = Running(server("run").spawn().unwrap());
+        let mut service = Running(server(dir, "run").spawn().unwrap());
         operator.ready(&mut service);
         service
     };
     let mut service = start();
     operator.done(&["up"]);
-    let second = server("run").output().unwrap();
+    let second = server(dir, "run").output().unwrap();
     assert!(!second.status.success());
     let reason = String::from_utf8_lossy(&second.stderr);
     assert!(
@@ -151,7 +182,6 @@ fn a_forced_server_restart_delivers_the_waiting_message_once() {
     let member = Machine(member_disk.path());
     let file = dir.join("connection.toml");
     let file = file.to_str().unwrap();
-    let said = String::from_utf8(init.stdout).unwrap();
     let fingerprint = said
         .lines()
         .find_map(|line| line.trim().strip_prefix("Fingerprint"))
@@ -228,7 +258,14 @@ fn a_forced_server_restart_delivers_the_waiting_message_once() {
         (items[0]["text"] == "waiting").then(|| items[0]["message"].clone())
     });
     assert!(!delivered.is_null());
-    let retry = member.done(&send);
+    let retry = eventually("the sender's acknowledgment", || {
+        let mut reply = member.ask(&send)["reply"].take();
+        if reply["outcome"] == "durably-queued" {
+            return None;
+        }
+        assert_eq!(reply["status"], "completed", "{reply}");
+        Some(reply["result"].take())
+    });
     assert_eq!(retry["message"], delivered);
     assert_eq!(retry["idempotency_key"], key);
     assert_eq!(messages().as_array().unwrap().len(), 1);
