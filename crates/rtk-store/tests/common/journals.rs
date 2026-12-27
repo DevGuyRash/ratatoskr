@@ -430,4 +430,49 @@ pub async fn protocol<P: JournalApplier, J: JournalStore>(
         }
     );
     assert_ne!(claim.effect_class, EffectClass::E1);
+    assert!(matches!(
+        evidence_marks(primary, space)
+            .await
+            .unwrap()
+            .get(&claim.request),
+        Some(GapSource::Primary)
+    ));
+    let mut tx = primary
+        .begin_apply(JournalKind::Evidence, scope, None)
+        .await
+        .unwrap();
+    apply_evidence_gaps(&mut tx, &[claim.request])
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    // Neither a second inspection nor an interrupted settlement forgets
+    // that this request is already recorded in the journal.
+    mark_witnessed_gaps(primary, space, None).await.unwrap();
+    let mut tx = primary
+        .begin_apply(JournalKind::Evidence, scope, None)
+        .await
+        .unwrap();
+    clear_evidence_gap(&mut tx, claim.request).await.unwrap();
+    drop(tx);
+    assert!(matches!(
+        evidence_marks(primary, space)
+            .await
+            .unwrap()
+            .get(&claim.request),
+        Some(GapSource::Journal)
+    ));
+    let mut tx = primary
+        .begin_apply(JournalKind::Evidence, scope, None)
+        .await
+        .unwrap();
+    clear_evidence_gap(&mut tx, claim.request).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(evidence_marks(primary, space).await.unwrap().is_empty());
+    assert!(
+        primary
+            .state(JournalKind::Evidence, scope, evidence_gap_id(claim.request))
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

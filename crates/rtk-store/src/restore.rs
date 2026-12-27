@@ -3,7 +3,7 @@
 use crate::{JournalKind, JournalStore, Qualification, SeqClaim};
 use rtk_proto::{JournalHead, Scope, verify_chain};
 use rtk_types::{EffectClass, RequestId, Timestamp, UnknownReason};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RestoreFailure {
@@ -331,13 +331,101 @@ async fn mark_since<P: crate::JournalApplier>(
         }
     }
     let gaps: Vec<_> = candidates.into_iter().map(EvidenceGap::new).collect();
-    for gap in &gaps {
-        tx.put(
-            evidence_gap_id(gap.request_id),
-            gap.outcome.to_string().into_bytes(),
-        )
-        .await?;
-    }
+    record_gaps(&mut tx, &gaps, GapSource::Primary).await?;
     tx.commit().await?;
     Ok(gaps)
+}
+
+/// A failed inspection can only mark the primary. Once replay has applied a
+/// journal entry for the request, a narrower or repeated inspection cannot
+/// undo that mark or require another append. Only reconciliation clears it.
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum GapSource {
+    Primary,
+    Journal,
+}
+
+// The point keys checked by executors are hashes. Keep their request IDs in
+// the same transaction for restore reports, even on a backup without the claim.
+fn gap_index() -> crate::DedupKey {
+    crate::DedupKey(rtk_crypto::sha256(b"ratatoskr.store.evidence-gaps"))
+}
+
+fn read_index(bytes: Option<Vec<u8>>) -> crate::StoreResult<BTreeMap<RequestId, GapSource>> {
+    let Some(bytes) = bytes else {
+        return Ok(BTreeMap::new());
+    };
+    rtk_codec::from_slice_with_limits(
+        &bytes,
+        rtk_codec::Limits {
+            max_size: bytes.len(),
+            max_seq_len: bytes.len(),
+            ..rtk_codec::Limits::DEFAULT
+        },
+    )
+    .map_err(|e| crate::StoreError::Invalid(e.to_string()))
+}
+
+pub async fn evidence_marks<P: crate::JournalApplier>(
+    primary: &P,
+    space: rtk_types::SpaceId,
+) -> crate::StoreResult<BTreeMap<RequestId, GapSource>> {
+    read_index(
+        primary
+            .state(JournalKind::Evidence, Scope::Space(space), gap_index())
+            .await?,
+    )
+}
+
+async fn save_index(
+    tx: &mut impl crate::ApplyTxn,
+    index: &BTreeMap<RequestId, GapSource>,
+) -> crate::StoreResult<()> {
+    let bytes = rtk_codec::to_vec(index).map_err(|e| crate::StoreError::Invalid(e.to_string()))?;
+    tx.put(gap_index(), bytes).await
+}
+
+async fn record_gaps(
+    tx: &mut impl crate::ApplyTxn,
+    gaps: &[EvidenceGap],
+    source: GapSource,
+) -> crate::StoreResult<()> {
+    if gaps.is_empty() {
+        return Ok(());
+    }
+    let mut index = read_index(tx.get(gap_index()).await?)?;
+    let mut marks = BTreeMap::new();
+    for gap in gaps {
+        let current = index.entry(gap.request_id).or_insert(source);
+        if source == GapSource::Journal {
+            *current = source;
+        }
+        marks.insert(
+            evidence_gap_id(gap.request_id),
+            gap.outcome.to_string().into_bytes(),
+        );
+    }
+    tx.put_many(marks).await?;
+    save_index(tx, &index).await
+}
+
+/// Project a committed §19 gap batch alongside its applied position.
+pub async fn apply_evidence_gaps(
+    tx: &mut impl crate::ApplyTxn,
+    requests: &[RequestId],
+) -> crate::StoreResult<()> {
+    let gaps: Vec<_> = requests.iter().copied().map(EvidenceGap::new).collect();
+    record_gaps(tx, &gaps, GapSource::Journal).await
+}
+
+/// Project an authorized reconciliation in journal order.
+pub async fn clear_evidence_gap(
+    tx: &mut impl crate::ApplyTxn,
+    request: RequestId,
+) -> crate::StoreResult<()> {
+    let mut index = read_index(tx.get(gap_index()).await?)?;
+    if index.remove(&request).is_some() {
+        save_index(tx, &index).await?;
+    }
+    tx.delete(evidence_gap_id(request)).await
 }
