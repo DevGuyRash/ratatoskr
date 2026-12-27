@@ -587,6 +587,12 @@ async fn accept(
         && held.accepted
         && gift.generation <= held.gift.generation
     {
+        if gift.generation == held.gift.generation && held.policy != policy {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "already holding a different share of this generation",
+            ));
+        }
         return Ok(handle);
     }
     if payload

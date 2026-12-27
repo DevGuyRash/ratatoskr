@@ -442,8 +442,16 @@ pub(super) async fn relay(
         .secret_burn(held.space, child.expires)
         .await
         .map_err(domain)?;
-    let evidence =
-        recipients::relay_evidence(&endpoint, peer, &client, &child, recipient, authority).await?;
+    let evidence = recipients::relay_evidence(
+        &endpoint,
+        peer,
+        &client,
+        &child,
+        recipient,
+        input.request_id,
+        authority,
+    )
+    .await?;
     client.refresh_authority().await.map_err(domain)?;
     let state = sdk
         .secret_gate_state(held.space, "secret:share".into())

@@ -46,6 +46,9 @@ type Uses = Vec<(String, UseClass)>;
 /// this whole, so it stands for no other secret and no wider one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OfferedSecret {
+    /// A yes to one transfer is not consent to another from the same sender.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer: Option<rtk_types::RequestId>,
     /// A relay carries the creator's original signed statement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authority: Option<Signed<SecretAuthority>>,
@@ -205,11 +208,20 @@ pub(crate) fn receive(
     consents(ctx, record, sender, Some(thread), sealed_to_me, true, &uses)
 }
 
+const TAKEN: &str = "secret-generation-taken";
+const RESERVED: &str = "secret-generation-offered";
+
 /// Keep the envelope for this device only. Its creator's message still governs its lifetime.
 pub(crate) fn hold(ctx: &Ctx<'_>, message: MessageRef) -> Result<()> {
-    if crate::secret_standing::delivery_in(ctx, message)?
-        .is_some_and(|given| given.recipients.contains(&ctx.inner.device))
+    if let Some(given) = crate::secret_standing::delivery_in(ctx, message)?
+        && given.recipients.contains(&ctx.inner.device)
     {
+        let gift = given.gift;
+        ctx.tx.put(
+            TAKEN,
+            &rtk_codec::to_vec(&(gift.handle, gift.generation))?,
+            &(),
+        )?;
         ctx.tx
             .put(RECEIVED, &seq_key(message.space, message.seq), &message)?;
     }
@@ -282,9 +294,16 @@ pub(crate) fn answer(
     } else {
         true
     };
+    let slot = rtk_codec::to_vec(&(offer.secret.handle, offer.secret.generation))?;
+    let busy = offer.secret.transfer.is_some()
+        && (ctx.tx.exists(TAKEN, &slot)?
+            || ctx
+                .tx
+                .get::<(PrincipalId, [u8; 32], Timestamp)>(RESERVED, &slot)?
+                .is_some_and(|(who, id, until)| ctx.now < until && (sender, secret) != (who, id)));
     let refusal = if !recognized {
         Some(Outcome::PolicyInputStale)
-    } else if !authorized {
+    } else if !authorized || busy {
         Some(Outcome::PolicyDenied)
     } else {
         let uses = &offer.secret.uses;
@@ -323,6 +342,17 @@ pub(crate) fn answer(
     let queued = crate::outbox::queue(ctx, control(record, ANSWER_CONTROL, &answer)?);
     // One this principal may not send is no answer; the offer itself stands in the space.
     if crate::receive::verdict(queued)?.is_ok() {
+        if offer.secret.transfer.is_some() && answer.acceptance.is_some() {
+            ctx.tx.put(
+                RESERVED,
+                &slot,
+                &(
+                    sender,
+                    secret,
+                    ctx.now.saturating_add(defaults::CONSENT_FRESHNESS),
+                ),
+            )?;
+        }
         ctx.tx.put(ANSWERED, &key, &ctx.now)?;
     }
     Ok(())

@@ -128,7 +128,7 @@ pub(super) async fn admit(
         .iter()
         .map(|recipient| (recipient.principal, recipient.device))
         .collect();
-    consents(client, space, policy, nonce, devices, None)
+    consents(client, space, policy, nonce, devices, None, None)
         .await
         .map(drop)
 }
@@ -139,9 +139,11 @@ async fn consents(
     policy: &UsePolicy,
     nonce: [u8; 32],
     devices: Vec<(PrincipalId, rtk_types::DeviceId)>,
+    transfer: Option<rtk_types::RequestId>,
     authority: Option<rtk_proto::Signed<rtk_proto::SecretAuthority>>,
 ) -> Result<Vec<rtk_sdk::SecretConsent>> {
     let offered = rtk_sdk::OfferedSecret {
+        transfer,
         authority,
         custodians: policy
             .recipients
@@ -168,6 +170,10 @@ async fn consents(
         .await
         .map_err(|error| Error::refused(error.outcome(), "secret recipient consent"))?;
     match consents.iter().find_map(|consent| consent.refusal.clone()) {
+        Some(Outcome::PolicyDenied) if transfer.is_some() => Err(Error::refused(
+            Outcome::PolicyDenied,
+            "The recipient already has this generation or another transfer is pending. No uses moved.",
+        )),
         Some(outcome) => Err(Error::refused(outcome, "secret recipient consent")),
         None => Ok(consents),
     }
@@ -268,6 +274,7 @@ pub(super) async fn activation_evidence(
             authority.statement.nonce,
             devices,
             None,
+            None,
         )
         .await?
         {
@@ -341,6 +348,7 @@ pub(super) async fn relay_evidence(
     client: &rtk_sdk::BrokerClient,
     child: &UsePolicy,
     recipient: &SecretRecipient,
+    request_id: rtk_types::RequestId,
     authority: rtk_proto::Signed<rtk_proto::SecretAuthority>,
 ) -> Result<Option<Box<rtk_custodian::KeyEvidence>>> {
     floor(child, recipient)?;
@@ -350,6 +358,7 @@ pub(super) async fn relay_evidence(
         child,
         authority.statement.nonce,
         vec![(recipient.principal, recipient.device)],
+        Some(request_id),
         Some(authority),
     )
     .await?;
