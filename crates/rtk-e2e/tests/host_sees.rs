@@ -263,14 +263,12 @@ async fn the_host_never_sees_sealed_fields(backend: Backend) {
         alice.endpoint.reply_state(reply).await.unwrap(),
         ReplyState::Resolved(Some(_))
     ));
-    let locator = alice.endpoint.create_locator(first).await.unwrap();
-    planted.0.push(("a locator", locator.clone().into_bytes()));
     let (id, _) = alice
         .endpoint
         .send_mentions(
             space,
             main,
-            format!("Bob, see {locator}"),
+            "Bob, see above".into(),
             vec![(bob.principal, 0, 3)],
         )
         .await
@@ -390,6 +388,28 @@ async fn the_host_never_sees_sealed_fields(backend: Backend) {
     };
     assert!(holds(&billing.asked.lock().unwrap(), args.as_bytes()));
     arrived(&alice, result).await;
+
+    // A locator said where the host reads along (§6.12).
+    let locator = alice.endpoint.create_locator(first).await.unwrap();
+    let forum = alice
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Forum),
+            SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    alice.endpoint.publish_space(&a, forum).await.unwrap();
+    a.flush();
+    let info = alice.endpoint.space_info(forum).await.unwrap();
+    let text = Payload::Text(TextPayload {
+        text: locator.clone(),
+        supersedes: None,
+    });
+    let post = Compose::new(forum, info.main_thread, text);
+    let id = alice.endpoint.send(post).await.unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let post = alice.endpoint.sent_ref(id).await.unwrap();
     a.close().await;
     b.close().await;
 
@@ -419,6 +439,16 @@ async fn the_host_never_sees_sealed_fields(backend: Backend) {
         !holds(&sent(mention), bob.principal.as_bytes()),
         "the host sees whom a message mentions"
     );
+    // The host reads the locator, and neither it nor the post around it says where it leads.
+    let post = sent(post);
+    assert!(holds(&post, locator.as_bytes()), "the host reads the post");
+    let sealed = rtk_links::locator::parse(&locator).unwrap().sealed;
+    for target in [space.as_bytes().as_slice(), first.header_digest.as_bytes()] {
+        assert!(
+            !holds(&post, target) && !holds(&sealed, target),
+            "the host sees where a locator leads"
+        );
+    }
 
     // What it keeps: its databases, its state and what it printed, once it has stopped.
     drop(server);
