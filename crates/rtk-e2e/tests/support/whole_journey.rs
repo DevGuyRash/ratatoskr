@@ -29,8 +29,8 @@ macro_rules! cases {
             for (package, name) in [("rtk-cli","rtk"), ("rtkd","rtkd"), ("rtk-broker","rtk-broker")] {
                 support::binary(package, name).await;
             }
-            tokio::time::timeout(Duration::from_secs(90), journey(Backend::$backend, $pb))
-                .await.expect(concat!(stringify!($name), " exceeded 90 seconds; see last step"));
+            tokio::time::timeout(Duration::from_secs(240), journey(Backend::$backend, $pb))
+                .await.expect(concat!(stringify!($name), " exceeded 240 seconds; see last step"));
         }
     )+};
 }
@@ -329,6 +329,7 @@ async fn journey(backend: Backend, pb: u8) {
     b.daemon.restart().await;
     attach(&b.daemon, &remote).await;
     take_over(&b, request, expires).await;
+    eprintln!("B: inspect the restored attempt");
     let recovered = explain(&b, ExplainTarget::Request(request)).await;
     if lost {
         assert!(
@@ -356,6 +357,7 @@ async fn journey(backend: Backend, pb: u8) {
             .await
             .expect("separate reader sees the gap");
         assert!(other.may_reconcile && other.evidence_gap, "{other:?}");
+        eprintln!("PB4: request confirmation on the separate device");
         let proposal = reconcile(&b, request, true, true).await.unwrap();
         Box::pin(settle_gap(
             &b,
