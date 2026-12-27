@@ -428,6 +428,13 @@ async fn check(dir: &Path) -> Result<()> {
         };
         println!("{mark} {}", finding.text);
     }
+    if let Ok(lines) = rtk_broker::BrokerConfig::load(&Layout::new(dir)?.broker_configuration())
+        .and_then(|config| rtk_broker::mirror::progress(&config))
+    {
+        for line in lines {
+            println!("{line}");
+        }
+    }
     println!("\nNothing was changed.");
     if findings
         .iter()
@@ -577,6 +584,14 @@ async fn resume(
     }
     let layout = Layout::new(dir)?;
     let resumed = server::resume_with(&layout, source).await?;
+    let summary = layout.broker().join(rtk_broker::mirror::RETURN_REPORT);
+    if summary.try_exists()? {
+        println!("{}", std::fs::read_to_string(summary)?);
+    }
+    let gaps = layout.broker().join(rtk_broker::mirror::GAP_REPORT);
+    if gaps.try_exists()? {
+        print!("{}", std::fs::read_to_string(&gaps)?);
+    }
     if let Some([authority, evidence]) = resumed.recovered {
         println!(
             "Verified both journals through your independently witnessed positions, authority={authority} evidence={evidence}. A partner cannot account for later work. Reconcile outstanding attempts before taking new work."
@@ -587,7 +602,7 @@ async fn resume(
          \nNot brought back: messages, attachments and new spaces from after the backup.{unwitnessed}{unknown}\n\
          \nNext:\n\
          1. Start it: rtkd server run --dir {dir}. The address in the connection file has to lead here.\n\
-         2. Compare the members and devices you removed in the last minutes before the loss with your own list, and repeat what is missing.\n\
+         2. Check your last removals, revocations and deletions, including burns. Repeat any missing from the restored state.\n\
          3. Every open invitation has ended. Issue new ones.\n\
          4. A member whose daemon starts again may have to confirm once that the server lost part of its record: `rtk space recover` with acknowledge-regression. A space in which somebody wrote after the backup stops, and its members start a new one.\n\
          5. Make a new backup now, and copy the heads again: rtkd server heads --dir {dir} --to PLACE",

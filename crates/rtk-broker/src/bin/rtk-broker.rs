@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! rtk-broker [--restore] [--parent-stdin] <config.toml>
+//! rtk-broker --continue-journal-log <new-origin> <config.toml>
 //! rtk-broker --recover-journals <peer> <config.toml>
 //! rtk-broker --import-journals <file> <config.toml>
 //! rtk-broker --mirror-status <owner> <config.toml>
@@ -24,6 +25,7 @@ use rtk_types::HasOutcome;
 fn usage() -> ExitCode {
     eprintln!(
         "usage: rtk-broker [--restore] [--parent-stdin] <config.toml>\n       \
+         rtk-broker --continue-journal-log <new-origin> <config.toml>\n       \
          rtk-broker --recover-journals <peer> <config.toml>\n       \
          rtk-broker --import-journals <file> <config.toml>\n       \
          rtk-broker --mirror-status <owner> <config.toml>\n       \
@@ -59,7 +61,11 @@ fn serve() -> ExitCode {
         matches!(
             arg.to_str(),
             Some(
-                "--recover-journals" | "--import-journals" | "--mirror-status" | "--export-mirror"
+                "--continue-journal-log"
+                    | "--recover-journals"
+                    | "--import-journals"
+                    | "--mirror-status"
+                    | "--export-mirror"
             )
         )
     });
@@ -116,6 +122,13 @@ fn serve() -> ExitCode {
         if let Some(action) = action {
             use rtk_broker::mirror::{self, Source};
             let Some(input) = operands.first() else { return usage() };
+            if action=="--continue-journal-log" {
+                let Some(origin)=input.to_str() else {return usage()};
+                return match mirror::continue_log(&config,origin).await {
+                    Ok(())=> {println!("Signed journal succession. Set the new origin and fresh retained heads path before starting."); ExitCode::SUCCESS}
+                    Err(e)=>{eprintln!("rtk-broker: {e}");ExitCode::FAILURE}
+                };
+            }
             let result = match (action.to_str(), input.to_str(), operands.get(1)) {
                 (Some("--recover-journals"), Some(name), None) => mirror::recover(&config, Source::Partner(name)).await,
                 (Some("--import-journals"), _, None) => mirror::recover(&config, Source::File(input.as_ref())).await,
@@ -127,6 +140,7 @@ fn serve() -> ExitCode {
                 Ok([authority,evidence]) => {
                     println!("Verified through witnessed positions, authority={authority} evidence={evidence}");
                     if action == "--recover-journals" || action == "--import-journals" {
+                        if let Ok(summary) = std::fs::read_to_string(config.state.dir.join(mirror::RETURN_REPORT)) {println!("{summary}");}
                         println!("Later activity is unknown. Run the ordinary --restore checks before serving.");
                     }
                     ExitCode::SUCCESS

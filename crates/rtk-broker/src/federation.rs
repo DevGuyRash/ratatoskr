@@ -407,6 +407,12 @@ pub enum PeerMessage {
     LookupUnavailable { id: u64 },
     /// The retained checkpoint is durable. This does not acknowledge any entries.
     JournalStored([u8; 32]),
+    /// Passive feedback from the holder. Never used as recovery evidence.
+    MirrorStatus {
+        stored: u64,
+        target: u64,
+        problem: Option<crate::mirror::Problem>,
+    },
     /// Authenticated owner fetching its own sealed journal on a recovery-only connection.
     FetchJournals(Signed<PeerHello>),
     /// Ask for one committed successor, never beyond the advertised head.
@@ -738,15 +744,7 @@ impl Federation {
             clock.clone(),
         )
         .map_err(|_| config("unusable TLS identity or peer CA"))?;
-        let room = |peer: &BrokerId| {
-            let room = Room {
-                all: Semaphore::new(IN_FLIGHT),
-                others: Semaphore::new(OTHERS),
-                additions: Semaphore::new(ADDITIONS),
-            };
-            (*peer, room)
-        };
-        let rooms = peers.keys().map(room).collect();
+        let rooms = peers.keys().map(|peer| (*peer, Room::new())).collect();
         Ok(Self {
             id,
             clock,
@@ -1414,11 +1412,25 @@ impl Federation {
 /// What this broker may have open at one peer: as much as the peer works on at once, for past that it
 /// answers nothing. Further questions wait for room, so a silent peer holds up only its own.
 struct Room {
+    fetch: Semaphore,
+    bundle: Arc<Semaphore>,
     all: Semaphore,
     /// All but [`PeerMessage::Locate`] ([`OTHERS`]).
     others: Semaphore,
     /// Of those, [`PeerMessage::ValidateAdmission`] ([`ADDITIONS`]).
     additions: Semaphore,
+}
+
+impl Room {
+    fn new() -> Self {
+        Self {
+            fetch: Semaphore::new(1),
+            bundle: Arc::new(Semaphore::new(1)),
+            all: Semaphore::new(IN_FLIGHT),
+            others: Semaphore::new(OTHERS),
+            additions: Semaphore::new(ADDITIONS),
+        }
+    }
 }
 
 /// Why a peer's answer to a question is missing.
@@ -1731,15 +1743,30 @@ where
     };
     let peer = hello.statement.from;
     check_hello(&shared, &federation, &hello, exporter)?;
-    wire.send(&PeerMessage::Hello(sign_hello(&shared, peer, exporter)?))
-        .await?;
+    let reply = PeerMessage::Hello(sign_hello(&shared, peer, exporter)?);
     if fetch {
+        let room = federation
+            .rooms
+            .get(&peer)
+            .ok_or_else(BrokerError::not_found)?;
+        let _slot = room
+            .fetch
+            .try_acquire()
+            .map_err(|_| BrokerError::Failed("partner fetch in progress"))?;
+        within(
+            cancel,
+            HEARTBEAT,
+            "partner reply deadline",
+            wire.send(&reply),
+        )
+        .await??;
         let file = crate::mirror::path(&shared.mirror_directory, peer);
         return tokio::select! {
             result=serve_copy(&federation,peer,file,wire)=>result,
             ()=cancel.cancelled()=>Ok(()),
         };
     }
+    wire.send(&reply).await?;
     run_link(shared, peer, wire).await;
     Ok(())
 }
@@ -2105,10 +2132,11 @@ where
         }
     });
     let (mirror_tx, mirror_rx) = mpsc::channel(2);
-    let mut parts = [
-        crate::mirror::Parts::default(),
-        crate::mirror::Parts::default(),
-    ];
+    let mut parts = crate::mirror::Parts::default();
+    let mut assembling = None;
+    let Some(room) = federation.rooms.get(&peer) else {
+        return;
+    };
     let (out, mut mirrored) = mpsc::channel(1);
     let broker = shared.clone();
     let links = federation.clone();
@@ -2118,8 +2146,7 @@ where
         tokio::select! {
             result = mirror_link(broker, links, peer, gate, mirror_rx, out) => {
                 if let Err(error) = result {
-                    tracing::warn!(?peer, %error, "peer journal protocol refused");
-                    stop.cancel();
+                    tracing::warn!(?peer, %error, "peer journal mirror stopped");
                 }
             }
             () = stop.cancelled() => {}
@@ -2155,20 +2182,30 @@ where
                     continue;
                 }
                 if let PeerMessage::JournalPart { checkpoint, first, last, bytes } = message {
-                    match parts[usize::from(checkpoint)].add(first, last, bytes, checkpoint) {
-                        Ok(Some(bytes)) => {
-                            let _ = mirror_tx.try_send(PeerMessage::JournalPart {
-                                checkpoint, first: true, last: true, bytes
-                            });
+                    if first {
+                        parts = crate::mirror::Parts::default();
+                        drop(assembling.take());
+                        assembling = room.bundle.clone().try_acquire_owned().ok().map(|slot|(checkpoint,slot));
+                    }
+                    if let Some((kind,slot)) = assembling.take() {
+                        if kind!=checkpoint {continue;}
+                        match parts.add(first,last,bytes,checkpoint) {
+                            Ok(Some(bytes)) => {
+                                let part = PeerMessage::JournalPart {checkpoint,first:true,last:true,bytes};
+                                let _ = mirror_tx.try_send((part,Some(slot)));
+                            }
+                            Ok(None) => assembling=Some((kind,slot)),
+                            Err(_) => {
+                                parts=crate::mirror::Parts::default();
+                                tracing::warn!(?peer,"discarded invalid journal fragment");
+                            }
                         }
-                        Ok(None) => {},
-                        Err(_) => break,
                     }
                     continue;
                 }
-                if matches!(message, PeerMessage::JournalHeads(_) | PeerMessage::JournalStored(_) | PeerMessage::JournalNext{..}) {
+                if matches!(message, PeerMessage::MirrorStatus {..} | PeerMessage::JournalHeads(_) | PeerMessage::JournalStored(_) | PeerMessage::JournalNext{..}) {
                     // Saturation loses only an offer or a pull. Both are retried until durable.
-                    let _ = mirror_tx.try_send(message);
+                    let _ = mirror_tx.try_send((message,None));
                     continue;
                 }
                 let handled = tokio::select! {
@@ -2327,6 +2364,7 @@ where
             });
         }
         PeerMessage::JournalHeads(_)
+        | PeerMessage::MirrorStatus { .. }
         | PeerMessage::JournalStored(_)
         | PeerMessage::JournalNext { .. }
         | PeerMessage::JournalPart { .. } => return false,
@@ -3081,6 +3119,26 @@ async fn pump<P, J>(
     }
 }
 
+#[derive(Default)]
+struct MirrorDelay {
+    until: Option<tokio::time::Instant>,
+    seconds: u64,
+}
+impl MirrorDelay {
+    fn arm(&mut self) -> Duration {
+        self.seconds = (2 * self.seconds).clamp(5, 300);
+        let wait = Duration::from_secs(self.seconds);
+        self.until = Some(tokio::time::Instant::now() + wait);
+        wait
+    }
+    fn ready(&self) -> bool {
+        self.until.is_none_or(|t| tokio::time::Instant::now() >= t)
+    }
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// One worker per authenticated link (§19). Journal reads, signatures and durable writes
 /// never run in the connection loop. At most one entry is being assembled in either direction.
 async fn mirror_link<P, J>(
@@ -3088,7 +3146,7 @@ async fn mirror_link<P, J>(
     federation: Arc<Federation>,
     peer: BrokerId,
     gate: Arc<LinkReady>,
-    mut incoming: mpsc::Receiver<PeerMessage>,
+    mut incoming: mpsc::Receiver<(PeerMessage, Option<tokio::sync::OwnedSemaphorePermit>)>,
     out: mpsc::Sender<PeerMessage>,
 ) -> BrokerResult<()>
 where
@@ -3110,24 +3168,31 @@ where
     let mut offered = BTreeMap::new();
     let mut waiting = None;
 
-    let mut retry = tokio::time::interval(Duration::from_secs(5));
+    let mut retry = tokio::time::interval(Duration::from_secs(1));
     retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut request = None;
+    let mut offer_delay = MirrorDelay::default();
+    let mut pull_delay = MirrorDelay::default();
     loop {
-        let message = tokio::select! {
-            () = gate.offer.notified() => None,
+        let (message, _budget) = tokio::select! {
+            () = gate.offer.notified(), if waiting.is_none() || offer_delay.ready() => (None,None),
             _ = retry.tick() => {
-                if waiting.is_some() {
+                if waiting.is_some() && offer_delay.ready() {
                     gate.offer.notify_one();
                 }
-                if replica.want().is_none() || !gate.outgoing.load(Ordering::Acquire) {
+                if replica.want().is_none() || !gate.outgoing.load(Ordering::Acquire) || !pull_delay.ready() {
                     continue;
                 }
-                // Run the same pull scheduling as after an incoming frame.
-                request = None;
-                Some(PeerMessage::Ping)
+                if request.take().is_some() {
+                    replica.rotate();
+                    let _=out.send(replica.progress(Some(mirror::Problem::MissingEntry))).await;
+                }
+                (Some(PeerMessage::Ping),None)
             }
-            message = incoming.recv() => Some(message.ok_or(BrokerError::Failed("mirror link ended"))?),
+            message = incoming.recv() => {
+                let (message, permit)=message.ok_or(BrokerError::Failed("mirror link ended"))?;
+                (Some(message),permit)
+            }
         };
         federation.require_trust(peer)?;
         let mut history = Vec::new();
@@ -3146,6 +3211,7 @@ where
         };
         match message {
             None => {
+                offer_delay.arm();
                 let Some(source) = shared.publisher.clone() else {
                     continue;
                 };
@@ -3177,6 +3243,19 @@ where
                 if !steps.is_empty() || bytes.len() > mirror::PART {
                     let bundle = crate::wire::encode(&(&heads, steps))?;
                     if bundle.len() > mirror::MAX_HEADS {
+                        let directory = shared.mirror_directory.clone();
+                        let now = shared.now();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            mirror::report(
+                                &directory,
+                                peer,
+                                0,
+                                0,
+                                Some(mirror::Problem::Limit),
+                                now,
+                            )
+                        })
+                        .await;
                         tracing::warn!(?peer, "journal checkpoint exceeds mirror allocation");
                         continue;
                     }
@@ -3193,9 +3272,22 @@ where
                     return Ok(());
                 }
             }
+            Some(PeerMessage::MirrorStatus {
+                stored,
+                target,
+                problem,
+            }) => {
+                let directory = shared.mirror_directory.clone();
+                let now = shared.now();
+                let _ = tokio::task::spawn_blocking(move || {
+                    mirror::report(&directory, peer, stored, target, problem, now)
+                })
+                .await;
+            }
             Some(PeerMessage::JournalStored(digest)) => {
                 if waiting == Some(digest) {
                     waiting = None;
+                    offer_delay.reset();
                 }
             }
             Some(PeerMessage::JournalHeads(heads)) => {
@@ -3216,14 +3308,16 @@ where
                 .await
                 .map_err(|_| BrokerError::Failed("mirror checkpoint worker"))?;
                 replica = state;
-                match result {
-                    Ok(()) => {}
-                    Err(error @ BrokerError::Config(_)) | Err(error @ BrokerError::Failed(_)) => {
-                        tracing::warn!(?peer,%error,"mirror checkpoint unavailable");
-                        continue;
-                    }
-                    Err(error) => return Err(error),
+                if let Err(error) = result {
+                    let reason = match error {
+                        BrokerError::Config(_) | BrokerError::Failed(_) => mirror::Problem::Storage,
+                        _ => mirror::Problem::Checkpoint,
+                    };
+                    tracing::warn!(?peer,%error,"mirror checkpoint unavailable");
+                    let _ = out.send(replica.progress(Some(reason))).await;
+                    continue;
                 }
+                let _ = out.send(replica.progress(None)).await;
                 if out.send(PeerMessage::JournalStored(digest)).await.is_err() {
                     return Ok(());
                 }
@@ -3241,21 +3335,41 @@ where
                 } else {
                     &shared.journals.authority
                 };
-                let Ok(mut entries) = journal.read_from(after.scope, after.position + 1, 1).await
-                else {
-                    continue;
-                };
-                let Some(entry) = entries.pop() else { continue };
-                if entry.prev_hash() != after.hash || entry.position() != after.position + 1 {
-                    continue;
+                let end = offered[&(evidence, after.scope)];
+                let mut head = after;
+                let mut sealed = Vec::new();
+                // Bound both entries and bytes, even for a large single record.
+                for _ in 0..mirror::BATCH {
+                    if head.position == end || sealed.len() >= mirror::PART {
+                        break;
+                    }
+                    let next = head.position + 1;
+                    let Ok(mut entries) = journal.read_from(head.scope, next, 1).await else {
+                        break;
+                    };
+                    let Some(entry) = entries.pop() else {
+                        break;
+                    };
+                    if entry.prev_hash() != head.hash || entry.position() != next {
+                        break;
+                    }
+                    head = entry.head();
+                    let keys = shared.keys.clone();
+                    let bytes =
+                        tokio::task::spawn_blocking(move || mirror::seal(&keys, evidence, &entry))
+                            .await
+                            .map_err(|_| BrokerError::Failed("mirror sealing worker"))??;
+                    if sealed.len() + bytes.len() + 10 > mirror::MAX_SEALED {
+                        break;
+                    }
+                    rtk_codec::write_bytes(&mut sealed, &bytes);
                 }
-                let keys = shared.keys.clone();
-                let sealed =
-                    tokio::task::spawn_blocking(move || mirror::seal(&keys, evidence, &entry))
-                        .await
-                        .map_err(|_| BrokerError::Failed("mirror sealing worker"))??;
-                if sealed.len() > mirror::MAX_SEALED {
-                    tracing::warn!(?peer, "journal entry exceeds mirror allocation");
+                if sealed.is_empty() {
+                    tracing::warn!(
+                        ?peer,
+                        ?after,
+                        "journal entry unavailable or exceeds mirror allocation"
+                    );
                     continue;
                 }
                 for part in mirror::fragments(&sealed, false) {
@@ -3277,7 +3391,16 @@ where
                 replica = state;
                 if let Err(error) = result {
                     tracing::warn!(?peer,%error,"mirror entry not retained; retrying");
+                    request = None;
+                    replica.rotate();
+                    let _ = out
+                        .send(replica.progress(Some(mirror::Problem::Storage)))
+                        .await;
                     continue;
+                }
+                pull_delay.reset();
+                if replica.reporting() {
+                    let _ = out.send(replica.progress(None)).await;
                 }
                 request = None;
             }
@@ -3285,8 +3408,10 @@ where
         }
         if gate.outgoing.load(Ordering::Acquire)
             && let Some((evidence, after)) = replica.want()
+            && pull_delay.ready()
             && request != Some((evidence, after))
         {
+            pull_delay.arm();
             request = Some((evidence, after));
             if out
                 .send(PeerMessage::JournalNext { evidence, after })
@@ -3406,28 +3531,57 @@ async fn serve_copy(
         .map_err(|_| BrokerError::Failed("open partner copy"))??;
     let heads = Box::new(heads);
     let streams: Vec<_> = mirror::streams(&heads).collect();
-    let send = async {
-        for part in mirror::fragments(&crate::wire::encode(&heads)?, true) {
-            wire.send(&part).await?;
-        }
-        for (kind, end) in streams {
-            for position in 1..=end.position {
-                federation.require_trust(peer)?;
-                let bytes;
-                (reader, bytes) = tokio::task::spawn_blocking(move || {
-                    let bytes = reader.read(kind, end.scope, position)?;
-                    Ok::<_, BrokerError>((reader, bytes))
-                })
-                .await
-                .map_err(|_| BrokerError::Failed("read partner copy"))??;
-                for part in mirror::fragments(&bytes, false) {
-                    wire.send(&part).await?;
-                }
+
+    for part in mirror::fragments(&crate::wire::encode(&heads)?, true) {
+        tokio::time::timeout(HEARTBEAT, wire.send(&part))
+            .await
+            .map_err(|_| BrokerError::Failed("partner copy progress deadline"))??;
+    }
+    for (kind, end) in streams {
+        for position in 1..=end.position {
+            federation.require_trust(peer)?;
+            let bytes;
+            (reader, bytes) = tokio::task::spawn_blocking(move || {
+                let bytes = reader.read(kind, end.scope, position)?;
+                Ok::<_, BrokerError>((reader, bytes))
+            })
+            .await
+            .map_err(|_| BrokerError::Failed("read partner copy"))??;
+            for part in mirror::fragments(&bytes, false) {
+                tokio::time::timeout(HEARTBEAT, wire.send(&part))
+                    .await
+                    .map_err(|_| BrokerError::Failed("partner copy progress deadline"))??;
             }
         }
-        Ok(())
-    };
-    tokio::time::timeout(Duration::from_secs(3600), send)
-        .await
-        .map_err(|_| BrokerError::Failed("partner copy deadline"))?
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod mirror_tests {
+    use super::*;
+
+    #[test]
+    fn mirror_budget_and_delays_are_bounded() {
+        let room = Room::new();
+        let _first = room.bundle.try_acquire().unwrap();
+        assert!(room.bundle.try_acquire().is_err());
+        let mut pause = MirrorDelay::default();
+        let delays: Vec<_> = (0..9).map(|_| pause.arm().as_secs()).collect();
+        assert_eq!(delays, [5, 10, 20, 40, 80, 160, 300, 300, 300]);
+        pause.reset();
+        assert_eq!(pause.arm().as_secs(), 5);
+    }
+
+    #[test]
+    fn mirror_fetch_places_are_per_partner_and_released_on_drop() {
+        let a = Room::new();
+        let b = Room::new();
+        let held = a.fetch.try_acquire().unwrap();
+        assert!(a.fetch.try_acquire().is_err());
+        assert!(b.fetch.try_acquire().is_ok());
+        assert_eq!(a.all.available_permits(), IN_FLIGHT);
+        drop(held);
+        assert!(a.fetch.try_acquire().is_ok());
+    }
 }

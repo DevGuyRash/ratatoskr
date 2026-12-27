@@ -577,7 +577,12 @@ fn a_partner_returns_the_journals_after_both_disk_and_bucket_are_lost() {
                     .map(|h| h.journal_head.position)
                     .sum::<u64>();
                 if count > previous && said.contains(&format!("authority={count} ")) {
-                    return count;
+                    let (_, status) = step(&server.machine, "check", &server.directory, &[]);
+                    if status.contains("Journal mirror peer.example.net")
+                        && status.contains("caught up")
+                    {
+                        return count;
+                    }
                 }
             }
             assert!(

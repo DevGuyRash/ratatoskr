@@ -368,14 +368,41 @@ where
             compute,
             tracker.clone(),
         );
+        let pending = self.state_dir.join(crate::mirror::PENDING);
+        let partner_return = pending
+            .try_exists()
+            .map_err(|e| BrokerError::Config(e.to_string()))?;
+        if partner_return {
+            let recovered = crate::mirror::read_heads(&pending)?;
+            let old = self
+                .witnessed
+                .as_ref()
+                .ok_or_else(|| BrokerError::refused(rtk_types::Outcome::JournalUnavailable))?;
+            recovered.check_extension(Some(old), self.clock.now())?;
+            self.witnessed = Some(recovered);
+        }
         let mut report = journals
             .restore(
                 self.restored,
                 self.embedded,
+                partner_return,
                 self.witnessed.as_ref(),
                 self.clock.now(),
             )
             .await?;
+        if partner_return {
+            let mut list = String::new();
+            for (space, gap) in &report.evidence_gaps {
+                list.push_str(&format!(
+                    "evidence-gap space={space} request={} outcome={}\n",
+                    gap.request_id, gap.outcome
+                ));
+            }
+            crate::witnessing::persist(
+                &self.state_dir.join(crate::mirror::GAP_REPORT),
+                list.as_bytes(),
+            )?;
+        }
         for (kind, scope, failure) in &report.failures {
             tracing::warn!(?kind, ?scope, ?failure, "journal check failed");
         }

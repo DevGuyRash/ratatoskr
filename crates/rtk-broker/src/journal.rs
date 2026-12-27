@@ -1157,6 +1157,7 @@ where
         &self,
         restored: bool,
         embedded: bool,
+        partner_return: bool,
         witnessed: Option<&WitnessedHeads>,
         now: Timestamp,
     ) -> BrokerResult<RestoreReport> {
@@ -1306,11 +1307,12 @@ where
                 .any(|(kind, _)| *kind == JournalKind::Evidence),
         };
         let mut evidence_gaps = Vec::new();
-        if evidence_incomplete {
+        if evidence_incomplete || partner_return {
             // A space keeps its requests only where an independent journal shows its evidence
             // whole, and nothing is wrong with the journal as such.
             let mut found = failures.iter().filter(|f| f.0 == JournalKind::Evidence);
-            let some_scopes_only = found.clone().next().is_some()
+            let some_scopes_only = !partner_return
+                && found.clone().next().is_some()
                 && found.all(|(_, scope, _)| *scope != Scope::Deployment)
                 && self.evidence.qualification() != Qualification::LocalOnly;
             evidence_gaps = self
