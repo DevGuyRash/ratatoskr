@@ -122,6 +122,21 @@ pub(crate) fn order(
     ctx.tx.put(PERMISSION, &key, &held.after(ordered))
 }
 
+/// A definitive refusal ends the wait for this removal alone. The person
+/// stayed in the space, so the invitation may still reach their other devices.
+pub(crate) fn removal_refused(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    commit: OutboxId,
+) -> Result<()> {
+    for (key, held) in tx.scan::<Permission>(PERMISSION, space.as_bytes())? {
+        if held.ordered == Some(commit) {
+            tx.put(PERMISSION, &key, &held.after(None))?;
+        }
+    }
+    Ok(())
+}
+
 /// Whether this device could give the yes now, by what the space is and by what it knows: asked
 /// when it is given, when somebody answers it, and after each change of the space.
 pub(crate) fn stands(
@@ -222,20 +237,48 @@ pub(crate) fn open_until(
     person: PrincipalId,
     invitation: &InvitationDigest,
 ) -> Result<Option<(Timestamp, Option<Ordered>)>> {
-    let held: Option<Permission> = ctx.tx.get(PERMISSION, &key(space, person, invitation))?;
-    Ok(held
-        .filter(|held| ctx.now < held.until)
-        .map(|held| (held.until, held.ordered())))
+    Ok(open(ctx, &key(space, person, invitation))?.map(|held| (held.until, held.ordered())))
 }
+
+fn open(ctx: &Ctx<'_>, key: &[u8]) -> Result<Option<Permission>> {
+    let held: Option<Permission> = ctx.tx.get(PERMISSION, key)?;
+    Ok(held.filter(|held| ctx.now < held.until))
+}
+
 /// Whether that yes is for after a removal of `person` that is still to come.
 pub(crate) fn waits_for_removal(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     space: SpaceId,
     person: PrincipalId,
     invitation: &InvitationDigest,
 ) -> Result<bool> {
-    let held = open_until(ctx, space, person, invitation)?;
-    Ok(held.is_some_and(|(_, ordered)| ordered.is_some()))
+    let key = key(space, person, invitation);
+    let Some(held) = open(ctx, &key)? else {
+        return Ok(false);
+    };
+    let waiting = match held.ordered() {
+        None => return Ok(false),
+        Some(Ordered::Leave) => {
+            !crate::space_management::leaving_devices(ctx.tx, space, person)?.is_empty()
+        }
+        Some(Ordered::Commit(id)) => match crate::outbox::load(ctx.tx, id)? {
+            // Older installations kept the condition after a definitive refusal.
+            Some(entry) if matches!(entry.state, crate::outbox::EntryState::Failed(_)) => false,
+            Some(entry) if entry.waits() => true,
+            // Losing the outbox record is not proof of departure. A successful
+            // removal normally clears the condition with the roster change.
+            _ => {
+                let roster = space::roster(ctx, space)?;
+                // An unreadable snapshot has no members, even this device.
+                roster.is_empty() || roster.iter().any(|member| member.principal == person)
+            }
+        },
+    };
+    if !waiting {
+        // Remember the departure before an Add can put the person back on the roster.
+        ctx.tx.put(PERMISSION, &key, &held.after(None))?;
+    }
+    Ok(waiting)
 }
 /// Whether the yes given in the exchange `request` still lets anybody in.
 pub(crate) fn exchange_open(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<bool> {
@@ -421,15 +464,12 @@ pub(crate) fn follow_roster(
         .collect();
     for person in gone {
         // The requests to leave are still those from before this commit.
-        let mut left = true;
-        for removed in removes.iter().filter(|removed| removed.principal == person) {
-            left &= crate::space_management::self_remove_requested(
-                ctx.tx,
-                space,
-                person,
-                removed.device,
-            )?;
-        }
+        let mut leaving = crate::space_management::leaving_devices(ctx.tx, space, person)?;
+        let left = removes
+            .iter()
+            .filter(|removed| removed.principal == person)
+            .all(|removed| leaving.remove(&removed.device));
+        let remaining = left && roster.iter().any(|member| leaving.contains(&member.device));
         let held = ctx
             .tx
             .scan::<Permission>(PERMISSION, &of_person(space, person))?;
@@ -437,14 +477,12 @@ pub(crate) fn follow_roster(
         for (key, held) in held {
             let ordered = match held.ordered() {
                 Some(Ordered::Commit(commit)) if own == Some(commit) => None,
-                Some(Ordered::Leave) if left => {
-                    let inside = roster.iter().any(|member| member.principal == person);
-                    inside.then_some(Ordered::Leave)
-                }
+                Some(Ordered::Leave) if left => remaining.then_some(Ordered::Leave),
                 _ => continue,
             };
             ctx.tx.put(PERMISSION, &key, &held.after(ordered))?;
         }
+        crate::contact::left_before_return(ctx, space, person, roster)?;
     }
     follow(ctx, space)
 }
@@ -489,5 +527,29 @@ impl crate::Endpoint {
     pub async fn end_invitations(&self, space: SpaceId, person: PrincipalId) -> Result<()> {
         self.run_changed(move |ctx| end(ctx, space, Which::Person(person)))
             .await
+    }
+}
+
+#[test]
+fn stored_permission_from_main_survives_a_round_trip() {
+    #[derive(Serialize)]
+    struct Legacy {
+        until: Timestamp,
+        exchange: Option<Exchange>,
+        by_rule: bool,
+        ordered: Option<OutboxId>,
+    }
+
+    for ordered in [None, Some(OutboxId([7; 16]))] {
+        let old = Legacy {
+            until: Timestamp::from_millis(1234),
+            exchange: None,
+            by_rule: false,
+            ordered,
+        };
+        let bytes = rtk_codec::to_vec(&old).unwrap();
+        let held: Permission = crate::store::stored(PERMISSION, &bytes).unwrap();
+        assert_eq!(held.ordered(), ordered.map(Ordered::Commit));
+        assert_eq!(crate::store::encode(&held).unwrap(), bytes);
     }
 }

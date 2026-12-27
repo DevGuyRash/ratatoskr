@@ -3384,7 +3384,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.daemon.start/5:request",
+      "$id": "urn:ratatoskr:cli.json.daemon.start/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Request a daemon role transition through its supervisor.",
@@ -3436,7 +3436,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.daemon.stop/5:request",
+      "$id": "urn:ratatoskr:cli.json.daemon.stop/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Request a daemon role transition through its supervisor.",
@@ -3554,7 +3554,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.daemon.status/5:request",
+      "$id": "urn:ratatoskr:cli.json.daemon.status/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object"
     },
@@ -25360,7 +25360,7 @@
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.use/2:request",
+      "$id": "urn:ratatoskr:cli.json.secret.use/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Invoke one named adapter operation by handle; policy refuses raw cryptographic oracles.",
@@ -27580,7 +27580,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.bridge.attach/3:request",
+      "$id": "urn:ratatoskr:cli.json.bridge.attach/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Attach a declared bridge; authors still need their own opt-in.",
@@ -27721,7 +27721,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.bridge.list/3:request",
+      "$id": "urn:ratatoskr:cli.json.bridge.list/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {

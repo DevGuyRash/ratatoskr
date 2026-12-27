@@ -48,6 +48,8 @@ where
         if declaration.verb == LinkVerb::JoinGuest {
             // A prior reservation may have answered without a new store commit.
             rtk_links::serving::begin_effect();
+            rtk_env::failpoint!("broker.before_open_exchange")
+                .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
             let (reply, response) = tokio::sync::oneshot::channel();
             crate::space::handle(shared, declaration.space).submit(
                 crate::space::Command::OpenJoinExchange {

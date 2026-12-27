@@ -179,8 +179,8 @@ statement!(TicketRefuse, "ratatoskr.link.ticket-refuse/1");
 /// How long a use of a ticket stays reserved unless its creator consumed it by then. The broker counts
 /// it, and both sides of the exchange learn its end from there.
 pub const PATIENCE: DurationMs = DurationMs::from_days(1);
-/// For how long after the link's end its creator can rely on hearing what became of a use it asked
-/// for. The broker keeps that for as long as the space's records.
+/// So long after the link's end, a creator that still does not know what became of a use it asked for
+/// is told that. It goes on asking: the broker keeps the answer for as long as the space's records.
 pub const SETTLED_FOR: DurationMs = DurationMs::from_days(14);
 
 /// Who holds a use of the ticket, beside the link's row: whether it was consumed, by redemption.
@@ -188,8 +188,8 @@ pub const SETTLED_FOR: DurationMs = DurationMs::from_days(14);
 struct TicketState {
     holders: BTreeMap<RequestId, bool>,
     refused: BTreeSet<[u8; 32]>,
-    /// Until when each use that was not consumed is reserved, and for which device key. One that a
-    /// build before this field reserved has no entry, and is reserved until the link ends.
+    /// Until when each use that was not consumed is reserved, and for which device key. A consumed one
+    /// has no entry.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     reserved: BTreeMap<RequestId, (Timestamp, [u8; 32])>,
 }

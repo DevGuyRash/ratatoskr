@@ -592,11 +592,12 @@ pub(crate) fn ended(ctx: &Ctx<'_>, link: LinkId) -> Result<()> {
         None => Ok(()),
     }
 }
-/// The broker did not take the use of `link` this device asked for, or nobody can tell any more.
-/// While the link stands, its place is free for whoever comes next, the same device too.
-fn not_used(ctx: &Ctx<'_>, link: LinkId, problem: &Outcome) -> Result<()> {
-    ctx.tx.put(PROBLEM, link.as_bytes(), problem)?;
-    let mut held = waiting(ctx, link)?;
+/// The broker did not take the use of a link that `held` asked for. While the link stands, its place
+/// is free for whoever comes next, the same device too.
+fn not_used(ctx: &Ctx<'_>, mut held: Waiting) -> Result<()> {
+    let link = held.declaration.link;
+    ctx.tx
+        .put(PROBLEM, link.as_bytes(), &Outcome::NotAdmitted)?;
     held.use_asked = None;
     let over = ctx.now >= held.declaration.expiry || crate::links::has_ended(ctx, link)?;
     settle(ctx, held, Decision::Lapsed)?;
@@ -684,6 +685,10 @@ pub(crate) fn receive(
         return Ok(false);
     };
     let handed: Option<HandedOver> = ctx.tx.get(ORG_LINK, link.as_bytes())?;
+    if handed.is_none() && !ctx.tx.exists(ISSUED, link.as_bytes())? {
+        // The one use of the link was answered while the broker's list was on its way.
+        return Ok(true);
+    }
     let fits = match (&claim, &handed) {
         (Claim::Ticket(claim), None) => {
             let proof = &claim.presentation.proof;
@@ -758,8 +763,9 @@ pub(crate) fn confirm(
 /// Let go the redeemers whose reservation is over, or whose ceremony lapsed without an answer.
 pub(crate) fn lapse_unanswered(ctx: &mut Ctx<'_>) -> Result<()> {
     for (_, held) in ctx.tx.scan::<Waiting>(WAITING, &[])? {
-        // An unanswered consume may have committed. Retry it even after a long absence.
-        if held.use_asked.is_some() {
+        // An unanswered consume may have committed. Retry it even after a long absence. And whoever
+        // was refused stays so, however late the broker hears it.
+        if held.use_asked.is_some() || held.decision == Some(Decision::Refuse) {
             continue;
         }
         let unanswered = match held.proposal {
@@ -962,7 +968,11 @@ impl BrokerClient {
         let outcome = error.outcome();
         tracing::debug!(%link, %outcome, "link enrollment deferred");
         self.endpoint
-            .run_changed(move |ctx| ctx.tx.put(PROBLEM, link.as_bytes(), &outcome))
+            .run_changed(move |ctx| match ctx.tx.exists(WAITING, link.as_bytes())? {
+                true => ctx.tx.put(PROBLEM, link.as_bytes(), &outcome),
+                // It was settled meanwhile.
+                false => Ok(()),
+            })
             .await
     }
 
@@ -987,49 +997,53 @@ impl BrokerClient {
 
     /// Take the use of `link` this endpoint asked for. The same request again gets the same
     /// answer. `None` when the broker did not take it: nobody was enrolled, and its redeemer is let
-    /// go, for good if the link had ended. When what became of it cannot be known any more, that is
-    /// the problem its creator is shown.
+    /// go, for good if the link had ended. Nothing else ends it: a principal may have to be made.
+    /// `outcome-unknown` once the answer is missing for long.
     async fn take_use(&self, link: LinkId) -> Result<Option<LinkEnrollment>> {
-        let (consume, reply, taken, end) = self
+        let (asked, consume, late) = self
             .endpoint
             .run(move |ctx| {
                 let held = waiting(ctx, link)?;
-                let end = held.declaration.expiry.saturating_add(SETTLED_FOR);
+                let late = held.declaration.expiry.saturating_add(SETTLED_FOR) <= ctx.now;
                 let asked = held.use_asked.ok_or(Outcome::NotAdmitted)?;
-                let consume = Signed::sign(asked.consume, ctx.inner.keys().signing())?;
-                Ok((consume, asked.reply, asked.taken, end))
+                let consume = Signed::sign(asked.consume.clone(), ctx.inner.keys().signing())?;
+                Ok((asked, consume, late))
             })
             .await?;
-        if !taken {
+        let mut used = true;
+        if !asked.taken {
             let exchange = consume.statement.redemption.exchange().map_err(mapped)?;
             let ask = async {
-                let answer = self.consume_ticket(consume, reply).await;
+                let answer = self.consume_ticket(consume, asked.reply).await;
                 if answer.is_ok() {
                     rtk_env::failpoint!("link.after_use")?;
                 }
                 answer
             };
-            let problem = match self.endpoint.ask_ticket(exchange, end, ask).await {
-                Ok(()) => None,
+            used = match self.endpoint.ask_ticket(exchange, None, ask).await {
+                Ok(()) => true,
                 Err(error) => match error.outcome() {
-                    Outcome::NotAdmitted => Some(Outcome::NotAdmitted),
-                    Outcome::NotFound => Some(Outcome::OutcomeUnknown { reason: None }),
+                    Outcome::NotAdmitted => false,
+                    Outcome::TargetUnavailable if late => {
+                        return Err(Outcome::OutcomeUnknown { reason: None }.into());
+                    }
                     _ => return Err(error),
                 },
             };
-            if let Some(problem) = problem {
-                self.endpoint
-                    .run_changed(move |ctx| not_used(ctx, link, &problem))
-                    .await?;
-                return Ok(None);
-            }
         }
+        let (consume, taken) = (asked.consume, asked.taken);
         self.endpoint
             .run_changed(move |ctx| {
-                let mut held = waiting(ctx, link)?;
-                let Some(asked) = &mut held.use_asked else {
-                    return Err(Outcome::NotAdmitted.into());
+                // Another pass may have settled it meanwhile, and somebody else redeemed the link.
+                let Some(mut held) = ctx.tx.get::<Waiting>(WAITING, link.as_bytes())? else {
+                    return Ok(None);
                 };
+                let Some(asked) = held.use_asked.as_mut().filter(|a| a.consume == consume) else {
+                    return Ok(None);
+                };
+                if !used {
+                    return not_used(ctx, held).map(|()| None);
+                }
                 asked.taken = true;
                 let judged_at = asked.at;
                 ctx.tx.put(WAITING, link.as_bytes(), &held)?;
@@ -1062,31 +1076,44 @@ impl BrokerClient {
         let refused = self
             .endpoint
             .run(|ctx| {
-                let held = ctx.tx.scan::<Waiting>(WAITING, &[])?;
-                Ok(held
-                    .into_iter()
-                    .filter(|(_, held)| {
-                        held.decision
-                            .is_some_and(|decision| decision != Decision::Admit)
-                    })
-                    .collect::<Vec<_>>())
+                let mut refused = Vec::new();
+                for (key, held) in ctx.tx.scan::<Waiting>(WAITING, &[])? {
+                    if matches!(held.decision, None | Some(Decision::Admit)) {
+                        continue;
+                    }
+                    let end = link_join::ticket_end(ctx, &held.declaration)?;
+                    refused.push((key, end, held));
+                }
+                Ok(refused)
             })
             .await?;
-        for (key, held) in refused {
-            let (d, redemption) = (held.declaration, held.redemption.statement);
-            let bar = held.decision == Some(Decision::Refuse);
-            match self
-                .refuse_ticket(d.space, d.level, redemption, held.turn, bar)
-                .await
-            {
-                Err(error) if error.outcome() != Outcome::NotFound => {
-                    tracing::debug!(link = %d.link, outcome = %error.outcome(), "refusal deferred");
+        for (key, end, held) in refused {
+            let (link, turn, decision) = (held.declaration.link, held.turn, held.decision);
+            let redemption = held.redemption.statement.clone();
+            let exchange = redemption.exchange().map_err(mapped)?;
+            let bar = decision == Some(Decision::Refuse);
+            let (space, level) = (held.declaration.space, held.declaration.level);
+            let refuse = self.refuse_ticket(space, level, redemption, turn, bar);
+            match self.endpoint.ask_ticket(exchange, Some(end), refuse).await {
+                // Once the link ended, there is nothing to free.
+                Err(error) if self.endpoint.now() < end => {
+                    tracing::debug!(%link, outcome = %error.outcome(), "refusal deferred");
                     continue;
                 }
                 _ => {}
             }
             self.endpoint
-                .run_changed(move |ctx| ctx.tx.delete(WAITING, &key))
+                .run_changed(move |ctx| {
+                    // A no said meanwhile goes out as well, and whoever redeemed next stays.
+                    let said = ctx.tx.get::<Waiting>(WAITING, &key)?.is_some_and(|now| {
+                        (&now.redemption, now.turn, now.decision)
+                            == (&held.redemption, turn, decision)
+                    });
+                    match said {
+                        true => ctx.tx.delete(WAITING, &key),
+                        false => Ok(()),
+                    }
+                })
                 .await?;
         }
         Ok(())

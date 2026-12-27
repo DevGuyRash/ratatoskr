@@ -3092,7 +3092,7 @@ pub(crate) fn readmit(
 }
 /// The removal of `person` that is to come before a yes given now: they asked to leave, or this device
 /// takes one of theirs out.
-fn removal_under_way(
+pub(crate) fn removal_under_way(
     ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
     person: PrincipalId,
@@ -5577,6 +5577,10 @@ pub(crate) fn commit_refused(ctx: &mut Ctx<'_>, entry: &outbox::OutboxEntry) -> 
     let space = entry.space;
     with_mls(ctx, |p, _| Ok(Group::from_space(space).discard_pending(p)?))?;
     crate::identity_card::take_held(ctx, entry.id)?;
+    if matches!(&entry.kind, outbox::EntryKind::Commit(purpose) if matches!(**purpose, CommitPurpose::Remove { .. }))
+    {
+        permission::removal_refused(ctx.tx, space, entry.id)?;
+    }
     record.pending_commit = None;
     if matches!(&entry.kind, outbox::EntryKind::Commit(purpose) if matches!(&**purpose, CommitPurpose::Update))
     {

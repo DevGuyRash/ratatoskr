@@ -2353,15 +2353,7 @@
             "$ref": "#/components/schemas/SpaceId"
           },
           "state": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/BridgeState"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Absent in the answer of a daemon from before this field: then nothing is known of it."
+            "$ref": "#/components/schemas/BridgeState"
           },
           "withdrawn": {
             "description": "Why the state is `not-joined` or `ended`. `bridge.detach` takes such an attachment off the list.",
@@ -2378,7 +2370,8 @@
           "platform",
           "mode",
           "operator",
-          "infrastructure"
+          "infrastructure",
+          "state"
         ],
         "type": "object"
       },
@@ -39981,7 +39974,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.bridge.attach/3"
+                          "const": "cli.json.bridge.attach/4"
                         }
                       }
                     }
@@ -40006,7 +39999,7 @@
         },
         "summary": "Attach a declared bridge; this never grants author opt-in.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.bridge.attach/3",
+        "x-rtk-json-capability": "cli.json.bridge.attach/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
@@ -40587,7 +40580,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.bridge.list/3"
+                          "const": "cli.json.bridge.list/4"
                         }
                       }
                     }
@@ -40612,7 +40605,7 @@
         },
         "summary": "List visible bridge attachments and plaintext recipients, and your own that ended without being detached.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.bridge.list/3",
+        "x-rtk-json-capability": "cli.json.bridge.list/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -48201,7 +48194,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.daemon.start/5"
+                          "const": "cli.json.daemon.start/6"
                         }
                       }
                     }
@@ -48226,7 +48219,7 @@
         },
         "summary": "Start a daemon role through the supervisor.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.daemon.start/5",
+        "x-rtk-json-capability": "cli.json.daemon.start/6",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -48354,7 +48347,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.daemon.status/5"
+                          "const": "cli.json.daemon.status/6"
                         }
                       }
                     }
@@ -48379,7 +48372,7 @@
         },
         "summary": "Inspect roles, platform classes and delivery holds after restart. A controller should inspect reply_review and decide whether to direct an answer.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.daemon.status/5",
+        "x-rtk-json-capability": "cli.json.daemon.status/6",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -48498,7 +48491,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.daemon.stop/5"
+                          "const": "cli.json.daemon.stop/6"
                         }
                       }
                     }
@@ -48523,7 +48516,7 @@
         },
         "summary": "Stop a daemon role with owned-task cleanup.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.daemon.stop/5",
+        "x-rtk-json-capability": "cli.json.daemon.stop/6",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -70995,7 +70988,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.secret.use/2"
+                          "const": "cli.json.secret.use/3"
                         }
                       }
                     }
@@ -71020,7 +71013,7 @@
         },
         "summary": "Use a handle through an authorized bound or contained adapter.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.secret.use/2",
+        "x-rtk-json-capability": "cli.json.secret.use/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",

@@ -359,7 +359,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.bridge.attach/3"
+    "schema": "cli.json.bridge.attach/4"
   },
   "bridge.confirm": {
     "operation": "bridge.confirm",
@@ -414,7 +414,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.bridge.list/3"
+    "schema": "cli.json.bridge.list/4"
   },
   "bridge.proposals": {
     "operation": "bridge.proposals",
@@ -1033,7 +1033,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.daemon.start/5"
+    "schema": "cli.json.daemon.start/6"
   },
   "daemon.status": {
     "operation": "daemon.status",
@@ -1055,7 +1055,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.daemon.status/5"
+    "schema": "cli.json.daemon.status/6"
   },
   "daemon.stop": {
     "operation": "daemon.stop",
@@ -1077,7 +1077,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.daemon.stop/5"
+    "schema": "cli.json.daemon.stop/6"
   },
   "delegate.create": {
     "operation": "delegate.create",
@@ -9989,7 +9989,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.secret.use/2"
+    "schema": "cli.json.secret.use/3"
   },
   "space.create": {
     "operation": "space.create",
