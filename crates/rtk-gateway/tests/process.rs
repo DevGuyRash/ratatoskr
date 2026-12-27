@@ -2162,8 +2162,7 @@ async fn scenario(mut env: Env) {
         &remote,
         &destination,
         &member,
-        &sender,
-        &sender_client,
+        (&sender, &sender_client),
         space,
         &mut qualified,
     ))

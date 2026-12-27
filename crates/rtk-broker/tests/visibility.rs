@@ -12,8 +12,9 @@ use rtk_broker::blob::{BlobGet, BlobPut, BlobSeal};
 use rtk_broker::endpoint_evidence::SyncRequest;
 use rtk_broker::endpoint_feeds::FeedQuery;
 use rtk_broker::wire;
+use rtk_policy::Right;
 use rtk_proto::{CursorRead, Frame, Signed, Statement};
-use rtk_types::{LinkId, Outcome, RegistrationId, Seq, SpaceId};
+use rtk_types::{Generation, LinkId, Outcome, RegistrationId, Seq, SpaceId};
 use std::time::{Duration, Instant};
 
 /// Whoever pauses the broker at a named point does it alone: the first visit of anybody counts.
@@ -107,6 +108,11 @@ async fn an_answer_may_take_longer_once_the_caller_is_known_to_see_it() {
         registration: notify,
     };
     accepted(&mut alice, declared).await;
+    let mut policy = rtk_broker::SpacePolicy::new_private(alice.id.principal);
+    policy.generation = Generation(2);
+    let right = Right::new(rtk_broker::policy::rights::WEBHOOK_EGRESS).unwrap();
+    policy.roles.get_mut("owner").unwrap().insert(right);
+    accepted(&mut alice, wire::PolicyChange { space, policy }).await;
     let webhook = RegistrationId::from_bytes(random16());
     let declared = wire::WebhookDeclare {
         space,

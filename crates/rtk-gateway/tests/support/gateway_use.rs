@@ -479,14 +479,13 @@ pub async fn journey(
     remote: &Remote,
     destination: &Destination,
     member: &Member,
-    sender: &Member,
-    client: &BrokerClient,
+    sender: (&Member, &BrokerClient),
     space: SpaceId,
     gateway: &mut tokio::process::Child,
 ) -> CanaryScanner {
     let mut answers = Vec::new();
-    let first = give(remote, destination, member, (sender, client), space, 21, 3).await;
-    let second = give(remote, destination, member, (sender, client), space, 22, 2).await;
+    let first = give(remote, destination, member, sender, space, 21, 3).await;
+    let second = give(remote, destination, member, sender, space, 22, 2).await;
     let a = PrincipalId::from_bytes([151; 16]);
     let b = PrincipalId::from_bytes([152; 16]);
     let one = delegate(
@@ -637,7 +636,7 @@ pub async fn journey(
         tokio::time::timeout(WAIT, destination.arrived.notified())
             .await
             .unwrap();
-        client.revoke_secret(space, first, None).await.unwrap();
+        sender.1.revoke_secret(space, first, None).await.unwrap();
         destination.release.notify_one();
     });
     assert_eq!(during["reply"]["outcome"], "outcome-unknown");
