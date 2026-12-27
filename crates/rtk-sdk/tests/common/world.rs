@@ -99,6 +99,17 @@ pub async fn start<P: PrimaryStore + JournalApplier + Clone + 'static>(
     ca: &TestCa,
     clock: Arc<dyn rtk_env::Clock>,
 ) -> rtk_broker::Broker<P, SqliteJournalStore> {
+    start_with_limits(pki, dir, primary, ca, clock, Default::default()).await
+}
+
+pub async fn start_with_limits<P: PrimaryStore + JournalApplier + Clone + 'static>(
+    pki: &crate::common::Pki,
+    dir: &tempfile::TempDir,
+    primary: P,
+    ca: &TestCa,
+    clock: Arc<dyn rtk_env::Clock>,
+    limits: rtk_broker::config::Limits,
+) -> rtk_broker::Broker<P, SqliteJournalStore> {
     let keys = BrokerKeys::from_seed(&[31; 32], "sdk-links-test").unwrap();
     let leases = Leases::single(keys.broker_id());
     BrokerBuilder::new(
@@ -133,6 +144,7 @@ pub async fn start<P: PrimaryStore + JournalApplier + Clone + 'static>(
         Arc::new(ProviderPush::new(None, None)),
         dir.path().join("state"),
     )
+    .limits(limits)
     .trust(vec![TrustAnchor {
         org: pki.org,
         root: pki.root.verifying_key(),
@@ -154,8 +166,19 @@ pub async fn with_primary<P: PrimaryStore + JournalApplier + Clone + 'static>(
     primary: P,
     clock: Arc<dyn rtk_env::Clock>,
 ) -> World<P> {
+    with_limits(pki, alice, dir, primary, clock, Default::default()).await
+}
+
+pub async fn with_limits<P: PrimaryStore + JournalApplier + Clone + 'static>(
+    pki: crate::common::Pki,
+    alice: Member,
+    dir: tempfile::TempDir,
+    primary: P,
+    clock: Arc<dyn rtk_env::Clock>,
+    limits: rtk_broker::config::Limits,
+) -> World<P> {
     let ca = TestCa::new();
-    let broker = start(&pki, &dir, primary.clone(), &ca, clock).await;
+    let broker = start_with_limits(&pki, &dir, primary.clone(), &ca, clock, limits).await;
     let identity = alice.endpoint.identity().await.unwrap();
     broker
         .kt_append(
