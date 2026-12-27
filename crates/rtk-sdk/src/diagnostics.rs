@@ -543,32 +543,16 @@ impl Endpoint {
                 .push(rtk_explain::explain::Denial::Outcome(Outcome::TargetBurned));
         }
         let item = if let Some(request) = request {
-            let (held, possible_duplicates, pending) = self
+            let report = self
                 .run(move |ctx| {
                     let held = crate::request::require(ctx.tx, reference.space, request)?;
                     if held.message() != reference {
                         return Err(Outcome::TargetMismatch.into());
                     }
-                    let (duplicates, pending) = crate::effect::execution_summary(ctx, &held)?;
-                    Ok((held, duplicates, pending))
+                    crate::effect::execution_summary(ctx, &held)
                 })
                 .await?;
-            rtk_explain::explain::Item::Request(rtk_explain::explain::RequestReport {
-                id: request,
-                possible_duplicates,
-                state: if held.result.is_some() {
-                    rtk_delivery::RequestState::OperationallyClosed
-                } else {
-                    rtk_delivery::RequestState::Submitted
-                },
-                final_outcome: held
-                    .result
-                    .and_then(|(status, _)| match status {
-                        rtk_proto::ResultStatus::Failed(outcome) => Some(outcome),
-                        rtk_proto::ResultStatus::Completed => None,
-                    })
-                    .or(pending),
-            })
+            rtk_explain::explain::Item::Request(report)
         } else if wake {
             rtk_explain::explain::Item::Wake(rtk_explain::explain::WakeReport {
                 message: reference,

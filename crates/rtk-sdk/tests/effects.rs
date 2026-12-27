@@ -3899,6 +3899,27 @@ async fn an_effect_is_unreconciled_until_its_outcome_is_known_or_a_reconciler_se
             .is_none()
     })
     .await;
+    let report = async || {
+        let message = t.bob.endpoint.request_trace_message(rerun).await.unwrap();
+        let report = t
+            .bob
+            .endpoint
+            .explain_message(message, false, Some(rerun))
+            .await
+            .unwrap();
+        let Some(rtk_explain::explain::Item::Request(detail)) = report.detail() else {
+            panic!("missing resolution")
+        };
+        detail.clone()
+    };
+    let settled = report().await;
+    assert_eq!(settled.final_outcome, None);
+    assert_eq!(settled.reconciliations.len(), 1);
+    assert_eq!(settled.reconciliations[0].attempt, Some(first));
+    assert_eq!(
+        settled.reconciliations[0].resolution,
+        Resolution::ConfirmedNotDone
+    );
     fake.queue(Disposition::FailAfter(503));
     assert_eq!(
         runner.run(&t.b, space, rerun, &system).await.unwrap(),
@@ -3911,6 +3932,10 @@ async fn an_effect_is_unreconciled_until_its_outcome_is_known_or_a_reconciler_se
         .expect("the deliberate second attempt is unknown and unreconciled")
         .statement
         .attempt_id;
+    assert_eq!(
+        report().await.final_outcome,
+        Some(Outcome::OutcomeUnknown { reason: None })
+    );
     assert_ne!(first, second);
     assert_eq!(fake.counts().requests - before, 2);
     // Resolving the second attempt settles it, once the reconciler has learned of it.
@@ -5906,6 +5931,7 @@ async fn extension_case(end: End, marked: bool) {
         "the replacement must not settle the same attempt again"
     );
     let lookups = match end {
+        End::Completed if marked => 1,
         End::Interrupted | End::Returning | End::ReturningAfterThird => 1,
         End::Settled | End::Outage | End::SecondReturns => 2,
         _ => 0,

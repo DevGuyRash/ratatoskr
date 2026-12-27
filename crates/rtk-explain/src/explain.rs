@@ -300,8 +300,19 @@ pub struct RequestReport {
     pub id: RequestId,
     pub state: rtk_delivery::RequestState,
     pub final_outcome: Option<Outcome>,
-    /// Ambiguous attempts retried with an at-least-once declaration (§10.2).
+    /// Repeated ambiguous calls, including a possible keyed duplicate (§21.3).
     pub possible_duplicates: u64,
+    /// Verified decisions, separate from the execution result (§10.3).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reconciliations: Vec<ReconciliationReport>,
+}
+
+/// The effect decision, without the sealed note or the ceremony material.
+#[derive(Clone, Debug, Serialize)]
+pub struct ReconciliationReport {
+    pub attempt: Option<AttemptId>,
+    pub resolution: rtk_proto::Resolution,
+    pub at: Timestamp,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct MessageReport {

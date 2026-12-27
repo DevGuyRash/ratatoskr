@@ -3907,34 +3907,69 @@ fn pending_reconciliation(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<Option<bool
 pub(crate) fn execution_summary(
     ctx: &Ctx<'_>,
     held: &RequestRecord,
-) -> Result<(u64, Option<Outcome>)> {
-    let local = read_log(ctx, &log_key(held.space, held.request_id()))?;
+) -> Result<rtk_explain::explain::RequestReport> {
+    let id = held.request_id();
+    let local = read_log(ctx, &log_key(held.space, id))?;
+    let mut reconciliations: Vec<_> = resolutions(ctx, held.space, id)?
+        .into_iter()
+        .map(|decision| rtk_explain::explain::ReconciliationReport {
+            attempt: (decision.attempt_id != NO_ATTEMPT).then_some(decision.attempt_id),
+            at: decision.time,
+            resolution: decision.resolution,
+        })
+        .collect();
+    reconciliations.sort_by_key(|r| r.at);
     let mut duplicates = local.as_ref().map_or(0, |log| log.duplicates);
-    if let Some((_, reference)) = held.result.as_ref() {
-        if let Some(message) = crate::receive::message(ctx.tx, held.space, reference.seq)?
-            && message.has_content()
-        {
-            let body = crate::receive::held_body(ctx.tx, &message)?;
-            let Payload::Result(result) = &body.payload else {
-                return Err(crate::store::corrupt("request result"));
-            };
-            if result.request != held.request_id() {
-                return Err(crate::store::corrupt("request result id"));
-            }
-            duplicates = duplicates.max(result.possible_duplicates);
+    if let Some((_, reference)) = held.result.as_ref()
+        && let Some(message) = crate::receive::message(ctx.tx, held.space, reference.seq)?
+        && message.has_content()
+    {
+        let body = crate::receive::held_body(ctx.tx, &message)?;
+        let Payload::Result(result) = &body.payload else {
+            return Err(crate::store::corrupt("request result"));
+        };
+        if result.request != held.request_id() {
+            return Err(crate::store::corrupt("request result id"));
         }
-        return Ok((duplicates, None));
+        duplicates = duplicates.max(result.possible_duplicates);
     }
-    let unknown = match local {
-        Some(log) => pending_reconciliation(ctx, &log)?,
-        None => None,
-    };
-    Ok((
-        duplicates,
-        unknown.map(|gap| Outcome::OutcomeUnknown {
+    // The signed decision can arrive before the local runner next adopts
+    // it. Only a decision for this attempt settles its pending status.
+    let final_outcome = if crate::evidence::marked(ctx, held.space)?.contains(&id) {
+        Some(Outcome::OutcomeUnknown {
+            reason: Some(UnknownReason::EvidenceGap),
+        })
+    } else if let Some((status, _)) = &held.result {
+        match status {
+            ResultStatus::Failed(outcome) => Some(outcome.clone()),
+            ResultStatus::Completed => None,
+        }
+    } else if let Some(log) = local
+        && !reconciliations.iter().any(|r| {
+            r.attempt.is_none()
+                || log
+                    .record
+                    .as_ref()
+                    .is_none_or(|a| r.attempt == Some(a.statement.attempt_id))
+        })
+    {
+        pending_reconciliation(ctx, &log)?.map(|gap| Outcome::OutcomeUnknown {
             reason: gap.then_some(UnknownReason::EvidenceGap),
-        }),
-    ))
+        })
+    } else {
+        None
+    };
+    Ok(rtk_explain::explain::RequestReport {
+        id,
+        state: if held.result.is_some() {
+            rtk_delivery::RequestState::OperationallyClosed
+        } else {
+            rtk_delivery::RequestState::Submitted
+        },
+        possible_duplicates: duplicates,
+        final_outcome,
+        reconciliations,
+    })
 }
 
 /// How an effect stands for somebody who asks whether it happened (§20).
