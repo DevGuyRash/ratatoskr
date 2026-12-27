@@ -15,7 +15,7 @@ use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 struct Pause {
     point: &'static str,
     entered: oneshot::Sender<()>,
-    release: Option<mpsc::Receiver<()>>,
+    release: mpsc::Receiver<()>,
 }
 
 #[derive(Clone, Default)]
@@ -36,14 +36,12 @@ impl<S: tracing::Subscriber> Layer<S> for Gates {
         let pause = self.pause.lock().unwrap().take_if(|p| p.point == name);
         if let Some(pause) = pause {
             pause.entered.send(()).unwrap();
-            if let Some(release) = pause.release {
-                tokio::task::block_in_place(|| release.recv_timeout(WAIT).unwrap());
-            }
+            tokio::task::block_in_place(|| pause.release.recv_timeout(WAIT).unwrap());
         }
     }
 }
 
-// A separate transaction owns the fence before the send even leaves the client.
+// A separate transaction owns the fence that the send is about to ask for.
 async fn hold_fence(env: &Env, broker: &TestBroker, made: &SpaceCreated) -> Box<dyn Send> {
     let lease = SequencerLease {
         generation: made.generation,
@@ -63,6 +61,15 @@ async fn hold_fence(env: &Env, broker: &TestBroker, made: &SpaceCreated) -> Box<
             Box::new(primary.sequenced(made.space, lease).await.unwrap())
         }
     }
+}
+
+async fn logged(env: &Env, space: rtk_types::SpaceId) -> i64 {
+    env.query_count(
+        Db::Primary,
+        "SELECT count(*) FROM space_log WHERE space_id = $1",
+        &[SqlParam::Bytes(space.as_bytes().to_vec())],
+    )
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -89,11 +96,7 @@ async fn transport_loss_cancels_only_sends_not_yet_admitted() {
                 policy: rtk_broker::SpacePolicy::new_private(id.principal),
             };
             let made = open_or_refusal::<SpaceCreated>(&client.call(&create).await).unwrap();
-            let held = if point == "broker.send_fence" {
-                Some(hold_fence(&env, &broker, &made).await)
-            } else {
-                None
-            };
+            let created = logged(&env, space).await;
             let send = message(&id, space, 0, &Spec::text(), b"once");
             let frame = client.frame(&send);
             let (entered, waiting) = oneshot::channel();
@@ -101,10 +104,18 @@ async fn transport_loss_cancels_only_sends_not_yet_admitted() {
             *gates.pause.lock().unwrap() = Some(Pause {
                 point,
                 entered,
-                release: held.is_none().then_some(release),
+                release,
             });
             client.send_frames(vec![frame]).await;
             tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
+            // SQLite has one writer, which the send also needs on its way to this point.
+            let held = if point == "broker.send_fence" {
+                let fence = hold_fence(&env, &broker, &made).await;
+                proceed.send(()).unwrap();
+                Some(fence)
+            } else {
+                None
+            };
 
             let (ended, deregistered) = oneshot::channel();
             *gates.ended.lock().unwrap() = Some(ended);
@@ -122,13 +133,7 @@ async fn transport_loss_cancels_only_sends_not_yet_admitted() {
             // The subscription queues behind the original at this actor.
             let mut next = Client::connect(broker.addr, &env.ca, &id).await;
             resume(&mut next, space, 0).await;
-            let stored = env
-                .query_count(
-                    Db::Primary,
-                    "SELECT count(*) FROM space_log WHERE space_id = $1",
-                    &[SqlParam::Bytes(space.as_bytes().to_vec())],
-                )
-                .await;
+            let stored = logged(&env, space).await - created;
             assert_eq!(stored, i64::from(admitted), "{point}");
             let accepted = open_or_refusal::<SendAccepted>(&next.call(&send).await).unwrap();
             assert_eq!(accepted.deduplicated, admitted, "{point}");
