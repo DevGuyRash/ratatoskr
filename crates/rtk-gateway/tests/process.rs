@@ -103,15 +103,29 @@ use start_standalone as start;
 async fn start_standalone(config: &Path) -> tokio::process::Child {
     start_with_class(config, rtk_types::CustodianClass::Sc3).await
 }
+fn startup_refusal(log: &[u8], start: usize) -> Option<(serde_json::Value, serde_json::Value)> {
+    log.get(start..)?
+        .rsplit(|byte| *byte == b'\n')
+        .find_map(|line| {
+            let event = serde_json::from_slice::<serde_json::Value>(line).ok()?;
+            if event.get("warning").is_some() {
+                return None;
+            }
+            Some((event.get("outcome")?.clone(), event.get("reason")?.clone()))
+        })
+}
+
 async fn start_with_class(
     config: &Path,
     expected: rtk_types::CustodianClass,
 ) -> tokio::process::Child {
+    let stderr = gateway_log(config);
+    let start = usize::try_from(stderr.metadata().unwrap().len()).unwrap();
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk-gateway"))
         .arg("run")
         .arg(config)
         .stdout(std::process::Stdio::piped())
-        .stderr(gateway_log(config))
+        .stderr(stderr)
         .kill_on_drop(true)
         .spawn()
         .unwrap();
@@ -125,11 +139,8 @@ async fn start_with_class(
     .unwrap();
     if n == 0 {
         let status = child.wait().await.unwrap();
-        let log = std::fs::read_to_string(config.with_extension("stderr")).unwrap();
-        let diagnostic = log.lines().rev().find_map(|line| {
-            let event = serde_json::from_str::<serde_json::Value>(line).ok()?;
-            Some((event.get("outcome")?.clone(), event.get("reason")?.clone()))
-        });
+        let log = std::fs::read(config.with_extension("stderr")).unwrap();
+        let diagnostic = startup_refusal(&log, start);
         panic!("gateway failed to start: {status}, {diagnostic:?}");
     }
     let ready: serde_json::Value = serde_json::from_str(&line).unwrap();
@@ -2287,5 +2298,17 @@ fn undeclared_binary_refuses_before_listening() {
     assert_eq!(
         error["reason"],
         "operator-and-infrastructure declaration required"
+    );
+
+    // A previous refusal or a nonfatal link warning must never become
+    // this child's diagnosis when the child dies without a typed refusal.
+    let mut log = out.stderr.clone();
+    let offset = log.len();
+    log.extend_from_slice(b"{\"warning\":\"link\",\"outcome\":\"not-found\",\"reason\":\"link missing\"}\nuntyped failure\n");
+    assert_eq!(startup_refusal(&log, offset), None);
+    log.extend_from_slice(&out.stderr);
+    assert_eq!(
+        startup_refusal(&log, offset),
+        Some((error["outcome"].clone(), error["reason"].clone()))
     );
 }
