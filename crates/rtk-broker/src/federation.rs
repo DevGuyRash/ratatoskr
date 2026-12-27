@@ -1257,7 +1257,7 @@ impl Federation {
         }
     }
 
-    /// Relay a peer's revocation that is in force here, the first time.
+    /// Relay a peer's revocation that is proven here, the first time.
     fn pass_on(&self, entry: &ForeignRevocation) {
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         let first = seen.check(entry.route.message).is_none();
@@ -2002,11 +2002,10 @@ where
 {
     let sessions = &federation.sessions;
     let applied =
-        crate::authority::apply_foreign(shared, sessions, &entry.credential, &entry.event).await?;
-    if applied {
-        federation.pass_on(entry);
-    }
-    Ok(applied)
+        crate::authority::apply_foreign(shared, sessions, &entry.credential, &entry.event).await;
+    // Also where another node applies it, which may not have this node's peers.
+    federation.pass_on(entry);
+    applied
 }
 
 /// Serve an authenticated link until it ends: the priority lane always first, then ordinary

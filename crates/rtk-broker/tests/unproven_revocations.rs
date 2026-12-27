@@ -618,15 +618,15 @@ async fn a_proof_outlasts_its_key() {
     other.stop().await;
 }
 
-/// Two servers speak for the partner's organization, and each node pins another one. The node with the
-/// lease does not know the server that sends the revocation to the other node.
+/// Two servers speak for the partner's organization. The node with the lease does not know the one that
+/// sends the revocation to the other node, which passes it on to its own peers all the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_proven_revocation_reaches_a_node_that_does_not_know_its_peer() {
     let Some(env) = Env::new(Backend::Postgres).await else {
         return;
     };
     let (partner, second) = beside(&env).await;
-    let key = FakePeer::key_below(partner.site.id());
+    let key = FakePeer::key_below(partner.site.id().min(second.id()));
     let cert = partner.ca.issue("q.peers.test");
     let pin = Peer {
         key: key.verifying_key(),
@@ -637,13 +637,14 @@ async fn a_proven_revocation_reaches_a_node_that_does_not_know_its_peer() {
         node: true,
         ..partner.options(&env, partner.org.anchor.clone())
     };
+    let peers = vec![partner.pin.clone(), pin.clone()];
     let first = partner.site.start(&env, vec![pin], options.clone()).await;
-    let peers = vec![partner.pin.clone()];
     let (other, ..) = counting::start_site(&env, &second, peers, options).await;
 
     let known = partner.org.identity().credential;
     let [mut device, person] = partner.device_and_person(&known, &known);
-    let mut to_first = FakePeer::connect(&partner.site, &partner.ca, &cert, key, None).await;
+    let mut to_first =
+        FakePeer::connect(&partner.site, &partner.ca, &cert, key.clone(), None).await;
     wait_peered(&first, to_first.id).await;
     if let PeerMessage::Authority { route, .. } = &mut device.message {
         route.path = vec![to_first.id];
@@ -651,11 +652,23 @@ async fn a_proven_revocation_reaches_a_node_that_does_not_know_its_peer() {
     to_first.send(&device.message).await;
     wait_revoked(&first, &device).await;
 
+    let mut neighbor = FakePeer::connect(&second, &partner.ca, &cert, key, None).await;
+    wait_peered(&other, neighbor.id).await;
     let mut fake = partner.replay_to(&second, &other, &[]).await;
     fake.send(&person.message).await;
     wait_in_force(&first, person.principal).await;
     assert!(other.running.peered(fake.id), "on the link it came over");
-    drop((to_first, fake));
+    let whole = RevocationTarget::Principal(person.principal);
+    loop {
+        let message = neighbor.recv(Duration::from_secs(10)).await;
+        let message = message.expect("the other node passes it on");
+        if let PeerMessage::Authority { event, .. } = message
+            && matches!(*event, AuthorityEvent::Revocation { target, .. } if target == whole)
+        {
+            break;
+        }
+    }
+    drop((to_first, neighbor, fake));
     first.stop().await;
     other.stop().await;
 }
