@@ -202,18 +202,40 @@ pub(crate) async fn evidence(
     device: rtk_types::DeviceId,
 ) -> Result<rtk_custodian::KeyEvidence> {
     let source = endpoint.kt_reader().await.ok();
-    let named = endpoint
-        .endpoint()
-        .named_key(principal, device, source.as_ref())
-        .await
-        .map_err(|error| Error::refused(error.outcome(), "evidence of whose key it is"))?;
-    Ok(rtk_custodian::KeyEvidence {
-        acceptance: None,
-        authority: named.authority,
-        named: named.named,
-        checkpoint: named.proof.checkpoint,
-        lookup: named.proof.lookup,
-    })
+    let mut retried = false;
+    loop {
+        let named = endpoint
+            .endpoint()
+            .named_key(principal, device, source.as_ref())
+            .await
+            .map_err(|error| Error::refused(error.outcome(), "evidence of whose key it is"))?;
+        let proof = rtk_custodian::KeyEvidence {
+            acceptance: None,
+            authority: named.authority,
+            named: named.named,
+            checkpoint: named.proof.checkpoint,
+            lookup: named.proof.lookup,
+        };
+        let sdk = endpoint.endpoint();
+        let root = sdk.org_root(proof.authority.org).await.map_err(domain)?;
+        match proof.check_publication(&root, principal, device, sdk.now()) {
+            Ok(()) => return Ok(proof),
+            Err(error)
+                if error.outcome == Outcome::PolicyInputStale && !retried && source.is_some() =>
+            {
+                retried = true;
+            }
+            Err(error) => {
+                return Err(Error::Explained {
+                    outcome: error.outcome,
+                    reason: format!(
+                        "{} for principal {principal}, device {device}",
+                        error.reason
+                    ),
+                });
+            }
+        }
+    }
 }
 
 /// The evidence an activation of `policy` confirmed on `device` needs before `custodian` seals the
