@@ -1447,3 +1447,126 @@ async fn invited_people_meet_and_a_service_revocation_removes_only_the_named_dev
     owner_daemon.stop().await;
     host.stop().await;
 }
+
+/// §4.6. Local acceptance cannot rewrite an earlier private registration.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn separate_registration_disagreement_directs_the_owner_to_a_new_invitation() {
+    use rtk_identity::{DeviceSetChange, IdentityRecord, RecoveryBinding, RecoveryCode};
+    use rtk_proto::{CeremonyChannel, CeremonyConfirmation, CeremonyDecision, Signed};
+    let mut org = Org::new();
+    let (offline, provision, kt, _) = certified(&mut org).await;
+    let running = host(&org).await;
+    let home = Member::new(&provision, &kt);
+    let human = home.enroll(&mut org, &running, 2).await;
+    support::keep_controllers(home.state.path(), &human);
+    let other = RecoveryCode::generate(&mut rtk_crypto::OsRng);
+    {
+        let runtime = rtkd_core::endpoint::EndpointRuntime::open(home.state.path())
+            .await
+            .unwrap();
+        let endpoint = runtime.endpoint();
+        let original = endpoint
+            .identity_facts(human.principal)
+            .await
+            .unwrap()
+            .recovery_binding
+            .unwrap();
+        let registered = original.statement.key;
+        running
+            .call(AuthorityRequest::BindRecoverySigner(original))
+            .await
+            .unwrap();
+        endpoint
+            .recovery_binding_recorded(registered)
+            .await
+            .unwrap();
+        let connection =
+            rtkd_core::connection::read(&home.state.path().join("connection.toml")).unwrap();
+        let client = rtk_sdk::BrokerClient::start(
+            endpoint.clone(),
+            connection
+                .connector(std::sync::Arc::new(SystemClock))
+                .unwrap(),
+        );
+        client
+            .connected(std::time::Duration::from_secs(30))
+            .await
+            .unwrap();
+        let binding = Signed::sign(
+            RecoveryBinding {
+                principal: human.principal,
+                key: other.verifying_key(),
+                bound_at: SystemClock.now(),
+            },
+            &human.device_key,
+        )
+        .unwrap();
+        endpoint
+            .submit_identity_record(
+                &client,
+                IdentityRecord::DeviceSet(DeviceSetChange::RecoveryBound {
+                    binding: binding.clone(),
+                }),
+            )
+            .await
+            .unwrap();
+        let alert = endpoint.foreign_first_code().await.unwrap().unwrap();
+        let proposal = endpoint
+            .prepare_identity_decision(rtk_sdk::identity_ops::IdentityDecision::AcceptAlerts {
+                alerts: vec![alert],
+            })
+            .await
+            .unwrap();
+        let rendered = endpoint.proposal(proposal).await.unwrap();
+        let confirmation = Signed::sign(
+            CeremonyConfirmation {
+                proposal,
+                class: rendered.proposal.class,
+                decision: CeremonyDecision::Confirm,
+                rendered: rendered.digest,
+                channel: CeremonyChannel::SeparateDevice,
+                device: human.device,
+                confirmed_at: endpoint.now(),
+            },
+            &human.device_key,
+        )
+        .unwrap();
+        endpoint
+            .confirm_identity(&client, proposal, confirmation)
+            .await
+            .unwrap();
+        assert!(endpoint.foreign_first_code().await.unwrap().is_none());
+        assert!(
+            running
+                .call(AuthorityRequest::BindRecoverySigner(binding))
+                .await
+                .is_err()
+        );
+        client.stop().await.unwrap();
+    }
+    let up = home.up(&provision);
+    let note = up["result"]["recovery_note"].as_str().unwrap();
+    assert!(
+        note.contains("different first code") && note.contains("new invitation"),
+        "{note}"
+    );
+    let status = home.done(&["daemon", "status"]);
+    assert!(
+        status["accepted_codes"][0]["description"]
+            .as_str()
+            .unwrap()
+            .contains("different first code")
+    );
+    let enrolled = home.done(&["enroll"]);
+    assert!(!enrolled["note"].as_str().unwrap().contains("check-code"));
+    let replacement = Member::new(&provision, &kt);
+    let (id, code) = offline.invite(&org, &replacement);
+    assert_ne!(id, human.principal.to_string());
+    assert_eq!(replacement.up(&provision)["result"]["principal"], id);
+    let returning = Member::new(&provision, &kt);
+    let request = returning.done(&["enroll", "--recover", id.as_str().unwrap()]);
+    let (proof, _) = recovered_with(&code, &request);
+    returning.done(&["enroll", "--recovery-proof", &proof]);
+    assert_eq!(returning.up(&provision)["result"]["principal"], id);
+    running.stop().await;
+}

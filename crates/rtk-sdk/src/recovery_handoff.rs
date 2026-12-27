@@ -154,6 +154,22 @@ impl Endpoint {
         self.run(|ctx| in_force(ctx, ctx.principal()?)).await
     }
 
+    /// Whether the authority acknowledged the same *first* code that the
+    /// device history starts from. Ordinary rotations leave this unchanged.
+    /// None means this endpoint has no acknowledgment to compare.
+    pub async fn recovery_registration_matches(&self) -> Result<Option<bool>> {
+        self.run(|ctx| {
+            let Some(registered) = ctx.tx.get::<VerifyingKey>(kind::SINGLETON, RECORDED)? else {
+                return Ok(None);
+            };
+            let facts = crate::facts::load(ctx.tx, ctx.principal()?)?;
+            Ok(facts
+                .and_then(|f| f.recovery_key)
+                .map(|key| key == registered))
+        })
+        .await
+    }
+
     /// The binding of the recovery signer this device made, while its org's authority has not
     /// recorded it.
     pub async fn recovery_binding_owed(&self) -> Result<Option<Signed<crate::RecoveryBinding>>> {

@@ -90,10 +90,20 @@ pub(crate) fn unconfirmed(code: &rtk_kt::MonitorAlert) -> String {
         rtk_sdk::describe_alert(code)
     )
 }
+pub(crate) const DIFFERENT_CODE: &str = "Your organization's authority registered a different first code from the one in the identity journal. Neither code can recover this identity. Accepting an alert cannot change that registration. Keep this device and your backups. Ask your organization for a new invitation, enroll on a new device with `rtkd device enroll --invitation FILE`, and verify the new identity with your contacts before retiring this one.";
+
 /// Why this device has no recovery code to hand over.
 pub(crate) async fn no_handoff(endpoint: &rtk_sdk::Endpoint) -> Result<String> {
     if let Some(code) = endpoint.foreign_first_code().await.map_err(domain)? {
         return Ok(unconfirmed(&code));
+    }
+    if endpoint
+        .recovery_registration_matches()
+        .await
+        .map_err(domain)?
+        == Some(false)
+    {
+        return Ok(DIFFERENT_CODE.to_owned());
     }
     if !endpoint.is_recoverable().await.map_err(domain)? {
         return Ok(NO_CODE.to_owned());
