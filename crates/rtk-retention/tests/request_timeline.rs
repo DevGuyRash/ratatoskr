@@ -256,3 +256,13 @@ fn a_sequenced_replacement_claim_converges_even_before_revocation_news() {
     }
     assert_eq!(current, behind);
 }
+
+#[test]
+fn another_close_cannot_settle_an_open_dispute() {
+    for close in [Complete, Cancel, DeadLetter] {
+        let mut changes = vec![(DeadLetter, 0), (Dispute, DAY), (close, 2 * DAY)];
+        assert_eq!(at(&changes, OnDisputeClose), None);
+        changes.push((ResolveDispute, 3 * DAY));
+        assert_eq!(at(&changes, OnDisputeClose), Some(3 * DAY));
+    }
+}

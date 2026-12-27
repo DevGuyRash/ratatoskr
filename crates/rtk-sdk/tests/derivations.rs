@@ -573,6 +573,14 @@ async fn derivatives<P, J>(
                     1 + before
                 }
             );
+            join(pki, &alice, &a, &carol, destination).await;
+            clock.advance(DurationMs::from_secs(310));
+            c.burn_copies().await.unwrap();
+            assert_eq!(
+                attempts.load(SeqCst),
+                before + 1,
+                "old copy after readmission"
+            );
         } else if matches!(case, Poll::Floor) {
             for _ in 0..4 {
                 clock.advance(DurationMs::from_secs(2));
