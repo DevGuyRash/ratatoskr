@@ -204,24 +204,22 @@ pub trait JournalStore: Send + Sync {
     fn scopes(&self) -> impl Future<Output = StoreResult<Vec<Scope>>> + Send;
     /// One page of scopes to compare with primary progress (§19). The cursor is
     /// exclusive and local to this store. SQL journals coalesce hints on append.
-    /// Immutable journals can always fall back to their complete scope registry.
+    /// A registry without hints returns `None` for each position. Read each such
+    /// head separately so an unavailable scope cannot hide the rest of a page.
     fn pending_applications(
         &self,
         after: Option<Scope>,
         limit: usize,
-    ) -> impl Future<Output = StoreResult<Vec<(Scope, u64)>>> + Send {
+    ) -> impl Future<Output = StoreResult<Vec<(Scope, Option<u64>)>>> + Send {
         async move {
             let mut scopes = self.scopes().await?;
             scopes.sort_unstable();
-            let mut page = Vec::new();
-            for scope in scopes
+            Ok(scopes
                 .into_iter()
                 .filter(|s| after.is_none_or(|a| *s > a))
                 .take(limit)
-            {
-                page.push((scope, self.head(scope).await?.position));
-            }
-            Ok(page)
+                .map(|scope| (scope, None))
+                .collect())
         }
     }
     /// Retire only hints covered by observed primary progress. Startup recovery

@@ -953,13 +953,13 @@ impl JournalStore for PostgresJournalStore {
         &self,
         after: Option<Scope>,
         limit: usize,
-    ) -> StoreResult<Vec<(Scope, u64)>> {
+    ) -> StoreResult<Vec<(Scope, Option<u64>)>> {
         let start = after.map(scope_bytes).transpose()?.unwrap_or_default();
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         self.client().await?.query("SELECT scope,position FROM journal_pending WHERE scope > $1 ORDER BY scope LIMIT $2", &[&start, &limit]).await.map_err(journal_error)?
             .into_iter().map(|r| {
                 let scope = rtk_codec::from_slice(&r.get::<_, Vec<u8>>(0)).map_err(|e| StoreError::Invalid(e.to_string()))?;
-                Ok((scope, i64_u64(r.get(1),"journal position")?))
+                Ok((scope, Some(i64_u64(r.get(1), "journal position")?)))
             }).collect()
     }
 

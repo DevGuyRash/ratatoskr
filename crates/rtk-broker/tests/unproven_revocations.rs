@@ -1723,3 +1723,135 @@ async fn idle_space_journals_outlast_their_writer() {
     .expect("both journals applied without another write");
     other.stop().await;
 }
+
+/// §19. One unavailable object head must not keep another person's applied
+/// position behind, or stop delivery to a partner. Both writes lose their writer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_object_head_does_not_block_a_healthy_scope() {
+    use rtk_store::{ObjectJournalStore, ObjectKey};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let (partner, second) = beside(&env).await;
+    let pg = env.pg.as_ref().unwrap();
+    let primary =
+        rtk_store_pg::PostgresPrimaryStore::from_pool(pg.pool(&partner.site.stores.primary, 16))
+            .await
+            .unwrap();
+    let (endpoint, _, server, client) = rtk_testkit::s3::fake_s3().await;
+    let unavailable = Arc::new(AtomicBool::new(false));
+    let failed = Arc::new(AtomicBool::new(false));
+    let bad = env.org.identity();
+    let good = env.org.identity();
+    let bad_scope = Scope::Principal(bad.principal);
+    let transport = {
+        let down = unavailable.clone();
+        let hit = failed.clone();
+        let encoded = rtk_codec::to_vec(&bad_scope).unwrap();
+        let head = format!(
+            "/{}/head",
+            encoded
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        move |request: http::Request<Vec<u8>>| {
+            let client = client.clone();
+            let fault = down.load(SeqCst)
+                && request.method() == http::Method::GET
+                && request.uri().path().ends_with(&head);
+            let hit = hit.clone();
+            async move {
+                if fault {
+                    hit.store(true, SeqCst);
+                    return Ok(http::Response::builder()
+                        .status(503)
+                        .body(Vec::new())
+                        .unwrap());
+                }
+                let signed = rtk_testkit::s3::sign_request(request.try_into().unwrap());
+                let received = client.execute(signed).await.unwrap();
+                let mut response = http::Response::builder().status(received.status());
+                *response.headers_mut().unwrap() = received.headers().clone();
+                Ok(response
+                    .body(received.bytes().await.unwrap().to_vec())
+                    .unwrap())
+            }
+        }
+    };
+    let start = async |site: &Site| {
+        let open = async |name: &str| {
+            let key = ObjectKey::new(zeroize::Zeroizing::new([7; 32]));
+            counting::Counting::new(
+                ObjectJournalStore::new(&format!("{endpoint}/{name}"), transport.clone(), key)
+                    .await
+                    .unwrap(),
+            )
+        };
+        let authority = open("authority").await;
+        let broker = env
+            .run(
+                primary.clone(),
+                authority.clone(),
+                open("evidence").await,
+                Start {
+                    node: true,
+                    ..partner.options(&env, partner.org.anchor.clone())
+                },
+                true,
+                site.seed,
+                &site.stores.state,
+                Some(FederationSettings {
+                    listen: site.address(),
+                    identity: site.cert.identity(),
+                    peers: vec![partner.pin.clone()],
+                }),
+            )
+            .await
+            .unwrap();
+        (broker, authority)
+    };
+    let (owner, journal) = start(&partner.site).await;
+    let (other, _) = start(&second).await;
+    let mut peer = partner.replay_to(&second, &other, &[]).await;
+    let mut pending = Vec::new();
+    let mut targets = Vec::new();
+    for local in [&bad, &good] {
+        let mut writer = Client::connect(owner.addr, &env.ca, local).await;
+        let target = RevocationTarget::Device {
+            principal: local.principal,
+            device: env.org.device_of(local.principal).device,
+        };
+        let frame = writer.frame(&rtk_broker::wire::RevokeSubmit {
+            id: RevocationId::from_bytes(random16()),
+            target: target.clone(),
+            compromised_since: None,
+            requested_at: now(),
+        });
+        let (appended, apply) = journal.hold_after_append(Scope::Principal(local.principal));
+        writer.send_frames(vec![frame]).await;
+        reached(appended, "journaled in object store").await;
+        pending.push((writer, apply));
+        targets.push(target);
+    }
+    unavailable.store(true, SeqCst);
+    owner.stop().await;
+    assert!(received(&mut peer, targets[1].clone(), Duration::from_secs(18)).await);
+    assert!(failed.load(SeqCst), "the unrelated GET failed");
+    assert_eq!(
+        primary
+            .applied_head(JournalKind::Authority, bad_scope)
+            .await
+            .unwrap()
+            .position,
+        0
+    );
+    unavailable.store(false, SeqCst);
+    assert!(received(&mut peer, targets[0].clone(), Duration::from_secs(6)).await);
+    drop((pending, peer));
+    other.stop().await;
+    server.abort();
+    let _ = server.await;
+}

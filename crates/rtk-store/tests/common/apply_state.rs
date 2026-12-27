@@ -120,7 +120,7 @@ pub async fn conformance<P: JournalApplier, J: JournalStore>(
     // erase a later position, and retiring a page cannot shift the next one.
     let scope = Scope::Space(space);
     let first = journal.pending_applications(None, 1).await.unwrap();
-    assert_eq!(first, [(scope, 1)]);
+    assert_eq!(first, [(scope, Some(1))]);
     journal
         .acknowledge_applications(&[(scope, 0)])
         .await
@@ -128,7 +128,7 @@ pub async fn conformance<P: JournalApplier, J: JournalStore>(
     assert_eq!(journal.pending_applications(None, 1).await.unwrap(), first);
     let evidence = Scope::Space(message_item().space);
     let next = journal.pending_applications(Some(scope), 1).await.unwrap();
-    assert_eq!(next, [(evidence, 1)]);
+    assert_eq!(next, [(evidence, Some(1))]);
     journal
         .acknowledge_applications(&[(evidence, 1)])
         .await

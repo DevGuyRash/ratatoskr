@@ -670,7 +670,7 @@ impl<S: JournalStore> JournalStore for Counting<S> {
         &self,
         after: Option<Scope>,
         limit: usize,
-    ) -> StoreResult<Vec<(Scope, u64)>> {
+    ) -> StoreResult<Vec<(Scope, Option<u64>)>> {
         self.inner.pending_applications(after, limit).await
     }
 

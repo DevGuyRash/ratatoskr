@@ -1428,6 +1428,10 @@ where
             continue;
         }
         let check = async {
+            let position = match position {
+                Some(position) => position,
+                None => journal.head(scope).await?.position,
+            };
             if journals.primary.applied_head(kind, scope).await?.position >= position {
                 done.push((scope, position));
             } else if let Scope::Space(space) = scope {

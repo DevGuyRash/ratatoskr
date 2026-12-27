@@ -56,7 +56,7 @@ impl crate::JournalStore for SqliteJournalStore {
         &self,
         after: Option<Scope>,
         limit: usize,
-    ) -> StoreResult<Vec<(Scope, u64)>> {
+    ) -> StoreResult<Vec<(Scope, Option<u64>)>> {
         let start = after.map(encode_scope).transpose()?.unwrap_or_default();
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         self.database
@@ -76,7 +76,7 @@ impl crate::JournalStore for SqliteJournalStore {
                     let (key, position) = row.map_err(sqlite_error)?;
                     let scope = rtk_codec::from_slice(&key)
                         .map_err(|e| StoreError::Invalid(e.to_string()))?;
-                    Ok((scope, i64_u64(position, "journal position")?))
+                    Ok((scope, Some(i64_u64(position, "journal position")?)))
                 })
                 .collect()
             })
