@@ -433,21 +433,17 @@ impl Publisher {
             )
         })
         .await?;
-        crate::audit::collect(shared).await?;
+        let authority = crate::audit::collect(shared).await?;
+        let evidence = heads(shared, &shared.journals.evidence).await?;
         shared.check_running()?;
-        let mut inputs = Vec::new();
-        for (kind, journal) in [
-            (
-                rtk_store::JournalKind::Authority,
-                &shared.journals.authority,
-            ),
-            (rtk_store::JournalKind::Evidence, &shared.journals.evidence),
-        ] {
-            for scope in journal.scopes().await? {
-                shared.check_running()?;
-                inputs.push((kind, journal.head(scope).await?));
-            }
-        }
+        let inputs = authority
+            .into_iter()
+            .map(|head| (rtk_store::JournalKind::Authority, head))
+            .chain(
+                evidence
+                    .into_iter()
+                    .map(|head| (rtk_store::JournalKind::Evidence, head)),
+            );
         let publisher = shared
             .publisher
             .clone()
@@ -460,7 +456,7 @@ impl Publisher {
                 .lock()
                 .map_err(|_| BrokerError::refused(Outcome::Failed))?;
             let mut indexed = Vec::new();
-            for (kind, head) in inputs.iter().copied() {
+            for (kind, head) in inputs {
                 let index = log.append_once(rtk_kt::encode_journal_head(&head)?)?;
                 indexed.push((kind, head, index));
             }
@@ -612,6 +608,33 @@ pub(crate) fn persist(path: &std::path::Path, bytes: &[u8]) -> BrokerResult<()> 
     rtk_crypto::private_fs::sync_directory(parent).map_err(|e| BrokerError::Config(e.to_string()))
 }
 
+/// Each authenticated head and its rollback check need separate objects.
+/// Overlap those reads, retaining registry order and refusing the whole
+/// checkpoint on a failed read. Never witness a cached, possibly older head.
+pub(crate) async fn heads<P, J>(
+    shared: &Arc<crate::context::Shared<P, J>>,
+    journal: &J,
+) -> BrokerResult<Vec<rtk_proto::JournalHead>>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    use futures::{StreamExt, TryStreamExt};
+    let scopes = journal.scopes().await?;
+    let reads = scopes.into_iter().map(|scope| async move {
+        shared.check_running()?;
+        let head = journal.head(scope).await?;
+        if head.scope != scope {
+            return Err(BrokerError::refused(Outcome::JournalUnavailable));
+        }
+        Ok(head)
+    });
+    futures::stream::iter(reads)
+        .buffered(16)
+        .try_collect()
+        .await
+}
+
 /// How long entries of the key log are gathered before the witnesses sign them: one enrollment
 /// adds several.
 const GATHER: std::time::Duration = std::time::Duration::from_secs(1);
@@ -649,7 +672,7 @@ where
             // The collector checks shutdown between pages. Never detach an in-flight write.
             let result = match &publisher {
                 Some(publisher) => publisher.publish(&owner).await.map(|_| ()),
-                None => crate::audit::collect(&owner).await,
+                None => crate::audit::collect(&owner).await.map(drop),
             };
             if owner.cancel.is_cancelled()
                 && matches!(
