@@ -727,10 +727,21 @@ impl BlobStore {
         }
         journals.require_serving()?;
         let scope = rtk_proto::Scope::Space(space);
-        let mut tx = journals
+        let begin = journals
             .primary
-            .begin_apply(rtk_store::JournalKind::Authority, scope, None)
-            .await?;
+            .begin_apply(rtk_store::JournalKind::Authority, scope, None);
+        // A different server can own the database row without holding
+        // this process's mutex. Only bound the wait before any mutation.
+        let mut tx = if caller.is_none() {
+            let Ok(result) =
+                tokio::time::timeout(std::time::Duration::from_millis(250), begin).await
+            else {
+                return Ok(());
+            };
+            result?
+        } else {
+            begin.await?
+        };
         tx.release_writer().await?;
         let head = journals.authority.head(scope).await?;
         let applied = tx.head();

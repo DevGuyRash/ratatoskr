@@ -5305,3 +5305,77 @@ async fn file_repair_shared_journal_fences_delete_and_sweep() {
     b.close().await;
     files.stop().await;
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_repair_sweep_passes_a_busy_postgres_fence() {
+    use std::io::Write;
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let start = || Start {
+        clock: Some(clock.clone()),
+        ..Default::default()
+    };
+    let broker = env.start(start()).await;
+    let mut a = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let timer = clock.now().saturating_add(DurationMs::from_secs(5));
+    let root = env.path("state").join("blobs");
+    let mut paths = Vec::new();
+    for _ in 0..2 {
+        let space = create_space(&mut a).await;
+        let blob = upload_timed(&mut a, space, timer).await;
+        paths.push((
+            space,
+            root.join(data_encoding::HEXLOWER.encode(space.as_bytes()))
+                .join(data_encoding::HEXLOWER.encode(&blob)),
+        ));
+    }
+    a.close().await;
+    broker.stop().await;
+    let first = std::fs::read_dir(&root)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    if !paths[0].1.starts_with(&first) {
+        paths.swap(0, 1);
+    }
+    // Let startup finish before the independent transaction locks the
+    // first row, while the sweep waits for that file's timer.
+    let until = paths[0].1.join("until");
+    std::fs::remove_file(&until).unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&until)
+            .status()
+            .unwrap()
+            .success()
+    );
+    clock.set(timer);
+    let broker = env.start(start()).await;
+    let mut writer = pipe_writer(until.clone()).await;
+    let pg = env.pg.as_ref().unwrap();
+    let db = pg.cluster.connect(&pg.primary).await;
+    db.batch_execute("BEGIN").await.unwrap();
+    db.query_one(
+        "SELECT generation FROM sequencer WHERE space_id=$1 FOR UPDATE",
+        &[&paths[0].0.as_bytes().as_slice()],
+    )
+    .await
+    .unwrap();
+    let bytes = timer.as_millis().to_be_bytes();
+    std::fs::remove_file(&until).unwrap();
+    std::fs::write(until, bytes).unwrap();
+    writer.write_all(&bytes).unwrap();
+    drop(writer);
+    wait_for_sweep(&paths[1].1).await;
+    assert!(paths[0].1.join("0").exists());
+    db.batch_execute("ROLLBACK").await.unwrap();
+    broker.stop().await;
+    let broker = env.start(start()).await;
+    wait_for_sweep(&paths[0].1).await;
+    broker.stop().await;
+}
