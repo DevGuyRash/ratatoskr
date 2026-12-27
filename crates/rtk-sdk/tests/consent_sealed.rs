@@ -868,3 +868,44 @@ async fn a_reset_waits_for_the_brokers_window_on_both_sides_of_clock_skew() {
         client.close().await;
     }
 }
+
+#[tokio::test]
+async fn an_agents_first_local_manifest_cannot_opt_in_to_a_bridge() {
+    let pki = Pki::new(Arc::new(SystemClock));
+    let agent = Member::enroll(&pki, 8_851, PrincipalKind::Agent).await;
+    let rule = ConsentRule::new(
+        rtk_proto::ConsentSubject::ViaBridge,
+        rtk_proto::ConsentAction::Derivatives,
+        rtk_proto::ConsentDecision::Allow,
+        None,
+        rtk_proto::ConsentScope::Global,
+        Some(pki.now().saturating_add(DurationMs::from_days(7))),
+        false,
+        Some(BridgeTarget::Attachment(RegistrationId::from_bytes(
+            [95; 16],
+        ))),
+        None,
+    )
+    .unwrap();
+    let first = ConsentManifest {
+        principal: agent.principal,
+        version: 1,
+        base_version: None,
+        rules: vec![rule],
+        issued_at: pki.now(),
+    };
+    let error = agent
+        .endpoint
+        .configure_consent(Some(first), None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.outcome(), Outcome::SeparationRequired);
+    assert!(
+        agent
+            .endpoint
+            .consent_manifest(agent.principal)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
