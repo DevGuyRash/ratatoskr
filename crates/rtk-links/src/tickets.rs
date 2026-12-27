@@ -374,22 +374,24 @@ pub async fn reservation_ended(
         return Ok(false);
     };
     let holder: Holder = decode(&bytes)?;
-    if holder.consumed || holder.redemption.statement.device != device {
+    if holder.redemption.statement.device != device {
         return Ok(false);
     }
     let id = holder.redemption.statement.link;
-    let Some(bytes) = primary.read_register(space, row_key(id)).await? else {
-        return Ok(true);
-    };
-    let row: LinkRecord = decode(&bytes)?;
-    if row.state(now) != State::Live {
-        return Ok(true);
+    rtk_env::failpoint!("links.after_holder_read").map_err(|_| Error::hidden())?;
+    let row = primary.read_register(space, row_key(id)).await?;
+    rtk_env::failpoint!("links.after_row_read").map_err(|_| Error::hidden())?;
+    let state = primary.read_register(space, state_key(id)).await?;
+    let row: Option<LinkRecord> = row.map(|bytes| decode(&bytes)).transpose()?;
+    let state: Option<TicketState> = state.map(|bytes| decode(&bytes)).transpose()?;
+    let state = state.unwrap_or_default();
+    // Another commit can come between two of these reads. A use is taken in one commit with the
+    // link's row, and for good, so what became of it is read last: a row that this very use made
+    // `Consumed` ends nothing.
+    if state.holders.get(&exchange) == Some(&true) {
+        return Ok(false);
     }
-    let Some(bytes) = primary.read_register(space, state_key(id)).await? else {
-        return Ok(true);
-    };
-    let state: TicketState = decode(&bytes)?;
-    Ok(!state.holds(exchange, now))
+    Ok(!state.holds(exchange, now) || row.is_none_or(|row| row.state(now) != State::Live))
 }
 
 async fn settle(tx: &mut impl ApplyTxn, space: SpaceId, exchanges: &[RequestId]) -> Result<()> {
