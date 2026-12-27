@@ -2999,3 +2999,89 @@ async fn another_admin_can_decline_the_guests_other_device() {
     }
     shutdown(world).await;
 }
+
+/// Alice invited a guest in the ordinary way. Bob administers the space and takes that back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_admin_withdraws_anothers_ordinary_invitation_to_a_guest() {
+    let _turn = turn().await;
+    let world = world().await;
+    let (space, thread, bob, bob_client) = open_room(&world).await;
+    let (carol, client) = stranger(&world, 480).await;
+    let alice = &world.alice.endpoint;
+    empower(&world, space, &bob, &["space:admin"]).await;
+    let (link, url) = create(&world, request(&world, space, &[thread], false)).await;
+    admit(&world, link, &url, &carol, &client).await;
+    common::introduce(&world.alice, &carol).await;
+    let invitation = alice.invite(space, carol.principal).await.unwrap();
+    common::eventually(&bob.endpoint, || async {
+        let info = bob.endpoint.space_info(space).await.unwrap();
+        info.members.contains(&carol.principal)
+    })
+    .await;
+    assert!(alice.invitation_is_open(&invitation).await.unwrap());
+    let withdrawn = bob
+        .endpoint
+        .withdraw_invitation(space, carol.principal)
+        .await;
+    bob_client.flush();
+    assert_eq!(withdrawn.unwrap(), rtk_sdk::Withdrawn::OnItsWay);
+    common::eventually(alice, || async {
+        !alice.invitation_is_open(&invitation).await.unwrap()
+    })
+    .await;
+    client.stop().await.ok();
+    bob_client.stop().await.ok();
+    shutdown(world).await;
+}
+
+/// The first device's day ran out while the creator was away. Then the second device opens the link,
+/// and only then does the creator come back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_device_comes_after_the_day_and_before_the_creator() {
+    let _turn = turn().await;
+    let clock = common::OffClock::new(-90_000_000);
+    let mut world = clocked_world(&clock).await;
+    let (space, thread, bob, bob_client) = open_room(&world).await;
+    let (mut carol, client) = stranger(&world, 481).await;
+    let phone = carol.link_device(&world.pki, 482).await;
+    let mut mobile = second_session(&world, &carol, &phone).await;
+    let mut asked = request(&world, space, &[thread], false);
+    asked.expiry = asked.expiry.saturating_add(DurationMs::from_days(3));
+    asked.mode = rtk_links::RetrievalMode::Repeatable;
+    asked.join.as_mut().unwrap().uses = 2;
+    let (_, url) = create(&world, asked).await;
+    let first = redeem(&world, &carol, &url).await.unwrap();
+    let alice = &world.alice.endpoint;
+    carol.endpoint.drive_pending_joins(&client).await.unwrap();
+    alice.drive_pending_joins(&world.client).await.unwrap();
+    assert_eq!(status(alice, &first).await, JoinStatus::Pending);
+    common::stopped(&client).await;
+    away_for(
+        &mut world,
+        &clock,
+        &bob,
+        (&phone, &mut mobile),
+        MORE_THAN_A_DAY,
+    )
+    .await;
+    let alice = &world.alice.endpoint;
+    let second = redeem(&world, &phone, &url).await.unwrap();
+    phone.endpoint.drive_pending_joins(&mobile).await.unwrap();
+    // From here the creator is back.
+    let parties = [(alice, &world.client), (&phone.endpoint, &mobile)];
+    drive(&parties, "the second device's exchange ends", || async {
+        for held in phone.endpoint.airlock().await.unwrap() {
+            common::accept_from_airlock(&phone, held.space).await;
+        }
+        status(&phone.endpoint, &second).await != JoinStatus::Pending
+    })
+    .await;
+    assert_eq!(
+        status(&phone.endpoint, &second).await,
+        JoinStatus::Admitted,
+        "the first was over by its deadline, and nobody said no"
+    );
+    mobile.stop().await.ok();
+    bob_client.stop().await.ok();
+    shutdown(world).await;
+}
