@@ -2963,6 +2963,14 @@ where
             if existing.home != home {
                 for old_peer in &existing.peers {
                     federation.left(*old_peer, device, existing.home);
+                    if *old_peer != peer && let Some(link) = federation.link(*old_peer) {
+                        let ended = PeerMessage::Ended { device, session: existing.home };
+                        // Losing this notification leaves a connected device
+                        // waiting forever. Link cleanup also forces a resume.
+                        if link.normal.try_send(ended).is_err() {
+                            link.reset.cancel();
+                        }
+                    }
                 }
             }
             session.closer.close(Outcome::TimedOut);

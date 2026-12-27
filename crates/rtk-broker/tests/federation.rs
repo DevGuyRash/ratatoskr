@@ -85,6 +85,8 @@ on_both! {
     a_late_request_of_an_ended_session_shuts_no_later_one_out => late_after_the_end;
     two_routes_share_one_device_session => two_routes;
     a_new_session_over_another_route_replaces_the_old_one => another_route;
+    reader_an_older_request_over_another_route_tells_the_home => reader_silent_end;
+    reader_the_same_session_over_another_route_ends_nothing => reader_silent_end_control;
     two_routes_end_before_a_late_lookup_returns => late_lookup;
     a_broker_in_the_middle_passes_nothing_on_for_an_ended_session => ended_in_the_middle;
     additions_leave_room_for_other_requests_at_a_partner => room_beside_additions;
@@ -2411,6 +2413,71 @@ async fn another_route(env: Env) {
     alice.close().await;
     drop((h, q));
     r.stop().await;
+}
+
+/// The later session is served through H. Then a request of `other` session arrives through Q. The later
+/// one is either still served or its home hears that it ended.
+async fn reader_after_a_request_of(env: Env, other_session: bool) {
+    let (r, org, mut h, mut q) = two_neighbors(&env, true).await;
+    let bob = org.identity();
+    let mut alice = Client::connect(r.addr, &env.ca, &env.org.identity()).await;
+    let space = create_space(&mut alice).await;
+    let through = Seq(add_members(&mut alice, space, 0, &[&bob]).await);
+    let home = h.id;
+    let later = SessionId::from_bytes(random16());
+    let earlier = SessionId::from_bytes(random16());
+    let ask = || {
+        let read = CursorRead {
+            after: through,
+            ..read(space)
+        };
+        Frame::wrap(7, &read).unwrap()
+    };
+    h.send(&forwarded(1, route(home, 1), space, later, &bob, ask()))
+        .await;
+    response(&mut h, 1).await[0]
+        .open::<rtk_proto::CursorEnd>()
+        .unwrap();
+    let mut path = route(home, 2);
+    path.path.push(q.id);
+    path.hops_left -= 1;
+    let through_q = if other_session { earlier } else { later };
+    q.send(&forwarded(2, path, space, through_q, &bob, ask()))
+        .await;
+    response(&mut q, 2).await[0]
+        .open::<rtk_proto::CursorEnd>()
+        .unwrap();
+    // A message for the device, which H's session must get, or H must hear why not.
+    let sent = send_text(&mut alice, space, 1, b"for the later session").await;
+    let _ = sent;
+    let mut heard = false;
+    let until = tokio::time::Instant::now() + Duration::from_secs(5);
+    while let Some(message) = h
+        .recv(until.saturating_duration_since(tokio::time::Instant::now()))
+        .await
+    {
+        heard |= matches!(&message, PeerMessage::Ended { session, .. } if *session == later);
+    }
+    h.send(&forwarded(3, route(home, 3), space, later, &bob, ask()))
+        .await;
+    let frames = response(&mut h, 3).await;
+    let served = frames[0].open::<Refused>().is_err();
+    assert!(
+        heard || served,
+        "the later session is refused ({:?}) and its home was not told",
+        refused(&frames[0])
+    );
+    alice.close().await;
+    drop((h, q));
+    r.stop().await;
+}
+
+async fn reader_silent_end(env: Env) {
+    reader_after_a_request_of(env, true).await;
+}
+
+async fn reader_silent_end_control(env: Env) {
+    reader_after_a_request_of(env, false).await;
 }
 
 /// One request has reached Q and a second is looking for another space when H disconnects.
