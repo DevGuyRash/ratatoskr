@@ -41,6 +41,22 @@ fn hold_scope(
     (entered, release)
 }
 
+/// A call that waits to begin a transaction, until it has it or is given up.
+struct Waiter<'a>(&'a Mutex<Vec<Scope>>, Scope);
+impl<'a> Waiter<'a> {
+    fn new(waiters: &'a Mutex<Vec<Scope>>, scope: Scope) -> Self {
+        waiters.lock().unwrap().push(scope);
+        Self(waiters, scope)
+    }
+}
+impl Drop for Waiter<'_> {
+    fn drop(&mut self) {
+        let mut waiters = self.0.lock().unwrap();
+        let own = waiters.iter().position(|scope| *scope == self.1);
+        waiters.swap_remove(own.unwrap());
+    }
+}
+
 struct PageStall {
     before: bool,
     space: SpaceId,
@@ -71,7 +87,9 @@ pub struct Counting<S> {
     register_stall: Arc<Mutex<Option<RegisterStall>>>,
     apply_stall: Arc<Mutex<Option<ApplyStall>>>,
     register_failure: Arc<Mutex<Option<SpaceId>>>,
-    begun_stall: Arc<Mutex<Option<ScopeStall>>>,
+    standing_askers: Arc<Mutex<std::collections::BTreeMap<Scope, tokio::task::Id>>>,
+    begin_waiters: Arc<Mutex<Vec<Scope>>>,
+    begun_stall: Arc<Mutex<Option<(tokio::task::Id, ScopeStall)>>>,
 }
 
 impl<S> Counting<S> {
@@ -91,6 +109,8 @@ impl<S> Counting<S> {
             register_stall: Arc::default(),
             apply_stall: Arc::default(),
             register_failure: Arc::default(),
+            standing_askers: Arc::default(),
+            begin_waiters: Arc::default(),
             begun_stall: Arc::default(),
         }
     }
@@ -119,6 +139,11 @@ impl<S> Counting<S> {
             .get(&scope)
             .copied()
             .unwrap_or_default()
+    }
+
+    /// The task that last asked for the standing of `scope`.
+    pub fn standing_asker(&self, scope: Scope) -> Option<tokio::task::Id> {
+        self.standing_askers.lock().unwrap().get(&scope).copied()
     }
 
     pub fn hold_standing(
@@ -220,15 +245,27 @@ impl<S> Counting<S> {
         (seen, release)
     }
 
-    /// Whoever next begins a transaction about `scope` has it, and does nothing until released.
+    /// When `task` next begins a transaction about `scope`, it has it and does nothing until
+    /// released.
     pub fn hold_begun(
         &self,
         scope: Scope,
+        task: tokio::task::Id,
     ) -> (
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<()>,
     ) {
-        hold_scope(&self.begun_stall, scope)
+        let stall = Mutex::default();
+        let held = hold_scope(&stall, scope);
+        let stall = stall.into_inner().unwrap();
+        *self.begun_stall.lock().unwrap() = stall.map(|stall| (task, stall));
+        held
+    }
+
+    /// How many calls wait to begin a transaction about `scope`.
+    pub fn begin_waiters(&self, scope: Scope) -> usize {
+        let waiters = self.begin_waiters.lock().unwrap();
+        waiters.iter().filter(|waiting| **waiting == scope).count()
     }
 
     pub fn fail_next_apply(&self, scope: Scope) -> tokio::sync::oneshot::Receiver<()> {
@@ -446,13 +483,13 @@ impl<S: JournalApplier> JournalApplier for Counting<S> {
             }
             return Err(StoreError::Refused(outcome));
         }
+        let waiter = Waiter::new(&self.begin_waiters, scope);
         let begun = self.inner.begin_apply(kind, scope, lease).await?;
-        let stall = self
-            .begun_stall
-            .lock()
-            .unwrap()
-            .take_if(|pending| pending.scope == scope);
-        if let Some(stall) = stall {
+        drop(waiter);
+        let stall = self.begun_stall.lock().unwrap().take_if(|(task, pending)| {
+            pending.scope == scope && tokio::task::try_id() == Some(*task)
+        });
+        if let Some((_, stall)) = stall {
             let _ = stall.observed.send(());
             let _ = stall.released.await;
         }
@@ -479,6 +516,9 @@ impl<S: JournalApplier> JournalApplier for Counting<S> {
             .unwrap()
             .entry(scope)
             .or_default() += 1;
+        if let Some(task) = tokio::task::try_id() {
+            self.standing_askers.lock().unwrap().insert(scope, task);
+        }
         if *self.unavailable.lock().unwrap() == Some(scope) {
             return Err(StoreError::Refused(Outcome::JournalUnavailable));
         }
