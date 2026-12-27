@@ -118,11 +118,25 @@ impl DispatchContext {
         let keeping = async {
             let mut changes = endpoint.endpoint().changes();
             let mut told = crate::secret_ends::Told::new();
+            let mut child = None;
             let mut refreshed: Option<tokio::time::Instant> = None;
             while !stop.is_cancelled() {
-                if refreshed.is_none_or(|at| at.elapsed() >= ROUND) {
+                let current = match &custodian {
+                    crate::custody::CustodianPeer::Local(role) => Some(role.state()),
+                    #[allow(unreachable_patterns)]
+                    _ => None,
+                };
+                if current != child || refreshed.is_none_or(|at| at.elapsed() >= ROUND) {
                     refreshed = Some(tokio::time::Instant::now());
-                    crate::secret_ends::next_round(&mut told);
+                    crate::secret_ends::next_round(
+                        &mut told,
+                        current == child
+                            && matches!(
+                                current,
+                                Some(crate::supervisor::RoleState::Running { .. })
+                            ),
+                    );
+                    child = current;
                 }
                 if let Err(error) =
                     crate::secret_ends::settle(&self, &endpoint, &custodian, &mut told).await

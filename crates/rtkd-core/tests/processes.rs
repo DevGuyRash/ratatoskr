@@ -210,13 +210,18 @@ async fn child_body(mut context: RoleContext) -> Result<()> {
     let rendezvous = Arc::new(tokio::sync::Barrier::new(4));
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let release = Arc::new(tokio::sync::Notify::new());
+    let issuer = Arc::new(tokio::sync::Notify::new());
     let mut workers = tokio::task::JoinSet::new();
     for mut stream in context.platforms {
+        let issuer = issuer.clone();
         let release = release.clone();
         let done = done.clone();
         let barrier = rendezvous.clone();
         workers.spawn(async move {
             while let Ok(frame) = stream.recv().await {
+                if frame == b"end" {
+                    issuer.notify_one();
+                }
                 if frame == b"outside" {
                     release.notified().await;
                 }
@@ -247,6 +252,10 @@ async fn child_body(mut context: RoleContext) -> Result<()> {
             }
             b"crash" => std::process::exit(23),
             b"clean-exit" => return Ok(()),
+            b"issuer" => {
+                issuer.notified().await;
+                context.channel.send(b"issued").await?;
+            }
             b"cancel" => {
                 release.notify_one();
                 context.channel.send(b"cancelled").await?;
@@ -521,11 +530,36 @@ async fn supervisor_deadlines_and_start_failures_are_visible() {
             .unwrap(),
         b"other"
     );
-    assert_eq!(role.call(b"cancel".to_vec()).await.unwrap(), b"cancelled");
+    let mut queued = Box::pin(role.platform_call([1; 32], b"queued".to_vec()));
+    assert!(futures::poll!(&mut queued).is_pending());
+    for _ in 0..8 {
+        let overload = tokio::time::timeout(
+            Duration::from_millis(150),
+            role.platform_call([1; 32], b"extra".to_vec()),
+        )
+        .await
+        .expect("a slow key filled the queue");
+        assert_eq!(overload.unwrap_err().outcome(), Outcome::Overloaded);
+    }
     assert_eq!(
-        role.platform_call([1; 32], b"next".to_vec()).await.unwrap(),
-        b"next"
+        role.platform_call([3; 32], b"fast".to_vec()).await.unwrap(),
+        b"fast"
     );
+    let mut issuing = Box::pin(role.call(b"issuer".to_vec()));
+    assert!(futures::poll!(&mut issuing).is_pending());
+    assert_eq!(role.end_call(b"end".to_vec()).await.unwrap(), b"end");
+    assert_eq!(issuing.await.unwrap(), b"issued");
+    assert_eq!(queued.await.unwrap_err().outcome(), unknown);
+    assert_eq!(role.call(b"cancel".to_vec()).await.unwrap(), b"cancelled");
+    loop {
+        match role.platform_call([1; 32], b"next".to_vec()).await {
+            Err(error) if error.outcome() == Outcome::Overloaded => tokio::task::yield_now().await,
+            result => {
+                assert_eq!(result.unwrap(), b"next");
+                break;
+            }
+        }
+    }
     assert_eq!(role.state(), running);
 
     // A child that never answers is still reaped.

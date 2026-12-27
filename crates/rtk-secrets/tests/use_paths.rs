@@ -112,6 +112,49 @@ fn run(
     let passport = book.redeem(&req, &att, caller, req.statement.request_id, at)?;
     s.admit(&verified, &passport, c, l, at)
 }
+
+#[test]
+fn an_interrupted_internal_admission_claims_the_same_count_once() {
+    let p = policy();
+    let d = destination();
+    let a = adapter();
+    let c = context(&d, &a);
+    let mut s = UseState::new(&p, now()).unwrap();
+    let mut l = ledger();
+    let mut rng = SeededRng::from_seed([2; 32]);
+    let key = SigningKey::generate(&mut rng, KeyClass::Session);
+    let issuer = CapabilityIssuer::from_bytes(&[5; 32]);
+    let cred = PolicyCredential::mint(
+        p.clone(),
+        &issuer,
+        key.verifying_key().to_bytes(),
+        now(),
+        p.expires,
+        &mut rng,
+    )
+    .unwrap();
+    let verified = cred
+        .verify(issuer.root().unwrap(), &verification(&key))
+        .unwrap();
+    let req = request(&p, &key, 1);
+    let att = attestation(&key);
+    let passport = PassportBook::default()
+        .redeem(&req, &att, att.caller, req.statement.request_id, now())
+        .unwrap();
+    let debit = s
+        .reserve_internal(&verified, &passport, &c, &mut l, now())
+        .unwrap();
+    let mut restored: UseState = rtk_codec::from_slice(&rtk_codec::to_vec(&s).unwrap()).unwrap();
+    let claimed = restored
+        .admit(&verified, &passport, &c, &mut l, now())
+        .unwrap();
+    assert_eq!(claimed.count(), debit.count());
+    assert!(
+        restored
+            .admit(&verified, &passport, &c, &mut l, now())
+            .is_err()
+    );
+}
 fn grant(p: &UsePolicy, kind: ControllerGrantKind) -> VerifiedControllerGrant {
     let mut rng = SeededRng::from_u64(300);
     let key = SigningKey::generate(&mut rng, KeyClass::Controller);

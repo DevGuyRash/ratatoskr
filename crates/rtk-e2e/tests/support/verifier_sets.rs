@@ -197,6 +197,10 @@ async fn an_authorized_commit_that_was_never_written_does_not_lock_the_custodian
     fixture.restart(None).await;
     let used = use_once(&fixture, handle).await;
     assert!(ran(&used), "{used}");
+    assert!(
+        !ran(&use_once(&fixture, handle).await),
+        "a third use exceeded the two-count policy"
+    );
     assert_eq!(fixture.api.authorized(), 2);
     fixture.stop().await;
 }
@@ -262,11 +266,16 @@ async fn witnessed_change_recovers_without_a_second_live_set() {
     d.install(&mut new, &next, &first, &initial["custodian"]);
     let change = |plan: &Value, cut: &str| run(bin, dir, "verifier-change", plan, cut);
     old[2].process.take();
-    assert!(
-        change(&next, "verifier.before_archive=crash")
-            .unwrap_err()
-            .contains("rtk failpoint verifier.before_archive: crash")
-    );
+    let interrupt = |phase: &str| {
+        let error = change(&next, &format!("verifier.{phase}=crash")).unwrap_err();
+        assert!(
+            error.contains(&format!("rtk failpoint verifier.{phase}: crash")),
+            "{phase}: {error}"
+        );
+    };
+    interrupt("reserved");
+    interrupt("before_archive");
+    interrupt("archived");
     old[0].process.take();
     old[0].start(bin, "verifier");
     witnesses[1].process.take();
@@ -281,18 +290,13 @@ async fn witnessed_change_recovers_without_a_second_live_set() {
     assert!(change(&different, "").is_err());
     witnesses[1].start(bin, "witness");
     new[2].process.take();
-    assert!(
-        change(&next, "verifier.witnessed=crash")
-            .unwrap_err()
-            .contains("rtk failpoint verifier.witnessed: crash")
-    );
+    interrupt("witnessed");
     old[0].process.take();
     old[1].process.take();
-    assert!(
-        change(&next, "verifier.adopted=crash")
-            .unwrap_err()
-            .contains("rtk failpoint verifier.adopted: crash")
-    );
+    interrupt("accepted");
+    interrupt("activated");
+    interrupt("adopted");
+    interrupt("published");
     let changed = change(&next, "").unwrap();
     assert_ne!(initial["config"], changed["config"]);
     assert_eq!(changed["generation"], 1);
@@ -319,6 +323,86 @@ async fn witnessed_change_recovers_without_a_second_live_set() {
     let result = use_once(&fixture, handle).await;
     assert!(ran(&result), "{result}");
     assert_eq!(fixture.api.authorized(), 1);
+    fixture.stop().await;
+}
+
+/// The host comes back between the freeze and the repeated command, and its daemon runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verifier_sets_change_survives_a_daemon_started_in_between() {
+    let d = Deployment::new().await;
+    let bin = &d.bin;
+    let state = tempfile::tempdir().unwrap();
+    let (mut old, mut first) = d.plan("old", 0);
+    let _witnesses = witnesses(&d, state.path(), &mut first);
+    let initial = run(bin, state.path(), "verifier-init", &first, "").unwrap();
+    d.install(&mut old, &first, &Value::Null, &initial["custodian"]);
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::with_verifiers(state, &canary).await;
+    let (handle, proposal) = fixture.import(&canary).await;
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    drop(fixture.daemon.process.take());
+    let (mut new, next) = d.plan("new", 1);
+    d.install(&mut new, &next, &first, &initial["custodian"]);
+    for phase in [
+        "reserved",
+        "before_archive",
+        "archived",
+        "witnessed",
+        "accepted",
+        "activated",
+        "adopted",
+        "published",
+    ] {
+        let interrupted = run(
+            bin,
+            fixture.daemon.state.path(),
+            "verifier-change",
+            &next,
+            &format!("verifier.{phase}=crash"),
+        )
+        .unwrap_err();
+        assert!(
+            interrupted.contains(&format!("rtk failpoint verifier.{phase}: crash")),
+            "{phase}: {interrupted}"
+        );
+        eprintln!("checking daemon after verifier.{phase}");
+        if phase == "adopted" {
+            // The head is new but the pins are still old. Custody must
+            // refuse to open, while the endpoint remains available.
+            fixture.daemon.relaunch(None, false).await;
+            let up = completed(
+                fixture
+                    .daemon
+                    .call::<ops::Up>(&rtk_api::dto::UpRequest {
+                        broker: Some(fixture.remote.clone()),
+                        display_name: None,
+                    })
+                    .await,
+            );
+            assert_eq!(up.principal, fixture.up.principal);
+        } else {
+            fixture.restart(None).await;
+        }
+        let result = use_once(&fixture, handle).await;
+        assert_eq!(ran(&result), phase == "published", "{phase}: {result}");
+        drop(fixture.daemon.process.take());
+    }
+    let repeated = run(
+        bin,
+        fixture.daemon.state.path(),
+        "verifier-change",
+        &next,
+        "",
+    );
+    assert!(
+        repeated.is_ok(),
+        "the repeated change after a refused use: {repeated:?}"
+    );
+    fixture.restart(None).await;
+    let used = use_once(&fixture, handle).await;
+    assert!(ran(&used), "{used}");
+    assert_eq!(fixture.api.authorized(), 2);
     fixture.stop().await;
 }
 
@@ -366,6 +450,15 @@ async fn gateway_child_reopens_the_pinned_custodian_and_refuses_missing_pins() {
 /// does not have the first member's private statement key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_peer_finishes_an_authorized_write_on_postgres() {
+    recover_provision(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn installed_verifier_outage_leaves_one_uncertain_provision() {
+    recover_provision(true).await;
+}
+
+async fn recover_provision(outage: bool) {
     use deadpool_postgres::{Manager, Pool, Runtime};
     use rtk_crypto::{ComputePool, MemoryKeyStore, OsRng};
     use rtk_custodian::{Custodian, CustodianConfig, StoreConfig, verifier::Installation};
@@ -425,19 +518,31 @@ async fn a_peer_finishes_an_authorized_write_on_postgres() {
     let key = first.identity().statement_key;
     deployment.install(&mut parties, &plan, &Value::Null, &json!(key));
     let db = pool.get().await.unwrap();
-    db.batch_execute(
-        "
+    if outage {
+        for party in &mut parties[..2] {
+            party.process.take();
+        }
+    } else {
+        db.batch_execute(
+            "
         CREATE FUNCTION reject_write() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN RAISE EXCEPTION 'publication interrupted'; END $$;
         CREATE TRIGGER interrupt BEFORE UPDATE ON custodian_verifier
         FOR EACH ROW EXECUTE FUNCTION reject_write();
     ",
-    )
-    .await
-    .unwrap();
+        )
+        .await
+        .unwrap();
+    }
     let device = rtk_types::DeviceId::from_bytes([1; 16]);
     let error = first.provision_device(device, key, &[]).await.unwrap_err();
-    assert_eq!(error.reason, "write verifier state");
+    if !outage {
+        assert_eq!(error.reason, "write verifier state");
+    }
+    assert!(matches!(
+        error.outcome,
+        rtk_types::Outcome::OutcomeUnknown { .. }
+    ));
     drop(first);
     let sequence = async || {
         db.query_one("SELECT sequence FROM custodian_head WHERE id=1", &[])
@@ -446,9 +551,15 @@ async fn a_peer_finishes_an_authorized_write_on_postgres() {
             .get::<_, i64>(0)
     };
     assert_eq!(sequence().await, 0);
-    db.batch_execute("DROP TRIGGER interrupt ON custodian_verifier")
-        .await
-        .unwrap();
+    if outage {
+        for party in &mut parties[..2] {
+            party.start(&deployment.bin, "verifier");
+        }
+    } else {
+        db.batch_execute("DROP TRIGGER interrupt ON custodian_verifier")
+            .await
+            .unwrap();
+    }
     let peer = Custodian::open(config(Arc::new(MemoryKeyStore::new())))
         .await
         .unwrap();

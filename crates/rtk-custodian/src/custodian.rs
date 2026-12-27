@@ -277,7 +277,9 @@ impl Custodian {
         {
             durable.halted = Some(Outcome::PolicyDenied);
         }
-        let halted = durable.halted.is_some();
+        // During handover only the command may resume. Settlement would
+        // require another write against the retiring set.
+        let halted = durable.halted.is_some() || durable.handover.is_some();
         let inner = Arc::new(Inner {
             #[cfg(feature = "adapter-platform")]
             platform_sessions: Default::default(),
@@ -666,6 +668,20 @@ impl Custodian {
         self.inner.durable.lock().await.halted.clone()
     }
 
+    /// The supervisor must reach the same lock as a caller. A growing
+    /// snapshot can also prove forward progress while holding that lock.
+    pub async fn wait_responsive(&self) {
+        #[cfg(feature = "postgres")]
+        if let crate::store::Store::Postgres(_, progress) = &self.inner.store {
+            tokio::select! {
+                _ = progress.notified() => {},
+                _ = self.inner.durable.lock() => {},
+            }
+            return;
+        }
+        drop(self.inner.durable.lock().await);
+    }
+
     /// Take over the anchored head from a previous holder: compare-and-set its fencing token to
     /// the next value. After this, every commit the previous holder attempts is `fenced`.
     pub async fn take_over(&self) -> Result<u64> {
@@ -976,7 +992,11 @@ impl Custodian {
         }
         // The pending write, full snapshot and quorum futures would otherwise
         // occupy space in every nested read, including local-only operations.
-        Box::pin(self.refresh_snapshot(durable)).await
+        Box::pin(self.refresh_snapshot(durable)).await?;
+        if durable.handover.is_some() {
+            return Err(Outcome::EpochStale.into());
+        }
+        Ok(())
     }
 
     async fn refresh_snapshot(&self, durable: &mut Durable) -> Result<()> {
@@ -1016,11 +1036,11 @@ impl Custodian {
                         .await?
                         .is_none_or(|h| h.anchored == *durable.anchor.head())
                     {
-                        return Err(Error::new(
-                            Outcome::Overloaded,
-                            "prepared commit awaiting confirmation",
-                        ));
+                        return Err(Error::unknown("prepared commit awaiting confirmation"));
                     }
+                }
+                Err(error) if error.outcome == Outcome::SecretBudgetUnreachable => {
+                    return Err(Error::unknown("prepared commit awaiting verifier quorum"));
                 }
                 Err(error) => return Err(error),
             }

@@ -166,17 +166,7 @@ impl Custodian {
             {
                 txn.remove_deferred(handle);
             }
-            for copy in txn
-                .issuance_mut()
-                .relays
-                .values_mut()
-                .filter(|r| r.handle.id() == handle && r.generation <= generation)
-            {
-                copy.payload = None;
-            }
-            txn.issuance_mut()
-                .deliveries
-                .retain(|_, row| row.policy.handle != handle || row.policy.generation > generation);
+            clear_staging(txn, handle, generation);
             if txn
                 .pending(&handle)
                 .is_some_and(|pending| pending.bundle.policy.generation <= generation)
@@ -209,18 +199,8 @@ impl Custodian {
             }
             // Staging is independent of custody: a replacement can be waiting alongside a
             // held generation, even on a retry of an end already recorded for that generation.
-            for copy in txn
-                .issuance_mut()
-                .relays
-                .values_mut()
-                .filter(|r| r.handle.id() == handle)
-            {
-                copy.payload = None;
-            }
-            let deliveries = &mut txn.issuance_mut().deliveries;
-            let before = deliveries.len();
-            deliveries.retain(|_, row| row.policy.handle != handle);
-            let staged = before != deliveries.len() || txn.pending(&handle).is_some();
+            let staged =
+                clear_staging(txn, handle, Generation(u64::MAX)) || txn.pending(&handle).is_some();
             if staged {
                 txn.remove_pending(handle);
             }
@@ -232,7 +212,7 @@ impl Custodian {
                     // A device-to-device import need not have a local registration.
                     txn.registry_mut().retire_slot(handle);
                 } else {
-                    txn.registry_mut().terminate_slot(handle)?;
+                    txn.terminate_slot(handle)?;
                 }
                 txn.record(
                     keys,
@@ -288,22 +268,28 @@ impl Custodian {
         if !matches!(event, LedgerEvent::Rotation) && txn.pending(&handle).is_some() {
             txn.remove_pending(handle);
         }
+        let Some(held) = txn.handle(&handle) else {
+            return Ok(());
+        };
+        let ended = match event {
+            LedgerEvent::Rotation => held.envelope.is_none(),
+            LedgerEvent::Burn => held.state.burned() && held.envelope.is_none(),
+            _ => held.revoked,
+        };
+        if ended {
+            return Ok(());
+        }
         let Some(record) = txn.handle_mut(&handle) else {
             return Ok(());
         };
         match event {
-            LedgerEvent::Rotation => {
-                if record.envelope.take().is_none() {
-                    return Ok(());
-                }
-            }
+            LedgerEvent::Rotation => record.envelope = None,
             LedgerEvent::Burn => {
                 record.state.burn();
                 if record.envelope.take().is_none() {
                     return Ok(());
                 }
             }
-            _ if record.revoked => return Ok(()),
             _ => {
                 record.state.revoke();
                 record.revoked = true;
@@ -581,4 +567,37 @@ impl Custodian {
         })
         .await
     }
+}
+
+/// Return whether a delivery was removed. Taking a mutable view of issuance
+/// stages the entire register, even when no entries end.
+fn clear_staging(
+    txn: &mut crate::commit::Txn<'_>,
+    handle: SecretHandleId,
+    through: Generation,
+) -> bool {
+    let issuance = txn.issuance();
+    let staged = issuance
+        .deliveries
+        .values()
+        .any(|row| row.policy.handle == handle && row.policy.generation <= through);
+    if staged
+        || issuance
+            .relays
+            .values()
+            .any(|r| r.handle.id() == handle && r.generation <= through && r.payload.is_some())
+    {
+        let issuance = txn.issuance_mut();
+        for copy in issuance
+            .relays
+            .values_mut()
+            .filter(|r| r.handle.id() == handle && r.generation <= through)
+        {
+            copy.payload = None;
+        }
+        issuance
+            .deliveries
+            .retain(|_, row| row.policy.handle != handle || row.policy.generation > through);
+    }
+    staged
 }

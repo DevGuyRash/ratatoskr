@@ -333,13 +333,13 @@ impl Daemon {
     }
     pub async fn restart(&mut self) {
         let failpoints = self.failpoints.clone();
-        self.relaunch(failpoints.as_deref()).await;
+        self.relaunch(failpoints.as_deref(), true).await;
     }
     /// Restart with failpoints configured (§15.4 fault injection) until the next restart.
     pub async fn restart_with_failpoints(&mut self, spec: &str) {
-        self.relaunch(Some(spec)).await;
+        self.relaunch(Some(spec), true).await;
     }
-    async fn relaunch(&mut self, failpoints: Option<&str>) {
+    pub(super) async fn relaunch(&mut self, failpoints: Option<&str>, expect_custodian: bool) {
         drop(self.process.take());
         let (process, client, authorization) = Self::launch(
             self.state.path(),
@@ -347,7 +347,7 @@ impl Daemon {
             failpoints,
             false,
             self.partner_cli.is_some(),
-            true,
+            expect_custodian,
         )
         .await;
         self.process = Some(process);

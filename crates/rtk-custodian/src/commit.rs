@@ -122,13 +122,17 @@ impl<'s> Txn<'s> {
     }
     single!(meta, meta_mut, meta, Meta);
     single!(registry, registry_mut, registry, LineageRegistry);
+    /// A missing registration is a refusal with no register change.
+    pub(crate) fn terminate_slot(&mut self, handle: SecretHandleId) -> Result<()> {
+        let mut registry = self.registry().clone();
+        registry.terminate_slot(handle)?;
+        self.registry = Some(registry);
+        Ok(())
+    }
     single!(passports, passports_mut, passports, PassportBook);
     single!(releases, releases_mut, releases, ReleaseBook);
     single!(reflection, reflection_mut, reflection, ReflectionBook);
-    pub(crate) fn issuance_mut(&mut self) -> &mut IssuanceState {
-        self.issuance
-            .get_or_insert_with(|| self.base.issuance.clone())
-    }
+    single!(issuance, issuance_mut, issuance, IssuanceState);
     keyed!(
         deferred,
         deferred_mut,
@@ -481,7 +485,8 @@ impl PendingCommit {
             write.expected = Some(head);
             custodian
                 .vote(request, &mut self.prepared.verifier, write)
-                .await?
+                .await
+                .map_err(|e| Error::unknown(e.reason))?
         } else {
             custodian
                 .authorize_v(
@@ -493,17 +498,26 @@ impl PendingCommit {
                 )
                 .await?
         };
-        rtk_env::failpoint!("custodian.commit.after_v_authorization")?;
-        self.prepared.anchor.commit(
-            self.presented,
-            self.digest,
-            &mut self.prepared.verifier,
-            &authorization,
-            Some(&proof),
-        )?;
-        self.prepared.write.head.anchored = self.prepared.anchor.head().clone();
-        self.prepared.write.verifier = rtk_codec::to_vec(&self.prepared.verifier)?;
-        Ok(self.prepared)
+        let finish = || -> Result<Prepared> {
+            rtk_env::failpoint!("custodian.commit.after_v_authorization")?;
+            self.prepared.anchor.commit(
+                self.presented,
+                self.digest,
+                &mut self.prepared.verifier,
+                &authorization,
+                Some(&proof),
+            )?;
+            self.prepared.write.head.anchored = self.prepared.anchor.head().clone();
+            self.prepared.write.verifier = rtk_codec::to_vec(&self.prepared.verifier)?;
+            Ok(self.prepared)
+        };
+        finish().map_err(|e| {
+            if custodian.installed() {
+                Error::unknown(e.reason)
+            } else {
+                e
+            }
+        })
     }
 }
 
@@ -603,6 +617,7 @@ pub(crate) struct Durable {
     pub halted: Option<Outcome>,
     /// COMMIT may still be in flight. Serialize with it before trusting a snapshot.
     pub uncertain: bool,
+    pub handover: Option<[u8; 32]>,
 }
 
 pub(crate) fn verifier_set(keys: &CustodianKeys) -> Result<VerifierSet> {
@@ -707,6 +722,7 @@ impl Durable {
             certificate: self.certificate.clone(),
             counter: self.counter,
             step: self.step.clone(),
+            handover: self.handover,
             pending: None,
         }
     }
@@ -723,6 +739,7 @@ impl Durable {
         })?;
         let digests = BTreeMap::new();
         let head = HeadRecord {
+            handover: None,
             pending: None,
             certificate: Vec::new(),
             step: None,
@@ -744,6 +761,7 @@ impl Durable {
                 verifier,
                 counter,
                 halted: None,
+                handover: None,
                 uncertain: false,
             },
             head,
@@ -782,6 +800,7 @@ impl Durable {
             counter: head.counter,
             certificate: head.certificate,
             step: head.step,
+            handover: head.handover,
             halted,
             uncertain: false,
         })
@@ -996,6 +1015,7 @@ impl Durable {
         let write = Write {
             expected: Some(self.head_record()),
             head: HeadRecord {
+                handover: None,
                 pending: None,
                 step: changes.step.clone().or_else(|| self.step.clone()),
                 certificate: self.certificate.clone(),
@@ -1037,7 +1057,12 @@ impl Durable {
         } = prepared;
         let certificate = write.head.certificate.clone();
         let step = write.head.step.clone();
+        let reserved = write.expected.as_ref().is_some_and(|h| h.pending.is_some());
         if let Err(e) = store.commit(write).await {
+            if reserved {
+                self.uncertain = true;
+                return Err(Error::unknown(e.reason));
+            }
             // Never serve a possibly stale view if a lost COMMIT reply
             // could not be resolved under the head lock. The next call rechecks.
             if matches!(e.outcome, Outcome::OutcomeUnknown { .. }) {
