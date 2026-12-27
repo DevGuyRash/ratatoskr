@@ -904,6 +904,22 @@ fn a_person_changes_their_code_while_they_have_it_and_their_devices() {
     assert_eq!(changed["status"], "completed", "{changed}");
     assert_ne!(written, person.written);
 
+    // The change itself carries what the new code seals to, even across a restart.
+    person.home.stop();
+    person.home.start();
+    let args = json!({"declaration": rtk_custodian::keys::BACKUP_DECLARATION}).to_string();
+    let made = person.home.done(None, &["secret", "backup", "--args", &args]);
+    let sealed: rtk_api::dto::Rce<rtk_proto::CustodyBackup> =
+        serde_json::from_value(made["backup"].clone()).unwrap();
+    let backup = sealed.decode().unwrap();
+    let opens = |paper: &str| {
+        let bytes = rtkd_core::recovery::typed(paper).unwrap();
+        let code = rtk_identity::RecoveryCode::from_bytes(bytes.as_ref()).unwrap();
+        rtk_custodian::backup::unwrap_key(&backup, &code.backup_key()).is_ok()
+    };
+    assert!(opens(&written));
+    assert!(!opens(&person.written));
+
     // Whoever types the old one is told before anything new is shown.
     let ask = person.home.done(None, &["enroll", "--change-code"]);
     let mut client = Client::start(person.phone.command(&person.rtkd, &["recovery", "change"]));
