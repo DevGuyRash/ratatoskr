@@ -4844,3 +4844,37 @@ async fn first_code_repetitions_keep_the_first_verified_evidence_and_alert() {
     ));
     assert!(reader.record_principal(repeated).await.is_err());
 }
+
+/// §4.6, §7.6. An alert can already be on the owner's screen when an
+/// earlier receipt for the same non-counting key arrives out of order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn filling_a_gap_preserves_the_first_report_of_a_repeated_code() {
+    let mut met = Met::new([31_135]).await;
+    let (signer, _) = met.first_device();
+    with_code(&mut met.alice).await;
+    let endpoint = &met.alice.endpoint;
+    assert!(endpoint.journal_first_code(&met.a).await.unwrap());
+    let through = endpoint.identity_journal_through().await.unwrap();
+    let code = other_code(31_136);
+    let earlier = met.pki.now();
+    let later = earlier.saturating_add(DurationMs::from_millis(1));
+    let notice = |position, at| {
+        let binding = binding(met.alice.principal, &code, &signer, at);
+        journaled(
+            &met.pki,
+            position,
+            at,
+            IdentityRecord::DeviceSet(DeviceSetChange::RecoveryBound { binding }),
+        )
+    };
+    let report = rtk_kt::MonitorAlert::UnexpectedRecoveryKey {
+        key: code.verifying_key(),
+        counts: false,
+        recorded_at: later,
+    };
+    for next in [notice(through + 2, later), notice(through + 1, earlier)] {
+        endpoint.take_identity_notices(vec![next]).await.unwrap();
+        let alerts = endpoint.transparency_status().await.unwrap().alerts;
+        assert_eq!(alerts.as_slice(), std::slice::from_ref(&report));
+    }
+}
