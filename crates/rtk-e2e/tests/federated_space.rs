@@ -236,6 +236,10 @@ fn trusting(a: &sdk::Pki, b: &sdk::Pki) -> Start {
 /// another org, whatever its manifest allows.
 async fn seated(world: &World) -> (Seat, Seat) {
     let alice = sdk::Member::enroll_org_managed(&world.a_pki, 9101).await;
+    seated_with(world, alice).await
+}
+
+async fn seated_with(world: &World, alice: sdk::Member) -> (Seat, Seat) {
     // His device reads the heads of the log from his broker, which has a log of its own.
     let kind = rtk_proto::PrincipalKind::Human;
     let feeds = world.b_pki.feeds_without_kt(1);
@@ -292,7 +296,14 @@ async fn opened(
 
 /// Alice and Bob in one space at A's broker: a direct one, or a group.
 async fn together(world: &World, group: bool) -> (Seat, Seat, SpaceId) {
-    let (alice, bob) = seated(world).await;
+    together_with(world, group, seated(world).await).await
+}
+
+async fn together_with(
+    world: &World,
+    group: bool,
+    (alice, bob): (Seat, Seat),
+) -> (Seat, Seat, SpaceId) {
     if world.b.is_some() {
         let [a, b] = world.partners();
         alice.member.endpoint.trust_partners(Some(a)).await.unwrap();
@@ -451,7 +462,10 @@ async fn members_of_two_orgs_talk_across_two_brokers() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn host_independent_admission_needs_the_sequencers_statement() {
     let world = World::peered().await;
-    let (alice, bob, space) = together(&world, false).await;
+    // Organization-managed enrollment itself opens the fraudulent-device path.
+    let creator = sdk::Member::enroll(&world.a_pki, 9101, rtk_proto::PrincipalKind::Agent).await;
+    let seats = seated_with(&world, creator).await;
+    let (alice, bob, space) = together_with(&world, false, seats).await;
     let endpoint = &bob.member.endpoint;
     let home = rtk_kt::sign_operator_statement(operator(), &world.b_pki.broker).unwrap();
     endpoint
