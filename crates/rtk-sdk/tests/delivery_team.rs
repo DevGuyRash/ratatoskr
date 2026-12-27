@@ -2672,31 +2672,7 @@ async fn acceptance_clock_skew(offset_millis: i64) {
     team.clock.advance(DurationMs::from_secs(1));
     local_clock.advance(DurationMs::from_secs(1));
     let request = team.submit().await;
-    EffectRunner::new(team.bob.endpoint.clone())
-        .claim(&team.b, team.space, request, Generation(1))
-        .await
-        .unwrap();
-    let thread = team
-        .alice
-        .endpoint
-        .space_info(team.space)
-        .await
-        .unwrap()
-        .main_thread;
-    let id = team
-        .bob
-        .endpoint
-        .send_result(
-            team.space,
-            thread,
-            request,
-            ResultStatus::Completed,
-            Vec::new(),
-        )
-        .await
-        .unwrap();
-    team.through(team.b.wait_accepted(id, WAIT).await.unwrap())
-        .await;
+    team.complete(request).await;
     local_clock.set(rtk_types::Timestamp::from_millis(
         team.pki
             .now()
