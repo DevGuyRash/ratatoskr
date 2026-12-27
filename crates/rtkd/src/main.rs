@@ -1,6 +1,5 @@
 //! The headless daemon's synchronous re-exec boundary and process entry points (§17.5).
 #![forbid(unsafe_code)]
-#![recursion_limit = "256"]
 
 use clap::{Parser, Subcommand};
 use rtk_types::{HasOutcome, Outcome};

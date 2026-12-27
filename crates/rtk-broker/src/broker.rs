@@ -341,7 +341,13 @@ where
         self
     }
     /// Repair and check the journals, then serve.
-    pub async fn start(mut self) -> BrokerResult<Broker<P, J>> {
+    pub fn start(self) -> futures::future::BoxFuture<'static, BrokerResult<Broker<P, J>>> {
+        // Keep the layout of journal repair and succession out of every
+        // caller that embeds a broker, including the daemon's startup task.
+        Box::pin(self.start_inner())
+    }
+
+    async fn start_inner(mut self) -> BrokerResult<Broker<P, J>> {
         let durability = self.primary.primary_durability().await?;
         log_durability(durability);
         if let Some(configuration) = &self.witnessing {
