@@ -2074,20 +2074,45 @@ pub(crate) fn reconsider_burns(tx: &crate::store::Tx<'_>, space: SpaceId) -> Res
     Ok(())
 }
 
-fn copy_floor(ctx: &Ctx<'_>, copy: MessageRef) -> Result<Option<Timestamp>> {
+// A new Welcome starts after the old deliveries. Keep their routing rows
+// while away and resume them only once membership is restored.
+pub(crate) fn readmitted(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    for (key, _) in ctx.tx.scan::<Watch>(WATCH, space.as_bytes())? {
+        schedule(ctx.tx, &key, ctx.now)?;
+    }
+    for (key, _) in ctx.tx.scan::<MessageRef>(BURNS, space.as_bytes())? {
+        let due = ctx
+            .tx
+            .get::<BurnRetry>(BURN_RETRY, &key)?
+            .map_or(0, |r| r.0.as_millis());
+        ctx.tx.put(BURN_ORDER, &order_key(&key, due), &due)?;
+    }
+    reconsider_burns(ctx.tx, space)
+}
+
+enum CopyState {
+    Gone,
+    Away,
+    Floor(Timestamp),
+}
+
+fn copy_state(ctx: &Ctx<'_>, copy: MessageRef) -> Result<CopyState> {
     let Some(held) = crate::receive::message(ctx.tx, copy.space, copy.seq)? else {
         // Compaction removes the message and full tombstone before a
         // later source burn can walk the retained derivative references.
-        return Ok(None);
+        return Ok(CopyState::Gone);
     };
-    if held.reference() != copy
-        || crate::facts::proven(ctx.tx, copy)?
-        || !participating(ctx.tx, copy.space)?
-    {
-        return Ok(None);
+    if held.reference() != copy || crate::facts::proven(ctx.tx, copy)? {
+        return Ok(CopyState::Gone);
     }
     let record = crate::space::load(ctx.tx, copy.space)?;
-    crate::ops::burn_floor(ctx, &record, &held).map(Some)
+    if matches!(
+        record.state,
+        crate::SpaceState::Removed | crate::SpaceState::Leaving
+    ) {
+        return Ok(CopyState::Away);
+    }
+    crate::ops::burn_floor(ctx, &record, &held).map(CopyState::Floor)
 }
 
 // Reserve the retry before I/O so a timeout, restart or overlapping pass
@@ -2125,12 +2150,13 @@ fn ready_burns(ctx: &mut Ctx<'_>) -> Result<Vec<(Vec<u8>, MessageRef)>> {
             .tx
             .require::<MessageRef>(BURNS, key, "scheduled deletion")?;
         let spread = 1 + u64::from_be_bytes(ctx.random()) % 5_000;
-        match copy_floor(ctx, copy) {
-            Ok(None) => {
+        match copy_state(ctx, copy) {
+            Ok(CopyState::Away) => continue,
+            Ok(CopyState::Gone) => {
                 retire_burn(ctx, key)?;
                 continue;
             }
-            Ok(Some(floor)) => {
+            Ok(CopyState::Floor(floor)) => {
                 if floor > ctx.now || waiting_for.is_some_and(|old| old > floor) {
                     let next = floor
                         .max(ctx.now)
@@ -2293,7 +2319,11 @@ impl BrokerClient {
                 if !ctx.tx.exists(WATCH, &key)? {
                     return Ok(None);
                 }
-                if !participating(ctx.tx, target.space)? || crate::facts::proven(ctx.tx, target)? {
+                if !participating(ctx.tx, target.space)? {
+                    unschedule(ctx.tx, &key)?;
+                    return Ok(None);
+                }
+                if crate::facts::proven(ctx.tx, target)? {
                     unwatch(ctx.tx, &key)?;
                     return Ok(None);
                 }
@@ -2332,7 +2362,7 @@ impl BrokerClient {
                     return Ok(None);
                 }
                 if !participating(ctx.tx, target.space)? {
-                    return unwatch(ctx.tx, &key).map(|()| None);
+                    return unschedule(ctx.tx, &key).map(|()| None);
                 }
                 match answer {
                     Ok(proof) if proof.answer.statement.burned => {
@@ -2404,8 +2434,11 @@ impl BrokerClient {
             .endpoint
             .run(move |ctx| {
                 let key = seq_key(copy.space, copy.seq);
+                if !participating(ctx.tx, copy.space)? {
+                    return Err(Outcome::PolicyDenied.into());
+                }
                 Ok((
-                    !participating(ctx.tx, copy.space)? || crate::facts::proven(ctx.tx, copy)?,
+                    crate::facts::proven(ctx.tx, copy)?,
                     ctx.tx.get::<rtk_proto::ProjectionProof>(VERIFIED, &key)?,
                 ))
             })

@@ -5319,6 +5319,9 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
         paired_at: None,
     };
     store(ctx.tx, &record)?;
+    if returns {
+        crate::derivation::readmitted(ctx, space)?;
+    }
     crate::let_in::joined(ctx, space, rejoined && !returns)?;
     // The state as it stands after the Add replaces the invitation's, which was signed before it.
     // Everything in it was sequenced by then, so it is judged at that time.
