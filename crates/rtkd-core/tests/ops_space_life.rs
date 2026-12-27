@@ -2355,7 +2355,6 @@ async fn an_erased_appointment_still_protects_disputed_evidence() {
     life.admit_newcomer().await;
     let space = life.space();
     let request = life.ask(244, None).await;
-    life.answer(request, b"done").await;
     let evidence = life
         .about(
             0,
@@ -2369,6 +2368,10 @@ async fn an_erased_appointment_still_protects_disputed_evidence() {
     drop(life.f.members.remove(2));
     let owner = life.f.members[0].endpoint();
     let party = life.f.members[1].endpoint();
+    // The broker refuses an explicit burn of an authority control. Only
+    // the appointment inherits this default and expires with the answer.
+    life.envelope(DurationMs::ZERO, Some(BurnTrigger::OnOperationalClose))
+        .await;
     let id = owner
         .coordinate(
             space,
@@ -2380,14 +2383,8 @@ async fn an_erased_appointment_still_protects_disputed_evidence() {
         .await
         .unwrap();
     let appointment = life.accepted(0, id).await;
-    let burn = owner.request_burn(appointment).await.unwrap();
-    life.f.members[0]
-        .sequencer()
-        .await
-        .unwrap()
-        .burn(burn)
-        .await
-        .unwrap();
+    life.envelope(DurationMs::ZERO, None).await;
+    life.answer(request, b"done").await;
     until(async || life.host(appointment).await.is_none()).await;
     let id = party
         .dispute_request(space, request, "check".into(), false)

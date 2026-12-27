@@ -1049,6 +1049,37 @@ async fn a_dispute_outlasts_the_lapse_even_when_the_appointment_burned() {
     })
     .await;
     assert!(reader.body(evidence).await.is_ok() && reader.body(control).await.is_ok());
+    // The appointment and dispute expire on their own. The reader can
+    // verify their headers but has never held either sealed statement.
+    let (policy, _) = reader
+        .change_space_policy(
+            space,
+            reader.space_info(space).await.unwrap().policy_generation,
+            rtk_sdk::space_management::PolicyChange {
+                retention: rtk_types::RetentionClass::new(
+                    DurationMs::ZERO,
+                    Some(DurationMs::from_days(90)),
+                ),
+                default_burn: Some(rtk_proto::HeaderBurnClass {
+                    triggers: rtk_types::BurnClass::new([rtk_types::BurnTrigger::AfterDuration {
+                        after: DurationMs::from_secs(3),
+                    }]),
+                    hide_until_floor: false,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let seq = w.client.wait_accepted(policy, WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    reader
+        .publish_managed_policy(&w.client, space)
+        .await
+        .unwrap();
     w.client.stop().await.unwrap();
     let id = bob
         .endpoint
@@ -1073,10 +1104,16 @@ async fn a_dispute_outlasts_the_lapse_even_when_the_appointment_burned() {
         .await
         .unwrap();
     let through = first_client.wait_accepted(dispute, WAIT).await.unwrap();
-    client
-        .burn(bob.endpoint.request_burn(appointment).await.unwrap())
-        .await
-        .unwrap();
+    clock.advance(DurationMs::from_secs(4));
+    eventually(&first.endpoint, || async {
+        w.primary
+            .read_space_from(space, appointment.seq, 1)
+            .await
+            .unwrap()
+            .first()
+            .is_none_or(|row| row.seq != appointment.seq)
+    })
+    .await;
     let back = world::connect(&w, &w.alice);
     back.connected(WAIT).await.unwrap();
     eventually(reader, || async {
