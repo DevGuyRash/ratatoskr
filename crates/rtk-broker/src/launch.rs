@@ -248,7 +248,12 @@ async fn launch_with(
     #[cfg(not(windows))]
     let created = std::fs::create_dir_all(directory);
     created.map_err(|e| BrokerError::Config(format!("cannot create the state directory: {e}")))?;
-    let held = hold(directory).await?;
+    let held = place::hold_for_start(directory)
+        .await
+        .map_err(unusable)?
+        .ok_or_else(|| {
+            BrokerError::Config(format!("a broker already runs on {}", directory.display()))
+        })?;
     config.check_primary_layout().await?;
     let copied = standing(config, restored)?;
     let mut launched = launch_stores(config, copied.is_some(), enrollment, metadata).await?;
@@ -267,23 +272,6 @@ async fn launch_with(
 
 fn unusable(error: std::io::Error) -> BrokerError {
     BrokerError::Config(format!("the state's claim to its place: {error}"))
-}
-
-/// Run alone on a state directory. A broker that was just told to stop gets the time for it.
-async fn hold(directory: &std::path::Path) -> BrokerResult<place::Held> {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        if let Some(held) = place::hold(directory).map_err(unusable)? {
-            return Ok(held);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(BrokerError::Config(format!(
-                "a broker already runs on {}",
-                directory.display()
-            )));
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
 }
 
 fn claim(directory: &std::path::Path) -> BrokerResult<()> {
