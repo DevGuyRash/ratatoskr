@@ -69,6 +69,7 @@ pub struct Counting<S> {
     standing_reads: Arc<Mutex<std::collections::BTreeMap<Scope, usize>>>,
     standing_stall: Arc<Mutex<Option<ScopeStall>>>,
     head_stall: Arc<Mutex<Option<ScopeStall>>>,
+    appended_stall: Arc<Mutex<Option<ScopeStall>>>,
     generation_task: Arc<Mutex<Option<tokio::task::Id>>>,
     generation_stall: Arc<Mutex<Option<ScopeStall>>>,
     page_stall: Arc<Mutex<Option<PageStall>>>,
@@ -92,6 +93,7 @@ impl<S> Counting<S> {
             standing_reads: Arc::default(),
             standing_stall: Arc::default(),
             head_stall: Arc::default(),
+            appended_stall: Arc::default(),
             generation_task: Arc::default(),
             generation_stall: Arc::default(),
             page_stall: Arc::default(),
@@ -124,6 +126,16 @@ impl<S> Counting<S> {
         tokio::sync::oneshot::Sender<()>,
     ) {
         hold_scope(&self.standing_stall, scope)
+    }
+
+    pub fn hold_after_append(
+        &self,
+        scope: Scope,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        hold_scope(&self.appended_stall, scope)
     }
 
     pub fn hold_head(
@@ -670,7 +682,7 @@ impl<S: JournalStore> JournalStore for Counting<S> {
         self.inner.advance_generation(scope, generation, holder)
     }
 
-    fn append_cas(
+    async fn append_cas(
         &self,
         scope: Scope,
         position: u64,
@@ -678,9 +690,21 @@ impl<S: JournalStore> JournalStore for Counting<S> {
         prev_hash: EntryHash,
         dedup_key: DedupKey,
         body: Vec<u8>,
-    ) -> impl Future<Output = StoreResult<AppendOutcome>> + Send {
-        self.inner
+    ) -> StoreResult<AppendOutcome> {
+        let outcome = self
+            .inner
             .append_cas(scope, position, lease, prev_hash, dedup_key, body)
+            .await?;
+        let stall = self
+            .appended_stall
+            .lock()
+            .unwrap()
+            .take_if(|pending| pending.scope == scope);
+        if let Some(stall) = stall {
+            let _ = stall.observed.send(());
+            let _ = stall.released.await;
+        }
+        Ok(outcome)
     }
 
     fn qualification(&self) -> Qualification {

@@ -1200,8 +1200,18 @@ async fn a_local_revocation_reaches_an_idle_device_and_a_live_peer_at_another_no
         return;
     };
     let (partner, second) = beside(&env).await;
-    let (owner, other, ..) = nodes(&env, &partner, &second).await;
-    let mut neighbor = partner.replay_to(&second, &other, &[]).await;
+    let options = Start {
+        node: true,
+        ..partner.options(&env, partner.org.anchor.clone())
+    };
+    let (owner, _, journal) = counting::start_site(
+        &env,
+        &partner.site,
+        vec![partner.pin.clone()],
+        options.clone(),
+    )
+    .await;
+    let other = second.start(&env, vec![partner.pin.clone()], options).await;
     let local = env.org.identity();
     let spare = env.org.device_of(local.principal);
     let mut client = Client::connect(owner.addr, &env.ca, &local).await;
@@ -1216,7 +1226,20 @@ async fn a_local_revocation_reaches_an_idle_device_and_a_live_peer_at_another_no
         compromised_since: None,
         requested_at: now(),
     };
-    open_or_refusal::<AuthorityAck>(&client.call(&revoke).await).unwrap();
+    let (appended, apply) = journal.hold_after_append(Scope::Principal(local.principal));
+    let (response, mut neighbor) = tokio::join!(client.call(&revoke), async {
+        reached(appended, "the independent journal committed").await;
+        let mut peer = partner.replay_to(&second, &other, &[]).await;
+        let (early, ended) = tokio::join!(
+            received(&mut peer, target.clone(), Duration::from_secs(2)),
+            idle.ended(Duration::from_secs(2)),
+        );
+        assert!(!early, "replay or live delivery overtook apply");
+        assert_eq!(ended, None);
+        apply.send(()).unwrap();
+        peer
+    });
+    open_or_refusal::<AuthorityAck>(&response).unwrap();
     assert!(received(&mut neighbor, target, WAIT).await);
     assert_eq!(
         idle.ended(Duration::from_secs(7)).await,
@@ -1315,4 +1338,66 @@ async fn a_full_handoff_backpressures_the_peer_without_losing_the_tail() {
     drop((to_owner, sender));
     owner.stop().await;
     other.stop().await;
+}
+
+/// At 128 entries the RCE count grows by a byte. Size the last credential
+/// from the observed length of one stored entry, without decoding broker state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_byte_limit_includes_the_longer_count_at_128_entries() {
+    let Some(env) = Env::new(Backend::Sqlite).await else {
+        return;
+    };
+    let partner = Partner::new(&env);
+    let settings = FederationSettings {
+        listen: partner.site.address(),
+        identity: partner.site.cert.identity(),
+        peers: vec![partner.pin.clone()],
+    };
+    let options = partner.options(&env, partner.org.anchor.clone());
+    let (broker, primary, _) = counting::start_with(&env, options, Some(settings)).await;
+    let mut fake = partner.replay(&broker, &[]).await;
+    let key = place("unproven-revocations", fake.id.as_bytes());
+    let length = async || {
+        primary
+            .state(JournalKind::Authority, Scope::Deployment, key)
+            .await
+            .unwrap()
+            .unwrap()
+            .len()
+    };
+    let credential = partner.org.identity().credential.statement;
+    let make = |n| {
+        let mut statement = credential.clone();
+        statement.handle = Some("x".repeat(n));
+        let signed = Signed::sign(statement, &partner.unknown).unwrap();
+        partner.entry(
+            1,
+            RevocationTarget::Principal(credential.principal_id),
+            &signed,
+        )
+    };
+    fake.send(&make(1).message).await;
+    wait_kept(&primary, key, true).await;
+    let one = length().await - 1;
+    for _ in 1..127 {
+        fake.send(&make(1).message).await;
+    }
+    let barrier = partner.proven();
+    fake.send(&barrier.message).await;
+    wait_revoked(&broker, &barrier).await;
+    let before = length().await;
+    assert_eq!(before, 1 + 127 * one);
+    const LIMIT: usize = 512 * 1024;
+    // The original handle used two bytes including its length. The new length
+    // alone takes three bytes. Leave exactly one more byte for the vector count.
+    let exact = LIMIT - before - (one - 2) - 3 - 1;
+    for (size, expected) in [(exact + 1, before), (exact, LIMIT)] {
+        fake.send(&make(size).message).await;
+        let barrier = partner.proven();
+        fake.send(&barrier.message).await;
+        wait_revoked(&broker, &barrier).await;
+        assert_eq!(length().await, expected);
+    }
+    drop(fake);
+    broker.stop().await;
 }
